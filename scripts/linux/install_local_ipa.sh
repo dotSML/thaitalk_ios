@@ -31,10 +31,21 @@ echo "==> Downloaded: ${IPA_PATH}"
 sha256sum "${IPA_PATH}"
 ls -lh "${IPA_PATH}"
 
+if command -v idevice_id >/dev/null 2>&1; then
+  USB_DEVICES="$(idevice_id -l 2>/dev/null || true)"
+  if [[ -n "${USB_DEVICES}" ]]; then
+    echo "==> USB iOS device detected:"
+    echo "${USB_DEVICES}" | sed 's/^/    /'
+  else
+    echo "==> No USB iOS device detected yet (connect iPhone/iPad via USB, unlock, and tap Trust)."
+  fi
+fi
+
 cat <<EOF
 
 Next step to install on iPhone/iPad:
-  - Wireless (recommended): Open LocalDevVPN -> Connect -> Open SideStore -> Install/Update Khuu from:
-      https://dotSML.github.io/thaitalk/source.json
-  - Direct local IPA import: Transfer ${IPA_PATH} to device and open in SideStore, or install via iloader over USB.
+  - USB via iloader (recommended): Open iloader, select your connected device, and install:
+      ${IPA_PATH}
+  - Optional wireless SideStore feed:
+      https://khuu.sml.ee/sidestore/source.json
 EOF

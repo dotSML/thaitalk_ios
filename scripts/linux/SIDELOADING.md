@@ -1,13 +1,13 @@
-# Zero-Mac iOS Sideloading Runbook for ThaiTalk Khuu (SideStore + GitHub Actions)
+# Zero-Mac iOS Sideloading Runbook for ThaiTalk Khuu (USB via `iloader` + GitHub Actions)
 
-ThaiTalk **Khuu** (`ee.personal.khuu`) targets **iOS 26.2+** (iPhone & iPad) and builds completely without a Mac using GitHub Actions `macos-26` unsigned `Khuu.ipa` builds and wireless **SideStore + LocalDevVPN** refresh.
+ThaiTalk **Khuu** (`ee.personal.khuu`) targets **iOS 26.2+** (iPhone & iPad) and builds completely without a Mac using GitHub Actions `macos-26` unsigned `Khuu.ipa` builds installed over USB via **`iloader`** (with optional wireless SideStore OTA support).
 
 ## 1. Prerequisites on Linux
 
 - **`usbmuxd`**: USB multiplexing daemon (`sudo dnf install usbmuxd libimobiledevice-utils` on Fedora; `sudo apt install usbmuxd libimobiledevice-utils` on Debian/Ubuntu).
 - **`pymobiledevice3`**: iOS USB lockdown & AMFI CLI (`uv tool install pymobiledevice3`).
-- **`iloader`**: Cross-platform SideStore & pairing-file bootstrapper (`https://github.com/nab138/iloader/releases`).
-- **`gh`**: GitHub CLI (`sudo dnf install gh`) for optional local IPA downloads.
+- **`iloader`**: Cross-platform USB IPA installer & pairing-file tool (`https://github.com/nab138/iloader/releases`).
+- **`gh`**: GitHub CLI (`sudo dnf install gh`) for downloading CI-built IPAs from GitHub Releases.
 
 Check your workstation and connected iOS device:
 
@@ -15,30 +15,29 @@ Check your workstation and connected iOS device:
 bash scripts/linux/check_ios_host.sh
 ```
 
-## 2. One-Time USB Bootstrap (if SideStore is not already installed)
+## 2. Install or Update Khuu over USB (`iloader` — Primary Workflow)
 
-1. Connect iPhone/iPad via USB, unlock, and tap **Trust This Computer**.
-2. Run:
+1. Connect your iPhone/iPad via USB, unlock it, and tap **Trust This Computer**.
+2. Download the latest CI-built `Khuu.ipa` into `dist/Khuu.ipa`:
    ```bash
-   bash scripts/linux/bootstrap_sidestore.sh
+   bash scripts/linux/install_local_ipa.sh
    ```
-3. In **iloader**, install **SideStore** + generate the pairing file (works with a free Apple Account because `Khuu.entitlements` has zero paid-only entitlements).
-4. On your device:
+   (Pass a specific release tag as the first argument if needed, e.g. `bash scripts/linux/install_local_ipa.sh v1.9.4-build.5`.)
+3. In **iloader**, sign in with your Apple Account (a free Apple Account works because `Khuu.entitlements` has zero paid-only entitlements), select your USB-connected device, and install `dist/Khuu.ipa`.
+4. First time only on iPhone/iPad:
    - **Settings → General → VPN & Device Management** → Trust your Apple Account.
-   - **Settings → Privacy & Security → Developer Mode** → ON.
-   - Install **LocalDevVPN** from the App Store, open it, and tap **Connect**.
-   - Open **SideStore**, sign in, and refresh SideStore once.
+   - **Settings → Privacy & Security → Developer Mode** → ON (reboot if prompted).
+5. On first launch in **Khuu → Server & Audio**, verify the server URL (`https://khuu.sml.ee`) and enter your `KHUU_API_TOKEN`, then tap **Save & Test Connection**.
 
-## 3. Add the Khuu SideStore Source & Install
+Every push to `main` touching `ios/**` or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26 Simulator, builds an unsigned `Khuu.ipa`, and uploads it to GitHub Releases. Re-run `bash scripts/linux/install_local_ipa.sh` and install `dist/Khuu.ipa` in **iloader** whenever you want to update or refresh over USB.
 
-1. Open **LocalDevVPN** → ensure connected.
-2. Open **SideStore → Sources → `+`**, and add:
+## 3. Optional Wireless SideStore Alternative
+
+If you prefer wireless 7-day refreshes later:
+
+1. Bootstrap SideStore via USB once with `bash scripts/linux/bootstrap_sidestore.sh` and install **LocalDevVPN** from the App Store.
+2. Connect **LocalDevVPN**, open **SideStore → Sources → `+`**, and add:
    ```text
-   https://dotSML.github.io/thaitalk/source.json
+   https://khuu.sml.ee/sidestore/source.json
    ```
-3. Tap **Khuu → Install**.
-4. On first launch in **Khuu → Server & Audio**, verify the server URL (`https://khuu.sml.ee`) and enter your `KHUU_API_TOKEN`, then tap **Save & Test Connection**.
-
-## 4. Wireless Updates & 7-Day Refreshes
-
-Every push to `main` touching `ios/**` or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26 Simulator, builds an unsigned `Khuu.ipa`, uploads it to GitHub Releases, and updates `https://dotSML.github.io/thaitalk/source.json`. Open SideStore over Wi-Fi (with LocalDevVPN active) to install updates or refresh in one tap.
+3. Tap **Khuu → Install / Update**.
