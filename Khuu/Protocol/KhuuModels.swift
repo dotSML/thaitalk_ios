@@ -507,6 +507,14 @@ public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public enum AppearancePref: String, CaseIterable, Codable, Sendable, Identifiable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+}
+
 public struct UserSettings: Codable, Sendable, Equatable {
     public var partnerLanguage: PartnerLanguage = .en
     public var enSpeakerName: String = "You"
@@ -516,7 +524,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var defaultTone: ToneRegister = .couple
     public var autoPlayAudio: Bool = true
     public var showPhonetics: Bool = true
-    public var darkMode: Bool = false
+    public var appearance: AppearancePref = .system
     public var liveModel: LiveModelId = .claudeHaiku55
     public var liveTts: LiveTtsBackend = .gemini38Tts
     public var scenePreset: LiveScenePreset = .everyday
@@ -526,6 +534,73 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var gatheringAutoClone: Bool = true
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case partnerLanguage
+        case enSpeakerName
+        case thSpeakerName
+        case enSpeakerGender
+        case thSpeakerGender
+        case defaultTone
+        case autoPlayAudio
+        case showPhonetics
+        case appearance
+        case darkMode
+        case liveModel
+        case liveTts
+        case scenePreset
+        case sessionGlossary
+        case pausePacing
+        case gatheringMode
+        case gatheringAutoClone
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        partnerLanguage = try c.decodeIfPresent(PartnerLanguage.self, forKey: .partnerLanguage) ?? .en
+        enSpeakerName = try c.decodeIfPresent(String.self, forKey: .enSpeakerName) ?? "You"
+        thSpeakerName = try c.decodeIfPresent(String.self, forKey: .thSpeakerName) ?? "Partner"
+        enSpeakerGender = try c.decodeIfPresent(SpeakerGender.self, forKey: .enSpeakerGender) ?? .male
+        thSpeakerGender = try c.decodeIfPresent(SpeakerGender.self, forKey: .thSpeakerGender) ?? .female
+        defaultTone = try c.decodeIfPresent(ToneRegister.self, forKey: .defaultTone) ?? .couple
+        autoPlayAudio = try c.decodeIfPresent(Bool.self, forKey: .autoPlayAudio) ?? true
+        showPhonetics = try c.decodeIfPresent(Bool.self, forKey: .showPhonetics) ?? true
+        if let app = try c.decodeIfPresent(AppearancePref.self, forKey: .appearance) {
+            appearance = app
+        } else if let legacyDark = try c.decodeIfPresent(Bool.self, forKey: .darkMode) {
+            appearance = legacyDark ? .dark : .system
+        } else {
+            appearance = .system
+        }
+        liveModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .claudeHaiku55
+        liveTts = try c.decodeIfPresent(LiveTtsBackend.self, forKey: .liveTts) ?? .gemini38Tts
+        scenePreset = try c.decodeIfPresent(LiveScenePreset.self, forKey: .scenePreset) ?? .everyday
+        sessionGlossary = try c.decodeIfPresent(String.self, forKey: .sessionGlossary) ?? ""
+        pausePacing = try c.decodeIfPresent(LivePausePacing.self, forKey: .pausePacing) ?? .normal
+        gatheringMode = try c.decodeIfPresent(Bool.self, forKey: .gatheringMode) ?? false
+        gatheringAutoClone = try c.decodeIfPresent(Bool.self, forKey: .gatheringAutoClone) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(partnerLanguage, forKey: .partnerLanguage)
+        try c.encode(enSpeakerName, forKey: .enSpeakerName)
+        try c.encode(thSpeakerName, forKey: .thSpeakerName)
+        try c.encode(enSpeakerGender, forKey: .enSpeakerGender)
+        try c.encode(thSpeakerGender, forKey: .thSpeakerGender)
+        try c.encode(defaultTone, forKey: .defaultTone)
+        try c.encode(autoPlayAudio, forKey: .autoPlayAudio)
+        try c.encode(showPhonetics, forKey: .showPhonetics)
+        try c.encode(appearance, forKey: .appearance)
+        try c.encode(appearance == .dark, forKey: .darkMode)
+        try c.encode(liveModel, forKey: .liveModel)
+        try c.encode(liveTts, forKey: .liveTts)
+        try c.encode(scenePreset, forKey: .scenePreset)
+        try c.encode(sessionGlossary, forKey: .sessionGlossary)
+        try c.encode(pausePacing, forKey: .pausePacing)
+        try c.encode(gatheringMode, forKey: .gatheringMode)
+        try c.encode(gatheringAutoClone, forKey: .gatheringAutoClone)
+    }
 
     public func engineSummary() -> String {
         if !liveModel.supportsTtsSelection {

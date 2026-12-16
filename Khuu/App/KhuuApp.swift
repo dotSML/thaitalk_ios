@@ -9,13 +9,23 @@ public struct KhuuApp: App {
     public var body: some Scene {
         WindowGroup {
             RootContentView(container: container)
-                .preferredColorScheme(container.conversationVM.settings.darkMode ? .dark : nil)
+                .preferredColorScheme(container.conversationVM.settings.appearance.colorScheme)
                 .task {
                     await container.onAppLaunch()
                 }
                 .onOpenURL { url in
                     container.handleDeepLink(url)
                 }
+        }
+    }
+}
+
+private extension AppearancePref {
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
         }
     }
 }
@@ -65,6 +75,21 @@ private struct RootContentView: View {
                 container.screenMode = enabled ? .gathering : .faceToFace
             }
         }
+        .onChange(of: container.conversationVM.errorMessage) { _, msg in
+            if let msg {
+                container.toastCenter.show(.init(id: "live-error", message: msg, tone: .error, placement: .top))
+            } else {
+                container.toastCenter.dismiss(id: "live-error")
+            }
+        }
+        .onChange(of: container.walkieVM.errorMessage) { _, msg in
+            if let msg {
+                container.toastCenter.show(.init(id: "walkie-error", message: msg, tone: .error, placement: .top))
+            } else {
+                container.toastCenter.dismiss(id: "walkie-error")
+            }
+        }
+        .khuuToastHost(container.toastCenter)
         .sheet(isPresented: $container.showServerSetupSheet) {
             ServerConnectionSheet(vm: container.conversationVM)
         }

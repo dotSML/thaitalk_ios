@@ -54,8 +54,12 @@ public struct PartnerProfileSheet: View {
                 Section("Display") {
                     Toggle("Show Thai Phonetics", isOn: $vm.settings.showPhonetics)
                         .onChange(of: vm.settings.showPhonetics) { _, _ in vm.persistSettings() }
-                    Toggle("Dark Mode", isOn: $vm.settings.darkMode)
-                        .onChange(of: vm.settings.darkMode) { _, _ in vm.persistSettings() }
+                    Picker("Appearance", selection: $vm.settings.appearance) {
+                        Text("System").tag(AppearancePref.system)
+                        Text("Light").tag(AppearancePref.light)
+                        Text("Dark").tag(AppearancePref.dark)
+                    }
+                    .onChange(of: vm.settings.appearance) { _, _ in vm.persistSettings() }
                 }
 
                 Section("Custom Vocabulary (Names, Places, Nicknames)") {

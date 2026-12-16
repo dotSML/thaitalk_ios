@@ -48,6 +48,13 @@
 	<string>Khuu connects to your self-hosted translation server over local and private networks.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Khuu captures live speech in English, Estonian, and Thai for real-time translation.</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>NotoSansThai-Regular.ttf</string>
+		<string>NotoSansThai-Medium.ttf</string>
+		<string>NotoSansThai-SemiBold.ttf</string>
+		<string>NotoSansThai-Bold.ttf</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -60,7 +67,7 @@
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
-		<string>AccentColor</string>
+		<string>LaunchBackground</string>
 	</dict>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>

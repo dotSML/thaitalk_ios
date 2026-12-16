@@ -65,40 +65,8 @@ public struct FaceToFaceScreen: View {
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
-            // Floating Toast / Health Banner / Diagnostics HUD
+            // Floating Health Banner / Diagnostics HUD (Errors handled by global ToastCenter)
             VStack(spacing: 6) {
-                if let error = vm.errorMessage {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(KhuuTheme.dangerRed)
-                        Text(error)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button {
-                            vm.dismissError()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.secondary)
-                                .padding(6)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(KhuuTheme.dangerRed.opacity(0.35), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
-                    .padding(.horizontal, 14)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
                 if let banner = vm.activeHealthBanner {
                     HealthBannerView(event: banner, onDismiss: { vm.dismissHealthBanner() })
                         .padding(.horizontal, 14)
@@ -110,7 +78,6 @@ public struct FaceToFaceScreen: View {
                 }
             }
             .padding(.top, 8)
-            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: vm.errorMessage)
         }
     }
 

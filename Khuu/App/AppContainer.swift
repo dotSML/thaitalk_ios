@@ -15,6 +15,7 @@ public final class AppContainer {
     public let persistence: LocalPersistence
     public let api: KhuuAPIClient
     public let audioRoute: AudioRouteController
+    public let toastCenter: ToastCenter
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
@@ -38,6 +39,7 @@ public final class AppContainer {
         self.persistence = persistence
         self.api = api
         self.audioRoute = audioRoute
+        self.toastCenter = ToastCenter()
         self.conversationVM = ConversationViewModel(
             api: api,
             ws: liveWS,

@@ -26,49 +26,13 @@ public struct GatheringScreen: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .top) {
-            VStack(spacing: 0) {
-                topHeader
-                speakerRail
-                feedArea
-                bottomLiveBar
-            }
-            .background(KhuuTheme.canvasBackground(colorScheme))
-
-            if let error = vm.errorMessage {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(KhuuTheme.dangerRed)
-                    Text(error)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
-                    Button {
-                        vm.dismissError()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                            .padding(6)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(KhuuTheme.dangerRed.opacity(0.35), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
+        VStack(spacing: 0) {
+            topHeader
+            speakerRail
+            feedArea
+            bottomLiveBar
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: vm.errorMessage)
+        .background(KhuuTheme.canvasBackground(colorScheme))
         .sheet(item: $editingSpeaker) { speaker in
             NavigationStack {
                 Form {
