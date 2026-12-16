@@ -70,6 +70,7 @@ final class UIPolishTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testBundledNotoSansThaiFontsLoadAtRuntime() {
         for fontName in [
             "NotoSansThai-Regular",

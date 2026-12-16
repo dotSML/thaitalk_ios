@@ -42,7 +42,7 @@ final class KhuuAPIClientAndURLBuilderTests: XCTestCase {
     override func setUp() {
         super.setUp()
         serviceName = "ee.personal.khuu.tests.api.\(UUID().uuidString)"
-        keychain = KeychainStore(service: serviceName)
+        keychain = KeychainStore.inMemory(service: serviceName)
         try? keychain.saveString("https://proxy.example.com/khuu/", for: .serverBaseURL)
         try? keychain.saveString("  secret-bearer-token  ", for: .backendAPIToken)
 

@@ -1190,6 +1190,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
 
         let supplied = OSAllocatedUnfairLock(initialState: false)
+        let inputBox = AudioBufferTransferBox(inputBuffer)
         var convertError: NSError?
         let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
             let alreadySupplied = supplied.withLock { flag -> Bool in
@@ -1202,7 +1203,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 return nil
             }
             outStatus.pointee = .haveData
-            return inputBuffer
+            return inputBox.buffer
         }
 
         guard status != .error, convertError == nil, outputBuffer.frameLength > 0,
@@ -1898,6 +1899,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     return
                 }
                 let supplied = OSAllocatedUnfairLock(initialState: false)
+                let sourceBox = AudioBufferTransferBox(sourceBuffer)
                 var convertErr: NSError?
                 while true {
                     chunkBuf.frameLength = 0
@@ -1912,7 +1914,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                             return nil
                         }
                         outStatus.pointee = .haveData
-                        return sourceBuffer
+                        return sourceBox.buffer
                     }
                     if let convertErr {
                         throw convertErr

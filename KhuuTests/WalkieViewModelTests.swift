@@ -260,7 +260,7 @@ final class WalkieViewModelTests: XCTestCase {
     private func makeEnv() -> Env {
         let suiteName = "ee.personal.khuu.tests.walkie.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        let keychain = KeychainStore(service: suiteName)
+        let keychain = KeychainStore.inMemory(service: suiteName)
         let persistence = LocalPersistence(defaults: defaults)
         let api = FakeWalkieAPI()
         let ws = FakeWalkieWS()

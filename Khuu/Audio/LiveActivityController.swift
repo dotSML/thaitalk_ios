@@ -300,6 +300,7 @@ public final class LiveActivityController {
     private func startStateObserver(for activityId: String) {
         stateObserverTask?.cancel()
         stateObserverTask = Task { [weak self] in
+            guard let self else { return }
             await Self.observeActivityDismissal(id: activityId) {
                 Task { @MainActor [weak self] in
                     guard let self, self.activeActivityId == activityId else { return }
