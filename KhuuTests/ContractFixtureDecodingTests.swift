@@ -6,7 +6,7 @@ import XCTest
 /// bundled into `KhuuTests` resources, guaranteeing Swift DTOs & wire codecs never drift from the contract.
 final class ContractFixtureDecodingTests: XCTestCase {
     private func loadFixtureData(_ name: String) throws -> Data {
-        let bundle = Bundle(for: Self.self)
+        let bundle = Bundle(for: ContractFixtureDecodingTests.self)
         let base = (name as NSString).deletingPathExtension
         let ext = (name as NSString).pathExtension
         if let url = bundle.url(forResource: base, withExtension: ext, subdirectory: "v1") {
