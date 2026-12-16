@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Server URL, Keychain Bearer API token, iOS 26.2 audio route profile, and live provider status badges.
+/// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var vm: ConversationViewModel
@@ -18,6 +18,15 @@ public struct ServerConnectionSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    KhuuSheetHeader(
+                        icon: "lock.shield.fill",
+                        tint: KhuuTheme.deepTeal,
+                        title: "Khuu Access",
+                        subtitle: "Connect to your self-hosted Khuu translation server"
+                    )
+                }
+
                 if let caps = vm.capabilities {
                     Section("Connected Providers") {
                         HStack(spacing: 8) {
@@ -36,36 +45,36 @@ public struct ServerConnectionSheet: View {
                         .autocorrectionDisabled()
 
                     SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                        .textContentType(.password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         Task { await saveAndTestConnection() }
                     } label: {
                         HStack {
                             Spacer()
                             if isTesting {
-                                ProgressView().controlSize(.small)
-                                Text("Testing Connection…")
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text("Unlocking…")
                                     .fontWeight(.semibold)
                             } else {
-                                Label("Save & Test Connection", systemImage: "checkmark.shield.fill")
+                                Label("Unlock Khuu", systemImage: "checkmark.shield.fill")
                                     .fontWeight(.bold)
                             }
                             Spacer()
                         }
+                        .padding(.vertical, 4)
                     }
+                    .buttonStyle(.borderedProminent)
                     .tint(KhuuTheme.deepTeal)
                     .disabled(isTesting)
 
                     if let statusMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: statusSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                .foregroundStyle(statusSuccess ? KhuuTheme.emerald : KhuuTheme.dangerRed)
-                            Text(statusMessage)
-                                .font(.footnote.weight(.medium))
-                        }
+                        KhuuAlertBanner(
+                            tone: statusSuccess ? .success : .error,
+                            message: statusMessage
+                        )
                     }
                 }
 
@@ -98,14 +107,17 @@ public struct ServerConnectionSheet: View {
             .navigationTitle("Server & Audio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        saveFieldsOnly()
-                        dismiss()
+                if vm.capabilities != nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            saveFieldsOnly()
+                            dismiss()
+                        }
+                        .fontWeight(.semibold)
                     }
-                    .fontWeight(.semibold)
                 }
             }
+            .interactiveDismissDisabled(vm.capabilities == nil)
             .onAppear {
                 baseURLDraft = vm.api.currentBaseURLString()
                 tokenDraft = vm.api.currentAPIToken()
@@ -116,17 +128,17 @@ public struct ServerConnectionSheet: View {
     private func providerBadge(_ name: String, ready: Bool) -> some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(ready ? KhuuTheme.emerald : Color.secondary.opacity(0.4))
+                .fill(ready ? Tw.emerald600 : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
             Text(name)
                 .font(.caption.weight(.bold))
         }
-        .foregroundStyle(ready ? KhuuTheme.emerald : .secondary)
+        .foregroundStyle(ready ? Tw.emerald600 : .secondary)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .background(
-            (ready ? KhuuTheme.emerald : Color.secondary).opacity(0.12),
+            (ready ? Tw.emerald500 : Color.secondary).opacity(0.12),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
     }

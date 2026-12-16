@@ -16,12 +16,14 @@ public final class AppContainer {
     public let api: KhuuAPIClient
     public let audioRoute: AudioRouteController
     public let toastCenter: ToastCenter
+    public let networkMonitor: NetworkMonitor
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
     public var screenMode: AppScreenMode = .faceToFace
     public var showServerSetupSheet: Bool = false
     public var showLiveSettingsSheet: Bool = false
+    public var showDevSettingsSheet: Bool = false
 
     public init() {
         let keychain = KeychainStore()
@@ -39,6 +41,7 @@ public final class AppContainer {
         self.api = api
         self.audioRoute = audioRoute
         self.toastCenter = ToastCenter()
+        self.networkMonitor = NetworkMonitor()
         self.conversationVM = ConversationViewModel(
             api: api,
             ws: liveWS,
@@ -63,7 +66,7 @@ public final class AppContainer {
 
     public func onAppLaunch() async {
         await conversationVM.refreshCapabilities()
-        if api.currentAPIToken().isEmpty && conversationVM.capabilities == nil {
+        if conversationVM.authUnauthorized || (api.currentAPIToken().isEmpty && conversationVM.capabilities == nil) {
             showServerSetupSheet = true
         }
     }

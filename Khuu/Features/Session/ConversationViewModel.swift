@@ -78,6 +78,7 @@ public final class ConversationViewModel {
     public private(set) var gatheringSpeakers: [GatheringSpeakerProfile] = []
     public private(set) var diagnostics = LiveDiagnosticsState()
     public private(set) var activeHealthBanner: LiveHealthEvent? = nil
+    public private(set) var authUnauthorized: Bool = false
 
     public let api: KhuuAPIClient
     public let audioRoute: AudioRouteController
@@ -154,6 +155,7 @@ public final class ConversationViewModel {
         do {
             let caps = try await api.fetchLiveCapabilities()
             capabilities = caps
+            authUnauthorized = false
             errorMessage = nil
             // Keep selected model aligned with available providers
             if let current = caps.models.first(where: { $0.id == settings.liveModel }), !current.available {
@@ -161,6 +163,9 @@ public final class ConversationViewModel {
                 persistSettings()
             }
         } catch {
+            if case KhuuAPIError.unauthorized = error {
+                authUnauthorized = true
+            }
             // Do not spam errors before user configures token; keep capability nil
             if !api.currentAPIToken().isEmpty {
                 errorMessage = error.localizedDescription

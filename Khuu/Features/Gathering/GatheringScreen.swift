@@ -7,6 +7,7 @@ public struct GatheringScreen: View {
     public let onExitGathering: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
+    public let onOpenDevSettings: () -> Void
 
     @State private var editingSpeaker: GatheringSpeakerProfile? = nil
     @State private var draftSpeakerName: String = ""
@@ -18,12 +19,14 @@ public struct GatheringScreen: View {
         vm: ConversationViewModel,
         onExitGathering: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
-        onOpenServerSettings: @escaping () -> Void
+        onOpenServerSettings: @escaping () -> Void,
+        onOpenDevSettings: @escaping () -> Void = {}
     ) {
         self.vm = vm
         self.onExitGathering = onExitGathering
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
+        self.onOpenDevSettings = onOpenDevSettings
     }
 
     private var copy: PaneCopy {
@@ -35,7 +38,11 @@ public struct GatheringScreen: View {
             topHeader
 
             if vm.devSettings.enabled && vm.devSettings.showHud {
-                LiveDiagnosticsHudView(diagnostics: vm.diagnostics, audioRoute: vm.audioRoute)
+                LiveDiagnosticsHudView(
+                    diagnostics: vm.diagnostics,
+                    audioRoute: vm.audioRoute,
+                    onOpenDevSettings: onOpenDevSettings
+                )
                     .frame(maxWidth: 720)
                     .padding(.horizontal, 14)
                     .padding(.top, 8)

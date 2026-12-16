@@ -10,19 +10,22 @@ public struct FaceToFaceScreen: View {
     public let onOpenWalkie: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
+    public let onOpenDevSettings: () -> Void
 
     public init(
         vm: ConversationViewModel,
         walkieRoomPaired: Bool = false,
         onOpenWalkie: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
-        onOpenServerSettings: @escaping () -> Void
+        onOpenServerSettings: @escaping () -> Void,
+        onOpenDevSettings: @escaping () -> Void = {}
     ) {
         self.vm = vm
         self.walkieRoomPaired = walkieRoomPaired
         self.onOpenWalkie = onOpenWalkie
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
+        self.onOpenDevSettings = onOpenDevSettings
     }
 
     private var topLang: LanguageCode {
@@ -62,7 +65,11 @@ public struct FaceToFaceScreen: View {
             .background(KhuuTheme.canvasBackground(colorScheme))
 
             if vm.devSettings.enabled && vm.devSettings.showHud {
-                LiveDiagnosticsHudView(diagnostics: vm.diagnostics, audioRoute: vm.audioRoute)
+                LiveDiagnosticsHudView(
+                    diagnostics: vm.diagnostics,
+                    audioRoute: vm.audioRoute,
+                    onOpenDevSettings: onOpenDevSettings
+                )
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
             }
