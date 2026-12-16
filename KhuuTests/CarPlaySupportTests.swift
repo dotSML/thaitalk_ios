@@ -181,6 +181,7 @@ final class CarPlaySupportTests: XCTestCase {
     func testLiveActivityContentStatePayloadStaysWellUnder4KBLimit() throws {
         var settings = UserSettings()
         settings.showPhonetics = true
+        settings.defaultTone = .polite
         let veryLong = String(repeating: "กำลังขับรถไปสนามบินสุวรรณภูมิ ", count: 40)
         let turn = ConversationTurn(
             speaker: .th,
