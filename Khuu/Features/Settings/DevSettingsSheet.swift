@@ -41,6 +41,18 @@ public struct DevSettingsSheet: View {
                               isOn: $vm.devSettings.client.echoCancellation) {
                         vm.devSettings.client.echoCancellation = ClientDevConfig().echoCancellation
                     }
+                    toggleRow("VPIO Auto Gain Control (AGC)", isModified: vm.devSettings.client.voiceProcessingAGC != ClientDevConfig().voiceProcessingAGC,
+                              isOn: $vm.devSettings.client.voiceProcessingAGC) {
+                        vm.devSettings.client.voiceProcessingAGC = ClientDevConfig().voiceProcessingAGC
+                    }
+                    toggleRow("Neural SoundAnalysis VAD", isModified: vm.devSettings.client.neuralVadEnabled != ClientDevConfig().neuralVadEnabled,
+                              isOn: $vm.devSettings.client.neuralVadEnabled) {
+                        vm.devSettings.client.neuralVadEnabled = ClientDevConfig().neuralVadEnabled
+                    }
+                    toggleRow("Ambient Noise Auto-Detect", isModified: vm.devSettings.client.ambientSoundAnalysisEnabled != ClientDevConfig().ambientSoundAnalysisEnabled,
+                              isOn: $vm.devSettings.client.ambientSoundAnalysisEnabled) {
+                        vm.devSettings.client.ambientSoundAnalysisEnabled = ClientDevConfig().ambientSoundAnalysisEnabled
+                    }
                     pickerRow("Whisper Safe Mode", isModified: vm.devSettings.client.whisperSafeMode != ClientDevConfig().whisperSafeMode,
                               selection: $vm.devSettings.client.whisperSafeMode, options: [("auto", "Auto"), ("on", "On"), ("off", "Off")]) {
                         vm.devSettings.client.whisperSafeMode = ClientDevConfig().whisperSafeMode
@@ -262,6 +274,9 @@ public enum DevSettingCatalog {
         let defC = ClientDevConfig()
         var count = 0
         if client.echoCancellation != defC.echoCancellation { count += 1 }
+        if client.voiceProcessingAGC != defC.voiceProcessingAGC { count += 1 }
+        if client.neuralVadEnabled != defC.neuralVadEnabled { count += 1 }
+        if client.ambientSoundAnalysisEnabled != defC.ambientSoundAnalysisEnabled { count += 1 }
         if client.whisperSafeMode != defC.whisperSafeMode { count += 1 }
         if client.highPassCutoffHz != defC.highPassCutoffHz { count += 1 }
         if client.speechGateIdleRmsMin != defC.speechGateIdleRmsMin { count += 1 }

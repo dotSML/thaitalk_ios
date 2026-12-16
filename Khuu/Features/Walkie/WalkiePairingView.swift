@@ -4,6 +4,7 @@ import SwiftUI
 public struct WalkiePairingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var walkieVM: WalkieViewModel
+    public var nearbyDiscovery: NearbyWalkieDiscovery?
     public let partnerLanguage: PartnerLanguage
     public let defaultTone: ToneRegister
     public let onBack: () -> Void
@@ -14,11 +15,13 @@ public struct WalkiePairingView: View {
 
     public init(
         walkieVM: WalkieViewModel,
+        nearbyDiscovery: NearbyWalkieDiscovery? = nil,
         partnerLanguage: PartnerLanguage,
         defaultTone: ToneRegister,
         onBack: @escaping () -> Void
     ) {
         self.walkieVM = walkieVM
+        self.nearbyDiscovery = nearbyDiscovery
         self.partnerLanguage = partnerLanguage
         self.defaultTone = defaultTone
         self.onBack = onBack
@@ -35,6 +38,54 @@ public struct WalkiePairingView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     heroCard
+
+                    if let nearby = nearbyDiscovery, !nearby.discoveredRooms.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "wave.3.left")
+                                    .foregroundStyle(Tw.teal600)
+                                Text("NEARBY KHUUS")
+                                    .font(.caption2.weight(.bold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                            }
+                            ForEach(nearby.discoveredRooms) { item in
+                                Button {
+                                    roomCodeInput = item.roomCode
+                                    Task { await walkieVM.joinRoom(code: item.roomCode) }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "iphone.radiowaves.left.and.right")
+                                            .font(.title3.weight(.semibold))
+                                            .foregroundStyle(Tw.teal600)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.roomName.isEmpty ? "Room \(item.roomCode)" : item.roomName)
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                                            Text("Hosted by \(item.hostName) · Code \(item.roomCode)")
+                                                .font(.caption)
+                                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                                        }
+                                        Spacer()
+                                        Text("Join")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Tw.teal600, in: Capsule())
+                                    }
+                                    .padding(12)
+                                    .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(Tw.teal500.opacity(0.35), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(walkieVM.isLoading)
+                            }
+                        }
+                    }
 
                     if let savedCode = walkieVM.savedRoomCode {
                         Button {
@@ -64,6 +115,12 @@ public struct WalkiePairingView: View {
             }
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
+        .onAppear {
+            nearbyDiscovery?.startBrowsing()
+        }
+        .onDisappear {
+            nearbyDiscovery?.stopBrowsing()
+        }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheet(
                 title: copy.scanTitle,

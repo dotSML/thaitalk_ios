@@ -4,15 +4,18 @@ import SwiftUI
 public struct ServerConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var vm: ConversationViewModel
+    public var offlineService: OfflineTranslationService?
 
     @State private var baseURLDraft: String = ""
     @State private var tokenDraft: String = ""
     @State private var isTesting: Bool = false
+    @State private var isPreparingOffline: Bool = false
     @State private var statusMessage: String? = nil
     @State private var statusSuccess: Bool = false
 
-    public init(vm: ConversationViewModel) {
+    public init(vm: ConversationViewModel, offlineService: OfflineTranslationService? = nil) {
         self.vm = vm
+        self.offlineService = offlineService
     }
 
     public var body: some View {
@@ -88,8 +91,52 @@ public struct ServerConnectionSheet: View {
                         }
                     }
 
+                    if vm.audioRoute.activeProfile == .dualRouteWhisper {
+                        Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
+                            ForEach(DualRouteOutputPolicy.allCases) { policy in
+                                Text(policy.displayName).tag(policy)
+                            }
+                        }
+                        .onChange(of: vm.settings.dualRouteOutputPolicy) { _, _ in
+                            vm.persistSettings()
+                        }
+
+                        if vm.settings.dualRouteOutputPolicy == .splitByLanguage {
+                            Picker("AirPods Wearer", selection: $vm.settings.dualRouteWearer) {
+                                Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
+                                Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: vm.settings.dualRouteWearer) { _, _ in
+                                vm.persistSettings()
+                            }
+                        }
+
+                        LabeledContent(
+                            "DualRoute Split",
+                            value: vm.audioRoute.dualRouteTopology.supportsIndependentSplit
+                                ? "Active (Speaker + Earbuds)"
+                                : "Waiting for earbuds"
+                        )
+                    }
+
+                    HStack {
+                        Text("Output Route Picker")
+                        Spacer()
+                        SystemAudioRoutePickerButton()
+                            .frame(width: 34, height: 34)
+                    }
+
+                    MicModePickerButton(
+                        modeLabel: vm.audioRoute.microphoneModeLabel,
+                        isVoiceIsolation: vm.audioRoute.activeMicrophoneMode == .voiceIsolation
+                    ) {
+                        vm.audioRoute.presentSystemMicrophoneModes()
+                    }
+
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
                     LabeledContent("Output", value: vm.audioRoute.currentOutputPortSummary)
+                    LabeledContent("Sample Rate", value: "\(vm.audioRoute.actualInputSampleRateHz / 1000) kHz")
                     LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
 
                     if let notice = vm.audioRoute.fallbackNotice {
@@ -101,6 +148,45 @@ public struct ServerConnectionSheet: View {
                         Text(routeErr)
                             .font(.caption)
                             .foregroundStyle(KhuuTheme.dangerRed)
+                    }
+                }
+
+                if let offlineService {
+                    Section("Offline Fallback (EN ↔ TH On-Device)") {
+                        LabeledContent("Apple Translation Pack") {
+                            switch offlineService.packStatus {
+                            case .installed:
+                                Text("Installed").foregroundStyle(Tw.emerald600).fontWeight(.semibold)
+                            case .downloadable:
+                                Text("Available to download").foregroundStyle(Tw.amber600)
+                            case .unsupported:
+                                Text("Unavailable on device").foregroundStyle(.secondary)
+                            case .unknown:
+                                Text("Checking…").foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if offlineService.packStatus != .installed && offlineService.packStatus != .unsupported {
+                            Button {
+                                isPreparingOffline = true
+                                Task {
+                                    _ = await offlineService.prepareOfflineLanguagePack()
+                                    isPreparingOffline = false
+                                }
+                            } label: {
+                                HStack {
+                                    Label(
+                                        isPreparingOffline ? "Preparing Offline Pack…" : "Download EN ↔ TH Offline Pack",
+                                        systemImage: "arrow.down.circle"
+                                    )
+                                    if isPreparingOffline {
+                                        Spacer()
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(isPreparingOffline)
+                        }
                     }
                 }
             }

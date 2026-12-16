@@ -1,5 +1,4 @@
 import Foundation
-import Network
 import os
 
 public struct LiveSessionStartOptions: Sendable {
@@ -87,6 +86,7 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         var activeGeneration: UInt64 = 0
         var lastOptions: LiveSessionStartOptions?
         var reconnectAttempt: Int = 0
+        var reconnectSleepTask: Task<Void, Never>?
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
@@ -96,8 +96,6 @@ public final class LiveWebSocketClient: @unchecked Sendable {
     private let keychain: KeychainStore
     private let session: URLSession
     private let lock = OSAllocatedUnfairLock(initialState: State())
-    private let pathMonitor = NWPathMonitor()
-    private let monitorQueue = DispatchQueue(label: "ee.personal.khuu.ws-net-monitor")
     private let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveWebSocketClient")
 
     public var onFrame: (@Sendable (ServerLiveFrame) -> Void)? {
@@ -125,11 +123,9 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
         self.session = URLSession(configuration: config)
-        pathMonitor.start(queue: monitorQueue)
     }
 
     deinit {
-        pathMonitor.cancel()
         disconnect()
     }
 
@@ -141,6 +137,8 @@ public final class LiveWebSocketClient: @unchecked Sendable {
             state.reconnectAttempt = 0
             state.receiveLoopTask?.cancel()
             state.pingLoopTask?.cancel()
+            state.reconnectSleepTask?.cancel()
+            state.reconnectSleepTask = nil
             state.task?.cancel(with: .normalClosure, reason: nil)
             state.task = nil
             return state.activeGeneration
@@ -149,21 +147,44 @@ public final class LiveWebSocketClient: @unchecked Sendable {
     }
 
     public func disconnect() {
-        let (task, recv, ping) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (task, recv, ping, sleepTask) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = true
             state.lastOptions = nil
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
+            let s = state.reconnectSleepTask
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
-            return (t, r, p)
+            state.reconnectSleepTask = nil
+            return (t, r, p, s)
         }
+        sleepTask?.cancel()
         recv?.cancel()
         ping?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
+    }
+
+    /// Cancels exponential backoff and reconnects immediately when NetworkMonitor sees connectivity return.
+    public func reconnectNowIfWaiting() {
+        let retryInfo: (LiveSessionStartOptions, UInt64, Task<Void, Never>?)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed,
+                  state.task == nil,
+                  let opts = state.lastOptions,
+                  opts.turnMode == "auto" else {
+                return nil
+            }
+            let sleepTask = state.reconnectSleepTask
+            state.reconnectSleepTask = nil
+            state.reconnectAttempt = 0
+            state.activeGeneration &+= 1
+            return (opts, state.activeGeneration, sleepTask)
+        }
+        guard let (opts, gen, sleepTask) = retryInfo else { return }
+        sleepTask?.cancel()
+        openSocket(options: opts, generation: gen)
     }
 
     public func send(_ frame: ClientLiveFrame) {
@@ -364,10 +385,21 @@ public final class LiveWebSocketClient: @unchecked Sendable {
 
         decision.onReconnecting?(decision.attempt)
         let backoffSeconds = min(12.0, pow(1.6, Double(decision.attempt)))
-        try? await Task.sleep(for: .seconds(backoffSeconds))
+        let sleepTask = Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(backoffSeconds))
+        }
+        lock.withLock { state in
+            if state.activeGeneration == generation {
+                state.reconnectSleepTask = sleepTask
+            }
+        }
+        await sleepTask.value
 
-        let stillValid = lock.withLock { state in
-            state.activeGeneration == generation && !state.isExplicitlyClosed
+        let stillValid = lock.withLock { state -> Bool in
+            if state.activeGeneration == generation {
+                state.reconnectSleepTask = nil
+            }
+            return state.activeGeneration == generation && !state.isExplicitlyClosed
         }
         if stillValid {
             openSocket(options: opts, generation: generation)

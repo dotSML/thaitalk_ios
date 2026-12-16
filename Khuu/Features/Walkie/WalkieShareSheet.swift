@@ -6,6 +6,7 @@ import UIKit
 public struct WalkieShareSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var walkieVM: WalkieViewModel
+    public var nearbyDiscovery: NearbyWalkieDiscovery?
 
     @State private var roomNameDraft: String = ""
     @State private var copiedCode: Bool = false
@@ -13,8 +14,9 @@ public struct WalkieShareSheet: View {
     @State private var showForgetConfirm: Bool = false
     @State private var isSavingName: Bool = false
 
-    public init(walkieVM: WalkieViewModel) {
+    public init(walkieVM: WalkieViewModel, nearbyDiscovery: NearbyWalkieDiscovery? = nil) {
         self.walkieVM = walkieVM
+        self.nearbyDiscovery = nearbyDiscovery
     }
 
     private var copy: WalkieCopy {
@@ -51,6 +53,15 @@ public struct WalkieShareSheet: View {
                             Text(room.roomCode)
                                 .font(.title2.monospaced().bold())
                                 .tracking(4)
+
+                            if nearbyDiscovery?.isAdvertising == true {
+                                Label("Broadcasting to nearby iPhones", systemImage: "wave.3.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Tw.teal600)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Tw.teal500.opacity(0.12), in: Capsule())
+                            }
 
                             Text(copy.scanOnceHint)
                                 .font(.caption)
@@ -163,6 +174,16 @@ public struct WalkieShareSheet: View {
             }
             .onAppear {
                 roomNameDraft = walkieVM.room?.name ?? ""
+                if let room = walkieVM.room {
+                    nearbyDiscovery?.startAdvertising(
+                        roomCode: room.roomCode,
+                        roomName: room.name,
+                        hostName: walkieVM.myName
+                    )
+                }
+            }
+            .onDisappear {
+                nearbyDiscovery?.stopAdvertising()
             }
         }
     }

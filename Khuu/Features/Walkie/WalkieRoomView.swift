@@ -6,6 +6,7 @@ import UserNotifications
 public struct WalkieRoomView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var walkieVM: WalkieViewModel
+    public var nearbyDiscovery: NearbyWalkieDiscovery?
     public let speakerMemory: SpeakerMemory
     public let showPhonetics: Bool
     public let onBack: () -> Void
@@ -18,11 +19,13 @@ public struct WalkieRoomView: View {
 
     public init(
         walkieVM: WalkieViewModel,
+        nearbyDiscovery: NearbyWalkieDiscovery? = nil,
         speakerMemory: SpeakerMemory,
         showPhonetics: Bool,
         onBack: @escaping () -> Void
     ) {
         self.walkieVM = walkieVM
+        self.nearbyDiscovery = nearbyDiscovery
         self.speakerMemory = speakerMemory
         self.showPhonetics = showPhonetics
         self.onBack = onBack
@@ -70,7 +73,7 @@ public struct WalkieRoomView: View {
             notifStatus = settings.authorizationStatus
         }
         .sheet(isPresented: $showShareSheet) {
-            WalkieShareSheet(walkieVM: walkieVM)
+            WalkieShareSheet(walkieVM: walkieVM, nearbyDiscovery: nearbyDiscovery)
         }
         .sheet(item: $editingMessage) { msg in
             NavigationStack {

@@ -86,6 +86,11 @@ public final class ConversationViewModel {
     private let ws: LiveWebSocketClient
     private let audioEngine: LiveAudioEngine
     private let persistence: LocalPersistence
+    private let haptics: HapticsController?
+    private let nowPlaying: NowPlayingSessionController?
+    private let networkMonitor: NetworkMonitor?
+    private let offlineService: OfflineTranslationService?
+    private let toastCenter: ToastCenter?
     private let turnBuffer = LiveTurnBuffer()
     private let handshakeBuffer = ManualHandshakeBuffer()
 
@@ -97,6 +102,8 @@ public final class ConversationViewModel {
     private var stalePruneTask: Task<Void, Never>?
     private var runtimeEchoLeak = false
     private var lastFrameSpeechAtMs: Double = 0
+    private var lastMutedToastAtMs: Double = 0
+    private var wasGateOpenLastFrame = false
 
     public init(
         api: KhuuAPIClient,
@@ -104,7 +111,12 @@ public final class ConversationViewModel {
         audioEngine: LiveAudioEngine,
         audioRoute: AudioRouteController,
         persistence: LocalPersistence,
-        keychain: KeychainStore
+        keychain: KeychainStore,
+        haptics: HapticsController? = nil,
+        nowPlaying: NowPlayingSessionController? = nil,
+        networkMonitor: NetworkMonitor? = nil,
+        offlineService: OfflineTranslationService? = nil,
+        toastCenter: ToastCenter? = nil
     ) {
         self.api = api
         self.ws = ws
@@ -112,6 +124,11 @@ public final class ConversationViewModel {
         self.audioRoute = audioRoute
         self.persistence = persistence
         self.keychain = keychain
+        self.haptics = haptics
+        self.nowPlaying = nowPlaying
+        self.networkMonitor = networkMonitor
+        self.offlineService = offlineService
+        self.toastCenter = toastCenter
 
         self.settings = persistence.loadSettings()
         self.speakerMemory = persistence.loadSpeakerMemory()
@@ -124,6 +141,9 @@ public final class ConversationViewModel {
            let savedProfile = KhuuAudioProfile(rawValue: rawProfile) {
             audioRoute.apply(profile: savedProfile)
         }
+
+        haptics?.isEnabled = settings.hapticsEnabled
+        nowPlaying?.isEnabled = settings.nowPlayingEnabled
 
         wireCallbacks()
     }
@@ -177,6 +197,11 @@ public final class ConversationViewModel {
 
     public func persistSettings() {
         persistence.saveSettings(settings)
+        haptics?.isEnabled = settings.hapticsEnabled
+        nowPlaying?.isEnabled = settings.nowPlayingEnabled
+        if !settings.nowPlayingEnabled {
+            nowPlaying?.deactivate()
+        }
         syncAudioConfig()
         if isAutoLiveActive {
             ws.send(.toneUpdate(settings.defaultTone))
@@ -304,15 +329,35 @@ public final class ConversationViewModel {
 
     public func toggleMute() {
         guard isAutoLiveActive else { return }
-        isMicMuted.toggle()
-        audioEngine.setMuted(isMicMuted)
-        if isMicMuted {
+        setMicMuted(!isMicMuted)
+    }
+
+    public func setMicMuted(_ muted: Bool) {
+        guard isAutoLiveActive else { return }
+        guard isMicMuted != muted else { return }
+        isMicMuted = muted
+        audioEngine.setMuted(muted)
+        audioRoute.setHardwareInputMuted(muted)
+        haptics?.play(muted ? .micMuted : .micUnmuted)
+        if muted {
             liveState = .muted
             audioLevel = 0
             isVoiceDetected = false
         } else {
             liveState = .listening
         }
+        updateNowPlayingFromState()
+    }
+
+    public func handleNetworkBecameOnline() {
+        if isAutoLiveActive {
+            ws.reconnectNowIfWaiting()
+        }
+    }
+
+    public func replayLastIncomingTurn() {
+        guard let last = turns.last else { return }
+        Task { await replayTurn(last, slow: false) }
     }
 
     public func startAutoLive() async {
@@ -322,15 +367,18 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
         runtimeEchoLeak = false
         isMicMuted = false
+        wasGateOpenLastFrame = false
         liveMode = "auto"
         liveState = .connecting
         activeManualSpeaker = nil
         handshakeBuffer.reset(mode: "auto")
-        audioRoute.apply(profile: audioRoute.activeProfile)
+        audioRoute.apply(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+        audioRoute.setHardwareInputMuted(false)
         syncAudioConfig()
 
         let options = buildSessionStartOptions(direction: .auto, turnMode: "auto")
@@ -339,6 +387,7 @@ public final class ConversationViewModel {
         audioEngine.startCapture(clearManualBuffer: true)
         setIdleTimerDisabled(true)
         startStalePruneLoop()
+        activateNowPlaying()
     }
 
     public func startManualTurn(for speaker: LanguageCode) async {
@@ -352,6 +401,7 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
         audioEngine.flushLivePlayback()
@@ -363,9 +413,19 @@ public final class ConversationViewModel {
         liveState = .speaking
         recordingElapsedSeconds = 0
         isMicMuted = false
+        wasGateOpenLastFrame = false
         handshakeBuffer.reset(mode: "manual")
-        audioRoute.apply(profile: audioRoute.activeProfile)
+        audioRoute.apply(profile: audioRoute.activeProfile, intent: .handheldDirectional)
         syncAudioConfig()
+
+        if networkMonitor?.isOnline == false && settings.offlineFallbackEnabled {
+            audioEngine.setMuted(false)
+            audioEngine.startCapture(clearManualBuffer: true)
+            setIdleTimerDisabled(true)
+            startRecordingTimer()
+            haptics?.play(.walkiePTTDown)
+            return
+        }
 
         let direction: LiveDirection
         switch (speaker, settings.partnerLanguage) {
@@ -381,6 +441,7 @@ public final class ConversationViewModel {
         audioEngine.startCapture(clearManualBuffer: true)
         setIdleTimerDisabled(true)
         startRecordingTimer()
+        haptics?.play(.walkiePTTDown)
     }
 
     public func finishManualTurn() {
@@ -391,8 +452,18 @@ public final class ConversationViewModel {
         audioLevel = 0
         isVoiceDetected = false
         audioEngine.stopCapture()
+        haptics?.play(.walkiePTTUp)
 
         let capturedWav = audioEngine.exportManualCaptureWavBase64()
+        if networkMonitor?.isOnline == false && settings.offlineFallbackEnabled {
+            ws.disconnect()
+            activeManualFallbackTask?.cancel()
+            activeManualFallbackTask = Task { [weak self] in
+                await self?.runOfflineVoiceTurnFallback(speaker: speaker, wavBase64: capturedWav)
+            }
+            return
+        }
+
         if !handshakeBuffer.isReady() {
             // Short utterance finished before WS handshake completed — run REST voice-turn immediately
             ws.disconnect()
@@ -403,14 +474,18 @@ public final class ConversationViewModel {
             return
         }
 
+        // Manual mode sends only `activityEnd` (matching web `useLiveVoiceSession`); sending
+        // `audioStreamEnd` immediately after would trigger a duplicate finalize on the bridge.
         ws.send(.activityEnd)
-        ws.send(.audioStreamEnd)
 
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: .seconds(12))
             guard !Task.isCancelled, let self else { return }
-            if self.liveMode == "manual" && self.liveState == .translating {
+            let hasStreamedOutput =
+                self.isPlayingLiveAudio ||
+                self.turnBuffer.getActiveTurns().contains { !$0.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if self.liveMode == "manual" && self.liveState == .translating && !hasStreamedOutput {
                 await self.runManualVoiceTurnFallback(speaker: speaker, wavBase64: capturedWav)
             }
         }
@@ -424,10 +499,13 @@ public final class ConversationViewModel {
     public func interruptLivePlayback() {
         audioEngine.flushLivePlayback()
         audioEngine.stopReplay()
+        offlineService?.stopSpeaking()
         replayingTurnId = nil
+        haptics?.play(.bargeInInterrupt)
         if isAutoLiveActive {
             ws.send(.cancelPlayback(turnId: nil))
             liveState = isMicMuted ? .muted : .listening
+            updateNowPlayingFromState()
         }
     }
 
@@ -436,7 +514,7 @@ public final class ConversationViewModel {
         ws.send(.activityEnd)
     }
 
-    public func stopLiveSession() {
+    public func stopLiveSession(flushPlayback: Bool = true) {
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = nil
         recordingTimerTask?.cancel()
@@ -447,7 +525,12 @@ public final class ConversationViewModel {
         handshakeBuffer.reset(mode: nil)
         ws.disconnect()
         audioEngine.stopCapture()
-        audioEngine.flushLivePlayback()
+        if flushPlayback {
+            audioEngine.flushLivePlayback()
+            isPlayingLiveAudio = false
+        }
+        audioRoute.setHardwareInputMuted(false)
+        nowPlaying?.deactivate()
         turnBuffer.clear()
         activeTurns = []
         liveMode = nil
@@ -455,9 +538,9 @@ public final class ConversationViewModel {
         recordingElapsedSeconds = 0
         liveState = .idle
         isMicMuted = false
-        isPlayingLiveAudio = false
         audioLevel = 0
         isVoiceDetected = false
+        wasGateOpenLastFrame = false
         setIdleTimerDisabled(false)
     }
 
@@ -491,6 +574,34 @@ public final class ConversationViewModel {
         isSendingText = true
         errorMessage = nil
         defer { isSendingText = false }
+
+        if networkMonitor?.isOnline == false,
+           settings.offlineFallbackEnabled,
+           let offlineService,
+           OfflineTranslationService.supportsPair(source: speaker, target: target) {
+            do {
+                let translated = try await offlineService.translateText(trimmed, sourceLang: speaker, targetLang: target)
+                let turn = ConversationTurn(
+                    speaker: speaker,
+                    sourceLang: speaker,
+                    targetLang: target,
+                    originalText: trimmed,
+                    translatedText: translated,
+                    phonetic: "",
+                    alternatives: [],
+                    tone: settings.defaultTone
+                )
+                appendTurn(turn)
+                haptics?.play(.translationReceived)
+                toastCenter?.show(.init(id: "offline-tx", message: "Translated offline (EN↔TH on-device)", tone: .info, placement: .top))
+                if settings.autoPlayAudio && !translated.isEmpty {
+                    await replayTurn(turn, slow: false)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
 
         do {
             let gender = speaker == .th ? settings.thSpeakerGender : settings.enSpeakerGender
@@ -576,12 +687,30 @@ public final class ConversationViewModel {
         let text = turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
-        let cacheKey = "\(turn.targetLang.rawValue)|\(turn.tone.rawValue)|\(slow ? "slow" : "norm")|\(text)"
+        let normKey = "\(turn.targetLang.rawValue)|\(turn.tone.rawValue)|norm|\(text)"
+        let slowKey = "\(turn.targetLang.rawValue)|\(turn.tone.rawValue)|slow|\(text)"
         replayingTurnId = turn.id
         replayingSlow = slow
 
-        if let cached = ttsCache[cacheKey] {
-            playReplayData(cached, turnId: turn.id)
+        let bus = resolveDualRouteBus(for: turn.targetLang)
+
+        if let cachedNorm = ttsCache[normKey] {
+            playReplayData(cachedNorm, turnId: turn.id, playbackRate: slow ? 0.72 : 1.0, bus: bus)
+            return
+        }
+        if slow, let cachedSlow = ttsCache[slowKey] {
+            playReplayData(cachedSlow, turnId: turn.id, playbackRate: 1.0, bus: bus)
+            return
+        }
+
+        if networkMonitor?.isOnline == false, settings.offlineFallbackEnabled, let offlineService {
+            offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
+                Task { @MainActor [weak self] in
+                    if self?.replayingTurnId == turn.id {
+                        self?.replayingTurnId = nil
+                    }
+                }
+            }
             return
         }
 
@@ -593,12 +722,22 @@ public final class ConversationViewModel {
                     targetLang: turn.targetLang,
                     tone: turn.tone,
                     voiceGender: voiceGender,
-                    slow: slow
+                    slow: false
                 )
             )
-            storeTtsCache(key: cacheKey, data: wav)
-            playReplayData(wav, turnId: turn.id)
+            storeTtsCache(key: normKey, data: wav)
+            playReplayData(wav, turnId: turn.id, playbackRate: slow ? 0.72 : 1.0, bus: bus)
         } catch {
+            if settings.offlineFallbackEnabled, let offlineService {
+                offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        if self?.replayingTurnId == turn.id {
+                            self?.replayingTurnId = nil
+                        }
+                    }
+                }
+                return
+            }
             replayingTurnId = nil
             errorMessage = error.localizedDescription
         }
@@ -612,7 +751,7 @@ public final class ConversationViewModel {
         replayingTurnId = tokenId
 
         if let cached = ttsCache[cacheKey] {
-            playReplayData(cached, turnId: tokenId)
+            playReplayData(cached, turnId: tokenId, bus: resolveDualRouteBus(for: targetLang))
             return
         }
         do {
@@ -627,7 +766,7 @@ public final class ConversationViewModel {
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
-            playReplayData(wav, turnId: tokenId)
+            playReplayData(wav, turnId: tokenId, bus: resolveDualRouteBus(for: targetLang))
         } catch {
             replayingTurnId = nil
             errorMessage = error.localizedDescription
@@ -636,7 +775,64 @@ public final class ConversationViewModel {
 
     public func stopReplay() {
         audioEngine.stopReplay()
+        offlineService?.stopSpeaking()
         replayingTurnId = nil
+    }
+
+    public func bindAudioEngineCallbacks() {
+        audioEngine.onCaptureFrame = { [weak self] event in
+            self?.handleCaptureFrameFromAudioThread(event)
+        }
+        audioEngine.onPlaybackStateChanged = { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPlayingLiveAudio = event.isPlaying
+                if self.isAutoLiveActive || self.liveMode == "manual" {
+                    let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
+                    if shouldNotifyServer {
+                        self.ws.send(
+                            .playbackState(
+                                state: event.isSpeakerAudible ? "started" : "ended",
+                                turnId: nil,
+                                remainingMs: event.remainingMs,
+                                hardwareTailMs: event.hardwareTailMs,
+                                startsInMs: nil
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        audioEngine.onEngineError = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.errorMessage = msg
+            }
+        }
+        audioEngine.onMutedSpeechDetected = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAutoLiveActive, self.isMicMuted else { return }
+                let nowMs = Date().timeIntervalSince1970 * 1000
+                guard nowMs - self.lastMutedToastAtMs > 6_000 else { return }
+                self.lastMutedToastAtMs = nowMs
+                self.toastCenter?.show(
+                    .init(
+                        id: "muted-speech",
+                        message: "Microphone is muted — tap mic or pinch AirPods to speak.",
+                        tone: .warning,
+                        placement: .top
+                    )
+                )
+            }
+        }
+        audioEngine.onAmbientNoisyChanged = { [weak self] isNoisy in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.diagnostics.isAmbientNoisy = isNoisy
+                if self.isAutoLiveActive {
+                    self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
+                }
+            }
+        }
     }
 
     // MARK: - Internal Wiring & Event Handlers
@@ -657,6 +853,8 @@ public final class ConversationViewModel {
                 guard let self else { return }
                 self.liveState = .reconnecting
                 self.diagnostics.reconnectAttempts = attempt
+                self.haptics?.play(.connectionWarning)
+                self.updateNowPlayingFromState()
             }
         }
         ws.onDisconnected = { [weak self] reason in
@@ -665,34 +863,13 @@ public final class ConversationViewModel {
             }
         }
 
-        audioEngine.onCaptureFrame = { [weak self] event in
-            self?.handleCaptureFrameFromAudioThread(event)
-        }
-        audioEngine.onPlaybackStateChanged = { [weak self] event in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isPlayingLiveAudio = event.isPlaying
-                if self.isAutoLiveActive || self.liveMode == "manual" {
-                    self.ws.send(
-                        .playbackState(
-                            state: event.isPlaying ? "started" : "ended",
-                            turnId: nil,
-                            remainingMs: event.remainingMs,
-                            hardwareTailMs: event.hardwareTailMs,
-                            startsInMs: nil
-                        )
-                    )
-                }
-            }
-        }
-        audioEngine.onEngineError = { [weak self] msg in
-            Task { @MainActor [weak self] in
-                self?.errorMessage = msg
-            }
-        }
+        bindAudioEngineCallbacks()
 
         audioRoute.onRouteDidChange = { [weak self] in
             self?.syncAudioConfig()
+        }
+        audioRoute.onHardwareMuteChanged = { [weak self] muted in
+            self?.setMicMuted(muted)
         }
         audioRoute.onInterruptionChanged = { [weak self] began, shouldResume in
             guard let self else { return }
@@ -701,7 +878,23 @@ public final class ConversationViewModel {
                 self.audioEngine.flushLivePlayback()
             } else if shouldResume && self.isAutoLiveActive {
                 self.audioEngine.startCapture(clearManualBuffer: false)
+                self.haptics?.restartEngineIfNeeded()
             }
+        }
+
+        nowPlaying?.onToggleMute = { [weak self] in
+            self?.toggleMute()
+        }
+        nowPlaying?.onInterruptOrCommit = { [weak self] in
+            guard let self else { return }
+            if self.isPlayingLiveAudio {
+                self.interruptLivePlayback()
+            } else {
+                self.commitLiveTurn()
+            }
+        }
+        nowPlaying?.onReplayLast = { [weak self] in
+            self?.replayLastIncomingTurn()
         }
     }
 
@@ -719,6 +912,17 @@ public final class ConversationViewModel {
             self.diagnostics.gateOpen = event.gateOpen
             self.diagnostics.shieldReason = event.shielded ? event.shieldReason.rawValue : "open"
             self.diagnostics.sampleRateHz = event.sampleRate
+            self.diagnostics.clippingRatio = event.clippingRatio
+            self.diagnostics.micLowWarning = event.gateOpen && event.frameRms < 0.0025
+            self.diagnostics.speechConfidence = event.speechConfidence
+            self.diagnostics.rejectedNoiseConfidence = event.rejectedNoiseConfidence
+            self.diagnostics.isAmbientNoisy = event.isAmbientNoisy
+
+            if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted {
+                self.haptics?.play(.speechGateOpened)
+            }
+            self.wasGateOpenLastFrame = event.gateOpen
+
             if event.gateOpen {
                 self.lastFrameSpeechAtMs = Date().timeIntervalSince1970 * 1000
                 if self.liveMode == "auto" && !self.isMicMuted {
@@ -756,10 +960,20 @@ public final class ConversationViewModel {
 
         case .inputTranscript(
             let text, let turnId, let sourceLang, let targetLang, let provisional,
-            let avgConf, let spans, let wpm, let echoFiltered,
+            let avgConf, let spans, let wpm, _,
             let spkId, let spkLabel, let spkColor, let spkVoice
         ):
-            if echoFiltered { return }
+            // Note: `echoFiltered == true` means the server ALREADY ran echo filtering on this
+            // transcript (so the client must accept it rather than dropping it).
+            let hasInputMeta =
+                avgConf != nil ||
+                spans != nil ||
+                wpm != nil ||
+                spkId != nil ||
+                spkLabel != nil ||
+                spkColor != nil ||
+                spkVoice != nil
+            if text.isEmpty && !provisional && !hasInputMeta { return }
             if provisional {
                 turnBuffer.setProvisionalInput(
                     turnId: turnId,
@@ -767,7 +981,7 @@ public final class ConversationViewModel {
                     sourceLang: sourceLang,
                     targetLang: targetLang
                 )
-            } else {
+            } else if !text.isEmpty {
                 turnBuffer.appendInput(
                     text: text,
                     turnId: turnId,
@@ -775,22 +989,28 @@ public final class ConversationViewModel {
                     targetLang: targetLang
                 )
             }
-            turnBuffer.setInputMetadata(
-                turnId: turnId,
-                meta: LiveTurnInputMetadata(
-                    avgConfidence: avgConf,
-                    uncertainSpans: spans,
-                    speakingRateWpm: wpm,
-                    speakerId: spkId,
-                    speakerLabel: spkLabel,
-                    speakerColorIndex: spkColor,
-                    speakerVoiceStatus: spkVoice
+            if hasInputMeta {
+                turnBuffer.setInputMetadata(
+                    turnId: turnId,
+                    meta: LiveTurnInputMetadata(
+                        avgConfidence: avgConf,
+                        uncertainSpans: spans,
+                        speakingRateWpm: wpm,
+                        speakerId: spkId,
+                        speakerLabel: spkLabel,
+                        speakerColorIndex: spkColor,
+                        speakerVoiceStatus: spkVoice
+                    )
                 )
-            )
+            }
             if let wpm { diagnostics.speakingRateWpm = wpm }
             activeTurns = turnBuffer.getActiveTurns()
 
         case .outputTranscript(let text, let turnId, let sourceLang, let targetLang):
+            if liveMode == "manual" {
+                activeManualFallbackTask?.cancel()
+                activeManualFallbackTask = nil
+            }
             audioEngine.setModelResponding(true)
             turnBuffer.appendOutput(
                 text: text,
@@ -803,20 +1023,23 @@ public final class ConversationViewModel {
                 liveState = .translating
             }
 
-        case .audio(let base64Pcm24k, _, _):
+        case .audio(let base64Pcm24k, let turnId, let targetLang):
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty {
                 audioEngine.setModelResponding(true)
-                audioEngine.enqueueLivePCM24k(base64: base64Pcm24k)
+                let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
+                let bus = resolveDualRouteBus(for: resolvedTarget)
+                audioEngine.enqueueLivePCM24k(base64: base64Pcm24k, turnId: turnId, bus: bus)
             }
 
         case .turnProgress(let turnId):
             turnBuffer.touchTurn(turnId)
 
         case .turnComplete(
-            let empty, let turnId, let sourceLang, let targetLang, let echoFiltered,
+            let empty, let turnId, let sourceLang, let targetLang, _,
             let avgConf, let spans, _, let spkId, let spkLabel, let spkColor, let spkVoice, let telemetry
         ):
             audioEngine.notifyTurnCompleted()
+            let capturedPcm = audioEngine.takeCapturedTurnPCM24k(turnId: turnId)
             if let telemetry { diagnostics.latestTurnTelemetry = telemetry }
 
             let completed = turnBuffer.completeTurnOrDrain(
@@ -825,12 +1048,20 @@ public final class ConversationViewModel {
             )
             activeTurns = turnBuffer.getActiveTurns()
 
-            if !empty && !echoFiltered {
+            if !empty {
                 let cleanIn = completed.input.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanOut = completed.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanIn.isEmpty || !cleanOut.isEmpty {
-                    let src = sourceLang ?? completed.sourceLang ?? activeManualSpeaker ?? partnerLangCode
-                    let tgt = targetLang ?? completed.targetLang ?? targetLanguage(for: src)
+                    let resolvedLangs = LiveTurnLanguageResolver.resolveLanguages(
+                        input: cleanIn,
+                        output: cleanOut,
+                        hintSource: sourceLang ?? completed.sourceLang,
+                        hintTarget: targetLang ?? completed.targetLang,
+                        partner: partnerLangCode,
+                        speaker: liveMode == "manual" ? activeManualSpeaker : nil
+                    )
+                    let src = resolvedLangs.source
+                    let tgt = resolvedLangs.target
                     let newTurn = ConversationTurn(
                         speaker: src,
                         sourceLang: src,
@@ -850,6 +1081,13 @@ public final class ConversationViewModel {
                     )
                     appendTurn(newTurn)
                     enqueueBackgroundPhoneticEnrich(for: newTurn)
+                    if let capturedPcm, !capturedPcm.isEmpty, !cleanOut.isEmpty {
+                        let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: capturedPcm, sampleRate: 24_000)
+                        let normKey = "\(tgt.rawValue)|\(settings.defaultTone.rawValue)|norm|\(cleanOut)"
+                        storeTtsCache(key: normKey, data: wav)
+                    }
+                    haptics?.play(.translationReceived)
+                    updateNowPlayingFromState()
                 }
             }
 
@@ -861,7 +1099,8 @@ public final class ConversationViewModel {
                    let wav = audioEngine.exportManualCaptureWavBase64() {
                     Task { await runManualVoiceTurnFallback(speaker: speaker, wavBase64: wav) }
                 } else {
-                    stopLiveSession()
+                    // Keep the translated TTS audio playing to completion after the turn commits.
+                    stopLiveSession(flushPlayback: false)
                 }
             } else if liveMode == "auto" {
                 liveState = isMicMuted ? .muted : .listening
@@ -1026,8 +1265,51 @@ public final class ConversationViewModel {
         }
     }
 
+    private func runOfflineVoiceTurnFallback(speaker: LanguageCode, wavBase64: String?) async {
+        defer { stopLiveSession() }
+        guard let wavBase64, !wavBase64.isEmpty, let wavData = Data(base64Encoded: wavBase64),
+              let offlineService else { return }
+
+        let target = targetLanguage(for: speaker)
+        guard OfflineTranslationService.supportsPair(source: speaker, target: target) else {
+            errorMessage = "Offline voice translation supports English ↔ Thai only."
+            return
+        }
+
+        do {
+            guard let decoded = PCMCodec.decodeWavToFloat32PCM(wavData) else { return }
+            let pcm16 = wavData.dropFirst(44)
+            let transcript = try await offlineService.transcribePCM16(
+                Data(pcm16),
+                sampleRate: decoded.sampleRate,
+                language: speaker
+            )
+            let cleanTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTranscript.isEmpty else { return }
+            let translated = try await offlineService.translateText(cleanTranscript, sourceLang: speaker, targetLang: target)
+            let turn = ConversationTurn(
+                speaker: speaker,
+                sourceLang: speaker,
+                targetLang: target,
+                originalText: cleanTranscript,
+                translatedText: translated,
+                phonetic: "",
+                alternatives: [],
+                tone: settings.defaultTone
+            )
+            appendTurn(turn)
+            haptics?.play(.translationReceived)
+            toastCenter?.show(.init(id: "offline-voice", message: "Translated offline (EN↔TH on-device)", tone: .info, placement: .top))
+            if settings.autoPlayAudio && !translated.isEmpty {
+                await replayTurn(turn, slow: false)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func buildSessionStartOptions(direction: LiveDirection, turnMode: String) -> LiveSessionStartOptions {
-        let isNarrowband = audioRoute.isBluetoothRoute && audioRoute.activeProfile == .headsetEarbuds
+        let isNarrowband = audioRoute.isNarrowbandHardware
         return LiveSessionStartOptions(
             direction: direction,
             partnerLang: settings.partnerLanguage,
@@ -1045,7 +1327,7 @@ public final class ConversationViewModel {
             sessionGlossary: settings.sessionGlossary,
             pausePacing: settings.pausePacing,
             inputSampleRate: isNarrowband ? 8_000 : 16_000,
-            ambientNoisy: false,
+            ambientNoisy: diagnostics.isAmbientNoisy,
             gatheringMode: settings.gatheringMode && turnMode == "auto",
             gatheringAutoClone: settings.gatheringAutoClone,
             textOnly: !settings.autoPlayAudio,
@@ -1059,11 +1341,17 @@ public final class ConversationViewModel {
         cfg.fullDuplex = diagnostics.isFullDuplex
         cfg.voiceOutputMuted = !settings.autoPlayAudio
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
-        cfg.narrowbandMode = audioRoute.isBluetoothRoute && audioRoute.activeProfile == .headsetEarbuds
+        cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        cfg.dualRouteTopology = audioRoute.dualRouteTopology
+        cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
+            && audioRoute.dualRouteTopology.supportsIndependentSplit
 
         if devSettings.enabled {
             let c = devSettings.client
             cfg.aecConfirmedOn = c.echoCancellation
+            cfg.voiceProcessingAGC = c.voiceProcessingAGC
+            cfg.neuralVadEnabled = c.neuralVadEnabled
+            cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
             cfg.highPassCutoffHz = c.highPassCutoffHz
             cfg.whisperSafe = c.whisperSafeMode != "off"
             cfg.outputBusGain = c.outputBusGain
@@ -1083,17 +1371,65 @@ public final class ConversationViewModel {
             )
         } else {
             cfg.aecConfirmedOn = true
+            cfg.voiceProcessingAGC = true
+            cfg.neuralVadEnabled = true
+            cfg.ambientSoundAnalysisEnabled = true
             cfg.whisperSafe = true
         }
 
         diagnostics.aecActive = cfg.aecConfirmedOn
         diagnostics.isBluetoothRoute = audioRoute.isBluetoothRoute
         diagnostics.narrowbandDetected = cfg.narrowbandMode
+        diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive
         audioEngine.updateConfig(cfg)
     }
 
-    private func playReplayData(_ data: Data, turnId: String) {
-        audioEngine.playWavData(data) { [weak self] in
+    private func resolveDualRouteBus(for targetLang: LanguageCode?) -> AudioOutputBus {
+        guard audioRoute.effectiveProfile == .dualRouteWhisper,
+              audioRoute.dualRouteTopology.supportsIndependentSplit else {
+            return .defaultBus
+        }
+        switch settings.dualRouteOutputPolicy {
+        case .both:
+            return .defaultBus
+        case .earbudsOnly:
+            return .earbudsOnly
+        case .splitByLanguage:
+            guard let targetLang else { return .earbudsOnly }
+            let wearerLang: LanguageCode = settings.dualRouteWearer == .thai ? .th : partnerLangCode
+            return targetLang == wearerLang ? .earbudsOnly : .speakerOnly
+        }
+    }
+
+    private func activateNowPlaying() {
+        let title = settings.gatheringMode ? "Khuu · Gathering Live" : "Khuu · Face-to-Face Live"
+        let sub = turns.last?.translatedText ?? "Listening…"
+        nowPlaying?.activate(title: title, subtitle: sub, isMuted: isMicMuted)
+    }
+
+    private func updateNowPlayingFromState() {
+        guard isAutoLiveActive else { return }
+        let title = settings.gatheringMode ? "Khuu · Gathering Live" : "Khuu · Face-to-Face Live"
+        let sub: String
+        if isMicMuted {
+            sub = "Microphone Paused"
+        } else if liveState == .reconnecting {
+            sub = "Reconnecting…"
+        } else if let latest = turns.last?.translatedText, !latest.isEmpty {
+            sub = latest
+        } else {
+            sub = "Listening…"
+        }
+        nowPlaying?.updateMetadata(title: title, subtitle: sub, isMuted: isMicMuted)
+    }
+
+    private func playReplayData(
+        _ data: Data,
+        turnId: String,
+        playbackRate: Float = 1.0,
+        bus: AudioOutputBus = .defaultBus
+    ) {
+        audioEngine.playWavData(data, playbackRate: playbackRate, bus: bus) { [weak self] in
             Task { @MainActor [weak self] in
                 if self?.replayingTurnId == turnId {
                     self?.replayingTurnId = nil

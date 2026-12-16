@@ -205,12 +205,25 @@ public struct FaceToFaceScreen: View {
     }
 
     private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
-        if let incoming = vm.activeTurns.first(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
+        // Resolve languages first (web: resolveLiveTurnLanguages) so the listening pane gets the
+        // translated output and the speaking pane gets the source transcript, even before the
+        // stream has labelled the turn.
+        let resolved = vm.activeTurns.map {
+            LiveTurnLanguageResolver.resolve(
+                $0,
+                partnerLang: vm.partnerLangCode,
+                activeManualSpeaker: vm.liveMode == "manual" ? vm.activeManualSpeaker : nil
+            )
+        }
+        if let incoming = resolved.first(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
             return incoming
         }
-        if let speaking = vm.activeTurns.last(where: { $0.sourceLang == lang }) {
+        if let speaking = resolved.last(where: { $0.sourceLang == lang }) {
             return speaking
         }
-        return vm.activeTurns.last
+        if let pending = resolved.last(where: { $0.targetLang == lang }) {
+            return pending
+        }
+        return nil
     }
 }

@@ -1,23 +1,12 @@
 import SwiftUI
-import UserNotifications
-
-private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, Sendable {
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        [.banner, .sound]
-    }
-}
+import Translation
 
 @main
 public struct KhuuApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var container = AppContainer()
-    private let notifDelegate = ForegroundNotificationDelegate()
 
-    public init() {
-        UNUserNotificationCenter.current().delegate = notifDelegate
-    }
+    public init() {}
 
     public var body: some Scene {
         WindowGroup {
@@ -28,6 +17,21 @@ public struct KhuuApp: App {
                 }
                 .onOpenURL { url in
                     container.handleDeepLink(url)
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    switch newPhase {
+                    case .active:
+                        container.handleSceneDidBecomeActive()
+                    case .background:
+                        container.handleSceneDidEnterBackground()
+                    case .inactive:
+                        break
+                    @unknown default:
+                        break
+                    }
+                }
+                .translationTask(container.offlineService.translationConfiguration) { session in
+                    await container.offlineService.handleTranslationTaskSession(session)
                 }
         }
     }
@@ -70,6 +74,7 @@ private struct RootContentView: View {
                 if container.walkieVM.room != nil {
                     WalkieRoomView(
                         walkieVM: container.walkieVM,
+                        nearbyDiscovery: container.nearbyDiscovery,
                         speakerMemory: container.conversationVM.speakerMemory,
                         showPhonetics: container.conversationVM.settings.showPhonetics,
                         onBack: { container.returnToFaceToFace() }
@@ -77,6 +82,7 @@ private struct RootContentView: View {
                 } else {
                     WalkiePairingView(
                         walkieVM: container.walkieVM,
+                        nearbyDiscovery: container.nearbyDiscovery,
                         partnerLanguage: container.conversationVM.settings.partnerLanguage,
                         defaultTone: container.conversationVM.settings.defaultTone,
                         onBack: { container.returnToFaceToFace() }
@@ -97,9 +103,12 @@ private struct RootContentView: View {
         .onChange(of: container.networkMonitor.isConnected) { _, connected in
             let copy = WalkieCopy.make(locale: container.walkieVM.myLang)
             if !connected {
+                let offlineMsg = container.conversationVM.settings.offlineFallbackEnabled
+                    ? "\(copy.offlineTitle) — On-device EN↔TH active"
+                    : "\(copy.offlineTitle) — \(copy.offlineBody)"
                 container.toastCenter.show(.init(
                     id: "offline",
-                    message: "\(copy.offlineTitle) — \(copy.offlineBody)",
+                    message: offlineMsg,
                     tone: .warning,
                     placement: .bottom,
                     persistent: true
@@ -140,7 +149,10 @@ private struct RootContentView: View {
         }
         .khuuToastHost(container.toastCenter)
         .sheet(isPresented: $container.showServerSetupSheet) {
-            ServerConnectionSheet(vm: container.conversationVM)
+            ServerConnectionSheet(
+                vm: container.conversationVM,
+                offlineService: container.offlineService
+            )
         }
         .sheet(isPresented: $container.showLiveSettingsSheet) {
             LiveSettingsSheet(vm: container.conversationVM)
