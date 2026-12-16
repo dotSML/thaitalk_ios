@@ -216,16 +216,24 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+private final class CaptureSessionBox: @unchecked Sendable {
+    let session: AVCaptureSession
+
+    init(_ session: AVCaptureSession) {
+        self.session = session
+    }
+}
+
 private final class CaptureSessionHolder: @unchecked Sendable {
     let session = AVCaptureSession()
     let queue = DispatchQueue(label: "ee.personal.khuu.qr-camera", qos: .userInitiated)
     var isConfigured = false
 
     func stopImmediately() {
-        let session = self.session
+        let box = CaptureSessionBox(session)
         queue.async {
-            if session.isRunning {
-                session.stopRunning()
+            if box.session.isRunning {
+                box.session.stopRunning()
             }
         }
     }
@@ -338,7 +346,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     private func updatePreviewRotation() {
         guard let connection = previewLayer?.connection else { return }
-        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        let orientation = view.window?.windowScene?.effectiveGeometry.interfaceOrientation ?? .portrait
         let angle: CGFloat
         switch orientation {
         case .portrait: angle = 90
