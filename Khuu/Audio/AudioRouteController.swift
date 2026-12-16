@@ -146,7 +146,8 @@ public final class AudioRouteController {
 
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
-    private var micModeProbeEngine: AVAudioEngine?
+    private var isMicModeProbeActive = false
+    private var stopMicModeProbeHandler: (@MainActor () -> Void)?
     private var micModeProbeCleanupTask: Task<Void, Never>?
     private var didResignActiveDuringMicModeProbe = false
 
@@ -161,7 +162,7 @@ public final class AudioRouteController {
         if isSessionConfiguredForEffectiveProfile,
            activeProfile == profile,
            effectiveProfile == profile,
-           micModeProbeEngine == nil {
+           !isMicModeProbeActive {
             return
         }
         apply(profile: profile, intent: intent)
@@ -248,9 +249,13 @@ public final class AudioRouteController {
     ///
     /// iOS silently ignores `AVCaptureDevice.showSystemUserInterface(.microphoneModes)` unless
     /// microphone permission is granted and an active VPIO audio capture engine is running.
-    /// When no live session is active, this spins up a lightweight temporary `AVAudioEngine`
-    /// with voice processing enabled and tears it down once the system sheet closes.
-    public func presentSystemMicrophoneModes(isCaptureAlreadyActive: Bool = false) async {
+    /// When no live session is active, this activates the audio session and delegates to the shared
+    /// non-MainActor `LiveAudioEngine` probe tap, then tears it down once the system sheet closes.
+    public func presentSystemMicrophoneModes(
+        isCaptureAlreadyActive: Bool = false,
+        startProbe: (@Sendable () async throws -> Void)? = nil,
+        stopProbe: (@MainActor () -> Void)? = nil
+    ) async {
         guard !isPreparingMicrophoneMode else { return }
         fallbackNotice = nil
         lastError = nil
@@ -280,10 +285,24 @@ public final class AudioRouteController {
         }
 
         do {
-            try startMicrophoneModeProbe()
-            // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
-            try? await Task.sleep(for: .milliseconds(150))
-            guard micModeProbeEngine != nil else { return }
+            stopMicrophoneModeProbe()
+            ensureActive(profile: activeProfile)
+            if let startProbe {
+                try await startProbe()
+                isMicModeProbeActive = true
+                stopMicModeProbeHandler = stopProbe
+                didResignActiveDuringMicModeProbe = false
+                // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
+                micModeProbeCleanupTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(45))
+                    guard !Task.isCancelled else { return }
+                    self?.refreshRouteSnapshot()
+                    self?.stopMicrophoneModeProbe()
+                }
+                // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
+                try? await Task.sleep(for: .milliseconds(150))
+                guard isMicModeProbeActive else { return }
+            }
             AVCaptureDevice.showSystemUserInterface(.microphoneModes)
         } catch {
             stopMicrophoneModeProbe()
@@ -291,50 +310,18 @@ public final class AudioRouteController {
         }
     }
 
-    /// Stops any temporary microphone-mode probe engine started from Settings.
+    /// Stops any temporary microphone-mode probe tap started from Settings.
     public func stopMicrophoneModeProbe() {
         micModeProbeCleanupTask?.cancel()
         micModeProbeCleanupTask = nil
         didResignActiveDuringMicModeProbe = false
-        if let probe = micModeProbeEngine {
-            probe.inputNode.removeTap(onBus: 0)
-            probe.stop()
-            micModeProbeEngine = nil
-        }
-    }
-
-    private func startMicrophoneModeProbe() throws {
-        stopMicrophoneModeProbe()
-        isSessionConfiguredForEffectiveProfile = false
-
-        let session = AVAudioSession.sharedInstance()
-        if session.category != .playAndRecord && session.category != .multiRoute {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
-            )
-        }
-        try session.setActive(true, options: [])
-
-        let probe = AVAudioEngine()
-        let inputNode = probe.inputNode
-        try? inputNode.setVoiceProcessingEnabled(true)
-        let format = inputNode.outputFormat(forBus: 0)
-        if format.sampleRate > 0 && format.channelCount > 0 {
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
-        }
-        probe.prepare()
-        try probe.start()
-        micModeProbeEngine = probe
-        didResignActiveDuringMicModeProbe = false
-
-        // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
-        micModeProbeCleanupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(45))
-            guard !Task.isCancelled else { return }
-            self?.refreshRouteSnapshot()
-            self?.stopMicrophoneModeProbe()
+        if isMicModeProbeActive {
+            isMicModeProbeActive = false
+            let handler = stopMicModeProbeHandler
+            stopMicModeProbeHandler = nil
+            handler?()
+        } else {
+            stopMicModeProbeHandler = nil
         }
     }
 
@@ -436,7 +423,7 @@ public final class AudioRouteController {
         tokenBag.add(
             center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.micModeProbeEngine != nil else { return }
+                    guard let self, self.isMicModeProbeActive else { return }
                     self.didResignActiveDuringMicModeProbe = true
                 }
             }
@@ -447,7 +434,7 @@ public final class AudioRouteController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.refreshRouteSnapshot()
-                    if self.micModeProbeEngine != nil && self.didResignActiveDuringMicModeProbe {
+                    if self.isMicModeProbeActive && self.didResignActiveDuringMicModeProbe {
                         self.stopMicrophoneModeProbe()
                     }
                 }

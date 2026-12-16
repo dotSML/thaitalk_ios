@@ -133,9 +133,7 @@ public struct ServerConnectionSheet: View {
                         isPreparing: vm.audioRoute.isPreparingMicrophoneMode
                     ) {
                         Task {
-                            await vm.audioRoute.presentSystemMicrophoneModes(
-                                isCaptureAlreadyActive: vm.isAutoLiveActive || vm.liveMode == "manual"
-                            )
+                            await vm.presentSystemMicrophoneModes()
                         }
                     }
 
@@ -215,7 +213,7 @@ public struct ServerConnectionSheet: View {
                 vm.audioRoute.refreshRouteSnapshot()
             }
             .onDisappear {
-                vm.audioRoute.stopMicrophoneModeProbe()
+                vm.stopMicrophoneModeProbe()
             }
         }
     }

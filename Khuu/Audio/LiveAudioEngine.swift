@@ -72,6 +72,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
         var config = AudioCaptureConfig()
         var isRunning = false
         var isCapturing = false
+        var isMicModeProbeActive = false
         var isMuted = false
         var noiseFloor: Double = 0.005
         var modelResponding = false
@@ -233,6 +234,32 @@ public final class LiveAudioEngine: @unchecked Sendable {
     public func stopAll() {
         audioQueue.async { [weak self] in
             self?.stopAllOnQueue()
+        }
+    }
+
+    /// Starts a lightweight non-isolated VPIO input tap on the shared engine so iOS can present
+    /// `AVCaptureDevice.showSystemUserInterface(.microphoneModes)` while no live session is active.
+    public func startMicModeProbe() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: ())
+                    return
+                }
+                do {
+                    try self.startMicModeProbeOnQueue()
+                    continuation.resume(returning: ())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Removes the temporary mic-mode probe tap if no live capture is running.
+    public func stopMicModeProbe() {
+        audioQueue.async { [weak self] in
+            self?.stopMicModeProbeOnQueue()
         }
     }
 
@@ -478,6 +505,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
             stateLock.withLockUnchecked { state in
                 state.isCapturing = true
+                state.isMicModeProbeActive = false
                 state.captureSampleRate = Int(targetRate)
                 state.pendingCaptureSamples.removeAll(keepingCapacity: true)
                 state.totalSamplesWindow = 0
@@ -498,11 +526,44 @@ public final class LiveAudioEngine: @unchecked Sendable {
         }
     }
 
+    private func startMicModeProbeOnQueue() throws {
+        let alreadyCapturing = stateLock.withLockUnchecked { $0.isCapturing }
+        if alreadyCapturing { return }
+
+        let eng = try ensureEnginePreparedOnQueue()
+        let inputNode = eng.inputNode
+        inputNode.removeTap(onBus: 0)
+
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw NSError(
+                domain: "KhuuAudio",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Microphone input format unavailable"]
+            )
+        }
+        // Installed from non-MainActor LiveAudioEngine so Swift 6 does not assert MainActor on CoreAudio's IO thread.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { _, _ in }
+        stateLock.withLockUnchecked { $0.isMicModeProbeActive = true }
+    }
+
+    private func stopMicModeProbeOnQueue() {
+        let shouldRemove = stateLock.withLockUnchecked { state -> Bool in
+            guard state.isMicModeProbeActive else { return false }
+            state.isMicModeProbeActive = false
+            return !state.isCapturing
+        }
+        if shouldRemove {
+            engine?.inputNode.removeTap(onBus: 0)
+        }
+    }
+
     private func stopCaptureOnQueue() {
         engine?.inputNode.removeTap(onBus: 0)
         ambientAnalyzer.reset()
         stateLock.withLockUnchecked { state in
             state.isCapturing = false
+            state.isMicModeProbeActive = false
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
         }
     }
@@ -537,6 +598,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
         stateLock.withLockUnchecked { state in
             state.isRunning = false
             state.isCapturing = false
+            state.isMicModeProbeActive = false
             state.speakerLane = PlaybackLaneState()
             state.earbudLane = PlaybackLaneState()
             state.isExternalPlaying = false

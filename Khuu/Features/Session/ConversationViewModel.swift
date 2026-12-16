@@ -271,6 +271,23 @@ public final class ConversationViewModel {
         syncAudioConfig()
     }
 
+    public func presentSystemMicrophoneModes() async {
+        let engine = audioEngine
+        await audioRoute.presentSystemMicrophoneModes(
+            isCaptureAlreadyActive: isAutoLiveActive || liveMode == "manual",
+            startProbe: {
+                try await engine.startMicModeProbe()
+            },
+            stopProbe: {
+                engine.stopMicModeProbe()
+            }
+        )
+    }
+
+    public func stopMicrophoneModeProbe() {
+        audioRoute.stopMicrophoneModeProbe()
+    }
+
     public func setGatheringMode(_ enabled: Bool) {
         let wasActive = isAutoLiveActive
         settings.gatheringMode = enabled
