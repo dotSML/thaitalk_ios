@@ -12,7 +12,7 @@ public struct PartnerPaneView: View {
     public let partnerName: String
     public let speakerGender: SpeakerGender
     public let isBottomPane: Bool
-    public let sideBySide: Bool
+    public let isHorizontalSplit: Bool
     public let panesSwapped: Bool
     public let containerHeight: CGFloat
 
@@ -32,6 +32,7 @@ public struct PartnerPaneView: View {
     public let isVoiceDetected: Bool
     public let isSendingText: Bool
     public let audioLevel: Double
+    public let audioMeterVM: ConversationViewModel?
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let activeHealthBanner: LiveHealthEvent?
@@ -77,7 +78,7 @@ public struct PartnerPaneView: View {
         partnerName: String,
         speakerGender: SpeakerGender,
         isBottomPane: Bool,
-        sideBySide: Bool,
+        isHorizontalSplit: Bool,
         panesSwapped: Bool,
         containerHeight: CGFloat,
         turns: [ConversationTurn],
@@ -95,7 +96,8 @@ public struct PartnerPaneView: View {
         isMicMuted: Bool,
         isVoiceDetected: Bool,
         isSendingText: Bool,
-        audioLevel: Double,
+        audioLevel: Double = 0,
+        audioMeterVM: ConversationViewModel? = nil,
         replayingTurnId: String?,
         replayingSlow: Bool,
         activeHealthBanner: LiveHealthEvent?,
@@ -127,7 +129,7 @@ public struct PartnerPaneView: View {
         self.partnerName = partnerName
         self.speakerGender = speakerGender
         self.isBottomPane = isBottomPane
-        self.sideBySide = sideBySide
+        self.isHorizontalSplit = isHorizontalSplit
         self.panesSwapped = panesSwapped
         self.containerHeight = containerHeight
         self.turns = turns
@@ -146,6 +148,7 @@ public struct PartnerPaneView: View {
         self.isVoiceDetected = isVoiceDetected
         self.isSendingText = isSendingText
         self.audioLevel = audioLevel
+        self.audioMeterVM = audioMeterVM
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.activeHealthBanner = activeHealthBanner
@@ -214,15 +217,16 @@ public struct PartnerPaneView: View {
     }
 
     public var body: some View {
-        let safeEdges: Edge.Set = (sideBySide && hSizeClass == .regular)
+        // When rotated 180° (top pane in vertical split), FaceToFaceScreen applies the top-bezel background
+        // outside `.rotationEffect` so the pane never bleeds over CenterControlSpineView.
+        let safeEdges: Edge.Set = isHorizontalSplit
             ? [.top, .bottom]
-            : (isBottomPane ? .bottom : .top)
+            : (isBottomPane ? .bottom : [])
 
         ZStack {
             KhuuTheme.paneBackground(for: lang, colorScheme)
                 .ignoresSafeArea(edges: safeEdges)
 
-            // Active / Your-turn 2pt border
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(
                     KhuuTheme.turnBorderColor(borderState, lang: lang, colorScheme),
@@ -256,10 +260,7 @@ public struct PartnerPaneView: View {
                     isVoiceDetected: isVoiceDetected,
                     replayingTurnId: replayingTurnId,
                     replayingSlow: replayingSlow,
-                    editingTurnId: $editingTurnId,
-                    editDraft: $editDraft,
-                    isSavingFix: isSavingFix,
-                    isFixFocused: $isFixFocused,
+                    editingTurnId: editingTurnId,
                     onOpenProfile: {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
                             showProfileCard.toggle()
@@ -269,16 +270,14 @@ public struct PartnerPaneView: View {
                     onToggleLiveMute: onToggleLiveMute,
                     onInterruptLive: onInterruptLive,
                     onReplay: onReplay,
-                    onBeginFix: beginFix,
-                    onCancelFix: cancelFix,
-                    onSaveFix: saveFix
+                    onBeginFix: beginFix
                 )
 
                 PartnerTurnStageView(
                     lang: lang,
                     copy: copy,
                     isBottomPane: isBottomPane,
-                    sideBySide: sideBySide,
+                    isHorizontalSplit: isHorizontalSplit,
                     panesSwapped: panesSwapped,
                     containerHeight: containerHeight,
                     displayedTurn: displayedTurn,
@@ -317,6 +316,7 @@ public struct PartnerPaneView: View {
                     isVoiceDetected: isVoiceDetected,
                     isSendingText: isSendingText,
                     audioLevel: audioLevel,
+                    audioMeterVM: audioMeterVM,
                     activeHealthBanner: activeHealthBanner,
                     showComposer: $showComposer,
                     draftText: $draftText,
@@ -336,6 +336,7 @@ public struct PartnerPaneView: View {
             .padding(.horizontal, hSizeClass == .regular ? 24 : 16)
             .padding(.top, isBottomPane ? 12 : 14)
             .padding(.bottom, isBottomPane ? 12 : 14)
+            .accessibilityHidden(showProfileCard)
 
             if showProfileCard {
                 Color.black.opacity(0.24)
@@ -345,12 +346,13 @@ public struct PartnerPaneView: View {
                             showProfileCard = false
                         }
                     }
+                    .accessibilityHidden(true)
 
                 PartnerProfileCardView(
                     lang: lang,
                     copy: copy,
                     isBottomPane: isBottomPane,
-                    sideBySide: sideBySide,
+                    isHorizontalSplit: isHorizontalSplit,
                     partnerLanguage: partnerLanguage,
                     speakerName: lang == .th ? $settings.thSpeakerName : $settings.enSpeakerName,
                     speakerGender: lang == .th ? $settings.thSpeakerGender : $settings.enSpeakerGender,
@@ -374,10 +376,26 @@ public struct PartnerPaneView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.sectionAria)
         .onChange(of: isAutoLiveActive) { _, active in
             if active { showComposer = false }
+        }
+        .onChange(of: selectedIndexFromEnd) { _, _ in
+            if editingTurnId != nil {
+                cancelFix()
+            }
+        }
+        .onChange(of: turns.count) { _, _ in
+            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
+                cancelFix()
+            }
+        }
+        .onDisappear {
+            if editingTurnId != nil || autoPausedForFix {
+                cancelFix()
+            }
         }
     }
 
@@ -390,7 +408,6 @@ public struct PartnerPaneView: View {
         }
         editDraft = turn.originalText
         editingTurnId = turn.id
-        isFixFocused = true
     }
 
     private func cancelFix() {

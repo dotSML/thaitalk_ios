@@ -17,11 +17,13 @@ public struct CenterControlSpineView: View {
     public let isMicMuted: Bool
     public let audioLevel: Double
     public let isVoiceDetected: Bool
+    public let audioMeterVM: ConversationViewModel?
     public let sideBySide: Bool
     public let isVertical: Bool
     public let gatheringMode: Bool
     public let walkieRoomPaired: Bool
     public let hasTurns: Bool
+    public let hapticsEnabled: Bool
 
     public let onCycleTone: () -> Void
     public let onToggleVoiceOutput: () -> Void
@@ -45,13 +47,15 @@ public struct CenterControlSpineView: View {
         isAutoLiveActive: Bool,
         isManualBusy: Bool,
         isMicMuted: Bool,
-        audioLevel: Double,
-        isVoiceDetected: Bool,
+        audioLevel: Double = 0,
+        isVoiceDetected: Bool = false,
+        audioMeterVM: ConversationViewModel? = nil,
         sideBySide: Bool,
         isVertical: Bool = false,
         gatheringMode: Bool,
         walkieRoomPaired: Bool,
         hasTurns: Bool,
+        hapticsEnabled: Bool = true,
         onCycleTone: @escaping () -> Void,
         onToggleVoiceOutput: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
@@ -75,11 +79,13 @@ public struct CenterControlSpineView: View {
         self.isMicMuted = isMicMuted
         self.audioLevel = audioLevel
         self.isVoiceDetected = isVoiceDetected
+        self.audioMeterVM = audioMeterVM
         self.sideBySide = sideBySide
         self.isVertical = isVertical
         self.gatheringMode = gatheringMode
         self.walkieRoomPaired = walkieRoomPaired
         self.hasTurns = hasTurns
+        self.hapticsEnabled = hapticsEnabled
         self.onCycleTone = onCycleTone
         self.onToggleVoiceOutput = onToggleVoiceOutput
         self.onOpenLiveSettings = onOpenLiveSettings
@@ -102,8 +108,24 @@ public struct CenterControlSpineView: View {
             isAutoLiveActive: isAutoLiveActive,
             isLiveMuted: isMicMuted,
             voiceEnabled: autoPlayAudio,
-            isSideBySide: sideBySide
+            isSideBySide: sideBySide,
+            isHorizontalSplit: isVertical
         )
+    }
+
+    @ViewBuilder
+    private func liveMeterBars() -> some View {
+        if let vm = audioMeterVM {
+            LiveAudioBarsView(vm: vm, color: .white, active: !isMicMuted, barHeight: 14)
+        } else {
+            AudioBarsView(
+                level: audioLevel,
+                color: .white,
+                active: !isMicMuted,
+                voiceDetected: isVoiceDetected,
+                barHeight: 14
+            )
+        }
     }
 
     public var body: some View {
@@ -132,7 +154,7 @@ public struct CenterControlSpineView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(KhuuTheme.surfaceBackground(colorScheme))
         .overlay(alignment: .top) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
@@ -142,30 +164,30 @@ public struct CenterControlSpineView: View {
         }
     }
 
-    // MARK: - Vertical (Side-by-Side 82pt Spine)
+    // MARK: - Vertical (Side-by-Side 82pt Scrollable Spine)
 
     private var verticalBody: some View {
-        VStack(spacing: 8) {
-            toneButton(compact: false, vertical: true)
-            voiceButton()
-            liveSettingsButton()
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 8) {
+                toneButton(compact: false, vertical: true)
+                voiceButton(width: 44)
+                liveSettingsButton(width: 44)
 
-            Spacer(minLength: 4)
+                liveHeroGroupVertical
+                    .padding(.vertical, 6)
 
-            liveHeroGroupVertical
-
-            Spacer(minLength: 4)
-
-            if hasTurns && !isAutoLiveActive {
-                clearButton()
+                if hasTurns && !isAutoLiveActive {
+                    clearButton(width: 44)
+                }
+                swapButton(width: 44)
+                walkieButton(showLabel: true, width: 44)
+                gatheringButton(showLabel: true, width: 44)
+                moreMenuButton(width: 44)
             }
-            swapButton()
-            walkieButton(showLabel: true)
-            gatheringButton(showLabel: true)
-            moreMenuButton()
+            .padding(.vertical, 12)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 6)
         .frame(width: 82)
         .frame(maxHeight: .infinity)
         .background(KhuuTheme.surfaceBackground(colorScheme))
@@ -179,36 +201,32 @@ public struct CenterControlSpineView: View {
 
     // MARK: - Clusters
 
-    /// Each cluster is a `ViewThatFits` ladder so the row never collides with the Live hero or the
-    /// screen edges. On 375–393pt phones the Live/Stop hero plus the mute button leave only
-    /// ~100–130pt per side, so the last rung folds Walkie/Gathering into the overflow menu rather
-    /// than overflowing.
     private var leftCluster: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 5) {
                 toneButton(compact: hSizeClass != .regular, vertical: false)
+                voiceButton(width: 36)
+                liveSettingsButton(width: 36)
+                if hasTurns && !isAutoLiveActive {
+                    clearButton(width: 36)
+                }
+            }
+            HStack(spacing: 3) {
+                toneButton(compact: true, vertical: false)
                 voiceButton(width: 33)
                 liveSettingsButton(width: 33)
                 if hasTurns && !isAutoLiveActive {
-                    clearButton(width: 33)
+                    clearButton(width: 32)
                 }
             }
             HStack(spacing: 3) {
                 toneButton(compact: true, vertical: false)
-                voiceButton(width: 31)
-                liveSettingsButton(width: 31)
-                if hasTurns && !isAutoLiveActive {
-                    clearButton(width: 30)
-                }
+                voiceButton(width: 32)
+                liveSettingsButton(width: 32)
             }
             HStack(spacing: 3) {
                 toneButton(compact: true, vertical: false)
-                voiceButton(width: 30)
-                liveSettingsButton(width: 30)
-            }
-            HStack(spacing: 3) {
-                toneButton(compact: true, vertical: false)
-                voiceButton(width: 30)
+                voiceButton(width: 32)
             }
         }
     }
@@ -216,26 +234,26 @@ public struct CenterControlSpineView: View {
     private var rightCluster: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
-                swapButton()
-                walkieButton(showLabel: hSizeClass == .regular)
-                gatheringButton(showLabel: hSizeClass == .regular)
-                moreMenuButton()
+                swapButton(width: 36)
+                walkieButton(showLabel: hSizeClass == .regular, width: 36)
+                gatheringButton(showLabel: hSizeClass == .regular, width: 36)
+                moreMenuButton(width: 36)
             }
             HStack(spacing: 4) {
-                swapButton()
-                walkieButton(showLabel: false)
-                gatheringButton(showLabel: false)
-                moreMenuButton()
+                swapButton(width: 34)
+                walkieButton(showLabel: false, width: 34)
+                gatheringButton(showLabel: false, width: 34)
+                moreMenuButton(width: 34)
             }
             HStack(spacing: 3) {
                 swapButton(width: 32)
                 walkieButton(showLabel: false, width: 32)
                 gatheringButton(showLabel: false, width: 32)
-                moreMenuButton(width: 30)
+                moreMenuButton(width: 32)
             }
             HStack(spacing: 4) {
-                swapButton()
-                moreMenuButton(includeShortcuts: true)
+                swapButton(width: 34)
+                moreMenuButton(width: 34, includeShortcuts: true)
             }
         }
     }
@@ -270,7 +288,7 @@ public struct CenterControlSpineView: View {
                         }
                     }
                     .padding(.horizontal, compact ? 9 : 11)
-                    .frame(height: 36)
+                    .frame(minWidth: 36, minHeight: 40)
                 }
             }
             .foregroundStyle(fg)
@@ -279,18 +297,19 @@ public struct CenterControlSpineView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(border, lineWidth: 1)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: tone)
+        .sensoryFeedback(.selection, trigger: tone) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.toneAria)
     }
 
-    private func voiceButton(width: CGFloat = 34) -> some View {
+    private func voiceButton(width: CGFloat = 36) -> some View {
         Button(action: onToggleVoiceOutput) {
             Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(
                     autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -299,62 +318,66 @@ public struct CenterControlSpineView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: autoPlayAudio)
+        .sensoryFeedback(.selection, trigger: autoPlayAudio) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.voiceAria)
     }
 
-    private func liveSettingsButton(width: CGFloat = 34) -> some View {
+    private func liveSettingsButton(width: CGFloat = 36) -> some View {
         Button(action: onOpenLiveSettings) {
             Image(systemName: "slider.horizontal.3")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.liveSettingsAria)
     }
 
-    private func clearButton(width: CGFloat = 34) -> some View {
+    private func clearButton(width: CGFloat = 36) -> some View {
         Button(action: onClearTurns) {
             Image(systemName: "arrow.counterclockwise")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.clearAria)
     }
 
-    private func swapButton(width: CGFloat = 34) -> some View {
+    private func swapButton(width: CGFloat = 36) -> some View {
         Button(action: onSwapSides) {
-            Image(systemName: sideBySide && hSizeClass == .regular ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
+            Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.impact(weight: .light), trigger: mainLang)
+        .sensoryFeedback(.impact(weight: .light), trigger: mainLang) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.swapSidesAria)
     }
 
-    private func walkieButton(showLabel: Bool, width: CGFloat = 34) -> some View {
+    private func walkieButton(showLabel: Bool, width: CGFloat = 36) -> some View {
         Button(action: onOpenWalkie) {
             ZStack(alignment: .topTrailing) {
                 Group {
@@ -377,11 +400,11 @@ public struct CenterControlSpineView: View {
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 10)
-                        .frame(height: 36)
+                        .frame(height: 40)
                     } else {
                         Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.caption.weight(.semibold))
-                            .frame(width: width, height: 36)
+                            .frame(width: width, height: 40)
                     }
                 }
                 .foregroundStyle(walkieRoomPaired ? KhuuTheme.accentText(for: .th, colorScheme) : KhuuTheme.primaryText(colorScheme))
@@ -399,14 +422,16 @@ public struct CenterControlSpineView: View {
                         .fill(Tw.emerald500)
                         .frame(width: 7, height: 7)
                         .offset(x: -4, y: 4)
+                        .accessibilityHidden(true)
                 }
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.walkieAria)
     }
 
-    private func gatheringButton(showLabel: Bool, width: CGFloat = 34) -> some View {
+    private func gatheringButton(showLabel: Bool, width: CGFloat = 36) -> some View {
         let fg: Color = gatheringMode ? .white : (colorScheme == .dark ? Tw.violet200 : Tw.violet800)
         return Button(action: onToggleGathering) {
             Group {
@@ -429,11 +454,11 @@ public struct CenterControlSpineView: View {
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 36)
+                    .frame(height: 40)
                 } else {
                     Image(systemName: "person.3.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: width, height: 36)
+                        .frame(width: width, height: 40)
                 }
             }
             .foregroundStyle(fg)
@@ -452,12 +477,13 @@ public struct CenterControlSpineView: View {
                         lineWidth: 1
                     )
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.gatheringAria)
     }
 
-    private func moreMenuButton(width: CGFloat = 32, includeShortcuts: Bool = false) -> some View {
+    private func moreMenuButton(width: CGFloat = 34, includeShortcuts: Bool = false) -> some View {
         Menu {
             if includeShortcuts {
                 Button(action: onOpenWalkie) {
@@ -472,29 +498,34 @@ public struct CenterControlSpineView: View {
                     Label(copy.liveSettingsAria, systemImage: "cpu")
                 }
                 Button(action: onOpenServerSettings) {
-                    Label("Server & Audio Route", systemImage: "server.rack")
+                    Label(copy.serverAudioLabel, systemImage: "server.rack")
                 }
             }
-            if hSizeClass == .regular {
-                Button(action: onToggleLayout) {
-                    Label(
-                        copy.layoutSideBySideLabel,
-                        systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
-                    )
+            Button(action: onToggleLayout) {
+                Label(
+                    sideBySide ? copy.layoutAcrossTableLabel : copy.layoutSideBySideLabel,
+                    systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
+                )
+            }
+            if hasTurns && !isAutoLiveActive {
+                Divider()
+                Button(role: .destructive, action: onClearTurns) {
+                    Label(copy.clearAria, systemImage: "arrow.counterclockwise")
                 }
             }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
-        .accessibilityLabel("More")
+        .accessibilityLabel(copy.moreLabel)
     }
 
     // MARK: - Dead-Center Live Hero
@@ -512,7 +543,7 @@ public struct CenterControlSpineView: View {
         VStack(spacing: 6) {
             liveButton(vertical: true)
             if isAutoLiveActive && liveState != .connecting && liveState != .reconnecting {
-                muteButton()
+                muteButton(width: 44)
             }
         }
     }
@@ -531,13 +562,7 @@ public struct CenterControlSpineView: View {
                                 Text(copy.autoLiveConnecting)
                                     .font(.caption2.weight(.bold))
                             } else {
-                                AudioBarsView(
-                                    level: audioLevel,
-                                    color: .white,
-                                    active: !isMicMuted,
-                                    voiceDetected: isVoiceDetected,
-                                    barHeight: 14
-                                )
+                                liveMeterBars()
                                 Text(copy.autoLiveStop)
                                     .font(.caption2.weight(.bold))
                             }
@@ -559,13 +584,7 @@ public struct CenterControlSpineView: View {
                                     .font(.subheadline.weight(.bold))
                                     .atomicLabel()
                             } else {
-                                AudioBarsView(
-                                    level: audioLevel,
-                                    color: .white,
-                                    active: !isMicMuted,
-                                    voiceDetected: isVoiceDetected,
-                                    barHeight: 14
-                                )
+                                liveMeterBars()
                                 Text(copy.autoLiveStop)
                                     .font(.subheadline.weight(.bold))
                                     .atomicLabel()
@@ -579,7 +598,7 @@ public struct CenterControlSpineView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 38)
+                    .frame(height: 40)
                 }
             }
             .foregroundStyle(isAutoLiveActive ? .white : (colorScheme == .dark ? Tw.slate900 : .white))
@@ -596,17 +615,17 @@ public struct CenterControlSpineView: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1.0)
-        .sensoryFeedback(.impact(weight: .medium), trigger: isAutoLiveActive)
+        .sensoryFeedback(.impact(weight: .medium), trigger: isAutoLiveActive) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.autoLiveAria)
         .accessibilityAddTraits(isAutoLiveActive ? .isSelected : [])
     }
 
-    private func muteButton(width: CGFloat = 34) -> some View {
+    private func muteButton(width: CGFloat = 36) -> some View {
         Button(action: onToggleMute) {
             Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isMicMuted ? Tw.amber600 : KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 36)
+                .frame(width: width, height: 40)
                 .background(
                     isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -615,9 +634,10 @@ public struct CenterControlSpineView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: isMicMuted)
+        .sensoryFeedback(.selection, trigger: isMicMuted) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.muteLiveAria)
         .accessibilityAddTraits(isMicMuted ? .isSelected : [])
     }

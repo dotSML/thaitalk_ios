@@ -23,6 +23,7 @@ public struct PartnerBottomDockView: View {
     public let isVoiceDetected: Bool
     public let isSendingText: Bool
     public let audioLevel: Double
+    public let audioMeterVM: ConversationViewModel?
     public let activeHealthBanner: LiveHealthEvent?
 
     @Binding public var showComposer: Bool
@@ -40,10 +41,12 @@ public struct PartnerBottomDockView: View {
     public let onDismissHealth: () -> Void
     public let onSwitchToPtt: () -> Void
 
-    @State private var pressStartTime: Date? = nil
+    @GestureState private var isPressingMic: Bool = false
     @State private var holdTriggered: Bool = false
     @State private var startedDuringThisPress: Bool = false
+    @State private var holdTimerTask: Task<Void, Never>?
     @State private var showReadyFlash: Bool = false
+    @State private var readyFlashTask: Task<Void, Never>?
 
     public init(
         lang: LanguageCode,
@@ -61,7 +64,8 @@ public struct PartnerBottomDockView: View {
         isMicMuted: Bool,
         isVoiceDetected: Bool,
         isSendingText: Bool,
-        audioLevel: Double,
+        audioLevel: Double = 0,
+        audioMeterVM: ConversationViewModel? = nil,
         activeHealthBanner: LiveHealthEvent?,
         showComposer: Binding<Bool>,
         draftText: Binding<String>,
@@ -93,6 +97,7 @@ public struct PartnerBottomDockView: View {
         self.isVoiceDetected = isVoiceDetected
         self.isSendingText = isSendingText
         self.audioLevel = audioLevel
+        self.audioMeterVM = audioMeterVM
         self.activeHealthBanner = activeHealthBanner
         self._showComposer = showComposer
         self._draftText = draftText
@@ -113,6 +118,15 @@ public struct PartnerBottomDockView: View {
     private var barHeight: CGFloat {
         if containerHeight >= 920 || hSizeClass == .regular { return 64 }
         return 52
+    }
+
+    @ViewBuilder
+    private func meterBars(color: Color, active: Bool) -> some View {
+        if let vm = audioMeterVM {
+            LiveAudioBarsView(vm: vm, color: color, active: active, barHeight: 16)
+        } else {
+            AudioBarsView(level: audioLevel, color: color, active: active, voiceDetected: isVoiceDetected, barHeight: 16)
+        }
     }
 
     public var body: some View {
@@ -137,11 +151,23 @@ public struct PartnerBottomDockView: View {
         .onChange(of: liveState) { oldVal, newVal in
             if oldVal == .speaking && newVal == .listening && isAutoLiveActive && !reduceMotion {
                 showReadyFlash = true
-                Task {
+                readyFlashTask?.cancel()
+                readyFlashTask = Task {
                     try? await Task.sleep(for: .milliseconds(750))
+                    guard !Task.isCancelled else { return }
                     showReadyFlash = false
                 }
             }
+        }
+        .onChange(of: isPressingMic) { wasPressing, nowPressing in
+            if wasPressing && !nowPressing {
+                handleMicPressEndedOrCancelled()
+            }
+        }
+        .onDisappear {
+            resetHoldGesture()
+            readyFlashTask?.cancel()
+            readyFlashTask = nil
         }
     }
 
@@ -151,27 +177,41 @@ public struct PartnerBottomDockView: View {
     private var autoLiveBar: some View {
         if liveState == .connecting || liveState == .reconnecting {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small).tint(Tw.amber600)
-                Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Tw.amber600)
-                    .thaiText(lineSpacing: 3)
-                    .truncatingLabel(minimumScale: 0.75)
-                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(Tw.amber600)
+                    Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
+                        .thaiText(for: lang, lineSpacing: 3)
+                        .truncatingLabel(minimumScale: 0.75)
+                        .padding(.vertical, 2)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
+                .background(Tw.amber500.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
+
+                Button(action: onSwitchToPtt) {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .frame(width: 48, height: barHeight)
+                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copy.cancelTitle)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: barHeight)
-            .background(Tw.amber500.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
         } else if isMicMuted {
             Button(action: onToggleLiveMute) {
                 HStack(spacing: 8) {
                     Image(systemName: "mic.slash.fill").font(.subheadline.weight(.bold))
-                    Text(copy.pausedResume).font(.subheadline.weight(.bold)).thaiText(lineSpacing: 3)
-                    .truncatingLabel(minimumScale: 0.75)
-                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                    Text(copy.pausedResume)
+                        .font(.subheadline.weight(.bold))
+                        .thaiText(for: lang, lineSpacing: 3)
+                        .truncatingLabel(minimumScale: 0.75)
+                        .padding(.vertical, 2)
                 }
-                .foregroundStyle(Tw.amber600)
+                .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
                 .background(Tw.amber500.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -182,9 +222,11 @@ public struct PartnerBottomDockView: View {
             Button(action: onInterruptLive) {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.fill").font(.subheadline.weight(.bold))
-                    Text(copy.replyNow).font(.subheadline.weight(.bold)).thaiText(lineSpacing: 3)
-                    .truncatingLabel(minimumScale: 0.75)
-                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                    Text(copy.replyNow)
+                        .font(.subheadline.weight(.bold))
+                        .thaiText(for: lang, lineSpacing: 3)
+                        .truncatingLabel(minimumScale: 0.75)
+                        .padding(.vertical, 2)
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
@@ -201,19 +243,13 @@ public struct PartnerBottomDockView: View {
 
             Button(action: onCommitLiveTurn) {
                 HStack(spacing: 10) {
-                    AudioBarsView(
-                        level: audioLevel,
-                        color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600,
-                        active: true,
-                        voiceDetected: isVoiceDetected,
-                        barHeight: 16
-                    )
+                    meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
                     Text(liveState == .speaking ? copy.translateNow : copy.autoListening)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(idleText)
-                        .thaiText(lineSpacing: 3)
+                        .thaiText(for: lang, lineSpacing: 3)
                         .truncatingLabel(minimumScale: 0.75)
-                        .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                        .padding(.vertical, 2)
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
@@ -233,11 +269,15 @@ public struct PartnerBottomDockView: View {
     private var manualMicRow: some View {
         let isRecordingHere = isManualActiveForThisPane && liveState == .speaking
         let isConnectingHere = isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting)
-        let isLiveSpeakingHere = isManualActiveForThisPane && isPlayingLiveAudio
+        let isLiveSpeakingHere = isPlayingLiveAudio && !isRecordingHere && !isManualBusyElsewhere
+        let micDisabled = isManualBusyElsewhere || isManualTranslating
 
         return HStack(spacing: 10) {
-            if isRecordingHere {
-                Button(action: onCancelManual) {
+            if isRecordingHere || isConnectingHere {
+                Button(action: {
+                    resetHoldGesture()
+                    onCancelManual()
+                }) {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
@@ -248,7 +288,6 @@ public struct PartnerBottomDockView: View {
                 .accessibilityLabel(copy.cancelRecAria)
             }
 
-            // Hold-to-talk / Tap-to-speak mic bar (VoiceOver accessible via accessibilityAction)
             let micBg: Color = {
                 if isRecordingHere { return Tw.rose600 }
                 if isLiveSpeakingHere { return Tw.emerald600 }
@@ -274,17 +313,17 @@ public struct PartnerBottomDockView: View {
                         Text(isConnectingHere ? copy.connecting : copy.translating)
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 3)
+                            .thaiText(for: lang, lineSpacing: 3)
                             .truncatingLabel(minimumScale: 0.75)
-                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                            .padding(.vertical, 2)
                     } else if isRecordingHere {
-                        AudioBarsView(level: audioLevel, color: .white, active: true, voiceDetected: isVoiceDetected, barHeight: 16)
+                        meterBars(color: .white, active: true)
                         Text(holdTriggered ? copy.finishTranslate : copy.doneTranslate)
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 3)
+                            .thaiText(for: lang, lineSpacing: 3)
                             .truncatingLabel(minimumScale: 0.75)
-                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                            .padding(.vertical, 2)
                     } else if isLiveSpeakingHere {
                         Image(systemName: "hand.raised.fill")
                             .font(.subheadline.weight(.bold))
@@ -292,9 +331,9 @@ public struct PartnerBottomDockView: View {
                         Text(copy.replyNow)
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 3)
+                            .thaiText(for: lang, lineSpacing: 3)
                             .truncatingLabel(minimumScale: 0.75)
-                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                            .padding(.vertical, 2)
                     } else {
                         Image(systemName: "mic.fill")
                             .font(.body.weight(.semibold))
@@ -302,70 +341,60 @@ public struct PartnerBottomDockView: View {
                         Text(isYourTurn ? copy.yourTurnReply : copy.tapToSpeak)
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 3)
+                            .thaiText(for: lang, lineSpacing: 3)
                             .truncatingLabel(minimumScale: 0.75)
-                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
+                            .padding(.vertical, 2)
                     }
                 }
                 .padding(.horizontal, 14)
             }
             .frame(maxWidth: .infinity)
             .frame(height: barHeight)
-            .opacity((isManualBusyElsewhere || isManualTranslating) ? 0.45 : 1.0)
+            .opacity(micDisabled ? 0.45 : 1.0)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard !isManualBusyElsewhere && !isManualTranslating else { return }
-                        if pressStartTime == nil {
-                            pressStartTime = Date()
-                            holdTriggered = false
-                            if isLiveSpeakingHere || !isManualActiveForThisPane {
-                                startedDuringThisPress = true
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                onManualPressStart()
-                            } else {
-                                startedDuringThisPress = false
-                            }
-                        } else if startedDuringThisPress, !holdTriggered, let t0 = pressStartTime,
-                                  Date().timeIntervalSince(t0) >= 0.35 {
-                            holdTriggered = true
-                        }
+                    .updating($isPressingMic) { _, state, _ in
+                        state = true
                     }
-                    .onEnded { _ in
-                        defer {
-                            pressStartTime = nil
-                            holdTriggered = false
-                            startedDuringThisPress = false
-                        }
-                        guard !isManualBusyElsewhere && !isManualTranslating else { return }
-                        if startedDuringThisPress {
-                            if let t0 = pressStartTime, Date().timeIntervalSince(t0) >= 0.35 {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onManualPressEnd()
+                    .onChanged { _ in
+                        guard !micDisabled && !isConnectingHere else { return }
+                        if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered {
+                            if isLiveSpeakingHere {
+                                startedDuringThisPress = true
+                                onInterruptLive()
+                                onManualPressStart()
+                                startHoldTimer()
+                            } else if !isManualActiveForThisPane {
+                                startedDuringThisPress = true
+                                onManualPressStart()
+                                startHoldTimer()
                             }
-                        } else if isRecordingHere {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            onManualTap()
                         }
                     }
             )
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(isRecordingHere ? copy.doneTranslate : (isYourTurn ? copy.yourTurnReply : copy.tapToSpeak))
+            .accessibilityLabel(
+                isRecordingHere
+                    ? copy.doneTranslate
+                    : (isLiveSpeakingHere ? copy.replyNow : (isYourTurn ? copy.yourTurnReply : copy.tapToSpeak))
+            )
             .accessibilityAction {
-                guard !isManualBusyElsewhere && !isManualTranslating else { return }
+                guard !micDisabled && !isConnectingHere else { return }
                 if isRecordingHere {
                     onManualTap()
                 } else {
+                    if isLiveSpeakingHere {
+                        onInterruptLive()
+                    }
                     onManualPressStart()
                 }
             }
 
-            if !isRecordingHere {
+            if !isRecordingHere && !isConnectingHere {
                 Button {
                     showComposer = true
-                    isComposerFocused = true
                 } label: {
                     Image(systemName: "keyboard")
                         .font(.subheadline.weight(.semibold))
@@ -376,18 +405,51 @@ public struct PartnerBottomDockView: View {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                         )
+                        .opacity(micDisabled ? 0.45 : 1.0)
                 }
                 .buttonStyle(.plain)
-                .disabled(isManualBusyElsewhere || isManualTranslating)
+                .disabled(micDisabled)
                 .accessibilityLabel(copy.openKeyboardAria)
             }
         }
     }
 
+    private func startHoldTimer() {
+        holdTimerTask?.cancel()
+        holdTimerTask = Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            holdTriggered = true
+        }
+    }
+
+    private func handleMicPressEndedOrCancelled() {
+        let wasStartedHere = startedDuringThisPress
+        let wasHold = holdTriggered
+        resetHoldGesture()
+
+        guard !isManualBusyElsewhere && !isManualTranslating else { return }
+        if wasStartedHere {
+            if wasHold {
+                onManualPressEnd()
+            }
+        } else if isManualActiveForThisPane && liveState == .speaking {
+            onManualTap()
+        }
+    }
+
+    private func resetHoldGesture() {
+        holdTimerTask?.cancel()
+        holdTimerTask = nil
+        holdTriggered = false
+        startedDuringThisPress = false
+    }
+
     // MARK: - Text Composer
 
     private var textComposerBar: some View {
-        HStack(spacing: 8) {
+        let sendDisabled = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSendingText
+        return HStack(spacing: 8) {
             Button {
                 showComposer = false
                 isComposerFocused = false
@@ -407,6 +469,7 @@ public struct PartnerBottomDockView: View {
                 .focused($isComposerFocused)
                 .submitLabel(.send)
                 .onSubmit { sendDraft() }
+                .onAppear { isComposerFocused = true }
                 .padding(.horizontal, 14)
                 .frame(height: 48)
                 .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -428,9 +491,10 @@ public struct PartnerBottomDockView: View {
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
                 .background(accentFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .opacity(sendDisabled ? 0.45 : 1.0)
             }
             .buttonStyle(.plain)
-            .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSendingText)
+            .disabled(sendDisabled)
             .accessibilityLabel(copy.sendAria)
         }
     }

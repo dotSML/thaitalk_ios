@@ -7,6 +7,7 @@ public struct PaneCopy: Sendable {
         public let shortcutLabel: String
         public let quickPresetsLabel: String
         public let presets: [LivePresetId: String]
+        public let presetSubtitles: [LivePresetId: String]
         public let customBadge: String
         public let translatorLabel: String
         public let modelHints: [LiveModelId: String]
@@ -64,6 +65,7 @@ public struct PaneCopy: Sendable {
         public let pauseMic: String
         public let resumeMic: String
         public let clearHistoryAria: String
+        public let scrollToLatestLabel: String
         public let onLabel: String
         public let offLabel: String
     }
@@ -212,6 +214,7 @@ public struct PaneCopy: Sendable {
                 "queue_busy": "กำลังทยอยแปลให้ทันบทสนทนา…",
                 "model_fallback": "สลับไปใช้โมเดลแปลสำรองชั่วคราว",
                 "tts_fallback": "สลับไปใช้เสียงพูดสำรองชั่วคราว",
+                "entity_mismatch": "ชื่อหรือตัวเลขอาจคลาดเคลื่อน — ตรวจสอบและแตะเพื่อแก้",
             ],
             listeningTimer: "กำลังฟัง…",
             voiceLocked: "จับเสียงพูดแล้ว",
@@ -250,7 +253,13 @@ public struct PaneCopy: Sendable {
                 subtitle: "ระบบแปล เสียงพูด บริบท และวงสนทนา",
                 shortcutLabel: "ตั้งค่าแปลสด",
                 quickPresetsLabel: "พรีเซ็ตด่วน",
-                presets: [.fast: "ไว", .regular: "ปกติ", .pro: "โปร"],
+                presets: [.fast: "ไว", .haiku: "Haiku 5.5", .regular: "ปกติ", .pro: "โปร"],
+                presetSubtitles: [
+                    .fast: "หน่วงต่ำสุด",
+                    .haiku: "AI ไวมาก",
+                    .regular: "เสียงสดในตัว",
+                    .pro: "เข้าใจลึกซึ้ง",
+                ],
                 customBadge: "กำหนดเอง",
                 translatorLabel: "ระบบแปล",
                 modelHints: [
@@ -345,6 +354,7 @@ public struct PaneCopy: Sendable {
                 pauseMic: "พักไมค์",
                 resumeMic: "เปิดไมค์",
                 clearHistoryAria: "ล้างบทสนทนา",
+                scrollToLatestLabel: "เลื่อนไปล่าสุด",
                 onLabel: "เปิด",
                 offLabel: "ปิด"
             )
@@ -399,6 +409,7 @@ public struct PaneCopy: Sendable {
                 "queue_busy": "Jõuame vestlusele järele…",
                 "model_fallback": "Lülituti varutõlkemudelile",
                 "tts_fallback": "Lülituti varuhäälele",
+                "entity_mismatch": "Nimi või number võib erineda — kontrolli ja puuduta parandamiseks",
             ],
             listeningTimer: "Räägid…",
             voiceLocked: "Hääl tuvastatud",
@@ -437,7 +448,13 @@ public struct PaneCopy: Sendable {
                 subtitle: "Tõlkemudel, hääl, kontekst ja seltskond",
                 shortcutLabel: "Otsetõlke seaded",
                 quickPresetsLabel: "Kiirvalikud",
-                presets: [.fast: "Kiire", .regular: "Tavaline", .pro: "Pro"],
+                presets: [.fast: "Kiire", .haiku: "Haiku 5.5", .regular: "Tavaline", .pro: "Pro"],
+                presetSubtitles: [
+                    .fast: "Väikseim viivitus",
+                    .haiku: "Ülikiire AI",
+                    .regular: "Sisseehitatud hääl",
+                    .pro: "Sügavam nüanss",
+                ],
                 customBadge: "Kohandatud",
                 translatorLabel: "Tõlkemudel",
                 modelHints: [
@@ -530,6 +547,7 @@ public struct PaneCopy: Sendable {
                 pauseMic: "Paus",
                 resumeMic: "Jätka",
                 clearHistoryAria: "Puhasta vestlus",
+                scrollToLatestLabel: "Keri viimase juurde",
                 onLabel: "Sees",
                 offLabel: "Väljas"
             )
@@ -584,6 +602,7 @@ public struct PaneCopy: Sendable {
                 "queue_busy": "Catching up with conversation…",
                 "model_fallback": "Switched to backup translator model",
                 "tts_fallback": "Switched to backup voice",
+                "entity_mismatch": "A name or number may have shifted — check & tap to fix",
             ],
             listeningTimer: "Speaking…",
             voiceLocked: "Voice locked",
@@ -622,7 +641,13 @@ public struct PaneCopy: Sendable {
                 subtitle: "Translator, voice, context & Gathering",
                 shortcutLabel: "Live settings",
                 quickPresetsLabel: "Quick presets",
-                presets: [.fast: "Fast", .regular: "Regular", .pro: "Pro"],
+                presets: [.fast: "Fast", .haiku: "Haiku 5.5", .regular: "Regular", .pro: "Pro"],
+                presetSubtitles: [
+                    .fast: "Lowest latency",
+                    .haiku: "Ultra-fast AI",
+                    .regular: "Native live voice",
+                    .pro: "Deep nuance",
+                ],
                 customBadge: "Custom",
                 translatorLabel: "Translator",
                 modelHints: [
@@ -715,6 +740,7 @@ public struct PaneCopy: Sendable {
                 pauseMic: "Pause",
                 resumeMic: "Resume",
                 clearHistoryAria: "Clear conversation",
+                scrollToLatestLabel: "Scroll to latest",
                 onLabel: "On",
                 offLabel: "Off"
             )

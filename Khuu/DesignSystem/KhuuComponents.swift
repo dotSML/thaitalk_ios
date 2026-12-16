@@ -11,11 +11,12 @@ public struct KhuuAlertBanner: View {
     }
 
     public struct Action: Identifiable {
-        public let id = UUID()
+        public let id: String
         public let title: String
         public let handler: () -> Void
 
-        public init(_ title: String, handler: @escaping () -> Void) {
+        public init(id: String? = nil, _ title: String, handler: @escaping () -> Void) {
+            self.id = id ?? title
             self.title = title
             self.handler = handler
         }
@@ -26,6 +27,7 @@ public struct KhuuAlertBanner: View {
     public let icon: String?
     public let message: String
     public let actions: [Action]
+    public let dismissAria: String
     public let onDismiss: (() -> Void)?
 
     public init(
@@ -33,12 +35,14 @@ public struct KhuuAlertBanner: View {
         icon: String? = nil,
         message: String,
         actions: [Action] = [],
+        dismissAria: String = "Dismiss",
         onDismiss: (() -> Void)? = nil
     ) {
         self.tone = tone
         self.icon = icon
         self.message = message
         self.actions = actions
+        self.dismissAria = dismissAria
         self.onDismiss = onDismiss
     }
 
@@ -71,10 +75,10 @@ public struct KhuuAlertBanner: View {
 
     private var iconColor: Color {
         switch tone {
-        case .warning: return Tw.amber600
-        case .info: return Tw.blue600
-        case .error: return Tw.rose600
-        case .success: return Tw.emerald600
+        case .warning: return colorScheme == .dark ? Tw.amber400 : Tw.amber600
+        case .info: return colorScheme == .dark ? Tw.blue400 : Tw.blue600
+        case .error: return colorScheme == .dark ? Tw.rose400 : Tw.rose600
+        case .success: return colorScheme == .dark ? Tw.emerald400 : Tw.emerald600
         }
     }
 
@@ -92,11 +96,12 @@ public struct KhuuAlertBanner: View {
             Image(systemName: icon ?? defaultIcon)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
 
             Text(message)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(textColor)
-                .thaiText(lineSpacing: 3)
+                .thaiTextIfNeeded(message, lineSpacing: 3)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 4)
@@ -108,8 +113,8 @@ public struct KhuuAlertBanner: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(iconColor)
                 .atomicLabel()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
                 .background(iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .buttonStyle(.plain)
             }
@@ -118,11 +123,12 @@ public struct KhuuAlertBanner: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(textColor.opacity(0.7))
-                        .padding(4)
+                        .foregroundStyle(textColor.opacity(0.8))
+                        .frame(minWidth: 32, minHeight: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss")
+                .accessibilityLabel(dismissAria)
             }
         }
         .padding(.horizontal, 10)
@@ -189,16 +195,17 @@ public struct KhuuSheetHeader: View {
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .background(tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.headline.weight(.bold))
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                    .thaiText(lineSpacing: 3)
+                    .thaiTextIfNeeded(title, lineSpacing: 3)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(lineSpacing: 3)
+                    .thaiTextIfNeeded(subtitle, lineSpacing: 3)
             }
             Spacer()
         }
@@ -228,38 +235,57 @@ public struct PulsingDot: View {
             .frame(width: size, height: size)
             .scaleEffect(active && !reduceMotion && pulse ? 1.25 : 1.0)
             .opacity(active && !reduceMotion && pulse ? 0.55 : 1.0)
+            .accessibilityHidden(true)
             .onAppear {
-                guard active, !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                    pulse = true
-                }
+                updatePulseAnimation()
             }
-            .onChange(of: active) { _, nowActive in
-                if nowActive && !reduceMotion {
-                    withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                        pulse = true
-                    }
-                } else {
-                    pulse = false
-                }
+            .onDisappear {
+                pulse = false
             }
+            .onChange(of: active) { _, _ in
+                updatePulseAnimation()
+            }
+            .onChange(of: reduceMotion) { _, _ in
+                updatePulseAnimation()
+            }
+    }
+
+    private func updatePulseAnimation() {
+        if active && !reduceMotion {
+            pulse = false
+            withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        } else {
+            withAnimation(nil) {
+                pulse = false
+            }
+        }
     }
 }
 
-// MARK: - Centered Wrapping FlowLayout
+// MARK: - Wrapping FlowLayout (Width-Clamped & Configurable Alignment)
 
 public struct FlowLayout: Layout {
     public var spacing: CGFloat = 8
+    public var alignment: HorizontalAlignment = .center
 
-    public init(spacing: CGFloat = 8) {
+    public init(spacing: CGFloat = 8, alignment: HorizontalAlignment = .center) {
         self.spacing = spacing
+        self.alignment = alignment
     }
 
     public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
         let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
         let totalHeight = rows.reduce(CGFloat(0)) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * spacing
-        let width = proposal.width ?? rows.map(\.width).max() ?? 0
+        let widestRow = rows.map(\.width).max() ?? 0
+        let width: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            width = proposedWidth
+        } else {
+            width = widestRow
+        }
         return CGSize(width: width, height: totalHeight)
     }
 
@@ -267,11 +293,19 @@ public struct FlowLayout: Layout {
         let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
         var y = bounds.minY
         for row in rows {
-            var x = bounds.minX + max(0, (bounds.width - row.width) / 2)
+            var x: CGFloat
+            switch alignment {
+            case .leading:
+                x = bounds.minX
+            case .trailing:
+                x = bounds.maxX - row.width
+            default:
+                x = bounds.minX + max(0, (bounds.width - row.width) / 2)
+            }
             for item in row.items {
                 item.subview.place(
                     at: CGPoint(x: x, y: y + (row.height - item.size.height) / 2),
-                    proposal: ProposedViewSize(item.size)
+                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
                 )
                 x += item.size.width + spacing
             }
@@ -292,8 +326,15 @@ public struct FlowLayout: Layout {
 
     private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
         var rows: [Row] = [Row()]
+        let childProposal = ProposedViewSize(
+            width: maxWidth.isFinite ? max(0, maxWidth) : nil,
+            height: nil
+        )
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            var size = subview.sizeThatFits(childProposal)
+            if maxWidth.isFinite && size.width > maxWidth {
+                size.width = maxWidth
+            }
             let needed = rows[rows.count - 1].items.isEmpty ? size.width : rows[rows.count - 1].width + spacing + size.width
             if needed > maxWidth && !rows[rows.count - 1].items.isEmpty {
                 rows.append(Row())

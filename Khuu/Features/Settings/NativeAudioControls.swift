@@ -31,21 +31,35 @@ public struct SystemAudioRoutePickerButton: UIViewRepresentable {
 /// Native iOS system Microphone Mode selector (Voice Isolation / Standard / Wide Spectrum).
 public struct MicModePickerButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    public let title: String
     public let modeLabel: String
     public let isVoiceIsolation: Bool
     public let isPreparing: Bool
+    public let subtitleOverride: String?
     public let action: () -> Void
 
     public init(
+        title: String = "iOS Mic Mode",
         modeLabel: String,
         isVoiceIsolation: Bool,
         isPreparing: Bool = false,
+        subtitleOverride: String? = nil,
         action: @escaping () -> Void
     ) {
+        self.title = title
         self.modeLabel = modeLabel
         self.isVoiceIsolation = isVoiceIsolation
         self.isPreparing = isPreparing
+        self.subtitleOverride = subtitleOverride
         self.action = action
+    }
+
+    private var subtitleText: String {
+        if let subtitleOverride { return subtitleOverride }
+        if isVoiceIsolation {
+            return "Current: \(modeLabel) · Tap to change"
+        }
+        return "Current: \(modeLabel) · Tap to enable Voice Isolation"
     }
 
     public var body: some View {
@@ -54,11 +68,12 @@ public struct MicModePickerButton: View {
                 Image(systemName: isVoiceIsolation ? "waveform.badge.mic" : "mic.circle")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isVoiceIsolation ? KhuuTheme.emerald : KhuuTheme.deepTeal)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("iOS Mic Mode")
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                    Text("Current: \(modeLabel) (tap to open Voice Isolation)")
+                    Text(subtitleText)
                         .font(.caption2)
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 }
@@ -70,11 +85,15 @@ public struct MicModePickerButton: View {
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isPreparing)
+        .opacity(isPreparing ? 0.6 : 1.0)
+        .accessibilityLabel("\(title): \(modeLabel)")
     }
 }

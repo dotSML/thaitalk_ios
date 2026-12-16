@@ -29,11 +29,7 @@ public struct PartnerStatusActionsView: View {
     public let isVoiceDetected: Bool
     public let replayingTurnId: String?
     public let replayingSlow: Bool
-
-    @Binding public var editingTurnId: String?
-    @Binding public var editDraft: String
-    public let isSavingFix: Bool
-    @FocusState.Binding public var isFixFocused: Bool
+    public let editingTurnId: String?
 
     public let onOpenProfile: () -> Void
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
@@ -41,8 +37,6 @@ public struct PartnerStatusActionsView: View {
     public let onInterruptLive: () -> Void
     public let onReplay: (ConversationTurn, Bool) -> Void
     public let onBeginFix: (ConversationTurn) -> Void
-    public let onCancelFix: () -> Void
-    public let onSaveFix: () -> Void
 
     public init(
         lang: LanguageCode,
@@ -67,18 +61,13 @@ public struct PartnerStatusActionsView: View {
         isVoiceDetected: Bool,
         replayingTurnId: String?,
         replayingSlow: Bool,
-        editingTurnId: Binding<String?>,
-        editDraft: Binding<String>,
-        isSavingFix: Bool,
-        isFixFocused: FocusState<Bool>.Binding,
+        editingTurnId: String?,
         onOpenProfile: @escaping () -> Void,
         onChangePartnerLanguage: @escaping (PartnerLanguage) -> Void,
         onToggleLiveMute: @escaping () -> Void,
         onInterruptLive: @escaping () -> Void,
         onReplay: @escaping (ConversationTurn, Bool) -> Void,
-        onBeginFix: @escaping (ConversationTurn) -> Void,
-        onCancelFix: @escaping () -> Void,
-        onSaveFix: @escaping () -> Void
+        onBeginFix: @escaping (ConversationTurn) -> Void
     ) {
         self.lang = lang
         self.copy = copy
@@ -102,18 +91,13 @@ public struct PartnerStatusActionsView: View {
         self.isVoiceDetected = isVoiceDetected
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
-        self._editingTurnId = editingTurnId
-        self._editDraft = editDraft
-        self.isSavingFix = isSavingFix
-        self._isFixFocused = isFixFocused
+        self.editingTurnId = editingTurnId
         self.onOpenProfile = onOpenProfile
         self.onChangePartnerLanguage = onChangePartnerLanguage
         self.onToggleLiveMute = onToggleLiveMute
         self.onInterruptLive = onInterruptLive
         self.onReplay = onReplay
         self.onBeginFix = onBeginFix
-        self.onCancelFix = onCancelFix
-        self.onSaveFix = onSaveFix
     }
 
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
@@ -121,10 +105,6 @@ public struct PartnerStatusActionsView: View {
 
     // MARK: - Adaptive header tiers
 
-    /// Header density tiers, tried in order by `ViewThatFits` until one fits the pane width.
-    /// Mirrors the web strip (`PartnerStatusActions.tsx` / `PartnerPane.tsx`): labels collapse to
-    /// icons first (web hides Slow/Fix text below `sm`), then the EN/ET switch yields to the
-    /// history stepper. All strings stay in `PaneCopy`; collapsed controls keep accessibility labels.
     fileprivate enum HeaderTier: CaseIterable {
         case full
         case iconSecondary
@@ -134,10 +114,9 @@ public struct PartnerStatusActionsView: View {
         var showsSlowLabel: Bool { self == .full }
         var showsFixLabel: Bool { self == .full }
         var showsListenLabel: Bool { self == .full || self == .iconSecondary }
-        var stepperButtonWidth: CGFloat { self == .full ? 34 : 30 }
+        var stepperButtonWidth: CGFloat { self == .full ? 36 : 32 }
         var rowSpacing: CGFloat { self == .full ? 8 : 6 }
         var actionSpacing: CGFloat { self == .full ? 6 : 4 }
-        /// Web: `showHistoryStepper ? 'hidden sm:inline-flex'` for the EN/ET switch.
         var yieldsLanguageToggleToStepper: Bool { self == .minimal }
     }
 
@@ -163,7 +142,7 @@ public struct PartnerStatusActionsView: View {
             headerRow(.iconAll)
             headerRow(.minimal)
         }
-        .frame(minHeight: 40)
+        .frame(minHeight: 44)
     }
 
     private func headerRow(_ tier: HeaderTier) -> some View {
@@ -185,13 +164,11 @@ public struct PartnerStatusActionsView: View {
 
             Spacer(minLength: 4)
 
-            // Controls keep their ideal width; the profile pill is the only flexible element.
             rightStatusOrActions(tier)
                 .layoutPriority(1)
         }
     }
 
-    /// PWA-parity compact EN / ET segmented pill (`bg-white dark:bg-slate-900 border-blue-200 dark:border-slate-700`).
     private var partnerLanguageSegmentedControl: some View {
         HStack(spacing: 2) {
             ForEach([PartnerLanguage.en, PartnerLanguage.et], id: \.self) { option in
@@ -207,7 +184,7 @@ public struct PartnerStatusActionsView: View {
                                 : KhuuTheme.secondaryText(colorScheme)
                         )
                         .padding(.horizontal, 9)
-                        .frame(height: 26)
+                        .frame(minHeight: 32)
                         .background(
                             selected
                                 ? (colorScheme == .dark ? Tw.blue600 : Tw.blue700)
@@ -216,6 +193,8 @@ public struct PartnerStatusActionsView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(option.fullLabel)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(2)
@@ -229,7 +208,7 @@ public struct PartnerStatusActionsView: View {
         )
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Partner Language")
+        .accessibilityLabel(copy.langFull)
     }
 
     private var profileButton: some View {
@@ -244,18 +223,17 @@ public struct PartnerStatusActionsView: View {
                         .atomicLabel()
                     Text(speakerGender.shortLabel(for: lang))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(accentText.opacity(0.8))
+                        .foregroundStyle(accentText.opacity(0.85))
                         .truncatingLabel(minimumScale: 0.8)
                 }
                 Image(systemName: "slider.horizontal.3")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accentText.opacity(0.7))
+                    .foregroundStyle(accentText.opacity(0.75))
             }
             .foregroundStyle(accentText)
             .padding(.horizontal, 8)
-            // Thai stacked vowels/tone marks need real vertical room inside the button.
             .padding(.vertical, 2)
-            .frame(minHeight: 38)
+            .frame(minHeight: 44)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -269,12 +247,12 @@ public struct PartnerStatusActionsView: View {
                 if isVoiceDetected {
                     PulsingDot(color: Tw.emerald500, size: 7)
                 } else {
-                    Circle().fill(Tw.rose500).frame(width: 7, height: 7)
+                    Circle().fill(Tw.rose500).frame(width: 7, height: 7).accessibilityHidden(true)
                 }
                 Text("\(formatElapsed(recordingElapsedSeconds)) · \(isVoiceDetected ? copy.voiceLocked : copy.listeningTimer)")
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(isVoiceDetected ? Tw.emerald600 : Tw.rose600)
-                    .thaiText(lineSpacing: 2)
+                    .thaiText(for: lang, lineSpacing: 2)
                     .atomicLabel()
             }
             .padding(.horizontal, 10)
@@ -286,7 +264,7 @@ public struct PartnerStatusActionsView: View {
                 Text(copy.translating)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(lineSpacing: 2)
+                    .thaiText(for: lang, lineSpacing: 2)
                     .atomicLabel()
             }
         } else if isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting) {
@@ -295,7 +273,7 @@ public struct PartnerStatusActionsView: View {
                 Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Tw.amber600)
-                    .thaiText(lineSpacing: 2)
+                    .thaiText(for: lang, lineSpacing: 2)
                     .atomicLabel()
             }
         } else if isManualBusyElsewhere {
@@ -304,7 +282,7 @@ public struct PartnerStatusActionsView: View {
                 Text(copy.partnerSpeaking(partnerName))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(lineSpacing: 2)
+                    .thaiText(for: lang, lineSpacing: 2)
                     .truncatingLabel(minimumScale: 0.9)
                     .frame(maxWidth: 160, alignment: .trailing)
             }
@@ -324,13 +302,14 @@ public struct PartnerStatusActionsView: View {
                         let isReplaying = replayingTurnId == turn.id
                         let listenActive = isReplaying && !replayingSlow
                         let slowActive = isReplaying && replayingSlow
+                        let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: partnerLanguage).listenAria
 
                         actionChip(
                             active: listenActive,
                             prominent: true,
                             showsLabel: tier.showsListenLabel,
                             label: copy.listen,
-                            ariaLabel: copy.listenAria,
+                            ariaLabel: targetListenAria,
                             symbol: listenActive ? "speaker.wave.3.fill" : "speaker.wave.2.fill",
                             isBusy: listenActive
                         ) {
@@ -342,7 +321,7 @@ public struct PartnerStatusActionsView: View {
                             prominent: false,
                             showsLabel: tier.showsSlowLabel,
                             label: copy.slow,
-                            ariaLabel: copy.slowAria,
+                            ariaLabel: "\(copy.slowAria) (\(turn.targetLang.fullLabel))",
                             symbol: "tortoise.fill",
                             isBusy: slowActive
                         ) {
@@ -389,7 +368,7 @@ public struct PartnerStatusActionsView: View {
                 }
                 .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: 40)
                 .background(
                     colorScheme == .dark ? Tw.amber950.opacity(0.55) : Tw.amber200.opacity(0.5),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -406,7 +385,7 @@ public struct PartnerStatusActionsView: View {
                         .atomicLabel()
                 }
                 .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
-                .frame(minHeight: 34)
+                .frame(minHeight: 40)
             }
             .buttonStyle(.plain)
         } else if livePreview?.sourceLang == lang {
@@ -430,6 +409,7 @@ public struct PartnerStatusActionsView: View {
                 Circle()
                     .fill(isVoiceDetected ? Tw.emerald500 : Tw.emerald500.opacity(0.65))
                     .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
                 Text(isVoiceDetected ? copy.voiceLocked : copy.liveLabel)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
@@ -438,9 +418,6 @@ public struct PartnerStatusActionsView: View {
         }
     }
 
-    /// One header action (Listen / Slow / Fix). The title is atomic (never wraps, hyphenates, or
-    /// splits Thai marks); when the tier drops the title the control collapses to an icon button
-    /// that keeps `ariaLabel` for VoiceOver.
     private func actionChip(
         active: Bool,
         prominent: Bool,
@@ -470,7 +447,7 @@ public struct PartnerStatusActionsView: View {
                 active ? accentText : (prominent ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
             )
             .padding(.horizontal, showsLabel ? 10 : 0)
-            .frame(minWidth: showsLabel ? 0 : 38, minHeight: 38)
+            .frame(minWidth: showsLabel ? 44 : 42, minHeight: 42)
             .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -484,20 +461,22 @@ public struct PartnerStatusActionsView: View {
     }
 
     private func historyStepper(_ tier: HeaderTier) -> some View {
-        HStack(spacing: 0) {
+        let prevDisabled = selectedIndexFromEnd >= turns.count - 1
+        let nextDisabled = selectedIndexFromEnd <= 0
+        return HStack(spacing: 0) {
             Button {
                 selectedIndexFromEnd = min(turns.count - 1, selectedIndexFromEnd + 1)
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.bold))
-                    .frame(width: tier.stepperButtonWidth, height: 38)
+                    .frame(width: tier.stepperButtonWidth, height: 42)
                     .contentShape(Rectangle())
+                    .opacity(prevDisabled ? 0.35 : 1.0)
             }
             .buttonStyle(.plain)
-            .disabled(selectedIndexFromEnd >= turns.count - 1)
+            .disabled(prevDisabled)
             .accessibilityLabel(copy.prevTurnAria)
 
-            // `n/total` must stay on one line in both the upright and the 180°-rotated pane.
             Text(displayPositionLabel)
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
@@ -509,11 +488,12 @@ public struct PartnerStatusActionsView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
-                    .frame(width: tier.stepperButtonWidth, height: 38)
+                    .frame(width: tier.stepperButtonWidth, height: 42)
                     .contentShape(Rectangle())
+                    .opacity(nextDisabled ? 0.35 : 1.0)
             }
             .buttonStyle(.plain)
-            .disabled(selectedIndexFromEnd <= 0)
+            .disabled(nextDisabled)
             .accessibilityLabel(copy.nextTurnAria)
         }
         .foregroundStyle(KhuuTheme.primaryText(colorScheme))

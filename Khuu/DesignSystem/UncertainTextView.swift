@@ -49,6 +49,8 @@ public enum UncertainTextSegmenter {
         var nextId = 0
 
         for item in resolved {
+            // Strictly guard against any overlapping grapheme-expanded range.
+            guard item.range.lowerBound >= currentIndex else { continue }
             if currentIndex < item.range.lowerBound {
                 let prefix = String(text[currentIndex..<item.range.lowerBound])
                 if !prefix.isEmpty {
@@ -111,10 +113,14 @@ public enum UncertainTextSegmenter {
         if clampedEnd > clampedStart,
            let directRange = utf16RangeToStringRange(in: text, utf16: utf16, start: clampedStart, end: clampedEnd),
            String(text[directRange]) == span.text {
-            return (directRange, clampedEnd)
+            let directEndUnits = utf16.distance(
+                from: utf16.startIndex,
+                to: directRange.upperBound.samePosition(in: utf16) ?? utf16.endIndex
+            )
+            return (directRange, directEndUnits)
         }
 
-        // Bounded ±32 UTF-16 code-unit drift search matching `UncertainText.tsx`
+        // Bounded ±32 UTF-16 code-unit drift search, selecting the occurrence nearest to `clampedStart`.
         let searchMin = max(minStartUnits, clampedStart - 32)
         let searchMax = min(totalUnits, clampedEnd + 32)
         guard searchMin < searchMax,
@@ -122,9 +128,32 @@ public enum UncertainTextSegmenter {
             return nil
         }
 
-        if let found = text.range(of: span.text, range: windowRange) {
-            let foundEndUnits = utf16.distance(from: utf16.startIndex, to: found.upperBound.samePosition(in: utf16) ?? utf16.endIndex)
-            return (found, foundEndUnits)
+        var bestRange: Range<String.Index>?
+        var bestDistance = Int.max
+        var searchStart = windowRange.lowerBound
+
+        while searchStart < windowRange.upperBound,
+              let found = text.range(of: span.text, range: searchStart..<windowRange.upperBound) {
+            let startUnits = utf16.distance(
+                from: utf16.startIndex,
+                to: found.lowerBound.samePosition(in: utf16) ?? utf16.endIndex
+            )
+            if startUnits >= minStartUnits {
+                let dist = abs(startUnits - clampedStart)
+                if dist < bestDistance {
+                    bestDistance = dist
+                    bestRange = found
+                }
+            }
+            searchStart = found.upperBound
+        }
+
+        if let bestRange {
+            let foundEndUnits = utf16.distance(
+                from: utf16.startIndex,
+                to: bestRange.upperBound.samePosition(in: utf16) ?? utf16.endIndex
+            )
+            return (bestRange, foundEndUnits)
         }
         return nil
     }
@@ -189,6 +218,7 @@ public struct UncertainTextView: View {
 
         Text(buildAttributedString(segments: segments, separator: joined.separator, provisional: joined.provisional))
             .font(font)
+            .tint(primaryColor)
             .fixedSize(horizontal: false, vertical: true)
             .environment(\.openURL, OpenURLAction { url in
                 if url.scheme == "khuu", url.host == "fix", let onTapUncertain {
@@ -211,7 +241,7 @@ public struct UncertainTextView: View {
             if segment.span != nil {
                 part.underlineStyle = Text.LineStyle(
                     pattern: .dot,
-                    color: Tw.amber500.opacity(0.85)
+                    color: Tw.amber500.opacity(0.9)
                 )
                 if onTapUncertain != nil {
                     part.link = URL(string: "khuu://fix")
@@ -227,7 +257,10 @@ public struct UncertainTextView: View {
         if !provisional.isEmpty {
             var prov = AttributedString(provisional)
             prov.foregroundColor = secondaryColor.opacity(0.85)
-            prov.font = font.italic()
+            // Avoid synthetic italic on NotoSansThai (clips/slants stacked tone marks).
+            if !KhuuFont.containsThai(provisional) {
+                prov.font = font.italic()
+            }
             result.append(prov)
         }
         return result

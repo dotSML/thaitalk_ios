@@ -8,14 +8,24 @@ public struct ServerConnectionSheet: View {
 
     @State private var baseURLDraft: String = ""
     @State private var tokenDraft: String = ""
+    @State private var showToken: Bool = false
     @State private var isTesting: Bool = false
     @State private var isPreparingOffline: Bool = false
     @State private var statusMessage: String? = nil
     @State private var statusSuccess: Bool = false
+    @State private var testTask: Task<Void, Never>?
 
     public init(vm: ConversationViewModel, offlineService: OfflineTranslationService? = nil) {
         self.vm = vm
         self.offlineService = offlineService
+    }
+
+    public static func formatSampleRate(_ hz: Int) -> String {
+        guard hz > 0 else { return "—" }
+        if hz % 1000 == 0 {
+            return "\(hz / 1000) kHz"
+        }
+        return String(format: "%.1f kHz", Double(hz) / 1000.0)
     }
 
     public var body: some View {
@@ -46,23 +56,58 @@ public struct ServerConnectionSheet: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(isTesting)
 
-                    SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                    HStack(spacing: 8) {
+                        Group {
+                            if showToken {
+                                TextField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                            } else {
+                                SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                            }
+                        }
                         .textContentType(.password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(isTesting)
+
+                        if !tokenDraft.isEmpty {
+                            Button {
+                                tokenDraft = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 32, minHeight: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isTesting)
+                            .accessibilityLabel("Clear API token")
+                        }
+
+                        Button {
+                            showToken.toggle()
+                        } label: {
+                            Image(systemName: showToken ? "eye.slash.fill" : "eye.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 32, minHeight: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isTesting)
+                        .accessibilityLabel(showToken ? "Hide API token" : "Reveal API token")
+                    }
 
                     Button {
-                        Task { await saveAndTestConnection() }
+                        testTask?.cancel()
+                        testTask = Task { await testAndSaveConnection() }
                     } label: {
                         HStack {
                             Spacer()
                             if isTesting {
                                 ProgressView().controlSize(.small).tint(.white)
-                                Text("Unlocking…")
+                                Text("Testing & Unlocking…")
                                     .fontWeight(.semibold)
                             } else {
-                                Label("Unlock Khuu", systemImage: "checkmark.shield.fill")
+                                Label("Save & Test Connection", systemImage: "checkmark.shield.fill")
                                     .fontWeight(.bold)
                             }
                             Spacer()
@@ -147,7 +192,7 @@ public struct ServerConnectionSheet: View {
                         Text("Output Route Picker")
                         Spacer()
                         SystemAudioRoutePickerButton()
-                            .frame(width: 34, height: 34)
+                            .frame(width: 44, height: 44)
                     }
 
                     MicModePickerButton(
@@ -162,7 +207,7 @@ public struct ServerConnectionSheet: View {
 
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
                     LabeledContent("Output", value: vm.audioRoute.currentOutputPortSummary)
-                    LabeledContent("Sample Rate", value: "\(vm.audioRoute.actualInputSampleRateHz / 1000) kHz")
+                    LabeledContent("Sample Rate", value: Self.formatSampleRate(vm.audioRoute.actualInputSampleRateHz))
                     LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
 
                     if let notice = vm.audioRoute.fallbackNotice {
@@ -192,7 +237,13 @@ public struct ServerConnectionSheet: View {
                             }
                         }
 
-                        if offlineService.packStatus != .installed && offlineService.packStatus != .unsupported {
+                        LabeledContent("On-Device Speech Models") {
+                            Text(offlineService.speechAssetsInstalled ? "Installed" : "Not Downloaded")
+                                .foregroundStyle(offlineService.speechAssetsInstalled ? Tw.emerald600 : .secondary)
+                                .fontWeight(offlineService.speechAssetsInstalled ? .semibold : .regular)
+                        }
+
+                        if (!offlineService.isFullyReadyOffline) && offlineService.packStatus != .unsupported {
                             Button {
                                 isPreparingOffline = true
                                 Task {
@@ -202,7 +253,7 @@ public struct ServerConnectionSheet: View {
                             } label: {
                                 HStack {
                                     Label(
-                                        isPreparingOffline ? "Preparing Offline Pack…" : "Download EN ↔ TH Offline Pack",
+                                        isPreparingOffline ? "Preparing Offline Packs…" : "Download EN ↔ TH Offline Packs",
                                         systemImage: "arrow.down.circle"
                                     )
                                     if isPreparingOffline {
@@ -219,23 +270,21 @@ public struct ServerConnectionSheet: View {
             .navigationTitle("Server & Audio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if vm.capabilities != nil {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") {
-                            saveFieldsOnly()
-                            dismiss()
-                        }
-                        .fontWeight(.semibold)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(vm.capabilities != nil ? "Done" : "Close") {
+                        dismiss()
                     }
+                    .fontWeight(.semibold)
                 }
             }
-            .interactiveDismissDisabled(vm.capabilities == nil)
             .onAppear {
                 baseURLDraft = vm.api.currentBaseURLString()
                 tokenDraft = vm.api.currentAPIToken()
                 vm.audioRoute.refreshRouteSnapshot()
             }
             .onDisappear {
+                testTask?.cancel()
+                testTask = nil
                 vm.stopMicrophoneModeProbe()
             }
         }
@@ -246,6 +295,7 @@ public struct ServerConnectionSheet: View {
             Circle()
                 .fill(ready ? Tw.emerald600 : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
             Text(name)
                 .font(.caption.weight(.bold))
         }
@@ -259,43 +309,56 @@ public struct ServerConnectionSheet: View {
         )
     }
 
-    private func saveFieldsOnly() {
-        let cleanURL = baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanURL.isEmpty {
-            try? vm.keychain.saveString(cleanURL, for: .serverBaseURL)
-        }
-        let cleanToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanToken.isEmpty {
-            vm.keychain.delete(for: .backendAPIToken)
-        } else {
-            try? vm.keychain.saveString(cleanToken, for: .backendAPIToken)
-        }
-    }
-
-    private func saveAndTestConnection() async {
-        saveFieldsOnly()
-        isTesting = true
+    /// Validates and tests connectivity BEFORE persisting to Keychain so broken inputs never overwrite working credentials.
+    private func testAndSaveConnection() async {
         statusMessage = nil
-        defer { isTesting = false }
-
-        let urlToCheck = baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalizedURL = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true) else {
+            statusSuccess = false
+            statusMessage = KhuuAPIError.invalidBaseURL.localizedDescription
+            return
+        }
         let tokenToCheck = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        isTesting = true
+        defer { isTesting = false }
+
         do {
-            let health = try await vm.api.checkHealth(baseURLOverride: urlToCheck)
+            let health = try await vm.api.checkHealth(baseURLOverride: normalizedURL)
+            guard !Task.isCancelled else { return }
             guard health.ok else {
                 statusSuccess = false
                 statusMessage = "Server health check returned ok=false."
                 return
             }
             let caps = try await vm.api.fetchLiveCapabilities(
-                baseURLOverride: urlToCheck,
+                baseURLOverride: normalizedURL,
                 tokenOverride: tokenToCheck
             )
-            await vm.refreshCapabilities()
+            guard !Task.isCancelled else { return }
+
+            let prevURL = vm.api.currentBaseURLString()
+            let prevToken = vm.api.currentAPIToken()
+
+            // Persist verified credentials only after health + capabilities succeed.
+            try? vm.keychain.saveString(normalizedURL, for: .serverBaseURL)
+            if tokenToCheck.isEmpty {
+                vm.keychain.delete(for: .backendAPIToken)
+            } else {
+                try? vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
+            }
+            baseURLDraft = normalizedURL
+
+            // Reuse fetched capabilities directly (no duplicate network round-trip).
+            vm.applyCapabilities(caps)
+            if prevURL != normalizedURL || prevToken != tokenToCheck {
+                vm.handleServerSettingsChanged()
+            }
+
             let activeCount = caps.models.filter(\.available).count
             statusSuccess = true
             statusMessage = "Connected! \(activeCount) live models ready."
+        } catch is CancellationError {
+            return
         } catch {
             statusSuccess = false
             statusMessage = error.localizedDescription

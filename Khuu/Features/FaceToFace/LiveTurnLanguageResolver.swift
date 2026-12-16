@@ -2,13 +2,12 @@ import Foundation
 
 /// Fills in `sourceLang` / `targetLang` on a live snapshot when the stream has not supplied them yet.
 ///
-/// Mirrors `resolveLiveTurnLanguages` / `detectPrimaryLanguage` in
-/// `src/utils/liveTranscriptLogic.ts`. Without this, a snapshot with unknown languages was handed to
-/// *both* panes as "the speaker", so the listening pane rendered the source transcript (Thai again)
-/// and the translated English output was never shown while Live was running.
+/// Mirrors `resolveLiveTurnLanguages` / `detectPrimaryLanguage` in `src/utils/liveTranscriptLogic.ts`.
 public enum LiveTurnLanguageResolver {
-    /// Order of precedence (same as web): manual speaker → server hint → script detection of the
-    /// input → script detection of the output → partner speaks to Thai.
+    private static let estonianDiacritics = Set<UnicodeScalar>("ÄÖÜÕäöüõŠŽšž".unicodeScalars)
+
+    /// Order of precedence: manual speaker → server hint (full or single-sided) → script detection of
+    /// input → script detection of output → partner speaks to Thai.
     public static func resolve(
         _ snapshot: LiveTurnSnapshot,
         partnerLang: LanguageCode,
@@ -37,47 +36,69 @@ public enum LiveTurnLanguageResolver {
         partner: LanguageCode,
         speaker: LanguageCode?
     ) -> (source: LanguageCode, target: LanguageCode) {
+        let safePartner: LanguageCode = partner == .th ? .en : partner
+
         if let speaker {
-            return speaker == .th ? (.th, partner) : (partner, .th)
+            return speaker == .th ? (.th, safePartner) : (safePartner, .th)
         }
         if let s = hintSource, let t = hintTarget, (s == .th) != (t == .th) {
-            // Normalise any non-Thai side onto the active partner language so pane matching is stable.
-            return (s == .th ? .th : partner, t == .th ? .th : partner)
+            return (s == .th ? .th : safePartner, t == .th ? .th : safePartner)
+        }
+        if let s = hintSource, hintTarget == nil {
+            let normSrc: LanguageCode = (s == .th) ? .th : safePartner
+            return (normSrc, normSrc == .th ? safePartner : .th)
+        }
+        if let t = hintTarget, hintSource == nil {
+            let normTgt: LanguageCode = (t == .th) ? .th : safePartner
+            return (normTgt == .th ? safePartner : .th, normTgt)
         }
         if hasLetters(input) {
-            let source = detectPrimaryLanguage(input, partner: partner)
-            return (source, source == .th ? partner : .th)
+            let source = detectPrimaryLanguage(input, partner: safePartner)
+            return (source, source == .th ? safePartner : .th)
         }
         if hasLetters(output) {
-            let target = detectPrimaryLanguage(output, partner: partner)
-            return (target == .th ? partner : .th, target)
+            let target = detectPrimaryLanguage(output, partner: safePartner)
+            return (target == .th ? safePartner : .th, target)
         }
-        return (partner, .th)
+        return (safePartner, .th)
     }
 
-    /// Script-based detection: Thai if Thai letters dominate (or are the only script), else partner.
+    /// Script-based detection: Thai if Thai letters dominate (excluding Thai digits/currency/punctuation),
+    /// counting both ASCII Latin and Estonian diacritic letters on the partner side.
     public static func detectPrimaryLanguage(_ text: String, partner: LanguageCode) -> LanguageCode {
+        let safePartner: LanguageCode = partner == .th ? .en : partner
         var thai = 0
         var latin = 0
         for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if v >= 0x0E00 && v <= 0x0E7F {
+            if isThaiLetterScalar(scalar) {
                 thai += 1
-            } else if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+            } else if isLatinOrEstonianLetterScalar(scalar) {
                 latin += 1
             }
         }
-        if thai == 0 { return partner }
+        if thai == 0 { return safePartner }
         if latin == 0 { return .th }
-        return thai > latin ? .th : partner
+        return thai > latin ? .th : safePartner
+    }
+
+    private static func isThaiLetterScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        // Thai consonants/vowels/tone marks (U+0E01...U+0E3A, U+0E40...U+0E4E);
+        // intentionally excludes currency symbol ฿ (U+0E3F), Thai digits ๐-๙ (U+0E50...U+0E59), and punctuation.
+        return (v >= 0x0E01 && v <= 0x0E3A) || (v >= 0x0E40 && v <= 0x0E4E)
+    }
+
+    private static func isLatinOrEstonianLetterScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+            return true
+        }
+        return estonianDiacritics.contains(scalar)
     }
 
     private static func hasLetters(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
-            let v = scalar.value
-            return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
-                || (v >= 0x0E00 && v <= 0x0E7F)
-                || "ÄÖÜÕäöüõŠŽšž".unicodeScalars.contains(scalar)
+            isThaiLetterScalar(scalar) || isLatinOrEstonianLetterScalar(scalar)
         }
     }
 }

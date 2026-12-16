@@ -14,23 +14,30 @@ public enum KhuuHapticCue: Sendable {
 }
 
 /// CoreHaptics engine with tactile voice-lifecycle cues and UIKit fallback.
+/// Defers engine startup until first cue or explicit foreground resume.
 @MainActor
 public final class HapticsController {
     public var isEnabled: Bool = true
     private var engine: CHHapticEngine?
+    private var isEngineRunning: Bool = false
     private let supportsHaptics: Bool
 
     public init() {
         self.supportsHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-        prepareEngineIfNeeded()
     }
 
     public func restartEngineIfNeeded() {
         guard isEnabled, supportsHaptics else { return }
         if engine == nil {
-            prepareEngineIfNeeded()
-        } else {
-            try? engine?.start()
+            createEngineIfNeeded()
+        }
+        guard let engine, !isEngineRunning else { return }
+        do {
+            try engine.start()
+            isEngineRunning = true
+        } catch {
+            self.engine = nil
+            self.isEngineRunning = false
         }
     }
 
@@ -42,7 +49,7 @@ public final class HapticsController {
         }
 
         if engine == nil {
-            prepareEngineIfNeeded()
+            createEngineIfNeeded()
         }
         guard let engine else {
             playFallbackUIKit(cue)
@@ -50,35 +57,49 @@ public final class HapticsController {
         }
 
         do {
-            try engine.start()
+            if !isEngineRunning {
+                try engine.start()
+                isEngineRunning = true
+            }
             let pattern = try buildPattern(for: cue)
             let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
+            // Recreate cleanly on next cue after CoreHaptics / mediaserverd failure.
+            self.engine = nil
+            self.isEngineRunning = false
             playFallbackUIKit(cue)
         }
     }
 
-    private func prepareEngineIfNeeded() {
+    private func createEngineIfNeeded() {
         guard supportsHaptics else { return }
         do {
             let eng = try CHHapticEngine()
+            let engId = ObjectIdentifier(eng)
             eng.playsHapticsOnly = true
             eng.isAutoShutdownEnabled = true
-            eng.stoppedHandler = { [weak self] _ in
+            eng.stoppedHandler = { [weak self] reason in
                 Task { @MainActor [weak self] in
-                    self?.engine = nil
+                    guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
+                    self.isEngineRunning = false
+                    if reason != .idleTimeout {
+                        self.engine = nil
+                    }
                 }
             }
             eng.resetHandler = { [weak self] in
                 Task { @MainActor [weak self] in
-                    try? self?.engine?.start()
+                    guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
+                    self.engine = nil
+                    self.isEngineRunning = false
                 }
             }
-            try eng.start()
             self.engine = eng
+            self.isEngineRunning = false
         } catch {
             self.engine = nil
+            self.isEngineRunning = false
         }
     }
 

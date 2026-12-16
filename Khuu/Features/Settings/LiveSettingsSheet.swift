@@ -7,6 +7,8 @@ public struct LiveSettingsSheet: View {
     @Bindable public var vm: ConversationViewModel
 
     @State private var showDevSettings: Bool = false
+    @State private var glossaryPersistTask: Task<Void, Never>?
+    @State private var hasPendingGlossarySave: Bool = false
 
     public init(vm: ConversationViewModel) {
         self.vm = vm
@@ -48,7 +50,7 @@ public struct LiveSettingsSheet: View {
                     )
                 }
 
-                // Alert banners (Soniox missing, mid-session lock, muted voice, gathering translator notice)
+                // Alert banners
                 if let caps = vm.capabilities, !caps.providers.soniox {
                     Section {
                         KhuuAlertBanner(tone: .error, message: ls.sonioxMissingBanner)
@@ -73,7 +75,7 @@ public struct LiveSettingsSheet: View {
                     .listRowBackground(Color.clear)
                 }
 
-                if vm.settings.gatheringMode && vm.settings.liveModel == .sonioxDirect {
+                if vm.settings.gatheringMode && !vm.settings.liveModel.supportsGathering {
                     Section {
                         KhuuAlertBanner(
                             tone: .info,
@@ -90,6 +92,7 @@ public struct LiveSettingsSheet: View {
                         ForEach(LivePresetId.allCases) { preset in
                             let selected = matchingPreset == preset
                             let available = isModelAvailable(preset.liveModel)
+                                && (preset.liveTts.map { isTtsAvailable($0) } ?? true)
                             Button {
                                 guard available && !isLiveLocked else { return }
                                 applyPreset(preset)
@@ -104,9 +107,9 @@ public struct LiveSettingsSheet: View {
                                                 .font(.caption)
                                         }
                                     }
-                                    Text(preset.subtitle)
+                                    Text(ls.presetSubtitles[preset] ?? preset.subtitle)
                                         .font(.caption2)
-                                        .opacity(selected ? 0.9 : 0.7)
+                                        .opacity(selected ? 0.9 : 0.78)
                                     Text(preset.liveModel.shortLabel)
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6)
@@ -131,10 +134,10 @@ public struct LiveSettingsSheet: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(!available || isLiveLocked)
-                            .sensoryFeedback(.selection, trigger: vm.settings.liveModel)
                         }
                     }
                     .padding(.vertical, 4)
+                    .sensoryFeedback(.selection, trigger: vm.settings.liveModel) { _, _ in vm.settings.hapticsEnabled }
                 } header: {
                     HStack {
                         Text(ls.quickPresetsLabel)
@@ -174,13 +177,13 @@ public struct LiveSettingsSheet: View {
 
                                     Text(providerLabel(for: model))
                                         .font(.caption2)
-                                        .opacity(selected ? 0.85 : 0.65)
+                                        .opacity(selected ? 0.85 : 0.72)
 
                                     HStack(spacing: 4) {
                                         if !available {
                                             KhuuPill(ls.noKey, foreground: Tw.rose600, background: Tw.rose500.opacity(0.15))
                                         }
-                                        if model == .sonioxDirect {
+                                        if !model.supportsGathering {
                                             KhuuPill(ls.gatheringTranslatorBadge, foreground: Tw.amber600, background: Tw.amber500.opacity(0.15))
                                         }
                                     }
@@ -208,21 +211,44 @@ public struct LiveSettingsSheet: View {
                     Text(ls.translatorLabel)
                 } footer: {
                     if let hint = ls.modelHints[vm.settings.liveModel] {
-                        Text(hint).thaiText(lineSpacing: 3)
+                        Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
                     }
                 }
 
-                // Voice (TTS)
+                // Voice (TTS) with capability availability check
                 Section {
                     if vm.settings.liveModel.supportsTtsSelection {
-                        Picker(ls.voiceLabel, selection: $vm.settings.liveTts) {
+                        HStack(spacing: 8) {
                             ForEach(LiveTtsBackend.allCases) { tts in
-                                Text(tts.label).tag(tts)
+                                let selected = vm.settings.liveTts == tts
+                                let available = isTtsAvailable(tts)
+                                Button {
+                                    guard available && !isLiveLocked else { return }
+                                    vm.settings.liveTts = tts
+                                    vm.persistSettings()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(tts.label)
+                                            .font(.subheadline.weight(.semibold))
+                                        if !available {
+                                            KhuuPill(ls.noKey, foreground: Tw.rose600, background: Tw.rose500.opacity(0.15))
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(minHeight: 40)
+                                    .foregroundStyle(selected ? .white : KhuuTheme.primaryText(colorScheme))
+                                    .background(
+                                        selected ? KhuuTheme.deepTeal : KhuuTheme.elevatedSurface(colorScheme),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .opacity(available && !isLiveLocked ? 1.0 : 0.45)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!available || isLiveLocked)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .disabled(isLiveLocked)
-                        .onChange(of: vm.settings.liveTts) { _, _ in vm.persistSettings() }
+                        .padding(.vertical, 2)
                     } else {
                         LabeledContent(ls.voiceLabel, value: ls.voiceBuiltInLabel)
                     }
@@ -231,14 +257,14 @@ public struct LiveSettingsSheet: View {
                 } footer: {
                     if vm.settings.liveModel.supportsTtsSelection {
                         if let hint = ls.voiceHints[vm.settings.liveTts] {
-                            Text(hint).thaiText(lineSpacing: 3)
+                            Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
                         }
                     } else {
-                        Text(ls.voiceBuiltInHint).thaiText(lineSpacing: 3)
+                        Text(ls.voiceBuiltInHint).thaiTextIfNeeded(ls.voiceBuiltInHint, lineSpacing: 3)
                     }
                 }
 
-                // Context & Glossary (400 char cap)
+                // Context & Glossary (400 char cap, debounced persistence)
                 Section(ls.contextSectionLabel) {
                     Picker(copy.scenePresetLabel, selection: $vm.settings.scenePreset) {
                         ForEach(LiveScenePreset.allCases) { scene in
@@ -276,21 +302,21 @@ public struct LiveSettingsSheet: View {
                                 if newValue.count > 400 {
                                     vm.settings.sessionGlossary = String(newValue.prefix(400))
                                 }
-                                vm.persistSettings()
+                                scheduleGlossaryPersist()
                             }
                     }
                 }
 
-                // Gathering
+                // Gathering (no surprise dismiss when toggling)
                 Section(ls.gatheringSectionLabel) {
                     Toggle(copy.gathering.title, isOn: Binding(
                         get: { vm.settings.gatheringMode },
                         set: { enabled in
                             vm.setGatheringMode(enabled)
-                            dismiss()
                         }
                     ))
                     Toggle(copy.gathering.autoMatchVoices, isOn: $vm.settings.gatheringAutoClone)
+                        .disabled(isLiveLocked)
                         .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 }
 
@@ -345,16 +371,22 @@ public struct LiveSettingsSheet: View {
                     }
                 } footer: {
                     if vm.capabilities?.devConfigEnabled == false {
-                        Text(ls.serverDevConfigDisabledNote).thaiText(lineSpacing: 3)
+                        Text(ls.serverDevConfigDisabledNote).thaiTextIfNeeded(ls.serverDevConfigDisabledNote, lineSpacing: 3)
                     }
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(copy.done) { dismiss() }
-                        .fontWeight(.semibold)
+                    Button(copy.done) {
+                        flushGlossaryPersist()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
                 }
+            }
+            .onDisappear {
+                flushGlossaryPersist()
             }
             .sheet(isPresented: $showDevSettings) {
                 DevSettingsSheet(vm: vm)
@@ -362,9 +394,29 @@ public struct LiveSettingsSheet: View {
         }
     }
 
+    private func scheduleGlossaryPersist() {
+        hasPendingGlossarySave = true
+        glossaryPersistTask?.cancel()
+        glossaryPersistTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            hasPendingGlossarySave = false
+            vm.persistSettings()
+        }
+    }
+
+    private func flushGlossaryPersist() {
+        glossaryPersistTask?.cancel()
+        glossaryPersistTask = nil
+        if hasPendingGlossarySave {
+            hasPendingGlossarySave = false
+            vm.persistSettings()
+        }
+    }
+
     private func applyPreset(_ preset: LivePresetId) {
         vm.settings.liveModel = preset.liveModel
-        if let tts = preset.liveTts {
+        if let tts = preset.liveTts, isTtsAvailable(tts) {
             vm.settings.liveTts = tts
         }
         vm.persistSettings()
@@ -373,6 +425,11 @@ public struct LiveSettingsSheet: View {
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
         guard let caps = vm.capabilities else { return true }
         return caps.models.first(where: { $0.id == model })?.available ?? true
+    }
+
+    private func isTtsAvailable(_ tts: LiveTtsBackend) -> Bool {
+        guard let caps = vm.capabilities else { return true }
+        return caps.ttsBackends.first(where: { $0.id == tts })?.available ?? true
     }
 
     private func providerLabel(for model: LiveModelId) -> String {

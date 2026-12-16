@@ -350,10 +350,6 @@ public final class ConversationViewModel {
     public func setGatheringMode(_ enabled: Bool) {
         let wasActive = isAutoLiveActive
         settings.gatheringMode = enabled
-        if enabled && !settings.liveModel.supportsGathering {
-            settings.liveModel = .gemini4Hydrogen
-            settings.liveTts = .gemini38Tts
-        }
         persistSettings()
         if wasActive {
             stopLiveSession()
@@ -1181,6 +1177,9 @@ public final class ConversationViewModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.diagnostics.isAmbientNoisy = isNoisy
+                if !self.devSettings.enabled || self.devSettings.client.whisperSafeMode == "auto" {
+                    self.syncAudioConfig()
+                }
                 if self.isAutoLiveActive {
                     self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
                 }
@@ -1742,12 +1741,22 @@ public final class ConversationViewModel {
 
     private func buildSessionStartOptions(direction: LiveDirection, turnMode: String) -> LiveSessionStartOptions {
         let rate = activeSessionSampleRateHz ?? (audioRoute.isNarrowbandHardware ? 8_000 : 16_000)
+        let isGatheringSession = settings.gatheringMode && turnMode == "auto"
+        let effectiveModel: LiveModelId
+        let effectiveTts: LiveTtsBackend
+        if isGatheringSession && !settings.liveModel.supportsGathering {
+            effectiveModel = capabilities?.defaultProModel ?? .gemini4Hydrogen
+            effectiveTts = capabilities?.defaultTts ?? .gemini38Tts
+        } else {
+            effectiveModel = settings.liveModel
+            effectiveTts = settings.liveTts
+        }
         return LiveSessionStartOptions(
             direction: direction,
             partnerLang: settings.partnerLanguage,
             turnMode: turnMode,
-            liveModel: settings.liveModel,
-            liveTts: settings.liveTts,
+            liveModel: effectiveModel,
+            liveTts: effectiveTts,
             tone: settings.defaultTone,
             enSpeakerGender: settings.enSpeakerGender,
             thSpeakerGender: settings.thSpeakerGender,
@@ -1760,7 +1769,7 @@ public final class ConversationViewModel {
             pausePacing: settings.pausePacing,
             inputSampleRate: rate,
             ambientNoisy: diagnostics.isAmbientNoisy,
-            gatheringMode: settings.gatheringMode && turnMode == "auto",
+            gatheringMode: isGatheringSession,
             gatheringAutoClone: settings.gatheringAutoClone,
             textOnly: !settings.autoPlayAudio,
             devConfig: (devSettings.enabled && !devSettings.server.isEmpty) ? devSettings.server : nil
@@ -1789,7 +1798,11 @@ public final class ConversationViewModel {
             cfg.neuralVadEnabled = c.neuralVadEnabled
             cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
             cfg.highPassCutoffHz = c.highPassCutoffHz
-            cfg.whisperSafe = c.whisperSafeMode != "off"
+            switch c.whisperSafeMode {
+            case "off": cfg.whisperSafe = false
+            case "on": cfg.whisperSafe = true
+            default: cfg.whisperSafe = !diagnostics.isAmbientNoisy
+            }
             cfg.outputBusGain = c.outputBusGain
             cfg.ttsOnsetRampMs = c.ttsOnsetRampMs
             cfg.playbackFirstBurstCushionMs = c.playbackFirstBurstCushionMs

@@ -15,6 +15,14 @@ public struct GatheringFooterView: View {
         vm.liveMode == "manual" && vm.activeManualSpeaker != nil
     }
 
+    private var canCommitLiveTurn: Bool {
+        vm.isAutoLiveActive && !vm.isMicMuted && (vm.liveState == .listening || vm.liveState == .speaking)
+    }
+
+    private var canShowMuteToggle: Bool {
+        vm.isAutoLiveActive && vm.liveState != .connecting && vm.liveState != .reconnecting
+    }
+
     public var body: some View {
         VStack(spacing: 8) {
             if let banner = vm.activeHealthBanner {
@@ -31,14 +39,15 @@ public struct GatheringFooterView: View {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.caption2)
                         .foregroundStyle(Tw.emerald600)
+                        .accessibilityHidden(true)
                     Text(copy.gathering.ephemeralVoicesNotice)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .thaiText(lineSpacing: 2)
+                        .thaiTextIfNeeded(copy.gathering.ephemeralVoicesNotice, lineSpacing: 2)
                 }
             }
 
-            if vm.isAutoLiveActive && (vm.isPlayingLiveAudio || (vm.liveState == .listening && !vm.isMicMuted)) {
+            if vm.isAutoLiveActive && (vm.isPlayingLiveAudio || canCommitLiveTurn) {
                 HStack(spacing: 8) {
                     if vm.isPlayingLiveAudio {
                         Button {
@@ -48,21 +57,21 @@ public struct GatheringFooterView: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
+                                .frame(minHeight: 36)
                                 .background(Tw.emerald600, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
-                    if vm.liveState == .listening && !vm.isMicMuted {
+                    if canCommitLiveTurn {
                         Button {
                             vm.commitLiveTurn()
                         } label: {
                             Label(copy.translateNow, systemImage: "arrow.right.circle.fill")
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(Tw.violet600)
+                                .foregroundStyle(colorScheme == .dark ? Tw.violet300 : Tw.violet800)
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Tw.violet600.opacity(0.12), in: Capsule())
+                                .frame(minHeight: 36)
+                                .background(Tw.violet600.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -78,24 +87,23 @@ public struct GatheringFooterView: View {
                             if vm.liveState == .connecting || vm.liveState == .reconnecting {
                                 ProgressView().controlSize(.small).tint(.white)
                             } else {
-                                AudioBarsView(
-                                    level: vm.audioLevel,
+                                LiveAudioBarsView(
+                                    vm: vm,
                                     color: .white,
                                     active: !vm.isMicMuted,
-                                    voiceDetected: vm.isVoiceDetected,
                                     barHeight: 16
                                 )
                             }
-                            Text(activeButtonTitle)
+                            Text(activeStopButtonTitle)
                                 .font(.subheadline.weight(.bold))
                                 .lineLimit(1)
-                                .thaiText(lineSpacing: 2)
+                                .thaiTextIfNeeded(activeStopButtonTitle, lineSpacing: 2)
                         } else {
                             Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(.body.weight(.bold))
                             Text(copy.gathering.startGathering)
                                 .font(.body.weight(.bold))
-                                .thaiText(lineSpacing: 2)
+                                .thaiTextIfNeeded(copy.gathering.startGathering, lineSpacing: 2)
                         }
                     }
                     .foregroundStyle(.white)
@@ -109,10 +117,11 @@ public struct GatheringFooterView: View {
                 .buttonStyle(.plain)
                 .disabled(isManualBusy && !vm.isAutoLiveActive)
                 .opacity((isManualBusy && !vm.isAutoLiveActive) ? 0.45 : 1.0)
-                .sensoryFeedback(.impact(weight: .medium), trigger: vm.isAutoLiveActive)
+                .sensoryFeedback(.impact(weight: .medium), trigger: vm.isAutoLiveActive) { _, _ in vm.settings.hapticsEnabled }
+                .accessibilityLabel(vm.isAutoLiveActive ? copy.gathering.stopGathering : copy.gathering.startGathering)
                 .accessibilityAddTraits(vm.isAutoLiveActive ? .isSelected : [])
 
-                if vm.isAutoLiveActive {
+                if canShowMuteToggle {
                     Button {
                         vm.toggleMute()
                     } label: {
@@ -123,7 +132,7 @@ public struct GatheringFooterView: View {
                                 .font(.caption.weight(.bold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(vm.isMicMuted ? Tw.amber600 : KhuuTheme.primaryText(colorScheme))
+                        .foregroundStyle(vm.isMicMuted ? (colorScheme == .dark ? Tw.amber300 : Tw.amber800) : KhuuTheme.primaryText(colorScheme))
                         .padding(.horizontal, 12)
                         .frame(height: 52)
                         .background(
@@ -136,7 +145,7 @@ public struct GatheringFooterView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .sensoryFeedback(.selection, trigger: vm.isMicMuted)
+                    .sensoryFeedback(.selection, trigger: vm.isMicMuted) { _, _ in vm.settings.hapticsEnabled }
                     .accessibilityLabel(vm.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
                     .accessibilityAddTraits(vm.isMicMuted ? .isSelected : [])
                 }
@@ -167,14 +176,12 @@ public struct GatheringFooterView: View {
         }
     }
 
-    private var activeButtonTitle: String {
+    private var activeStopButtonTitle: String {
         switch vm.liveState {
         case .connecting: return copy.connecting
         case .reconnecting: return copy.reconnecting
-        case .muted: return copy.pausedResume
-        case .translating: return copy.translating
         default:
-            return vm.isPlayingLiveAudio ? copy.speakingTranslation : copy.gathering.listeningRoomAndThai
+            return copy.gathering.stopGathering
         }
     }
 
@@ -182,18 +189,19 @@ public struct GatheringFooterView: View {
     private func manualButton(lang: LanguageCode, title: String, idleColor: Color) -> some View {
         let isHere = vm.liveMode == "manual" && vm.activeManualSpeaker == lang
         let isRecording = isHere && vm.liveState == .speaking
+        let isConnecting = isHere && (vm.liveState == .connecting || vm.liveState == .reconnecting)
         let isTranslating = isHere && vm.liveState == .translating
         let busyElsewhere = vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang
 
         HStack(spacing: 6) {
-            if isRecording {
+            if isRecording || isConnecting {
                 Button {
                     vm.cancelManualTurn()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 38, height: 42)
+                        .frame(width: 42, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -208,12 +216,12 @@ public struct GatheringFooterView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    if isTranslating {
+                    if isTranslating || isConnecting {
                         ProgressView().controlSize(.mini).tint(.white)
-                        Text(copy.translating)
+                        Text(isConnecting ? copy.connecting : copy.translating)
                             .font(.caption.weight(.bold))
                     } else if isRecording {
-                        AudioBarsView(level: vm.audioLevel, color: .white, active: true, voiceDetected: vm.isVoiceDetected, barHeight: 14)
+                        LiveAudioBarsView(vm: vm, color: .white, active: true, barHeight: 14)
                         Text(copy.doneTranslate)
                             .font(.caption.weight(.bold))
                     } else {
@@ -226,12 +234,15 @@ public struct GatheringFooterView: View {
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 42)
-                .background(isRecording ? Tw.rose600 : idleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(height: 44)
+                .background(
+                    isRecording ? Tw.rose600 : (isConnecting ? Tw.amber600 : idleColor),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
             }
             .buttonStyle(.plain)
-            .disabled(busyElsewhere || isTranslating)
-            .opacity((busyElsewhere || isTranslating) ? 0.45 : 1.0)
+            .disabled(busyElsewhere || isTranslating || isConnecting)
+            .opacity((busyElsewhere || isTranslating || isConnecting) ? 0.45 : 1.0)
         }
     }
 }
