@@ -87,7 +87,6 @@ public final class WalkieViewModel {
         switch partner.status {
         case .speaking: return .speaking
         case .translating: return .translating
-        case .waiting: return .waiting
         case .offline: return .offline
         case .online:
             let ageSec = now.timeIntervalSince1970 - (partner.lastSeenAtMs / 1000.0)
@@ -181,7 +180,7 @@ public final class WalkieViewModel {
 
     private func mapWalkieError(_ error: Error) -> String {
         let copy = WalkieCopy.make(locale: myLang)
-        if case let KhuuAPIError.httpError(code, msg) = error {
+        if case let KhuuAPIError.httpStatus(code, msg) = error {
             if code == 404 { return copy.roomNotFoundError }
             if code == 409 { return copy.roomFullError }
             if !msg.isEmpty { return msg }

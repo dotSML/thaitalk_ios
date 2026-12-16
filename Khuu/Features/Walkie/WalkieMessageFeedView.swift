@@ -179,8 +179,8 @@ public struct WalkieMessageFeedView: View {
                     .if(msg.targetLang == .th) { $0.thaiText(lineSpacing: 6) }
                     .textSelection(.enabled)
 
-                if msg.targetLang == .th, let phonetic = msg.phonetic, !phonetic.isEmpty {
-                    Text(phonetic)
+                if msg.targetLang == .th, !msg.phonetic.isEmpty {
+                    Text(msg.phonetic)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(isMine ? .white.opacity(0.85) : KhuuTheme.phoneticText(colorScheme))
                         .textSelection(.enabled)
