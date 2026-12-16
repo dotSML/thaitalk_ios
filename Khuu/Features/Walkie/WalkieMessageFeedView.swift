@@ -61,9 +61,9 @@ public struct WalkieMessageFeedView: View {
                             )
                     }
 
-                    if let partner = walkieVM.partnerMember,
-                       let presence = Optional(walkieVM.partnerPresence()),
-                       presence == .speaking || presence == .translating {
+                    if walkieVM.partnerMember != nil,
+                       walkieVM.partnerPresence() == .speaking || walkieVM.partnerPresence() == .translating,
+                       let partner = walkieVM.partnerMember {
                         partnerActivityPill(partner)
                             .id("partner-activity")
                     }

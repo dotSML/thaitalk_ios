@@ -58,6 +58,12 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let logger = Logger(subsystem: "ee.personal.khuu", category: "WalkieWebSocketClient")
 
+    /// Thread-safe wrapper allowing `URLSessionWebSocketTask` to cross `@Sendable` closure boundaries.
+    private final class TaskBox: @unchecked Sendable {
+        let task: URLSessionWebSocketTask
+        init(_ task: URLSessionWebSocketTask) { self.task = task }
+    }
+
     public var onEvent: (@Sendable (WalkieServerEvent) -> Void)? {
         get { lock.withLock { $0.onEvent } }
         set { lock.withLock { $0.onEvent = newValue } }
@@ -254,14 +260,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         }
         guard let data = try? JSONEncoder().encode(Payload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
-        let target: (URLSessionWebSocketTask, UInt64)? = lock.withLock { state in
+        let target: (TaskBox, UInt64)? = lock.withLock { state in
             guard !state.isClosed, let task = state.task else { return nil }
-            return (task, state.generation)
+            return (TaskBox(task), state.generation)
         }
-        guard let (task, gen) = target else { return }
-        task.send(.string(text)) { [weak self] err in
+        guard let (box, gen) = target else { return }
+        box.task.send(.string(text)) { [weak self] err in
             if let err {
-                self?.handleSendError(err, task: task, generation: gen)
+                self?.handleSendError(err, task: box.task, generation: gen)
             }
         }
     }
@@ -347,13 +353,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
 
         wsTask.resume()
 
+        let taskBox = TaskBox(wsTask)
         let recv = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runReceiveLoop(task: wsTask, generation: generation)
+            await self.runReceiveLoop(task: taskBox.task, generation: generation)
         }
         let ping = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runPingLoop(task: wsTask, generation: generation)
+            await self.runPingLoop(task: taskBox.task, generation: generation)
         }
         let attached = lock.withLock { state -> Bool in
             guard state.generation == generation, !state.isClosed, state.task === wsTask else {
@@ -435,9 +442,10 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             }
             guard let activeTask else { return }
 
+            let activeBox = TaskBox(activeTask)
             activeTask.send(.string(#"{"type":"ping"}"#)) { [weak self] err in
                 if let err {
-                    self?.handleSendError(err, task: activeTask, generation: generation)
+                    self?.handleSendError(err, task: activeBox.task, generation: generation)
                 }
             }
 

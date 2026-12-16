@@ -4,8 +4,6 @@ import UIKit
 
 /// Room QR code share sheet, room rename, tone cycle, clear messages, and leave/forget room actions.
 public struct WalkieShareSheet: View {
-    private static let sharedCIContext = CIContext()
-
     @Environment(\.dismiss) private var dismiss
     @Bindable public var walkieVM: WalkieViewModel
     public var nearbyDiscovery: NearbyWalkieDiscovery?
@@ -234,10 +232,15 @@ public struct WalkieShareSheet: View {
     private func refreshCachedQR(for string: String) {
         guard !string.isEmpty, string != cachedQRURL || cachedQRImage == nil else { return }
         cachedQRURL = string
-        cachedQRImage = Self.generateQRCode(from: string)
+        cachedQRImage = QRCodeRenderer.generate(from: string)
     }
+}
 
-    private static func generateQRCode(from string: String) -> UIImage? {
+@MainActor
+private enum QRCodeRenderer {
+    private static let sharedCIContext = CIContext()
+
+    static func generate(from string: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"

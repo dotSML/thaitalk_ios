@@ -86,22 +86,22 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String { "" }
 
     func createWalkieRoom(deviceId: String, displayName: String, roomName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender, tone: ToneRegister, partnerLanguage: PartnerLanguage) async throws -> WalkieRoomResponseDTO {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieRoomResponseDTO(room: WalkieRoom(roomCode: "KH7M4P", name: "Room", creatorUid: deviceId), slot: .creator)
     }
     func joinWalkieRoom(roomCode: String, deviceId: String, memberToken: String?, displayName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender) async throws -> WalkieRoomResponseDTO {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieRoomResponseDTO(room: WalkieRoom(roomCode: roomCode, name: "Room", creatorUid: deviceId), slot: .partner)
     }
     func updateWalkieRoom(roomCode: String, memberToken: String, name: String?, tone: ToneRegister?, partnerLanguage: PartnerLanguage?) async throws -> WalkieRoom {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieRoom(roomCode: roomCode, name: name ?? "Room", creatorUid: "u1")
     }
     func updateWalkieMember(roomCode: String, memberToken: String, displayName: String?, lang: LanguageCode?, uiLocale: LanguageCode?, gender: SpeakerGender?, status: WalkieMemberStatus?, voiceAutoPlay: Bool?) async throws -> WalkieRoomMember {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieRoomMember(slot: .creator, uid: "u1", deviceId: "d1", displayName: displayName ?? "You")
     }
     func postWalkieMessage(roomCode: String, memberToken: String, senderName: String, sourceLang: LanguageCode, targetLang: LanguageCode, originalText: String, translatedText: String, phonetic: String, tone: ToneRegister, inputMode: String) async throws -> WalkieMessage {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieMessage(id: "msg-1", senderUid: "u1", senderSlot: .creator, senderName: senderName, sourceLang: sourceLang, targetLang: targetLang, originalText: originalText, translatedText: translatedText)
     }
     func correctWalkieMessage(roomCode: String, messageId: String, memberToken: String, originalText: String, translatedText: String, phonetic: String) async throws -> WalkieMessage {
-        fatalError("Unused in ConversationViewModelTests")
+        WalkieMessage(id: messageId, senderUid: "u1", senderSlot: .creator, senderName: "You", sourceLang: .en, targetLang: .th, originalText: originalText, translatedText: translatedText)
     }
     func clearWalkieMessages(roomCode: String, memberToken: String) async throws {}
 }
@@ -230,25 +230,32 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
 
 @MainActor
 final class ConversationViewModelTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
-    private var keychain: KeychainStore!
-    private var api: FakeKhuuAPI!
-    private var ws: FakeLiveWebSocket!
-    private var engine: FakeLiveAudioEngine!
-    private var route: AudioRouteController!
-    private var vm: ConversationViewModel!
+    private struct Env {
+        let vm: ConversationViewModel
+        let api: FakeKhuuAPI
+        let ws: FakeLiveWebSocket
+        let engine: FakeLiveAudioEngine
+        let route: AudioRouteController
+        let keychain: KeychainStore
+        let defaults: UserDefaults
+        let suiteName: String
 
-    override func setUp() async throws {
-        suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
-        keychain = KeychainStore(service: suiteName)
-        api = FakeKhuuAPI()
-        ws = FakeLiveWebSocket()
-        engine = FakeLiveAudioEngine()
-        route = AudioRouteController()
+        func cleanup() {
+            vm.stopLiveSession()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+    }
 
-        vm = ConversationViewModel(
+    private func makeEnv() -> Env {
+        let suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let keychain = KeychainStore(service: suiteName)
+        let api = FakeKhuuAPI()
+        let ws = FakeLiveWebSocket()
+        let engine = FakeLiveAudioEngine()
+        let route = AudioRouteController()
+
+        let vm = ConversationViewModel(
             api: api,
             ws: ws,
             audioEngine: engine,
@@ -259,19 +266,19 @@ final class ConversationViewModelTests: XCTestCase {
             micPermissionProvider: { true }
         )
         vm.settings.autoPlayAudio = false
-    }
-
-    override func tearDown() async throws {
-        vm.stopLiveSession()
-        defaults.removePersistentDomain(forName: suiteName)
+        return Env(vm: vm, api: api, ws: ws, engine: engine, route: route, keychain: keychain, defaults: defaults, suiteName: suiteName)
     }
 
     func testCorrectTurnReLooksUpIndexAfterAwaitAndDoesNotCrashWhenCleared() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.sendTextTurn(text: "Hello", speaker: .en)
         XCTAssertEqual(vm.turns.count, 1)
         let turnId = vm.turns[0].id
 
-        api.setTranslateHandler { _ in
+        env.api.setTranslateHandler { _ in
             try? await Task.sleep(for: .milliseconds(60))
             return TranslateResponseDTO(translation: "สวัสดีครับ", phonetic: "", alternatives: [])
         }
@@ -288,11 +295,15 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testAutoLiveLifecycleInterruptionAndDiagnosticsReset() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.startAutoLive()
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .connecting)
 
-        ws.onFrame?(.ready(model: "soniox-hydrogen", liveModel: .gemini4Hydrogen, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(.ready(model: "soniox-hydrogen", liveModel: .gemini4Hydrogen, liveTts: .gemini38Tts, sttRegion: "eu"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.liveState, .listening)
         XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-hydrogen")
@@ -307,35 +318,42 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(vm.isMicMuted)
         XCTAssertEqual(vm.liveState, .muted)
 
-        // Stop resets transient diagnostics and calls stopAll()
         vm.stopLiveSession()
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertNil(vm.diagnostics.sessionModel)
         XCTAssertFalse(vm.diagnostics.isFullDuplex)
-        XCTAssertGreaterThan(engine.stopAllCount, 0)
+        XCTAssertGreaterThan(env.engine.stopAllCount, 0)
     }
 
     func testManualTurnDoesNotPrematurelySubmitOnWSDisconnectWhileSpeakingAndSubmitsOnceOnFinish() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.startManualTurn(for: .en)
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(vm.liveState, .speaking)
 
         // WS disconnects while user is STILL speaking — must NOT prematurely call REST or stop recording
-        ws.onDisconnected?("Socket closed")
+        env.ws.onDisconnected?("Socket closed")
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(vm.liveState, .speaking)
-        XCTAssertEqual(api.voiceTurnCallCount, 0)
+        XCTAssertEqual(env.api.voiceTurnCallCount, 0)
 
         // Now user finishes speaking -> submits full WAV via REST fallback exactly once
         vm.finishManualTurn()
         try? await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(api.voiceTurnCallCount, 1)
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertEqual(vm.turns.count, 1)
         XCTAssertEqual(vm.turns[0].translatedText, "สวัสดี")
     }
 
     func testReplayTurnGuardsAgainstStaleResponseAndScopesCacheKeyByGender() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         let turn = ConversationTurn(
             speaker: .en,
             sourceLang: .en,
@@ -345,7 +363,7 @@ final class ConversationViewModelTests: XCTestCase {
             tone: .couple
         )
 
-        api.setTTSHandler { _ in
+        env.api.setTTSHandler { _ in
             try? await Task.sleep(for: .milliseconds(60))
             return Data([0x52, 0x49, 0x46, 0x46])
         }
@@ -357,38 +375,42 @@ final class ConversationViewModelTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(15))
         vm.stopReplay()
         await replayTask.value
-        XCTAssertEqual(engine.playedWavCount, 0)
+        XCTAssertEqual(env.engine.playedWavCount, 0)
 
         // Now replay with male voice -> caches under male gender
-        api.setTTSHandler { _ in Data([0x52, 0x49, 0x46, 0x46]) }
+        env.api.setTTSHandler { _ in Data([0x52, 0x49, 0x46, 0x46]) }
         vm.settings.enSpeakerGender = .male
         await vm.replayTurn(turn, slow: false)
-        XCTAssertEqual(engine.playedWavCount, 1)
-        let requestsAfterMale = api.ttsRequests.count
+        XCTAssertEqual(env.engine.playedWavCount, 1)
+        let requestsAfterMale = env.api.ttsRequests.count
 
         // Replaying with SAME gender hits cache (no extra API call)
         await vm.replayTurn(turn, slow: false)
-        XCTAssertEqual(api.ttsRequests.count, requestsAfterMale)
+        XCTAssertEqual(env.api.ttsRequests.count, requestsAfterMale)
 
         // Switching gender MUST miss cache and fetch with the new gender
         vm.settings.enSpeakerGender = .female
         await vm.replayTurn(turn, slow: false)
-        XCTAssertEqual(api.ttsRequests.count, requestsAfterMale + 1)
-        XCTAssertEqual(api.ttsRequests.last?.voiceGender, .female)
+        XCTAssertEqual(env.api.ttsRequests.count, requestsAfterMale + 1)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceGender, .female)
     }
 
     func testPersistDevSettingsDisabledClearsServerOverridesAndGatheringPreservesTwoPersonModel() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         vm.settings.liveModel = .gemini4Live
         vm.setGatheringMode(true)
         // User's 2-person model is preserved in settings while Gathering connects with an LLM translator!
         XCTAssertEqual(vm.settings.liveModel, .gemini4Live)
         await vm.startAutoLive()
-        XCTAssertEqual(ws.connectedOptions.last?.liveModel, .gemini4Hydrogen)
+        XCTAssertEqual(env.ws.connectedOptions.last?.liveModel, .gemini4Hydrogen)
 
         // Disabling devSettings while live sends explicit devConfigUpdate(nil) -> {"devConfig":{}}
         vm.devSettings.enabled = false
         vm.persistDevSettings()
-        let sentDevClear = ws.sentFrames.contains { frame in
+        let sentDevClear = env.ws.sentFrames.contains { frame in
             if case .devConfigUpdate(let cfg) = frame {
                 return cfg == nil
             }

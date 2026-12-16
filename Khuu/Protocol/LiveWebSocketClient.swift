@@ -299,6 +299,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         openSocket(options: opts, generation: gen)
     }
 
+    /// Thread-safe wrapper allowing `URLSessionWebSocketTask` to cross `@Sendable` closure boundaries.
+    private final class TaskBox: @unchecked Sendable {
+        let task: URLSessionWebSocketTask
+        init(_ task: URLSessionWebSocketTask) { self.task = task }
+    }
+
     public func send(_ frame: ClientLiveFrame) {
         guard let text = try? frame.encodeJSON() else { return }
         let isAudio: Bool
@@ -308,7 +314,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             isAudio = false
         }
 
-        let target: (URLSessionWebSocketTask, UInt64)? = lock.withLock { state in
+        let target: (TaskBox, UInt64)? = lock.withLock { state in
             guard !state.isExplicitlyClosed, let task = state.task else { return nil }
             if isAudio {
                 guard state.inFlightAudioSends < Self.maxInFlightAudioSends else {
@@ -316,10 +322,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 }
                 state.inFlightAudioSends += 1
             }
-            return (task, state.activeGeneration)
+            return (TaskBox(task), state.activeGeneration)
         }
-        guard let (task, gen) = target else { return }
-        task.send(.string(text)) { [weak self] err in
+        guard let (box, gen) = target else { return }
+        box.task.send(.string(text)) { [weak self] err in
             guard let self else { return }
             if isAudio {
                 self.lock.withLock { state in
@@ -329,7 +335,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 }
             }
             if let err {
-                self.handleSendError(err, task: task, generation: gen)
+                self.handleSendError(err, task: box.task, generation: gen)
             }
         }
     }
@@ -435,21 +441,22 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             pausePacing: options.pausePacing,
             devConfig: options.devConfig
         )
+        let taskBox = TaskBox(wsTask)
         if let initText = try? initFrame.encodeJSON() {
             wsTask.send(.string(initText)) { [weak self] err in
                 if let err {
-                    self?.handleSendError(err, task: wsTask, generation: generation)
+                    self?.handleSendError(err, task: taskBox.task, generation: generation)
                 }
             }
         }
 
         let receiveTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runReceiveLoop(task: wsTask, generation: generation)
+            await self.runReceiveLoop(task: taskBox.task, generation: generation)
         }
         let pingTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runPingLoop(task: wsTask, generation: generation)
+            await self.runPingLoop(task: taskBox.task, generation: generation)
         }
         let attached = lock.withLock { state -> Bool in
             guard state.activeGeneration == generation, !state.isExplicitlyClosed, state.task === wsTask else {
@@ -544,10 +551,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             }
             guard let activeTask else { return }
 
+            let activeBox = TaskBox(activeTask)
             if let pingText = try? ClientLiveFrame.ping.encodeJSON() {
                 activeTask.send(.string(pingText)) { [weak self] err in
                     if let err {
-                        self?.handleSendError(err, task: activeTask, generation: generation)
+                        self?.handleSendError(err, task: activeBox.task, generation: generation)
                     }
                 }
             }

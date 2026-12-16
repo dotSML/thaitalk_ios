@@ -161,6 +161,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
     private let queue = DispatchQueue(label: "ee.personal.khuu.sound-analysis", qos: .utility)
     private var streamAnalyzer: SNAudioStreamAnalyzer?
+    private var observerProxy: WeakSoundAnalysisObserver?
     private var configuredFormat: AVAudioFormat?
     private var analysisFramePosition: AVAudioFramePosition = 0
 
@@ -223,6 +224,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             guard let self else { return }
             self.streamAnalyzer?.removeAllRequests()
             self.streamAnalyzer = nil
+            self.observerProxy = nil
             self.configuredFormat = box.format
             self.analysisFramePosition = 0
             let analyzer = SNAudioStreamAnalyzer(format: box.format)
@@ -233,8 +235,10 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
                 request.overlapFactor = 0.5
                 try analyzer.add(request, withObserver: proxy)
                 self.streamAnalyzer = analyzer
+                self.observerProxy = proxy
             } catch {
                 self.streamAnalyzer = nil
+                self.observerProxy = nil
             }
         }
     }
@@ -251,6 +255,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         queue.async { [weak self] in
             self?.streamAnalyzer?.removeAllRequests()
             self?.streamAnalyzer = nil
+            self?.observerProxy = nil
             self?.configuredFormat = nil
             self?.analysisFramePosition = 0
         }

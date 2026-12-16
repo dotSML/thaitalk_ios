@@ -121,7 +121,7 @@ public struct PartnerStatusActionsView: View {
     }
 
     /// Shared stepper caption, e.g. `3/12`. Kept free of spaces so it is a single unbreakable token.
-    public static func positionLabel(turnCount: Int, selectedIndexFromEnd: Int) -> String {
+    nonisolated public static func positionLabel(turnCount: Int, selectedIndexFromEnd: Int) -> String {
         guard turnCount > 0 else { return "" }
         let clampedOffset = max(0, min(turnCount - 1, selectedIndexFromEnd))
         return "\(turnCount - clampedOffset)/\(turnCount)"

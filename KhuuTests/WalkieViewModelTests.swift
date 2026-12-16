@@ -133,7 +133,14 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         status: WalkieMemberStatus?,
         voiceAutoPlay: Bool?
     ) async throws -> WalkieRoomMember {
-        WalkieRoomMember(slot: .creator, uid: "u1", deviceId: "d1", displayName: displayName ?? "You", lang: lang ?? .en, gender: gender ?? .neutral)
+        WalkieRoomMember(
+            slot: .creator,
+            uid: "u1",
+            deviceId: "d1",
+            displayName: displayName ?? "You",
+            lang: lang ?? .en,
+            gender: gender ?? .neutral
+        )
     }
 
     func postWalkieMessage(
@@ -232,27 +239,34 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
 
 @MainActor
 final class WalkieViewModelTests: XCTestCase {
-    private var suiteName: String!
-    private var defaults: UserDefaults!
-    private var keychain: KeychainStore!
-    private var persistence: LocalPersistence!
-    private var api: FakeWalkieAPI!
-    private var ws: FakeWalkieWS!
-    private var engine: StubWalkieAudioEngine!
-    private var route: AudioRouteController!
-    private var vm: WalkieViewModel!
+    private struct Env {
+        let vm: WalkieViewModel
+        let api: FakeWalkieAPI
+        let ws: FakeWalkieWS
+        let persistence: LocalPersistence
+        let keychain: KeychainStore
+        let defaults: UserDefaults
+        let suiteName: String
 
-    override func setUp() async throws {
-        suiteName = "ee.personal.khuu.tests.walkie.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suiteName)!
-        keychain = KeychainStore(service: suiteName)
-        persistence = LocalPersistence(defaults: defaults)
-        api = FakeWalkieAPI()
-        ws = FakeWalkieWS()
-        engine = StubWalkieAudioEngine()
-        route = AudioRouteController()
+        func cleanup() {
+            vm.leaveRoom(forgetSaved: true)
+            defaults.removePersistentDomain(forName: suiteName)
+            keychain.delete(for: .deviceId)
+            keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P"))
+        }
+    }
 
-        vm = WalkieViewModel(
+    private func makeEnv() -> Env {
+        let suiteName = "ee.personal.khuu.tests.walkie.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let keychain = KeychainStore(service: suiteName)
+        let persistence = LocalPersistence(defaults: defaults)
+        let api = FakeWalkieAPI()
+        let ws = FakeWalkieWS()
+        let engine = StubWalkieAudioEngine()
+        let route = AudioRouteController()
+
+        let vm = WalkieViewModel(
             api: api,
             ws: ws,
             audioEngine: engine,
@@ -261,21 +275,18 @@ final class WalkieViewModelTests: XCTestCase {
             keychain: keychain,
             micPermissionProvider: { true }
         )
-    }
-
-    override func tearDown() async throws {
-        vm.leaveRoom(forgetSaved: true)
-        defaults.removePersistentDomain(forName: suiteName)
-        keychain.delete(for: .deviceId)
-        keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P"))
+        return Env(vm: vm, api: api, ws: ws, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName)
     }
 
     func testRoomSessionIdPreventsStaleWSEventsAndSlowRESTFromResurrectingLeftRoom() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.createRoom(roomName: "Trip", partnerLanguage: .en, tone: .couple)
         XCTAssertEqual(vm.room?.roomCode, "KH7M4P")
 
-        // Start a slow text send, then immediately leave the room
-        api.setSendDelay(ms: 80)
+        env.api.setSendDelay(ms: 80)
         let sendTask = Task { @MainActor in
             await vm.sendTextMessage("Don't leak me", speakerMemory: SpeakerMemory())
         }
@@ -284,7 +295,7 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertNil(vm.room)
 
         // Stale WS snapshot arriving after leaveRoom MUST NOT resurrect room
-        ws.onEvent?(.snapshot(
+        env.ws.onEvent?(.snapshot(
             room: WalkieRoom(roomCode: "KH7M4P", name: "Zombie", creatorUid: "u1"),
             slot: .creator,
             members: [:],
@@ -300,6 +311,10 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testMessagesSortByClientCreatedAtMsAndDeduplicate() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.createRoom()
         let late = WalkieMessage(
             id: "m2",
@@ -323,15 +338,19 @@ final class WalkieViewModelTests: XCTestCase {
             translatedText: "หนึ่ง",
             clientCreatedAtMs: 1000
         )
-        ws.onEvent?(.messageCreated(message: late, room: nil))
-        ws.onEvent?(.messageCreated(message: early, room: nil))
-        ws.onEvent?(.messageCreated(message: late, room: nil)) // duplicate
+        env.ws.onEvent?(.messageCreated(message: late, room: nil))
+        env.ws.onEvent?(.messageCreated(message: early, room: nil))
+        env.ws.onEvent?(.messageCreated(message: late, room: nil))
         try? await Task.sleep(for: .milliseconds(40))
 
         XCTAssertEqual(vm.messages.map(\.id), ["m1", "m2"])
     }
 
     func testPartnerPresenceAppliesStalenessTimeoutToSpeakingTranslatingAndOnline() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         await vm.createRoom()
         let now = Date(timeIntervalSince1970: 10_000)
 
@@ -348,26 +367,41 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertEqual(vm.partnerPresence(at: now), .offline)
 
         // Fresh translating (< 150s old) reports .translating
-        vm.members["partner"]?.status = .translating
-        vm.members["partner"]?.updatedAtMs = (10_000 - 10) * 1000
+        if var partner = vm.members["partner"] {
+            partner.status = .translating
+            partner.updatedAtMs = (10_000 - 10) * 1000
+            vm.members["partner"] = partner
+        }
         XCTAssertEqual(vm.partnerPresence(at: now), .translating)
 
         // Fresh online reports .online
-        vm.members["partner"]?.status = .online
+        if var partner = vm.members["partner"] {
+            partner.status = .online
+            vm.members["partner"] = partner
+        }
         XCTAssertEqual(vm.partnerPresence(at: now), .online)
     }
 
     func testCreateRoomDerivesPartnerLanguageFromMyLangAndSyncsOnChange() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
         vm.myLang = .et
         await vm.createRoom(roomName: "Tallinn", partnerLanguage: .en, tone: .couple)
-        XCTAssertEqual(api.createdPartnerLanguage, .et)
+        XCTAssertEqual(env.api.createdPartnerLanguage, .et)
 
         vm.setMyLang(.en)
-        try? await Task.sleep(for: .milliseconds(40))
-        XCTAssertEqual(api.updatedRoomPartnerLanguage, .en)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(env.api.updatedRoomPartnerLanguage, .en)
     }
 
     func testGenderPersistenceAndSenderGenderTTSReplay() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        let persistence = env.persistence
+
         vm.setMyGender(.female)
         XCTAssertEqual(persistence.loadWalkieMyGender(), .female)
 
@@ -393,7 +427,7 @@ final class WalkieViewModelTests: XCTestCase {
         )
         await vm.replayMessage(partnerMsg, slow: false)
         // Replay must use the partner sender's gender (.male), NOT myGender (.female)!
-        XCTAssertEqual(api.ttsGenders.last, .male)
+        XCTAssertEqual(env.api.ttsGenders.last, .male)
     }
 
     func testNearbyWalkieDiscoverySafePeerNameUTF8TruncationAndRoomValidation() {
@@ -414,6 +448,11 @@ final class WalkieViewModelTests: XCTestCase {
     }
 
     func testLocalPersistenceAndKeychainStoreIsolatedRoundTrip() throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let persistence = env.persistence
+        let keychain = env.keychain
+
         var s = UserSettings()
         s.partnerLanguage = .et
         s.enSpeakerName = "Laur"

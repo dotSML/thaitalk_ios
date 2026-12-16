@@ -1920,7 +1920,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     if chunkBuf.frameLength > 0, let ptr = chunkBuf.floatChannelData?[0] {
                         accumulated.append(contentsOf: UnsafeBufferPointer(start: ptr, count: Int(chunkBuf.frameLength)))
                     }
-                    if status == .endOfStream || status == .error || (status == .noDataNow && chunkBuf.frameLength == 0) {
+                    if status == .endOfStream || status == .error || (status == .inputRanDry && chunkBuf.frameLength == 0) {
                         break
                     }
                 }
