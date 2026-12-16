@@ -43,7 +43,8 @@
     {
       "type": "audio",
       "audio": "AAAA",
-      "turnId": 1
+      "turnId": 1,
+      "targetLang": "en"
     },
     {
       "type": "turnProgress",

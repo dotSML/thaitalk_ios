@@ -6,24 +6,57 @@ import UIKit
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     public let onCodeScanned: (String) -> Void
+    public let title: String
+    public let hint: String
+    public let invalidMessage: String
+    public let cancelTitle: String
 
-    public init(onCodeScanned: @escaping (String) -> Void) {
+    @State private var invalidCodeMessage: String? = nil
+
+    public init(
+        title: String = "Scan Walkie QR",
+        hint: String = "Point camera at your partner's Khuu QR code",
+        invalidMessage: String = "Not a Khuu room QR code",
+        cancelTitle: String = "Cancel",
+        onCodeScanned: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.hint = hint
+        self.invalidMessage = invalidMessage
+        self.cancelTitle = cancelTitle
         self.onCodeScanned = onCodeScanned
     }
 
     public var body: some View {
         NavigationStack {
             ZStack {
-                QRScannerRepresentable { raw in
-                    if let parsed = Self.extractRoomCode(from: raw) {
-                        onCodeScanned(parsed)
+                QRScannerRepresentable(
+                    onDetected: { code in
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        onCodeScanned(code)
+                    },
+                    onInvalidCode: {
+                        invalidCodeMessage = invalidMessage
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.8))
+                            invalidCodeMessage = nil
+                        }
                     }
-                }
+                )
                 .ignoresSafeArea(edges: .bottom)
 
-                VStack {
+                VStack(spacing: 10) {
                     Spacer()
-                    Text("Point camera at your partner's Khuu QR code")
+                    if let invalidCodeMessage {
+                        Text(invalidCodeMessage)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(KhuuTheme.dangerRed.opacity(0.9), in: Capsule())
+                            .transition(.opacity)
+                    }
+                    Text(hint)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
@@ -32,11 +65,11 @@ public struct QRScannerSheet: View {
                         .padding(.bottom, 32)
                 }
             }
-            .navigationTitle("Scan Walkie QR")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(cancelTitle) { dismiss() }
                 }
             }
         }
@@ -60,10 +93,12 @@ public struct QRScannerSheet: View {
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
     let onDetected: (String) -> Void
+    let onInvalidCode: () -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
         vc.onDetected = onDetected
+        vc.onInvalidCode = onInvalidCode
         return vc
     }
 
@@ -76,9 +111,11 @@ private final class CaptureSessionBox: @unchecked Sendable {
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onDetected: ((String) -> Void)?
+    var onInvalidCode: (() -> Void)?
     private let sessionBox = CaptureSessionBox()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didEmit = false
+    private var lastInvalidAt: Date = .distantPast
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -141,8 +178,13 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     private func handleDetectedCode(_ str: String) {
         guard !didEmit else { return }
-        didEmit = true
-        onDetected?(str)
+        if let parsed = QRScannerSheet.extractRoomCode(from: str) {
+            didEmit = true
+            onDetected?(parsed)
+        } else if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
+            lastInvalidAt = Date()
+            onInvalidCode?()
+        }
     }
 
     private func showUnavailableLabel() {

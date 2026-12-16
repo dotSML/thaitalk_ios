@@ -2,23 +2,40 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 import UIKit
 
-/// Room QR code share sheet, room rename, tone cycle, clear messages, and leave room actions.
+/// Room QR code share sheet, room rename, tone cycle, clear messages, and leave/forget room actions.
 public struct WalkieShareSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var walkieVM: WalkieViewModel
 
     @State private var roomNameDraft: String = ""
     @State private var copiedCode: Bool = false
+    @State private var showClearConfirm: Bool = false
+    @State private var showForgetConfirm: Bool = false
+    @State private var isSavingName: Bool = false
 
     public init(walkieVM: WalkieViewModel) {
         self.walkieVM = walkieVM
     }
 
+    private var copy: WalkieCopy {
+        WalkieCopy.make(locale: walkieVM.myLang, partnerNonThai: walkieVM.room?.partnerLanguage ?? .en)
+    }
+
     public var body: some View {
         NavigationStack {
             Form {
+                if let error = walkieVM.errorMessage {
+                    Section {
+                        KhuuAlertBanner(tone: .error, message: error) {
+                            walkieVM.dismissError()
+                        }
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
+
                 if let room = walkieVM.room {
-                    Section("Invite Partner") {
+                    Section(copy.roomCodeLabel) {
                         VStack(spacing: 12) {
                             if let qrImage = generateQRCode(from: walkieVM.shareURLString) {
                                 Image(uiImage: qrImage)
@@ -28,24 +45,36 @@ public struct WalkieShareSheet: View {
                                     .frame(width: 190, height: 190)
                                     .padding(10)
                                     .background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+                                    .accessibilityLabel("\(copy.roomCodeLabel): \(room.roomCode)")
                             }
 
                             Text(room.roomCode)
                                 .font(.title2.monospaced().bold())
                                 .tracking(4)
 
+                            Text(copy.scanOnceHint)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .thaiText(lineSpacing: 3)
+
                             HStack(spacing: 12) {
                                 Button {
                                     UIPasteboard.general.string = room.roomCode
                                     copiedCode = true
+                                    Task {
+                                        try? await Task.sleep(for: .seconds(1.8))
+                                        copiedCode = false
+                                    }
                                 } label: {
-                                    Label(copiedCode ? "Copied!" : "Copy Code", systemImage: "doc.on.doc")
+                                    Label(copiedCode ? copy.copied : copy.copyCode, systemImage: copiedCode ? "checkmark" : "doc.on.doc")
                                 }
                                 .buttonStyle(.bordered)
+                                .sensoryFeedback(.success, trigger: copiedCode)
 
                                 if let url = URL(string: walkieVM.shareURLString) {
                                     ShareLink(item: url) {
-                                        Label("Share Link", systemImage: "square.and.arrow.up")
+                                        Label(copy.shareLink, systemImage: "square.and.arrow.up")
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(KhuuTheme.teal)
@@ -56,45 +85,80 @@ public struct WalkieShareSheet: View {
                         .padding(.vertical, 6)
                     }
 
-                    Section("Room Settings") {
+                    Section(copy.roomSettingsTitle) {
                         HStack {
-                            TextField("Room Name", text: $roomNameDraft)
-                            Button("Save") {
-                                Task { await walkieVM.renameRoom(roomNameDraft) }
+                            TextField(copy.roomNameLabel, text: $roomNameDraft)
+                            Button {
+                                isSavingName = true
+                                Task {
+                                    await walkieVM.renameRoom(roomNameDraft)
+                                    isSavingName = false
+                                }
+                            } label: {
+                                if isSavingName {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text(copy.saveName)
+                                }
                             }
+                            .disabled(isSavingName || roomNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) == (room.name.trimmingCharacters(in: .whitespacesAndNewlines)))
                         }
 
                         Button {
                             Task { await walkieVM.cycleRoomTone() }
                         } label: {
-                            LabeledContent("Tone Register", value: room.tone.label(for: .en))
+                            HStack {
+                                Label(room.tone.label(for: walkieVM.myLang), systemImage: KhuuTheme.toneIconName(room.tone))
+                                    .foregroundStyle(KhuuTheme.toneColor(room.tone))
+                                Spacer()
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
 
                     Section {
                         Button(role: .destructive) {
-                            Task {
-                                await walkieVM.clearMessages()
-                                dismiss()
-                            }
+                            showClearConfirm = true
                         } label: {
-                            Label("Clear All Messages", systemImage: "trash")
+                            Label(copy.clearMessagesBtn, systemImage: "trash")
+                        }
+                        .confirmationDialog(copy.clearMessagesConfirm, isPresented: $showClearConfirm, titleVisibility: .visible) {
+                            Button(copy.clearMessagesBtn, role: .destructive) {
+                                Task {
+                                    await walkieVM.clearMessages()
+                                    dismiss()
+                                }
+                            }
+                        }
+
+                        Button {
+                            walkieVM.leaveRoom(forgetSaved: false)
+                            dismiss()
+                        } label: {
+                            Label(copy.switchRoomBtn, systemImage: "rectangle.portrait.and.arrow.right")
                         }
 
                         Button(role: .destructive) {
-                            walkieVM.leaveRoom(forgetSaved: true)
-                            dismiss()
+                            showForgetConfirm = true
                         } label: {
-                            Label("Leave Room", systemImage: "rectangle.portrait.and.arrow.right")
+                            Label(copy.forgetRoomBtn, systemImage: "trash.slash")
+                        }
+                        .confirmationDialog(copy.forgetRoomConfirm, isPresented: $showForgetConfirm, titleVisibility: .visible) {
+                            Button(copy.forgetRoomBtn, role: .destructive) {
+                                walkieVM.leaveRoom(forgetSaved: true)
+                                dismiss()
+                            }
                         }
                     }
                 }
             }
-            .navigationTitle("Room Invite & Settings")
+            .navigationTitle(copy.roomSettingsTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button(copy.closeBtn) { dismiss() }
                 }
             }
             .onAppear {

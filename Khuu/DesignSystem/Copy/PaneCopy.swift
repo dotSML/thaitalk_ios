@@ -1,0 +1,723 @@
+import Foundation
+
+public struct PaneCopy: Sendable {
+    public struct LiveSettingsCopy: Sendable {
+        public let title: String
+        public let subtitle: String
+        public let shortcutLabel: String
+        public let quickPresetsLabel: String
+        public let presets: [LivePresetId: String]
+        public let customBadge: String
+        public let translatorLabel: String
+        public let modelHints: [LiveModelId: String]
+        public let noKey: String
+        public let noKeyAria: @Sendable (String) -> String
+        public let modelFallbackNotice: @Sendable (String, String) -> String
+        public let modelAllUnavailableNotice: @Sendable (String) -> String
+        public let voiceLabel: String
+        public let voiceHints: [LiveTtsBackend: String]
+        public let voiceBuiltInLabel: String
+        public let voiceBuiltInHint: String
+        public let voiceMutedNotice: String
+        public let voiceFallbackNotice: @Sendable (String, String) -> String
+        public let midSessionLockNotice: String
+        public let gatheringTranslatorBadge: String
+        public let gatheringTranslatorNotice: @Sendable (String) -> String
+        public let sonioxMissingBanner: String
+        public let contextSectionLabel: String
+        public let gatheringSectionLabel: String
+        public let developerModeLabel: String
+        public let openDeveloperSettings: String
+        public let liveDiagnosticsHud: String
+        public let modifiedCount: @Sendable (Int) -> String
+        public let serverDevConfigDisabledNote: String
+    }
+
+    public struct GatheringCopy: Sendable {
+        public let title: String
+        public let modeDesc: String
+        public let backToTwoPerson: String
+        public let backToTwoPersonAria: String
+        public let autoMatchVoices: String
+        public let autoMatchVoicesHint: String
+        public let voiceMatched: String
+        public let matchingVoice: String
+        public let distinctVoice: String
+        public let ephemeralVoicesNotice: String
+        public let startGathering: String
+        public let stopGathering: String
+        public let listeningRoomAndThai: String
+        public let listeningForSpeakers: String
+        public let renameSpeaker: String
+        public let renamePlaceholder: String
+        public let speakerGender: String
+        public let saveSpeaker: String
+        public let editSpeakerAria: @Sendable (String) -> String
+        public let emptyTitle: String
+        public let emptyHint: String
+        public let manualRoomSpeak: String
+        public let manualThaiSpeak: String
+        public let manualFallbackLabel: String
+        public let backendPickerAria: String
+        public let roomSpeakerFallback: String
+        public let thaiSpeakerFallback: String
+        public let pauseMic: String
+        public let resumeMic: String
+        public let clearHistoryAria: String
+        public let onLabel: String
+        public let offLabel: String
+    }
+
+    public let sectionAria: String
+    public let profileAria: String
+    public let langFull: String
+    public let yourTurn: String
+    public let prevTurnAria: String
+    public let nextTurnAria: String
+    public let speakingTranslation: String
+    public let stop: String
+    public let translating: String
+    public let connecting: String
+    public let reconnecting: String
+    public let replyNow: String
+    public let pausedResume: String
+    public let tapToResumeAudio: String
+    public let noisyAudioTapToEdit: String
+    public let fixUncertainAria: @Sendable (String) -> String
+    public let scenePresetLabel: String
+    public let scenePresets: [LiveScenePreset: String]
+    public let sessionGlossaryLabel: String
+    public let sessionGlossaryPlaceholder: String
+    public let sessionGlossaryCount: @Sendable (Int) -> String
+    public let pausePacingLabel: String
+    public let pausePacingNormal: String
+    public let pausePacingRelaxed: String
+    public let switchToTapToSpeak: String
+    public let dismissHealthAria: String
+    public let healthBanners: [String: String]
+    public let listeningTimer: String
+    public let voiceLocked: String
+    public let hearingYou: String
+    public let liveLabel: String
+    public let partnerSpeaking: @Sendable (String) -> String
+    public let autoListening: String
+    public let autoReadyHeadline: String
+    public let autoReadySub: String
+    public let translateNow: String
+    public let listenAria: String
+    public let listenAltAria: @Sendable (String) -> String
+    public let listen: String
+    public let slowAria: String
+    public let slow: String
+    public let fixWord: String
+    public let fixAria: String
+    public let fixPlaceholder: String
+    public let saveFix: String
+    public let cancelFix: String
+    public let learnedTitle: String
+    public let learnedEmpty: String
+    public let learnedCount: @Sendable (Int) -> String
+    public let addWordPlaceholder: String
+    public let addWordBtn: String
+    public let resetMemory: String
+    public let resetMemoryConfirm: String
+    public let removeItemAria: @Sendable (String) -> String
+    public let nameLabel: String
+    public let namePlaceholder: String
+    public let done: String
+    public let genderLabel: String
+    public let swapGenders: String
+    public let liveSettings: LiveSettingsCopy
+    public let moveToBottom: String
+    public let swapSides: String
+    public let swapSidesHorizontal: String
+    public let voiceOn: String
+    public let textOnly: String
+    public let light: String
+    public let dark: String
+    public let themeToLightAria: String
+    public let themeToDarkAria: String
+    public let readyHeadline: String
+    public let readySub: @Sendable (Bool) -> String
+    public let seatHelper: String
+    public let typePlaceholder: String
+    public let typeAria: String
+    public let sendAria: String
+    public let closeKeyboardAria: String
+    public let doneTranslate: String
+    public let finishTranslate: String
+    public let yourTurnReply: String
+    public let tapToSpeak: String
+    public let cancelRecAria: String
+    public let cancelTitle: String
+    public let openKeyboardAria: String
+    public let gathering: GatheringCopy
+
+    public static func make(pane paneLang: LanguageCode, partner partnerLang: PartnerLanguage) -> PaneCopy {
+        switch paneLang {
+        case .th:
+            return makeThai(partnerLang: partnerLang)
+        case .et:
+            return makeEstonian(partnerLang: partnerLang)
+        case .en:
+            return makeEnglish(partnerLang: partnerLang)
+        }
+    }
+
+    private static func makeThai(partnerLang: PartnerLanguage) -> PaneCopy {
+        PaneCopy(
+            sectionAria: "ฝั่งคู่สนทนาภาษาไทย",
+            profileAria: "ตั้งค่าผู้พูดภาษาไทย (ชื่อ เพศ เสียง และฝั่งที่นั่ง)",
+            langFull: "ภาษาไทย",
+            yourTurn: "ตาเธอแล้ว",
+            prevTurnAria: "ข้อความก่อนหน้า",
+            nextTurnAria: "ข้อความถัดไป",
+            speakingTranslation: "กำลังพูดคำแปล…",
+            stop: "หยุด",
+            translating: "กำลังแปล…",
+            connecting: "กำลังเชื่อมต่อ…",
+            reconnecting: "กำลังเชื่อมต่อใหม่…",
+            replyNow: "พูดแทรกเลย",
+            pausedResume: "พักไมค์ · แตะเพื่อเปิด",
+            tapToResumeAudio: "แตะเพื่อเปิดเสียงต่อ",
+            noisyAudioTapToEdit: "คำที่ไม่แน่ใจ — แตะเพื่อแก้",
+            fixUncertainAria: { word in "แก้คำ \"\(word)\"" },
+            scenePresetLabel: "บริบทการสนทนา",
+            scenePresets: [
+                .everyday: "ทั่วไป",
+                .dining: "อาหาร",
+                .travel: "เดินทาง",
+                .medical: "แพทย์",
+                .work: "ทำงาน",
+            ],
+            sessionGlossaryLabel: "คำศัพท์เฉพาะช่วงนี้",
+            sessionGlossaryPlaceholder: "คั่นด้วยจุลภาค เช่น ทองหล่อ, ส้มตำ",
+            sessionGlossaryCount: { count in "\(count) คำ" },
+            pausePacingLabel: "จังหวะเว้นวรรค",
+            pausePacingNormal: "ปกติ",
+            pausePacingRelaxed: "ผ่อนคลาย · สองภาษา",
+            switchToTapToSpeak: "แตะเพื่อพูด",
+            dismissHealthAria: "ปิดการแจ้งเตือน",
+            healthBanners: [
+                "tap-to-unlock": "แตะเพื่อเปิดเสียงต่อ",
+                "aec_off": "ไม่ได้เปิดตัดเสียงสะท้อน — แนะนำใช้แตะเพื่อพูด",
+                "echo_leak": "พบเสียงสะท้อนจากลำโพง — ลองใช้แตะเพื่อพูด",
+                "asr_stall": "กำลังตามแปลข้อความ…",
+                "recovering-mic": "กำลังเชื่อมต่อไมค์ใหม่…",
+                "narrowband_bt": "โหมดบลูทูธ 8 kHz — ความชัดไมค์ลดลงเล็กน้อย",
+                "mic_clipping": "เสียงเข้าไมค์ดังเกินไป — ขยับห่างเล็กน้อย",
+                "mic_low": "เสียงเข้าไมค์เบา — ลองพูดใกล้ขึ้นเล็กน้อย",
+                "speaking_fast": "พูดค่อนข้างเร็ว — ช้าลงนิดจะช่วยให้แปลแม่นขึ้น",
+                "rtf_shedding": "ระบบใช้งานหนัก — เน้นแสดงคำบรรยายก่อน",
+                "queue_busy": "กำลังทยอยแปลให้ทันบทสนทนา…",
+                "model_fallback": "สลับไปใช้โมเดลแปลสำรองชั่วคราว",
+                "tts_fallback": "สลับไปใช้เสียงพูดสำรองชั่วคราว",
+            ],
+            listeningTimer: "กำลังฟัง…",
+            voiceLocked: "จับเสียงพูดแล้ว",
+            hearingYou: "กำลังฟังคุณพูด…",
+            liveLabel: "แปลสด",
+            partnerSpeaking: { name in "\(name) กำลังพูด…" },
+            autoListening: "กำลังฟัง — พูดคุยได้เลย",
+            autoReadyHeadline: "กำลังฟังสองภาษาแล้ว",
+            autoReadySub: "พูดคุยกันตามสบาย ระบบจะแปลให้อัตโนมัติทันที",
+            translateNow: "แปลเลย",
+            listenAria: "ฟังเสียงภาษาไทย",
+            listenAltAria: { alt in "ฟังคำแปลทางเลือก: \(alt)" },
+            listen: "ฟัง",
+            slowAria: "ฟังช้าๆ",
+            slow: "ช้าๆ",
+            fixWord: "แก้คำ",
+            fixAria: "แก้ไขคำที่ระบบฟังผิดเพื่อจำไว้ครั้งต่อไป",
+            fixPlaceholder: "แก้คำที่ตั้งใจพูด…",
+            saveFix: "จำและแปลใหม่",
+            cancelFix: "ยกเลิก",
+            learnedTitle: "คำและชื่อที่บันทึกไว้",
+            learnedEmpty: "เพิ่มชื่อเล่นหรือคำที่ใช้บ่อย",
+            learnedCount: { count in "บันทึกไว้ \(count)" },
+            addWordPlaceholder: "เพิ่มชื่อเล่นหรือคำที่ใช้บ่อย…",
+            addWordBtn: "เพิ่ม",
+            resetMemory: "ล้างความจำ",
+            resetMemoryConfirm: "แตะอีกครั้งเพื่อล้าง",
+            removeItemAria: { label in "ลบ \"\(label)\" ออกจากความจำ" },
+            nameLabel: "ชื่อผู้พูดฝั่งภาษาไทย",
+            namePlaceholder: "เช่น แฟน / พลอย / ต้น",
+            done: "เสร็จสิ้น",
+            genderLabel: "เพศและคำลงท้าย (ครับ / ค่ะ)",
+            swapGenders: "สลับเพศทั้งคู่ (ชาย↔หญิง)",
+            liveSettings: LiveSettingsCopy(
+                title: "ตั้งค่าแปลสด",
+                subtitle: "ระบบแปล เสียงพูด บริบท และวงสนทนา",
+                shortcutLabel: "ตั้งค่าแปลสด",
+                quickPresetsLabel: "พรีเซ็ตด่วน",
+                presets: [.fast: "ไว", .regular: "ปกติ", .pro: "โปร"],
+                customBadge: "กำหนดเอง",
+                translatorLabel: "ระบบแปล",
+                modelHints: [
+                    .sonioxDirect: "แปลตรงไวที่สุด — เน้นความเร็วสูงสุด (ไม่ปรับโทนหรือคำลงท้ายเพศ)",
+                    .gemini4Live: "เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง",
+                    .gemini4Hydrogen: "Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน",
+                    .gemini4Neon: "เข้าใจสำนวนและน้ำเสียงละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย",
+                    .claudeHaiku55: "โมเดล Anthropic ตอบสนองไว — ถ้อยคำกระชับเป็นธรรมชาติ",
+                ],
+                noKey: "ไม่มีคีย์",
+                noKeyAria: { label in "\(label) ไม่พร้อมใช้งาน — ยังไม่ได้ตั้งค่า API คีย์" },
+                modelFallbackNotice: { saved, effective in "\(saved) ยังไม่มีคีย์ — ใช้ \(effective) แทน" },
+                modelAllUnavailableNotice: { saved in "\(saved) ยังไม่ได้ตั้งค่า API คีย์บนเซิร์ฟเวอร์" },
+                voiceLabel: "เสียงพูด",
+                voiceHints: [
+                    .gemini38Tts: "เสียงเป็นธรรมชาติ มีน้ำเสียงและอารมณ์",
+                    .sonioxTtsRtV2: "เสียงสตรีมตอบสนองไวที่สุด",
+                ],
+                voiceBuiltInLabel: "Gemini 4 Live (เสียงในตัว)",
+                voiceBuiltInHint: "ใช้เสียงในตัวของ Gemini 4 Live โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น",
+                voiceMutedNotice: "เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว",
+                voiceFallbackNotice: { saved, effective in "เสียง \(saved) ยังไม่มีคีย์ — ใช้ \(effective) แทน" },
+                midSessionLockNotice: "หยุดแปลสดก่อนเพื่อเปลี่ยนระบบแปลหรือเสียงพูด — บริบท คำศัพท์ และจังหวะปรับได้ทันที",
+                gatheringTranslatorBadge: "เฉพาะ 2 คน",
+                gatheringTranslatorNotice: { effective in "โหมดวงสนทนาใช้โมเดล LLM — กำลังใช้ \(effective) โดยไม่เปลี่ยนการตั้งค่าโหมด 2 คนของคุณ" },
+                sonioxMissingBanner: "เซิร์ฟเวอร์นี้ยังไม่ได้ตั้งค่า Soniox สำหรับรับเสียงแปลสด — ต้องตั้งค่า SONIOX_API_KEY ก่อนเริ่มใช้งาน",
+                contextSectionLabel: "บริบทและจังหวะ",
+                gatheringSectionLabel: "วงสนทนา",
+                developerModeLabel: "โหมดนักพัฒนา",
+                openDeveloperSettings: "เปิดการตั้งค่านักพัฒนา",
+                liveDiagnosticsHud: "แถบวิเคราะห์สด (HUD)",
+                modifiedCount: { count in "แก้ไขแล้ว (\(count))" },
+                serverDevConfigDisabledNote: "เซิร์ฟเวอร์ปิดการปรับค่าฝั่งเซิร์ฟเวอร์ไว้ (DISABLE_CLIENT_DEV_CONFIG=1) — ค่าฝั่งอุปกรณ์ยังใช้งานได้"
+            ),
+            moveToBottom: "ย้ายมาด้านล่าง",
+            swapSides: "สลับฝั่ง",
+            swapSidesHorizontal: "สลับฝั่งซ้าย↔ขวา",
+            voiceOn: "เสียง: เปิด",
+            textOnly: "ข้อความ",
+            light: "สว่าง",
+            dark: "มืด",
+            themeToLightAria: "เปลี่ยนเป็นโหมดสว่าง",
+            themeToDarkAria: "เปลี่ยนเป็นโหมดมืด",
+            readyHeadline: "พร้อมคุยกันแล้ว",
+            readySub: { swapped in
+                "แตะปุ่มด้านล่างเพื่อพูด หรือกด \(swapped ? "แปลสด" : (partnerLang == .et ? "Otse" : "Live")) ตรงกลาง"
+            },
+            seatHelper: partnerLang == .et
+                ? "Hoiad seadet eesti keeles? Puuduta, et panna eesti keel alla"
+                : "Holding in English? Tap to put English at bottom",
+            typePlaceholder: "พิมพ์ภาษาไทย…",
+            typeAria: "พิมพ์ข้อความภาษาไทย",
+            sendAria: "ส่งข้อความภาษาไทย",
+            closeKeyboardAria: "ปิดแป้นพิมพ์ภาษาไทย",
+            doneTranslate: "พูดจบแล้ว · แปลเลย",
+            finishTranslate: "จบเทิร์น · แปลเลย",
+            yourTurnReply: "ตาเธอแล้ว · แตะเพื่อพูด",
+            tapToSpeak: "แตะเพื่อพูดภาษาไทย",
+            cancelRecAria: "ยกเลิกการอัดเสียง",
+            cancelTitle: "ยกเลิก",
+            openKeyboardAria: "พิมพ์ภาษาไทย",
+            gathering: GatheringCopy(
+                title: "วงสนทนา",
+                modeDesc: "แปลสดหลายคน แยกเสียงผู้พูดแต่ละคนอัตโนมัติ",
+                backToTwoPerson: "2 คน",
+                backToTwoPersonAria: "กลับไปยังโหมดสนทนา 2 คน",
+                autoMatchVoices: "จับคู่เสียงอัตโนมัติ",
+                autoMatchVoicesHint: "แยกเสียงตามโทนเสียงทันที และปรับให้คล้ายเสียงแขกแต่ละคนหลัง ~5 วินาที โดยลบทิ้งเมื่อจบ",
+                voiceMatched: "จับคู่เสียงแล้ว",
+                matchingVoice: "กำลังจับคู่เสียง…",
+                distinctVoice: "เสียงแยกเฉพาะ",
+                ephemeralVoicesNotice: "เสียงชั่วคราวจะถูกลบทันทีเมื่อจบการสนทนา",
+                startGathering: "เริ่มวงสนทนา",
+                stopGathering: "หยุดวงสนทนา",
+                listeningRoomAndThai: "กำลังฟังห้องสนทนาและภาษาไทย…",
+                listeningForSpeakers: "กำลังฟังเสียงผู้พูดในห้อง…",
+                renameSpeaker: "เปลี่ยนชื่อผู้พูด",
+                renamePlaceholder: "เช่น มาร์โก / แอนนา",
+                speakerGender: "เพศผู้พูด",
+                saveSpeaker: "บันทึก",
+                editSpeakerAria: { name in "แก้ไขชื่อและเพศของ \(name)" },
+                emptyTitle: "พร้อมสำหรับวงสนทนา",
+                emptyHint: partnerLang == .et
+                    ? "ทุกคนพูดภาษาเอสโตเนียทีละคน — ระบบจะแปลเป็นไทยด้วยเสียงแยกแต่ละคน ส่วนคนไทยพูดภาษาไทยได้ตลอดแบบแฮนด์ฟรี"
+                    : "ทุกคนพูดภาษาอังกฤษทีละคน — ระบบจะแปลเป็นไทยด้วยเสียงแยกแต่ละคน ส่วนคนไทยพูดภาษาไทยได้ตลอดแบบแฮนด์ฟรี",
+                manualRoomSpeak: partnerLang == .et ? "แตะพูด: เอสโตเนีย → ไทย" : "แตะพูด: อังกฤษ → ไทย",
+                manualThaiSpeak: partnerLang == .et ? "แตะพูด: ไทย → เอสโตเนีย" : "แตะพูด: ไทย → อังกฤษ",
+                manualFallbackLabel: "แตะเพื่อพูดทีละคน",
+                backendPickerAria: "เปิดตั้งค่าแปลสด",
+                roomSpeakerFallback: "ผู้พูด",
+                thaiSpeakerFallback: "ภาษาไทย",
+                pauseMic: "พักไมค์",
+                resumeMic: "เปิดไมค์",
+                clearHistoryAria: "ล้างบทสนทนา",
+                onLabel: "เปิด",
+                offLabel: "ปิด"
+            )
+        )
+    }
+
+    private static func makeEstonian(partnerLang: PartnerLanguage) -> PaneCopy {
+        PaneCopy(
+            sectionAria: "Eesti keele partneri pool",
+            profileAria: "Seadista eesti keele rääkija nimi, sugu, keel ja istekoht",
+            langFull: "Eesti",
+            yourTurn: "Sinu kord",
+            prevTurnAria: "Eelmine lause",
+            nextTurnAria: "Järgmine lause",
+            speakingTranslation: "Räägin…",
+            stop: "Peata",
+            translating: "Tõlgin…",
+            connecting: "Ühendan…",
+            reconnecting: "Taasühendan…",
+            replyNow: "Vasta kohe",
+            pausedResume: "Pausil · Jätka",
+            tapToResumeAudio: "Puuduta heli jätkamiseks",
+            noisyAudioTapToEdit: "Ebakindel sõna — puuduta muutmiseks",
+            fixUncertainAria: { word in "Muuda sõna \"\(word)\"" },
+            scenePresetLabel: "Olukord",
+            scenePresets: [
+                .everyday: "Igapäev",
+                .dining: "Söömine",
+                .travel: "Reisimine",
+                .medical: "Arst",
+                .work: "Töö",
+            ],
+            sessionGlossaryLabel: "Sessiooni terminid",
+            sessionGlossaryPlaceholder: "Komaga eraldatud, nt Som Tam, Thonglor",
+            sessionGlossaryCount: { count in count == 1 ? "1 termin" : "\(count) terminit" },
+            pausePacingLabel: "Pauside tempo",
+            pausePacingNormal: "Tavaline",
+            pausePacingRelaxed: "Rahulik · Kakskeelne",
+            switchToTapToSpeak: "Puuduta rääkimiseks",
+            dismissHealthAria: "Sulge teade",
+            healthBanners: [
+                "tap-to-unlock": "Puuduta heli jätkamiseks",
+                "aec_off": "Kajasummutus puudub — kasuta puudutusega rääkimist",
+                "echo_leak": "Kõlari kaja tuvastatud — proovi puudutusega rääkimist",
+                "asr_stall": "Tõlge võtab hetke…",
+                "recovering-mic": "Taasühendan mikrofoni…",
+                "narrowband_bt": "Bluetooth peakomplekt (8 kHz) — madalam selgus",
+                "mic_clipping": "Mikrofon liiga vali — räägi veidi kaugemalt",
+                "mic_low": "Mikrofon väga vaikne — räägi veidi lähemalt",
+                "speaking_fast": "Kiire tempo — veidi rahulikumalt tõlgib täpsemalt",
+                "rtf_shedding": "Suur koormus — eelistame reaalajas teksti",
+                "queue_busy": "Jõuame vestlusele järele…",
+                "model_fallback": "Lülituti varutõlkemudelile",
+                "tts_fallback": "Lülituti varuhäälele",
+            ],
+            listeningTimer: "Räägid…",
+            voiceLocked: "Hääl tuvastatud",
+            hearingYou: "Kuulen sind…",
+            liveLabel: "Otse",
+            partnerSpeaking: { name in "\(name) räägib…" },
+            autoListening: "Kuulan — räägi vabalt",
+            autoReadyHeadline: "Kuulan mõlemat keelt",
+            autoReadySub: "Rääkige loomulikult — tõlge tuleb automaatselt reaalajas",
+            translateNow: "Tõlgi kohe",
+            listenAria: "Kuula eesti keeles",
+            listenAltAria: { alt in "Kuula alternatiivi: \(alt)" },
+            listen: "Kuula",
+            slowAria: "Kuula aeglaselt",
+            slow: "Aeglaselt",
+            fixWord: "Paranda",
+            fixAria: "Paranda kuuldud sõna, et äpp selle meelde jätaks",
+            fixPlaceholder: "Paranda mida ütlesid…",
+            saveFix: "Salvesta",
+            cancelFix: "Loobu",
+            learnedTitle: "Salvestatud sõnad",
+            learnedEmpty: "Lisa nimesid ja parandusi",
+            learnedCount: { count in "\(count) salvestatud" },
+            addWordPlaceholder: "Lisa nimi või hüüdnimi…",
+            addWordBtn: "Lisa",
+            resetMemory: "Lähtesta",
+            resetMemoryConfirm: "Kinnita lähtestamine?",
+            removeItemAria: { label in "Eemalda \"\(label)\" mälust" },
+            nameLabel: "Eesti keele rääkija nimi",
+            namePlaceholder: "nt Mina / Laur / Mari",
+            done: "Valmis",
+            genderLabel: "Sugu ja tai viisakuslõpp",
+            swapGenders: "Vaheta mõlemad (♂↔♀)",
+            liveSettings: LiveSettingsCopy(
+                title: "Otsetõlke seaded",
+                subtitle: "Tõlkemudel, hääl, kontekst ja seltskond",
+                shortcutLabel: "Otsetõlke seaded",
+                quickPresetsLabel: "Kiirvalikud",
+                presets: [.fast: "Kiire", .regular: "Tavaline", .pro: "Pro"],
+                customBadge: "Kohandatud",
+                translatorLabel: "Tõlkemudel",
+                modelHints: [
+                    .sonioxDirect: "Kiireim otsevoog — eelistab kiirust tooni ja soo juhiste ees",
+                    .gemini4Live: "Tasakaalus sisseehitatud hääl ja loomulik toon",
+                    .gemini4Hydrogen: "Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga",
+                    .gemini4Neon: "Sügavam nüanss ja väljendid — veidi rahulikum vastus",
+                    .claudeHaiku55: "Väga kiire Anthropic mudel — selge ja loomulik sõnastus",
+                ],
+                noKey: "Võti puudub",
+                noKeyAria: { label in "\(label) pole saadaval — teenuse API võti puudub" },
+                modelFallbackNotice: { saved, effective in "\(saved) API võti puudub — kasutan \(effective)" },
+                modelAllUnavailableNotice: { saved in "\(saved) API võti pole serveris seadistatud" },
+                voiceLabel: "Hääl",
+                voiceHints: [
+                    .gemini38Tts: "Loomulik ja ilmekas hääl",
+                    .sonioxTtsRtV2: "Kiireim voogedastushääl",
+                ],
+                voiceBuiltInLabel: "Gemini 4 Live (sisseehitatud)",
+                voiceBuiltInHint: "Hääl on Gemini 4 Live’i sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.",
+                voiceMutedNotice: "Ainult tekst on sees — hääleväljund on hetkel vaigistatud",
+                voiceFallbackNotice: { saved, effective in "\(saved) häälel puudub API võti — kasutan \(effective)" },
+                midSessionLockNotice: "Peata otsetõlge mudeli või hääle vahetamiseks. Olukord, terminid ja tempo uuenevad kohe.",
+                gatheringTranslatorBadge: "Ainult 2 inimest",
+                gatheringTranslatorNotice: { effective in "Seltskonnarežiim kasutab LLM-tõlkemudelit — kasutan \(effective) ja hoian sinu 2 inimese seade alles." },
+                sonioxMissingBanner: "Reaalajas kõnetuvastus (Soniox) pole selles serveris seadistatud. Otsetõlke alustamiseks on vaja SONIOX_API_KEY võtit.",
+                contextSectionLabel: "Kontekst ja tempo",
+                gatheringSectionLabel: "Seltskond",
+                developerModeLabel: "Arendaja režiim",
+                openDeveloperSettings: "Ava arendaja seaded",
+                liveDiagnosticsHud: "Reaalaja diagnostika HUD",
+                modifiedCount: { count in "Muudetud (\(count))" },
+                serverDevConfigDisabledNote: "Serveri muudatused on keelatud (DISABLE_CLIENT_DEV_CONFIG=1) — kliendi seaded kehtivad endiselt"
+            ),
+            moveToBottom: "Tõsta alla",
+            swapSides: "Vaheta pooled",
+            swapSidesHorizontal: "Vaheta vasak↔parem",
+            voiceOn: "Hääl: Sees",
+            textOnly: "Ainult tekst",
+            light: "Hele",
+            dark: "Tume",
+            themeToLightAria: "Lülitu heledale teemale",
+            themeToDarkAria: "Lülitu tumedale teemale",
+            readyHeadline: "Valmis rääkima",
+            readySub: { swapped in
+                "Puuduta all rääkimiseks või vajuta keskel \(swapped ? "แปลสด" : "Otse")"
+            },
+            seatHelper: "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง",
+            typePlaceholder: "Kirjuta eesti keeles…",
+            typeAria: "Kirjuta eesti keeles",
+            sendAria: "Saada eestikeelne sõnum",
+            closeKeyboardAria: "Sulge eesti klaviatuur",
+            doneTranslate: "Valmis · Tõlgi",
+            finishTranslate: "Lõpeta ja tõlgi",
+            yourTurnReply: "Sinu kord · Puuduta vastamiseks",
+            tapToSpeak: "Puuduta ja räägi eesti keeles",
+            cancelRecAria: "Tühista salvestus",
+            cancelTitle: "Tühista",
+            openKeyboardAria: "Kirjuta eesti keeles",
+            gathering: GatheringCopy(
+                title: "Seltskond",
+                modeDesc: "Mitme rääkijaga otsetõlge eraldi häältega",
+                backToTwoPerson: "2 inimest",
+                backToTwoPersonAria: "Tagasi 2 inimese vestlusrežiimi",
+                autoMatchVoices: "Sobita hääled",
+                autoMatchVoicesHint: "Eristuvad hääled kohe, kohandatakse iga külalise häälega u 5 s järel ja kustutatakse lõpus.",
+                voiceMatched: "Hääl sobitatud",
+                matchingVoice: "Sobitan häält…",
+                distinctVoice: "Eraldi hääl",
+                ephemeralVoicesNotice: "Ajutised hääled kustutatakse sessiooni lõpus",
+                startGathering: "Alusta seltskonda",
+                stopGathering: "Peata seltskond",
+                listeningRoomAndThai: "Kuulan ruumi ja tai keelt…",
+                listeningForSpeakers: "Kuulan rääkijaid…",
+                renameSpeaker: "Nimeta rääkija",
+                renamePlaceholder: "nt Marko / Anna",
+                speakerGender: "Rääkija sugu",
+                saveSpeaker: "Salvesta",
+                editSpeakerAria: { name in "Muuda rääkija \(name) nime ja sugu" },
+                emptyTitle: "Seltskonnarežiim on valmis",
+                emptyHint: partnerLang == .et
+                    ? "Kõik räägivad eesti keeles kordamööda — igaüks saab oma tai hääle. Tai rääkija saab rääkida igal ajal käed-vabalt."
+                    : "Kõik räägivad inglise keeles kordamööda — igaüks saab oma tai hääle. Tai rääkija saab rääkida igal ajal käed-vabalt.",
+                manualRoomSpeak: partnerLang == .et ? "Puuduta: Eesti → Tai" : "Puuduta: Inglise → Tai",
+                manualThaiSpeak: partnerLang == .et ? "Puuduta: Tai → Eesti" : "Puuduta: Tai → Inglise",
+                manualFallbackLabel: "Puudutusega rääkimine",
+                backendPickerAria: "Ava otsetõlke seaded",
+                roomSpeakerFallback: "Külaline",
+                thaiSpeakerFallback: "Tai",
+                pauseMic: "Paus",
+                resumeMic: "Jätka",
+                clearHistoryAria: "Puhasta vestlus",
+                onLabel: "Sees",
+                offLabel: "Väljas"
+            )
+        )
+    }
+
+    private static func makeEnglish(partnerLang: PartnerLanguage) -> PaneCopy {
+        PaneCopy(
+            sectionAria: "English partner side",
+            profileAria: "Configure English speaker name, gender, voice, and seat",
+            langFull: "English",
+            yourTurn: "Your turn",
+            prevTurnAria: "Previous turn",
+            nextTurnAria: "Next turn",
+            speakingTranslation: "Speaking…",
+            stop: "Stop",
+            translating: "Translating…",
+            connecting: "Connecting…",
+            reconnecting: "Reconnecting…",
+            replyNow: "Reply now",
+            pausedResume: "Paused · Resume",
+            tapToResumeAudio: "Tap to resume audio",
+            noisyAudioTapToEdit: "Uncertain word — tap to fix",
+            fixUncertainAria: { word in "Edit \"\(word)\"" },
+            scenePresetLabel: "Scene",
+            scenePresets: [
+                .everyday: "Everyday",
+                .dining: "Dining",
+                .travel: "Travel",
+                .medical: "Medical",
+                .work: "Work",
+            ],
+            sessionGlossaryLabel: "Session terms",
+            sessionGlossaryPlaceholder: "Comma-separated, e.g. Thonglor, Som Tam",
+            sessionGlossaryCount: { count in count == 1 ? "1 term" : "\(count) terms" },
+            pausePacingLabel: "Pause pacing",
+            pausePacingNormal: "Normal",
+            pausePacingRelaxed: "Relaxed · Bilingual",
+            switchToTapToSpeak: "Tap-to-Speak",
+            dismissHealthAria: "Dismiss notice",
+            healthBanners: [
+                "tap-to-unlock": "Tap to resume audio",
+                "aec_off": "Echo cancellation off — switch to Tap-to-Speak",
+                "echo_leak": "Speaker echo detected — try Tap-to-Speak",
+                "asr_stall": "Translation is catching up…",
+                "recovering-mic": "Reconnecting microphone…",
+                "narrowband_bt": "Bluetooth headset mode (8 kHz) — lower mic clarity",
+                "mic_clipping": "Mic too loud — move slightly back",
+                "mic_low": "Mic very quiet — speak a bit closer",
+                "speaking_fast": "Fast pace — slowing slightly helps accuracy",
+                "rtf_shedding": "High load — keeping captions priority",
+                "queue_busy": "Catching up with conversation…",
+                "model_fallback": "Switched to backup translator model",
+                "tts_fallback": "Switched to backup voice",
+            ],
+            listeningTimer: "Speaking…",
+            voiceLocked: "Voice locked",
+            hearingYou: "Hearing you…",
+            liveLabel: "Live",
+            partnerSpeaking: { name in "\(name) is speaking…" },
+            autoListening: "Listening — just talk",
+            autoReadyHeadline: "Listening to both of you",
+            autoReadySub: "Just talk naturally — translations flow automatically",
+            translateNow: "Translate now",
+            listenAria: "Listen in English",
+            listenAltAria: { alt in "Listen to alternative: \(alt)" },
+            listen: "Listen",
+            slowAria: "Listen slowly",
+            slow: "Slow",
+            fixWord: "Fix",
+            fixAria: "Fix a misheard word so Khuu remembers it next time",
+            fixPlaceholder: "Edit what you meant to say…",
+            saveFix: "Remember",
+            cancelFix: "Cancel",
+            learnedTitle: "Saved words",
+            learnedEmpty: "Add names & fixes",
+            learnedCount: { count in "\(count) saved" },
+            addWordPlaceholder: "Add a name or word…",
+            addWordBtn: "Add",
+            resetMemory: "Reset",
+            resetMemoryConfirm: "Tap again to reset",
+            removeItemAria: { label in "Remove \"\(label)\" from learned memory" },
+            nameLabel: "English speaker name",
+            namePlaceholder: "e.g. You / Alex / Mai",
+            done: "Done",
+            genderLabel: "Gender & Thai polite ending",
+            swapGenders: "Swap both sides (♂↔♀)",
+            liveSettings: LiveSettingsCopy(
+                title: "Live settings",
+                subtitle: "Translator, voice, context & Gathering",
+                shortcutLabel: "Live settings",
+                quickPresetsLabel: "Quick presets",
+                presets: [.fast: "Fast", .regular: "Regular", .pro: "Pro"],
+                customBadge: "Custom",
+                translatorLabel: "Translator",
+                modelHints: [
+                    .sonioxDirect: "Fastest direct streaming — prioritizes speed over tone & gender prompts",
+                    .gemini4Live: "Balanced single-hop native voice & natural tone",
+                    .gemini4Hydrogen: "Fast & accurate Gemini 4 — great default with full tone & memory",
+                    .gemini4Neon: "Richer nuance, idioms & tone — slightly slower response",
+                    .claudeHaiku55: "Snappy Anthropic model — quick, crisp phrasing",
+                ],
+                noKey: "No key",
+                noKeyAria: { label in "\(label) unavailable — provider API key not configured" },
+                modelFallbackNotice: { saved, effective in "\(saved) has no API key — using \(effective)" },
+                modelAllUnavailableNotice: { saved in "\(saved) has no API key configured on the server" },
+                voiceLabel: "Voice",
+                voiceHints: [
+                    .gemini38Tts: "Natural, expressive voice & tone",
+                    .sonioxTtsRtV2: "Fastest streaming voice",
+                ],
+                voiceBuiltInLabel: "Gemini 4 Live (built-in)",
+                voiceBuiltInHint: "Voice is built into Gemini 4 Live; your chosen voice stays saved for other translators.",
+                voiceMutedNotice: "Text Only is on — voice output is currently muted",
+                voiceFallbackNotice: { saved, effective in "\(saved) voice has no API key — using \(effective)" },
+                midSessionLockNotice: "Stop Live to switch translator or voice. Scene, terms & pacing update live.",
+                gatheringTranslatorBadge: "2-person only",
+                gatheringTranslatorNotice: { effective in "Gathering uses an LLM translator — using \(effective) while preserving your 2-person setting." },
+                sonioxMissingBanner: "Live speech recognition (Soniox) is not configured on this server. Live sessions cannot start until SONIOX_API_KEY is set.",
+                contextSectionLabel: "Context & pacing",
+                gatheringSectionLabel: "Gathering",
+                developerModeLabel: "Developer Mode",
+                openDeveloperSettings: "Open Developer Settings",
+                liveDiagnosticsHud: "Live Diagnostics HUD",
+                modifiedCount: { count in "Modified (\(count))" },
+                serverDevConfigDisabledNote: "Server overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1) — client overrides still apply."
+            ),
+            moveToBottom: "Move to bottom",
+            swapSides: "Swap sides",
+            swapSidesHorizontal: "Swap left↔right",
+            voiceOn: "Voice: On",
+            textOnly: "Text Only",
+            light: "Light",
+            dark: "Dark",
+            themeToLightAria: "Switch to Light Mode",
+            themeToDarkAria: "Switch to Dark Mode",
+            readyHeadline: "Ready to talk",
+            readySub: { swapped in
+                "Tap below to speak, or tap \(swapped ? "แปลสด" : "Live") in the center"
+            },
+            seatHelper: "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง",
+            typePlaceholder: "Type in English…",
+            typeAria: "Type in English",
+            sendAria: "Send English message",
+            closeKeyboardAria: "Close English keyboard",
+            doneTranslate: "Done · Translate",
+            finishTranslate: "Finish & Translate",
+            yourTurnReply: "Your turn · Tap to reply",
+            tapToSpeak: "Tap to speak English",
+            cancelRecAria: "Cancel recording",
+            cancelTitle: "Cancel",
+            openKeyboardAria: "Type in English",
+            gathering: GatheringCopy(
+                title: "Gathering",
+                modeDesc: "Multi-speaker Live translation with distinct voices per guest",
+                backToTwoPerson: "2-Person",
+                backToTwoPersonAria: "Switch back to 2-Person Face-to-Face mode",
+                autoMatchVoices: "Auto-match voices",
+                autoMatchVoicesHint: "Distinct pitch-matched voices immediately, upgraded to each guest’s voice after ~5 s and deleted when done.",
+                voiceMatched: "Voice matched",
+                matchingVoice: "Matching voice…",
+                distinctVoice: "Distinct voice",
+                ephemeralVoicesNotice: "Ephemeral voices deleted when session ends",
+                startGathering: "Start Gathering",
+                stopGathering: "Stop Gathering",
+                listeningRoomAndThai: "Listening to room & Thai…",
+                listeningForSpeakers: "Listening for speakers…",
+                renameSpeaker: "Rename speaker",
+                renamePlaceholder: "e.g. Marko / Anna",
+                speakerGender: "Speaker gender",
+                saveSpeaker: "Save",
+                editSpeakerAria: { name in "Rename or set gender for \(name)" },
+                emptyTitle: "Gathering Mode Ready",
+                emptyHint: partnerLang == .et
+                    ? "Guests speak Estonian one at a time — everyone gets a distinct Thai voice. The Thai speaker can talk anytime hands-free."
+                    : "Guests speak English one at a time — everyone gets a distinct Thai voice. The Thai speaker can talk anytime hands-free.",
+                manualRoomSpeak: partnerLang == .et ? "Tap: Estonian → Thai" : "Tap: English → Thai",
+                manualThaiSpeak: partnerLang == .et ? "Tap: Thai → Estonian" : "Tap: Thai → English",
+                manualFallbackLabel: "Tap-to-Speak fallback",
+                backendPickerAria: "Open Live settings",
+                roomSpeakerFallback: "Guest",
+                thaiSpeakerFallback: "Thai",
+                pauseMic: "Pause",
+                resumeMic: "Resume",
+                clearHistoryAria: "Clear conversation",
+                onLabel: "On",
+                offLabel: "Off"
+            )
+        )
+    }
+}

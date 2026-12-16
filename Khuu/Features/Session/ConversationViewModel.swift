@@ -56,6 +56,7 @@ public final class ConversationViewModel {
     public var settings: UserSettings
     public var speakerMemory: SpeakerMemory
     public var turns: [ConversationTurn]
+    public var viewingTurnIndexFromEnd: Int = 0
     public var devSettings: DevSettingsState
     public var panesSwapped: Bool
     public var sideBySide: Bool
@@ -68,13 +69,16 @@ public final class ConversationViewModel {
     public private(set) var isMicMuted: Bool = false
     public private(set) var isPlayingLiveAudio: Bool = false
     public private(set) var replayingTurnId: String? = nil
+    public private(set) var replayingSlow: Bool = false
     public private(set) var audioLevel: Double = 0
+    public private(set) var isVoiceDetected: Bool = false
     public private(set) var isSendingText: Bool = false
     public private(set) var errorMessage: String? = nil
     public private(set) var activeTurns: [LiveTurnSnapshot] = []
     public private(set) var gatheringSpeakers: [GatheringSpeakerProfile] = []
     public private(set) var diagnostics = LiveDiagnosticsState()
     public private(set) var activeHealthBanner: LiveHealthEvent? = nil
+    public private(set) var authUnauthorized: Bool = false
 
     public let api: KhuuAPIClient
     public let audioRoute: AudioRouteController
@@ -151,6 +155,7 @@ public final class ConversationViewModel {
         do {
             let caps = try await api.fetchLiveCapabilities()
             capabilities = caps
+            authUnauthorized = false
             errorMessage = nil
             // Keep selected model aligned with available providers
             if let current = caps.models.first(where: { $0.id == settings.liveModel }), !current.available {
@@ -158,6 +163,9 @@ public final class ConversationViewModel {
                 persistSettings()
             }
         } catch {
+            if case KhuuAPIError.unauthorized = error {
+                authUnauthorized = true
+            }
             // Do not spam errors before user configures token; keep capability nil
             if !api.currentAPIToken().isEmpty {
                 errorMessage = error.localizedDescription
@@ -254,6 +262,7 @@ public final class ConversationViewModel {
 
     public func clearConversation() {
         turns.removeAll()
+        viewingTurnIndexFromEnd = 0
         gatheringSpeakers.removeAll()
         turnBuffer.clear()
         activeTurns = []
@@ -300,6 +309,7 @@ public final class ConversationViewModel {
         if isMicMuted {
             liveState = .muted
             audioLevel = 0
+            isVoiceDetected = false
         } else {
             liveState = .listening
         }
@@ -312,6 +322,7 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        viewingTurnIndexFromEnd = 0
         errorMessage = nil
         runtimeEchoLeak = false
         isMicMuted = false
@@ -341,6 +352,7 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        viewingTurnIndexFromEnd = 0
         errorMessage = nil
         audioEngine.flushLivePlayback()
         audioEngine.stopReplay()
@@ -377,6 +389,7 @@ public final class ConversationViewModel {
         recordingTimerTask = nil
         liveState = .translating
         audioLevel = 0
+        isVoiceDetected = false
         audioEngine.stopCapture()
 
         let capturedWav = audioEngine.exportManualCaptureWavBase64()
@@ -444,7 +457,13 @@ public final class ConversationViewModel {
         isMicMuted = false
         isPlayingLiveAudio = false
         audioLevel = 0
+        isVoiceDetected = false
         setIdleTimerDisabled(false)
+    }
+
+    public func switchToPushToTalk() {
+        stopLiveSession()
+        activeHealthBanner = nil
     }
 
     private func startRecordingTimer() {
@@ -514,13 +533,14 @@ public final class ConversationViewModel {
         }
     }
 
-    public func correctTurn(turnId: String, correctedOriginal: String) async {
+    @discardableResult
+    public func correctTurn(turnId: String, correctedOriginal: String) async -> Bool {
         let clean = correctedOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
-              let idx = turns.firstIndex(where: { $0.id == turnId }) else { return }
+              let idx = turns.firstIndex(where: { $0.id == turnId }) else { return false }
 
         let oldTurn = turns[idx]
-        if oldTurn.originalText.trimmingCharacters(in: .whitespacesAndNewlines) == clean { return }
+        if oldTurn.originalText.trimmingCharacters(in: .whitespacesAndNewlines) == clean { return true }
 
         do {
             let gender = oldTurn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
@@ -545,8 +565,10 @@ public final class ConversationViewModel {
             persistence.saveTurns(turns)
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -556,6 +578,7 @@ public final class ConversationViewModel {
 
         let cacheKey = "\(turn.targetLang.rawValue)|\(turn.tone.rawValue)|\(slow ? "slow" : "norm")|\(text)"
         replayingTurnId = turn.id
+        replayingSlow = slow
 
         if let cached = ttsCache[cacheKey] {
             playReplayData(cached, turnId: turn.id)
@@ -690,6 +713,7 @@ public final class ConversationViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.audioLevel = event.levelNormalized
+            self.isVoiceDetected = event.gateOpen && !event.shielded
             self.diagnostics.frameRms = event.frameRms
             self.diagnostics.noiseFloor = event.noiseFloor
             self.diagnostics.gateOpen = event.gateOpen
@@ -779,7 +803,7 @@ public final class ConversationViewModel {
                 liveState = .translating
             }
 
-        case .audio(let base64Pcm24k, _):
+        case .audio(let base64Pcm24k, _, _):
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty {
                 audioEngine.setModelResponding(true)
                 audioEngine.enqueueLivePCM24k(base64: base64Pcm24k)
@@ -972,6 +996,7 @@ public final class ConversationViewModel {
 
     private func appendTurn(_ turn: ConversationTurn) {
         turns.append(turn)
+        viewingTurnIndexFromEnd = 0
         if turns.count > 50 {
             turns.removeFirst(turns.count - 50)
         }

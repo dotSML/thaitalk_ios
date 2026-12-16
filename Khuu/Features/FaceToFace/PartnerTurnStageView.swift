@@ -1,0 +1,399 @@
+import SwiftUI
+
+/// Center turn stage displaying live streaming captions, committed translations, phonetics, uncertain spans, and inline Fix editor.
+public struct PartnerTurnStageView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var hSizeClass
+
+    public let lang: LanguageCode
+    public let copy: PaneCopy
+    public let isBottomPane: Bool
+    public let sideBySide: Bool
+    public let panesSwapped: Bool
+    public let containerHeight: CGFloat
+
+    public let displayedTurn: ConversationTurn?
+    public let previousTurnSubtitle: String?
+    public let livePreview: LiveTurnSnapshot?
+    public let showPhonetics: Bool
+    public let isAutoLiveActive: Bool
+    public let isManualActiveForThisPane: Bool
+    public let isManualTranslating: Bool
+    public let isYourTurn: Bool
+
+    @Binding public var editingTurnId: String?
+    @Binding public var editDraft: String
+    public let isSavingFix: Bool
+    @FocusState.Binding public var isFixFocused: Bool
+
+    public let onBeginFix: (ConversationTurn) -> Void
+    public let onCancelFix: () -> Void
+    public let onSaveFix: () -> Void
+    public let onSpeakAlternative: (String, LanguageCode) -> Void
+    public let onSwapSides: () -> Void
+
+    @State private var maxLiveLen: Int = 0
+
+    public init(
+        lang: LanguageCode,
+        copy: PaneCopy,
+        isBottomPane: Bool,
+        sideBySide: Bool,
+        panesSwapped: Bool,
+        containerHeight: CGFloat,
+        displayedTurn: ConversationTurn?,
+        previousTurnSubtitle: String?,
+        livePreview: LiveTurnSnapshot?,
+        showPhonetics: Bool,
+        isAutoLiveActive: Bool,
+        isManualActiveForThisPane: Bool,
+        isManualTranslating: Bool,
+        isYourTurn: Bool,
+        editingTurnId: Binding<String?>,
+        editDraft: Binding<String>,
+        isSavingFix: Bool,
+        isFixFocused: FocusState<Bool>.Binding,
+        onBeginFix: @escaping (ConversationTurn) -> Void,
+        onCancelFix: @escaping () -> Void,
+        onSaveFix: @escaping () -> Void,
+        onSpeakAlternative: @escaping (String, LanguageCode) -> Void,
+        onSwapSides: @escaping () -> Void
+    ) {
+        self.lang = lang
+        self.copy = copy
+        self.isBottomPane = isBottomPane
+        self.sideBySide = sideBySide
+        self.panesSwapped = panesSwapped
+        self.containerHeight = containerHeight
+        self.displayedTurn = displayedTurn
+        self.previousTurnSubtitle = previousTurnSubtitle
+        self.livePreview = livePreview
+        self.showPhonetics = showPhonetics
+        self.isAutoLiveActive = isAutoLiveActive
+        self.isManualActiveForThisPane = isManualActiveForThisPane
+        self.isManualTranslating = isManualTranslating
+        self.isYourTurn = isYourTurn
+        self._editingTurnId = editingTurnId
+        self._editDraft = editDraft
+        self.isSavingFix = isSavingFix
+        self._isFixFocused = isFixFocused
+        self.onBeginFix = onBeginFix
+        self.onCancelFix = onCancelFix
+        self.onSaveFix = onSaveFix
+        self.onSpeakAlternative = onSpeakAlternative
+        self.onSwapSides = onSwapSides
+    }
+
+    private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
+    private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: lang == .th ? 10 : 8) {
+                    Color.clear.frame(height: 1).id("stage-top")
+
+                    if let live = livePreview {
+                        liveStageContent(live)
+                    } else if isManualActiveForThisPane && isManualTranslating {
+                        VStack(spacing: 10) {
+                            ProgressView().controlSize(.regular).tint(accentFill)
+                            Text(copy.translating)
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                                .thaiText(lineSpacing: 4)
+                        }
+                        .padding(.vertical, 24)
+                    } else if let turn = displayedTurn {
+                        turnStageContent(turn)
+                    } else {
+                        emptyStageContent
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+            .onChange(of: displayedTurn?.id) { _, _ in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("stage-top", anchor: .top)
+                }
+            }
+            .onChange(of: livePreview?.id) { _, _ in
+                maxLiveLen = 0
+            }
+            .onChange(of: livePreview?.output) { _, newOut in
+                let len = (newOut ?? "").count
+                if len > maxLiveLen { maxLiveLen = len }
+            }
+            .onChange(of: livePreview?.input) { _, newIn in
+                let len = (newIn ?? "").count
+                if len > maxLiveLen { maxLiveLen = len }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Live Preview
+
+    @ViewBuilder
+    private func liveStageContent(_ live: LiveTurnSnapshot) -> some View {
+        let isIncoming = live.targetLang == lang
+        let committed = isIncoming ? live.output : live.input
+        let provisional = isIncoming ? "" : (live.provisionalInput ?? "")
+        let fullLen = max(maxLiveLen, committed.count + provisional.count)
+        let size = displaySize(forLength: fullLen)
+        let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
+
+        if !committed.isEmpty || !provisional.isEmpty {
+            HStack(alignment: .lastTextBaseline, spacing: 6) {
+                UncertainTextView(
+                    text: committed,
+                    provisionalText: provisional,
+                    spans: isIncoming ? live.uncertainSpans : nil,
+                    font: KhuuFont.display(lang, size: size),
+                    primaryColor: KhuuTheme.primaryText(colorScheme),
+                    secondaryColor: KhuuTheme.secondaryText(colorScheme)
+                )
+                .multilineTextAlignment(.center)
+                .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
+                .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
+
+                PulsingDot(color: dotColor, size: 10)
+            }
+            .padding(.horizontal, 6)
+        } else {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).tint(dotColor)
+                Text(isIncoming ? copy.translating : copy.hearingYou)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .thaiText(lineSpacing: 4)
+            }
+            .padding(.vertical, 20)
+        }
+
+        if isIncoming && !live.input.isEmpty {
+            Text(live.input)
+                .font(.subheadline)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .multilineTextAlignment(.center)
+                .thaiText(lineSpacing: 3)
+        }
+    }
+
+    // MARK: - Committed Turn
+
+    @ViewBuilder
+    private func turnStageContent(_ turn: ConversationTurn) -> some View {
+        let isIncoming = turn.targetLang == lang
+        let primaryText = isIncoming ? turn.translatedText : turn.originalText
+        let secondaryText = isIncoming ? turn.originalText : turn.translatedText
+        let size = displaySize(forLength: primaryText.count)
+        let canFix = !isIncoming && !isSpokenPlaceholder(turn.originalText)
+
+        if let prev = previousTurnSubtitle,
+           !isSpokenPlaceholder(prev),
+           (containerHeight >= 920 || (sideBySide && hSizeClass == .regular)) {
+            Text(prev)
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+        }
+
+        if editingTurnId == turn.id {
+            fixEditorCard(turn)
+        } else {
+            UncertainTextView(
+                text: primaryText,
+                spans: isIncoming ? nil : turn.uncertainSpans,
+                font: KhuuFont.display(lang, size: size),
+                primaryColor: KhuuTheme.primaryText(colorScheme),
+                secondaryColor: KhuuTheme.secondaryText(colorScheme),
+                onTapUncertain: canFix ? { onBeginFix(turn) } : nil
+            )
+            .multilineTextAlignment(.center)
+            .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
+            .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
+            .textSelection(.enabled)
+            .padding(.horizontal, 4)
+
+            if canFix, let spans = turn.uncertainSpans, !spans.isEmpty {
+                Button {
+                    onBeginFix(turn)
+                } label: {
+                    Text(copy.noisyAudioTapToEdit)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(colorScheme == .dark ? Tw.amber200 : Tw.amber800)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
+                        .overlay(Capsule().stroke(colorScheme == .dark ? Tw.amber800 : Tw.amber200, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showPhonetics, lang == .th, !turn.phonetic.isEmpty {
+                Text(turn.phonetic)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+            }
+
+            if !secondaryText.isEmpty, !isSpokenPlaceholder(secondaryText) {
+                Text(secondaryText)
+                    .font(.subheadline)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .multilineTextAlignment(.center)
+                    .thaiText(lineSpacing: 3)
+                    .textSelection(.enabled)
+            }
+
+            if isIncoming, !turn.alternatives.isEmpty {
+                FlowLayout(spacing: 8) {
+                    ForEach(turn.alternatives, id: \.self) { alt in
+                        Button {
+                            onSpeakAlternative(alt, turn.targetLang)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "speaker.wave.1.fill")
+                                    .font(.caption2)
+                                Text(alt)
+                                    .font(.caption.weight(.medium))
+                                    .thaiText(lineSpacing: 2)
+                            }
+                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 34)
+                            .background(KhuuTheme.surfaceBackground(colorScheme).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(copy.listenAltAria(alt))
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+    }
+
+    private func fixEditorCard(_ turn: ConversationTurn) -> some View {
+        VStack(spacing: 10) {
+            TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
+                .font(.title3.weight(.semibold))
+                .focused($isFixFocused)
+                .padding(12)
+                .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(accentFill.opacity(0.5), lineWidth: 1.5)
+                )
+
+            HStack(spacing: 8) {
+                Button(action: onCancelFix) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                        Text(copy.cancelFix)
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSavingFix)
+
+                Button(action: onSaveFix) {
+                    HStack(spacing: 5) {
+                        if isSavingFix {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.caption2.weight(.bold))
+                        }
+                        Text(copy.saveFix)
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(accentFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSavingFix || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    // MARK: - Empty State
+
+    @ViewBuilder
+    private var emptyStageContent: some View {
+        VStack(spacing: 8) {
+            Text(isAutoLiveActive ? copy.autoReadyHeadline : copy.readyHeadline)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .multilineTextAlignment(.center)
+                .thaiText(lineSpacing: 4)
+
+            Text(isAutoLiveActive ? copy.autoReadySub : copy.readySub(panesSwapped))
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .thaiText(lineSpacing: 3)
+
+            if isBottomPane && !sideBySide && containerHeight >= 820 && !isAutoLiveActive {
+                Button(action: onSwapSides) {
+                    Text(copy.seatHelper)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accentText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(accentFill.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
+        }
+        .padding(.vertical, 20)
+    }
+
+    // MARK: - Helpers
+
+    private func displaySize(forLength len: Int) -> CGFloat {
+        let isRegular = hSizeClass == .regular
+        if lang == .th {
+            if len > 95 { return isRegular ? 24 : 18 }
+            if len > 50 { return isRegular ? 30 : 20 }
+            return isRegular ? 36 : 24
+        } else {
+            if len > 125 { return isRegular ? 24 : 18 }
+            if len > 70 { return isRegular ? 30 : 20 }
+            return isRegular ? 36 : 24
+        }
+    }
+
+    private func isSpokenPlaceholder(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+        if condition {
+            transform(self)
+        } else {
+            self
+        }
+    }
+}

@@ -20,9 +20,12 @@ public final class WalkieViewModel {
 
     public private(set) var isLoading: Bool = false
     public private(set) var isRecordingVoice: Bool = false
+    public private(set) var recordingStartedAt: Date? = nil
     public private(set) var isSending: Bool = false
     public private(set) var replayingMessageId: String? = nil
     public private(set) var audioLevel: Double = 0
+    public private(set) var isVoiceDetected: Bool = false
+    public private(set) var connectionState: WalkieWSConnectionState = .disconnected
     public private(set) var errorMessage: String? = nil
 
     private let api: KhuuAPIClient
@@ -71,6 +74,40 @@ public final class WalkieViewModel {
         return members[mySlot.rawValue]
     }
 
+    public enum PartnerPresenceKind: Sendable, Equatable {
+        case waiting
+        case speaking
+        case translating
+        case online
+        case offline
+    }
+
+    public func partnerPresence(at now: Date = .now) -> PartnerPresenceKind {
+        guard let partner = partnerMember else { return .waiting }
+        switch partner.status {
+        case .speaking: return .speaking
+        case .translating: return .translating
+        case .offline: return .offline
+        case .online:
+            let ageSec = now.timeIntervalSince1970 - (partner.lastSeenAtMs / 1000.0)
+            return ageSec <= 150 ? .online : .offline
+        }
+    }
+
+    public func setMyLang(_ lang: LanguageCode) {
+        myLang = lang
+        savePreferences()
+        guard let room, let token = activeMemberToken else { return }
+        Task {
+            try? await api.updateWalkieMember(
+                roomCode: room.roomCode,
+                memberToken: token,
+                lang: lang,
+                uiLocale: lang
+            )
+        }
+    }
+
     public var shareURLString: String {
         let base = api.currentBaseURLString()
         let code = room?.roomCode ?? ""
@@ -107,14 +144,15 @@ public final class WalkieViewModel {
             applyRoomResponse(res)
             requestNotificationPermission()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = mapWalkieError(error)
         }
     }
 
     public func joinRoom(code rawCode: String) async {
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let copy = WalkieCopy.make(locale: myLang)
         guard code.count == 6 else {
-            errorMessage = "Enter a valid 6-character room code."
+            errorMessage = copy.invalidCodeError
             return
         }
         savePreferences()
@@ -136,8 +174,18 @@ public final class WalkieViewModel {
             applyRoomResponse(res)
             requestNotificationPermission()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = mapWalkieError(error)
         }
+    }
+
+    private func mapWalkieError(_ error: Error) -> String {
+        let copy = WalkieCopy.make(locale: myLang)
+        if case let KhuuAPIError.httpStatus(code, msg) = error {
+            if code == 404 { return copy.roomNotFoundError }
+            if code == 409 { return copy.roomFullError }
+            if !msg.isEmpty { return msg }
+        }
+        return error.localizedDescription
     }
 
     public func leaveRoom(forgetSaved: Bool = false) {
@@ -145,6 +193,7 @@ public final class WalkieViewModel {
             isRecordingVoice = false
             audioEngine.stopCapture()
         }
+        ws.sendPresence(.offline)
         ws.disconnect()
         if forgetSaved, let code = room?.roomCode {
             keychain.delete(for: .walkieMemberToken(roomCode: code))
@@ -158,9 +207,10 @@ public final class WalkieViewModel {
         activeMemberToken = nil
     }
 
-    public func sendTextMessage(_ text: String, speakerMemory: SpeakerMemory) async {
+    @discardableResult
+    public func sendTextMessage(_ text: String, speakerMemory: SpeakerMemory) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let room, let token = activeMemberToken else { return }
+        guard !trimmed.isEmpty, let room, let token = activeMemberToken else { return false }
 
         isSending = true
         errorMessage = nil
@@ -199,8 +249,10 @@ public final class WalkieViewModel {
                 inputMode: "text"
             )
             upsertMessage(created)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -229,18 +281,33 @@ public final class WalkieViewModel {
         audioEngine.onCaptureFrame = { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.audioLevel = event.levelNormalized
+                self?.isVoiceDetected = event.gateOpen && !event.shielded
             }
         }
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
+        recordingStartedAt = Date()
         isRecordingVoice = true
         ws.sendPresence(.speaking)
+    }
+
+    public func cancelVoiceRecording() {
+        guard isRecordingVoice else { return }
+        isRecordingVoice = false
+        recordingStartedAt = nil
+        audioLevel = 0
+        isVoiceDetected = false
+        audioEngine.stopCapture()
+        _ = audioEngine.exportManualCaptureWavBase64()
+        ws.sendPresence(.online)
     }
 
     public func finishVoiceRecording(speakerMemory: SpeakerMemory) async {
         guard isRecordingVoice, let room, let token = activeMemberToken else { return }
         isRecordingVoice = false
+        recordingStartedAt = nil
         audioLevel = 0
+        isVoiceDetected = false
         audioEngine.stopCapture()
 
         guard let wavBase64 = audioEngine.exportManualCaptureWavBase64() else {
@@ -327,9 +394,10 @@ public final class WalkieViewModel {
         }
     }
 
-    public func correctMessage(_ message: WalkieMessage, correctedOriginal: String, speakerMemory: SpeakerMemory) async {
+    @discardableResult
+    public func correctMessage(_ message: WalkieMessage, correctedOriginal: String, speakerMemory: SpeakerMemory) async -> Bool {
         let clean = correctedOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let room, let token = activeMemberToken else { return }
+        guard !clean.isEmpty, let room, let token = activeMemberToken else { return false }
         do {
             let res = try await api.translateText(
                 TranslateRequestDTO(
@@ -354,8 +422,10 @@ public final class WalkieViewModel {
                 phonetic: res.phonetic
             )
             upsertMessage(updated)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -438,6 +508,11 @@ public final class WalkieViewModel {
         ws.onEvent = { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handleWalkieEvent(event)
+            }
+        }
+        ws.onStateChange = { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.connectionState = state
             }
         }
     }

@@ -160,6 +160,7 @@ public struct UncertainTextView: View {
     public let font: Font
     public let primaryColor: Color
     public let secondaryColor: Color
+    public let onTapUncertain: (() -> Void)?
 
     public init(
         text: String,
@@ -167,7 +168,8 @@ public struct UncertainTextView: View {
         spans: [UncertainSpan]? = nil,
         font: Font = .body,
         primaryColor: Color = .primary,
-        secondaryColor: Color = .secondary
+        secondaryColor: Color = .secondary,
+        onTapUncertain: (() -> Void)? = nil
     ) {
         self.text = text
         self.provisionalText = provisionalText
@@ -175,6 +177,7 @@ public struct UncertainTextView: View {
         self.font = font
         self.primaryColor = primaryColor
         self.secondaryColor = secondaryColor
+        self.onTapUncertain = onTapUncertain
     }
 
     public var body: some View {
@@ -187,6 +190,13 @@ public struct UncertainTextView: View {
         Text(buildAttributedString(segments: segments, separator: joined.separator, provisional: joined.provisional))
             .font(font)
             .fixedSize(horizontal: false, vertical: true)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "khuu", url.host == "fix", let onTapUncertain {
+                    onTapUncertain()
+                    return .handled
+                }
+                return .systemAction
+            })
     }
 
     private func buildAttributedString(
@@ -198,13 +208,14 @@ public struct UncertainTextView: View {
         for segment in segments {
             var part = AttributedString(segment.text)
             part.foregroundColor = primaryColor
-            if let span = segment.span {
-                let isSevere = span.confidence < 0.65 || (span.isEntityOrNumber == true)
+            if segment.span != nil {
                 part.underlineStyle = Text.LineStyle(
-                    pattern: isSevere ? .solid : .dot,
-                    color: KhuuTheme.amber
+                    pattern: .dot,
+                    color: Tw.amber500.opacity(0.85)
                 )
-                part.backgroundColor = KhuuTheme.amber.opacity(isSevere ? 0.16 : 0.08)
+                if onTapUncertain != nil {
+                    part.link = URL(string: "khuu://fix")
+                }
             }
             result.append(part)
         }

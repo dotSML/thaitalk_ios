@@ -1,0 +1,455 @@
+import SwiftUI
+
+/// Two-sided transcript feed for Gathering mode (left-aligned room guests, right-aligned Thai speaker).
+public struct GatheringFeedView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Bindable public var vm: ConversationViewModel
+    public let copy: PaneCopy
+
+    @State private var editingTurnId: String? = nil
+    @State private var fixDraft: String = ""
+    @State private var isSavingFix: Bool = false
+    @State private var autoPausedForFix: Bool = false
+    @State private var isNearBottom: Bool = true
+    @FocusState private var isFixFocused: Bool
+
+    public init(vm: ConversationViewModel, copy: PaneCopy) {
+        self.vm = vm
+        self.copy = copy
+    }
+
+    private var speakerById: [String: GatheringSpeakerProfile] {
+        Dictionary(uniqueKeysWithValues: vm.gatheringSpeakers.map { ($0.speakerId, $0) })
+    }
+
+    public var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if vm.turns.isEmpty && vm.activeTurns.isEmpty {
+                        emptyStateCard
+                    }
+
+                    ForEach(vm.turns) { turn in
+                        turnCard(turn)
+                            .id(turn.id)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .move(edge: .bottom))
+                            )
+                    }
+
+                    ForEach(vm.activeTurns) { live in
+                        liveTurnCard(live)
+                            .id("live-\(live.id)")
+                    }
+
+                    Color.clear.frame(height: 1).id("gathering-bottom")
+                }
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+                .padding(14)
+            }
+            .defaultScrollAnchor(.bottom)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height < 120
+            } action: { _, near in
+                isNearBottom = near
+            }
+            .animation(reduceMotion ? nil : .snappy, value: vm.turns.count)
+            .onChange(of: vm.turns.count) { _, _ in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo("gathering-bottom", anchor: .bottom)
+                }
+            }
+            .onChange(of: vm.activeTurns) { _, _ in
+                if isNearBottom {
+                    proxy.scrollTo("gathering-bottom", anchor: .bottom)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Empty State
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "person.3.fill")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 56, height: 56)
+                .background(Tw.violet600, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+            Text(copy.gathering.emptyTitle)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .thaiText(lineSpacing: 3)
+
+            Text(copy.gathering.emptyHint)
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .thaiText(lineSpacing: 3)
+        }
+        .padding(24)
+        .frame(maxWidth: 460)
+        .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
+        .containerRelativeFrame(.vertical) { h, _ in max(240, h * 0.72) }
+    }
+
+    // MARK: - Committed Turn Card
+
+    @ViewBuilder
+    private func turnCard(_ turn: ConversationTurn) -> some View {
+        let isRoom = turn.targetLang == .th
+        if isRoom {
+            roomTurnCard(turn)
+        } else {
+            thaiTurnCard(turn)
+        }
+    }
+
+    private func roomTurnCard(_ turn: ConversationTurn) -> some View {
+        let liveProfile = turn.speakerId.flatMap { speakerById[$0] }
+        let colorIndex = liveProfile?.colorIndex ?? turn.speakerColorIndex ?? 0
+        let speakerColor = KhuuTheme.speakerColor(index: colorIndex)
+        let speakerInk = KhuuTheme.speakerInk(index: colorIndex, colorScheme)
+        let label = liveProfile?.displayName ?? turn.speakerLabel ?? copy.gathering.roomSpeakerFallback
+        let voiceStatus = liveProfile?.voiceStatus ?? .preset
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Header
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(voiceStatus == .cloned ? Tw.emerald500 : speakerColor)
+                        .frame(width: 7, height: 7)
+                    Text(label)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(speakerInk)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(KhuuTheme.speakerTint(index: colorIndex, colorScheme), in: Capsule())
+                .overlay(Capsule().stroke(speakerColor.opacity(0.3), lineWidth: 1))
+
+                if voiceStatus == .cloned {
+                    Text(copy.gathering.voiceMatched)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Tw.emerald600)
+                } else if voiceStatus == .cloning {
+                    Text(copy.gathering.matchingVoice)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Tw.violet600)
+                }
+
+                Spacer()
+
+                replayAndFixButtons(for: turn)
+            }
+
+            if editingTurnId == turn.id {
+                inlineFixEditor(turn: turn, accent: speakerColor)
+            } else {
+                // Thai translation
+                Text(turn.translatedText)
+                    .font(KhuuFont.display(.th, size: 22))
+                    .lineSpacing(KhuuFont.lineSpacing(.th, size: 22))
+                    .typesettingLanguage(.init(languageCode: .thai))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    .textSelection(.enabled)
+
+                if vm.settings.showPhonetics, !turn.phonetic.isEmpty {
+                    Text(turn.phonetic)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
+                        .textSelection(.enabled)
+                }
+
+                if !turn.originalText.isEmpty {
+                    UncertainTextView(
+                        text: turn.originalText,
+                        spans: turn.uncertainSpans,
+                        font: .subheadline,
+                        primaryColor: KhuuTheme.secondaryText(colorScheme),
+                        secondaryColor: KhuuTheme.secondaryText(colorScheme),
+                        onTapUncertain: { beginFix(turn) }
+                    )
+                    .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(14)
+        .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+        )
+        .overlay(alignment: .leading) {
+            UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, bottomTrailingRadius: 0, topTrailingRadius: 0)
+                .fill(speakerColor)
+                .frame(width: 4)
+        }
+        .containerRelativeFrame(.horizontal) { w, _ in min(w * 0.88, 620) }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func thaiTurnCard(_ turn: ConversationTurn) -> some View {
+        let thaiBg = colorScheme == .dark ? Tw.teal950.opacity(0.45) : Tw.teal50
+        let thaiBorder = colorScheme == .dark ? Tw.teal800 : Tw.teal200
+        let thaiName = vm.settings.thSpeakerName.isEmpty ? copy.gathering.thaiSpeakerFallback : vm.settings.thSpeakerName
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle().fill(Tw.teal500).frame(width: 7, height: 7)
+                    Text(thaiName)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Tw.teal600.opacity(colorScheme == .dark ? 0.22 : 0.12), in: Capsule())
+
+                Spacer()
+
+                replayAndFixButtons(for: turn)
+            }
+
+            if editingTurnId == turn.id {
+                inlineFixEditor(turn: turn, accent: Tw.teal600)
+            } else {
+                // English/Estonian translation
+                Text(turn.translatedText)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    .textSelection(.enabled)
+
+                if !turn.originalText.isEmpty {
+                    UncertainTextView(
+                        text: turn.originalText,
+                        spans: turn.uncertainSpans,
+                        font: KhuuFont.body(.th, size: 15, weight: .medium),
+                        primaryColor: KhuuTheme.accentText(for: .th, colorScheme),
+                        secondaryColor: KhuuTheme.secondaryText(colorScheme),
+                        onTapUncertain: { beginFix(turn) }
+                    )
+                    .thaiText(lineSpacing: 5)
+                    .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(14)
+        .background(thaiBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(thaiBorder, lineWidth: 1)
+        )
+        .containerRelativeFrame(.horizontal) { w, _ in min(w * 0.88, 620) }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    // MARK: - Live Streaming Card
+
+    private func liveTurnCard(_ live: LiveTurnSnapshot) -> some View {
+        let isRoom = live.targetLang == .th
+        let liveProfile = live.speakerId.flatMap { speakerById[$0] }
+        let colorIndex = liveProfile?.colorIndex ?? 0
+        let speakerColor = isRoom ? KhuuTheme.speakerColor(index: colorIndex) : Tw.teal600
+        let label = isRoom
+            ? (liveProfile?.displayName ?? live.speakerLabel ?? copy.gathering.roomSpeakerFallback)
+            : (vm.settings.thSpeakerName.isEmpty ? copy.gathering.thaiSpeakerFallback : vm.settings.thSpeakerName)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                PulsingDot(color: isRoom ? Tw.violet600 : Tw.teal600, size: 7)
+                Text(label)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isRoom ? KhuuTheme.speakerInk(index: colorIndex, colorScheme) : KhuuTheme.accentText(for: .th, colorScheme))
+                Spacer()
+                Text(copy.liveLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Tw.emerald600)
+            }
+
+            if !live.output.isEmpty {
+                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                    Text(live.output)
+                        .font(live.targetLang == .th ? KhuuFont.display(.th, size: 22) : .title3.weight(.bold))
+                        .if(live.targetLang == .th) { $0.lineSpacing(KhuuFont.lineSpacing(.th, size: 22)).typesettingLanguage(.init(languageCode: .thai)) }
+                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    PulsingDot(color: Tw.emerald500, size: 6)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini).tint(speakerColor)
+                    Text(copy.translating)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .thaiText(lineSpacing: 3)
+                }
+            }
+
+            if !live.input.isEmpty {
+                Text(live.input)
+                    .font(.caption)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .thaiText(lineSpacing: 3)
+            }
+        }
+        .padding(14)
+        .background(
+            (isRoom ? Tw.violet600 : Tw.teal600).opacity(colorScheme == .dark ? 0.14 : 0.06),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke((isRoom ? Tw.violet500 : Tw.teal500).opacity(0.35), lineWidth: 1.5)
+        )
+        .containerRelativeFrame(.horizontal) { w, _ in min(w * 0.88, 620) }
+        .frame(maxWidth: .infinity, alignment: isRoom ? .leading : .trailing)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+
+    // MARK: - Actions & Fix
+
+    private func replayAndFixButtons(for turn: ConversationTurn) -> some View {
+        let isReplaying = vm.replayingTurnId == turn.id
+        return HStack(spacing: 4) {
+            Button {
+                Task { await vm.replayTurn(turn, slow: false) }
+            } label: {
+                Image(systemName: isReplaying && !vm.replayingSlow ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
+                    .font(.caption)
+                    .foregroundStyle(isReplaying && !vm.replayingSlow ? Tw.violet600 : KhuuTheme.secondaryText(colorScheme))
+                    .frame(width: 30, height: 30)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.listenAria)
+
+            Button {
+                Task { await vm.replayTurn(turn, slow: true) }
+            } label: {
+                Image(systemName: "tortoise.fill")
+                    .font(.caption2)
+                    .foregroundStyle(isReplaying && vm.replayingSlow ? Tw.violet600 : KhuuTheme.secondaryText(colorScheme))
+                    .frame(width: 30, height: 30)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.slowAria)
+
+            if !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button {
+                    beginFix(turn)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .frame(width: 30, height: 30)
+                        .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copy.fixAria)
+            }
+        }
+    }
+
+    private func inlineFixEditor(turn: ConversationTurn, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(copy.fixPlaceholder, text: $fixDraft, axis: .vertical)
+                .font(.subheadline.weight(.medium))
+                .focused($isFixFocused)
+                .padding(10)
+                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 8) {
+                Button(copy.cancelFix) { cancelFix() }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(isSavingFix)
+
+                Button {
+                    saveFix(turnId: turn.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        if isSavingFix { ProgressView().controlSize(.mini).tint(.white) }
+                        Text(copy.saveFix)
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSavingFix || fixDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func beginFix(_ turn: ConversationTurn) {
+        if vm.isAutoLiveActive && !vm.isMicMuted {
+            vm.toggleMute()
+            autoPausedForFix = true
+        }
+        fixDraft = turn.originalText
+        editingTurnId = turn.id
+        isFixFocused = true
+    }
+
+    private func cancelFix() {
+        editingTurnId = nil
+        fixDraft = ""
+        isFixFocused = false
+        if autoPausedForFix {
+            autoPausedForFix = false
+            if vm.isAutoLiveActive && vm.isMicMuted {
+                vm.toggleMute()
+            }
+        }
+    }
+
+    private func saveFix(turnId: String) {
+        let clean = fixDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !isSavingFix else { return }
+        isSavingFix = true
+        Task {
+            let ok = await vm.correctTurn(turnId: turnId, correctedOriginal: clean)
+            isSavingFix = false
+            if ok {
+                editingTurnId = nil
+                fixDraft = ""
+                isFixFocused = false
+                if autoPausedForFix {
+                    autoPausedForFix = false
+                    if vm.isAutoLiveActive && vm.isMicMuted {
+                        vm.toggleMute()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+        if condition {
+            transform(self)
+        } else {
+            self
+        }
+    }
+}

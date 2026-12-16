@@ -302,7 +302,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
         sourceLang: LanguageCode?,
         targetLang: LanguageCode?
     )
-    case audio(base64Pcm24k: String, turnId: Int)
+    case audio(base64Pcm24k: String, turnId: Int, targetLang: LanguageCode?)
     case turnProgress(turnId: Int)
     case turnComplete(
         empty: Bool,
@@ -362,7 +362,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 targetLang: raw.targetLang
             )
         case "audio":
-            return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0)
+            return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0, targetLang: raw.targetLang)
         case "turnProgress":
             return .turnProgress(turnId: raw.turnId ?? 0)
         case "turnComplete":
