@@ -89,7 +89,7 @@ internal final class InMemoryKeychainBacking: KeychainBacking, @unchecked Sendab
 
     func delete(service: String, account: String) {
         let key = storageKey(service: service, account: account)
-        lock.withLock { $0.storage.removeValue(forKey: key) }
+        _ = lock.withLock { $0.storage.removeValue(forKey: key) }
     }
 }
 
