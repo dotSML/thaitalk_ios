@@ -1222,7 +1222,7 @@ public final class ConversationViewModel {
         case .devTelemetry(let telemetry):
             diagnostics.latestTurnTelemetry = telemetry
 
-        case .devConfigAck(let pendingKeys):
+        case .devConfigAck(let pendingKeys, _):
             diagnostics.pendingServerRestartKeys = pendingKeys
 
         case .gatheringSpeaker(let profile):

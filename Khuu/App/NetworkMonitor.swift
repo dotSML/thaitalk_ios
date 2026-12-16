@@ -25,6 +25,7 @@ public final class NetworkMonitor {
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "ee.personal.khuu.network-monitor")
+    private var hasReceivedInitialPath = false
 
     public init() {
         monitor.pathUpdateHandler = { [weak self] path in
@@ -48,10 +49,15 @@ public final class NetworkMonitor {
                 guard let self else { return }
                 let wasConnected = self.isConnected
                 let prevKind = self.interfaceKind
+                let isFirstPath = !self.hasReceivedInitialPath
+                self.hasReceivedInitialPath = true
                 self.isConnected = satisfied
                 self.interfaceKind = kind
                 self.isExpensive = expensive
                 self.isConstrained = constrained
+
+                // Establish baseline on first NWPathMonitor delivery without firing a spurious reconnect storm.
+                guard !isFirstPath else { return }
 
                 if !wasConnected && satisfied {
                     self.onBecameOnline?()
