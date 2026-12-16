@@ -232,12 +232,14 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
             }
         }
 
+        let finalSpeech = maxSpeech
+        let finalNoise = maxNoise
         let nowMs = Date().timeIntervalSince1970 * 1000
         let (prevNoisy, nextSnapshot) = lock.withLock { state -> (Bool, AmbientSoundSnapshot) in
             let prev = state.latest.isAmbientNoisy
             let snap = state.tracker.ingest(
-                speechConfidence: maxSpeech,
-                noiseConfidence: maxNoise,
+                speechConfidence: finalSpeech,
+                noiseConfidence: finalNoise,
                 noiseFloor: state.latestNoiseFloor,
                 nowMs: nowMs
             )

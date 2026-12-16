@@ -211,7 +211,7 @@ public final class AudioRouteController {
 
     public func setHardwareInputMuted(_ muted: Bool) {
         if #available(iOS 17.0, *) {
-            try? AVAudioSession.sharedInstance().setInputMuted(muted)
+            try? AVAudioApplication.shared.setInputMuted(muted)
         }
     }
 

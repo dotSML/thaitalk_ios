@@ -290,12 +290,13 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 try inputNode.setVoiceProcessingEnabled(true)
                 inputNode.isVoiceProcessingAGCEnabled = agcEnabled
                 inputNode.isVoiceProcessingInputMuted = isMuted
-                var ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration()
-                ducking.enablement = .enabled
-                ducking.duckingLevel = .default
+                let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                    enableAdvancedDucking: true,
+                    duckingLevel: .default
+                )
                 inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
                 _ = inputNode.setMutedSpeechActivityEventListener { [weak self] event in
-                    if event == .speechDetected {
+                    if event == .started {
                         self?.onMutedSpeechDetected?()
                     }
                 }
