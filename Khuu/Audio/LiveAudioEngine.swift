@@ -24,6 +24,41 @@ public struct CaptureFrameEvent: Sendable {
     public let speechConfidence: Double
     public let rejectedNoiseConfidence: Double
     public let isAmbientNoisy: Bool
+    public let shouldUpdateUI: Bool
+
+    public init(
+        framesBase64: [String],
+        sampleRate: Int,
+        frameRms: Double,
+        noiseFloor: Double,
+        gateOpen: Bool,
+        shielded: Bool,
+        shieldReason: EchoShieldReason,
+        peak: Float,
+        clippedSamples: Int,
+        clippingRatio: Double,
+        levelNormalized: Double,
+        speechConfidence: Double,
+        rejectedNoiseConfidence: Double,
+        isAmbientNoisy: Bool,
+        shouldUpdateUI: Bool = true
+    ) {
+        self.framesBase64 = framesBase64
+        self.sampleRate = sampleRate
+        self.frameRms = frameRms
+        self.noiseFloor = noiseFloor
+        self.gateOpen = gateOpen
+        self.shielded = shielded
+        self.shieldReason = shieldReason
+        self.peak = peak
+        self.clippedSamples = clippedSamples
+        self.clippingRatio = clippingRatio
+        self.levelNormalized = levelNormalized
+        self.speechConfidence = speechConfidence
+        self.rejectedNoiseConfidence = rejectedNoiseConfidence
+        self.isAmbientNoisy = isAmbientNoisy
+        self.shouldUpdateUI = shouldUpdateUI
+    }
 }
 
 public struct PlaybackStateEvent: Sendable {
@@ -31,6 +66,21 @@ public struct PlaybackStateEvent: Sendable {
     public let isSpeakerAudible: Bool
     public let remainingMs: Int
     public let hardwareTailMs: Int
+    public let underrunCount: Int
+
+    public init(
+        isPlaying: Bool,
+        isSpeakerAudible: Bool,
+        remainingMs: Int,
+        hardwareTailMs: Int,
+        underrunCount: Int = 0
+    ) {
+        self.isPlaying = isPlaying
+        self.isSpeakerAudible = isSpeakerAudible
+        self.remainingMs = remainingMs
+        self.hardwareTailMs = hardwareTailMs
+        self.underrunCount = underrunCount
+    }
 }
 
 public struct AudioCaptureConfig: Sendable {
@@ -56,16 +106,46 @@ public struct AudioCaptureConfig: Sendable {
     public init() {}
 }
 
+private struct SendableAudioBox<T>: @unchecked Sendable {
+    let value: T
+}
+
 /// Single shared `AVAudioEngine` combining VPIO hardware AEC/AGC/ducking capture,
-/// Accelerate/vDSP preprocessing, SoundAnalysis neural VAD, DualRoute bus splitting,
+/// DSP preprocessing, SoundAnalysis neural VAD, DualRoute bus splitting,
 /// and `AVAudioUnitTimePitch` zero-disk replay.
 public final class LiveAudioEngine: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveAudioEngine")
+    private static let maxDspInFlight = 12
+    private static let uiMeterMinIntervalMs: Double = 50.0 // ~20 Hz
+
+    private enum PlaybackLaneKind: Sendable {
+        case speaker
+        case earbud
+        case both
+    }
+
     private struct PlaybackLaneState {
+        var generation: UInt64 = 0
         var pendingChunks: [Data] = []
         var pendingSamples: Int = 0
+        var oddByteRemainder: UInt8? = nil
         var turnActive: Bool = false
         var rampSamplesApplied: Int = 0
         var activeBuffers: Int = 0
+
+        mutating func resetForFlush() {
+            generation &+= 1
+            pendingChunks.removeAll(keepingCapacity: false)
+            pendingSamples = 0
+            oddByteRemainder = nil
+            turnActive = false
+            rampSamplesApplied = 0
+            activeBuffers = 0
+        }
+
+        var isActive: Bool {
+            activeBuffers > 0 || !pendingChunks.isEmpty || turnActive
+        }
     }
 
     private struct EngineState {
@@ -73,12 +153,20 @@ public final class LiveAudioEngine: @unchecked Sendable {
         var isRunning = false
         var isCapturing = false
         var isMicModeProbeActive = false
+        var isVoiceProcessingActive = false
+        var dualRouteChannelMapApplied = false
         var isMuted = false
+        var captureGeneration: UInt64 = 0
+        var dspInFlight: Int = 0
         var noiseFloor: Double = 0.005
         var modelResponding = false
         var modelRespondingAtMs: Double = 0
         var speakerLane = PlaybackLaneState()
         var earbudLane = PlaybackLaneState()
+        var bothLane = PlaybackLaneState()
+        var playbackUnderrunCount: Int = 0
+        var replayGeneration: UInt64 = 0
+        var pendingReplayCompletion: (@Sendable () -> Void)? = nil
         var isExternalPlaying = false
         var playbackEndedAtMs: Double = 0
         var externalPlaybackEndedAtMs: Double = 0
@@ -91,37 +179,84 @@ public final class LiveAudioEngine: @unchecked Sendable {
         var totalSamplesWindow: Int = 0
         var clippedSamplesWindow: Int = 0
         var highPassFilter = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
+
+        var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? = nil
+        var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? = nil
+        var onEngineError: (@Sendable (String) -> Void)? = nil
+        var onMutedSpeechDetected: (@Sendable () -> Void)? = nil
+        var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? = nil
     }
 
     private let stateLock = OSAllocatedUnfairLock(uncheckedState: EngineState())
     private let audioQueue = DispatchQueue(label: "ee.personal.khuu.audio-engine", qos: .userInteractive)
+    private let dspQueue = DispatchQueue(label: "ee.personal.khuu.audio-dsp", qos: .userInteractive)
     private let speechGate = LiveSpeechGate()
     private let echoShield = AdaptiveEchoShield()
     private let ambientAnalyzer = AmbientSoundAnalyzer()
 
+    // Owned exclusively by audioQueue
     private var engine: AVAudioEngine?
     private var stereoSplitMixer: AVAudioMixerNode?
     private var speakerPlayerNode: AVAudioPlayerNode?
     private var earbudPlayerNode: AVAudioPlayerNode?
+    private var bothPlayerNode: AVAudioPlayerNode?
     private var replayPlayerNode: AVAudioPlayerNode?
     private var replayTimePitchNode: AVAudioUnitTimePitch?
-    private var captureConverter: AVAudioConverter?
-    private var captureTargetFormat: AVAudioFormat?
     private var livePlaybackFormat: AVAudioFormat?
     private var speakerFlushWorkItem: DispatchWorkItem?
     private var earbudFlushWorkItem: DispatchWorkItem?
+    private var bothFlushWorkItem: DispatchWorkItem?
     private var configChangeToken: NSObjectProtocol?
     private var configReconfigureWorkItem: DispatchWorkItem?
 
-    public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
-    public var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)?
-    public var onEngineError: (@Sendable (String) -> Void)?
-    public var onMutedSpeechDetected: (@Sendable () -> Void)?
-    public var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
+    // Owned exclusively by dspQueue
+    private var captureConverter: AVAudioConverter?
+    private var captureTargetFormat: AVAudioFormat?
+    private var activeDspGeneration: UInt64 = 0
+    private var silenceBase64Cache: [Int: String] = [:]
+    private var lastMeterEmitAtMs: Double = 0
+    private var lastEmittedGateOpen: Bool = false
+    private var lastEmittedShielded: Bool = false
+    private var lastEmittedShieldReason: EchoShieldReason = .open
+    private var lastEmittedAmbientNoisy: Bool = false
+
+    public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? {
+        get { stateLock.withLockUnchecked { $0.onCaptureFrame } }
+        set { stateLock.withLockUnchecked { $0.onCaptureFrame = newValue } }
+    }
+
+    public var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? {
+        get { stateLock.withLockUnchecked { $0.onPlaybackStateChanged } }
+        set { stateLock.withLockUnchecked { $0.onPlaybackStateChanged = newValue } }
+    }
+
+    public var onEngineError: (@Sendable (String) -> Void)? {
+        get { stateLock.withLockUnchecked { $0.onEngineError } }
+        set { stateLock.withLockUnchecked { $0.onEngineError = newValue } }
+    }
+
+    public var onMutedSpeechDetected: (@Sendable () -> Void)? {
+        get { stateLock.withLockUnchecked { $0.onMutedSpeechDetected } }
+        set { stateLock.withLockUnchecked { $0.onMutedSpeechDetected = newValue } }
+    }
+
+    public var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? {
+        get { stateLock.withLockUnchecked { $0.onAmbientNoisyChanged } }
+        set { stateLock.withLockUnchecked { $0.onAmbientNoisyChanged = newValue } }
+    }
+
+    /// Real hardware VPIO activation state (may differ from requested `config.aecConfirmedOn` on Simulator/non-VPIO routes).
+    public var isVoiceProcessingActive: Bool {
+        stateLock.withLockUnchecked { $0.isVoiceProcessingActive }
+    }
+
+    public var isDualRouteChannelMapApplied: Bool {
+        stateLock.withLockUnchecked { $0.dualRouteChannelMapApplied }
+    }
 
     public init() {
         ambientAnalyzer.onAmbientNoisyChanged = { [weak self] isNoisy in
-            self?.onAmbientNoisyChanged?(isNoisy)
+            self?.emitAmbientNoisyChanged(isNoisy)
         }
     }
 
@@ -131,8 +266,70 @@ public final class LiveAudioEngine: @unchecked Sendable {
         }
     }
 
+    private static func monotonicNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private func emitCaptureFrame(_ event: CaptureFrameEvent) {
+        let cb = stateLock.withLockUnchecked { $0.onCaptureFrame }
+        cb?(event)
+    }
+
+    private func emitPlaybackState(_ event: PlaybackStateEvent) {
+        let cb = stateLock.withLockUnchecked { $0.onPlaybackStateChanged }
+        cb?(event)
+    }
+
+    private func emitEngineError(_ message: String) {
+        let cb = stateLock.withLockUnchecked { $0.onEngineError }
+        cb?(message)
+    }
+
+    private func emitMutedSpeechDetected() {
+        let cb = stateLock.withLockUnchecked { $0.onMutedSpeechDetected }
+        cb?()
+    }
+
+    private func emitAmbientNoisyChanged(_ isNoisy: Bool) {
+        let cb = stateLock.withLockUnchecked { $0.onAmbientNoisyChanged }
+        cb?(isNoisy)
+    }
+
+    /// Sniffs common audio container magic bytes so `AVAudioFile` gets an accurate format hint.
+    public static func sniffAudioFileExtension(for data: Data) -> String {
+        guard data.count >= 4 else { return "wav" }
+        return data.withUnsafeBytes { buf in
+            let b0 = buf[0], b1 = buf[1], b2 = buf[2], b3 = buf[3]
+            if b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 { // RIFF
+                return "wav"
+            }
+            if b0 == 0x49 && b1 == 0x44 && b2 == 0x33 { // ID3
+                return "mp3"
+            }
+            if b0 == 0x63 && b1 == 0x61 && b2 == 0x66 && b3 == 0x66 { // caff
+                return "caf"
+            }
+            if b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53 { // OggS
+                return "ogg"
+            }
+            if b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43 { // fLaC
+                return "flac"
+            }
+            if buf.count >= 8 && buf[4] == 0x66 && buf[5] == 0x74 && buf[6] == 0x79 && buf[7] == 0x70 { // ftyp
+                return "m4a"
+            }
+            if b0 == 0xFF && (b1 & 0xF6) == 0xF0 { // ADTS AAC sync
+                return "aac"
+            }
+            if b0 == 0xFF && (b1 & 0xE0) == 0xE0 { // MPEG frame sync
+                return "mp3"
+            }
+            return "mp3"
+        }
+    }
+
     public func updateConfig(_ config: AudioCaptureConfig) {
-        let (cutoffChanged, splitChanged, agcChanged, aecChanged) = stateLock.withLockUnchecked { state -> (Bool, Bool, Bool, Bool) in
+        let (splitChanged, agcChanged, aecChanged) = stateLock.withLockUnchecked { state -> (Bool, Bool, Bool) in
             let cutoff = abs(state.config.highPassCutoffHz - config.highPassCutoffHz) > 0.1
             let split = state.config.dualRouteSplitActive != config.dualRouteSplitActive
                 || state.config.dualRouteTopology != config.dualRouteTopology
@@ -145,9 +342,8 @@ public final class LiveAudioEngine: @unchecked Sendable {
                     sampleRate: Double(state.captureSampleRate)
                 )
             }
-            return (cutoff, split, agc, aec)
+            return (split, agc, aec)
         }
-        _ = cutoffChanged
         speechGate.updateConfig(config.speechGateConfig)
         echoShield.updateConfig(config.echoShieldConfig)
         ambientAnalyzer.setEnabled(config.ambientSoundAnalysisEnabled)
@@ -155,10 +351,14 @@ public final class LiveAudioEngine: @unchecked Sendable {
         audioQueue.async { [weak self] in
             guard let self, let engine = self.engine else { return }
             engine.mainMixerNode.outputVolume = Float(max(0.2, min(1.5, config.outputBusGain)))
+            if aecChanged && engine.inputNode.isVoiceProcessingEnabled != config.aecConfirmedOn {
+                self.rebuildEnginePreservingStateOnQueue()
+                return
+            }
             if agcChanged && engine.inputNode.isVoiceProcessingEnabled {
                 engine.inputNode.isVoiceProcessingAGCEnabled = config.voiceProcessingAGC
             }
-            if splitChanged || aecChanged {
+            if splitChanged {
                 self.applyRoutingAndChannelMapOnQueue()
             }
         }
@@ -175,7 +375,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
     }
 
     public func setModelResponding(_ responding: Bool) {
-        let nowMs = Date().timeIntervalSince1970 * 1000
+        let nowMs = Self.monotonicNowMs()
         stateLock.withLockUnchecked { state in
             state.modelResponding = responding
             if responding {
@@ -185,7 +385,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
     }
 
     public func setForcedHold(ms: Double) {
-        let until = Date().timeIntervalSince1970 * 1000 + max(0, ms)
+        let until = Self.monotonicNowMs() + max(0, ms)
         stateLock.withLockUnchecked { $0.forcedHoldUntilMs = max($0.forcedHoldUntilMs, until) }
     }
 
@@ -195,7 +395,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
     }
 
     public func hasRecentSpeechActivity(windowMs: Double = 5000) -> Bool {
-        speechGate.hasRecentSpeechActivity(windowMs: windowMs)
+        speechGate.hasRecentSpeechActivity(nowMs: Self.monotonicNowMs(), windowMs: windowMs)
     }
 
     public func clearManualCaptureBuffer() {
@@ -206,6 +406,41 @@ public final class LiveAudioEngine: @unchecked Sendable {
         let (pcm, rate) = stateLock.withLockUnchecked { ($0.manualCapturePCM, $0.captureSampleRate) }
         guard pcm.count >= 640 else { return nil }
         return PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: rate).base64EncodedString()
+    }
+
+    /// Stops capture tap on `audioQueue` and drains any in-flight `dspQueue` tap buffers before exporting WAV.
+    public func stopCaptureAndExportManualWavBase64() async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            audioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.engine?.inputNode.removeTap(onBus: 0)
+                self.ambientAnalyzer.reset()
+                self.dspQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    self.captureConverter = nil
+                    self.captureTargetFormat = nil
+                    let (pcm, rate) = self.stateLock.withLockUnchecked { state -> (Data, Int) in
+                        state.isCapturing = false
+                        state.isMicModeProbeActive = false
+                        state.captureGeneration &+= 1
+                        state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+                        return (state.manualCapturePCM, state.captureSampleRate)
+                    }
+                    guard pcm.count >= 640 else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: rate).base64EncodedString()
+                    continuation.resume(returning: wav)
+                }
+            }
+        }
     }
 
     /// Pops accumulated 24 kHz live TTS PCM16 bytes for instant zero-network local replay / slow mode.
@@ -265,7 +500,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
     /// Enqueues a 24 kHz Int16 mono PCM base64 chunk onto either speaker, earbuds, or default bus.
     public func enqueueLivePCM24k(base64: String, turnId: Int = 0, bus: AudioOutputBus = .defaultBus) {
-        guard let raw = Data(base64Encoded: base64), raw.count >= 2 else { return }
+        guard let raw = Data(base64Encoded: base64), !raw.isEmpty else { return }
         audioQueue.async { [weak self] in
             self?.enqueueLivePCM24kOnQueue(raw, turnId: turnId, bus: bus)
         }
@@ -298,50 +533,142 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
     // MARK: - Internal Queue Implementation
 
-    private func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
-        if let existing = engine {
-            if !existing.isRunning {
-                try existing.start()
+    private func teardownEngineGraphOnQueue(preserveTurnAudio: Bool) {
+        configReconfigureWorkItem?.cancel()
+        configReconfigureWorkItem = nil
+        speakerFlushWorkItem?.cancel()
+        speakerFlushWorkItem = nil
+        earbudFlushWorkItem?.cancel()
+        earbudFlushWorkItem = nil
+        bothFlushWorkItem?.cancel()
+        bothFlushWorkItem = nil
+        if let token = configChangeToken {
+            NotificationCenter.default.removeObserver(token)
+            configChangeToken = nil
+        }
+
+        engine?.inputNode.removeTap(onBus: 0)
+        speakerPlayerNode?.stop()
+        earbudPlayerNode?.stop()
+        bothPlayerNode?.stop()
+        replayPlayerNode?.stop()
+        engine?.stop()
+
+        engine = nil
+        stereoSplitMixer = nil
+        speakerPlayerNode = nil
+        earbudPlayerNode = nil
+        bothPlayerNode = nil
+        replayPlayerNode = nil
+        replayTimePitchNode = nil
+        livePlaybackFormat = nil
+
+        let (displacedReplay, wasPlaying, tailMs, underruns) = stateLock.withLockUnchecked {
+            state -> ((@Sendable () -> Void)?, Bool, Int, Int) in
+            let playing = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
+            state.isRunning = false
+            state.isVoiceProcessingActive = false
+            state.dualRouteChannelMapApplied = false
+            state.speakerLane.resetForFlush()
+            state.earbudLane.resetForFlush()
+            state.bothLane.resetForFlush()
+            state.replayGeneration &+= 1
+            state.isExternalPlaying = false
+            let displaced = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            if !preserveTurnAudio {
+                state.capturedTurnPCM24k.removeAll(keepingCapacity: false)
+                state.capturedTurnOrder.removeAll(keepingCapacity: false)
             }
-            return existing
+            return (displaced, playing, state.config.hardwareTailMs, state.playbackUnderrunCount)
+        }
+        displacedReplay?()
+        if wasPlaying {
+            emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: tailMs,
+                    underrunCount: underruns
+                )
+            )
+        }
+    }
+
+    private func rebuildEnginePreservingStateOnQueue() {
+        let (wasCapturing, wasProbe) = stateLock.withLockUnchecked { ($0.isCapturing, $0.isMicModeProbeActive) }
+        teardownEngineGraphOnQueue(preserveTurnAudio: true)
+        do {
+            _ = try ensureEnginePreparedOnQueue()
+            if wasCapturing {
+                startCaptureOnQueue(clearManualBuffer: false)
+            } else if wasProbe {
+                try startMicModeProbeOnQueue()
+            }
+        } catch {
+            emitEngineError("Audio engine reconfigure failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
+        let (desiredAec, agcEnabled, isMuted) = stateLock.withLockUnchecked { state in
+            (state.config.aecConfirmedOn, state.config.voiceProcessingAGC, state.isMuted)
+        }
+
+        if let existing = engine {
+            if existing.inputNode.isVoiceProcessingEnabled != desiredAec {
+                // Rebuild engine so VPIO matches requested AEC state (e.g. if replay ran before capture or AEC toggled).
+                teardownEngineGraphOnQueue(preserveTurnAudio: true)
+            } else {
+                if !existing.isRunning {
+                    try existing.start()
+                    applyRoutingAndChannelMapOnQueue()
+                }
+                return existing
+            }
         }
 
         let newEngine = AVAudioEngine()
         let inputNode = newEngine.inputNode
-        let (aecEnabled, agcEnabled, isMuted) = stateLock.withLockUnchecked { state in
-            (state.config.aecConfirmedOn, state.config.voiceProcessingAGC, state.isMuted)
-        }
+        var vpioActive = false
 
-        if aecEnabled {
+        if desiredAec {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingAGCEnabled = agcEnabled
-                inputNode.isVoiceProcessingInputMuted = isMuted
-                let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                    enableAdvancedDucking: true,
-                    duckingLevel: .default
-                )
-                inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
-                _ = inputNode.setMutedSpeechActivityEventListener { [weak self] event in
-                    if event == .started {
-                        self?.onMutedSpeechDetected?()
+                vpioActive = inputNode.isVoiceProcessingEnabled
+                if vpioActive {
+                    inputNode.isVoiceProcessingAGCEnabled = agcEnabled
+                    inputNode.isVoiceProcessingInputMuted = isMuted
+                    let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                        enableAdvancedDucking: true,
+                        duckingLevel: .default
+                    )
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
+                    _ = inputNode.setMutedSpeechActivityEventListener { [weak self] event in
+                        if event == .started {
+                            self?.emitMutedSpeechDetected()
+                        }
                     }
                 }
             } catch {
-                // Simulator or non-VPIO route may decline VPIO; continue without crashing.
-                stateLock.withLockUnchecked { $0.config.aecConfirmedOn = false }
+                // Simulator or non-VPIO route may decline VPIO; keep user's config intent untouched.
+                Self.logger.warning("VPIO enable failed: \(error.localizedDescription, privacy: .public)")
+                vpioActive = false
             }
         }
 
         let splitMixer = AVAudioMixerNode()
         let spkNode = AVAudioPlayerNode()
         let earNode = AVAudioPlayerNode()
+        let bothNode = AVAudioPlayerNode()
         let repNode = AVAudioPlayerNode()
         let pitchNode = AVAudioUnitTimePitch()
 
         newEngine.attach(splitMixer)
         newEngine.attach(spkNode)
         newEngine.attach(earNode)
+        newEngine.attach(bothNode)
         newEngine.attach(repNode)
         newEngine.attach(pitchNode)
 
@@ -362,6 +689,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
         let mainMixer = newEngine.mainMixerNode
         newEngine.connect(spkNode, to: splitMixer, format: liveMono24k)
         newEngine.connect(earNode, to: splitMixer, format: liveMono24k)
+        newEngine.connect(bothNode, to: splitMixer, format: liveMono24k)
         newEngine.connect(repNode, to: pitchNode, format: liveMono24k)
         newEngine.connect(pitchNode, to: splitMixer, format: liveMono24k)
         newEngine.connect(splitMixer, to: mainMixer, format: stereo24k)
@@ -373,17 +701,22 @@ public final class LiveAudioEngine: @unchecked Sendable {
         stereoSplitMixer = splitMixer
         speakerPlayerNode = spkNode
         earbudPlayerNode = earNode
+        bothPlayerNode = bothNode
         replayPlayerNode = repNode
         replayTimePitchNode = pitchNode
         livePlaybackFormat = liveMono24k
 
-        applyRoutingAndChannelMapOnQueue()
-
         newEngine.prepare()
         try newEngine.start()
 
+        // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
+        applyRoutingAndChannelMapOnQueue()
+
         installConfigChangeObserver(for: newEngine)
-        stateLock.withLockUnchecked { $0.isRunning = true }
+        stateLock.withLockUnchecked { state in
+            state.isRunning = true
+            state.isVoiceProcessingActive = vpioActive
+        }
         return newEngine
     }
 
@@ -391,46 +724,68 @@ public final class LiveAudioEngine: @unchecked Sendable {
         guard let eng = engine,
               let spkNode = speakerPlayerNode,
               let earNode = earbudPlayerNode,
+              let bothNode = bothPlayerNode,
               let repNode = replayPlayerNode else { return }
 
         let (splitActive, topology) = stateLock.withLockUnchecked {
             ($0.config.dualRouteSplitActive, $0.config.dualRouteTopology)
         }
 
+        bothNode.pan = 0.0
+        repNode.pan = 0.0
+
         if splitActive && topology.supportsIndependentSplit {
-            spkNode.pan = -1.0 // Ch 0 -> built-in speaker
-            earNode.pan = 1.0  // Ch 1 -> earbuds
-            repNode.pan = 0.0
+            var mapApplied = false
             if let audioUnit = eng.outputNode.audioUnit {
                 var channelMap = DualRouteChannelTopology.buildSplitChannelMap(for: topology)
                 if !channelMap.isEmpty {
                     let mapSize = UInt32(channelMap.count * MemoryLayout<Int32>.size)
-                    AudioUnitSetProperty(
+                    let status = AudioUnitSetProperty(
                         audioUnit,
                         kAudioOutputUnitProperty_ChannelMap,
-                        kAudioUnitScope_Global,
-                        1,
+                        kAudioUnitScope_Output,
+                        0,
                         &channelMap,
                         mapSize
                     )
+                    if status == noErr {
+                        mapApplied = true
+                    } else {
+                        Self.logger.warning("DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(status))")
+                    }
                 }
             }
+            if mapApplied {
+                spkNode.pan = -1.0 // Ch 0 -> built-in speaker
+                earNode.pan = 1.0  // Ch 1 -> earbuds
+            } else {
+                spkNode.pan = 0.0
+                earNode.pan = 0.0
+            }
+            stateLock.withLockUnchecked { $0.dualRouteChannelMapApplied = mapApplied }
         } else {
             spkNode.pan = 0.0
             earNode.pan = 0.0
-            repNode.pan = 0.0
-            if let audioUnit = eng.outputNode.audioUnit {
+            let wasApplied = stateLock.withLockUnchecked { state -> Bool in
+                let prev = state.dualRouteChannelMapApplied
+                state.dualRouteChannelMapApplied = false
+                return prev
+            }
+            if wasApplied, let audioUnit = eng.outputNode.audioUnit {
                 let hwChannels = max(1, Int(eng.outputNode.outputFormat(forBus: 0).channelCount))
                 var identity = (0..<hwChannels).map { Int32($0 < 2 ? $0 : -1) }
                 let mapSize = UInt32(identity.count * MemoryLayout<Int32>.size)
-                AudioUnitSetProperty(
+                let status = AudioUnitSetProperty(
                     audioUnit,
                     kAudioOutputUnitProperty_ChannelMap,
-                    kAudioUnitScope_Global,
-                    1,
+                    kAudioUnitScope_Output,
+                    0,
                     &identity,
                     mapSize
                 )
+                if status != noErr {
+                    Self.logger.debug("Identity ChannelMap restore returned OSStatus=\(status)")
+                }
             }
         }
     }
@@ -463,13 +818,70 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
     private func recoverAfterConfigurationChangeOnQueue() {
         guard let eng = engine else { return }
-        let wasCapturing = stateLock.withLockUnchecked { $0.isCapturing }
-        if !eng.isRunning {
-            try? eng.start()
+
+        // Remove any stale tap BEFORE starting the engine after a hardware format change.
+        eng.inputNode.removeTap(onBus: 0)
+        speakerFlushWorkItem?.cancel()
+        speakerFlushWorkItem = nil
+        earbudFlushWorkItem?.cancel()
+        earbudFlushWorkItem = nil
+        bothFlushWorkItem?.cancel()
+        bothFlushWorkItem = nil
+        speakerPlayerNode?.stop()
+        earbudPlayerNode?.stop()
+        bothPlayerNode?.stop()
+        replayPlayerNode?.stop()
+
+        let (wasCapturing, wasProbe, wasPlaying, displacedReplay, tailMs, underruns) = stateLock.withLockUnchecked {
+            state -> (Bool, Bool, Bool, (@Sendable () -> Void)?, Int, Int) in
+            let playing = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
+            state.speakerLane.resetForFlush()
+            state.earbudLane.resetForFlush()
+            state.bothLane.resetForFlush()
+            state.replayGeneration &+= 1
+            state.isExternalPlaying = false
+            let displaced = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            return (
+                state.isCapturing,
+                state.isMicModeProbeActive,
+                playing,
+                displaced,
+                state.config.hardwareTailMs,
+                state.playbackUnderrunCount
+            )
         }
-        applyRoutingAndChannelMapOnQueue()
-        if wasCapturing {
-            startCaptureOnQueue(clearManualBuffer: false)
+        displacedReplay?()
+        if wasPlaying {
+            emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: tailMs,
+                    underrunCount: underruns
+                )
+            )
+        }
+
+        do {
+            if !eng.isRunning {
+                try eng.start()
+            }
+            applyRoutingAndChannelMapOnQueue()
+            if wasCapturing {
+                startCaptureOnQueue(clearManualBuffer: false)
+            } else if wasProbe {
+                try startMicModeProbeOnQueue()
+            }
+        } catch {
+            stateLock.withLockUnchecked { state in
+                state.isRunning = false
+                if wasProbe && !wasCapturing {
+                    state.isMicModeProbeActive = false
+                }
+            }
+            emitEngineError("Audio recovery failed: \(error.localizedDescription)")
         }
     }
 
@@ -481,7 +893,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
             let hwFormat = inputNode.outputFormat(forBus: 0)
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
-                onEngineError?("Microphone input format unavailable")
+                emitEngineError("Microphone input format unavailable")
                 return
             }
 
@@ -492,37 +904,53 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 channels: 1,
                 interleaved: false
             ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
-                onEngineError?("Unable to initialize PCM resampler")
+                emitEngineError("Unable to initialize PCM resampler")
                 return
             }
 
-            captureConverter = converter
-            captureTargetFormat = targetFormat
             speechGate.reset()
             echoShield.reset()
             ambientAnalyzer.reset()
             ambientAnalyzer.configure(format: targetFormat)
 
-            stateLock.withLockUnchecked { state in
+            let nextGeneration = stateLock.withLockUnchecked { state -> UInt64 in
+                state.captureGeneration &+= 1
                 state.isCapturing = true
                 state.isMicModeProbeActive = false
                 state.captureSampleRate = Int(targetRate)
                 state.pendingCaptureSamples.removeAll(keepingCapacity: true)
                 state.totalSamplesWindow = 0
                 state.clippedSamplesWindow = 0
+                state.playbackUnderrunCount = 0
                 if clearManualBuffer {
                     state.manualCapturePCM.removeAll(keepingCapacity: false)
                 }
                 state.highPassFilter.configure(cutoffHz: state.config.highPassCutoffHz, sampleRate: targetRate)
                 state.highPassFilter.reset()
+                return state.captureGeneration
+            }
+
+            // Enqueue converter handoff onto serial dspQueue BEFORE installing tap so it strictly precedes any tap buffer.
+            let converterBox = SendableAudioBox(value: converter)
+            let targetFormatBox = SendableAudioBox(value: targetFormat)
+            dspQueue.async { [weak self] in
+                guard let self else { return }
+                self.activeDspGeneration = nextGeneration
+                self.captureConverter = converterBox.value
+                self.captureTargetFormat = targetFormatBox.value
+                self.lastMeterEmitAtMs = 0
+                self.lastEmittedGateOpen = false
+                self.lastEmittedShielded = false
+                self.lastEmittedShieldReason = .open
+                self.lastEmittedAmbientNoisy = false
             }
 
             let tapFrames = AVAudioFrameCount(max(256, min(4096, Int(hwFormat.sampleRate * 0.02))))
             inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
-                self?.handleInputTapBuffer(buffer)
+                self?.handleInputTapBuffer(buffer, generation: nextGeneration)
             }
         } catch {
-            onEngineError?("Audio capture failed: \(error.localizedDescription)")
+            emitEngineError("Audio capture failed: \(error.localizedDescription)")
         }
     }
 
@@ -548,12 +976,18 @@ public final class LiveAudioEngine: @unchecked Sendable {
     }
 
     private func stopMicModeProbeOnQueue() {
-        let shouldRemove = stateLock.withLockUnchecked { state -> Bool in
-            guard state.isMicModeProbeActive else { return false }
+        let (shouldRemove, shouldTearDownEngine) = stateLock.withLockUnchecked { state -> (Bool, Bool) in
+            guard state.isMicModeProbeActive else { return (false, false) }
             state.isMicModeProbeActive = false
-            return !state.isCapturing
+            let anyPlayback = state.speakerLane.isActive
+                || state.earbudLane.isActive
+                || state.bothLane.isActive
+                || state.isExternalPlaying
+            return (!state.isCapturing, !state.isCapturing && !anyPlayback)
         }
-        if shouldRemove {
+        if shouldTearDownEngine {
+            teardownEngineGraphOnQueue(preserveTurnAudio: true)
+        } else if shouldRemove {
             engine?.inputNode.removeTap(onBus: 0)
         }
     }
@@ -561,55 +995,141 @@ public final class LiveAudioEngine: @unchecked Sendable {
     private func stopCaptureOnQueue() {
         engine?.inputNode.removeTap(onBus: 0)
         ambientAnalyzer.reset()
-        stateLock.withLockUnchecked { state in
+        let nextGen = stateLock.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
+            state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+            return state.captureGeneration
+        }
+        dspQueue.async { [weak self] in
+            guard let self, self.activeDspGeneration < nextGen else { return }
+            self.captureConverter = nil
+            self.captureTargetFormat = nil
         }
     }
 
     private func stopAllOnQueue() {
-        configReconfigureWorkItem?.cancel()
-        configReconfigureWorkItem = nil
-        speakerFlushWorkItem?.cancel()
-        speakerFlushWorkItem = nil
-        earbudFlushWorkItem?.cancel()
-        earbudFlushWorkItem = nil
-        if let token = configChangeToken {
-            NotificationCenter.default.removeObserver(token)
-            configChangeToken = nil
-        }
-
-        engine?.inputNode.removeTap(onBus: 0)
-        speakerPlayerNode?.stop()
-        earbudPlayerNode?.stop()
-        replayPlayerNode?.stop()
-        engine?.stop()
         ambientAnalyzer.reset()
-
-        engine = nil
-        stereoSplitMixer = nil
-        speakerPlayerNode = nil
-        earbudPlayerNode = nil
-        replayPlayerNode = nil
-        replayTimePitchNode = nil
-        captureConverter = nil
-        captureTargetFormat = nil
-        stateLock.withLockUnchecked { state in
-            state.isRunning = false
+        let nextGen = stateLock.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
-            state.speakerLane = PlaybackLaneState()
-            state.earbudLane = PlaybackLaneState()
-            state.isExternalPlaying = false
+            state.modelResponding = false
+            state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
-            state.capturedTurnPCM24k.removeAll(keepingCapacity: false)
-            state.capturedTurnOrder.removeAll(keepingCapacity: false)
+            return state.captureGeneration
+        }
+        dspQueue.async { [weak self] in
+            guard let self, self.activeDspGeneration < nextGen else { return }
+            self.captureConverter = nil
+            self.captureTargetFormat = nil
+        }
+        teardownEngineGraphOnQueue(preserveTurnAudio: false)
+    }
+
+    // MARK: - Capture Tap & Serial DSP Pipeline
+
+    /// Runs on CoreAudio's real-time audio tap thread: bail out immediately if muted/stale,
+    /// copy raw PCM bytes only, and offload all resampling/DSP/encoding/callbacks to `dspQueue`.
+    private func handleInputTapBuffer(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
+        guard inputBuffer.frameLength > 0 else { return }
+
+        let accepted = stateLock.withLockUnchecked { state -> Bool in
+            guard !state.isMuted,
+                  state.isCapturing,
+                  state.captureGeneration == generation,
+                  state.dspInFlight < Self.maxDspInFlight else {
+                return false
+            }
+            state.dspInFlight += 1
+            return true
+        }
+        guard accepted else { return }
+
+        guard let copy = AVAudioPCMBuffer(pcmFormat: inputBuffer.format, frameCapacity: inputBuffer.frameLength) else {
+            stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+            return
+        }
+        copy.frameLength = inputBuffer.frameLength
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputBuffer.audioBufferList))
+        let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard srcList.count == dstList.count else {
+            stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+            return
+        }
+        for i in 0..<srcList.count {
+            guard let srcData = srcList[i].mData, let dstData = dstList[i].mData else { continue }
+            let byteCount = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if byteCount > 0 {
+                memcpy(dstData, srcData, byteCount)
+                dstList[i].mDataByteSize = UInt32(byteCount)
+            }
+        }
+
+        let box = SendableAudioBox(value: copy)
+        dspQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+            }
+            self.processCopiedInputBufferOnDspQueue(box.value, generation: generation)
         }
     }
 
-    private func handleInputTapBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard let converter = captureConverter, let targetFormat = captureTargetFormat else { return }
+    private func formatsMatch(_ a: AVAudioFormat, _ b: AVAudioFormat) -> Bool {
+        a.sampleRate == b.sampleRate
+            && a.channelCount == b.channelCount
+            && a.commonFormat == b.commonFormat
+            && a.isInterleaved == b.isInterleaved
+    }
+
+    private func cachedSilenceBase64OnDspQueue(sampleCount: Int) -> String {
+        if let cached = silenceBase64Cache[sampleCount] {
+            return cached
+        }
+        let generated = PCMCodec.silenceBase64(sampleCount: sampleCount)
+        if silenceBase64Cache.count > 8 {
+            silenceBase64Cache.removeAll(keepingCapacity: true)
+        }
+        silenceBase64Cache[sampleCount] = generated
+        return generated
+    }
+
+    private func shouldEmitUIUpdateOnDspQueue(
+        nowMs: Double,
+        gateOpen: Bool,
+        shielded: Bool,
+        shieldReason: EchoShieldReason,
+        isAmbientNoisy: Bool
+    ) -> Bool {
+        let stateChanged = gateOpen != lastEmittedGateOpen
+            || shielded != lastEmittedShielded
+            || shieldReason != lastEmittedShieldReason
+            || isAmbientNoisy != lastEmittedAmbientNoisy
+        let intervalElapsed = (nowMs - lastMeterEmitAtMs) >= Self.uiMeterMinIntervalMs
+        if stateChanged || intervalElapsed {
+            lastMeterEmitAtMs = nowMs
+            lastEmittedGateOpen = gateOpen
+            lastEmittedShielded = shielded
+            lastEmittedShieldReason = shieldReason
+            lastEmittedAmbientNoisy = isAmbientNoisy
+            return true
+        }
+        return false
+    }
+
+    private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
+        guard generation == activeDspGeneration,
+              let converter = captureConverter,
+              let targetFormat = captureTargetFormat,
+              formatsMatch(inputBuffer.format, converter.inputFormat) else {
+            return
+        }
+
+        let stillActive = stateLock.withLockUnchecked { state in
+            !state.isMuted && state.isCapturing && state.captureGeneration == generation
+        }
+        guard stillActive else { return }
 
         let ratio = targetFormat.sampleRate / max(1.0, inputBuffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(inputBuffer.frameLength) * ratio)) + 32))
@@ -636,44 +1156,49 @@ public final class LiveAudioEngine: @unchecked Sendable {
 
         let count = Int(outputBuffer.frameLength)
         var samples = Array(UnsafeBufferPointer(start: channelPtr, count: count))
-        let (isMuted, soundAnalysisOn) = stateLock.withLockUnchecked { state -> (Bool, Bool) in
-            if state.isMuted { return (true, false) }
+        let (shouldProceed, soundAnalysisOn) = stateLock.withLockUnchecked { state -> (Bool, Bool) in
+            guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
+                return (false, false)
+            }
             state.highPassFilter.processInPlace(&samples)
             state.pendingCaptureSamples.append(contentsOf: samples)
-            return (false, state.config.ambientSoundAnalysisEnabled)
+            return (true, state.config.ambientSoundAnalysisEnabled)
         }
-        if isMuted { return }
+        guard shouldProceed else { return }
 
         if soundAnalysisOn {
             ambientAnalyzer.submitBuffer(outputBuffer)
         }
 
-        processQueuedCaptureFrames()
+        processQueuedCaptureFramesOnDspQueue(generation: generation)
     }
 
-    private func processQueuedCaptureFrames() {
+    private func processQueuedCaptureFramesOnDspQueue(generation: UInt64) {
         while true {
-            let extracted: ([Float], Int, AudioCaptureConfig, Double, Bool, Double, Int, Int, Bool, Double, Double, Double)? =
-                stateLock.withLockUnchecked { state in
-                    let frameSize = max(160, (state.captureSampleRate * 20) / 1000)
-                    guard state.pendingCaptureSamples.count >= frameSize else { return nil }
-                    let slice = Array(state.pendingCaptureSamples.prefix(frameSize))
-                    state.pendingCaptureSamples.removeFirst(frameSize)
-                    return (
-                        slice,
-                        state.captureSampleRate,
-                        state.config,
-                        state.noiseFloor,
-                        state.modelResponding,
-                        state.modelRespondingAtMs,
-                        state.speakerLane.activeBuffers,
-                        state.earbudLane.activeBuffers,
-                        state.isExternalPlaying,
-                        state.playbackEndedAtMs,
-                        state.externalPlaybackEndedAtMs,
-                        state.forcedHoldUntilMs
-                    )
-                }
+            let extracted: (
+                [Float], Int, AudioCaptureConfig, Double, Bool, Double, Int, Int, Bool, Double, Double, Double
+            )? = stateLock.withLockUnchecked { state in
+                guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else { return nil }
+                let frameSize = max(160, (state.captureSampleRate * 20) / 1000)
+                guard state.pendingCaptureSamples.count >= frameSize else { return nil }
+                let slice = Array(state.pendingCaptureSamples.prefix(frameSize))
+                state.pendingCaptureSamples.removeFirst(frameSize)
+                let speakerAudibleBuffers = state.speakerLane.activeBuffers + state.bothLane.activeBuffers
+                return (
+                    slice,
+                    state.captureSampleRate,
+                    state.config,
+                    state.noiseFloor,
+                    state.modelResponding,
+                    state.modelRespondingAtMs,
+                    speakerAudibleBuffers,
+                    state.earbudLane.activeBuffers,
+                    state.isExternalPlaying,
+                    state.playbackEndedAtMs,
+                    state.externalPlaybackEndedAtMs,
+                    state.forcedHoldUntilMs
+                )
+            }
 
             guard let (
                 frame,
@@ -682,7 +1207,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 currentFloor,
                 modelResponding,
                 modelRespondingAtMs,
-                activeSpeakerBuffers,
+                activeSpeakerAudibleBuffers,
                 activeEarbudBuffers,
                 isExternalPlaying,
                 playbackEndedAtMs,
@@ -692,38 +1217,47 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 break
             }
 
-            let nowMs = Date().timeIntervalSince1970 * 1000
+            let nowMs = Self.monotonicNowMs()
             let encoded = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(frame)
             let frameRms = Double(encoded.rms)
-            let silence = PCMCodec.silenceBase64(sampleCount: frame.count)
-
-            let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
-                if frameRms < state.noiseFloor * 1.8 {
-                    state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.96 + frameRms * 0.04))
-                } else {
-                    state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.996 + frameRms * 0.004))
-                }
-                state.totalSamplesWindow = min(16_000 * 5, state.totalSamplesWindow + frame.count)
-                state.clippedSamplesWindow = max(0, (state.clippedSamplesWindow * 95) / 100 + encoded.clippedSamples)
-                let ratio = Double(state.clippedSamplesWindow) / Double(max(1, state.totalSamplesWindow))
-
-                if config.turnMode == "manual", let rawPcm = Data(base64Encoded: encoded.base64) {
-                    let maxBytes = sampleRate * 2 * 60
-                    if state.manualCapturePCM.count + rawPcm.count <= maxBytes {
-                        state.manualCapturePCM.append(rawPcm)
-                    }
-                }
-                return (state.noiseFloor, ratio)
-            }
-
-            ambientAnalyzer.updateNoiseFloor(updatedFloor)
-            let ambientSnap = config.ambientSoundAnalysisEnabled
-                ? ambientAnalyzer.currentSnapshot(nowMs: nowMs)
-                : .neutral
+            let silence = cachedSilenceBase64OnDspQueue(sampleCount: frame.count)
             let levelNorm = min(1.0, max(0.0, frameRms * 12.0))
+            let speakerAudioPlaying = activeSpeakerAudibleBuffers > 0
+            let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
 
             if config.turnMode == "manual" {
-                onCaptureFrame?(
+                let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
+                    if !playbackActiveNow {
+                        if frameRms < state.noiseFloor * 1.8 {
+                            state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.96 + frameRms * 0.04))
+                        } else {
+                            state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.996 + frameRms * 0.004))
+                        }
+                    }
+                    state.totalSamplesWindow = max(1, (state.totalSamplesWindow * 95) / 100 + frame.count)
+                    state.clippedSamplesWindow = max(0, (state.clippedSamplesWindow * 95) / 100 + encoded.clippedSamples)
+                    let ratio = min(1.0, Double(state.clippedSamplesWindow) / Double(state.totalSamplesWindow))
+
+                    let maxBytes = sampleRate * 2 * 60
+                    if state.manualCapturePCM.count + encoded.pcm16Data.count <= maxBytes {
+                        state.manualCapturePCM.append(encoded.pcm16Data)
+                    }
+                    return (state.noiseFloor, ratio)
+                }
+
+                ambientAnalyzer.updateNoiseFloor(updatedFloor)
+                let ambientSnap = config.ambientSoundAnalysisEnabled
+                    ? ambientAnalyzer.currentSnapshot(nowMs: nowMs)
+                    : .neutral
+                let updateUI = shouldEmitUIUpdateOnDspQueue(
+                    nowMs: nowMs,
+                    gateOpen: true,
+                    shielded: false,
+                    shieldReason: .open,
+                    isAmbientNoisy: ambientSnap.isAmbientNoisy
+                )
+
+                emitCaptureFrame(
                     CaptureFrameEvent(
                         framesBase64: [encoded.base64],
                         sampleRate: sampleRate,
@@ -738,15 +1272,16 @@ public final class LiveAudioEngine: @unchecked Sendable {
                         levelNormalized: levelNorm,
                         speechConfidence: ambientSnap.speechConfidence,
                         rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
-                        isAmbientNoisy: ambientSnap.isAmbientNoisy
+                        isAmbientNoisy: ambientSnap.isAmbientNoisy,
+                        shouldUpdateUI: updateUI
                     )
                 )
                 continue
             }
 
+            // Evaluate Echo Shield BEFORE adapting noiseFloor so speaker playback cannot poison noiseFloor upward.
             // In DualRoute split mode, earbud-only playback does NOT leak into the built-in mic.
-            let speakerOnlyAudioPlaying = activeSpeakerBuffers > 0
-            let earbudOnlyMode = config.dualRouteSplitActive && activeSpeakerBuffers == 0 && activeEarbudBuffers > 0
+            let earbudOnlyMode = config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0 && activeEarbudBuffers > 0
             let shieldDecision = echoShield.evaluate(
                 EchoShieldInput(
                     nowMs: nowMs,
@@ -754,7 +1289,7 @@ public final class LiveAudioEngine: @unchecked Sendable {
                     voiceOutputMuted: config.voiceOutputMuted || earbudOnlyMode,
                     modelResponding: earbudOnlyMode ? false : modelResponding,
                     modelRespondingAtMs: modelRespondingAtMs,
-                    activeLiveSourcesCount: activeSpeakerBuffers,
+                    activeLiveSourcesCount: activeSpeakerAudibleBuffers,
                     isExternalPlaybackActive: isExternalPlaying,
                     playbackEndedAtMs: playbackEndedAtMs,
                     forcedHoldUntilMs: forcedHoldUntilMs,
@@ -766,9 +1301,36 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 )
             )
 
+            let freezeNoiseFloor = shieldDecision.shielded || playbackActiveNow
+            let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
+                if !freezeNoiseFloor {
+                    if frameRms < state.noiseFloor * 1.8 {
+                        state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.96 + frameRms * 0.04))
+                    } else {
+                        state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.996 + frameRms * 0.004))
+                    }
+                }
+                state.totalSamplesWindow = max(1, (state.totalSamplesWindow * 95) / 100 + frame.count)
+                state.clippedSamplesWindow = max(0, (state.clippedSamplesWindow * 95) / 100 + encoded.clippedSamples)
+                let ratio = min(1.0, Double(state.clippedSamplesWindow) / Double(state.totalSamplesWindow))
+                return (state.noiseFloor, ratio)
+            }
+
+            ambientAnalyzer.updateNoiseFloor(updatedFloor)
+            let ambientSnap = config.ambientSoundAnalysisEnabled
+                ? ambientAnalyzer.currentSnapshot(nowMs: nowMs)
+                : .neutral
+
             if shieldDecision.shielded {
                 speechGate.onShielded()
-                onCaptureFrame?(
+                let updateUI = shouldEmitUIUpdateOnDspQueue(
+                    nowMs: nowMs,
+                    gateOpen: false,
+                    shielded: true,
+                    shieldReason: shieldDecision.reason,
+                    isAmbientNoisy: ambientSnap.isAmbientNoisy
+                )
+                emitCaptureFrame(
                     CaptureFrameEvent(
                         framesBase64: [silence],
                         sampleRate: sampleRate,
@@ -783,13 +1345,13 @@ public final class LiveAudioEngine: @unchecked Sendable {
                         levelNormalized: 0,
                         speechConfidence: ambientSnap.speechConfidence,
                         rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
-                        isAmbientNoisy: ambientSnap.isAmbientNoisy
+                        isAmbientNoisy: ambientSnap.isAmbientNoisy,
+                        shouldUpdateUI: updateUI
                     )
                 )
                 continue
             }
 
-            let playbackActiveNow = speakerOnlyAudioPlaying || isExternalPlaying
             let gateResult = speechGate.evaluateFrame(
                 SpeechGateFrameInput(
                     pcmBase64: encoded.base64,
@@ -811,7 +1373,15 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 )
             )
 
-            onCaptureFrame?(
+            let updateUI = shouldEmitUIUpdateOnDspQueue(
+                nowMs: nowMs,
+                gateOpen: gateResult.gateOpen,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: ambientSnap.isAmbientNoisy
+            )
+
+            emitCaptureFrame(
                 CaptureFrameEvent(
                     framesBase64: gateResult.framesToSend,
                     sampleRate: sampleRate,
@@ -826,34 +1396,85 @@ public final class LiveAudioEngine: @unchecked Sendable {
                     levelNormalized: gateResult.gateOpen ? levelNorm : levelNorm * 0.25,
                     speechConfidence: ambientSnap.speechConfidence,
                     rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
-                    isAmbientNoisy: ambientSnap.isAmbientNoisy
+                    isAmbientNoisy: ambientSnap.isAmbientNoisy,
+                    shouldUpdateUI: updateUI
                 )
             )
         }
     }
 
-    // MARK: - Live 24 kHz Streaming Playback (Speaker + Earbud Buses)
+    // MARK: - Live 24 kHz Streaming Playback (Speaker, Earbud, and Center/Both Buses)
+
+    private func laneState(in state: inout EngineState, for kind: PlaybackLaneKind) -> PlaybackLaneState {
+        switch kind {
+        case .speaker: return state.speakerLane
+        case .earbud: return state.earbudLane
+        case .both: return state.bothLane
+        }
+    }
+
+    private func setLaneState(_ lane: PlaybackLaneState, in state: inout EngineState, for kind: PlaybackLaneKind) {
+        switch kind {
+        case .speaker: state.speakerLane = lane
+        case .earbud: state.earbudLane = lane
+        case .both: state.bothLane = lane
+        }
+    }
+
+    private func playerNode(for kind: PlaybackLaneKind) -> AVAudioPlayerNode? {
+        switch kind {
+        case .speaker: return speakerPlayerNode
+        case .earbud: return earbudPlayerNode
+        case .both: return bothPlayerNode
+        }
+    }
+
+    private func flushWorkItem(for kind: PlaybackLaneKind) -> DispatchWorkItem? {
+        switch kind {
+        case .speaker: return speakerFlushWorkItem
+        case .earbud: return earbudFlushWorkItem
+        case .both: return bothFlushWorkItem
+        }
+    }
+
+    private func setFlushWorkItem(_ item: DispatchWorkItem?, for kind: PlaybackLaneKind) {
+        switch kind {
+        case .speaker: speakerFlushWorkItem = item
+        case .earbud: earbudFlushWorkItem = item
+        case .both: bothFlushWorkItem = item
+        }
+    }
 
     private func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
         do {
             _ = try ensureEnginePreparedOnQueue()
         } catch {
-            onEngineError?("Playback engine error: \(error.localizedDescription)")
+            emitEngineError("Playback engine error: \(error.localizedDescription)")
             return
         }
 
-        let targetIsEarbud = (bus == .earbudsOnly) && stateLock.withLockUnchecked {
-            $0.config.dualRouteSplitActive && $0.config.dualRouteTopology.supportsIndependentSplit
+        let (splitReady, targetKind): (Bool, PlaybackLaneKind) = stateLock.withLockUnchecked { state in
+            let ready = state.config.dualRouteSplitActive
+                && state.config.dualRouteTopology.supportsIndependentSplit
+                && state.dualRouteChannelMapApplied
+            guard ready else {
+                return (false, .speaker)
+            }
+            switch bus {
+            case .speakerOnly: return (true, .speaker)
+            case .earbudsOnly: return (true, .earbud)
+            case .defaultBus: return (true, .both)
+            }
         }
+        _ = splitReady
 
         let samplesAdded = rawPCM16.count / 2
         let (shouldFlushNow, cushionMs) = stateLock.withLockUnchecked { state -> (Bool, Double) in
-            // Record 24 kHz PCM for instant local replay / slow mode
+            // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
             if turnId > 0 {
-                var existing = state.capturedTurnPCM24k[turnId] ?? Data()
-                if existing.count + rawPCM16.count <= 2_400_000 {
-                    existing.append(rawPCM16)
-                    state.capturedTurnPCM24k[turnId] = existing
+                let currentLen = state.capturedTurnPCM24k[turnId]?.count ?? 0
+                if currentLen + rawPCM16.count <= 2_400_000 {
+                    state.capturedTurnPCM24k[turnId, default: Data()].append(rawPCM16)
                     if !state.capturedTurnOrder.contains(turnId) {
                         state.capturedTurnOrder.append(turnId)
                     }
@@ -864,132 +1485,148 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 }
             }
 
-            if targetIsEarbud {
-                state.earbudLane.pendingChunks.append(rawPCM16)
-                state.earbudLane.pendingSamples += samplesAdded
-                if state.earbudLane.turnActive {
-                    return (true, state.config.playbackFirstBurstCushionMs)
-                }
-                let minSamples = Int(round((state.config.playbackFirstBurstCushionMs / 1000.0) * 24_000.0))
-                return (state.earbudLane.pendingSamples >= max(480, minSamples), state.config.playbackFirstBurstCushionMs)
-            } else {
-                state.speakerLane.pendingChunks.append(rawPCM16)
-                state.speakerLane.pendingSamples += samplesAdded
-                if state.speakerLane.turnActive {
-                    return (true, state.config.playbackFirstBurstCushionMs)
-                }
-                let minSamples = Int(round((state.config.playbackFirstBurstCushionMs / 1000.0) * 24_000.0))
-                return (state.speakerLane.pendingSamples >= max(480, minSamples), state.config.playbackFirstBurstCushionMs)
+            var lane = self.laneState(in: &state, for: targetKind)
+            lane.pendingChunks.append(rawPCM16)
+            lane.pendingSamples += samplesAdded
+            self.setLaneState(lane, in: &state, for: targetKind)
+
+            let cushion = state.config.playbackFirstBurstCushionMs
+            if lane.turnActive {
+                return (true, cushion)
             }
+            let minSamples = Int(round((cushion / 1000.0) * 24_000.0))
+            return (lane.pendingSamples >= max(480, minSamples), cushion)
         }
 
-        if targetIsEarbud {
-            if shouldFlushNow {
-                earbudFlushWorkItem?.cancel()
-                earbudFlushWorkItem = nil
-                schedulePendingLaneBuffersOnQueue(isEarbud: true)
-            } else if earbudFlushWorkItem == nil {
-                let item = DispatchWorkItem { [weak self] in
-                    self?.earbudFlushWorkItem = nil
-                    self?.schedulePendingLaneBuffersOnQueue(isEarbud: true)
-                }
-                earbudFlushWorkItem = item
-                audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(max(60, cushionMs))), execute: item)
+        if shouldFlushNow {
+            flushWorkItem(for: targetKind)?.cancel()
+            setFlushWorkItem(nil, for: targetKind)
+            schedulePendingLaneBuffersOnQueue(kind: targetKind)
+        } else if flushWorkItem(for: targetKind) == nil {
+            let item = DispatchWorkItem { [weak self] in
+                self?.setFlushWorkItem(nil, for: targetKind)
+                self?.schedulePendingLaneBuffersOnQueue(kind: targetKind)
             }
-        } else {
-            if shouldFlushNow {
-                speakerFlushWorkItem?.cancel()
-                speakerFlushWorkItem = nil
-                schedulePendingLaneBuffersOnQueue(isEarbud: false)
-            } else if speakerFlushWorkItem == nil {
-                let item = DispatchWorkItem { [weak self] in
-                    self?.speakerFlushWorkItem = nil
-                    self?.schedulePendingLaneBuffersOnQueue(isEarbud: false)
-                }
-                speakerFlushWorkItem = item
-                audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(max(60, cushionMs))), execute: item)
-            }
+            setFlushWorkItem(item, for: targetKind)
+            audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(max(60, cushionMs))), execute: item)
         }
     }
 
-    private func schedulePendingLaneBuffersOnQueue(isEarbud: Bool) {
-        guard let player = isEarbud ? earbudPlayerNode : speakerPlayerNode,
+    private func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
+        guard let player = playerNode(for: kind),
               let format = livePlaybackFormat else { return }
 
-        let (chunks, rampTotalSamples, appliedRampBefore, wasAlreadyActive, hwTailMs) =
-            stateLock.withLockUnchecked { state -> ([Data], Int, Int, Bool, Int) in
-                let list: [Data]
-                let wasActive: Bool
-                let applied: Int
-                if isEarbud {
-                    list = state.earbudLane.pendingChunks
-                    state.earbudLane.pendingChunks.removeAll(keepingCapacity: true)
-                    state.earbudLane.pendingSamples = 0
-                    wasActive = state.earbudLane.turnActive
-                    state.earbudLane.turnActive = true
-                    applied = state.earbudLane.rampSamplesApplied
-                } else {
-                    list = state.speakerLane.pendingChunks
-                    state.speakerLane.pendingChunks.removeAll(keepingCapacity: true)
-                    state.speakerLane.pendingSamples = 0
-                    wasActive = state.speakerLane.turnActive
-                    state.speakerLane.turnActive = true
-                    applied = state.speakerLane.rampSamplesApplied
+        struct ExtractedBurst {
+            let payload: Data
+            let sampleCount: Int
+            let rampTotalSamples: Int
+            let appliedRampBefore: Int
+            let wasAlreadyActive: Bool
+            let hwTailMs: Int
+            let underruns: Int
+            let expectedGeneration: UInt64
+        }
+
+        let burst: ExtractedBurst? = stateLock.withLockUnchecked { state in
+            var lane = self.laneState(in: &state, for: kind)
+            guard !lane.pendingChunks.isEmpty else { return nil }
+
+            let totalBytes = (lane.oddByteRemainder == nil ? 0 : 1) + lane.pendingChunks.reduce(0) { $0 + $1.count }
+            guard totalBytes >= 2 else {
+                // Only 1 odd byte available so far; preserve remainder without latching turnActive = true.
+                if let chunk = lane.pendingChunks.first, let singleByte = chunk.first {
+                    lane.oddByteRemainder = singleByte
                 }
-                let rampTotal = Int(round((state.config.ttsOnsetRampMs / 1000.0) * 24_000.0))
-                return (list, max(0, rampTotal), applied, wasActive, state.config.hardwareTailMs)
+                lane.pendingChunks.removeAll(keepingCapacity: true)
+                lane.pendingSamples = 0
+                self.setLaneState(lane, in: &state, for: kind)
+                return nil
             }
 
-        guard !chunks.isEmpty else { return }
+            var combined = Data(capacity: totalBytes)
+            if let rem = lane.oddByteRemainder {
+                combined.append(rem)
+                lane.oddByteRemainder = nil
+            }
+            for chunk in lane.pendingChunks {
+                combined.append(chunk)
+            }
+            lane.pendingChunks.removeAll(keepingCapacity: true)
+            lane.pendingSamples = 0
 
-        var totalBytes = 0
-        for c in chunks { totalBytes += (c.count - (c.count % 2)) }
-        let sampleCount = totalBytes / 2
-        guard sampleCount > 0,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
-              let outPtr = buffer.floatChannelData?[0] else { return }
+            let evenBytes = combined.count - (combined.count % 2)
+            if combined.count > evenBytes, let trailing = combined.last {
+                lane.oddByteRemainder = trailing
+                combined = combined.prefix(evenBytes)
+            }
 
-        buffer.frameLength = AVAudioFrameCount(sampleCount)
-        var outIndex = 0
-        var rampApplied = appliedRampBefore
+            let sampleCount = evenBytes / 2
+            guard sampleCount > 0 else {
+                self.setLaneState(lane, in: &state, for: kind)
+                return nil
+            }
+
+            let wasActive = lane.turnActive
+            let applied = lane.rampSamplesApplied
+            lane.turnActive = true
+            let gen = lane.generation
+            self.setLaneState(lane, in: &state, for: kind)
+
+            let rampTotal = Int(round((state.config.ttsOnsetRampMs / 1000.0) * 24_000.0))
+            return ExtractedBurst(
+                payload: combined,
+                sampleCount: sampleCount,
+                rampTotalSamples: max(0, rampTotal),
+                appliedRampBefore: applied,
+                wasAlreadyActive: wasActive,
+                hwTailMs: state.config.hardwareTailMs,
+                underruns: state.playbackUnderrunCount,
+                expectedGeneration: gen
+            )
+        }
+
+        guard let burst,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(burst.sampleCount)),
+              let outPtr = buffer.floatChannelData?[0] else {
+            return
+        }
+
+        buffer.frameLength = AVAudioFrameCount(burst.sampleCount)
+        var rampApplied = burst.appliedRampBefore
         let inv: Float = 1.0 / 32768.0
 
-        for chunk in chunks {
-            let evenLen = chunk.count - (chunk.count % 2)
-            let count = evenLen / 2
-            chunk.withUnsafeBytes { rawBuf in
-                let ptr = rawBuf.bindMemory(to: Int16.self)
-                for i in 0..<count {
-                    var sample = Float(Int16(littleEndian: ptr[i])) * inv
-                    if rampTotalSamples > 0 && rampApplied < rampTotalSamples {
-                        let progress = Double(rampApplied) / Double(rampTotalSamples)
-                        let gain = Float(0.5 * (1.0 - cos(Double.pi * progress)))
-                        sample *= gain
-                        rampApplied += 1
-                    }
-                    outPtr[outIndex] = tanh(sample * 0.95)
-                    outIndex += 1
+        burst.payload.withUnsafeBytes { rawBuf in
+            for i in 0..<burst.sampleCount {
+                let rawSample = rawBuf.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                var sample = Float(Int16(littleEndian: rawSample)) * inv
+                if burst.rampTotalSamples > 0 && rampApplied < burst.rampTotalSamples {
+                    let progress = Double(rampApplied) / Double(burst.rampTotalSamples)
+                    let gain = Float(0.5 * (1.0 - cos(Double.pi * progress)))
+                    sample *= gain
+                    rampApplied += 1
                 }
+                outPtr[i] = tanh(sample * 0.95)
             }
         }
 
-        stateLock.withLockUnchecked { state in
-            if isEarbud {
-                state.earbudLane.rampSamplesApplied = rampApplied
-                state.earbudLane.activeBuffers += 1
-            } else {
-                state.speakerLane.rampSamplesApplied = rampApplied
-                state.speakerLane.activeBuffers += 1
-            }
+        let committed = stateLock.withLockUnchecked { state -> Bool in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == burst.expectedGeneration else { return false }
+            lane.rampSamplesApplied = rampApplied
+            lane.activeBuffers += 1
+            self.setLaneState(lane, in: &state, for: kind)
+            return true
         }
+        guard committed else { return }
 
-        if !wasAlreadyActive {
-            onPlaybackStateChanged?(
+        if !burst.wasAlreadyActive {
+            emitPlaybackState(
                 PlaybackStateEvent(
                     isPlaying: true,
-                    isSpeakerAudible: !isEarbud,
-                    remainingMs: Int(round((Double(sampleCount) / 24_000.0) * 1000.0)),
-                    hardwareTailMs: hwTailMs
+                    isSpeakerAudible: kind != .earbud,
+                    remainingMs: Int(round((Double(burst.sampleCount) / 24_000.0) * 1000.0)),
+                    hardwareTailMs: burst.hwTailMs,
+                    underrunCount: burst.underruns
                 )
             )
         }
@@ -998,38 +1635,50 @@ public final class LiveAudioEngine: @unchecked Sendable {
             player.play()
         }
 
+        let expectedGen = burst.expectedGeneration
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
-            let nowMs = Date().timeIntervalSince1970 * 1000
-            let (laneEnded, anyPlaying, speakerStillPlaying, tailMs) = self.stateLock.withLockUnchecked { state -> (Bool, Bool, Bool, Int) in
-                let laneEnded: Bool
-                if isEarbud {
-                    state.earbudLane.activeBuffers = max(0, state.earbudLane.activeBuffers - 1)
-                    laneEnded = state.earbudLane.activeBuffers == 0 && state.earbudLane.pendingChunks.isEmpty
-                    if laneEnded {
-                        state.earbudLane.turnActive = false
-                        state.earbudLane.rampSamplesApplied = 0
+            let nowMs = Self.monotonicNowMs()
+            let result: (Bool, Bool, Bool, Int, Int)? = self.stateLock.withLockUnchecked { state in
+                var lane = self.laneState(in: &state, for: kind)
+                guard lane.generation == expectedGen else { return nil }
+                lane.activeBuffers = max(0, lane.activeBuffers - 1)
+                let laneEnded = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
+                if laneEnded {
+                    if state.modelResponding {
+                        state.playbackUnderrunCount += 1
                     }
-                } else {
-                    state.speakerLane.activeBuffers = max(0, state.speakerLane.activeBuffers - 1)
-                    laneEnded = state.speakerLane.activeBuffers == 0 && state.speakerLane.pendingChunks.isEmpty
-                    if laneEnded {
-                        state.speakerLane.turnActive = false
-                        state.speakerLane.rampSamplesApplied = 0
+                    lane.turnActive = false
+                    lane.rampSamplesApplied = 0
+                    lane.oddByteRemainder = nil
+                    if kind != .earbud {
                         state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
                     }
                 }
-                let speakerActive = state.speakerLane.activeBuffers > 0 || !state.speakerLane.pendingChunks.isEmpty
-                let earbudActive = state.earbudLane.activeBuffers > 0 || !state.earbudLane.pendingChunks.isEmpty
-                return (laneEnded, speakerActive || earbudActive, speakerActive, state.config.hardwareTailMs)
+                self.setLaneState(lane, in: &state, for: kind)
+
+                let speakerAudibleActive = state.speakerLane.activeBuffers > 0
+                    || !state.speakerLane.pendingChunks.isEmpty
+                    || state.bothLane.activeBuffers > 0
+                    || !state.bothLane.pendingChunks.isEmpty
+                let earbudActive = state.earbudLane.activeBuffers > 0
+                    || !state.earbudLane.pendingChunks.isEmpty
+                return (
+                    laneEnded,
+                    speakerAudibleActive || earbudActive,
+                    speakerAudibleActive,
+                    state.config.hardwareTailMs,
+                    state.playbackUnderrunCount
+                )
             }
-            if laneEnded {
-                self.onPlaybackStateChanged?(
+            if let (laneEnded, anyPlaying, speakerStillPlaying, tailMs, underruns) = result, laneEnded {
+                self.emitPlaybackState(
                     PlaybackStateEvent(
                         isPlaying: anyPlaying,
                         isSpeakerAudible: speakerStillPlaying,
                         remainingMs: 0,
-                        hardwareTailMs: tailMs
+                        hardwareTailMs: tailMs,
+                        underrunCount: underruns
                     )
                 )
             }
@@ -1041,27 +1690,34 @@ public final class LiveAudioEngine: @unchecked Sendable {
         speakerFlushWorkItem = nil
         earbudFlushWorkItem?.cancel()
         earbudFlushWorkItem = nil
+        bothFlushWorkItem?.cancel()
+        bothFlushWorkItem = nil
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
+        bothPlayerNode?.stop()
 
-        let nowMs = Date().timeIntervalSince1970 * 1000
-        let (wasPlaying, tailMs) = stateLock.withLockUnchecked { state -> (Bool, Int) in
-            let speakerWasActive = state.speakerLane.activeBuffers > 0 || state.speakerLane.turnActive
-            let earbudWasActive = state.earbudLane.activeBuffers > 0 || state.earbudLane.turnActive
-            state.speakerLane = PlaybackLaneState()
-            state.earbudLane = PlaybackLaneState()
+        let nowMs = Self.monotonicNowMs()
+        let (wasPlaying, tailMs, underruns) = stateLock.withLockUnchecked { state -> (Bool, Int, Int) in
+            let speakerWasActive = state.speakerLane.isActive || state.bothLane.isActive
+            let earbudWasActive = state.earbudLane.isActive
+            state.speakerLane.resetForFlush()
+            state.earbudLane.resetForFlush()
+            state.bothLane.resetForFlush()
+            // Clear modelResponding on explicit flush so manual interrupt never locks Echo Shield for 4s.
+            state.modelResponding = false
             if speakerWasActive {
                 state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
             }
-            return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs)
+            return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
         }
         if wasPlaying {
-            onPlaybackStateChanged?(
+            emitPlaybackState(
                 PlaybackStateEvent(
                     isPlaying: false,
                     isSpeakerAudible: false,
                     remainingMs: 0,
-                    hardwareTailMs: tailMs
+                    hardwareTailMs: tailMs,
+                    underrunCount: underruns
                 )
             )
         }
@@ -1075,6 +1731,18 @@ public final class LiveAudioEngine: @unchecked Sendable {
         bus: AudioOutputBus,
         onComplete: (@Sendable () -> Void)?
     ) {
+        let displacedCompletion = stateLock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            state.replayGeneration &+= 1
+            let prev = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            state.isExternalPlaying = false
+            return prev
+        }
+        replayPlayerNode?.stop()
+        displacedCompletion?()
+
+        let expectedGen = stateLock.withLockUnchecked { $0.replayGeneration }
+
         do {
             let eng = try ensureEnginePreparedOnQueue()
             guard let node = replayPlayerNode,
@@ -1083,14 +1751,15 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 onComplete?()
                 return
             }
-            node.stop()
 
             let clampedRate = max(0.5, min(2.0, playbackRate))
             pitchNode.rate = clampedRate
             pitchNode.pitch = 0
 
             let splitActive = stateLock.withLockUnchecked {
-                $0.config.dualRouteSplitActive && $0.config.dualRouteTopology.supportsIndependentSplit
+                $0.config.dualRouteSplitActive
+                    && $0.config.dualRouteTopology.supportsIndependentSplit
+                    && $0.dualRouteChannelMapApplied
             }
             if splitActive {
                 switch bus {
@@ -1133,26 +1802,32 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 }
                 sourceBuffer = buf
             } else {
-                // Fallback to AVAudioFile only for non-PCM containers (e.g., MP3/AAC)
+                // Fallback to AVAudioFile only for non-PCM containers (e.g., MP3/AAC/M4A) with sniffed extension.
+                let ext = Self.sniffAudioFileExtension(for: wavData)
                 let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("khuu-replay-\(UUID().uuidString).audio")
+                    .appendingPathComponent("khuu-replay-\(UUID().uuidString).\(ext)")
                 defer { try? FileManager.default.removeItem(at: tempURL) }
                 try wavData.write(to: tempURL, options: [.atomic])
                 let file = try AVAudioFile(forReading: tempURL)
+                guard file.length > 0, file.length <= Int64(AVAudioFrameCount.max) else {
+                    onComplete?()
+                    return
+                }
                 let frameCount = AVAudioFrameCount(file.length)
-                guard frameCount > 0,
-                      let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
                     onComplete?()
                     return
                 }
                 try file.read(into: buf)
+                guard buf.frameLength > 0 else {
+                    onComplete?()
+                    return
+                }
                 sourceBuffer = buf
             }
 
             let playbackBuffer: AVAudioPCMBuffer
-            if sourceBuffer.format.sampleRate == targetFormat.sampleRate &&
-                sourceBuffer.format.channelCount == targetFormat.channelCount &&
-                sourceBuffer.format.commonFormat == targetFormat.commonFormat {
+            if formatsMatch(sourceBuffer.format, targetFormat) {
                 playbackBuffer = sourceBuffer
             } else {
                 guard let converter = AVAudioConverter(from: sourceBuffer.format, to: targetFormat) else {
@@ -1160,29 +1835,55 @@ public final class LiveAudioEngine: @unchecked Sendable {
                     return
                 }
                 let ratio = targetFormat.sampleRate / max(1.0, sourceBuffer.format.sampleRate)
-                let outCap = AVAudioFrameCount(max(64, Int(ceil(Double(sourceBuffer.frameLength) * ratio)) + 64))
-                guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
+                let estimatedFrames = max(64, Int(ceil(Double(sourceBuffer.frameLength) * ratio)) + 128)
+                var accumulated: [Float] = []
+                accumulated.reserveCapacity(estimatedFrames)
+                let chunkCap: AVAudioFrameCount = 8192
+                guard let chunkBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkCap) else {
                     onComplete?()
                     return
                 }
                 let supplied = OSAllocatedUnfairLock(initialState: false)
-                var err: NSError?
-                converter.convert(to: converted, error: &err) { _, outStatus in
-                    let already = supplied.withLock { flag -> Bool in
-                        if flag { return true }
-                        flag = true
-                        return false
+                var convertErr: NSError?
+                while true {
+                    chunkBuf.frameLength = 0
+                    let status = converter.convert(to: chunkBuf, error: &convertErr) { _, outStatus in
+                        let already = supplied.withLock { flag -> Bool in
+                            if flag { return true }
+                            flag = true
+                            return false
+                        }
+                        if already {
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        outStatus.pointee = .haveData
+                        return sourceBuffer
                     }
-                    if already {
-                        outStatus.pointee = .endOfStream
-                        return nil
+                    if let convertErr {
+                        throw convertErr
                     }
-                    outStatus.pointee = .haveData
-                    return sourceBuffer
+                    if chunkBuf.frameLength > 0, let ptr = chunkBuf.floatChannelData?[0] {
+                        accumulated.append(contentsOf: UnsafeBufferPointer(start: ptr, count: Int(chunkBuf.frameLength)))
+                    }
+                    if status == .endOfStream || status == .error || (status == .noDataNow && chunkBuf.frameLength == 0) {
+                        break
+                    }
                 }
-                if err != nil || converted.frameLength == 0 {
+                guard !accumulated.isEmpty,
+                      let converted = AVAudioPCMBuffer(
+                          pcmFormat: targetFormat,
+                          frameCapacity: AVAudioFrameCount(accumulated.count)
+                      ),
+                      let outPtr = converted.floatChannelData?[0] else {
                     onComplete?()
                     return
+                }
+                converted.frameLength = AVAudioFrameCount(accumulated.count)
+                accumulated.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        outPtr.update(from: base, count: accumulated.count)
+                    }
                 }
                 playbackBuffer = converted
             }
@@ -1191,31 +1892,56 @@ public final class LiveAudioEngine: @unchecked Sendable {
                 try eng.start()
             }
 
-            stateLock.withLockUnchecked { $0.isExternalPlaying = true }
+            let stillCurrent = stateLock.withLockUnchecked { state -> Bool in
+                guard state.replayGeneration == expectedGen else { return false }
+                state.isExternalPlaying = true
+                state.pendingReplayCompletion = onComplete
+                return true
+            }
+            guard stillCurrent else {
+                onComplete?()
+                return
+            }
+
             node.play()
             node.scheduleBuffer(playbackBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                let nowMs = Date().timeIntervalSince1970 * 1000
-                self?.stateLock.withLockUnchecked { state in
+                guard let self else { return }
+                let nowMs = Self.monotonicNowMs()
+                let completion = self.stateLock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+                    guard state.replayGeneration == expectedGen else { return nil }
                     state.isExternalPlaying = false
                     state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                    let cb = state.pendingReplayCompletion
+                    state.pendingReplayCompletion = nil
+                    return cb
                 }
-                onComplete?()
+                completion?()
             }
         } catch {
-            stateLock.withLockUnchecked { $0.isExternalPlaying = false }
-            onEngineError?("Replay failed: \(error.localizedDescription)")
+            stateLock.withLockUnchecked { state in
+                if state.replayGeneration == expectedGen {
+                    state.isExternalPlaying = false
+                    state.pendingReplayCompletion = nil
+                }
+            }
+            emitEngineError("Replay failed: \(error.localizedDescription)")
             onComplete?()
         }
     }
 
     private func stopReplayOnQueue() {
         replayPlayerNode?.stop()
-        let nowMs = Date().timeIntervalSince1970 * 1000
-        stateLock.withLockUnchecked { state in
+        let nowMs = Self.monotonicNowMs()
+        let displaced = stateLock.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            state.replayGeneration &+= 1
             if state.isExternalPlaying {
                 state.isExternalPlaying = false
                 state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
             }
+            let cb = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            return cb
         }
+        displaced?()
     }
 }

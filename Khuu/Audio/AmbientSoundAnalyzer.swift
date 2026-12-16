@@ -52,8 +52,8 @@ public struct AmbientSoundTracker: Sendable {
 
     private var smoothedSpeech: Double = 0
     private var smoothedNoise: Double = 0
-    private var noisyStreakStartMs: Double = 0
-    private var quietStreakStartMs: Double = 0
+    private var noisyStreakStartMs: Double? = nil
+    private var quietStreakStartMs: Double? = nil
     private var ambientNoisy: Bool = false
 
     public init() {}
@@ -61,8 +61,8 @@ public struct AmbientSoundTracker: Sendable {
     public mutating func reset() {
         smoothedSpeech = 0
         smoothedNoise = 0
-        noisyStreakStartMs = 0
-        quietStreakStartMs = 0
+        noisyStreakStartMs = nil
+        quietStreakStartMs = nil
         ambientNoisy = false
     }
 
@@ -70,7 +70,7 @@ public struct AmbientSoundTracker: Sendable {
         speechConfidence: Double,
         noiseConfidence: Double,
         noiseFloor: Double = 0.005,
-        nowMs: Double = Date().timeIntervalSince1970 * 1000
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000
     ) -> AmbientSoundSnapshot {
         let clampedSpeech = max(0, min(1, speechConfidence.isFinite ? speechConfidence : 0))
         let clampedNoise = max(0, min(1, noiseConfidence.isFinite ? noiseConfidence : 0))
@@ -85,19 +85,28 @@ public struct AmbientSoundTracker: Sendable {
         let quietSample = smoothedNoise < 0.30 && noiseFloor < 0.012
 
         if noisySample {
-            quietStreakStartMs = 0
-            if noisyStreakStartMs == 0 {
+            quietStreakStartMs = nil
+            if let start = noisyStreakStartMs {
+                if !ambientNoisy && (nowMs - start) >= 2_500 {
+                    ambientNoisy = true
+                }
+            } else {
                 noisyStreakStartMs = nowMs
-            } else if !ambientNoisy && (nowMs - noisyStreakStartMs) >= 2_500 {
-                ambientNoisy = true
             }
         } else if quietSample {
-            noisyStreakStartMs = 0
-            if quietStreakStartMs == 0 {
+            noisyStreakStartMs = nil
+            if let start = quietStreakStartMs {
+                if ambientNoisy && (nowMs - start) >= 4_000 {
+                    ambientNoisy = false
+                }
+            } else {
                 quietStreakStartMs = nowMs
-            } else if ambientNoisy && (nowMs - quietStreakStartMs) >= 4_000 {
-                ambientNoisy = false
             }
+        } else {
+            // Deadband between noisy and quiet thresholds: reset both streaks so intermittent blips
+            // cannot accumulate stale durations across quiet/deadband gaps.
+            noisyStreakStartMs = nil
+            quietStreakStartMs = nil
         }
 
         return AmbientSoundSnapshot(
@@ -110,46 +119,92 @@ public struct AmbientSoundTracker: Sendable {
     }
 }
 
+/// Weak observer proxy preventing `SNAudioStreamAnalyzer` from creating a retain cycle with `AmbientSoundAnalyzer`.
+private final class WeakSoundAnalysisObserver: NSObject, SNResultsObserving, @unchecked Sendable {
+    weak var owner: AmbientSoundAnalyzer?
+
+    init(owner: AmbientSoundAnalyzer) {
+        self.owner = owner
+    }
+
+    func request(_ request: SNRequest, didProduce result: SNResult) {
+        owner?.handleClassificationResult(result)
+    }
+
+    func request(_ request: SNRequest, didFailWithError error: Error) {
+        owner?.handleClassificationFailure(error)
+    }
+}
+
+private struct SendablePCMBufferBox: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+}
+
+private struct SendableAudioFormatBox: @unchecked Sendable {
+    let format: AVAudioFormat
+}
+
 /// Real-time on-device SoundAnalysis classifier feeding neural speech/noise cues to LiveAudioEngine.
-public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecked Sendable {
+public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
+    private static let maxInFlightBuffers = 4
+
     private struct State {
         var enabled: Bool = true
         var tracker = AmbientSoundTracker()
         var latest: AmbientSoundSnapshot = .neutral
         var latestNoiseFloor: Double = 0.005
-        var lastResultAtMs: Double = 0
+        var lastResultAtMs: Double? = nil
+        var inFlightBuffers: Int = 0
+        var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? = nil
     }
 
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
     private let queue = DispatchQueue(label: "ee.personal.khuu.sound-analysis", qos: .utility)
     private var streamAnalyzer: SNAudioStreamAnalyzer?
     private var configuredFormat: AVAudioFormat?
     private var analysisFramePosition: AVAudioFramePosition = 0
 
-    public var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
+    public var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? {
+        get { lock.withLockUnchecked { $0.onAmbientNoisyChanged } }
+        set { lock.withLockUnchecked { $0.onAmbientNoisyChanged = newValue } }
+    }
 
     public override init() {
         super.init()
     }
 
+    deinit {
+        streamAnalyzer?.removeAllRequests()
+    }
+
+    private static func monotonicNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
     public func setEnabled(_ enabled: Bool) {
-        lock.withLock { state in
+        let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.enabled = enabled
             if !enabled {
+                let wasNoisy = state.latest.isAmbientNoisy
                 state.tracker.reset()
                 state.latest = .neutral
+                state.lastResultAtMs = nil
+                return wasNoisy ? state.onAmbientNoisyChanged : nil
             }
+            return nil
         }
+        notifyClear?(false)
     }
 
     public func updateNoiseFloor(_ floor: Double) {
-        lock.withLock { $0.latestNoiseFloor = floor }
+        guard floor.isFinite else { return }
+        lock.withLockUnchecked { $0.latestNoiseFloor = floor }
     }
 
-    public func currentSnapshot(nowMs: Double = Date().timeIntervalSince1970 * 1000) -> AmbientSoundSnapshot {
-        lock.withLock { state in
+    public func currentSnapshot(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> AmbientSoundSnapshot {
+        lock.withLockUnchecked { state in
             guard state.enabled else { return .neutral }
-            if state.lastResultAtMs > 0 && (nowMs - state.lastResultAtMs) > 1_500 {
+            if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > 1_500 {
                 return AmbientSoundSnapshot(
                     speechConfidence: 0,
                     rejectedNoiseConfidence: 0,
@@ -163,16 +218,20 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
     }
 
     public func configure(format: AVAudioFormat) {
+        let box = SendableAudioFormatBox(format: format)
         queue.async { [weak self] in
             guard let self else { return }
-            self.configuredFormat = format
+            self.streamAnalyzer?.removeAllRequests()
+            self.streamAnalyzer = nil
+            self.configuredFormat = box.format
             self.analysisFramePosition = 0
-            let analyzer = SNAudioStreamAnalyzer(format: format)
+            let analyzer = SNAudioStreamAnalyzer(format: box.format)
+            let proxy = WeakSoundAnalysisObserver(owner: self)
             do {
                 let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
                 request.windowDuration = CMTime(seconds: 0.75, preferredTimescale: 1_000)
                 request.overlapFactor = 0.5
-                try analyzer.add(request, withObserver: self)
+                try analyzer.add(request, withObserver: proxy)
                 self.streamAnalyzer = analyzer
             } catch {
                 self.streamAnalyzer = nil
@@ -181,11 +240,14 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
     }
 
     public func reset() {
-        lock.withLock { state in
+        let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
+            let wasNoisy = state.latest.isAmbientNoisy
             state.tracker.reset()
             state.latest = .neutral
-            state.lastResultAtMs = 0
+            state.lastResultAtMs = nil
+            return wasNoisy ? state.onAmbientNoisyChanged : nil
         }
+        notifyClear?(false)
         queue.async { [weak self] in
             self?.streamAnalyzer?.removeAllRequests()
             self?.streamAnalyzer = nil
@@ -196,29 +258,43 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
 
     /// Clones a mono PCM buffer off the audio thread and submits it asynchronously for classification.
     public func submitBuffer(_ buffer: AVAudioPCMBuffer) {
-        let enabled = lock.withLock { $0.enabled }
-        guard enabled, buffer.frameLength > 0, let channelPtr = buffer.floatChannelData?[0] else { return }
+        guard buffer.frameLength > 0, let channelPtr = buffer.floatChannelData?[0] else { return }
+        let accepted = lock.withLockUnchecked { state -> Bool in
+            guard state.enabled, state.inFlightBuffers < Self.maxInFlightBuffers else { return false }
+            state.inFlightBuffers += 1
+            return true
+        }
+        guard accepted else { return }
+
         let frameCount = buffer.frameLength
         let format = buffer.format
         guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
-              let dst = copy.floatChannelData?[0] else { return }
+              let dst = copy.floatChannelData?[0] else {
+            lock.withLockUnchecked { $0.inFlightBuffers = max(0, $0.inFlightBuffers - 1) }
+            return
+        }
         copy.frameLength = frameCount
         dst.update(from: channelPtr, count: Int(frameCount))
 
+        let box = SendablePCMBufferBox(buffer: copy)
         queue.async { [weak self] in
-            guard let self, let analyzer = self.streamAnalyzer else { return }
+            guard let self else { return }
+            defer {
+                self.lock.withLockUnchecked { $0.inFlightBuffers = max(0, $0.inFlightBuffers - 1) }
+            }
+            guard let analyzer = self.streamAnalyzer else { return }
             if let cfg = self.configuredFormat,
-               cfg.sampleRate != copy.format.sampleRate || cfg.channelCount != copy.format.channelCount {
+               cfg.sampleRate != box.buffer.format.sampleRate || cfg.channelCount != box.buffer.format.channelCount {
                 return
             }
-            analyzer.analyze(copy, atAudioFramePosition: self.analysisFramePosition)
+            analyzer.analyze(box.buffer, atAudioFramePosition: self.analysisFramePosition)
             self.analysisFramePosition += AVAudioFramePosition(frameCount)
         }
     }
 
-    // MARK: - SNResultsObserving
+    // MARK: - Internal Classification Callbacks
 
-    public func request(_ request: SNRequest, didProduce result: SNResult) {
+    fileprivate func handleClassificationResult(_ result: SNResult) {
         guard let classificationResult = result as? SNClassificationResult else { return }
 
         var maxSpeech: Double = 0
@@ -234,8 +310,9 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
 
         let finalSpeech = maxSpeech
         let finalNoise = maxNoise
-        let nowMs = Date().timeIntervalSince1970 * 1000
-        let (prevNoisy, nextSnapshot) = lock.withLock { state -> (Bool, AmbientSoundSnapshot) in
+        let nowMs = Self.monotonicNowMs()
+        let (changed, isNoisy, callback) = lock.withLockUnchecked { state -> (Bool, Bool, (@Sendable (Bool) -> Void)?) in
+            guard state.enabled else { return (false, false, nil) }
             let prev = state.latest.isAmbientNoisy
             let snap = state.tracker.ingest(
                 speechConfidence: finalSpeech,
@@ -245,15 +322,16 @@ public final class AmbientSoundAnalyzer: NSObject, SNResultsObserving, @unchecke
             )
             state.latest = snap
             state.lastResultAtMs = nowMs
-            return (prev, snap)
+            return (prev != snap.isAmbientNoisy, snap.isAmbientNoisy, state.onAmbientNoisyChanged)
         }
 
-        if prevNoisy != nextSnapshot.isAmbientNoisy {
-            onAmbientNoisyChanged?(nextSnapshot.isAmbientNoisy)
+        if changed {
+            callback?(isNoisy)
         }
     }
 
-    public func request(_ request: SNRequest, didFailWithError error: Error) {
+    fileprivate func handleClassificationFailure(_ error: Error) {
         // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator.
+        _ = error
     }
 }

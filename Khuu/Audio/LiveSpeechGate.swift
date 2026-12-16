@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var idleRmsMin: Double?
@@ -87,7 +88,7 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
 }
 
 /// Lossless pre-roll speech gate for hands-free Auto Live, matching `src/utils/liveSpeechGate.ts`.
-public final class LiveSpeechGate: @unchecked Sendable {
+public final class LiveSpeechGate: Sendable {
     public static let preRollMs: Double = 400
     public static let playbackPreRollMs: Double = 100
     public static let hangoverMs: Double = 1900
@@ -97,22 +98,26 @@ public final class LiveSpeechGate: @unchecked Sendable {
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
 
-    private struct PreRollEntry {
+    private struct PreRollEntry: Sendable {
         let pcmBase64: String
         let samples: Int
     }
 
+    private struct State: Sendable {
+        var config = LiveSpeechGateConfig()
+        var preRoll: [PreRollEntry] = []
+        var preRollSamples: Int = 0
+        var hangoverRemainingMs: Double = 0
+        var consecutiveSoftMs: Double = 0
+        var gateOpen: Bool = false
+        var hasSpeechInTurn: Bool = false
+        var lastFrameActiveSpeech: Bool = false
+        var lastGateOpenAtMs: Double = 0
+        var wasPlaybackActive: Bool = false
+    }
+
     private let maxPlaybackPreRollSamples16k = Int(round((16_000.0 * playbackPreRollMs) / 1000.0))
-    private var config = LiveSpeechGateConfig()
-    private var preRoll: [PreRollEntry] = []
-    private var preRollSamples: Int = 0
-    private var hangoverRemainingMs: Double = 0
-    private var consecutiveSoftMs: Double = 0
-    private var gateOpen: Bool = false
-    private var hasSpeechInTurn: Bool = false
-    private var lastFrameActiveSpeech: Bool = false
-    private var lastGateOpenAtMs: Double = 0
-    private var wasPlaybackActive: Bool = false
+    private let lock = OSAllocatedUnfairLock(initialState: State())
 
     public init(initialConfig: LiveSpeechGateConfig? = nil) {
         if let initialConfig {
@@ -130,45 +135,61 @@ public final class LiveSpeechGate: @unchecked Sendable {
             if let v = config.playbackHangoverMs, v.isFinite, v >= 0 { next.playbackHangoverMs = v }
             if let v = config.preRollMs, v.isFinite, v >= 0 { next.preRollMs = v }
         }
-        self.config = next
-        if next.preRollMs == 0 {
-            preRoll.removeAll()
-            preRollSamples = 0
+        let resolved = next
+        lock.withLock { state in
+            state.config = resolved
+            if resolved.preRollMs == 0 {
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+            }
         }
     }
 
     public func reset() {
-        preRoll.removeAll()
-        preRollSamples = 0
-        hangoverRemainingMs = 0
-        consecutiveSoftMs = 0
-        gateOpen = false
-        hasSpeechInTurn = false
-        lastFrameActiveSpeech = false
-        lastGateOpenAtMs = 0
-        wasPlaybackActive = false
+        lock.withLock { state in
+            state.preRoll.removeAll()
+            state.preRollSamples = 0
+            state.hangoverRemainingMs = 0
+            state.consecutiveSoftMs = 0
+            state.gateOpen = false
+            state.hasSpeechInTurn = false
+            state.lastFrameActiveSpeech = false
+            state.lastGateOpenAtMs = 0
+            state.wasPlaybackActive = false
+        }
     }
 
     public func onShielded() {
-        preRoll.removeAll()
-        preRollSamples = 0
-        hangoverRemainingMs = 0
-        consecutiveSoftMs = 0
-        gateOpen = false
-        lastFrameActiveSpeech = false
-        wasPlaybackActive = false
+        lock.withLock { state in
+            state.preRoll.removeAll()
+            state.preRollSamples = 0
+            state.hangoverRemainingMs = 0
+            state.consecutiveSoftMs = 0
+            state.gateOpen = false
+            state.lastFrameActiveSpeech = false
+            state.wasPlaybackActive = false
+        }
     }
 
     public func onTurnCompleted() {
-        hasSpeechInTurn = lastFrameActiveSpeech
+        lock.withLock { state in
+            state.hasSpeechInTurn = state.lastFrameActiveSpeech
+        }
     }
 
-    public var isGateOpen: Bool { gateOpen }
-    public var hasSentSpeechSinceTurnReset: Bool { hasSpeechInTurn }
+    public var isGateOpen: Bool {
+        lock.withLock { $0.gateOpen }
+    }
+
+    public var hasSentSpeechSinceTurnReset: Bool {
+        lock.withLock { $0.hasSpeechInTurn }
+    }
 
     public func hasRecentSpeechActivity(nowMs: Double = Date().timeIntervalSince1970 * 1000, windowMs: Double = 5000) -> Bool {
-        if hasSpeechInTurn || gateOpen { return true }
-        return lastGateOpenAtMs > 0 && (nowMs - lastGateOpenAtMs) <= windowMs
+        lock.withLock { state in
+            if state.hasSpeechInTurn || state.gateOpen { return true }
+            return state.lastGateOpenAtMs > 0 && (nowMs - state.lastGateOpenAtMs) <= windowMs
+        }
     }
 
     public static func coalescePcm16Base64Chunks(
@@ -193,18 +214,26 @@ public final class LiveSpeechGate: @unchecked Sendable {
             combined.append(part)
         }
 
-        if totalBytes <= maxSingleFrameBytes {
+        let alignedMax = max(2, maxSingleFrameBytes - (maxSingleFrameBytes % 2))
+        if totalBytes <= alignedMax {
             return [combined.base64EncodedString()]
         }
 
-        let splitBytes = (totalBytes / 4) * 2
-        if splitBytes < 2 || splitBytes >= totalBytes {
-            return [combined.base64EncodedString()]
+        var output: [String] = []
+        output.reserveCapacity((totalBytes + alignedMax - 1) / alignedMax)
+        var offset = 0
+        while offset < totalBytes {
+            let end = min(totalBytes, offset + alignedMax)
+            output.append(combined.subdata(in: offset..<end).base64EncodedString())
+            offset = end
         }
-        return [
-            combined.prefix(splitBytes).base64EncodedString(),
-            combined.suffix(totalBytes - splitBytes).base64EncodedString(),
-        ]
+        return output
+    }
+
+    private enum EvalAction {
+        case direct(SpeechGateFrameResult)
+        case coalescePreRoll([String])
+        case boundaryFade(sampleRate: Double, hasSpeechInTurn: Bool)
     }
 
     public func evaluateFrame(_ input: SpeechGateFrameInput) -> SpeechGateFrameResult {
@@ -219,143 +248,177 @@ public final class LiveSpeechGate: @unchecked Sendable {
             return nil
         }
 
-        let overrideIdleRmsMin = pickNonNeg(input.config?.idleRmsMin, config.idleRmsMin)
-        let overrideIdleFloorMult = pickPos(input.config?.idleFloorMult, config.idleFloorMult)
-        let overridePlaybackRmsMin = pickNonNeg(input.config?.playbackRmsMin, config.playbackRmsMin)
-        let effectiveHangoverMs = pickNonNeg(input.config?.hangoverMs, config.hangoverMs) ?? Self.hangoverMs
-        let effectivePlaybackHangoverMs =
-            pickNonNeg(input.config?.playbackHangoverMs, config.playbackHangoverMs) ?? Self.playbackHangoverMs
-        let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, config.preRollMs) ?? Self.preRollMs
+        let action: EvalAction = lock.withLock { state in
+            let overrideIdleRmsMin = pickNonNeg(input.config?.idleRmsMin, state.config.idleRmsMin)
+            let overrideIdleFloorMult = pickPos(input.config?.idleFloorMult, state.config.idleFloorMult)
+            let overridePlaybackRmsMin = pickNonNeg(input.config?.playbackRmsMin, state.config.playbackRmsMin)
+            let effectiveHangoverMs = pickNonNeg(input.config?.hangoverMs, state.config.hangoverMs) ?? Self.hangoverMs
+            let effectivePlaybackHangoverMs =
+                pickNonNeg(input.config?.playbackHangoverMs, state.config.playbackHangoverMs) ?? Self.playbackHangoverMs
+            let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, state.config.preRollMs) ?? Self.preRollMs
 
-        let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
-        let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
-        let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
-        let onsetStepMs = hasExplicitDuration ? (input.frameDurationMs ?? 20.0) : 20.0
-        let hangoverStepMs = hasExplicitDuration
-            ? (input.frameDurationMs ?? 20.0)
-            : (Double(safeSamples) / safeSampleRate) * 1000.0
+            let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
+            let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
+            let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
+            let onsetStepMs = hasExplicitDuration ? (input.frameDurationMs ?? 20.0) : 20.0
+            let hangoverStepMs = hasExplicitDuration
+                ? (input.frameDurationMs ?? 20.0)
+                : (Double(safeSamples) / safeSampleRate) * 1000.0
 
-        let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil) ? 0.0002 : 0.0015
-        let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : 0.004
+            let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil) ? 0.0002 : 0.0015
+            let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : 0.004
 
-        let playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.004 : 0.022)
-        let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn) ? 1.8 : 3.5
-        let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0015 : 0.0055)
-        let idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65)
+            let playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.004 : 0.022)
+            let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn) ? 1.8 : 3.5
+            let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0015 : 0.0055)
+            let idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65)
 
-        let activeThreshold = input.playbackActive
-            ? max(playbackRmsMin, safeFloor * playbackFloorMult)
-            : max(idleRmsMin, safeFloor * idleFloorMult)
+            let activeThreshold = input.playbackActive
+                ? max(playbackRmsMin, safeFloor * playbackFloorMult)
+                : max(idleRmsMin, safeFloor * idleFloorMult)
 
-        let preRollScale = safeSampleRate / 16_000.0
-        let maxIdlePreRollSamples = Int(round(((16_000.0 * effectivePreRollMs) / 1000.0) * preRollScale))
-        let maxPlaybackPreRollSamples = min(
-            maxIdlePreRollSamples,
-            Int(round(Double(maxPlaybackPreRollSamples16k) * preRollScale))
-        )
+            let preRollScale = safeSampleRate / 16_000.0
+            let maxIdlePreRollSamples = Int(round(((16_000.0 * effectivePreRollMs) / 1000.0) * preRollScale))
+            let maxPlaybackPreRollSamples = min(
+                maxIdlePreRollSamples,
+                Int(round(Double(maxPlaybackPreRollSamples16k) * preRollScale))
+            )
 
-        let wasOpenAtStart = gateOpen
+            let wasOpenAtStart = state.gateOpen
 
-        if input.playbackActive && !wasPlaybackActive {
-            consecutiveSoftMs = 0
-            while !preRoll.isEmpty && preRollSamples > maxPlaybackPreRollSamples {
-                let removed = preRoll.removeFirst()
-                preRollSamples = max(0, preRollSamples - removed.samples)
-            }
-            if gateOpen {
-                let isLoudBargeIn = !input.isRejectedNoise && input.frameRms >= activeThreshold
-                if isLoudBargeIn {
-                    hangoverRemainingMs = min(hangoverRemainingMs, effectivePlaybackHangoverMs)
-                } else {
-                    hangoverRemainingMs = 0
-                    gateOpen = false
+            if input.playbackActive && !state.wasPlaybackActive {
+                state.consecutiveSoftMs = 0
+                while !state.preRoll.isEmpty && state.preRollSamples > maxPlaybackPreRollSamples {
+                    let removed = state.preRoll.removeFirst()
+                    state.preRollSamples = max(0, state.preRollSamples - removed.samples)
+                }
+                if state.gateOpen {
+                    let isLoudBargeIn = !input.isRejectedNoise && input.frameRms >= activeThreshold
+                    if isLoudBargeIn {
+                        state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
+                    } else {
+                        state.hangoverRemainingMs = 0
+                        state.gateOpen = false
+                    }
                 }
             }
-        }
-        wasPlaybackActive = input.playbackActive
+            state.wasPlaybackActive = input.playbackActive
 
-        if input.isRejectedNoise {
-            consecutiveSoftMs = 0
-        } else if input.frameRms >= activeThreshold {
-            consecutiveSoftMs = min(500.0, consecutiveSoftMs + onsetStepMs)
-        } else {
-            consecutiveSoftMs = 0
-        }
+            if input.isRejectedNoise {
+                state.consecutiveSoftMs = 0
+            } else if input.frameRms >= activeThreshold {
+                state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
+            } else {
+                state.consecutiveSoftMs = 0
+            }
 
-        let activeSpeechDetected: Bool
-        if input.playbackActive {
-            activeSpeechDetected = gateOpen
-                ? (!input.isRejectedNoise && input.frameRms >= activeThreshold)
-                : (consecutiveSoftMs >= Self.playbackOnsetMs)
-        } else {
-            activeSpeechDetected = input.isProcessorSpeech || consecutiveSoftMs >= Self.softOnsetMs
-        }
+            let activeSpeechDetected: Bool
+            if input.playbackActive {
+                activeSpeechDetected = state.gateOpen
+                    ? (!input.isRejectedNoise && input.frameRms >= activeThreshold)
+                    : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
+            } else {
+                activeSpeechDetected = input.isProcessorSpeech || state.consecutiveSoftMs >= Self.softOnsetMs
+            }
 
-        if activeSpeechDetected {
-            let wasClosed = !gateOpen
-            gateOpen = true
-            hasSpeechInTurn = true
-            lastFrameActiveSpeech = true
-            lastGateOpenAtMs = input.nowMs
-            hangoverRemainingMs = input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
+            if activeSpeechDetected {
+                let wasClosed = !state.gateOpen
+                state.gateOpen = true
+                state.hasSpeechInTurn = true
+                state.lastFrameActiveSpeech = true
+                state.lastGateOpenAtMs = input.nowMs
+                state.hangoverRemainingMs = input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
 
-            if wasClosed && !preRoll.isEmpty {
-                var flushed = preRoll.map(\.pcmBase64)
-                preRoll.removeAll()
-                preRollSamples = 0
-                flushed.append(input.pcmBase64)
-                return SpeechGateFrameResult(
-                    framesToSend: input.coalescePreRoll ? Self.coalescePcm16Base64Chunks(flushed) : flushed,
-                    gateOpen: true,
-                    hasSpeechInTurn: true
+                if wasClosed && !state.preRoll.isEmpty {
+                    var flushed = state.preRoll.map(\.pcmBase64)
+                    state.preRoll.removeAll()
+                    state.preRollSamples = 0
+                    flushed.append(input.pcmBase64)
+                    if input.coalescePreRoll {
+                        return .coalescePreRoll(flushed)
+                    }
+                    return .direct(
+                        SpeechGateFrameResult(
+                            framesToSend: flushed,
+                            gateOpen: true,
+                            hasSpeechInTurn: true
+                        )
+                    )
+                }
+
+                return .direct(
+                    SpeechGateFrameResult(
+                        framesToSend: [input.pcmBase64],
+                        gateOpen: true,
+                        hasSpeechInTurn: true
+                    )
                 )
             }
 
-            return SpeechGateFrameResult(
-                framesToSend: [input.pcmBase64],
-                gateOpen: true,
-                hasSpeechInTurn: true
+            state.lastFrameActiveSpeech = false
+
+            if state.hangoverRemainingMs > 0 {
+                state.hangoverRemainingMs = max(0, state.hangoverRemainingMs - hangoverStepMs)
+                if state.hangoverRemainingMs > 0 {
+                    state.gateOpen = true
+                    state.lastGateOpenAtMs = input.nowMs
+                    return .direct(
+                        SpeechGateFrameResult(
+                            framesToSend: [input.pcmBase64],
+                            gateOpen: true,
+                            hasSpeechInTurn: state.hasSpeechInTurn
+                        )
+                    )
+                }
+            }
+
+            let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
+            state.gateOpen = false
+            let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
+
+            if preRollLimitSamples <= 0 {
+                state.preRoll.removeAll()
+                state.preRollSamples = 0
+            } else if !willApplyBoundaryFade {
+                state.preRoll.append(PreRollEntry(pcmBase64: input.pcmBase64, samples: safeSamples))
+                state.preRollSamples += safeSamples
+                while state.preRoll.count > 1 {
+                    let oldest = state.preRoll[0]
+                    if state.preRollSamples - oldest.samples < preRollLimitSamples {
+                        break
+                    }
+                    let removed = state.preRoll.removeFirst()
+                    state.preRollSamples -= removed.samples
+                }
+            }
+
+            if willApplyBoundaryFade {
+                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.hasSpeechInTurn)
+            }
+
+            return .direct(
+                SpeechGateFrameResult(
+                    framesToSend: [input.silenceBase64],
+                    gateOpen: false,
+                    hasSpeechInTurn: state.hasSpeechInTurn
+                )
             )
         }
 
-        lastFrameActiveSpeech = false
-
-        if hangoverRemainingMs > 0 {
-            hangoverRemainingMs = max(0, hangoverRemainingMs - hangoverStepMs)
-            if hangoverRemainingMs > 0 {
-                gateOpen = true
-                lastGateOpenAtMs = input.nowMs
-                return SpeechGateFrameResult(
-                    framesToSend: [input.pcmBase64],
-                    gateOpen: true,
-                    hasSpeechInTurn: hasSpeechInTurn
-                )
-            }
-        }
-
-        let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
-        gateOpen = false
-        if preRollLimitSamples <= 0 {
-            preRoll.removeAll()
-            preRollSamples = 0
-        } else {
-            preRoll.append(PreRollEntry(pcmBase64: input.pcmBase64, samples: safeSamples))
-            preRollSamples += safeSamples
-            while preRoll.count > 1 {
-                let oldest = preRoll[0]
-                if preRollSamples - oldest.samples < preRollLimitSamples {
-                    break
-                }
-                let removed = preRoll.removeFirst()
-                preRollSamples -= removed.samples
-            }
-        }
-
-        if wasOpenAtStart && input.applyBoundaryFade {
+        switch action {
+        case .direct(let result):
+            return result
+        case .coalescePreRoll(let flushed):
+            return SpeechGateFrameResult(
+                framesToSend: Self.coalescePcm16Base64Chunks(flushed),
+                gateOpen: true,
+                hasSpeechInTurn: true
+            )
+        case .boundaryFade(let sampleRate, let hasSpeechInTurn):
             let faded = PCMCodec.applyFadeOutBase64(
                 input.pcmBase64,
                 fadeMs: Self.boundaryFadeMs,
-                sampleRate: safeSampleRate
+                sampleRate: sampleRate
             )
             return SpeechGateFrameResult(
                 framesToSend: [faded],
@@ -363,11 +426,5 @@ public final class LiveSpeechGate: @unchecked Sendable {
                 hasSpeechInTurn: hasSpeechInTurn
             )
         }
-
-        return SpeechGateFrameResult(
-            framesToSend: [input.silenceBase64],
-            gateOpen: false,
-            hasSpeechInTurn: hasSpeechInTurn
-        )
     }
 }

@@ -49,6 +49,55 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
         self.totalOutputChannels = totalOutputChannels
     }
 
+    /// Reconciles per-port channel counts against `AVAudioSession.outputNumberOfChannels` when iOS
+    /// omits `AVAudioSessionPortDescription.channels` (commonly nil on built-in stereo speakers).
+    public static func reconcileOutputChannelCounts(
+        outputs: [(AVAudioSession.Port, Int?)],
+        totalOutputChannels: Int
+    ) -> [(AVAudioSession.Port, Int)] {
+        guard !outputs.isEmpty else { return [] }
+        let stereoCapablePorts: Set<AVAudioSession.Port> = [
+            .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .hdmi, .usbAudio,
+        ]
+
+        var resolved = outputs.map { port, reported -> (AVAudioSession.Port, Int, Bool) in
+            if let reported, reported > 0 {
+                return (port, reported, true)
+            }
+            return (port, 1, false)
+        }
+
+        let currentTotal = resolved.reduce(0) { $0 + $1.1 }
+        if totalOutputChannels > currentTotal {
+            var remaining = totalOutputChannels - currentTotal
+
+            // First pass: upgrade unknown stereo-capable ports up to 2 channels
+            for idx in resolved.indices where remaining > 0 {
+                if !resolved[idx].2 && stereoCapablePorts.contains(resolved[idx].0) && resolved[idx].1 < 2 {
+                    let add = min(remaining, 2 - resolved[idx].1)
+                    resolved[idx].1 += add
+                    remaining -= add
+                }
+            }
+
+            // Second pass: if a single output port exists with unknown channel count, assign any remainder
+            if remaining > 0 && resolved.count == 1 && !resolved[0].2 {
+                resolved[0].1 += remaining
+                remaining = 0
+            }
+
+            // Third pass: assign any remaining channels to unknown ports in order
+            if remaining > 0 {
+                for idx in resolved.indices where remaining > 0 && !resolved[idx].2 {
+                    resolved[idx].1 += 1
+                    remaining -= 1
+                }
+            }
+        }
+
+        return resolved.map { ($0.0, $0.1) }
+    }
+
     public static func compute(outputs: [(AVAudioSession.Port, Int)]) -> DualRouteChannelTopology {
         var speakerChannels: [Int] = []
         var earbudChannels: [Int] = []
@@ -156,7 +205,7 @@ public struct CarAudioAutoSwitchTransition: Sendable, Equatable {
         userOverrodeInCar: Bool
     ) -> CarAudioAutoSwitchTransition {
         guard autoSwitchEnabled else {
-            return CarAudioAutoSwitchTransition(targetProfile: nil, savedPreCarProfile: nil)
+            return CarAudioAutoSwitchTransition(targetProfile: nil, savedPreCarProfile: savedPreCarProfile)
         }
         if isCarConnected {
             guard !userOverrodeInCar else {
@@ -179,8 +228,20 @@ public struct CarAudioAutoSwitchTransition: Sendable, Equatable {
 @MainActor
 @Observable
 public final class AudioRouteController {
+    private struct RouteSignature: Equatable {
+        let inputPortName: String
+        let outputPortSummary: String
+        let sampleRateHz: Int
+        let isBluetooth: Bool
+        let isCarRoute: Bool
+        let isCarAvailable: Bool
+        let isNarrowband: Bool
+        let topology: DualRouteChannelTopology
+    }
+
     public private(set) var activeProfile: KhuuAudioProfile = .tabletopSpeakerphone
     public private(set) var effectiveProfile: KhuuAudioProfile = .tabletopSpeakerphone
+    public private(set) var activeCaptureIntent: AudioCaptureIntent = .tabletopFarField
     public private(set) var currentInputPortName: String = "Built-In Mic"
     public private(set) var currentOutputPortSummary: String = "Speaker"
     public private(set) var isBluetoothRoute: Bool = false
@@ -223,16 +284,29 @@ public final class AudioRouteController {
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
     private var isMicModeProbeActive = false
+    private var micModeProbeGeneration: UInt64 = 0
     private var stopMicModeProbeHandler: (@MainActor () -> Void)?
     private var micModeProbeCleanupTask: Task<Void, Never>?
     private var didResignActiveDuringMicModeProbe = false
     private var savedPreCarProfile: KhuuAudioProfile?
     private var userOverrodeInCarSession = false
     private var isApplyingAutoCarSwitch = false
+    private var lastSelfApplyUptime: TimeInterval = 0
+    private var lastSelfMuteSet: (muted: Bool, uptime: TimeInterval)? = nil
 
     public init() {
         refreshRouteSnapshot()
         installNotificationObservers()
+    }
+
+    /// True only for genuine 8 kHz narrowband HFP CVSD / car hands-free links.
+    /// 16 kHz Bluetooth HFP (AirPods mSBC wideband) is NOT narrowband and must stay at 16 kHz STT.
+    public static func isNarrowbandSampleRate(
+        _ sampleRateHz: Int,
+        isBluetoothRoute: Bool,
+        isCarAudioRoute: Bool
+    ) -> Bool {
+        (isBluetoothRoute || isCarAudioRoute) && sampleRateHz > 0 && sampleRateHz <= 8_000
     }
 
     /// Ensures the requested audio profile is active without redundantly reconfiguring
@@ -241,6 +315,7 @@ public final class AudioRouteController {
         if isSessionConfiguredForEffectiveProfile,
            activeProfile == profile,
            effectiveProfile == profile,
+           activeCaptureIntent == intent,
            !isMicModeProbeActive {
             return
         }
@@ -248,7 +323,6 @@ public final class AudioRouteController {
     }
 
     public func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
-        _ = intent
         stopMicrophoneModeProbe()
         if !isApplyingAutoCarSwitch {
             if isCarAudioAvailable && profile != .carAudio {
@@ -261,14 +335,16 @@ public final class AudioRouteController {
         }
         isSessionConfiguredForEffectiveProfile = false
         activeProfile = profile
+        activeCaptureIntent = intent
         fallbackNotice = nil
         lastError = nil
+        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
 
         let session = AVAudioSession.sharedInstance()
         do {
             switch profile {
             case .tabletopSpeakerphone:
-                try configureTabletopSpeakerphone(session: session)
+                try configureTabletopSpeakerphone(session: session, intent: intent)
                 effectiveProfile = .tabletopSpeakerphone
                 isDualRouteActive = false
 
@@ -281,6 +357,7 @@ public final class AudioRouteController {
                 try? session.setPreferredInput(nil)
                 try session.setPreferredSampleRate(48_000)
                 try session.setPreferredIOBufferDuration(0.010)
+                try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
                 try session.setActive(true, options: [])
                 effectiveProfile = .headsetEarbuds
                 isDualRouteActive = false
@@ -300,19 +377,20 @@ public final class AudioRouteController {
                         )
                         try session.setPreferredSampleRate(48_000)
                         try session.setPreferredIOBufferDuration(0.010)
+                        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
                         try session.setActive(true, options: [])
-                        try? configureBuiltInMicOmnidirectional(session: session)
+                        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
                         effectiveProfile = .dualRouteWhisper
                         isDualRouteActive = true
                     } catch {
                         fallbackNotice = "DualRoute unavailable; using Tabletop Speakerphone."
-                        try configureTabletopSpeakerphone(session: session)
+                        try configureTabletopSpeakerphone(session: session, intent: intent)
                         effectiveProfile = .tabletopSpeakerphone
                         isDualRouteActive = false
                     }
                 } else {
                     fallbackNotice = "Connect earbuds for DualRoute Whisper; using Speakerphone."
-                    try configureTabletopSpeakerphone(session: session)
+                    try configureTabletopSpeakerphone(session: session, intent: intent)
                     effectiveProfile = .tabletopSpeakerphone
                     isDualRouteActive = false
                 }
@@ -322,6 +400,7 @@ public final class AudioRouteController {
             lastError = "Audio session error: \(error.localizedDescription)"
         }
 
+        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
         refreshRouteSnapshot()
         onRouteDidChange?()
     }
@@ -334,6 +413,7 @@ public final class AudioRouteController {
 
     public func setHardwareInputMuted(_ muted: Bool) {
         if #available(iOS 17.0, *) {
+            lastSelfMuteSet = (muted, ProcessInfo.processInfo.systemUptime)
             try? AVAudioApplication.shared.setInputMuted(muted)
         }
     }
@@ -361,12 +441,17 @@ public final class AudioRouteController {
         isPreparingMicrophoneMode = true
         defer { isPreparingMicrophoneMode = false }
 
+        stopMicrophoneModeProbe()
+        micModeProbeGeneration &+= 1
+        let expectedGen = micModeProbeGeneration
+
         switch AVAudioApplication.shared.recordPermission {
         case .denied:
             fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
             return
         case .undetermined:
             let granted = await AVAudioApplication.requestRecordPermission()
+            guard micModeProbeGeneration == expectedGen else { return }
             guard granted else {
                 fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
                 return
@@ -378,33 +463,40 @@ public final class AudioRouteController {
         }
 
         do {
-            stopMicrophoneModeProbe()
-            ensureActive(profile: activeProfile)
+            guard micModeProbeGeneration == expectedGen else { return }
+            ensureActive(profile: activeProfile, intent: activeCaptureIntent)
             if let startProbe {
                 try await startProbe()
+                guard micModeProbeGeneration == expectedGen else {
+                    stopProbe?()
+                    return
+                }
                 isMicModeProbeActive = true
                 stopMicModeProbeHandler = stopProbe
                 didResignActiveDuringMicModeProbe = false
                 // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
                 micModeProbeCleanupTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(45))
-                    guard !Task.isCancelled else { return }
-                    self?.refreshRouteSnapshot()
-                    self?.stopMicrophoneModeProbe()
+                    guard let self, !Task.isCancelled, self.micModeProbeGeneration == expectedGen else { return }
+                    self.refreshRouteSnapshot()
+                    self.stopMicrophoneModeProbe()
                 }
                 // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
                 try? await Task.sleep(for: .milliseconds(150))
-                guard isMicModeProbeActive else { return }
+                guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else { return }
             }
             AVCaptureDevice.showSystemUserInterface(.microphoneModes)
         } catch {
-            stopMicrophoneModeProbe()
-            lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
+            if micModeProbeGeneration == expectedGen {
+                stopMicrophoneModeProbe()
+                lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
+            }
         }
     }
 
     /// Stops any temporary microphone-mode probe tap started from Settings.
     public func stopMicrophoneModeProbe() {
+        micModeProbeGeneration &+= 1
         micModeProbeCleanupTask?.cancel()
         micModeProbeCleanupTask = nil
         didResignActiveDuringMicModeProbe = false
@@ -418,7 +510,7 @@ public final class AudioRouteController {
         }
     }
 
-    private func configureTabletopSpeakerphone(session: AVAudioSession) throws {
+    private func configureTabletopSpeakerphone(session: AVAudioSession, intent: AudioCaptureIntent) throws {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
@@ -427,48 +519,74 @@ public final class AudioRouteController {
         try? session.setPreferredInput(nil)
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true, options: [])
-        try? configureBuiltInMicOmnidirectional(session: session)
+        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
     }
 
     /// Configures cabin-tuned CarPlay / Car Audio routing.
     /// Avoids `.mixWithOthers` so Khuu retains CarPlay Now Playing and steering-wheel controls,
-    /// and prefers the vehicle's `.carAudio` cabin microphone (hardware automotive AEC) when available.
+    /// and prefers the vehicle's `.carAudio` cabin microphone (hardware automotive AEC) after activation.
     private func configureCarAudio(session: AVAudioSession) throws {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
             options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
         )
+        try session.setPreferredSampleRate(48_000)
+        try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try session.setActive(true, options: [])
         if let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
             try? session.setPreferredInput(carInput)
         } else {
             try? session.setPreferredInput(nil)
         }
-        try session.setPreferredSampleRate(48_000)
-        try session.setPreferredIOBufferDuration(0.010)
-        try session.setActive(true, options: [])
     }
 
-    private func configureBuiltInMicOmnidirectional(session: AVAudioSession) throws {
+    private func configureBuiltInMicPolarPattern(session: AVAudioSession, intent: AudioCaptureIntent) throws {
         guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
               let dataSources = builtInMic.dataSources else { return }
-        for source in dataSources {
-            if let supported = source.supportedPolarPatterns, supported.contains(.omnidirectional) {
-                try source.setPreferredPolarPattern(.omnidirectional)
-                try builtInMic.setPreferredDataSource(source)
-                try session.setPreferredInput(builtInMic)
-                return
+
+        let desiredPatterns: [AVAudioSession.PolarPattern]
+        switch intent {
+        case .tabletopFarField:
+            desiredPatterns = [.omnidirectional]
+        case .handheldDirectional:
+            desiredPatterns = [.cardioid, .subcardioid, .omnidirectional]
+        }
+
+        for pattern in desiredPatterns {
+            for source in dataSources {
+                if let supported = source.supportedPolarPatterns, supported.contains(pattern) {
+                    try source.setPreferredPolarPattern(pattern)
+                    try builtInMic.setPreferredDataSource(source)
+                    try session.setPreferredInput(builtInMic)
+                    return
+                }
             }
         }
     }
 
     private func hasEligibleSecondaryDevice(session: AVAudioSession) -> Bool {
         let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE]
-        let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothLE]
+        let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
         let hasInput = session.availableInputs?.contains(where: { inputPorts.contains($0.portType) }) ?? false
         let hasOutput = session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
         return hasInput || hasOutput
+    }
+
+    private func currentRouteSignature() -> RouteSignature {
+        RouteSignature(
+            inputPortName: currentInputPortName,
+            outputPortSummary: currentOutputPortSummary,
+            sampleRateHz: actualInputSampleRateHz,
+            isBluetooth: isBluetoothRoute,
+            isCarRoute: isCarAudioRoute,
+            isCarAvailable: isCarAudioAvailable,
+            isNarrowband: isNarrowbandHardware,
+            topology: dualRouteTopology
+        )
     }
 
     public func refreshRouteSnapshot() {
@@ -495,16 +613,23 @@ public final class AudioRouteController {
             userOverrodeInCarSession = false
         }
 
-        let outputPairs: [(AVAudioSession.Port, Int)] = outputs.map { desc in
-            let count = max(1, desc.channels?.count ?? 1)
-            return (desc.portType, count)
+        let rawOutputPairs: [(AVAudioSession.Port, Int?)] = outputs.map { desc in
+            let count = desc.channels?.count
+            return (desc.portType, (count ?? 0) > 0 ? count : nil)
         }
-        dualRouteTopology = DualRouteChannelTopology.compute(outputs: outputPairs)
+        let reconciledOutputs = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: rawOutputPairs,
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+        dualRouteTopology = DualRouteChannelTopology.compute(outputs: reconciledOutputs)
 
         let rate = Int(round(session.sampleRate))
         actualInputSampleRateHz = rate > 0 ? rate : 48_000
-        isNarrowbandHardware = (isBluetoothRoute && actualInputSampleRateHz <= 16_000)
-            || (isCarAudioRoute && actualInputSampleRateHz <= 8_000)
+        isNarrowbandHardware = Self.isNarrowbandSampleRate(
+            actualInputSampleRateHz,
+            isBluetoothRoute: isBluetoothRoute,
+            isCarAudioRoute: isCarAudioRoute
+        )
         activeMicrophoneMode = AVCaptureDevice.activeMicrophoneMode
         preferredMicrophoneMode = AVCaptureDevice.preferredMicrophoneMode
 
@@ -514,8 +639,10 @@ public final class AudioRouteController {
     }
 
     /// Evaluates whether CarPlay / `.carAudio` connected or disconnected and auto-switches profile when enabled.
-    public func syncAutoCarAudioProfileIfNeeded() {
-        guard !isApplyingAutoCarSwitch else { return }
+    /// Returns `true` if `apply(profile:)` was invoked as a result of an auto-switch.
+    @discardableResult
+    public func syncAutoCarAudioProfileIfNeeded() -> Bool {
+        guard !isApplyingAutoCarSwitch else { return false }
         let transition = CarAudioAutoSwitchTransition.resolve(
             activeProfile: activeProfile,
             savedPreCarProfile: savedPreCarProfile,
@@ -528,30 +655,44 @@ public final class AudioRouteController {
             if !isCarAudioAvailable {
                 isAutoCarProfileActive = false
             }
-            return
+            return false
         }
         let switchedToCar = target == .carAudio
         let portLabel = carPortName
         isApplyingAutoCarSwitch = true
         isAutoCarProfileActive = switchedToCar
-        apply(profile: target)
+        apply(profile: target, intent: activeCaptureIntent)
         isApplyingAutoCarSwitch = false
         onAutoCarProfileChanged?(switchedToCar, portLabel)
+        return true
     }
 
     private func installNotificationObservers() {
         let center = NotificationCenter.default
 
         tokenBag.add(
-            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.refreshRouteSnapshot()
-                    self.syncAutoCarAudioProfileIfNeeded()
-                    self.onRouteDidChange?()
+                    self?.handleRouteChangeNotification(reasonRaw: reasonRaw)
                 }
             }
         )
+
+        if #available(iOS 17.0, *) {
+            tokenBag.add(
+                center.addObserver(
+                    forName: AVAudioApplication.inputMuteStateChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] note in
+                    guard let muted = note.userInfo?[AVAudioApplication.muteStateKey] as? Bool else { return }
+                    Task { @MainActor [weak self] in
+                        self?.handleHardwareMuteNotification(muted)
+                    }
+                }
+            )
+        }
 
         tokenBag.add(
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -567,7 +708,8 @@ public final class AudioRouteController {
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.apply(profile: self.activeProfile)
+                    self.isSessionConfiguredForEffectiveProfile = false
+                    self.apply(profile: self.activeProfile, intent: self.activeCaptureIntent)
                     self.onMediaServicesReset?()
                 }
             }
@@ -596,6 +738,48 @@ public final class AudioRouteController {
         )
     }
 
+    private func handleRouteChangeNotification(reasonRaw: UInt?) {
+        let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+        let prevSig = currentRouteSignature()
+        refreshRouteSnapshot()
+        let nextSig = currentRouteSignature()
+
+        // Suppress duplicate self-triggered bursts right after apply() when hardware route did not change
+        if let reason, (reason == .categoryChange || reason == .override) {
+            let elapsed = ProcessInfo.processInfo.systemUptime - lastSelfApplyUptime
+            if elapsed < 0.35 && prevSig == nextSig {
+                return
+            }
+        }
+
+        // Re-evaluate DualRoute Whisper when secondary earbuds connect or disconnect
+        if activeProfile == .dualRouteWhisper,
+           let reason,
+           (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) {
+            let eligible = hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
+            if eligible != isDualRouteActive {
+                apply(profile: .dualRouteWhisper, intent: activeCaptureIntent)
+                return
+            }
+        }
+
+        let didAutoSwitch = syncAutoCarAudioProfileIfNeeded()
+        if !didAutoSwitch {
+            onRouteDidChange?()
+        }
+    }
+
+    private func handleHardwareMuteNotification(_ muted: Bool) {
+        if let last = lastSelfMuteSet,
+           last.muted == muted,
+           (ProcessInfo.processInfo.systemUptime - last.uptime) < 0.35 {
+            lastSelfMuteSet = nil
+            return
+        }
+        lastSelfMuteSet = nil
+        onHardwareMuteChanged?(muted)
+    }
+
     private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
         switch type {
@@ -606,7 +790,7 @@ public final class AudioRouteController {
             let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             let shouldResume = opts.contains(.shouldResume)
             if shouldResume {
-                apply(profile: activeProfile)
+                apply(profile: activeProfile, intent: activeCaptureIntent)
             }
             onInterruptionChanged?(false, shouldResume)
         @unknown default:
