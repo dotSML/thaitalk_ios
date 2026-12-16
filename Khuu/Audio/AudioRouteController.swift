@@ -1,4 +1,5 @@
 import AVFAudio
+import AVFoundation
 import Foundation
 import Observation
 import os
@@ -19,6 +20,70 @@ private final class RouteObserverTokenBag: @unchecked Sendable {
         for token in tokens {
             NotificationCenter.default.removeObserver(token)
         }
+    }
+}
+
+public enum AudioCaptureIntent: String, Sendable {
+    case tabletopFarField
+    case handheldDirectional
+}
+
+/// Hardware output channel layout used to split speaker and earbud buses under DualRoute.
+public struct DualRouteChannelTopology: Sendable, Equatable {
+    public let primarySpeakerChannels: [Int]
+    public let secondaryEarbudChannels: [Int]
+    public let totalOutputChannels: Int
+
+    public var supportsIndependentSplit: Bool {
+        !primarySpeakerChannels.isEmpty && !secondaryEarbudChannels.isEmpty
+    }
+
+    public init(
+        primarySpeakerChannels: [Int] = [],
+        secondaryEarbudChannels: [Int] = [],
+        totalOutputChannels: Int = 0
+    ) {
+        self.primarySpeakerChannels = primarySpeakerChannels
+        self.secondaryEarbudChannels = secondaryEarbudChannels
+        self.totalOutputChannels = totalOutputChannels
+    }
+
+    public static func compute(outputs: [(AVAudioSession.Port, Int)]) -> DualRouteChannelTopology {
+        var speakerChannels: [Int] = []
+        var earbudChannels: [Int] = []
+        var cursor = 0
+        let earbudPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
+        let speakerPorts: Set<AVAudioSession.Port> = [.builtInSpeaker, .builtInReceiver]
+
+        for (port, count) in outputs {
+            let safeCount = max(0, count)
+            guard safeCount > 0 else { continue }
+            let indices = Array(cursor..<(cursor + safeCount))
+            cursor += safeCount
+            if speakerPorts.contains(port) {
+                speakerChannels.append(contentsOf: indices)
+            } else if earbudPorts.contains(port) {
+                earbudChannels.append(contentsOf: indices)
+            }
+        }
+        return DualRouteChannelTopology(
+            primarySpeakerChannels: speakerChannels,
+            secondaryEarbudChannels: earbudChannels,
+            totalOutputChannels: cursor
+        )
+    }
+
+    /// Maps stereo engine bus channels (0 = speaker lane, 1 = earbud lane) onto physical output channels.
+    public static func buildSplitChannelMap(for topology: DualRouteChannelTopology) -> [Int32] {
+        guard topology.supportsIndependentSplit, topology.totalOutputChannels > 0 else { return [] }
+        var map = Array(repeating: Int32(-1), count: topology.totalOutputChannels)
+        for ch in topology.primarySpeakerChannels where ch >= 0 && ch < map.count {
+            map[ch] = 0
+        }
+        for ch in topology.secondaryEarbudChannels where ch >= 0 && ch < map.count {
+            map[ch] = 1
+        }
+        return map
     }
 }
 
@@ -49,11 +114,25 @@ public final class AudioRouteController {
     public private(set) var currentOutputPortSummary: String = "Speaker"
     public private(set) var isBluetoothRoute: Bool = false
     public private(set) var isDualRouteActive: Bool = false
+    public private(set) var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
+    public private(set) var isNarrowbandHardware: Bool = false
+    public private(set) var actualInputSampleRateHz: Int = 48_000
+    public private(set) var activeMicrophoneMode: AVCaptureDevice.MicrophoneMode = .standard
     public private(set) var outputLatencyMs: Int = 120
     public private(set) var fallbackNotice: String?
     public private(set) var lastError: String?
 
+    public var microphoneModeLabel: String {
+        switch activeMicrophoneMode {
+        case .voiceIsolation: return "Voice Isolation"
+        case .wideSpectrum: return "Wide Spectrum"
+        case .standard: return "Standard"
+        @unknown default: return "Standard"
+        }
+    }
+
     public var onRouteDidChange: (@MainActor () -> Void)?
+    public var onHardwareMuteChanged: (@MainActor (_ muted: Bool) -> Void)?
     public var onInterruptionChanged: (@MainActor (_ began: Bool, _ shouldResume: Bool) -> Void)?
     public var onMediaServicesReset: (@MainActor () -> Void)?
 
@@ -64,7 +143,8 @@ public final class AudioRouteController {
         installNotificationObservers()
     }
 
-    public func apply(profile: KhuuAudioProfile) {
+    public func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+        _ = intent
         activeProfile = profile
         fallbackNotice = nil
         lastError = nil
@@ -129,6 +209,16 @@ public final class AudioRouteController {
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
+    public func setHardwareInputMuted(_ muted: Bool) {
+        if #available(iOS 17.0, *) {
+            try? AVAudioSession.sharedInstance().setInputMuted(muted)
+        }
+    }
+
+    public func presentSystemMicrophoneModes() {
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+
     private func configureTabletopSpeakerphone(session: AVAudioSession) throws {
         try session.setCategory(
             .playAndRecord,
@@ -174,6 +264,17 @@ public final class AudioRouteController {
         let btPorts: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
         isBluetoothRoute = inputs.contains(where: { btPorts.contains($0.portType) })
             || outputs.contains(where: { btPorts.contains($0.portType) })
+
+        let outputPairs: [(AVAudioSession.Port, Int)] = outputs.map { desc in
+            let count = max(1, desc.channels?.count ?? 1)
+            return (desc.portType, count)
+        }
+        dualRouteTopology = DualRouteChannelTopology.compute(outputs: outputPairs)
+
+        let rate = Int(round(session.sampleRate))
+        actualInputSampleRateHz = rate > 0 ? rate : 48_000
+        isNarrowbandHardware = isBluetoothRoute && actualInputSampleRateHz <= 16_000
+        activeMicrophoneMode = AVCaptureDevice.activeMicrophoneMode
 
         let reported = Int(round((session.ioBufferDuration + session.outputLatency) * 1000.0))
         let floorMs = isBluetoothRoute ? 260 : 120
