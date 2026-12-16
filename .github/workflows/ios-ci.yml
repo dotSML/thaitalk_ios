@@ -139,7 +139,9 @@ jobs:
           mkdir -p "${PAYLOAD_DIR}"
           cp -R "${ARCHIVE_PATH}/Products/Applications/Khuu.app" "${PAYLOAD_DIR}/"
           test -f "${PAYLOAD_DIR}/Khuu.app/Assets.car"
+          test -d "${PAYLOAD_DIR}/Khuu.app/PlugIns/KhuuWidgets.appex"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "${PAYLOAD_DIR}/Khuu.app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "${PAYLOAD_DIR}/Khuu.app/PlugIns/KhuuWidgets.appex/Info.plist"
           (cd "${RUNNER_TEMP}" && zip -qry "${GITHUB_WORKSPACE}/dist/Khuu.ipa" Payload)
           ls -lh dist/Khuu.ipa
           shasum -a 256 dist/Khuu.ipa

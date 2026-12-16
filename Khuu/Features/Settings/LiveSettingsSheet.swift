@@ -294,14 +294,25 @@ public struct LiveSettingsSheet: View {
                         .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 }
 
-                // iOS Native Features
-                Section("iOS Native Experience") {
+                // iOS Native & CarPlay Experience
+                Section {
                     Toggle("Haptic Voice Cues", isOn: $vm.settings.hapticsEnabled)
                         .onChange(of: vm.settings.hapticsEnabled) { _, _ in vm.persistSettings() }
-                    Toggle("Lock Screen & AirPods Controls", isOn: $vm.settings.nowPlayingEnabled)
+                    Toggle("CarPlay & Lock Screen Now Playing", isOn: $vm.settings.nowPlayingEnabled)
                         .onChange(of: vm.settings.nowPlayingEnabled) { _, _ in vm.persistSettings() }
+                    Toggle("CarPlay & Lock Screen Live Activity", isOn: $vm.settings.carPlayLiveActivityEnabled)
+                        .onChange(of: vm.settings.carPlayLiveActivityEnabled) { _, _ in vm.persistSettings() }
+                    Toggle("Auto-Switch to CarPlay Audio", isOn: $vm.settings.autoCarAudioProfile)
+                        .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
+                            vm.persistSettings()
+                            vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
+                        }
                     Toggle("Offline EN ↔ TH Fallback", isOn: $vm.settings.offlineFallbackEnabled)
                         .onChange(of: vm.settings.offlineFallbackEnabled) { _, _ in vm.persistSettings() }
+                } header: {
+                    Text("iOS & CarPlay Experience")
+                } footer: {
+                    Text("In CarPlay, Khuu mirrors live translations onto the Dashboard Live Activity and Now Playing card. Steering wheel & Now Playing buttons: Play/Pause = Mute, Prev = Replay, Next = Commit/Interrupt, ★ = Tone.")
                 }
 
                 // Developer Diagnostics

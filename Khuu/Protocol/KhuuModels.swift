@@ -564,6 +564,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var hapticsEnabled: Bool = true
     public var nowPlayingEnabled: Bool = true
     public var offlineFallbackEnabled: Bool = true
+    public var autoCarAudioProfile: Bool = true
+    public var carPlayLiveActivityEnabled: Bool = true
 
     public init() {}
 
@@ -590,6 +592,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case hapticsEnabled
         case nowPlayingEnabled
         case offlineFallbackEnabled
+        case autoCarAudioProfile
+        case carPlayLiveActivityEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -621,6 +625,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
         nowPlayingEnabled = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingEnabled) ?? true
         offlineFallbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .offlineFallbackEnabled) ?? true
+        autoCarAudioProfile = try c.decodeIfPresent(Bool.self, forKey: .autoCarAudioProfile) ?? true
+        carPlayLiveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .carPlayLiveActivityEnabled) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -647,6 +653,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(hapticsEnabled, forKey: .hapticsEnabled)
         try c.encode(nowPlayingEnabled, forKey: .nowPlayingEnabled)
         try c.encode(offlineFallbackEnabled, forKey: .offlineFallbackEnabled)
+        try c.encode(autoCarAudioProfile, forKey: .autoCarAudioProfile)
+        try c.encode(carPlayLiveActivityEnabled, forKey: .carPlayLiveActivityEnabled)
     }
 
     public func engineSummary() -> String {

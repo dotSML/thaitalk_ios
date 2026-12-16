@@ -88,6 +88,7 @@ public final class ConversationViewModel {
     private let persistence: LocalPersistence
     private let haptics: HapticsController?
     private let nowPlaying: NowPlayingSessionController?
+    private let liveActivity: LiveActivityController?
     private let networkMonitor: NetworkMonitor?
     private let offlineService: OfflineTranslationService?
     private let toastCenter: ToastCenter?
@@ -114,6 +115,7 @@ public final class ConversationViewModel {
         keychain: KeychainStore,
         haptics: HapticsController? = nil,
         nowPlaying: NowPlayingSessionController? = nil,
+        liveActivity: LiveActivityController? = nil,
         networkMonitor: NetworkMonitor? = nil,
         offlineService: OfflineTranslationService? = nil,
         toastCenter: ToastCenter? = nil
@@ -126,6 +128,7 @@ public final class ConversationViewModel {
         self.keychain = keychain
         self.haptics = haptics
         self.nowPlaying = nowPlaying
+        self.liveActivity = liveActivity
         self.networkMonitor = networkMonitor
         self.offlineService = offlineService
         self.toastCenter = toastCenter
@@ -142,10 +145,13 @@ public final class ConversationViewModel {
             audioRoute.apply(profile: savedProfile)
         }
 
+        audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
         haptics?.isEnabled = settings.hapticsEnabled
         nowPlaying?.isEnabled = settings.nowPlayingEnabled
+        liveActivity?.isEnabled = settings.carPlayLiveActivityEnabled
 
         wireCallbacks()
+        audioRoute.syncAutoCarAudioProfileIfNeeded()
     }
 
     public var partnerLangCode: LanguageCode {
@@ -197,10 +203,15 @@ public final class ConversationViewModel {
 
     public func persistSettings() {
         persistence.saveSettings(settings)
+        audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
         haptics?.isEnabled = settings.hapticsEnabled
         nowPlaying?.isEnabled = settings.nowPlayingEnabled
+        liveActivity?.isEnabled = settings.carPlayLiveActivityEnabled
         if !settings.nowPlayingEnabled {
             nowPlaying?.deactivate()
+        }
+        if !settings.carPlayLiveActivityEnabled {
+            liveActivity?.end()
         }
         syncAudioConfig()
         if isAutoLiveActive {
@@ -215,6 +226,7 @@ public final class ConversationViewModel {
                     pausePacing: settings.pausePacing
                 )
             )
+            syncCarPlaySurfaces(immediate: true)
         }
     }
 
@@ -309,6 +321,9 @@ public final class ConversationViewModel {
         turnBuffer.clear()
         activeTurns = []
         persistence.saveTurns([])
+        if isAutoLiveActive {
+            syncCarPlaySurfaces(immediate: true)
+        }
     }
 
     public func dismissError() {
@@ -363,7 +378,7 @@ public final class ConversationViewModel {
         } else {
             liveState = .listening
         }
-        updateNowPlayingFromState()
+        syncCarPlaySurfaces(immediate: true)
     }
 
     public func handleNetworkBecameOnline() {
@@ -372,9 +387,9 @@ public final class ConversationViewModel {
         }
     }
 
-    public func replayLastIncomingTurn() {
+    public func replayLastIncomingTurn(slow: Bool = false) {
         guard let last = turns.last else { return }
-        Task { await replayTurn(last, slow: false) }
+        Task { await replayTurn(last, slow: slow) }
     }
 
     public func startAutoLive() async {
@@ -404,7 +419,7 @@ public final class ConversationViewModel {
         audioEngine.startCapture(clearManualBuffer: true)
         setIdleTimerDisabled(true)
         startStalePruneLoop()
-        activateNowPlaying()
+        activateCarPlaySurfaces()
     }
 
     /// Starts a turn-by-turn manual turn synchronously when mic permission is already granted,
@@ -545,7 +560,7 @@ public final class ConversationViewModel {
         if isAutoLiveActive {
             ws.send(.cancelPlayback(turnId: nil))
             liveState = isMicMuted ? .muted : .listening
-            updateNowPlayingFromState()
+            syncCarPlaySurfaces(immediate: true)
         }
     }
 
@@ -571,6 +586,7 @@ public final class ConversationViewModel {
         }
         audioRoute.setHardwareInputMuted(false)
         nowPlaying?.deactivate()
+        liveActivity?.end()
         turnBuffer.clear()
         activeTurns = []
         liveMode = nil
@@ -827,6 +843,9 @@ public final class ConversationViewModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isPlayingLiveAudio = event.isPlaying
+                if self.isAutoLiveActive {
+                    self.syncCarPlaySurfaces(immediate: true)
+                }
                 if self.isAutoLiveActive || self.liveMode == "manual" {
                     let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
                     if shouldNotifyServer {
@@ -894,7 +913,7 @@ public final class ConversationViewModel {
                 self.liveState = .reconnecting
                 self.diagnostics.reconnectAttempts = attempt
                 self.haptics?.play(.connectionWarning)
-                self.updateNowPlayingFromState()
+                self.syncCarPlaySurfaces(immediate: true)
             }
         }
         ws.onDisconnected = { [weak self] reason in
@@ -906,7 +925,25 @@ public final class ConversationViewModel {
         bindAudioEngineCallbacks()
 
         audioRoute.onRouteDidChange = { [weak self] in
-            self?.syncAudioConfig()
+            guard let self else { return }
+            self.syncAudioConfig()
+            if self.isAutoLiveActive {
+                self.syncCarPlaySurfaces(immediate: true)
+            }
+        }
+        audioRoute.onAutoCarProfileChanged = { [weak self] connected, portName in
+            guard let self else { return }
+            let msg: String
+            if connected {
+                let label = (portName?.isEmpty == false) ? (portName ?? "CarPlay") : "CarPlay"
+                msg = "\(label) connected — switched to Car Audio profile."
+            } else {
+                msg = "CarPlay disconnected — restored \(self.audioRoute.activeProfile.displayName)."
+            }
+            self.toastCenter?.show(.init(id: "car-audio-route", message: msg, tone: .info, placement: .top))
+            if self.isAutoLiveActive {
+                self.syncCarPlaySurfaces(immediate: true)
+            }
         }
         audioRoute.onHardwareMuteChanged = { [weak self] muted in
             self?.setMicMuted(muted)
@@ -925,6 +962,9 @@ public final class ConversationViewModel {
         nowPlaying?.onToggleMute = { [weak self] in
             self?.toggleMute()
         }
+        nowPlaying?.onSetMuted = { [weak self] muted in
+            self?.setMicMuted(muted)
+        }
         nowPlaying?.onInterruptOrCommit = { [weak self] in
             guard let self else { return }
             if self.isPlayingLiveAudio {
@@ -934,7 +974,13 @@ public final class ConversationViewModel {
             }
         }
         nowPlaying?.onReplayLast = { [weak self] in
-            self?.replayLastIncomingTurn()
+            self?.replayLastIncomingTurn(slow: false)
+        }
+        nowPlaying?.onSlowReplayLast = { [weak self] in
+            self?.replayLastIncomingTurn(slow: true)
+        }
+        nowPlaying?.onCycleTone = { [weak self] in
+            self?.cycleTone()
         }
     }
 
@@ -991,6 +1037,7 @@ public final class ConversationViewModel {
             let buffered = handshakeBuffer.markReadyAndDrain()
             if liveMode == "auto" {
                 liveState = isMicMuted ? .muted : .listening
+                syncCarPlaySurfaces(immediate: true)
             } else if liveMode == "manual" {
                 ws.send(.activityStart)
                 for chunk in buffered {
@@ -1045,6 +1092,9 @@ public final class ConversationViewModel {
             }
             if let wpm { diagnostics.speakingRateWpm = wpm }
             activeTurns = turnBuffer.getActiveTurns()
+            if isAutoLiveActive {
+                syncCarPlaySurfaces(immediate: false)
+            }
 
         case .outputTranscript(let text, let turnId, let sourceLang, let targetLang):
             if liveMode == "manual" {
@@ -1061,6 +1111,9 @@ public final class ConversationViewModel {
             activeTurns = turnBuffer.getActiveTurns()
             if liveMode == "auto" && !isMicMuted {
                 liveState = .translating
+            }
+            if isAutoLiveActive {
+                syncCarPlaySurfaces(immediate: false)
             }
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
@@ -1127,7 +1180,6 @@ public final class ConversationViewModel {
                         storeTtsCache(key: normKey, data: wav)
                     }
                     haptics?.play(.translationReceived)
-                    updateNowPlayingFromState()
                 }
             }
 
@@ -1144,6 +1196,7 @@ public final class ConversationViewModel {
                 }
             } else if liveMode == "auto" {
                 liveState = isMicMuted ? .muted : .listening
+                syncCarPlaySurfaces(immediate: true)
             }
 
         case .bargeIn(let turnId, _, _):
@@ -1271,6 +1324,9 @@ public final class ConversationViewModel {
                   let idx = self.turns.firstIndex(where: { $0.id == turnId }) else { return }
             self.turns[idx].phonetic = phonetic
             self.persistence.saveTurns(self.turns)
+            if self.isAutoLiveActive {
+                self.syncCarPlaySurfaces(immediate: true)
+            }
         }
     }
 
@@ -1442,26 +1498,30 @@ public final class ConversationViewModel {
         }
     }
 
-    private func activateNowPlaying() {
-        let title = settings.gatheringMode ? "Khuu · Gathering Live" : "Khuu · Face-to-Face Live"
-        let sub = turns.last?.translatedText ?? "Listening…"
-        nowPlaying?.activate(title: title, subtitle: sub, isMuted: isMicMuted)
+    public func currentCarPlaySnapshot() -> CarPlaySurfaceSnapshot {
+        CarPlaySurfaceSnapshot.build(
+            liveState: liveState,
+            isMicMuted: isMicMuted,
+            isPlayingLiveAudio: isPlayingLiveAudio,
+            settings: settings,
+            activeTurns: activeTurns,
+            turns: turns,
+            isCarAudio: audioRoute.isCarAudioRoute || audioRoute.effectiveProfile == .carAudio,
+            carPortName: audioRoute.carPortName
+        )
     }
 
-    private func updateNowPlayingFromState() {
+    private func activateCarPlaySurfaces() {
+        let snapshot = currentCarPlaySnapshot()
+        nowPlaying?.activate(snapshot: snapshot)
+        liveActivity?.start(snapshot: snapshot)
+    }
+
+    private func syncCarPlaySurfaces(immediate: Bool) {
         guard isAutoLiveActive else { return }
-        let title = settings.gatheringMode ? "Khuu · Gathering Live" : "Khuu · Face-to-Face Live"
-        let sub: String
-        if isMicMuted {
-            sub = "Microphone Paused"
-        } else if liveState == .reconnecting {
-            sub = "Reconnecting…"
-        } else if let latest = turns.last?.translatedText, !latest.isEmpty {
-            sub = latest
-        } else {
-            sub = "Listening…"
-        }
-        nowPlaying?.updateMetadata(title: title, subtitle: sub, isMuted: isMicMuted)
+        let snapshot = currentCarPlaySnapshot()
+        nowPlaying?.activate(snapshot: snapshot)
+        liveActivity?.update(snapshot: snapshot, immediate: immediate)
     }
 
     private func playReplayData(

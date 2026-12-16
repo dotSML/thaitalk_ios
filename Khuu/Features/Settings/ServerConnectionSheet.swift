@@ -91,6 +91,29 @@ public struct ServerConnectionSheet: View {
                         }
                     }
 
+                    if vm.audioRoute.activeProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
+                        LabeledContent("CarPlay Audio") {
+                            if vm.audioRoute.isCarAudioRoute {
+                                Text(vm.audioRoute.carPortName ?? "Connected")
+                                    .foregroundStyle(Tw.emerald600)
+                                    .fontWeight(.semibold)
+                            } else if vm.audioRoute.isCarAudioAvailable {
+                                Text("Detected")
+                                    .foregroundStyle(KhuuTheme.deepTeal)
+                                    .fontWeight(.semibold)
+                            } else {
+                                Text("Standby (uses Car / Bluetooth)")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    Toggle("Auto-Switch on CarPlay", isOn: $vm.settings.autoCarAudioProfile)
+                        .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
+                            vm.persistSettings()
+                            vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
+                        }
+
                     if vm.audioRoute.activeProfile == .dualRouteWhisper {
                         Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
                             ForEach(DualRouteOutputPolicy.allCases) { policy in

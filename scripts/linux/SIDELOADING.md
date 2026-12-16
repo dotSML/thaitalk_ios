@@ -23,15 +23,27 @@ bash scripts/linux/check_ios_host.sh
    bash scripts/linux/install_local_ipa.sh
    ```
    (Pass a specific release tag as the first argument if needed, e.g. `bash scripts/linux/install_local_ipa.sh v1.9.4-build.5`.)
-3. In **iloader**, sign in with your Apple Account (a free Apple Account works because `Khuu.entitlements` has zero paid-only entitlements), select your USB-connected device, and install `dist/Khuu.ipa`.
+3. In **iloader**, sign in with your Apple Account (a free Apple Account works because both `Khuu.entitlements` and `KhuuWidgets.entitlements` have zero paid-only entitlements or App Groups), select your USB-connected device, and install `dist/Khuu.ipa` with **App Extensions enabled** (uses 2 of your 10 weekly Free Apple ID App IDs: `ee.personal.khuu` + `ee.personal.khuu.widgets`).
 4. First time only on iPhone/iPad:
    - **Settings → General → VPN & Device Management** → Trust your Apple Account.
    - **Settings → Privacy & Security → Developer Mode** → ON (reboot if prompted).
+   - **Settings → Apps → Khuu → Live Activities** → ON (enables iOS 26 CarPlay Dashboard & Lock Screen Live Activity).
 5. On first launch in **Khuu → Server & Audio**, verify the server URL (`https://khuu.sml.ee`) and enter your `KHUU_API_TOKEN`, then tap **Save & Test Connection**.
+
+## 3. Using Khuu in CarPlay (Zero Paid Entitlements)
+
+- **CarPlay Dashboard Live Activity (iOS 26+):** When you start Live mode in Khuu, a glanceable high-contrast bilingual translation card automatically mirrors onto the CarPlay Dashboard beside Maps. Ensure **Settings → General → CarPlay → [Your Car] → Live Activities** is ON (and keep App Extensions enabled when signing in `iloader` / SideStore).
+- **CarPlay Now Playing Card & Steering-Wheel Controls:** Open CarPlay's built-in **Now Playing** screen to view a full carified Khuu card (translation, Thai phonetics, original phrase, live status & tone) and control Khuu from the dash or steering wheel:
+  - **Play / Pause** → Mute / Resume mic
+  - **Previous (`⏮`)** → Replay last translation
+  - **Next (`⏭`)** → Interrupt playback or commit turn now
+  - **Star / Like (`★`)** → Cycle Tone (`Couple` / `Casual` / `Polite`)
+  - **Bookmark** → Slow Replay last translation
+- **Automatic CarPlay Audio Routing:** When CarPlay connects, Khuu automatically switches to the **CarPlay / Car Audio** profile (preferring the vehicle's cabin mic with automotive AEC and tuning echo-shield tail latency for car speakers) and restores your previous profile when disconnected. You can toggle this in **Server & Audio** or **Live Settings**.
 
 Every push to `main` touching `ios/**` or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26 Simulator, builds an unsigned `Khuu.ipa`, and uploads it to GitHub Releases. Re-run `bash scripts/linux/install_local_ipa.sh` and install `dist/Khuu.ipa` in **iloader** whenever you want to update or refresh over USB.
 
-## 3. Optional Wireless SideStore Alternative
+## 4. Optional Wireless SideStore Alternative
 
 If you prefer wireless 7-day refreshes later:
 

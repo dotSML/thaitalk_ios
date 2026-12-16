@@ -124,6 +124,8 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertTrue(settings.hapticsEnabled)
         XCTAssertTrue(settings.nowPlayingEnabled)
         XCTAssertTrue(settings.offlineFallbackEnabled)
+        XCTAssertTrue(settings.autoCarAudioProfile)
+        XCTAssertTrue(settings.carPlayLiveActivityEnabled)
 
         let legacyDevJson = Data("""
         {"echoCancellation":false,"highPassCutoffHz":80}

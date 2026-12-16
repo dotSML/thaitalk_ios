@@ -35,6 +35,10 @@ targets:
         excludes:
           - App/Info.plist
           - App/Khuu.entitlements
+    dependencies:
+      - target: KhuuWidgets
+        embed: true
+        codeSign: false
     settings:
       base:
         PRODUCT_NAME: Khuu
@@ -46,6 +50,30 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Khuu/App/Khuu.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_EMIT_LOC_STRINGS: YES
+        ENABLE_PREVIEWS: YES
+
+  KhuuWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "26.2"
+    sources:
+      - path: KhuuWidgets
+        excludes:
+          - Info.plist
+          - KhuuWidgets.entitlements
+      - path: Khuu/Shared/KhuuLiveActivityAttributes.swift
+    settings:
+      base:
+        PRODUCT_NAME: KhuuWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: ee.personal.khuu.widgets
+        MARKETING_VERSION: "1.9.4"
+        CURRENT_PROJECT_VERSION: "1"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: KhuuWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: KhuuWidgets/KhuuWidgets.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
         SWIFT_EMIT_LOC_STRINGS: YES
         ENABLE_PREVIEWS: YES
 

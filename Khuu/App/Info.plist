@@ -54,6 +54,10 @@
 	<string>Khuu captures live speech in English, Estonian, and Thai for real-time translation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Khuu uses on-device speech recognition for offline English and Thai fallback translation.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
+	<true/>
 	<key>UIAppFonts</key>
 	<array>
 		<string>NotoSansThai-Regular.ttf</string>

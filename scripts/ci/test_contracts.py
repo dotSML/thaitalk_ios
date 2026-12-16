@@ -53,6 +53,26 @@ class CheckContractsTests(unittest.TestCase):
             errors = validate_repo(copy_root)
             self.assertTrue(any("Khuu.entitlements" in err for err in errors))
 
+    def test_detects_non_empty_widget_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            for rel in ("contracts", "ios", "server", "server.ts"):
+                src = REPO_ROOT / rel
+                dst = copy_root / rel
+                if src.is_dir():
+                    shutil.copytree(src, dst)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            ent_file = copy_root / "ios" / "KhuuWidgets" / "KhuuWidgets.entitlements"
+            ent_file.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.test</string></array></dict></plist>\n',
+                encoding="utf-8",
+            )
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("KhuuWidgets.entitlements" in err for err in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

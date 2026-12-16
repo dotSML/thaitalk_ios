@@ -186,6 +186,29 @@ def validate_repo(repo_root: Path) -> list[str]:
         bg_modes = info.get("UIBackgroundModes", [])
         if "audio" not in bg_modes:
             errors.append("Info.plist UIBackgroundModes must include 'audio'")
+        if info.get("NSSupportsLiveActivities") is not True:
+            errors.append("Info.plist must set NSSupportsLiveActivities=true for CarPlay Live Activities")
+        if info.get("NSSupportsLiveActivitiesFrequentUpdates") is not True:
+            errors.append("Info.plist must set NSSupportsLiveActivitiesFrequentUpdates=true for real-time updates")
+
+    widget_ent_path = repo_root / "ios" / "KhuuWidgets" / "KhuuWidgets.entitlements"
+    if not widget_ent_path.is_file():
+        errors.append(f"Missing widget entitlements file: {widget_ent_path}")
+    else:
+        w_ent = plistlib.loads(widget_ent_path.read_bytes())
+        if not isinstance(w_ent, dict) or len(w_ent) != 0:
+            errors.append("KhuuWidgets.entitlements must be an empty <dict/> for Free Apple ID / SideStore")
+
+    widget_info_path = repo_root / "ios" / "KhuuWidgets" / "Info.plist"
+    if not widget_info_path.is_file():
+        errors.append(f"Missing widget Info.plist: {widget_info_path}")
+    else:
+        w_info = plistlib.loads(widget_info_path.read_bytes())
+        ext_point = (w_info.get("NSExtension") or {}).get("NSExtensionPointIdentifier")
+        if ext_point != "com.apple.widgetkit-extension":
+            errors.append("KhuuWidgets/Info.plist NSExtensionPointIdentifier must be com.apple.widgetkit-extension")
+        if w_info.get("NSSupportsLiveActivities") is not True:
+            errors.append("KhuuWidgets/Info.plist must set NSSupportsLiveActivities=true")
 
     icon_path = (
         repo_root

@@ -1,0 +1,221 @@
+import ActivityKit
+import AppIntents
+import Foundation
+
+/// Compact live status enum shared between the Khuu main app and the CarPlay / Lock Screen Widget Extension.
+public enum KhuuActivityLiveStatus: String, Codable, Hashable, Sendable {
+    case connecting
+    case reconnecting
+    case listening
+    case speaking
+    case translating
+    case muted
+}
+
+/// ActivityKit attributes compiled into both `Khuu` and `KhuuWidgets` (zero App Groups, Free Apple ID safe).
+public struct KhuuLiveActivityAttributes: ActivityAttributes, Sendable {
+    public struct ContentState: Codable, Hashable, Sendable {
+        public var status: KhuuActivityLiveStatus
+        public var sourceLangRaw: String
+        public var targetLangRaw: String
+        public var partnerLangRaw: String
+        public var speakerName: String
+        public var originalText: String
+        public var translatedText: String
+        public var phoneticText: String
+        public var toneLabel: String
+        public var toneRaw: String
+        public var isGathering: Bool
+        public var isCarAudio: Bool
+        public var isVoiceOutputEnabled: Bool
+        public var isPlayingAudio: Bool
+        public var isStreamingPartial: Bool
+        public var turnSequence: Int
+
+        public init(
+            status: KhuuActivityLiveStatus,
+            sourceLangRaw: String,
+            targetLangRaw: String,
+            partnerLangRaw: String,
+            speakerName: String,
+            originalText: String,
+            translatedText: String,
+            phoneticText: String,
+            toneLabel: String,
+            toneRaw: String,
+            isGathering: Bool,
+            isCarAudio: Bool,
+            isVoiceOutputEnabled: Bool,
+            isPlayingAudio: Bool,
+            isStreamingPartial: Bool,
+            turnSequence: Int
+        ) {
+            self.status = status
+            self.sourceLangRaw = sourceLangRaw
+            self.targetLangRaw = targetLangRaw
+            self.partnerLangRaw = partnerLangRaw
+            self.speakerName = speakerName
+            self.originalText = originalText
+            self.translatedText = translatedText
+            self.phoneticText = phoneticText
+            self.toneLabel = toneLabel
+            self.toneRaw = toneRaw
+            self.isGathering = isGathering
+            self.isCarAudio = isCarAudio
+            self.isVoiceOutputEnabled = isVoiceOutputEnabled
+            self.isPlayingAudio = isPlayingAudio
+            self.isStreamingPartial = isStreamingPartial
+            self.turnSequence = turnSequence
+        }
+
+        public var isMuted: Bool {
+            status == .muted
+        }
+
+        public var hasTranslationContent: Bool {
+            !translatedText.isEmpty || !originalText.isEmpty
+        }
+
+        public var directionBadge: String {
+            if hasTranslationContent {
+                return "\(Self.shortLanguageLabel(sourceLangRaw)) → \(Self.shortLanguageLabel(targetLangRaw))"
+            }
+            return "\(Self.shortLanguageLabel(partnerLangRaw)) ↔ ไทย"
+        }
+
+        public var statusLabel: String {
+            switch status {
+            case .connecting: return "Connecting"
+            case .reconnecting: return "Reconnecting"
+            case .listening: return isPlayingAudio ? "Speaking" : "Listening"
+            case .speaking: return "Hearing"
+            case .translating: return isPlayingAudio ? "Speaking" : "Translating"
+            case .muted: return "Muted"
+            }
+        }
+
+        public var toneSystemImage: String {
+            switch toneRaw {
+            case "couple": return "heart.fill"
+            case "polite": return "checkmark.seal.fill"
+            default: return "bubble.left.fill"
+            }
+        }
+
+        public var primaryDisplayText: String {
+            if isMuted {
+                return translatedText.isEmpty ? "Microphone paused" : translatedText
+            }
+            if !translatedText.isEmpty {
+                return translatedText
+            }
+            if !originalText.isEmpty {
+                return originalText
+            }
+            switch status {
+            case .connecting:
+                return "Connecting Khuu Live…"
+            case .reconnecting:
+                return "Reconnecting…"
+            default:
+                return "Listening · Just speak"
+            }
+        }
+
+        public var secondaryDisplayText: String {
+            if !originalText.isEmpty && !translatedText.isEmpty {
+                if !speakerName.isEmpty {
+                    return "\(speakerName): \(originalText)"
+                }
+                return originalText
+            }
+            if isMuted {
+                return "Tap Play or Unmute to resume"
+            }
+            if !hasTranslationContent {
+                let partnerName = partnerLangRaw == "et" ? "Estonian" : "English"
+                return isCarAudio
+                    ? "CarPlay Audio · \(partnerName) ↔ Thai"
+                    : "\(partnerName) ↔ Thai · \(isVoiceOutputEnabled ? "Voice On" : "Text Only")"
+            }
+            return ""
+        }
+
+        public static func shortLanguageLabel(_ raw: String) -> String {
+            switch raw {
+            case "th": return "ไทย"
+            case "et": return "ET"
+            default: return "EN"
+            }
+        }
+    }
+
+    public var sessionId: String
+    public var startedAt: Date
+
+    public init(sessionId: String = UUID().uuidString, startedAt: Date = Date()) {
+        self.sessionId = sessionId
+        self.startedAt = startedAt
+    }
+}
+
+// MARK: - In-Process Action Bus & Live Activity Intents (Zero App Groups)
+
+public enum KhuuLiveActivityAction: String, Sendable, Equatable {
+    case toggleMute
+    case replayLast
+    case stopLive
+}
+
+/// Executes `LiveActivityIntent` actions directly inside the running Khuu main app process
+/// (kept alive during active sessions via `UIBackgroundModes: audio`) without requiring App Groups.
+@MainActor
+public final class KhuuLiveActivityActionBus {
+    public static let shared = KhuuLiveActivityActionBus()
+    public var onAction: ((KhuuLiveActivityAction) -> Void)?
+
+    private init() {}
+
+    public func dispatch(_ action: KhuuLiveActivityAction) {
+        onAction?(action)
+    }
+}
+
+public struct ToggleKhuuLiveMuteIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Toggle Khuu Mic Mute"
+    public static let description = IntentDescription("Mutes or unmutes the live Khuu interpreter microphone.")
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
+        return .result()
+    }
+}
+
+public struct ReplayKhuuLastTurnIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Replay Last Khuu Translation"
+    public static let description = IntentDescription("Replays the most recent translated phrase aloud.")
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
+        return .result()
+    }
+}
+
+public struct StopKhuuLiveSessionIntent: LiveActivityIntent {
+    public static let title: LocalizedStringResource = "Stop Khuu Live"
+    public static let description = IntentDescription("Ends the active Khuu live translation session.")
+
+    public init() {}
+
+    @MainActor
+    public func perform() async throws -> some IntentResult {
+        KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
+        return .result()
+    }
+}

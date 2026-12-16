@@ -19,6 +19,7 @@ public final class AppContainer {
     public let sharedAudioEngine: LiveAudioEngine
     public let haptics: HapticsController
     public let nowPlaying: NowPlayingSessionController
+    public let liveActivity: LiveActivityController
     public let networkMonitor: NetworkMonitor
     public let offlineService: OfflineTranslationService
     public let nearbyDiscovery: NearbyWalkieDiscovery
@@ -39,6 +40,7 @@ public final class AppContainer {
         let sharedAudioEngine = LiveAudioEngine()
         let haptics = HapticsController()
         let nowPlaying = NowPlayingSessionController()
+        let liveActivity = LiveActivityController()
         let networkMonitor = NetworkMonitor()
         let offlineService = OfflineTranslationService()
         let nearbyDiscovery = NearbyWalkieDiscovery()
@@ -54,6 +56,7 @@ public final class AppContainer {
         self.sharedAudioEngine = sharedAudioEngine
         self.haptics = haptics
         self.nowPlaying = nowPlaying
+        self.liveActivity = liveActivity
         self.networkMonitor = networkMonitor
         self.offlineService = offlineService
         self.nearbyDiscovery = nearbyDiscovery
@@ -68,6 +71,7 @@ public final class AppContainer {
             keychain: keychain,
             haptics: haptics,
             nowPlaying: nowPlaying,
+            liveActivity: liveActivity,
             networkMonitor: networkMonitor,
             offlineService: offlineService,
             toastCenter: toastCenter
@@ -91,6 +95,8 @@ public final class AppContainer {
     }
 
     public func onAppLaunch() async {
+        liveActivity.cleanupOrphanedActivities()
+        audioRoute.syncAutoCarAudioProfileIfNeeded()
         await offlineService.refreshPackStatus()
         await conversationVM.refreshCapabilities()
         if (conversationVM.authUnauthorized || (api.currentAPIToken().isEmpty && conversationVM.capabilities == nil)) && networkMonitor.isConnected {
@@ -118,6 +124,15 @@ public final class AppContainer {
     }
 
     public func handleDeepLink(_ url: URL) {
+        if url.scheme?.lowercased() == "khuu", url.host?.lowercased() == "live" {
+            if screenMode == .walkie {
+                returnToFaceToFace()
+            }
+            if conversationVM.settings.gatheringMode {
+                screenMode = .gathering
+            }
+            return
+        }
         if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
             openWalkieMode()
             Task { await walkieVM.joinRoom(code: code) }
@@ -157,6 +172,17 @@ public final class AppContainer {
         }
         AppIntentLaunchCoordinator.shared.onAction = { [weak self] action in
             self?.handleAppIntentAction(action)
+        }
+        KhuuLiveActivityActionBus.shared.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleMute:
+                self.conversationVM.toggleMute()
+            case .replayLast:
+                self.conversationVM.replayLastIncomingTurn()
+            case .stopLive:
+                self.conversationVM.stopLiveSession()
+            }
         }
     }
 
