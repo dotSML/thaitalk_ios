@@ -145,6 +145,7 @@ public final class WalkieViewModel {
             isRecordingVoice = false
             audioEngine.stopCapture()
         }
+        ws.sendPresence(.offline)
         ws.disconnect()
         if forgetSaved, let code = room?.roomCode {
             keychain.delete(for: .walkieMemberToken(roomCode: code))
@@ -158,9 +159,10 @@ public final class WalkieViewModel {
         activeMemberToken = nil
     }
 
-    public func sendTextMessage(_ text: String, speakerMemory: SpeakerMemory) async {
+    @discardableResult
+    public func sendTextMessage(_ text: String, speakerMemory: SpeakerMemory) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let room, let token = activeMemberToken else { return }
+        guard !trimmed.isEmpty, let room, let token = activeMemberToken else { return false }
 
         isSending = true
         errorMessage = nil
@@ -199,8 +201,10 @@ public final class WalkieViewModel {
                 inputMode: "text"
             )
             upsertMessage(created)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -294,8 +298,10 @@ public final class WalkieViewModel {
                 inputMode: "voice"
             )
             upsertMessage(created)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 

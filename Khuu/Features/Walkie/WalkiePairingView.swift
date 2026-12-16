@@ -247,10 +247,18 @@ public struct WalkiePairingView: View {
                 TextField("6-CHAR CODE", text: $roomCodeInput)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
+                    .keyboardType(.asciiCapable)
                     .font(.title3.monospaced().weight(.bold))
+                    .tracking(4)
                     .padding(.horizontal, 14)
                     .frame(height: 50)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .onChange(of: roomCodeInput) { _, newValue in
+                        let normalized = String(newValue.uppercased().filter { $0.isLetter || $0.isNumber }.prefix(6))
+                        if normalized != newValue {
+                            roomCodeInput = normalized
+                        }
+                    }
 
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -269,7 +277,7 @@ public struct WalkiePairingView: View {
                 .buttonStyle(.plain)
             }
 
-            let canJoin = roomCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).count >= 6 && !walkieVM.isLoading
+            let canJoin = roomCodeInput.count == 6 && !walkieVM.isLoading
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 Task { await walkieVM.joinRoom(code: roomCodeInput) }

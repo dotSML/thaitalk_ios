@@ -3,6 +3,7 @@ import SwiftUI
 /// Refined 3-zone center toolbar spine matching Khuu web's CenterControlSpine layout.
 public struct CenterControlSpineView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var hSizeClass
 
     public let tone: ToneRegister
     public let autoPlayAudio: Bool
@@ -195,11 +196,13 @@ public struct CenterControlSpineView: View {
                             Button(action: onSwapSides) {
                                 Label("Swap Sides", systemImage: "arrow.up.arrow.down")
                             }
-                            Button(action: onToggleLayout) {
-                                Label(
-                                    sideBySide ? "Across-the-Table (180°)" : "Side-by-Side Layout",
-                                    systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
-                                )
+                            if hSizeClass == .regular {
+                                Button(action: onToggleLayout) {
+                                    Label(
+                                        sideBySide ? "Across-the-Table (180°)" : "Side-by-Side Layout",
+                                        systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
+                                    )
+                                }
                             }
                         }
                         if hasTurns {

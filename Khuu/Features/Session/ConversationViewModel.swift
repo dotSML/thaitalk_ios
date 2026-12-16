@@ -56,6 +56,7 @@ public final class ConversationViewModel {
     public var settings: UserSettings
     public var speakerMemory: SpeakerMemory
     public var turns: [ConversationTurn]
+    public var viewingTurnIndexFromEnd: Int = 0
     public var devSettings: DevSettingsState
     public var panesSwapped: Bool
     public var sideBySide: Bool
@@ -254,6 +255,7 @@ public final class ConversationViewModel {
 
     public func clearConversation() {
         turns.removeAll()
+        viewingTurnIndexFromEnd = 0
         gatheringSpeakers.removeAll()
         turnBuffer.clear()
         activeTurns = []
@@ -312,6 +314,7 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        viewingTurnIndexFromEnd = 0
         errorMessage = nil
         runtimeEchoLeak = false
         isMicMuted = false
@@ -341,6 +344,7 @@ public final class ConversationViewModel {
         }
 
         stopLiveSession()
+        viewingTurnIndexFromEnd = 0
         errorMessage = nil
         audioEngine.flushLivePlayback()
         audioEngine.stopReplay()
@@ -972,6 +976,7 @@ public final class ConversationViewModel {
 
     private func appendTurn(_ turn: ConversationTurn) {
         turns.append(turn)
+        viewingTurnIndexFromEnd = 0
         if turns.count > 50 {
             turns.removeFirst(turns.count - 50)
         }

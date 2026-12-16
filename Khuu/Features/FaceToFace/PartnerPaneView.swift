@@ -11,6 +11,7 @@ public struct PartnerPaneView: View {
     public let speakerGender: SpeakerGender
     public let isBottomPane: Bool
     public let turns: [ConversationTurn]
+    @Binding public var selectedIndexFromEnd: Int
     public let livePreview: LiveTurnSnapshot?
     public let showPhonetics: Bool
     public let isAutoLiveActive: Bool
@@ -41,7 +42,6 @@ public struct PartnerPaneView: View {
     public let onSpeakAlternative: (String, LanguageCode) -> Void
     public let onCorrectTurn: (String, String) -> Void
 
-    @State private var selectedIndexFromEnd: Int = 0
     @State private var showComposer: Bool = false
     @State private var draftText: String = ""
     @State private var editingTurnId: String? = nil
@@ -59,6 +59,7 @@ public struct PartnerPaneView: View {
         speakerGender: SpeakerGender,
         isBottomPane: Bool,
         turns: [ConversationTurn],
+        selectedIndexFromEnd: Binding<Int>,
         livePreview: LiveTurnSnapshot?,
         showPhonetics: Bool,
         isAutoLiveActive: Bool,
@@ -95,6 +96,7 @@ public struct PartnerPaneView: View {
         self.speakerGender = speakerGender
         self.isBottomPane = isBottomPane
         self.turns = turns
+        self._selectedIndexFromEnd = selectedIndexFromEnd
         self.livePreview = livePreview
         self.showPhonetics = showPhonetics
         self.isAutoLiveActive = isAutoLiveActive

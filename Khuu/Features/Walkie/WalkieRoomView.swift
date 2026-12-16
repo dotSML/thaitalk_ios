@@ -182,8 +182,9 @@ public struct WalkieRoomView: View {
                 .padding(14)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: walkieVM.messages.count) { _, _ in
-                if let last = walkieVM.messages.last?.id {
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: walkieVM.messages.last?.id) { _, last in
+                if let last {
                     withAnimation { proxy.scrollTo(last, anchor: .bottom) }
                 }
             }
@@ -354,8 +355,12 @@ public struct WalkieRoomView: View {
     private func submitText() {
         let clean = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        draftText = ""
-        Task { await walkieVM.sendTextMessage(clean, speakerMemory: speakerMemory) }
+        Task {
+            let sent = await walkieVM.sendTextMessage(clean, speakerMemory: speakerMemory)
+            if sent {
+                draftText = ""
+            }
+        }
     }
 
     private func presenceColor(_ status: WalkieMemberStatus) -> Color {

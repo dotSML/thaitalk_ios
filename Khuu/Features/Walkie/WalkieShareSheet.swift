@@ -9,6 +9,8 @@ public struct WalkieShareSheet: View {
 
     @State private var roomNameDraft: String = ""
     @State private var copiedCode: Bool = false
+    @State private var showClearConfirm: Bool = false
+    @State private var showForgetConfirm: Bool = false
 
     public init(walkieVM: WalkieViewModel) {
         self.walkieVM = walkieVM
@@ -73,19 +75,44 @@ public struct WalkieShareSheet: View {
 
                     Section {
                         Button(role: .destructive) {
-                            Task {
-                                await walkieVM.clearMessages()
-                                dismiss()
-                            }
+                            showClearConfirm = true
                         } label: {
                             Label("Clear All Messages", systemImage: "trash")
                         }
+                        .confirmationDialog(
+                            "Clear all messages in this room?",
+                            isPresented: $showClearConfirm,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Clear All Messages", role: .destructive) {
+                                Task {
+                                    await walkieVM.clearMessages()
+                                    dismiss()
+                                }
+                            }
+                        }
 
-                        Button(role: .destructive) {
-                            walkieVM.leaveRoom(forgetSaved: true)
+                        Button {
+                            walkieVM.leaveRoom(forgetSaved: false)
                             dismiss()
                         } label: {
                             Label("Leave Room", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+
+                        Button(role: .destructive) {
+                            showForgetConfirm = true
+                        } label: {
+                            Label("Forget Saved Room", systemImage: "trash.slash")
+                        }
+                        .confirmationDialog(
+                            "Forget this room and delete its saved access token?",
+                            isPresented: $showForgetConfirm,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Forget Room", role: .destructive) {
+                                walkieVM.leaveRoom(forgetSaved: true)
+                                dismiss()
+                            }
                         }
                     }
                 }

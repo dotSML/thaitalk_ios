@@ -55,7 +55,7 @@ public struct FaceToFaceScreen: View {
                 } else {
                     VStack(spacing: 0) {
                         paneView(for: topLang, isBottomPane: false)
-                            .rotationEffect(vm.sideBySide ? .zero : .degrees(180))
+                            .rotationEffect(.degrees(180))
 
                         centerSpine
 
@@ -158,6 +158,7 @@ public struct FaceToFaceScreen: View {
             speakerGender: gender,
             isBottomPane: isBottomPane,
             turns: vm.turns,
+            selectedIndexFromEnd: $vm.viewingTurnIndexFromEnd,
             livePreview: preview,
             showPhonetics: vm.settings.showPhonetics,
             isAutoLiveActive: vm.isAutoLiveActive,
