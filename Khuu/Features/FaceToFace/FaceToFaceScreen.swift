@@ -41,43 +41,56 @@ public struct FaceToFaceScreen: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: .bottom) {
             GeometryReader { geo in
                 let useHorizontalSplit = vm.sideBySide && (geo.size.width > geo.size.height || hSizeClass == .regular)
 
                 if useHorizontalSplit {
                     HStack(spacing: 0) {
-                        paneView(for: topLang, isBottomPane: false, containerHeight: geo.size.height)
+                        paneView(for: topLang, isBottomPane: false, isHorizontalSplit: true, containerHeight: geo.size.height)
+                            .id(topLang)
                         centerSpine(isVertical: true)
-                        paneView(for: bottomLang, isBottomPane: true, containerHeight: geo.size.height)
+                        paneView(for: bottomLang, isBottomPane: true, isHorizontalSplit: true, containerHeight: geo.size.height)
+                            .id(bottomLang)
                     }
                 } else {
                     VStack(spacing: 0) {
-                        paneView(for: topLang, isBottomPane: false, containerHeight: geo.size.height)
+                        // Top pane background fills physical top bezel OUTSIDE 180° rotation so it never bleeds over the center spine.
+                        paneView(for: topLang, isBottomPane: false, isHorizontalSplit: false, containerHeight: geo.size.height)
+                            .id(topLang)
                             .rotationEffect(.degrees(180))
+                            .background {
+                                KhuuTheme.paneBackground(for: topLang, colorScheme)
+                                    .ignoresSafeArea(edges: .top)
+                            }
 
                         centerSpine(isVertical: false)
 
-                        paneView(for: bottomLang, isBottomPane: true, containerHeight: geo.size.height)
+                        paneView(for: bottomLang, isBottomPane: true, isHorizontalSplit: false, containerHeight: geo.size.height)
+                            .id(bottomLang)
                     }
                 }
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
+            // Position Diagnostics HUD cleanly near bottom-center above the bottom dock so it never blocks the rotated top dock.
             if vm.devSettings.enabled && vm.devSettings.showHud {
                 LiveDiagnosticsHudView(
                     diagnostics: vm.diagnostics,
                     audioRoute: vm.audioRoute,
                     onOpenDevSettings: onOpenDevSettings
                 )
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 76)
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening)
+        .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening) { _, isListening in
+            isListening && vm.settings.hapticsEnabled
+        }
     }
 
     private func centerSpine(isVertical: Bool) -> some View {
+        // Notice: `vm.audioLevel` is NOT read here — `LiveAudioBarsView` reads it in a leaf view to prevent 20 Hz full-screen re-renders.
         CenterControlSpineView(
             mainLang: bottomLang,
             partnerLang: vm.settings.partnerLanguage,
@@ -88,13 +101,13 @@ public struct FaceToFaceScreen: View {
             isAutoLiveActive: vm.isAutoLiveActive,
             isManualBusy: isManualBusy,
             isMicMuted: vm.isMicMuted,
-            audioLevel: vm.audioLevel,
-            isVoiceDetected: vm.isVoiceDetected,
+            audioMeterVM: vm,
             sideBySide: vm.sideBySide,
             isVertical: isVertical,
             gatheringMode: vm.settings.gatheringMode,
             walkieRoomPaired: walkieRoomPaired,
             hasTurns: !vm.turns.isEmpty,
+            hapticsEnabled: vm.settings.hapticsEnabled,
             onCycleTone: { vm.cycleTone() },
             onToggleVoiceOutput: { vm.toggleVoiceOutput() },
             onOpenLiveSettings: onOpenLiveSettings,
@@ -109,7 +122,7 @@ public struct FaceToFaceScreen: View {
         )
     }
 
-    private func paneView(for lang: LanguageCode, isBottomPane: Bool, containerHeight: CGFloat) -> some View {
+    private func paneView(for lang: LanguageCode, isBottomPane: Bool, isHorizontalSplit: Bool, containerHeight: CGFloat) -> some View {
         let isThai = lang == .th
         let name = isThai ? vm.settings.thSpeakerName : vm.settings.enSpeakerName
         let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
@@ -125,7 +138,7 @@ public struct FaceToFaceScreen: View {
             partnerName: partner,
             speakerGender: gender,
             isBottomPane: isBottomPane,
-            sideBySide: vm.sideBySide,
+            isHorizontalSplit: isHorizontalSplit,
             panesSwapped: vm.panesSwapped,
             containerHeight: containerHeight,
             turns: vm.turns,
@@ -143,7 +156,7 @@ public struct FaceToFaceScreen: View {
             isMicMuted: vm.isMicMuted,
             isVoiceDetected: vm.isVoiceDetected,
             isSendingText: vm.isSendingText,
-            audioLevel: vm.audioLevel,
+            audioMeterVM: vm,
             replayingTurnId: vm.replayingTurnId,
             replayingSlow: vm.replayingSlow,
             activeHealthBanner: isBottomPane ? vm.activeHealthBanner : nil,
@@ -205,9 +218,6 @@ public struct FaceToFaceScreen: View {
     }
 
     private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
-        // Resolve languages first (web: resolveLiveTurnLanguages) so the listening pane gets the
-        // translated output and the speaking pane gets the source transcript, even before the
-        // stream has labelled the turn.
         let resolved = vm.activeTurns.map {
             LiveTurnLanguageResolver.resolve(
                 $0,

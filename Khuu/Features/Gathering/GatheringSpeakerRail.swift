@@ -3,7 +3,6 @@ import SwiftUI
 /// Collapsible speaker rail for Gathering mode showing live diarized speaker pills + voice-cloning status.
 public struct GatheringSpeakerRail: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let speakers: [GatheringSpeakerProfile]
     public let isAutoLiveActive: Bool
@@ -34,7 +33,7 @@ public struct GatheringSpeakerRail: View {
                         Text(copy.gathering.listeningForSpeakers)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiText(lineSpacing: 2)
+                            .thaiTextIfNeeded(copy.gathering.listeningForSpeakers, lineSpacing: 2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -89,6 +88,7 @@ public struct GatheringSpeakerRail: View {
                     Circle()
                         .fill(speaker.voiceStatus == .cloned ? Tw.emerald500 : baseColor)
                         .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
                 }
 
                 Text(speaker.displayName)
@@ -105,7 +105,7 @@ public struct GatheringSpeakerRail: View {
                     .background(statusColor.opacity(0.12), in: Capsule())
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .frame(minHeight: 38)
             .background(KhuuTheme.speakerTint(index: speaker.colorIndex, colorScheme), in: Capsule())
             .overlay(
                 Capsule()

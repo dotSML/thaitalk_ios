@@ -1,12 +1,37 @@
 import SwiftUI
+import UIKit
 
-/// Thai-safe typography and font helpers matching the PWA's Noto Sans Thai + display line-height rules.
+/// Thai-safe Dynamic Type typography and font helpers matching Khuu's Noto Sans Thai + display line-height rules.
 public enum KhuuFont {
+    public static func uiTextStyle(for textStyle: Font.TextStyle) -> UIFont.TextStyle {
+        switch textStyle {
+        case .largeTitle: return .largeTitle
+        case .title: return .title1
+        case .title2: return .title2
+        case .title3: return .title3
+        case .headline: return .headline
+        case .subheadline: return .subheadline
+        case .callout: return .callout
+        case .footnote: return .footnote
+        case .caption: return .caption1
+        case .caption2: return .caption2
+        default: return .body
+        }
+    }
+
+    public static func scaledPointSize(_ baseSize: CGFloat, relativeTo textStyle: Font.TextStyle) -> CGFloat {
+        UIFontMetrics(forTextStyle: uiTextStyle(for: textStyle)).scaledValue(for: baseSize)
+    }
+
+    public static func containsThai(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+    }
+
     public static func display(_ lang: LanguageCode, size: CGFloat, relativeTo textStyle: Font.TextStyle = .title2) -> Font {
         if lang == .th {
             return .custom("NotoSansThai-Bold", size: size, relativeTo: textStyle)
         }
-        return .system(size: size, weight: .bold)
+        return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: .bold)
     }
 
     public static func body(_ lang: LanguageCode, size: CGFloat = 15, weight: Font.Weight = .regular, relativeTo textStyle: Font.TextStyle = .body) -> Font {
@@ -20,29 +45,57 @@ public enum KhuuFont {
             }
             return .custom(name, size: size, relativeTo: textStyle)
         }
-        return .system(size: size, weight: weight)
+        return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: weight)
     }
 
-    /// Extra line spacing added on top of native font metrics so Thai tone marks never clip.
-    public static func lineSpacing(_ lang: LanguageCode, size: CGFloat) -> CGFloat {
-        lang == .th ? round(size * 0.45) : round(size * 0.16)
+    /// Dynamic-Type-scaled line spacing so Thai tone marks never clip at large accessibility sizes.
+    public static func lineSpacing(
+        _ lang: LanguageCode,
+        size: CGFloat,
+        relativeTo textStyle: Font.TextStyle = .body
+    ) -> CGFloat {
+        let base = lang == .th ? round(size * 0.45) : round(size * 0.16)
+        return round(scaledPointSize(base, relativeTo: textStyle))
     }
 }
 
 private struct ThaiTextModifier: ViewModifier {
-    let lineSpacing: CGFloat
+    let applyThaiTypesetting: Bool
+    @ScaledMetric(relativeTo: .body) private var scaledSpacing: CGFloat
+
+    init(lineSpacing: CGFloat, applyThaiTypesetting: Bool = true) {
+        self.applyThaiTypesetting = applyThaiTypesetting
+        self._scaledSpacing = ScaledMetric(wrappedValue: lineSpacing, relativeTo: .body)
+    }
 
     func body(content: Content) -> some View {
-        content
-            .typesettingLanguage(.init(languageCode: .thai))
-            .tracking(0)
-            .lineSpacing(lineSpacing)
+        if applyThaiTypesetting {
+            content
+                .typesettingLanguage(.init(languageCode: .thai))
+                .tracking(0)
+                .lineSpacing(scaledSpacing)
+        } else {
+            content
+                .lineSpacing(scaledSpacing)
+        }
     }
 }
 
 public extension View {
     func thaiText(lineSpacing: CGFloat = 5) -> some View {
-        modifier(ThaiTextModifier(lineSpacing: lineSpacing))
+        modifier(ThaiTextModifier(lineSpacing: lineSpacing, applyThaiTypesetting: true))
+    }
+
+    /// Applies `.typesettingLanguage(.thai)` only when `lang == .th` so pure EN/ET text retains native Latin metrics.
+    func thaiText(for lang: LanguageCode, lineSpacing: CGFloat? = nil) -> some View {
+        let spacing = lineSpacing ?? (lang == .th ? 5 : 2)
+        return modifier(ThaiTextModifier(lineSpacing: spacing, applyThaiTypesetting: lang == .th))
+    }
+
+    /// Applies `.typesettingLanguage(.thai)` only if `text` contains Thai Unicode scalars.
+    func thaiTextIfNeeded(_ text: String, lineSpacing: CGFloat = 5) -> some View {
+        let isThai = KhuuFont.containsThai(text)
+        return modifier(ThaiTextModifier(lineSpacing: isThai ? lineSpacing : min(2, lineSpacing), applyThaiTypesetting: isThai))
     }
 
     /// Single-line label that keeps its ideal width: it can never wrap digits one per line,

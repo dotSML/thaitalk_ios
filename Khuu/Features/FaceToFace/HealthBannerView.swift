@@ -23,7 +23,7 @@ public struct HealthBannerView: View {
         let tone: KhuuAlertBanner.Tone = event.severity == "error" ? .error : (event.severity == "info" ? .info : .warning)
         var actions: [KhuuAlertBanner.Action] = []
         if shouldShowSwitchToPtt, let onSwitchToPtt {
-            actions.append(.init(copy.switchToTapToSpeak, handler: onSwitchToPtt))
+            actions.append(.init(id: "switch-ptt", copy.switchToTapToSpeak, handler: onSwitchToPtt))
         }
 
         return KhuuAlertBanner(
@@ -31,6 +31,7 @@ public struct HealthBannerView: View {
             icon: event.severity == "info" ? "info.circle.fill" : "exclamationmark.triangle.fill",
             message: displayMessage,
             actions: actions,
+            dismissAria: copy.dismissHealthAria,
             onDismiss: onDismiss
         )
     }

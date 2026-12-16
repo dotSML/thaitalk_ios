@@ -163,13 +163,13 @@ public enum KhuuTheme {
 
     public static func accentText(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return scheme == .dark ? Tw.teal300 : Tw.teal700
+            return scheme == .dark ? Tw.teal300 : Tw.teal800
         }
         return scheme == .dark ? Tw.blue300 : Tw.blue700
     }
 
     public static func phoneticText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.teal400 : Tw.teal700
+        scheme == .dark ? Tw.teal300 : Tw.teal800
     }
 
     public static func paneBackground(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
@@ -204,7 +204,7 @@ public enum KhuuTheme {
     }
 
     public static func secondaryText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.slate400 : Tw.slate500
+        scheme == .dark ? Tw.slate300 : Tw.slate600
     }
 
     public static func turnBorderColor(_ state: PaneBorderState, lang: LanguageCode, _ scheme: ColorScheme) -> Color {

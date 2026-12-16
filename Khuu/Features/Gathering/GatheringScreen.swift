@@ -29,8 +29,25 @@ public struct GatheringScreen: View {
         self.onOpenDevSettings = onOpenDevSettings
     }
 
+    private var uiLang: LanguageCode {
+        vm.panesSwapped ? .th : vm.partnerLangCode
+    }
+
     private var copy: PaneCopy {
-        PaneCopy.make(pane: vm.partnerLangCode, partner: vm.settings.partnerLanguage)
+        PaneCopy.make(pane: uiLang, partner: vm.settings.partnerLanguage)
+    }
+
+    private var spineCopy: SpineCopy {
+        SpineCopy.make(
+            mainLang: uiLang,
+            partnerLang: vm.settings.partnerLanguage,
+            tone: vm.settings.defaultTone,
+            engineSummary: vm.settings.engineSummary(),
+            isAutoLiveActive: vm.isAutoLiveActive,
+            isLiveMuted: vm.isMicMuted,
+            voiceEnabled: vm.settings.autoPlayAudio,
+            isSideBySide: vm.sideBySide
+        )
     }
 
     public var body: some View {
@@ -43,9 +60,9 @@ public struct GatheringScreen: View {
                     audioRoute: vm.audioRoute,
                     onOpenDevSettings: onOpenDevSettings
                 )
-                    .frame(maxWidth: 720)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
+                .frame(maxWidth: 720)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
             }
 
             GatheringSpeakerRail(
@@ -57,7 +74,6 @@ public struct GatheringScreen: View {
                     editingSpeaker = speaker
                     draftSpeakerName = speaker.customName ?? ""
                     draftSpeakerGender = speaker.gender
-                    isSpeakerNameFocused = true
                 }
             )
 
@@ -66,14 +82,35 @@ public struct GatheringScreen: View {
             GatheringFooterView(vm: vm, copy: copy)
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
+        .confirmationDialog(copy.gathering.clearHistoryAria, isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button(copy.gathering.clearHistoryAria, role: .destructive) {
+                vm.clearConversation()
+            }
+        }
         .sheet(item: $editingSpeaker) { speaker in
             speakerEditorSheet(speaker)
         }
     }
 
-    // MARK: - Header
+    // MARK: - Adaptive Header
 
     private var topHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            headerContent(showTitleBadge: true, showDirectionSuffix: true, showEngineText: true)
+            headerContent(showTitleBadge: true, showDirectionSuffix: false, showEngineText: false)
+            headerContent(showTitleBadge: false, showDirectionSuffix: false, showEngineText: false)
+        }
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(KhuuTheme.surfaceBackground(colorScheme))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
+        }
+    }
+
+    private func headerContent(showTitleBadge: Bool, showDirectionSuffix: Bool, showEngineText: Bool) -> some View {
         HStack(spacing: 8) {
             Button(action: onExitGathering) {
                 HStack(spacing: 4) {
@@ -81,33 +118,35 @@ public struct GatheringScreen: View {
                         .font(.caption.weight(.bold))
                     Text(copy.gathering.backToTwoPerson)
                         .font(.caption.weight(.bold))
-                        .lineLimit(1)
+                        .atomicLabel()
                 }
                 .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: 40)
                 .background(Tw.teal600.opacity(colorScheme == .dark ? 0.20 : 0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.gathering.backToTwoPersonAria)
 
-            HStack(spacing: 5) {
-                Image(systemName: "person.3.fill")
-                    .font(.caption2.weight(.bold))
-                Text(copy.gathering.title)
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
+            if showTitleBadge {
+                HStack(spacing: 5) {
+                    Image(systemName: "person.3.fill")
+                        .font(.caption2.weight(.bold))
+                    Text(copy.gathering.title)
+                        .font(.caption.weight(.bold))
+                        .atomicLabel()
+                }
+                .foregroundStyle(colorScheme == .dark ? Tw.violet200 : Tw.violet800)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Tw.violet600.opacity(colorScheme == .dark ? 0.24 : 0.12), in: Capsule())
+                .overlay(Capsule().stroke(Tw.violet500.opacity(0.3), lineWidth: 1))
             }
-            .foregroundStyle(colorScheme == .dark ? Tw.violet200 : Tw.violet800)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Tw.violet600.opacity(colorScheme == .dark ? 0.24 : 0.12), in: Capsule())
-            .overlay(Capsule().stroke(Tw.violet500.opacity(0.3), lineWidth: 1))
 
             Spacer(minLength: 4)
 
             HStack(spacing: 4) {
-                Picker("Partner Language", selection: Binding(
+                Picker(copy.langFull, selection: Binding(
                     get: { vm.settings.partnerLanguage },
                     set: { vm.setPartnerLanguage($0) }
                 )) {
@@ -117,27 +156,38 @@ public struct GatheringScreen: View {
                 .pickerStyle(.segmented)
                 .frame(width: 78)
 
-                Text("↔ TH")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                if showDirectionSuffix {
+                    Text("↔ TH")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .atomicLabel()
+                }
             }
 
             Button(action: onOpenLiveSettings) {
-                Text(vm.settings.engineSummary())
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                    .lineLimit(1)
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 34)
-                    .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
+                Group {
+                    if showEngineText {
+                        Text(vm.settings.engineSummary())
+                            .font(.caption2.weight(.semibold))
+                            .atomicLabel()
+                            .padding(.horizontal, 9)
+                    } else {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 40)
+                    }
+                }
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .frame(minHeight: 40)
+                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.gathering.backendPickerAria)
 
             Menu {
                 Button(action: onOpenServerSettings) {
-                    Label("Server & Audio Route", systemImage: "server.rack")
+                    Label(spineCopy.serverAudioLabel, systemImage: "server.rack")
                 }
                 Button {
                     vm.settings.appearance = colorScheme == .dark ? .light : .dark
@@ -160,23 +210,10 @@ public struct GatheringScreen: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 40, height: 40)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .accessibilityLabel("More")
-            .confirmationDialog(copy.gathering.clearHistoryAria, isPresented: $showClearConfirm, titleVisibility: .visible) {
-                Button(copy.gathering.clearHistoryAria, role: .destructive) {
-                    vm.clearConversation()
-                }
-            }
-        }
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(KhuuTheme.surfaceBackground(colorScheme))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
+            .accessibilityLabel(spineCopy.moreLabel)
         }
     }
 
@@ -188,25 +225,22 @@ public struct GatheringScreen: View {
                 Section(copy.gathering.renameSpeaker) {
                     TextField(speaker.label, text: $draftSpeakerName)
                         .focused($isSpeakerNameFocused)
+                        .onAppear { isSpeakerNameFocused = true }
                         .onChange(of: draftSpeakerName) { _, newValue in
                             if newValue.count > 32 {
                                 draftSpeakerName = String(newValue.prefix(32))
                             }
                         }
 
+                    // Commit gender exclusively on Save so tapping Cancel reverts cleanly.
                     Picker(copy.gathering.speakerGender, selection: $draftSpeakerGender) {
-                        Text("♂").tag(SpeakerGender.male)
-                        Text("♀").tag(SpeakerGender.female)
-                        Text("○").tag(SpeakerGender.neutral)
+                        ForEach(SpeakerGender.allCases) { gender in
+                            Text(gender.symbol)
+                                .accessibilityLabel(gender.shortLabel(for: uiLang))
+                                .tag(gender)
+                        }
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: draftSpeakerGender) { _, newGender in
-                        vm.updateGatheringSpeaker(
-                            speakerId: speaker.speakerId,
-                            customName: nil,
-                            gender: newGender
-                        )
-                    }
                 }
 
                 if vm.devSettings.enabled {
@@ -224,6 +258,7 @@ public struct GatheringScreen: View {
                         Circle()
                             .fill(KhuuTheme.speakerColor(index: speaker.colorIndex))
                             .frame(width: 9, height: 9)
+                            .accessibilityHidden(true)
                         Text(speaker.displayName)
                             .font(.headline.weight(.bold))
                     }

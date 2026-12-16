@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Smooth animated 4-bar voice level indicator matching the PWA's AudioBars (2pt wide, 2pt gap, 16pt tall).
+/// Smooth GPU-scaled 4-bar voice level indicator matching Khuu's AudioBars (2pt wide, 2pt gap, 16pt tall).
 public struct AudioBarsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let level: Double
@@ -26,18 +26,53 @@ public struct AudioBarsView: View {
     }
 
     public var body: some View {
+        let safeLevel = level.isFinite ? max(0.0, min(1.0, level)) : 0.0
+        let effectiveLevel = (active && voiceDetected) ? safeLevel : (active ? min(safeLevel, 0.14) : 0.0)
+
         HStack(spacing: 2) {
             ForEach(0..<weights.count, id: \.self) { idx in
-                let effectiveLevel = (active && voiceDetected) ? level : (active ? min(level, 0.14) : 0)
                 let raw: Double = active
                     ? max(0.18, min(1.0, effectiveLevel * weights[idx] + (voiceDetected ? 0.16 : 0.08)))
                     : 0.20
                 Capsule(style: .continuous)
                     .fill(color.opacity(active ? (voiceDetected ? 0.95 : 0.65) : 0.38))
-                    .frame(width: 2, height: barHeight * raw)
+                    .frame(width: 2, height: barHeight)
+                    .scaleEffect(x: 1.0, y: raw, anchor: .center)
                     .animation(reduceMotion ? nil : .spring(response: 0.14, dampingFraction: 0.75), value: raw)
             }
         }
         .frame(height: barHeight)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Leaf view isolating `ConversationViewModel.audioLevel` & `isVoiceDetected` observation
+/// so 20 Hz microphone level updates never trigger re-renders in parent Face-to-Face / Spine screens.
+public struct LiveAudioBarsView: View {
+    public let vm: ConversationViewModel
+    public let color: Color
+    public let active: Bool
+    public let barHeight: CGFloat
+
+    public init(
+        vm: ConversationViewModel,
+        color: Color,
+        active: Bool = true,
+        barHeight: CGFloat = 16
+    ) {
+        self.vm = vm
+        self.color = color
+        self.active = active
+        self.barHeight = barHeight
+    }
+
+    public var body: some View {
+        AudioBarsView(
+            level: vm.audioLevel,
+            color: color,
+            active: active,
+            voiceDetected: vm.isVoiceDetected,
+            barHeight: barHeight
+        )
     }
 }

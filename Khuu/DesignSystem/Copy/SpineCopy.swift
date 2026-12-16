@@ -18,12 +18,15 @@ public struct SpineCopy: Sendable {
     public let voiceLabel: String
     public let voiceAria: String
     public let layoutSideBySideLabel: String
+    public let layoutAcrossTableLabel: String
     public let layoutAria: String
     public let swapSidesAria: String
     public let walkieLabel: String
     public let walkieAria: String
     public let gatheringLabel: String
     public let gatheringAria: String
+    public let serverAudioLabel: String
+    public let moreLabel: String
     public let dismissErrorLabel: String
 
     public static func make(
@@ -34,7 +37,8 @@ public struct SpineCopy: Sendable {
         isAutoLiveActive: Bool,
         isLiveMuted: Bool,
         voiceEnabled: Bool,
-        isSideBySide: Bool
+        isSideBySide: Bool,
+        isHorizontalSplit: Bool = false
     ) -> SpineCopy {
         let toneTh = tone.label(for: .th)
         let toneEn = tone.label(for: .en)
@@ -61,12 +65,15 @@ public struct SpineCopy: Sendable {
                 voiceLabel: voiceEnabled ? "เปิดเสียง" : "เฉพาะข้อความ",
                 voiceAria: voiceEnabled ? "ปิดเสียงพูดคำแปล (แสดงเฉพาะข้อความ)" : "เปิดเสียงพูดคำแปล",
                 layoutSideBySideLabel: "นั่งข้างกัน",
+                layoutAcrossTableLabel: "นั่งตรงข้าม",
                 layoutAria: isSideBySide ? "สลับเป็นโหมดนั่งตรงข้าม (กลับหัว 180°)" : "สลับเป็นโหมดนั่งข้างกัน",
-                swapSidesAria: "สลับฝั่งบนและล่าง",
+                swapSidesAria: isHorizontalSplit ? "สลับฝั่งซ้ายและขวา" : "สลับฝั่งบนและล่าง",
                 walkieLabel: "2 เครื่อง",
                 walkieAria: "สลับเป็นโหมดคุย 2 เครื่อง (วิทยุสื่อสารซิงก์ถาวร)",
                 gatheringLabel: "วงสนทนา",
                 gatheringAria: "เปิดโหมดวงสนทนา — แปลสดหลายคนพร้อมแยกเสียง",
+                serverAudioLabel: "เซิร์ฟเวอร์และเสียง",
+                moreLabel: "เพิ่มเติม",
                 dismissErrorLabel: "ปิด"
             )
         case .et:
@@ -88,12 +95,15 @@ public struct SpineCopy: Sendable {
                 voiceLabel: voiceEnabled ? "Hääl sees" : "Ainult tekst",
                 voiceAria: voiceEnabled ? "Lülita hääleväljund välja (ainult tekst)" : "Lülita hääleväljund sisse",
                 layoutSideBySideLabel: "Kõrvuti",
+                layoutAcrossTableLabel: "Üle laua",
                 layoutAria: isSideBySide ? "Lülitu üle laua 180° režiimile" : "Lülitu kõrvuti istumise režiimile",
-                swapSidesAria: "Vaheta ülemine ja alumine pool",
+                swapSidesAria: isHorizontalSplit ? "Vaheta vasak ja parem pool" : "Vaheta ülemine ja alumine pool",
                 walkieLabel: "2-Tel",
                 walkieAria: "Ava kahe telefoni raadiosaatja tuba",
                 gatheringLabel: "Seltskond",
                 gatheringAria: "Ava seltskonnarežiim — mitme rääkijaga otsetõlge",
+                serverAudioLabel: "Server ja heli",
+                moreLabel: "Rohkem",
                 dismissErrorLabel: "Sulge"
             )
         case .en:
@@ -115,12 +125,15 @@ public struct SpineCopy: Sendable {
                 voiceLabel: voiceEnabled ? "Voice On" : "Text Only",
                 voiceAria: voiceEnabled ? "Mute spoken translations (Text Only)" : "Enable spoken translations",
                 layoutSideBySideLabel: "Side by Side",
+                layoutAcrossTableLabel: "Across Table",
                 layoutAria: isSideBySide ? "Switch to across-the-table 180° layout" : "Switch to side-by-side layout",
-                swapSidesAria: "Swap top and bottom sides",
+                swapSidesAria: isHorizontalSplit ? "Swap left and right sides" : "Swap top and bottom sides",
                 walkieLabel: "2-Phone",
                 walkieAria: "Open 2-Phone Walkie-Talkie room",
                 gatheringLabel: "Gathering",
                 gatheringAria: "Open Gathering multi-speaker Live mode",
+                serverAudioLabel: "Server & Audio Route",
+                moreLabel: "More",
                 dismissErrorLabel: "Dismiss"
             )
         }

@@ -34,10 +34,11 @@ public struct LiveDiagnosticsHudView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Collapsed bar
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(stateDotColor)
                     .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
 
                 Text(diagnostics.sessionModel ?? "idle")
                     .fontWeight(.bold)
@@ -65,6 +66,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
                 .frame(width: 34, height: 5)
+                .accessibilityHidden(true)
 
                 if let e2e = diagnostics.latestTurnTelemetry?.e2eMs {
                     Text("\(Int(e2e))ms")
@@ -85,7 +87,8 @@ public struct LiveDiagnosticsHudView: View {
                     copyJsonSnapshot()
                 } label: {
                     Image(systemName: copiedSnapshot ? "checkmark" : "doc.on.doc")
-                        .padding(4)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Copy diagnostics JSON")
@@ -94,7 +97,8 @@ public struct LiveDiagnosticsHudView: View {
                 if let onOpenDevSettings {
                     Button(action: onOpenDevSettings) {
                         Image(systemName: "wrench.and.screwdriver")
-                            .padding(4)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open Developer Settings")
@@ -104,7 +108,8 @@ public struct LiveDiagnosticsHudView: View {
                     expanded.toggle()
                 } label: {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .padding(4)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(expanded ? "Collapse HUD" : "Expand HUD")
@@ -147,7 +152,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(diagnostics.sampleRateHz / 1000)kHz · UND \(diagnostics.playbackUnderrunCount)")
+                Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(ServerConnectionSheet.formatSampleRate(diagnostics.sampleRateHz)) · UND \(diagnostics.playbackUnderrunCount)")
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
                     Text("Restart pending: \(diagnostics.pendingServerRestartKeys.joined(separator: ", "))")
@@ -158,9 +163,9 @@ public struct LiveDiagnosticsHudView: View {
         .font(.caption2.monospaced().weight(.medium))
         .foregroundStyle(.white)
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.black.opacity(0.80), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func copyJsonSnapshot() {
@@ -174,10 +179,23 @@ public struct LiveDiagnosticsHudView: View {
             let floor: Double
             let gateOpen: Bool
             let shield: String?
+            let speechConfidence: Double
+            let rejectedNoiseConfidence: Double
+            let isAmbientNoisy: Bool
+            let clippingRatio: Double
+            let speakingRateWpm: Double?
             let route: String
+            let dualRouteSplitActive: Bool
+            let isBluetoothRoute: Bool
+            let narrowbandDetected: Bool
             let sampleRateHz: Int
+            let hardwareTailMs: Int
             let reconnects: Int
             let underruns: Int
+            let rtfShedding: Bool
+            let pendingServerRestartKeys: [String]
+            let lastHealthEvent: LiveHealthEvent?
+            let latestTurnTelemetry: LiveTurnTelemetry?
         }
         let snap = Snapshot(
             model: diagnostics.sessionModel,
@@ -189,10 +207,23 @@ public struct LiveDiagnosticsHudView: View {
             floor: diagnostics.noiseFloor,
             gateOpen: diagnostics.gateOpen,
             shield: diagnostics.shieldReason,
+            speechConfidence: diagnostics.speechConfidence,
+            rejectedNoiseConfidence: diagnostics.rejectedNoiseConfidence,
+            isAmbientNoisy: diagnostics.isAmbientNoisy,
+            clippingRatio: diagnostics.clippingRatio,
+            speakingRateWpm: diagnostics.speakingRateWpm,
             route: audioRoute.effectiveProfile.rawValue,
+            dualRouteSplitActive: diagnostics.dualRouteSplitActive,
+            isBluetoothRoute: diagnostics.isBluetoothRoute,
+            narrowbandDetected: diagnostics.narrowbandDetected,
             sampleRateHz: diagnostics.sampleRateHz,
+            hardwareTailMs: audioRoute.outputLatencyMs,
             reconnects: diagnostics.reconnectAttempts,
-            underruns: diagnostics.playbackUnderrunCount
+            underruns: diagnostics.playbackUnderrunCount,
+            rtfShedding: diagnostics.rtfShedding,
+            pendingServerRestartKeys: diagnostics.pendingServerRestartKeys,
+            lastHealthEvent: diagnostics.lastHealthEvent,
+            latestTurnTelemetry: diagnostics.latestTurnTelemetry
         )
         if let data = try? JSONEncoder().encode(snap),
            let str = String(data: data, encoding: .utf8) {

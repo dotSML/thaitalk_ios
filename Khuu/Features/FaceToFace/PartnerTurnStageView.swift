@@ -4,11 +4,12 @@ import SwiftUI
 public struct PartnerTurnStageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let lang: LanguageCode
     public let copy: PaneCopy
     public let isBottomPane: Bool
-    public let sideBySide: Bool
+    public let isHorizontalSplit: Bool
     public let panesSwapped: Bool
     public let containerHeight: CGFloat
 
@@ -38,7 +39,7 @@ public struct PartnerTurnStageView: View {
         lang: LanguageCode,
         copy: PaneCopy,
         isBottomPane: Bool,
-        sideBySide: Bool,
+        isHorizontalSplit: Bool,
         panesSwapped: Bool,
         containerHeight: CGFloat,
         displayedTurn: ConversationTurn?,
@@ -62,7 +63,7 @@ public struct PartnerTurnStageView: View {
         self.lang = lang
         self.copy = copy
         self.isBottomPane = isBottomPane
-        self.sideBySide = sideBySide
+        self.isHorizontalSplit = isHorizontalSplit
         self.panesSwapped = panesSwapped
         self.containerHeight = containerHeight
         self.displayedTurn = displayedTurn
@@ -87,6 +88,18 @@ public struct PartnerTurnStageView: View {
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
 
+    /// Computes length strictly for the side shown as primary in THIS pane (prevents input/output cross-contamination).
+    private var currentPaneLivePrimaryLength: Int {
+        guard let live = livePreview else { return 0 }
+        let isIncoming = live.targetLang == lang
+        if isIncoming {
+            return live.output.trimmingCharacters(in: .whitespacesAndNewlines).count
+        }
+        let cIn = live.input.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let pIn = (live.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count
+        return cIn + pIn
+    }
+
     public var body: some View {
         GeometryReader { geo in
             ScrollViewReader { proxy in
@@ -102,7 +115,7 @@ public struct PartnerTurnStageView: View {
                                 Text(copy.translating)
                                     .font(.title3.weight(.semibold))
                                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                                    .thaiText(lineSpacing: 4)
+                                    .thaiText(for: lang, lineSpacing: 4)
                             }
                             .padding(.vertical, 24)
                         } else if let turn = displayedTurn {
@@ -116,20 +129,20 @@ public struct PartnerTurnStageView: View {
                 }
                 .clipped()
                 .onChange(of: displayedTurn?.id) { _, _ in
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                         proxy.scrollTo("stage-top", anchor: .top)
                     }
                 }
                 .onChange(of: livePreview?.id) { _, _ in
-                    maxLiveLen = 0
+                    maxLiveLen = currentPaneLivePrimaryLength
                 }
-                .onChange(of: livePreview?.output) { _, newOut in
-                    let len = (newOut ?? "").count
-                    if len > maxLiveLen { maxLiveLen = len }
+                .onChange(of: livePreview?.targetLang) { _, _ in
+                    maxLiveLen = currentPaneLivePrimaryLength
                 }
-                .onChange(of: livePreview?.input) { _, newIn in
-                    let len = (newIn ?? "").count
-                    if len > maxLiveLen { maxLiveLen = len }
+                .onChange(of: currentPaneLivePrimaryLength) { _, newLen in
+                    if newLen > maxLiveLen {
+                        maxLiveLen = newLen
+                    }
                 }
             }
         }
@@ -171,7 +184,6 @@ public struct PartnerTurnStageView: View {
                 .multilineTextAlignment(.center)
                 .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
                 .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
-                // The caption wraps inside the pane; the dot must never steal its width.
                 .layoutPriority(1)
 
                 PulsingDot(color: dotColor, size: 10)
@@ -185,7 +197,7 @@ public struct PartnerTurnStageView: View {
                 Text(isIncoming ? copy.translating : copy.hearingYou)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(lineSpacing: 4)
+                    .thaiText(for: lang, lineSpacing: 4)
             }
             .padding(.vertical, 20)
         }
@@ -195,7 +207,7 @@ public struct PartnerTurnStageView: View {
                 .font(.subheadline)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
-                .thaiText(lineSpacing: 3)
+                .thaiTextIfNeeded(secondaryText, lineSpacing: 3)
                 .padding(.horizontal, 8)
         }
     }
@@ -213,7 +225,7 @@ public struct PartnerTurnStageView: View {
 
         if let prev = previousTurnSubtitle,
            !isSpokenPlaceholder(prev),
-           (containerHeight >= 920 || (sideBySide && hSizeClass == .regular)) {
+           (containerHeight >= 920 || isHorizontalSplit) {
             Text(prev)
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
@@ -246,14 +258,13 @@ public struct PartnerTurnStageView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(colorScheme == .dark ? Tw.amber200 : Tw.amber800)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 6)
                         .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
                         .overlay(Capsule().stroke(colorScheme == .dark ? Tw.amber800 : Tw.amber200, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
 
-            // Web parity (`resolvePaneContent`): romanisation is a reading aid for the non-Thai pane.
             if !resolved.phonetic.isEmpty {
                 Text(resolved.phonetic)
                     .font(.subheadline.weight(.medium))
@@ -267,7 +278,7 @@ public struct PartnerTurnStageView: View {
                     .font(.subheadline)
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                     .multilineTextAlignment(.center)
-                    .thaiText(lineSpacing: 3)
+                    .thaiTextIfNeeded(secondaryText, lineSpacing: 3)
                     .textSelection(.enabled)
             }
 
@@ -282,11 +293,11 @@ public struct PartnerTurnStageView: View {
                                     .font(.caption2)
                                 Text(alt)
                                     .font(.caption.weight(.medium))
-                                    .thaiText(lineSpacing: 2)
+                                    .thaiTextIfNeeded(alt, lineSpacing: 2)
                             }
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
+                            .frame(minHeight: 38)
                             .background(KhuuTheme.surfaceBackground(colorScheme).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -303,10 +314,12 @@ public struct PartnerTurnStageView: View {
     }
 
     private func fixEditorCard(_ turn: ConversationTurn) -> some View {
-        VStack(spacing: 10) {
+        let saveDisabled = isSavingFix || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 10) {
             TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
                 .font(.title3.weight(.semibold))
                 .focused($isFixFocused)
+                .onAppear { isFixFocused = true }
                 .padding(12)
                 .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
@@ -324,8 +337,9 @@ public struct PartnerTurnStageView: View {
                     }
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .frame(minHeight: 40)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+                    .opacity(isSavingFix ? 0.45 : 1.0)
                 }
                 .buttonStyle(.plain)
                 .disabled(isSavingFix)
@@ -343,11 +357,12 @@ public struct PartnerTurnStageView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .frame(minHeight: 40)
                     .background(accentFill, in: Capsule())
+                    .opacity(saveDisabled ? 0.45 : 1.0)
                 }
                 .buttonStyle(.plain)
-                .disabled(isSavingFix || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(saveDisabled)
             }
         }
         .padding(.horizontal, 6)
@@ -362,22 +377,22 @@ public struct PartnerTurnStageView: View {
                 .font(.title3.weight(.bold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                 .multilineTextAlignment(.center)
-                .thaiText(lineSpacing: 4)
+                .thaiText(for: lang, lineSpacing: 4)
 
             Text(isAutoLiveActive ? copy.autoReadySub : copy.readySub(panesSwapped))
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 16)
-                .thaiText(lineSpacing: 3)
+                .thaiText(for: lang, lineSpacing: 3)
 
-            if isBottomPane && !sideBySide && containerHeight >= 820 && !isAutoLiveActive {
+            if isBottomPane && !isHorizontalSplit && containerHeight >= 820 && !isAutoLiveActive {
                 Button(action: onSwapSides) {
                     Text(copy.seatHelper)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentText)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                         .background(accentFill.opacity(0.10), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -408,19 +423,7 @@ public struct PartnerTurnStageView: View {
     }
 }
 
-/// Pane-relative text for a committed turn. Mirrors `resolvePaneContent` in
-/// `src/utils/faceToFaceLogic.ts` so both clients show the same lines in the same pane.
-///
-/// - A pane is the *target side* when the turn was translated into it. The Thai pane matches
-///   `targetLang == .th`; the partner pane matches any non-Thai target, so older EN turns stay
-///   readable after the user flips the partner language to ET (and vice versa).
-/// - The target side shows the translation as primary and the original as the muted secondary
-///   line; the speaker side shows the original as primary and the translation as secondary.
-///   So a Thai utterance legitimately appears in both panes: primary in Thai, muted secondary in
-///   the partner pane.
-/// - Thai romanisation is only a reading aid for the non-Thai pane and is gated by the
-///   `showPhonetics` setting. It is read from the stored turn, so it survives Live → Idle and
-///   history paging, and appears as soon as background enrichment fills `turn.phonetic`.
+/// Pane-relative text for a committed turn. Mirrors `resolvePaneContent` in `src/utils/faceToFaceLogic.ts`.
 public struct PaneTurnText: Equatable, Sendable {
     public let isIncoming: Bool
     public let primary: String
