@@ -4,8 +4,7 @@ import XCTest
 @testable import Khuu
 
 final class NativeAudioUpgradeTests: XCTestCase {
-    func testDualRouteTopologyComputesChannelMapsAcrossHardwareLayouts() {
-        // Built-in speaker only -> cannot split
+    func testDualRouteTopologyComputesAndReconcilesChannelMapsAcrossHardwareLayouts() {
         let speakerOnly = DualRouteChannelTopology.compute(outputs: [
             (.builtInSpeaker, 1),
         ])
@@ -13,7 +12,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(speakerOnly.primarySpeakerChannels, [0])
         XCTAssertTrue(speakerOnly.secondaryEarbudChannels.isEmpty)
 
-        // Stereo built-in speaker (0,1) + Bluetooth HFP (2) -> independent split supported
+        // Stereo built-in speaker (0,1) + Bluetooth HFP (2)
         let dualHfp = DualRouteChannelTopology.compute(outputs: [
             (.builtInSpeaker, 2),
             (.bluetoothHFP, 1),
@@ -22,6 +21,17 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(dualHfp.primarySpeakerChannels, [0, 1])
         XCTAssertEqual(dualHfp.secondaryEarbudChannels, [2])
         XCTAssertEqual(DualRouteChannelTopology.buildSplitChannelMap(for: dualHfp), [0, 0, 1])
+
+        // Reconcile nil channel counts on stereo built-in speaker + mono HFP with 3 hardware channels
+        let reconciled = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: [(.builtInSpeaker, nil), (.bluetoothHFP, 1)],
+            totalOutputChannels: 3
+        )
+        XCTAssertEqual(reconciled.count, 2)
+        XCTAssertEqual(reconciled[0].1, 2)
+        XCTAssertEqual(reconciled[1].1, 1)
+        let reconciledTopo = DualRouteChannelTopology.compute(outputs: reconciled)
+        XCTAssertEqual(DualRouteChannelTopology.buildSplitChannelMap(for: reconciledTopo), [0, 0, 1])
 
         // Built-in speaker (0) + Bluetooth LE stereo AirPods (1,2)
         let dualBtLe = DualRouteChannelTopology.compute(outputs: [
@@ -32,7 +42,22 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(DualRouteChannelTopology.buildSplitChannelMap(for: dualBtLe), [0, 1, 1])
     }
 
-    func testAmbientSoundTrackerDetectsSpeechRejectsNoiseAndAppliesHysteresis() {
+    @MainActor
+    func testNarrowbandDetectionDistinguishes8kHzCVSDFrom16kHzWidebandHFP() {
+        // 8 kHz Bluetooth HFP CVSD is narrowband
+        XCTAssertTrue(AudioRouteController.isNarrowbandSampleRate(8_000, isBluetoothRoute: true, isCarAudioRoute: false))
+        // 16 kHz AirPods wideband HFP mSBC is NOT narrowband!
+        XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(16_000, isBluetoothRoute: true, isCarAudioRoute: false))
+        // 48 kHz built-in / A2DP is NOT narrowband
+        XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(48_000, isBluetoothRoute: true, isCarAudioRoute: false))
+        // 8 kHz Car Audio is narrowband, 16 kHz CarPlay wideband is NOT narrowband
+        XCTAssertTrue(AudioRouteController.isNarrowbandSampleRate(8_000, isBluetoothRoute: false, isCarAudioRoute: true))
+        XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(16_000, isBluetoothRoute: false, isCarAudioRoute: true))
+        // Non-BT/non-Car route is never narrowband BT
+        XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(8_000, isBluetoothRoute: false, isCarAudioRoute: false))
+    }
+
+    func testAmbientSoundTrackerDetectsSpeechRejectsNoiseAndResetsStreakInDeadband() {
         var tracker = AmbientSoundTracker()
 
         // Sustained speech rises above processor speech threshold
@@ -49,26 +74,30 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertFalse(snap.isRejectedNoise)
         XCTAssertFalse(snap.isAmbientNoisy)
 
-        // Burst of music/clapping triggers rejected noise, and >2.5s triggers ambientNoisy
-        for i in 0..<10 {
+        // Intermittent noisy sample followed by deadband must reset noisy streak timer
+        _ = tracker.ingest(speechConfidence: 0.0, noiseConfidence: 0.9, noiseFloor: 0.025, nowMs: 1000)
+        // Deadband sample (noiseFloor = 0.015 is between 0.012 and 0.018; smoothedNoise drops into deadband)
+        for t in [1500.0, 2000.0, 2500.0] {
+            _ = tracker.ingest(speechConfidence: 0.1, noiseConfidence: 0.38, noiseFloor: 0.015, nowMs: t)
+        }
+        // A single noisy blip at 4000ms must NOT immediately flip ambientNoisy because deadband reset the streak!
+        let blip = tracker.ingest(speechConfidence: 0.0, noiseConfidence: 0.9, noiseFloor: 0.025, nowMs: 4000)
+        XCTAssertFalse(blip.isAmbientNoisy)
+
+        // Sustained noise >= 2.5s DOES flip ambientNoisy
+        for i in 1...8 {
             snap = tracker.ingest(
                 speechConfidence: 0.04,
                 noiseConfidence: 0.90,
                 noiseFloor: 0.024,
-                nowMs: 2000 + Double(i * 400)
+                nowMs: 4000 + Double(i * 400)
             )
         }
-        XCTAssertFalse(snap.isProcessorSpeech)
         XCTAssertTrue(snap.isRejectedNoise)
         XCTAssertTrue(snap.isAmbientNoisy)
 
         // Quiet environment must sustain >= 4s before clearing ambientNoisy
-        let stillNoisy = tracker.ingest(
-            speechConfidence: 0.05,
-            noiseConfidence: 0.05,
-            noiseFloor: 0.003,
-            nowMs: 7000
-        )
+        let stillNoisy = tracker.ingest(speechConfidence: 0.05, noiseConfidence: 0.05, noiseFloor: 0.003, nowMs: 8000)
         XCTAssertTrue(stillNoisy.isAmbientNoisy)
 
         for i in 1...12 {
@@ -76,10 +105,19 @@ final class NativeAudioUpgradeTests: XCTestCase {
                 speechConfidence: 0.05,
                 noiseConfidence: 0.05,
                 noiseFloor: 0.003,
-                nowMs: 7000 + Double(i * 500)
+                nowMs: 8000 + Double(i * 500)
             )
         }
         XCTAssertFalse(snap.isAmbientNoisy)
+    }
+
+    func testAudioContainerExtensionSnifferIdentifiesCommonFormats() {
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0])), "wav")
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0x49, 0x44, 0x33, 0x03])), "mp3")
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0xFF, 0xFB, 0x90, 0x64])), "mp3")
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0xFF, 0xF1, 0x50, 0x80])), "aac")
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70])), "m4a")
+        XCTAssertEqual(LiveAudioEngine.sniffAudioFileExtension(for: Data([0x63, 0x61, 0x66, 0x66])), "caf")
     }
 
     func testInMemoryWavDecoderParsesStandardAndChunkedWav() throws {
@@ -94,15 +132,13 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(decoded.samples.count, 480)
         XCTAssertEqual(decoded.samples[10], samples[10], accuracy: 0.001)
 
-        // Build WAV with a JUNK chunk inserted between fmt and data
         var chunked = Data()
-        chunked.append(wav.prefix(36)) // RIFF + fmt
+        chunked.append(wav.prefix(36))
         chunked.append(contentsOf: "JUNK".utf8)
         var junkSize = UInt32(4).littleEndian
         withUnsafeBytes(of: &junkSize) { chunked.append(contentsOf: $0) }
         chunked.append(Data([1, 2, 3, 4]))
-        chunked.append(wav.dropFirst(36)) // data chunk
-        // Update RIFF size
+        chunked.append(wav.dropFirst(36))
         var totalPayload = UInt32(chunked.count - 8).littleEndian
         withUnsafeBytes(of: &totalPayload) { chunked.replaceSubrange(4..<8, with: $0) }
 

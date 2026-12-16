@@ -92,6 +92,7 @@ public final class ConversationViewModel {
     private let networkMonitor: NetworkMonitor?
     private let offlineService: OfflineTranslationService?
     private let toastCenter: ToastCenter?
+    private let micPermissionProvider: (@Sendable () async -> Bool)?
     private let turnBuffer = LiveTurnBuffer()
     private let handshakeBuffer = ManualHandshakeBuffer()
 
@@ -127,7 +128,8 @@ public final class ConversationViewModel {
         networkMonitor: NetworkMonitor? = nil,
         offlineService: OfflineTranslationService? = nil,
         toastCenter: ToastCenter? = nil,
-        wireAudioRouteCallbacks: Bool = true
+        wireAudioRouteCallbacks: Bool = true,
+        micPermissionProvider: (@Sendable () async -> Bool)? = nil
     ) {
         self.api = api
         self.ws = ws
@@ -141,6 +143,7 @@ public final class ConversationViewModel {
         self.networkMonitor = networkMonitor
         self.offlineService = offlineService
         self.toastCenter = toastCenter
+        self.micPermissionProvider = micPermissionProvider
 
         self.settings = persistence.loadSettings()
         self.speakerMemory = persistence.loadSpeakerMemory()
@@ -1943,6 +1946,9 @@ public final class ConversationViewModel {
     }
 
     private func ensureMicPermission() async -> Bool {
+        if let micPermissionProvider {
+            return await micPermissionProvider()
+        }
         switch AVAudioApplication.shared.recordPermission {
         case .granted:
             return true

@@ -1,0 +1,435 @@
+import Foundation
+import XCTest
+import os
+@testable import Khuu
+
+private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
+    private struct State {
+        var createdPartnerLanguage: PartnerLanguage?
+        var updatedRoomPartnerLanguage: PartnerLanguage?
+        var sendDelayMs: Int = 0
+        var ttsGenders: [SpeakerGender] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var createdPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.createdPartnerLanguage } }
+    var updatedRoomPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.updatedRoomPartnerLanguage } }
+    var ttsGenders: [SpeakerGender] { lock.withLockUnchecked { $0.ttsGenders } }
+
+    func setSendDelay(ms: Int) { lock.withLockUnchecked { $0.sendDelayMs = ms } }
+
+    func currentBaseURLString() -> String { "https://khuu.test" }
+    func currentAPIToken() -> String { "tok" }
+    func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO { HealthResponseDTO(ok: true) }
+    func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities {
+        LiveCapabilities(
+            providers: LiveCapabilitiesProviders(),
+            defaultModel: .gemini4Hydrogen,
+            models: [],
+            defaultTts: .gemini38Tts,
+            ttsBackends: []
+        )
+    }
+
+    func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
+        let delay = lock.withLockUnchecked { $0.sendDelayMs }
+        if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+        return TranslateResponseDTO(translation: "tx:\(request.text)", phonetic: "p", alternatives: [])
+    }
+
+    func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
+        VoiceTurnResponseDTO(transcript: "spoken", translation: "tx", phonetic: "", alternatives: [])
+    }
+
+    func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?) {
+        lock.withLockUnchecked { $0.ttsGenders.append(request.voiceGender) }
+        return (Data([0x52, 0x49, 0x46, 0x46]), "audio/wav")
+    }
+
+    func fetchTTS(_ request: TTSRequestDTO, walkieToken: String?) async throws -> Data {
+        try await fetchTTSAudio(request, walkieToken: walkieToken).data
+    }
+
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String { "" }
+
+    func createWalkieRoom(
+        deviceId: String,
+        displayName: String,
+        roomName: String,
+        lang: LanguageCode,
+        uiLocale: LanguageCode,
+        gender: SpeakerGender,
+        tone: ToneRegister,
+        partnerLanguage: PartnerLanguage
+    ) async throws -> WalkieRoomResponseDTO {
+        lock.withLockUnchecked { $0.createdPartnerLanguage = partnerLanguage }
+        let room = WalkieRoom(
+            roomCode: "KH7M4P",
+            name: roomName.isEmpty ? "Room" : roomName,
+            creatorUid: deviceId,
+            tone: tone,
+            partnerLanguage: partnerLanguage
+        )
+        let creator = WalkieRoomMember(
+            slot: .creator,
+            uid: deviceId,
+            deviceId: deviceId,
+            displayName: displayName,
+            lang: lang,
+            uiLocale: uiLocale,
+            gender: gender,
+            status: .online,
+            lastSeenAtMs: Date().timeIntervalSince1970 * 1000
+        )
+        return WalkieRoomResponseDTO(
+            room: room,
+            slot: .creator,
+            members: ["creator": creator],
+            messages: [],
+            memberToken: "member-tok-1"
+        )
+    }
+
+    func joinWalkieRoom(
+        roomCode: String,
+        deviceId: String,
+        memberToken: String?,
+        displayName: String,
+        lang: LanguageCode,
+        uiLocale: LanguageCode,
+        gender: SpeakerGender
+    ) async throws -> WalkieRoomResponseDTO {
+        let room = WalkieRoom(roomCode: roomCode, name: "Joined", creatorUid: "other")
+        return WalkieRoomResponseDTO(room: room, slot: .partner, members: [:], messages: [], memberToken: "member-tok-2")
+    }
+
+    func updateWalkieRoom(
+        roomCode: String,
+        memberToken: String,
+        name: String?,
+        tone: ToneRegister?,
+        partnerLanguage: PartnerLanguage?
+    ) async throws -> WalkieRoom {
+        if let partnerLanguage {
+            lock.withLockUnchecked { $0.updatedRoomPartnerLanguage = partnerLanguage }
+        }
+        return WalkieRoom(
+            roomCode: roomCode,
+            name: name ?? "Room",
+            creatorUid: "u1",
+            tone: tone ?? .couple,
+            partnerLanguage: partnerLanguage ?? .en
+        )
+    }
+
+    func updateWalkieMember(
+        roomCode: String,
+        memberToken: String,
+        displayName: String?,
+        lang: LanguageCode?,
+        uiLocale: LanguageCode?,
+        gender: SpeakerGender?,
+        status: WalkieMemberStatus?,
+        voiceAutoPlay: Bool?
+    ) async throws -> WalkieRoomMember {
+        WalkieRoomMember(slot: .creator, uid: "u1", deviceId: "d1", displayName: displayName ?? "You", lang: lang ?? .en, gender: gender ?? .neutral)
+    }
+
+    func postWalkieMessage(
+        roomCode: String,
+        memberToken: String,
+        senderName: String,
+        sourceLang: LanguageCode,
+        targetLang: LanguageCode,
+        originalText: String,
+        translatedText: String,
+        phonetic: String,
+        tone: ToneRegister,
+        inputMode: String
+    ) async throws -> WalkieMessage {
+        WalkieMessage(
+            id: "msg-\(UUID().uuidString)",
+            senderUid: "u1",
+            senderSlot: .creator,
+            senderName: senderName,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            originalText: originalText,
+            translatedText: translatedText,
+            phonetic: phonetic,
+            tone: tone,
+            inputMode: inputMode,
+            clientCreatedAtMs: Date().timeIntervalSince1970 * 1000
+        )
+    }
+
+    func correctWalkieMessage(roomCode: String, messageId: String, memberToken: String, originalText: String, translatedText: String, phonetic: String) async throws -> WalkieMessage {
+        WalkieMessage(id: messageId, senderUid: "u1", senderSlot: .creator, senderName: "You", sourceLang: .en, targetLang: .th, originalText: originalText, translatedText: translatedText, phonetic: phonetic)
+    }
+
+    func clearWalkieMessages(roomCode: String, memberToken: String) async throws {}
+}
+
+private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable {
+    private struct State {
+        var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
+        var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
+        var disconnectCount: Int = 0
+        var presences: [WalkieMemberStatus] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var onEvent: (@Sendable (WalkieServerEvent) -> Void)? {
+        get { lock.withLockUnchecked { $0.onEvent } }
+        set { lock.withLockUnchecked { $0.onEvent = newValue } }
+    }
+    var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)? {
+        get { lock.withLockUnchecked { $0.onStateChange } }
+        set { lock.withLockUnchecked { $0.onStateChange = newValue } }
+    }
+
+    var disconnectCount: Int { lock.withLockUnchecked { $0.disconnectCount } }
+    var presences: [WalkieMemberStatus] { lock.withLockUnchecked { $0.presences } }
+
+    func connect(roomCode: String, memberToken: String) {}
+    func disconnect() { lock.withLockUnchecked { $0.disconnectCount += 1 } }
+    func reconnectNowIfNeeded(roomCode: String?, memberToken: String?) {}
+    func forceReconnect() {}
+    func sendPresence(_ status: WalkieMemberStatus) { lock.withLockUnchecked { $0.presences.append(status) } }
+    func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int) async { sendPresence(status) }
+}
+
+private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
+    var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
+    var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)?
+    var onEngineError: (@Sendable (String) -> Void)?
+    var onMutedSpeechDetected: (@Sendable () -> Void)?
+    var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
+    var isVoiceProcessingActive: Bool { true }
+    var isDualRouteChannelMapApplied: Bool { false }
+    func updateConfig(_ config: AudioCaptureConfig) {}
+    func setMuted(_ muted: Bool) {}
+    func setModelResponding(_ responding: Bool) {}
+    func setForcedHold(ms: Double) {}
+    func notifyTurnCompleted() {}
+    func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
+    func clearManualCaptureBuffer() {}
+    func exportManualCaptureWavBase64() -> String? { nil }
+    func stopCaptureAndExportManualWavBase64() async -> String? { nil }
+    func takeCapturedTurnPCM24k(turnId: Int) -> Data? { nil }
+    func startCapture(clearManualBuffer: Bool) {}
+    func stopCapture() {}
+    func stopAll() {}
+    func startMicModeProbe() async throws {}
+    func stopMicModeProbe() {}
+    func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {}
+    func flushLivePlayback() {}
+    func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) { onComplete?() }
+    func stopReplay() {}
+}
+
+@MainActor
+final class WalkieViewModelTests: XCTestCase {
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+    private var keychain: KeychainStore!
+    private var persistence: LocalPersistence!
+    private var api: FakeWalkieAPI!
+    private var ws: FakeWalkieWS!
+    private var engine: StubWalkieAudioEngine!
+    private var route: AudioRouteController!
+    private var vm: WalkieViewModel!
+
+    override func setUp() async throws {
+        suiteName = "ee.personal.khuu.tests.walkie.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        keychain = KeychainStore(service: suiteName)
+        persistence = LocalPersistence(defaults: defaults)
+        api = FakeWalkieAPI()
+        ws = FakeWalkieWS()
+        engine = StubWalkieAudioEngine()
+        route = AudioRouteController()
+
+        vm = WalkieViewModel(
+            api: api,
+            ws: ws,
+            audioEngine: engine,
+            audioRoute: route,
+            persistence: persistence,
+            keychain: keychain,
+            micPermissionProvider: { true }
+        )
+    }
+
+    override func tearDown() async throws {
+        vm.leaveRoom(forgetSaved: true)
+        defaults.removePersistentDomain(forName: suiteName)
+        keychain.delete(for: .deviceId)
+        keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P"))
+    }
+
+    func testRoomSessionIdPreventsStaleWSEventsAndSlowRESTFromResurrectingLeftRoom() async {
+        await vm.createRoom(roomName: "Trip", partnerLanguage: .en, tone: .couple)
+        XCTAssertEqual(vm.room?.roomCode, "KH7M4P")
+
+        // Start a slow text send, then immediately leave the room
+        api.setSendDelay(ms: 80)
+        let sendTask = Task { @MainActor in
+            await vm.sendTextMessage("Don't leak me", speakerMemory: SpeakerMemory())
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        vm.leaveRoom()
+        XCTAssertNil(vm.room)
+
+        // Stale WS snapshot arriving after leaveRoom MUST NOT resurrect room
+        ws.onEvent?(.snapshot(
+            room: WalkieRoom(roomCode: "KH7M4P", name: "Zombie", creatorUid: "u1"),
+            slot: .creator,
+            members: [:],
+            messages: []
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(vm.room)
+
+        // Slow REST send completing after leaveRoom returns false and leaves messages empty
+        let ok = await sendTask.value
+        XCTAssertFalse(ok)
+        XCTAssertTrue(vm.messages.isEmpty)
+    }
+
+    func testMessagesSortByClientCreatedAtMsAndDeduplicate() async {
+        await vm.createRoom()
+        let late = WalkieMessage(
+            id: "m2",
+            senderUid: "u2",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: "2",
+            translatedText: "two",
+            clientCreatedAtMs: 2000
+        )
+        let early = WalkieMessage(
+            id: "m1",
+            senderUid: "u1",
+            senderSlot: .creator,
+            senderName: "Alex",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "1",
+            translatedText: "หนึ่ง",
+            clientCreatedAtMs: 1000
+        )
+        ws.onEvent?(.messageCreated(message: late, room: nil))
+        ws.onEvent?(.messageCreated(message: early, room: nil))
+        ws.onEvent?(.messageCreated(message: late, room: nil)) // duplicate
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(vm.messages.map(\.id), ["m1", "m2"])
+    }
+
+    func testPartnerPresenceAppliesStalenessTimeoutToSpeakingTranslatingAndOnline() async {
+        await vm.createRoom()
+        let now = Date(timeIntervalSince1970: 10_000)
+
+        // Stale speaking (> 150s old) degrades to .offline instead of sticking "Speaking..." forever
+        vm.members["partner"] = WalkieRoomMember(
+            slot: .partner,
+            uid: "p1",
+            deviceId: "dp1",
+            displayName: "May",
+            status: .speaking,
+            lastSeenAtMs: (10_000 - 200) * 1000,
+            updatedAtMs: (10_000 - 200) * 1000
+        )
+        XCTAssertEqual(vm.partnerPresence(at: now), .offline)
+
+        // Fresh translating (< 150s old) reports .translating
+        vm.members["partner"]?.status = .translating
+        vm.members["partner"]?.updatedAtMs = (10_000 - 10) * 1000
+        XCTAssertEqual(vm.partnerPresence(at: now), .translating)
+
+        // Fresh online reports .online
+        vm.members["partner"]?.status = .online
+        XCTAssertEqual(vm.partnerPresence(at: now), .online)
+    }
+
+    func testCreateRoomDerivesPartnerLanguageFromMyLangAndSyncsOnChange() async {
+        vm.myLang = .et
+        await vm.createRoom(roomName: "Tallinn", partnerLanguage: .en, tone: .couple)
+        XCTAssertEqual(api.createdPartnerLanguage, .et)
+
+        vm.setMyLang(.en)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(api.updatedRoomPartnerLanguage, .en)
+    }
+
+    func testGenderPersistenceAndSenderGenderTTSReplay() async {
+        vm.setMyGender(.female)
+        XCTAssertEqual(persistence.loadWalkieMyGender(), .female)
+
+        await vm.createRoom()
+        vm.members["partner"] = WalkieRoomMember(
+            slot: .partner,
+            uid: "p1",
+            deviceId: "dp1",
+            displayName: "Laur",
+            gender: .male,
+            status: .online
+        )
+        let partnerMsg = WalkieMessage(
+            id: "m-partner",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "Laur",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi",
+            translatedText: "สวัสดีครับ",
+            clientCreatedAtMs: 1000
+        )
+        await vm.replayMessage(partnerMsg, slow: false)
+        // Replay must use the partner sender's gender (.male), NOT myGender (.female)!
+        XCTAssertEqual(api.ttsGenders.last, .male)
+    }
+
+    func testNearbyWalkieDiscoverySafePeerNameUTF8TruncationAndRoomValidation() {
+        let peer = NearbyWalkieDiscovery.makeSafePeerDisplayName(deviceId: String(repeating: "dev_1234567890", count: 10))
+        XCTAssertTrue(peer.hasPrefix("khuu-"))
+        XCTAssertLessThanOrEqual(peer.utf8.count, 63)
+        XCTAssertTrue(peer.allSatisfy(\.isASCII))
+
+        // Thai text truncation respects exact UTF-8 byte budget without splitting grapheme clusters
+        let thai = String(repeating: "กื้", count: 20) // 180 UTF-8 bytes
+        let truncated = NearbyWalkieDiscovery.truncateUTF8(thai, maxBytes: 64)
+        XCTAssertLessThanOrEqual(truncated.utf8.count, 64)
+        XCTAssertFalse(truncated.isEmpty)
+
+        XCTAssertTrue(NearbyWalkieDiscovery.isValidRoomCode("KH7M4P"))
+        XCTAssertFalse(NearbyWalkieDiscovery.isValidRoomCode("../../"))
+        XCTAssertFalse(NearbyWalkieDiscovery.isValidRoomCode("กขคงจฉ"))
+    }
+
+    func testLocalPersistenceAndKeychainStoreIsolatedRoundTrip() throws {
+        var s = UserSettings()
+        s.partnerLanguage = .et
+        s.enSpeakerName = "Laur"
+        persistence.saveSettings(s)
+        XCTAssertEqual(persistence.loadSettings().partnerLanguage, .et)
+        XCTAssertEqual(persistence.loadSettings().enSpeakerName, "Laur")
+
+        persistence.saveWalkieMyGender(.male)
+        XCTAssertEqual(persistence.loadWalkieMyGender(), .male)
+
+        // Atomic Keychain save + overwrite + read + delete on isolated service
+        try keychain.saveString("first-secret", for: .backendAPIToken)
+        XCTAssertEqual(keychain.readString(for: .backendAPIToken), "first-secret")
+        try keychain.saveString("updated-secret", for: .backendAPIToken)
+        XCTAssertEqual(keychain.readString(for: .backendAPIToken), "updated-secret")
+        keychain.delete(for: .backendAPIToken)
+        XCTAssertNil(keychain.readString(for: .backendAPIToken))
+    }
+}

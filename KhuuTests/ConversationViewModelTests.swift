@@ -1,0 +1,429 @@
+import Foundation
+import XCTest
+import os
+@testable import Khuu
+
+// MARK: - Deterministic Protocol Fakes
+
+private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
+    private struct State {
+        var translateHandler: (@Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO)?
+        var voiceTurnHandler: (@Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO)?
+        var ttsHandler: (@Sendable (TTSRequestDTO) async throws -> Data)?
+        var translateCalls: Int = 0
+        var voiceTurnCalls: Int = 0
+        var ttsRequests: [TTSRequestDTO] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    func setTranslateHandler(_ h: @escaping @Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO) {
+        lock.withLockUnchecked { $0.translateHandler = h }
+    }
+
+    func setVoiceTurnHandler(_ h: @escaping @Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO) {
+        lock.withLockUnchecked { $0.voiceTurnHandler = h }
+    }
+
+    func setTTSHandler(_ h: @escaping @Sendable (TTSRequestDTO) async throws -> Data) {
+        lock.withLockUnchecked { $0.ttsHandler = h }
+    }
+
+    var voiceTurnCallCount: Int { lock.withLockUnchecked { $0.voiceTurnCalls } }
+    var ttsRequests: [TTSRequestDTO] { lock.withLockUnchecked { $0.ttsRequests } }
+
+    func currentBaseURLString() -> String { "https://khuu.test" }
+    func currentAPIToken() -> String { "test-token" }
+    func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO { HealthResponseDTO(ok: true) }
+    func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities {
+        LiveCapabilities(
+            providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false),
+            defaultModel: .gemini4Hydrogen,
+            models: [],
+            defaultTts: .gemini38Tts,
+            ttsBackends: []
+        )
+    }
+
+    func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
+        let handler = lock.withLockUnchecked { state -> (@Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO)? in
+            state.translateCalls += 1
+            return state.translateHandler
+        }
+        if let handler { return try await handler(request) }
+        return TranslateResponseDTO(translation: "translated:\(request.text)", phonetic: "", alternatives: [])
+    }
+
+    func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
+        let handler = lock.withLockUnchecked { state -> (@Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO)? in
+            state.voiceTurnCalls += 1
+            return state.voiceTurnHandler
+        }
+        if let handler { return try await handler(request) }
+        return VoiceTurnResponseDTO(
+            transcript: "Hello",
+            translation: "สวัสดี",
+            phonetic: "sa-wat-di",
+            alternatives: [],
+            detectedSourceLang: .en,
+            targetLang: .th
+        )
+    }
+
+    func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?) {
+        let handler = lock.withLockUnchecked { state -> (@Sendable (TTSRequestDTO) async throws -> Data)? in
+            state.ttsRequests.append(request)
+            return state.ttsHandler
+        }
+        if let handler { return (try await handler(request), "audio/wav") }
+        return (Data([0x52, 0x49, 0x46, 0x46]), "audio/wav")
+    }
+
+    func fetchTTS(_ request: TTSRequestDTO, walkieToken: String?) async throws -> Data {
+        try await fetchTTSAudio(request, walkieToken: walkieToken).data
+    }
+
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String { "" }
+
+    func createWalkieRoom(deviceId: String, displayName: String, roomName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender, tone: ToneRegister, partnerLanguage: PartnerLanguage) async throws -> WalkieRoomResponseDTO {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func joinWalkieRoom(roomCode: String, deviceId: String, memberToken: String?, displayName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender) async throws -> WalkieRoomResponseDTO {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func updateWalkieRoom(roomCode: String, memberToken: String, name: String?, tone: ToneRegister?, partnerLanguage: PartnerLanguage?) async throws -> WalkieRoom {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func updateWalkieMember(roomCode: String, memberToken: String, displayName: String?, lang: LanguageCode?, uiLocale: LanguageCode?, gender: SpeakerGender?, status: WalkieMemberStatus?, voiceAutoPlay: Bool?) async throws -> WalkieRoomMember {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func postWalkieMessage(roomCode: String, memberToken: String, senderName: String, sourceLang: LanguageCode, targetLang: LanguageCode, originalText: String, translatedText: String, phonetic: String, tone: ToneRegister, inputMode: String) async throws -> WalkieMessage {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func correctWalkieMessage(roomCode: String, messageId: String, memberToken: String, originalText: String, translatedText: String, phonetic: String) async throws -> WalkieMessage {
+        fatalError("Unused in ConversationViewModelTests")
+    }
+    func clearWalkieMessages(roomCode: String, memberToken: String) async throws {}
+}
+
+private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendable {
+    private struct State {
+        var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
+        var onRttMeasured: (@Sendable (Double) -> Void)?
+        var onDisconnected: (@Sendable (String?) -> Void)?
+        var onReconnecting: (@Sendable (Int) -> Void)?
+        var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
+        var connectedOptions: [LiveSessionStartOptions] = []
+        var sentFrames: [ClientLiveFrame] = []
+        var disconnectCount: Int = 0
+        var forceReconnectCount: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var onFrame: (@Sendable (ServerLiveFrame) -> Void)? {
+        get { lock.withLockUnchecked { $0.onFrame } }
+        set { lock.withLockUnchecked { $0.onFrame = newValue } }
+    }
+    var onRttMeasured: (@Sendable (Double) -> Void)? {
+        get { lock.withLockUnchecked { $0.onRttMeasured } }
+        set { lock.withLockUnchecked { $0.onRttMeasured = newValue } }
+    }
+    var onDisconnected: (@Sendable (String?) -> Void)? {
+        get { lock.withLockUnchecked { $0.onDisconnected } }
+        set { lock.withLockUnchecked { $0.onDisconnected = newValue } }
+    }
+    var onReconnecting: (@Sendable (Int) -> Void)? {
+        get { lock.withLockUnchecked { $0.onReconnecting } }
+        set { lock.withLockUnchecked { $0.onReconnecting = newValue } }
+    }
+    var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
+        get { lock.withLockUnchecked { $0.optionsProvider } }
+        set { lock.withLockUnchecked { $0.optionsProvider = newValue } }
+    }
+
+    var connectedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.connectedOptions } }
+    var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
+
+    func connect(options: LiveSessionStartOptions) {
+        lock.withLockUnchecked { $0.connectedOptions.append(options) }
+    }
+    func disconnect() {
+        lock.withLockUnchecked { $0.disconnectCount += 1 }
+    }
+    func updateOptions(_ options: LiveSessionStartOptions) {}
+    func reconnectNowIfWaiting() {}
+    func forceReconnect() {
+        lock.withLockUnchecked { $0.forceReconnectCount += 1 }
+    }
+    func send(_ frame: ClientLiveFrame) {
+        lock.withLockUnchecked { $0.sentFrames.append(frame) }
+    }
+}
+
+private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
+    private struct State {
+        var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
+        var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)?
+        var onEngineError: (@Sendable (String) -> Void)?
+        var onMutedSpeechDetected: (@Sendable () -> Void)?
+        var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
+        var manualWavBase64: String? = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
+        var playedWavCount: Int = 0
+        var stopAllCount: Int = 0
+        var isMuted: Bool = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? {
+        get { lock.withLockUnchecked { $0.onCaptureFrame } }
+        set { lock.withLockUnchecked { $0.onCaptureFrame = newValue } }
+    }
+    var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? {
+        get { lock.withLockUnchecked { $0.onPlaybackStateChanged } }
+        set { lock.withLockUnchecked { $0.onPlaybackStateChanged = newValue } }
+    }
+    var onEngineError: (@Sendable (String) -> Void)? {
+        get { lock.withLockUnchecked { $0.onEngineError } }
+        set { lock.withLockUnchecked { $0.onEngineError = newValue } }
+    }
+    var onMutedSpeechDetected: (@Sendable () -> Void)? {
+        get { lock.withLockUnchecked { $0.onMutedSpeechDetected } }
+        set { lock.withLockUnchecked { $0.onMutedSpeechDetected = newValue } }
+    }
+    var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? {
+        get { lock.withLockUnchecked { $0.onAmbientNoisyChanged } }
+        set { lock.withLockUnchecked { $0.onAmbientNoisyChanged = newValue } }
+    }
+    var isVoiceProcessingActive: Bool { true }
+    var isDualRouteChannelMapApplied: Bool { false }
+
+    var playedWavCount: Int { lock.withLockUnchecked { $0.playedWavCount } }
+    var stopAllCount: Int { lock.withLockUnchecked { $0.stopAllCount } }
+
+    func updateConfig(_ config: AudioCaptureConfig) {}
+    func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
+    func setModelResponding(_ responding: Bool) {}
+    func setForcedHold(ms: Double) {}
+    func notifyTurnCompleted() {}
+    func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
+    func clearManualCaptureBuffer() {}
+    func exportManualCaptureWavBase64() -> String? { lock.withLockUnchecked { $0.manualWavBase64 } }
+    func stopCaptureAndExportManualWavBase64() async -> String? { lock.withLockUnchecked { $0.manualWavBase64 } }
+    func takeCapturedTurnPCM24k(turnId: Int) -> Data? { nil }
+    func startCapture(clearManualBuffer: Bool) {}
+    func stopCapture() {}
+    func stopAll() { lock.withLockUnchecked { $0.stopAllCount += 1 } }
+    func startMicModeProbe() async throws {}
+    func stopMicModeProbe() {}
+    func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {}
+    func flushLivePlayback() {}
+    func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
+        lock.withLockUnchecked { $0.playedWavCount += 1 }
+        onComplete?()
+    }
+    func stopReplay() {}
+}
+
+// MARK: - ConversationViewModel Unit Tests
+
+@MainActor
+final class ConversationViewModelTests: XCTestCase {
+    private var suiteName: String!
+    private var defaults: UserDefaults!
+    private var keychain: KeychainStore!
+    private var api: FakeKhuuAPI!
+    private var ws: FakeLiveWebSocket!
+    private var engine: FakeLiveAudioEngine!
+    private var route: AudioRouteController!
+    private var vm: ConversationViewModel!
+
+    override func setUp() async throws {
+        suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suiteName)!
+        keychain = KeychainStore(service: suiteName)
+        api = FakeKhuuAPI()
+        ws = FakeLiveWebSocket()
+        engine = FakeLiveAudioEngine()
+        route = AudioRouteController()
+
+        vm = ConversationViewModel(
+            api: api,
+            ws: ws,
+            audioEngine: engine,
+            audioRoute: route,
+            persistence: LocalPersistence(defaults: defaults),
+            keychain: keychain,
+            wireAudioRouteCallbacks: false,
+            micPermissionProvider: { true }
+        )
+        vm.settings.autoPlayAudio = false
+    }
+
+    override func tearDown() async throws {
+        vm.stopLiveSession()
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    func testCorrectTurnReLooksUpIndexAfterAwaitAndDoesNotCrashWhenCleared() async {
+        await vm.sendTextTurn(text: "Hello", speaker: .en)
+        XCTAssertEqual(vm.turns.count, 1)
+        let turnId = vm.turns[0].id
+
+        api.setTranslateHandler { _ in
+            try? await Task.sleep(for: .milliseconds(60))
+            return TranslateResponseDTO(translation: "สวัสดีครับ", phonetic: "", alternatives: [])
+        }
+
+        let correctTask = Task { @MainActor in
+            await vm.correctTurn(turnId: turnId, correctedOriginal: "Hello there")
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        vm.clearConversation()
+
+        let result = await correctTask.value
+        XCTAssertFalse(result)
+        XCTAssertTrue(vm.turns.isEmpty)
+    }
+
+    func testAutoLiveLifecycleInterruptionAndDiagnosticsReset() async {
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .connecting)
+
+        ws.onFrame?(.ready(model: "soniox-hydrogen", liveModel: .gemini4Hydrogen, liveTts: .gemini38Tts, sttRegion: "eu"))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+        XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-hydrogen")
+        XCTAssertTrue(vm.diagnostics.isFullDuplex)
+
+        // Interruption began -> visibly muted; ended with shouldResume=false -> stays visibly muted
+        vm.handleAudioInterruption(began: true, shouldResume: false)
+        XCTAssertTrue(vm.isMicMuted)
+        XCTAssertEqual(vm.liveState, .muted)
+
+        vm.handleAudioInterruption(began: false, shouldResume: false)
+        XCTAssertTrue(vm.isMicMuted)
+        XCTAssertEqual(vm.liveState, .muted)
+
+        // Stop resets transient diagnostics and calls stopAll()
+        vm.stopLiveSession()
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertNil(vm.diagnostics.sessionModel)
+        XCTAssertFalse(vm.diagnostics.isFullDuplex)
+        XCTAssertGreaterThan(engine.stopAllCount, 0)
+    }
+
+    func testManualTurnDoesNotPrematurelySubmitOnWSDisconnectWhileSpeakingAndSubmitsOnceOnFinish() async {
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .speaking)
+
+        // WS disconnects while user is STILL speaking — must NOT prematurely call REST or stop recording
+        ws.onDisconnected?("Socket closed")
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .speaking)
+        XCTAssertEqual(api.voiceTurnCallCount, 0)
+
+        // Now user finishes speaking -> submits full WAV via REST fallback exactly once
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(api.voiceTurnCallCount, 1)
+        XCTAssertEqual(vm.turns.count, 1)
+        XCTAssertEqual(vm.turns[0].translatedText, "สวัสดี")
+    }
+
+    func testReplayTurnGuardsAgainstStaleResponseAndScopesCacheKeyByGender() async {
+        let turn = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+
+        api.setTTSHandler { _ in
+            try? await Task.sleep(for: .milliseconds(60))
+            return Data([0x52, 0x49, 0x46, 0x46])
+        }
+
+        // Start replay and immediately cancel before TTS fetch returns -> must NOT play stale audio
+        let replayTask = Task { @MainActor in
+            await vm.replayTurn(turn, slow: false)
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        vm.stopReplay()
+        await replayTask.value
+        XCTAssertEqual(engine.playedWavCount, 0)
+
+        // Now replay with male voice -> caches under male gender
+        api.setTTSHandler { _ in Data([0x52, 0x49, 0x46, 0x46]) }
+        vm.settings.enSpeakerGender = .male
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(engine.playedWavCount, 1)
+        let requestsAfterMale = api.ttsRequests.count
+
+        // Replaying with SAME gender hits cache (no extra API call)
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(api.ttsRequests.count, requestsAfterMale)
+
+        // Switching gender MUST miss cache and fetch with the new gender
+        vm.settings.enSpeakerGender = .female
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(api.ttsRequests.count, requestsAfterMale + 1)
+        XCTAssertEqual(api.ttsRequests.last?.voiceGender, .female)
+    }
+
+    func testPersistDevSettingsDisabledClearsServerOverridesAndGatheringPreservesTwoPersonModel() async {
+        vm.settings.liveModel = .gemini4Live
+        vm.setGatheringMode(true)
+        // User's 2-person model is preserved in settings while Gathering connects with an LLM translator!
+        XCTAssertEqual(vm.settings.liveModel, .gemini4Live)
+        await vm.startAutoLive()
+        XCTAssertEqual(ws.connectedOptions.last?.liveModel, .gemini4Hydrogen)
+
+        // Disabling devSettings while live sends explicit devConfigUpdate(nil) -> {"devConfig":{}}
+        vm.devSettings.enabled = false
+        vm.persistDevSettings()
+        let sentDevClear = ws.sentFrames.contains { frame in
+            if case .devConfigUpdate(let cfg) = frame {
+                return cfg == nil
+            }
+            return false
+        }
+        XCTAssertTrue(sentDevClear)
+    }
+
+    func testAppIntentLaunchCoordinatorAndQuickTranslateGenderResolution() {
+        let coord = AppIntentLaunchCoordinator.shared
+        let prevHandler = coord.onAction
+        defer {
+            coord.onAction = prevHandler
+            _ = coord.consumeQueuedAction()
+        }
+
+        coord.onAction = nil
+        coord.trigger(.startGathering)
+        XCTAssertEqual(coord.consumeQueuedAction(), .startGathering)
+        XCTAssertNil(coord.consumeQueuedAction())
+
+        var settings = UserSettings()
+        settings.enSpeakerGender = .male
+        settings.thSpeakerGender = .female
+        XCTAssertEqual(
+            QuickTranslateTextIntent.resolvedSpeakerGender(phrase: "สวัสดี", sourceLang: nil, settings: settings),
+            .female
+        )
+        XCTAssertEqual(
+            QuickTranslateTextIntent.resolvedSpeakerGender(phrase: "Good morning", sourceLang: nil, settings: settings),
+            .male
+        )
+        XCTAssertEqual(
+            QuickTranslateTextIntent.resolvedSpeakerGender(phrase: "123", sourceLang: .th, settings: settings),
+            .female
+        )
+    }
+}

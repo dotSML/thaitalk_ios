@@ -43,6 +43,7 @@ public final class WalkieViewModel {
     private let keychain: KeychainStore
     private let haptics: HapticsController?
     private let networkMonitor: NetworkMonitor?
+    private let micPermissionProvider: (@Sendable () async -> Bool)?
     private let deviceId: String
 
     private var activeMemberToken: String? = nil
@@ -65,7 +66,8 @@ public final class WalkieViewModel {
         persistence: LocalPersistence,
         keychain: KeychainStore,
         haptics: HapticsController? = nil,
-        networkMonitor: NetworkMonitor? = nil
+        networkMonitor: NetworkMonitor? = nil,
+        micPermissionProvider: (@Sendable () async -> Bool)? = nil
     ) {
         self.api = api
         self.ws = ws
@@ -75,6 +77,7 @@ public final class WalkieViewModel {
         self.keychain = keychain
         self.haptics = haptics
         self.networkMonitor = networkMonitor
+        self.micPermissionProvider = micPermissionProvider
 
         self.myName = persistence.loadWalkieMyName()
         self.myLang = persistence.loadWalkieMyLang()
@@ -186,6 +189,9 @@ public final class WalkieViewModel {
 
     @discardableResult
     public func requestNotificationPermission() async -> UNAuthorizationStatus {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+            return .notDetermined
+        }
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         return settings.authorizationStatus
@@ -392,10 +398,14 @@ public final class WalkieViewModel {
         defer { isStartingRecording = false }
 
         let granted: Bool
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted: granted = true
-        case .undetermined: granted = await AVAudioApplication.requestRecordPermission()
-        default: granted = false
+        if let micPermissionProvider {
+            granted = await micPermissionProvider()
+        } else {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted: granted = true
+            case .undetermined: granted = await AVAudioApplication.requestRecordPermission()
+            default: granted = false
+            }
         }
         guard roomSessionId == expectedSession, room != nil, activeMemberToken != nil else { return }
         guard granted else {
@@ -933,6 +943,7 @@ public final class WalkieViewModel {
     }
 
     private func scheduleLocalNotification(for msg: WalkieMessage) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         let content = UNMutableNotificationContent()
         content.title = msg.senderName
         content.body = msg.translatedText.isEmpty ? msg.originalText : msg.translatedText

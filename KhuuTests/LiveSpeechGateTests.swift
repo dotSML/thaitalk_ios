@@ -3,9 +3,9 @@ import XCTest
 @testable import Khuu
 
 final class LiveSpeechGateTests: XCTestCase {
-    private func makeToneBase64(amplitude: Float = 0.25, samples: Int = 320) -> String {
+    private func makeToneBase64(amplitude: Float = 0.25, samples: Int = 320, phaseOffset: Float = 0) -> String {
         let pcm = (0..<samples).map { i in
-            amplitude * sinf(Float(i) * 0.15)
+            amplitude * sinf(Float(i) * 0.15 + phaseOffset)
         }
         return PCMCodec.encodeFloat32ToInt16Base64WithMetrics(pcm).base64
     }
@@ -63,10 +63,11 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertGreaterThan(flushedBytes, 640) // more than a single 320-sample frame
     }
 
-    func testHangoverClosesWithCosineFadeOut() {
+    func testHangoverClosesWithCosineFadeOutAndDoesNotDuplicateOnQuickResume() {
         let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 40))
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = makeToneBase64(amplitude: 0.3)
+        let resumeFrame = makeToneBase64(amplitude: 0.4, phaseOffset: 1.0)
 
         // Open gate with processor speech hint
         let open = gate.evaluateFrame(
@@ -112,27 +113,154 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertEqual(closed.framesToSend.count, 1)
         XCTAssertNotEqual(closed.framesToSend[0], silence)
         XCTAssertNotEqual(closed.framesToSend[0], frame)
+
+        // Quick speech resume on the very next frame must NOT re-emit the already-sent boundary frame from pre-roll
+        let resumed = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: resumeFrame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                isProcessorSpeech: true,
+                nowMs: 60,
+                coalescePreRoll: false
+            )
+        )
+        XCTAssertTrue(resumed.gateOpen)
+        XCTAssertEqual(resumed.framesToSend, [resumeFrame])
     }
 
     func testShieldedWipesPreRollAndClosesGate() {
         let gate = LiveSpeechGate()
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
-        let frame = makeToneBase64(amplitude: 0.2)
+        let quietFrame = makeToneBase64(amplitude: 0.01, phaseOffset: 0.2)
+        let speechFrame = makeToneBase64(amplitude: 0.25, phaseOffset: 0.8)
 
-        _ = gate.evaluateFrame(
+        // Populate pre-roll with 4 quiet frames
+        for i in 0..<4 {
+            _ = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: quietFrame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0004,
+                    noiseFloor: 0.002,
+                    nowMs: Double(i * 20)
+                )
+            )
+        }
+        XCTAssertFalse(gate.isGateOpen)
+
+        // Shield wipes pre-roll
+        gate.onShielded()
+        XCTAssertFalse(gate.isGateOpen)
+
+        // Immediate speech opening must send ONLY the new speech frame (pre-roll was wiped)
+        let opened = gate.evaluateFrame(
             SpeechGateFrameInput(
-                pcmBase64: frame,
+                pcmBase64: speechFrame,
                 silenceBase64: silence,
                 samplesLength: 320,
                 frameRms: 0.1,
                 noiseFloor: 0.002,
                 isProcessorSpeech: true,
-                nowMs: 0
+                nowMs: 100,
+                coalescePreRoll: false
+            )
+        )
+        XCTAssertTrue(opened.gateOpen)
+        XCTAssertEqual(opened.framesToSend, [speechFrame])
+
+        // Shield while open also closes gate immediately
+        gate.onShielded()
+        XCTAssertFalse(gate.isGateOpen)
+    }
+
+    func testPlaybackBargeInAndRejectedNoiseSuppression() {
+        let gate = LiveSpeechGate()
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = makeToneBase64(amplitude: 0.2)
+
+        // Rejected noise (e.g. music/clapping) cannot open gate even with high RMS
+        for i in 0..<5 {
+            let res = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.2,
+                    noiseFloor: 0.003,
+                    isProcessorSpeech: false,
+                    isRejectedNoise: true,
+                    nowMs: Double(i * 20)
+                )
+            )
+            XCTAssertFalse(res.gateOpen)
+        }
+
+        // Open gate in idle
+        _ = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.003,
+                isProcessorSpeech: true,
+                nowMs: 200
             )
         )
         XCTAssertTrue(gate.isGateOpen)
 
-        gate.onShielded()
-        XCTAssertFalse(gate.isGateOpen)
+        // Playback starts while user is quiet -> gate closes immediately (not loud barge-in)
+        let quietDuringPlayback = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.001,
+                noiseFloor: 0.003,
+                playbackActive: true,
+                nowMs: 220,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertFalse(quietDuringPlayback.gateOpen)
+
+        // Sustained loud barge-in (4 frames = 80ms = playbackOnsetMs) re-opens during playback
+        var bargeRes = quietDuringPlayback
+        for i in 0..<4 {
+            bargeRes = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.15,
+                    noiseFloor: 0.003,
+                    playbackActive: true,
+                    nowMs: 240 + Double(i * 20)
+                )
+            )
+        }
+        XCTAssertTrue(bargeRes.gateOpen)
+    }
+
+    func testCoalesceSplitsLargePreRollIntoEvenAlignedChunksWithinLimit() {
+        let singleChunk = Data(repeating: 0x2A, count: 640).base64EncodedString()
+        // 32 chunks * 640 bytes = 20,480 bytes (> 3 * 6400)
+        let chunks = Array(repeating: singleChunk, count: 32)
+        let coalesced = LiveSpeechGate.coalescePcm16Base64Chunks(chunks, maxSingleFrameBytes: 6400)
+
+        XCTAssertEqual(coalesced.count, 4) // 6400 + 6400 + 6400 + 1280
+        var totalBytes = 0
+        for part in coalesced {
+            let bytes = Data(base64Encoded: part)?.count ?? 0
+            XCTAssertLessThanOrEqual(bytes, 6400)
+            XCTAssertEqual(bytes % 2, 0)
+            XCTAssertGreaterThan(bytes, 0)
+            totalBytes += bytes
+        }
+        XCTAssertEqual(totalBytes, 20_480)
     }
 }

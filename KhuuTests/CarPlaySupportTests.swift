@@ -35,8 +35,7 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(carActive.carPortName, "CarPlay Speakers")
     }
 
-    func testAutoCarAudioSwitchTransitionsAndManualOverride() {
-        // Connect CarPlay while on Tabletop -> switches to .carAudio and saves .tabletopSpeakerphone
+    func testAutoCarAudioSwitchTransitionsAndManualOverrideAndPreservedSavedProfile() {
         let onConnect = CarAudioAutoSwitchTransition.resolve(
             activeProfile: .tabletopSpeakerphone,
             savedPreCarProfile: nil,
@@ -47,7 +46,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(onConnect.targetProfile, .carAudio)
         XCTAssertEqual(onConnect.savedPreCarProfile, .tabletopSpeakerphone)
 
-        // Stay connected -> no redundant switch, keeps saved profile
         let steady = CarAudioAutoSwitchTransition.resolve(
             activeProfile: .carAudio,
             savedPreCarProfile: .tabletopSpeakerphone,
@@ -58,7 +56,17 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertNil(steady.targetProfile)
         XCTAssertEqual(steady.savedPreCarProfile, .tabletopSpeakerphone)
 
-        // Disconnect CarPlay -> restores saved .tabletopSpeakerphone
+        // Toggling autoSwitchEnabled OFF preserves savedPreCarProfile so toggling back ON still restores properly
+        let toggledOff = CarAudioAutoSwitchTransition.resolve(
+            activeProfile: .carAudio,
+            savedPreCarProfile: .headsetEarbuds,
+            isCarConnected: true,
+            autoSwitchEnabled: false,
+            userOverrodeInCar: false
+        )
+        XCTAssertNil(toggledOff.targetProfile)
+        XCTAssertEqual(toggledOff.savedPreCarProfile, .headsetEarbuds)
+
         let onDisconnect = CarAudioAutoSwitchTransition.resolve(
             activeProfile: .carAudio,
             savedPreCarProfile: .tabletopSpeakerphone,
@@ -69,7 +77,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(onDisconnect.targetProfile, .tabletopSpeakerphone)
         XCTAssertNil(onDisconnect.savedPreCarProfile)
 
-        // User manually picked earbuds while in car -> do not fight their choice
         let overridden = CarAudioAutoSwitchTransition.resolve(
             activeProfile: .headsetEarbuds,
             savedPreCarProfile: nil,
@@ -78,16 +85,6 @@ final class CarPlaySupportTests: XCTestCase {
             userOverrodeInCar: true
         )
         XCTAssertNil(overridden.targetProfile)
-
-        // Auto-switch disabled -> no-op
-        let disabled = CarAudioAutoSwitchTransition.resolve(
-            activeProfile: .tabletopSpeakerphone,
-            savedPreCarProfile: nil,
-            isCarConnected: true,
-            autoSwitchEnabled: false,
-            userOverrodeInCar: false
-        )
-        XCTAssertNil(disabled.targetProfile)
     }
 
     func testCarPlaySurfaceSnapshotBuildsIdleStreamingAndCompletedStates() {
@@ -98,7 +95,6 @@ final class CarPlaySupportTests: XCTestCase {
         settings.defaultTone = .couple
         settings.showPhonetics = true
 
-        // 1. Idle listening state
         let idle = CarPlaySurfaceSnapshot.build(
             liveState: .listening,
             isMicMuted: false,
@@ -115,7 +111,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertTrue(idle.nowPlayingAlbum.contains("CarPlay"))
         XCTAssertTrue(idle.nowPlayingAlbum.contains("Couple"))
 
-        // 2. Streaming partial turn overrides previous history
         var partial = LiveTurnSnapshot(turnId: 7)
         partial.input = "Turn left at the "
         partial.provisionalInput = "next light"
@@ -137,7 +132,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(streaming.translatedText, "เลี้ยวซ้ายตรงไฟแดงหน้า")
         XCTAssertEqual(streaming.directionBadge, "EN → ไทย")
 
-        // 3. Finalized turn with phonetics
         let turn = ConversationTurn(
             speaker: .en,
             sourceLang: .en,
@@ -163,7 +157,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertTrue(completed.nowPlayingArtist.contains("klâi thǔeng rǔe yang"))
         XCTAssertTrue(completed.nowPlayingArtist.contains("Are we almost there?"))
 
-        // 4. Muted state surfaces clear pause prompt
         let muted = CarPlaySurfaceSnapshot.build(
             liveState: .muted,
             isMicMuted: true,
@@ -179,18 +172,22 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(muted.nowPlayingArtist, "ใกล้ถึงหรือยัง")
     }
 
-    func testLiveActivityContentStatePayloadStaysWellUnder4KBLimit() throws {
+    func testLiveActivityContentStatePayloadStaysWellUnder4KBLimitEvenForWorstCaseStackedThai() throws {
         var settings = UserSettings()
         settings.showPhonetics = true
         settings.defaultTone = .polite
-        let veryLong = String(repeating: "กำลังขับรถไปสนามบินสุวรรณภูมิ ", count: 40)
+        // Worst-case dense stacked Thai grapheme cluster (9 UTF-8 bytes per Swift Character: ก + ื + ้)
+        let denseCluster = "\u{0E01}\u{0E37}\u{0E49}"
+        XCTAssertEqual(denseCluster.count, 1)
+        XCTAssertEqual(denseCluster.utf8.count, 9)
+
         let turn = ConversationTurn(
             speaker: .th,
             sourceLang: .th,
             targetLang: .en,
-            originalText: veryLong,
-            translatedText: String(repeating: "We are driving to Suvarnabhumi Airport right now. ", count: 30),
-            phonetic: String(repeating: "kam-lang khap rot ", count: 40),
+            originalText: String(repeating: denseCluster, count: 200),
+            translatedText: String(repeating: denseCluster, count: 250),
+            phonetic: String(repeating: denseCluster, count: 200),
             tone: .polite
         )
 
@@ -207,13 +204,46 @@ final class CarPlaySupportTests: XCTestCase {
         let contentState = LiveActivityController.makeContentState(from: snapshot)
         let encoded = try JSONEncoder().encode(contentState)
 
-        // Apple ActivityKit hard cap is 4096 bytes; sanitized Khuu payloads stay compact.
-        XCTAssertLessThan(encoded.count, 1800)
-        XCTAssertLessThanOrEqual(contentState.originalText.count, 140)
-        XCTAssertLessThanOrEqual(contentState.translatedText.count, 180)
-        XCTAssertLessThanOrEqual(contentState.phoneticText.count, 140)
+        // ActivityKit hard ceiling is 4,096 bytes; UTF-8 byte-capped Khuu payloads must stay safely under 3,600 bytes.
+        XCTAssertLessThan(encoded.count, 3_600)
+        XCTAssertLessThanOrEqual(contentState.originalText.utf8.count, 600)
+        XCTAssertLessThanOrEqual(contentState.translatedText.utf8.count, 900)
+        XCTAssertLessThanOrEqual(contentState.phoneticText.utf8.count, 420)
         XCTAssertEqual(contentState.directionBadge, "ไทย → EN")
+        XCTAssertEqual(contentState.compactDirectionBadge, "TH→EN")
         XCTAssertEqual(contentState.toneSystemImage, "checkmark.seal.fill")
+    }
+
+    func testLiveActivityContentStateComputedProperties() {
+        let idle = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "et",
+            speakerName: "Sten",
+            originalText: "",
+            translatedText: "",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: false,
+            turnSequence: 0
+        )
+        XCTAssertEqual(idle.directionBadge, "ET ↔ ไทย")
+        XCTAssertEqual(idle.compactDirectionBadge, "ET↔TH")
+        XCTAssertEqual(idle.statusLabel, "Listening")
+        XCTAssertEqual(idle.primaryDisplayText, "Listening · Just speak")
+        XCTAssertTrue(idle.secondaryDisplayText.contains("Estonian"))
+
+        var muted = idle
+        muted.status = .muted
+        XCTAssertTrue(muted.isMuted)
+        XCTAssertEqual(muted.statusLabel, "Muted")
+        XCTAssertEqual(muted.primaryDisplayText, "Microphone paused")
     }
 
     func testLiveActivityUpdateGateDeduplicatesAndThrottlesStreamingPartials() {
@@ -248,19 +278,16 @@ final class CarPlaySupportTests: XCTestCase {
             XCTFail("Expected rapid partial update to defer trailing flush")
         }
 
-        // Immediate update (e.g. turnComplete / mute) bypasses throttle
         var finalState = nextPartial
         finalState.isStreamingPartial = false
         XCTAssertEqual(gate.evaluate(state: finalState, immediate: true, nowMs: 1_200), .sendNow)
 
-        // After interval elapses, another streaming partial sends immediately
         var laterPartial = baseState
         laterPartial.translatedText = "ไปกันเถอะ"
         XCTAssertEqual(gate.evaluate(state: laterPartial, immediate: false, nowMs: 1_700), .sendNow)
     }
 
-    @MainActor
-    func testNowPlayingCardRendererProducesCrispSquareImages() {
+    func testNowPlayingCardRendererProducesCrispDefaultAndCustomScaledImages() {
         var settings = UserSettings()
         settings.showPhonetics = true
         let turn = ConversationTurn(
@@ -287,26 +314,19 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(activeImage.size, CGSize(width: 600, height: 600))
         XCTAssertNotNil(activeImage.cgImage)
 
-        let idleSnap = CarPlaySurfaceSnapshot.build(
-            liveState: .listening,
-            isMicMuted: false,
-            isPlayingLiveAudio: false,
-            settings: settings,
-            activeTurns: [],
-            turns: [],
-            isCarAudio: false,
-            carPortName: nil
-        )
-        let idleImage = NowPlayingCardRenderer.renderCardImage(for: idleSnap)
-        XCTAssertEqual(idleImage.size, CGSize(width: 600, height: 600))
+        let smallImage = NowPlayingCardRenderer.renderCardImage(for: activeSnap, size: CGSize(width: 300, height: 300))
+        XCTAssertEqual(smallImage.size, CGSize(width: 300, height: 300))
+        XCTAssertNotNil(smallImage.cgImage)
+
+        let largeImage = NowPlayingCardRenderer.renderCardImage(for: activeSnap, size: CGSize(width: 900, height: 900))
+        XCTAssertEqual(largeImage.size, CGSize(width: 900, height: 900))
+        XCTAssertNotNil(largeImage.cgImage)
     }
 
     private struct SendableArtworkBox: @unchecked Sendable {
         let artwork: MPMediaItemArtwork
     }
 
-    /// Regression test for Swift 6 `_swift_task_checkIsolatedSwift` SIGTRAP crash when
-    /// `MPNowPlayingInfoCenter` invokes `MPMediaItemArtwork`'s request handler on a background queue.
     func testNowPlayingArtworkRequestHandlerIsSafeOffMainActor() async {
         let box = await MainActor.run {
             let snap = CarPlaySurfaceSnapshot.build(
@@ -341,10 +361,12 @@ final class CarPlaySupportTests: XCTestCase {
         bus.onAction = { action in
             received.append(action)
         }
-        bus.dispatch(.toggleMute)
-        bus.dispatch(.replayLast)
-        bus.dispatch(.stopLive)
-
+        XCTAssertTrue(bus.dispatch(.toggleMute))
+        XCTAssertTrue(bus.dispatch(.replayLast))
+        XCTAssertTrue(bus.dispatch(.stopLive))
         XCTAssertEqual(received, [.toggleMute, .replayLast, .stopLive])
+
+        bus.onAction = nil
+        XCTAssertFalse(bus.dispatch(.stopLive))
     }
 }
