@@ -41,6 +41,7 @@ jobs:
       build_number: ${{ steps.meta.outputs.build_number }}
       tag: ${{ steps.meta.outputs.tag }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
 
     steps:
       - name: Checkout repository
@@ -143,33 +144,9 @@ jobs:
           ls -lh dist/Khuu.ipa
           shasum -a 256 dist/Khuu.ipa
 
-      - name: Upload unsigned IPA workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Khuu-unsigned-ipa
-          path: dist/Khuu.ipa
-          retention-days: 30
-
-  publish-release:
-    name: Publish GitHub Release & Stage SideStore source.json
-    needs: build-and-test
-    if: needs.build-and-test.outputs.should_publish == 'true'
-    runs-on: ubuntu-latest
-    outputs:
-      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download unsigned IPA artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: Khuu-unsigned-ipa
-          path: dist
-
       - name: Check whether GitHub Pages is enabled
         id: check_pages
+        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -177,46 +154,31 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::GitHub Pages is not enabled on this repository. Khuu.ipa and source.json will still be published to the GitHub Release; enable Pages (or make repo public) to auto-deploy SideStore OTA."
+            echo "::notice::GitHub Pages is not enabled on this repository. Khuu.ipa and source.json will be published to the GitHub Release; enable Pages (or make repo public) to auto-deploy SideStore OTA."
           fi
 
-      - name: Setup GitHub Pages
-        id: pages
-        if: steps.check_pages.outputs.enabled == 'true'
-        uses: actions/configure-pages@v6
-
-      - name: Generate AltSource v2 source.json & stage icon for SideStore
-        env:
-          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
-        run: |
-          mkdir -p pages
-          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
-          if [[ -n "${PAGES_BASE_URL}" ]]; then
-            BASE_URL="${PAGES_BASE_URL%/}"
-          else
-            BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
-          fi
-          ICON_URL="${BASE_URL}/icon.png"
-          EXISTING_ARG=()
-          if curl -fsSL "${BASE_URL}/source.json" -o /tmp/existing-source.json 2>/dev/null; then
-            EXISTING_ARG=(--existing /tmp/existing-source.json)
-          fi
-          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ needs.build-and-test.outputs.tag }}/Khuu.ipa"
-          python3 scripts/ci/generate_source_json.py \
-            --ipa dist/Khuu.ipa \
-            --version "${{ needs.build-and-test.outputs.version }}" \
-            --build-version "${{ needs.build-and-test.outputs.build_number }}" \
-            --download-url "${DOWNLOAD_URL}" \
-            --icon-url "${ICON_URL}" \
-            "${EXISTING_ARG[@]}" \
-            --output pages/source.json \
-            --release-notes "Automated macos-26 build (${{ needs.build-and-test.outputs.tag }})."
-
-      - name: Publish unsigned IPA & source.json to GitHub Releases
+      - name: Generate AltSource v2 source.json & publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ needs.build-and-test.outputs.tag }}"
+          mkdir -p pages
+          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
+          BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          ICON_URL="${BASE_URL}/icon.png"
+          curl -fsSL "${BASE_URL}/source.json" -o /tmp/existing-source.json 2>/dev/null || rm -f /tmp/existing-source.json
+          TAG="${{ steps.meta.outputs.tag }}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Khuu.ipa"
+          python3 scripts/ci/generate_source_json.py \
+            --ipa dist/Khuu.ipa \
+            --version "${{ steps.meta.outputs.version }}" \
+            --build-version "${{ steps.meta.outputs.build_number }}" \
+            --download-url "${DOWNLOAD_URL}" \
+            --icon-url "${ICON_URL}" \
+            --existing /tmp/existing-source.json \
+            --output pages/source.json \
+            --release-notes "Automated macos-26 build (${TAG})."
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/Khuu.ipa pages/source.json --clobber
           else
@@ -225,16 +187,36 @@ jobs:
               --notes "Automated unsigned iOS 26.2+ build for SideStore sideloading."
           fi
 
+  publish-pages:
+    name: Stage SideStore source.json for GitHub Pages
+    needs: build-and-test
+    if: needs.build-and-test.outputs.should_publish == 'true' && needs.build-and-test.outputs.pages_enabled == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Download release assets & stage Pages directory
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p pages
+          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
+          gh release download "${{ needs.build-and-test.outputs.tag }}" --pattern "source.json" --dir pages --clobber
+
       - name: Upload Pages artifact
-        if: steps.check_pages.outputs.enabled == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: pages
 
   deploy-pages:
     name: Deploy SideStore source.json to GitHub Pages
-    needs: publish-release
-    if: needs.publish-release.outputs.pages_enabled == 'true'
+    needs: publish-pages
     runs-on: ubuntu-latest
     environment:
       name: github-pages
