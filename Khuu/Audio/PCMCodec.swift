@@ -110,10 +110,7 @@ public enum PCMCodec {
         )
     }
 
-    public static func decodeInt16Base64ToFloat32(_ base64: String) -> [Float] {
-        guard let data = Data(base64Encoded: base64.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return []
-        }
+    public static func decodeInt16DataToFloat32(_ data: Data) -> [Float] {
         let sampleCount = data.count / 2
         guard sampleCount > 0 else { return [] }
         var out = [Float](repeating: 0, count: sampleCount)
@@ -125,6 +122,13 @@ public enum PCMCodec {
             }
         }
         return out
+    }
+
+    public static func decodeInt16Base64ToFloat32(_ base64: String) -> [Float] {
+        guard let data = Data(base64Encoded: base64.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return []
+        }
+        return decodeInt16DataToFloat32(data)
     }
 
     public static func silenceBase64(sampleCount: Int) -> String {
