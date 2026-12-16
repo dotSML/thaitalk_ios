@@ -402,6 +402,10 @@ public struct LiveDiagnosticsState: Sendable, Equatable {
     public var reconnectAttempts: Int = 0
     public var latestTurnTelemetry: LiveTurnTelemetry?
     public var pendingServerRestartKeys: [String] = []
+    public var speechConfidence: Double = 0
+    public var rejectedNoiseConfidence: Double = 0
+    public var isAmbientNoisy: Bool = false
+    public var dualRouteSplitActive: Bool = false
 
     public init() {}
 }
@@ -515,6 +519,29 @@ public enum AppearancePref: String, CaseIterable, Codable, Sendable, Identifiabl
     public var id: String { rawValue }
 }
 
+public enum DualRouteOutputPolicy: String, CaseIterable, Codable, Sendable, Identifiable {
+    case splitByLanguage
+    case earbudsOnly
+    case both
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .splitByLanguage: return "Split (Partner → Earbuds, You → Speaker)"
+        case .earbudsOnly: return "Earbuds Only (Private Whisper)"
+        case .both: return "Both Outputs"
+        }
+    }
+}
+
+public enum DualRouteEarbudWearer: String, CaseIterable, Codable, Sendable, Identifiable {
+    case partner // Non-Thai speaker wears AirPods
+    case thai    // Thai speaker wears AirPods
+
+    public var id: String { rawValue }
+}
+
 public struct UserSettings: Codable, Sendable, Equatable {
     public var partnerLanguage: PartnerLanguage = .en
     public var enSpeakerName: String = "You"
@@ -532,6 +559,11 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var pausePacing: LivePausePacing = .normal
     public var gatheringMode: Bool = false
     public var gatheringAutoClone: Bool = true
+    public var dualRouteOutputPolicy: DualRouteOutputPolicy = .splitByLanguage
+    public var dualRouteWearer: DualRouteEarbudWearer = .partner
+    public var hapticsEnabled: Bool = true
+    public var nowPlayingEnabled: Bool = true
+    public var offlineFallbackEnabled: Bool = true
 
     public init() {}
 
@@ -553,6 +585,11 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case pausePacing
         case gatheringMode
         case gatheringAutoClone
+        case dualRouteOutputPolicy
+        case dualRouteWearer
+        case hapticsEnabled
+        case nowPlayingEnabled
+        case offlineFallbackEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -579,6 +616,11 @@ public struct UserSettings: Codable, Sendable, Equatable {
         pausePacing = try c.decodeIfPresent(LivePausePacing.self, forKey: .pausePacing) ?? .normal
         gatheringMode = try c.decodeIfPresent(Bool.self, forKey: .gatheringMode) ?? false
         gatheringAutoClone = try c.decodeIfPresent(Bool.self, forKey: .gatheringAutoClone) ?? true
+        dualRouteOutputPolicy = try c.decodeIfPresent(DualRouteOutputPolicy.self, forKey: .dualRouteOutputPolicy) ?? .splitByLanguage
+        dualRouteWearer = try c.decodeIfPresent(DualRouteEarbudWearer.self, forKey: .dualRouteWearer) ?? .partner
+        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
+        nowPlayingEnabled = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingEnabled) ?? true
+        offlineFallbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .offlineFallbackEnabled) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -600,6 +642,11 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(pausePacing, forKey: .pausePacing)
         try c.encode(gatheringMode, forKey: .gatheringMode)
         try c.encode(gatheringAutoClone, forKey: .gatheringAutoClone)
+        try c.encode(dualRouteOutputPolicy, forKey: .dualRouteOutputPolicy)
+        try c.encode(dualRouteWearer, forKey: .dualRouteWearer)
+        try c.encode(hapticsEnabled, forKey: .hapticsEnabled)
+        try c.encode(nowPlayingEnabled, forKey: .nowPlayingEnabled)
+        try c.encode(offlineFallbackEnabled, forKey: .offlineFallbackEnabled)
     }
 
     public func engineSummary() -> String {
@@ -615,6 +662,9 @@ public struct UserSettings: Codable, Sendable, Equatable {
 
 public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var echoCancellation: Bool = true
+    public var voiceProcessingAGC: Bool = true
+    public var neuralVadEnabled: Bool = true
+    public var ambientSoundAnalysisEnabled: Bool = true
     public var highPassCutoffHz: Double = 65
     public var whisperSafeMode: String = "auto"
     public var speechGateIdleRmsMin: Double = 0.0015
@@ -632,6 +682,51 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var playbackFirstBurstCushionMs: Double = 110
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case echoCancellation
+        case voiceProcessingAGC
+        case neuralVadEnabled
+        case ambientSoundAnalysisEnabled
+        case highPassCutoffHz
+        case whisperSafeMode
+        case speechGateIdleRmsMin
+        case speechGateIdleFloorMult
+        case speechGatePlaybackRmsMin
+        case speechGateHangoverMs
+        case speechGatePlaybackHangoverMs
+        case speechGatePreRollMs
+        case duplexMode
+        case echoDecayMinMs
+        case echoDecayMaxMs
+        case outputBusGain
+        case ttsOnsetRampMs
+        case bargeInFadeOutMs
+        case playbackFirstBurstCushionMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        echoCancellation = try c.decodeIfPresent(Bool.self, forKey: .echoCancellation) ?? true
+        voiceProcessingAGC = try c.decodeIfPresent(Bool.self, forKey: .voiceProcessingAGC) ?? true
+        neuralVadEnabled = try c.decodeIfPresent(Bool.self, forKey: .neuralVadEnabled) ?? true
+        ambientSoundAnalysisEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientSoundAnalysisEnabled) ?? true
+        highPassCutoffHz = try c.decodeIfPresent(Double.self, forKey: .highPassCutoffHz) ?? 65
+        whisperSafeMode = try c.decodeIfPresent(String.self, forKey: .whisperSafeMode) ?? "auto"
+        speechGateIdleRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleRmsMin) ?? 0.0015
+        speechGateIdleFloorMult = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleFloorMult) ?? 1.35
+        speechGatePlaybackRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackRmsMin) ?? 0.004
+        speechGateHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGateHangoverMs) ?? 1900
+        speechGatePlaybackHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackHangoverMs) ?? 700
+        speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 400
+        duplexMode = try c.decodeIfPresent(String.self, forKey: .duplexMode) ?? "auto"
+        echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 360
+        echoDecayMaxMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMaxMs) ?? 920
+        outputBusGain = try c.decodeIfPresent(Double.self, forKey: .outputBusGain) ?? 1.1
+        ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 200
+        bargeInFadeOutMs = try c.decodeIfPresent(Double.self, forKey: .bargeInFadeOutMs) ?? 25
+        playbackFirstBurstCushionMs = try c.decodeIfPresent(Double.self, forKey: .playbackFirstBurstCushionMs) ?? 110
+    }
 }
 
 public struct ServerDevConfig: Codable, Sendable, Equatable {

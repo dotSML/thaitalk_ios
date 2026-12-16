@@ -137,7 +137,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                Text("ROUTE \(audioRoute.effectiveProfile.rawValue) · \(diagnostics.sampleRateHz / 1000)kHz · UND \(diagnostics.underruns)")
+                Text("ROUTE \(audioRoute.effectiveProfile.rawValue) · \(diagnostics.sampleRateHz / 1000)kHz · UND \(diagnostics.playbackUnderrunCount)")
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
                     Text("Restart pending: \(diagnostics.pendingServerRestartKeys.joined(separator: ", "))")
@@ -182,7 +182,7 @@ public struct LiveDiagnosticsHudView: View {
             route: audioRoute.effectiveProfile.rawValue,
             sampleRateHz: diagnostics.sampleRateHz,
             reconnects: diagnostics.reconnectAttempts,
-            underruns: diagnostics.underruns
+            underruns: diagnostics.playbackUnderrunCount
         )
         if let data = try? JSONEncoder().encode(snap),
            let str = String(data: data, encoding: .utf8) {
