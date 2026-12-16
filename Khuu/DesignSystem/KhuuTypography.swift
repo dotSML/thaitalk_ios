@@ -61,7 +61,7 @@ public enum KhuuFont {
 
 private struct ThaiTextModifier: ViewModifier {
     let applyThaiTypesetting: Bool
-    @ScaledMetric(relativeTo: .body) private var scaledSpacing: CGFloat
+    @ScaledMetric private var scaledSpacing: CGFloat
 
     init(lineSpacing: CGFloat, applyThaiTypesetting: Bool = true) {
         self.applyThaiTypesetting = applyThaiTypesetting
