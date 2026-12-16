@@ -386,6 +386,10 @@ public final class KhuuAPIClient: Sendable {
         return try await execute(req)
     }
 
+    private struct ErrorPayload: Decodable {
+        let error: String?
+    }
+
     private func execute<T: Decodable>(_ request: URLRequest) async throws -> T {
         let data: Data
         let response: URLResponse
@@ -404,8 +408,7 @@ public final class KhuuAPIClient: Sendable {
         }
 
         if !(200...299).contains(http.statusCode) {
-            struct ErrPayload: Decodable { let error: String? }
-            let message = (try? JSONDecoder().decode(ErrPayload.self, from: data))?.error
+            let message = (try? JSONDecoder().decode(ErrorPayload.self, from: data))?.error
                 ?? "Server returned HTTP \(http.statusCode)."
             throw KhuuAPIError.httpStatus(http.statusCode, message)
         }
