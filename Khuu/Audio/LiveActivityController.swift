@@ -57,7 +57,7 @@ public final class LiveActivityController {
 
     public init() {}
 
-    public static func makeContentState(from snapshot: CarPlaySurfaceSnapshot) -> KhuuLiveActivityAttributes.ContentState {
+    nonisolated public static func makeContentState(from snapshot: CarPlaySurfaceSnapshot) -> KhuuLiveActivityAttributes.ContentState {
         let mappedStatus: KhuuActivityLiveStatus
         if snapshot.isMuted {
             mappedStatus = .muted
