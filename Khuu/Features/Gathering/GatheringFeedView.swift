@@ -8,11 +8,18 @@ public struct GatheringFeedView: View {
     @Bindable public var vm: ConversationViewModel
     public let copy: PaneCopy
 
+    private struct ScrollMetrics: Equatable {
+        let contentHeight: CGFloat
+        let distanceFromBottom: CGFloat
+    }
+
     @State private var editingTurnId: String? = nil
     @State private var fixDraft: String = ""
     @State private var isSavingFix: Bool = false
     @State private var autoPausedForFix: Bool = false
     @State private var isNearBottom: Bool = true
+    @State private var latestNearBottom: Bool = true
+    @State private var isUserScrolling: Bool = false
     @FocusState private var isFixFocused: Bool
 
     public init(vm: ConversationViewModel, copy: PaneCopy) {
@@ -54,24 +61,75 @@ public struct GatheringFeedView: View {
                 .padding(14)
             }
             .defaultScrollAnchor(.bottom)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentSize.height - geo.contentOffset.y - geo.containerSize.height < 120
-            } action: { _, near in
-                isNearBottom = near
+            .onScrollPhaseChange { oldPhase, newPhase in
+                let userActive = newPhase == .interacting || newPhase == .decelerating
+                isUserScrolling = userActive
+                if newPhase == .idle && (oldPhase == .interacting || oldPhase == .decelerating) {
+                    isNearBottom = latestNearBottom
+                }
+            }
+            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+                let bottomExtent = geo.contentSize.height + geo.contentInsets.bottom
+                let distance = bottomExtent - geo.visibleRect.maxY
+                return ScrollMetrics(
+                    contentHeight: geo.contentSize.height.rounded(),
+                    distanceFromBottom: distance
+                )
+            } action: { oldMetrics, newMetrics in
+                let near = newMetrics.distanceFromBottom <= 100
+                latestNearBottom = near
+                if near {
+                    isNearBottom = true
+                } else if isUserScrolling {
+                    isNearBottom = false
+                }
+                if isNearBottom && newMetrics.contentHeight > oldMetrics.contentHeight {
+                    scrollToBottom(proxy: proxy, animated: !reduceMotion)
+                }
             }
             .animation(reduceMotion ? nil : .snappy, value: vm.turns.count)
-            .onChange(of: vm.turns.count) { _, _ in
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-                    proxy.scrollTo("gathering-bottom", anchor: .bottom)
+            .onChange(of: vm.turns.last?.id) { _, _ in
+                if isNearBottom {
+                    scrollToBottom(proxy: proxy, animated: !reduceMotion)
                 }
             }
             .onChange(of: vm.activeTurns) { _, _ in
                 if isNearBottom {
-                    proxy.scrollTo("gathering-bottom", anchor: .bottom)
+                    scrollToBottom(proxy: proxy, animated: false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !isNearBottom && (!vm.turns.isEmpty || !vm.activeTurns.isEmpty) {
+                    Button {
+                        isNearBottom = true
+                        scrollToBottom(proxy: proxy, animated: !reduceMotion)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(Tw.violet600, in: Circle())
+                            .shadow(color: .black.opacity(0.22), radius: 6, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+                    .accessibilityLabel("Scroll to latest")
+                    .transition(.scale.combined(with: .opacity))
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo("gathering-bottom", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("gathering-bottom", anchor: .bottom)
+        }
     }
 
     // MARK: - Empty State
