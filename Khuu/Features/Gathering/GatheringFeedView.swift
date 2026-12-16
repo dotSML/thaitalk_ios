@@ -165,8 +165,8 @@ public struct GatheringFeedView: View {
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     .textSelection(.enabled)
 
-                if vm.settings.showPhonetics, let phonetic = turn.phonetic, !phonetic.isEmpty {
-                    Text(phonetic)
+                if vm.settings.showPhonetics, !turn.phonetic.isEmpty {
+                    Text(turn.phonetic)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
                         .textSelection(.enabled)

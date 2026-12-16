@@ -139,7 +139,7 @@ public struct PartnerTurnStageView: View {
     private func liveStageContent(_ live: LiveTurnSnapshot) -> some View {
         let isIncoming = live.targetLang == lang
         let committed = isIncoming ? live.output : live.input
-        let provisional = isIncoming ? live.provisionalOutput : live.provisionalInput
+        let provisional = isIncoming ? "" : (live.provisionalInput ?? "")
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
         let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
@@ -233,8 +233,8 @@ public struct PartnerTurnStageView: View {
                 .buttonStyle(.plain)
             }
 
-            if showPhonetics, lang == .th, let phonetic = turn.phonetic, !phonetic.isEmpty {
-                Text(phonetic)
+            if showPhonetics, lang == .th, !turn.phonetic.isEmpty {
+                Text(turn.phonetic)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
                     .multilineTextAlignment(.center)
@@ -250,9 +250,9 @@ public struct PartnerTurnStageView: View {
                     .textSelection(.enabled)
             }
 
-            if isIncoming, let alts = turn.alternatives, !alts.isEmpty {
+            if isIncoming, !turn.alternatives.isEmpty {
                 FlowLayout(spacing: 8) {
-                    ForEach(alts, id: \.self) { alt in
+                    ForEach(turn.alternatives, id: \.self) { alt in
                         Button {
                             onSpeakAlternative(alt, turn.targetLang)
                         } label: {

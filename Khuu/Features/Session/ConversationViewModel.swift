@@ -803,7 +803,7 @@ public final class ConversationViewModel {
                 liveState = .translating
             }
 
-        case .audio(let base64Pcm24k, _):
+        case .audio(let base64Pcm24k, _, _):
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty {
                 audioEngine.setModelResponding(true)
                 audioEngine.enqueueLivePCM24k(base64: base64Pcm24k)
