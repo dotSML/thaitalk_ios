@@ -423,13 +423,11 @@ public final class ConversationViewModel {
 
     private func startManualTurnWithGrantedPermission(for speaker: LanguageCode) {
         if liveMode != nil || liveState != .idle {
-            stopLiveSession()
+            stopLiveSession(flushPlayback: false)
         }
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
-        audioEngine.flushLivePlayback()
-        isPlayingLiveAudio = false
         audioEngine.stopReplay()
         replayingTurnId = nil
 
@@ -1132,6 +1130,7 @@ public final class ConversationViewModel {
             }
 
         case .bargeIn(let turnId, _, _):
+            guard devSettings.server.bargeInEnabled == true else { return }
             audioEngine.flushLivePlayback()
             audioEngine.setForcedHold(ms: 150)
             turnBuffer.interruptTurn(turnId)

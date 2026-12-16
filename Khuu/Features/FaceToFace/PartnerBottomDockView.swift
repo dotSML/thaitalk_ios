@@ -320,12 +320,7 @@ public struct PartnerBottomDockView: View {
                         if pressStartTime == nil {
                             pressStartTime = Date()
                             holdTriggered = false
-                            if isLiveSpeakingHere {
-                                onInterruptLive()
-                                startedDuringThisPress = true
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                onManualPressStart()
-                            } else if !isManualActiveForThisPane {
+                            if isLiveSpeakingHere || !isManualActiveForThisPane {
                                 startedDuringThisPress = true
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 onManualPressStart()

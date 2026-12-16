@@ -145,7 +145,7 @@ public struct DevSettingsSheet: View {
 
                     toggleRow("Server Barge-In", isModified: vm.devSettings.server.bargeInEnabled != nil,
                               isOn: Binding(
-                                get: { vm.devSettings.server.bargeInEnabled ?? true },
+                                get: { vm.devSettings.server.bargeInEnabled ?? false },
                                 set: { vm.devSettings.server.bargeInEnabled = $0 }
                               )) { vm.devSettings.server.bargeInEnabled = nil }
                 }
