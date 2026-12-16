@@ -323,7 +323,7 @@ public struct LiveSettingsSheet: View {
                         }
                     }
                 } footer: {
-                    if vm.capabilities?.clientDevConfigEnabled == false {
+                    if vm.capabilities?.devConfigEnabled == false {
                         Text(ls.serverDevConfigDisabledNote).thaiText(lineSpacing: 3)
                     }
                 }
