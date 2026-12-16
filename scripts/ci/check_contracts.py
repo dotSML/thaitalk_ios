@@ -52,6 +52,47 @@ REQUIRED_FONT_FILES = (
     "NotoSansThai-Bold.ttf",
 )
 
+REQUIRED_LIVE_PROVIDERS = ("soniox", "gemini", "anthropic", "apple")
+REQUIRED_LIVE_MODEL_IDS = (
+    "soniox_sts_v6",
+    "soniox_gemini_polish",
+    "gemini_live_translate",
+    "apple_offline",
+    "soniox-direct",
+    "gemini-4-live",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "claude-haiku-5-5",
+)
+REQUIRED_LIVE_PIPELINES = (
+    "soniox-direct",
+    "soniox-gemini-polish",
+    "gemini-live-native",
+    "gemini-live-translate",
+    "llm-tts",
+    "apple-offline",
+)
+REQUIRED_CLIENT_FRAME_TYPES = ("sessionInit", "playback_progress", "partner_profile")
+REQUIRED_SERVER_FRAME_TYPES = ("ready", "guardrail_event")
+REQUIRED_SWIFT_FRAME_FIELDS = (
+    "partnerProfile",
+    "turnSeq",
+    "segmentId",
+    "guardrailEvent",
+    "engineSubMode",
+    "playbackProgress",
+    "characterIndex",
+    "audioEnded",
+)
+REQUIRED_GUARDRAIL_REASONS = (
+    "empty_output",
+    "length_ratio",
+    "script_purity",
+    "meta_commentary",
+    "parenthetical_gloss",
+    "repetition_loop",
+)
+
 
 def _read_text(path: Path) -> str:
     if not path.is_file():
@@ -97,6 +138,102 @@ def _validate_ui_app_fonts(plist_data: dict[str, Any], plist_label: str, fonts_d
     return errors
 
 
+
+def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+
+    caps = loaded.get("http_live_capabilities.json", {})
+    providers = caps.get("providers") if isinstance(caps, dict) else None
+    if not isinstance(providers, dict):
+        errors.append("http_live_capabilities.json missing providers object")
+        providers = {}
+    for provider in REQUIRED_LIVE_PROVIDERS:
+        if not isinstance(providers.get(provider), bool):
+            errors.append(f"http_live_capabilities.json providers.{provider} must be boolean")
+
+    models = caps.get("models") if isinstance(caps, dict) else None
+    if not isinstance(models, list) or not models:
+        errors.append("http_live_capabilities.json missing models array")
+        models = []
+    model_ids = [m.get("id") for m in models if isinstance(m, dict)]
+    for model_id in REQUIRED_LIVE_MODEL_IDS:
+        if model_id not in model_ids:
+            errors.append(f"http_live_capabilities.json missing model: {model_id}")
+    for model in models:
+        if not isinstance(model, dict):
+            errors.append("http_live_capabilities.json contains non-object model entry")
+            continue
+        if model.get("provider") not in REQUIRED_LIVE_PROVIDERS:
+            errors.append(f"http_live_capabilities.json invalid provider: {model.get('provider')!r}")
+        if model.get("pipeline") not in REQUIRED_LIVE_PIPELINES:
+            errors.append(f"http_live_capabilities.json invalid pipeline: {model.get('pipeline')!r}")
+        for key in ("available", "supportsGathering", "supportsTtsSelection"):
+            if not isinstance(model.get(key), bool):
+                errors.append(f"http_live_capabilities.json model {model.get('id')} missing boolean {key}")
+
+    if caps.get("defaultModel") != "soniox_gemini_polish":
+        errors.append("http_live_capabilities.json defaultModel must be soniox_gemini_polish")
+    if caps.get("defaultTts") != "soniox-tts-rt-v2":
+        errors.append("http_live_capabilities.json defaultTts must be soniox-tts-rt-v2")
+    tts_ids = [
+        t.get("id")
+        for t in (caps.get("ttsBackends") or [])
+        if isinstance(t, dict)
+    ]
+    for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
+        if tts_id not in tts_ids:
+            errors.append(f"http_live_capabilities.json missing TTS backend: {tts_id}")
+
+    client_frames = loaded.get("ws_live_client_frames.json", {}).get("frames", [])
+    client_types = {f.get("type") for f in client_frames if isinstance(f, dict)}
+    for frame_type in REQUIRED_CLIENT_FRAME_TYPES:
+        if frame_type not in client_types:
+            errors.append(f"ws_live_client_frames.json missing frame type: {frame_type}")
+    for frame in client_frames:
+        if not isinstance(frame, dict):
+            continue
+        if frame.get("type") == "sessionInit" and not isinstance(frame.get("partnerProfile"), dict):
+            errors.append("ws_live_client_frames.json sessionInit missing partnerProfile")
+        if frame.get("type") == "playback_progress":
+            for key in ("turnId", "playedMs", "characterIndex"):
+                if key not in frame:
+                    errors.append(f"ws_live_client_frames.json playback_progress missing {key}")
+        if frame.get("type") == "partner_profile" and not isinstance(frame.get("partnerProfile"), (dict, type(None))):
+            errors.append("ws_live_client_frames.json partner_profile missing partnerProfile payload")
+
+    server_frames = loaded.get("ws_live_server_frames.json", {}).get("frames", [])
+    server_types = {f.get("type") for f in server_frames if isinstance(f, dict)}
+    for frame_type in REQUIRED_SERVER_FRAME_TYPES:
+        if frame_type not in server_types:
+            errors.append(f"ws_live_server_frames.json missing frame type: {frame_type}")
+    ready_frames = [f for f in server_frames if isinstance(f, dict) and f.get("type") == "ready"]
+    if not ready_frames:
+        errors.append("ws_live_server_frames.json ready frame missing")
+    else:
+        ready = ready_frames[0]
+        if ready.get("engine") != "soniox_gemini_polish" or ready.get("engineSubMode") != "register_polished":
+            errors.append("ws_live_server_frames.json ready must expose engine=soniox_gemini_polish + engineSubMode=register_polished")
+        if ready.get("liveModel") != "soniox_gemini_polish" or ready.get("liveTts") != "soniox-tts-rt-v2":
+            errors.append("ws_live_server_frames.json ready must expose liveModel/liveTts defaults")
+    input_frames = [f for f in server_frames if isinstance(f, dict) and f.get("type") == "inputTranscript"]
+    if not input_frames or "turn_seq" not in input_frames[0] or "segment_id" not in input_frames[0]:
+        errors.append("ws_live_server_frames.json inputTranscript missing turn_seq/segment_id")
+    guardrail_frames = [f for f in server_frames if isinstance(f, dict) and f.get("type") == "guardrail_event"]
+    if not guardrail_frames or not isinstance(guardrail_frames[0].get("reason"), str) or guardrail_frames[0].get("action") not in ("rejected", "fallback"):
+        errors.append("ws_live_server_frames.json guardrail_event missing reason/action")
+    turn_complete_frames = [f for f in server_frames if isinstance(f, dict) and f.get("type") == "turnComplete"]
+    telemetry = turn_complete_frames[0].get("telemetry") if turn_complete_frames else None
+    if not isinstance(telemetry, dict) or not {"engine", "engineSubMode", "guardrailRejectCount"}.issubset(telemetry):
+        errors.append("ws_live_server_frames.json turnComplete.telemetry missing engine/engineSubMode/guardrailRejectCount")
+
+    translate_fixture = loaded.get("http_translate.json", {})
+    request = translate_fixture.get("request") if isinstance(translate_fixture, dict) else None
+    if not isinstance(request, dict) or not isinstance(request.get("partnerProfile"), dict):
+        errors.append("http_translate.json request missing structured partnerProfile")
+
+    return errors
+
+
 def validate_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
@@ -113,6 +250,10 @@ def validate_repo(repo_root: Path) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Invalid JSON in {name}: {exc}")
 
+    if errors:
+        return errors
+
+    errors.extend(_validate_zero_drift_fixtures(loaded))
     if errors:
         return errors
 
@@ -135,6 +276,35 @@ def validate_repo(repo_root: Path) -> list[str]:
         errors.append("LiveWebSocketClient.swift missing WS path: /ws/live-translate")
     if "/ws/walkie" not in walkie_ws_src:
         errors.append("WalkieWebSocketClient.swift missing WS path: /ws/walkie")
+
+    for field in REQUIRED_SWIFT_FRAME_FIELDS:
+        if field not in frames_src:
+            errors.append(f"LiveWireFrames.swift missing zero-drift frame field: {field}")
+
+    guardrail_path = repo_root / "Khuu" / "Protocol" / "TranslationGuardrail.swift"
+    if not guardrail_path.is_file():
+        errors.append("Missing Khuu/Protocol/TranslationGuardrail.swift")
+    else:
+        guardrail_src = guardrail_path.read_text(encoding="utf-8")
+        for reason in REQUIRED_GUARDRAIL_REASONS:
+            if f'"{reason}"' not in guardrail_src:
+                errors.append(f"TranslationGuardrail.swift missing reason: {reason}")
+
+    # Keep root iOS fixtures and companion backend fixtures atomically synchronized.
+    backend_fixtures_dir = repo_root / "backend" / "contracts" / "fixtures" / "v1"
+    if backend_fixtures_dir.is_dir():
+        for name, root_data in loaded.items():
+            backend_path = backend_fixtures_dir / name
+            if not backend_path.is_file():
+                errors.append(f"Backend contract fixture missing: {name}")
+                continue
+            try:
+                backend_data = json.loads(backend_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Invalid JSON in backend fixture {name}: {exc}")
+                continue
+            if backend_data != root_data:
+                errors.append(f"Backend contract fixture drift: {name} differs from root contracts")
 
     # 4. Verify live client & server frame types exist in LiveWireFrames.swift
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])

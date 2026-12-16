@@ -5,10 +5,14 @@
       "direction": "auto",
       "turnMode": "auto",
       "tone": "couple",
-      "model": "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
-      "liveModel": "gemini-4-hydrogen",
-      "liveTts": "gemini-3.8-tts",
-      "sttRegion": "eu"
+      "model": "soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2",
+      "liveModel": "soniox_gemini_polish",
+      "liveTts": "soniox-tts-rt-v2",
+      "sttRegion": "eu",
+      "engine": "soniox_gemini_polish",
+      "engineSubMode": "register_polished",
+      "proModel": "soniox_gemini_polish",
+      "proTts": "soniox-tts-rt-v2"
     },
     {
       "type": "inputTranscript",
@@ -31,14 +35,18 @@
       "speakerId": "spk_1",
       "speakerLabel": "Speaker 1",
       "speakerColorIndex": 0,
-      "speakerVoiceStatus": "preset"
+      "speakerVoiceStatus": "preset",
+      "turn_seq": 1,
+      "segment_id": "seg-1-1"
     },
     {
       "type": "outputTranscript",
       "text": "Hello there!",
       "turnId": 1,
       "sourceLang": "th",
-      "targetLang": "en"
+      "targetLang": "en",
+      "turn_seq": 1,
+      "segment_id": "seg-1-1"
     },
     {
       "type": "audio",
@@ -49,6 +57,15 @@
     {
       "type": "turnProgress",
       "turnId": 1
+    },
+    {
+      "type": "guardrail_event",
+      "turnId": 2,
+      "reason": "meta_commentary",
+      "detail": "meta phrase: nuance",
+      "action": "fallback",
+      "targetLang": "th",
+      "atMs": 1765860025000
     },
     {
       "type": "turnComplete",
@@ -64,8 +81,14 @@
         "mtModel": "gemini-4-hydrogen",
         "mtTtftMs": 310,
         "ttsFirstAudioMs": 540,
-        "e2eMs": 720
-      }
+        "e2eMs": 720,
+        "engine": "soniox_gemini_polish",
+        "engineSubMode": "register_polished",
+        "guardrailRejectCount": 0,
+        "firstAudioLatencyMs": 540
+      },
+      "turn_seq": 1,
+      "segment_id": "seg-1-1"
     },
     {
       "type": "bargeIn",

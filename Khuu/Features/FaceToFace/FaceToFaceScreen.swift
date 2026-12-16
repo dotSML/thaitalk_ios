@@ -73,6 +73,18 @@ public struct FaceToFaceScreen: View {
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
+            if vm.isStreamStalled || vm.liveState == .reconnecting {
+                Text("Reconnecting…")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Tw.amber600.opacity(0.92), in: Capsule())
+                    .padding(.top, 10)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .accessibilityLabel("Reconnecting live translation")
+            }
+
             // Position Diagnostics HUD cleanly near bottom-center above the bottom dock so it never blocks the rotated top dock.
             if vm.devSettings.enabled && vm.devSettings.showHud {
                 LiveDiagnosticsHudView(
@@ -213,11 +225,19 @@ public struct FaceToFaceScreen: View {
             },
             onSwitchToPtt: {
                 vm.switchToPushToTalk()
+            },
+            uncertainConfidenceThreshold: vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : 0.75,
+            isCheckingMeaning: vm.checkingMeaningTurnId != nil,
+            onCheckMeaning: { turn in
+                Task { @MainActor in
+                    _ = await vm.backTranslateTurn(turn)
+                }
             }
         )
     }
 
     private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
+        if vm.isHoldingFinalizedTurn { return nil }
         let resolved = vm.activeTurns.map {
             LiveTurnLanguageResolver.resolve(
                 $0,

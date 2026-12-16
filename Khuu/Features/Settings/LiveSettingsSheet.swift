@@ -155,7 +155,7 @@ public struct LiveSettingsSheet: View {
                 // Translator Model Cards Grid
                 Section {
                     LazyVGrid(columns: gridColumns, spacing: 10) {
-                        ForEach(LiveModelId.allCases) { model in
+                        ForEach(LiveModelId.allCases.filter { $0 != .gemini4Live }) { model in
                             let selected = vm.settings.liveModel == model
                             let available = isModelAvailable(model)
                             Button {
@@ -434,8 +434,9 @@ public struct LiveSettingsSheet: View {
 
     private func providerLabel(for model: LiveModelId) -> String {
         switch model {
-        case .sonioxDirect: return "Soniox"
-        case .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
+        case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return "Soniox"
+        case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
+        case .appleOffline: return "Apple On-Device"
         case .claudeHaiku55: return "Anthropic"
         }
     }

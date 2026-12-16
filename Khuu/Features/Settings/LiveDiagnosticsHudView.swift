@@ -152,6 +152,26 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
+                HStack(spacing: 10) {
+                    Text("ENG \(diagnostics.activeEngine ?? "—")")
+                    Text("MODE \(diagnostics.engineSubMode ?? "—")")
+                    Text("GRD \(diagnostics.guardrailRejectCount)")
+                    if let reason = diagnostics.lastGuardrailReason {
+                        Text("LAST \(reason)").foregroundStyle(Tw.amber300)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Text(String(format: "GATE_SUPP %.0fms", diagnostics.echoGateSuppressedMs))
+                    Text("AGENT \(diagnostics.agentTextActive ? "ON" : "OFF")")
+                    Text("TFA \(diagnostics.firstAudioLatencyMs.map { "\(Int($0))ms" } ?? "—")")
+                    Text(String(format: "FLICK %.1f%%", diagnostics.captionFlickerRate * 100))
+                    Text("WSRECON \(diagnostics.wsReconnectCount)")
+                    if diagnostics.isStreamStalled {
+                        Text("STALLED 3s+").foregroundStyle(Tw.rose300)
+                    }
+                }
+
                 Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(ServerConnectionSheet.formatSampleRate(diagnostics.sampleRateHz)) · UND \(diagnostics.playbackUnderrunCount)")
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
@@ -196,6 +216,15 @@ public struct LiveDiagnosticsHudView: View {
             let pendingServerRestartKeys: [String]
             let lastHealthEvent: LiveHealthEvent?
             let latestTurnTelemetry: LiveTurnTelemetry?
+            let guardrailRejectCount: Int
+            let echoGateSuppressedMs: Double
+            let agentTextActive: Bool
+            let firstAudioLatencyMs: Double?
+            let captionFlickerRate: Double
+            let wsReconnectCount: Int
+            let activeEngine: String?
+            let engineSubMode: String?
+            let isStreamStalled: Bool
         }
         let snap = Snapshot(
             model: diagnostics.sessionModel,
@@ -223,7 +252,16 @@ public struct LiveDiagnosticsHudView: View {
             rtfShedding: diagnostics.rtfShedding,
             pendingServerRestartKeys: diagnostics.pendingServerRestartKeys,
             lastHealthEvent: diagnostics.lastHealthEvent,
-            latestTurnTelemetry: diagnostics.latestTurnTelemetry
+            latestTurnTelemetry: diagnostics.latestTurnTelemetry,
+            guardrailRejectCount: diagnostics.guardrailRejectCount,
+            echoGateSuppressedMs: diagnostics.echoGateSuppressedMs,
+            agentTextActive: diagnostics.agentTextActive,
+            firstAudioLatencyMs: diagnostics.firstAudioLatencyMs,
+            captionFlickerRate: diagnostics.captionFlickerRate,
+            wsReconnectCount: diagnostics.wsReconnectCount,
+            activeEngine: diagnostics.activeEngine,
+            engineSubMode: diagnostics.engineSubMode,
+            isStreamStalled: diagnostics.isStreamStalled
         )
         if let data = try? JSONEncoder().encode(snap),
            let str = String(data: data, encoding: .utf8) {

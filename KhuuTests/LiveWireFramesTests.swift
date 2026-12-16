@@ -81,6 +81,20 @@ final class LiveWireFramesTests: XCTestCase {
         XCTAssertEqual(pb["type"] as? String, "playbackState")
         XCTAssertEqual(pb["state"] as? String, "started")
         XCTAssertEqual(pb["remainingMs"] as? Int, 900)
+
+        let progress = try decodeObj(
+            .playbackProgress(turnId: 4, playedMs: 420, durationMs: 1800, text: nil, characterIndex: 12, audioEnded: false)
+        )
+        XCTAssertEqual(progress["type"] as? String, "playback_progress")
+        XCTAssertEqual(progress["turnId"] as? Int, 4)
+        XCTAssertEqual(progress["playedMs"] as? Int, 420)
+        XCTAssertEqual(progress["audioEnded"] as? Bool, false)
+
+        let profile = try decodeObj(
+            .partnerProfile(PartnerProfile(politeParticle: .khrap, register: .formal, customGlossary: ["Siam": "สยาม"]))
+        )
+        XCTAssertEqual(profile["type"] as? String, "partner_profile")
+        XCTAssertEqual((profile["partnerProfile"] as? [String: Any])?["politeParticle"] as? String, "khrap")
     }
 
     func testAll14ServerLiveFrameVariantsDecode() throws {
@@ -88,7 +102,7 @@ final class LiveWireFramesTests: XCTestCase {
         let ready = try ServerLiveFrame.decode(from: Data("""
         {"type":"ready","model":"soniox-hydrogen","liveModel":"gemini-4-hydrogen","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
         """.utf8))
-        guard case .ready(let model, let liveModel, let liveTts, let region) = ready else {
+        guard case .ready(let model, let liveModel, let liveTts, let region, _, _) = ready else {
             return XCTFail("Expected ready")
         }
         XCTAssertEqual(model, "soniox-hydrogen")
@@ -100,7 +114,7 @@ final class LiveWireFramesTests: XCTestCase {
         let input = try ServerLiveFrame.decode(from: Data("""
         {"type":"inputTranscript","text":"ขอบคุณครับ","turnId":3,"sourceLang":"th","targetLang":"en","provisional":false,"avgConfidence":0.87,"uncertainSpans":[{"start":0,"end":6,"text":"ขอบคุณ","confidence":0.61}],"speakerId":"spk_1","speakerLabel":"May","speakerColorIndex":1,"speakerVoiceStatus":"cloned"}
         """.utf8))
-        guard case .inputTranscript(let text, let turnId, let src, let tgt, let prov, let conf, let spans, _, _, let spkId, let spkLabel, let color, let status) = input else {
+        guard case .inputTranscript(let text, let turnId, let src, let tgt, let prov, let conf, let spans, _, _, let spkId, let spkLabel, let color, let status, _, _) = input else {
             return XCTFail("Expected inputTranscript")
         }
         XCTAssertEqual(text, "ขอบคุณครับ")
@@ -130,7 +144,7 @@ final class LiveWireFramesTests: XCTestCase {
 
         // 6. turnComplete
         let complete = try ServerLiveFrame.decode(from: Data(#"{"type":"turnComplete","empty":false,"turnId":3,"sourceLang":"th","targetLang":"en","echoFiltered":true}"#.utf8))
-        if case .turnComplete(let empty, let tid, let s, let t, let echo, _, _, _, _, _, _, _, _) = complete {
+        if case .turnComplete(let empty, let tid, let s, let t, let echo, _, _, _, _, _, _, _, _, _, _) = complete {
             XCTAssertFalse(empty)
             XCTAssertEqual(tid, 3)
             XCTAssertEqual(s, .th)
@@ -178,7 +192,20 @@ final class LiveWireFramesTests: XCTestCase {
         // 13. pong
         XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"pong"}"#.utf8)), .pong)
 
-        // 14. unknown
+        // 14. guardrail_event
+        let guardrail = try ServerLiveFrame.decode(from: Data(#"{"type":"guardrail_event","turnId":7,"reason":"meta_commentary","detail":"meta phrase: nuance","action":"fallback","targetLang":"th","atMs":1234}"#.utf8))
+        if case .guardrailEvent(let turnId, let reason, let detail, let action, let targetLang, let atMs) = guardrail {
+            XCTAssertEqual(turnId, 7)
+            XCTAssertEqual(reason, "meta_commentary")
+            XCTAssertEqual(detail, "meta phrase: nuance")
+            XCTAssertEqual(action, "fallback")
+            XCTAssertEqual(targetLang, .th)
+            XCTAssertEqual(atMs, 1234)
+        } else {
+            XCTFail("Expected guardrailEvent")
+        }
+
+        // 15. unknown
         XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"futureFrameV9"}"#.utf8)), .unknown("futureFrameV9"))
     }
 
@@ -233,7 +260,7 @@ final class LiveWireFramesTests: XCTestCase {
     func testServerFrameDecodeSurvivesUnknownOptionalEnums() throws {
         let readyJson = #"{"type":"ready","model":"future-model-9","liveModel":"future-live-9","liveTts":"future-tts-9","sttRegion":"eu"}"#
         let readyFrame = try ServerLiveFrame.decode(from: Data(readyJson.utf8))
-        if case .ready(let model, let liveModel, let liveTts, let sttRegion) = readyFrame {
+        if case .ready(let model, let liveModel, let liveTts, let sttRegion, _, _) = readyFrame {
             XCTAssertEqual(model, "future-model-9")
             XCTAssertNil(liveModel)
             XCTAssertNil(liveTts)
@@ -244,7 +271,7 @@ final class LiveWireFramesTests: XCTestCase {
 
         let inputJson = #"{"type":"inputTranscript","text":"Hello there","turnId":4,"sourceLang":"en","targetLang":"th","echoFiltered":true,"speakerVoiceStatus":"future_status"}"#
         let inputFrame = try ServerLiveFrame.decode(from: Data(inputJson.utf8))
-        if case .inputTranscript(let text, let turnId, let src, let tgt, _, _, _, _, let echoFiltered, _, _, _, let voiceStatus) = inputFrame {
+        if case .inputTranscript(let text, let turnId, let src, let tgt, _, _, _, _, let echoFiltered, _, _, _, let voiceStatus, _, _) = inputFrame {
             XCTAssertEqual(text, "Hello there")
             XCTAssertEqual(turnId, 4)
             XCTAssertEqual(src, .en)

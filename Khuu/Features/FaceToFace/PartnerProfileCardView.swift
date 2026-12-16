@@ -14,6 +14,7 @@ public struct PartnerProfileCardView: View {
     @Binding public var autoPlayAudio: Bool
     @Binding public var appearance: AppearancePref
     @Binding public var speakerMemory: SpeakerMemory
+    @Binding public var partnerProfile: PartnerProfile
 
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
     public let onSwapGenders: () -> Void
@@ -40,6 +41,7 @@ public struct PartnerProfileCardView: View {
         autoPlayAudio: Binding<Bool>,
         appearance: Binding<AppearancePref>,
         speakerMemory: Binding<SpeakerMemory>,
+        partnerProfile: Binding<PartnerProfile>,
         onChangePartnerLanguage: @escaping (PartnerLanguage) -> Void,
         onSwapGenders: @escaping () -> Void,
         onSwapSides: @escaping () -> Void,
@@ -58,6 +60,7 @@ public struct PartnerProfileCardView: View {
         self._autoPlayAudio = autoPlayAudio
         self._appearance = appearance
         self._speakerMemory = speakerMemory
+        self._partnerProfile = partnerProfile
         self.onChangePartnerLanguage = onChangePartnerLanguage
         self.onSwapGenders = onSwapGenders
         self.onSwapSides = onSwapSides
@@ -137,6 +140,59 @@ public struct PartnerProfileCardView: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: speakerGender) { _, _ in onPersistSettings() }
+                }
+
+                // Structured Thai register/particle profile (persisted in LocalPersistence)
+                if lang == .th {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Thai Speech Profile")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        Picker("Register", selection: $partnerProfile.register) {
+                            Text("Polite").tag(ThaiSpeechRegister.polite)
+                            Text("Casual").tag(ThaiSpeechRegister.casual)
+                            Text("Formal").tag(ThaiSpeechRegister.formal)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
+
+                        Picker("Polite Particle", selection: $partnerProfile.politeParticle) {
+                            Text("ครับ").tag(ThaiPoliteParticle.khrap)
+                            Text("ค่ะ").tag(ThaiPoliteParticle.kha)
+                            Text("None").tag(ThaiPoliteParticle.none)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: partnerProfile.politeParticle) { _, _ in onPersistSettings() }
+
+                        TextField(
+                            "Custom glossary (source=target, ...)",
+                            text: Binding(
+                                get: {
+                                    partnerProfile.customGlossary
+                                        .map { "\($0.key)=\($0.value)" }
+                                        .sorted()
+                                        .joined(separator: ", ")
+                                },
+                                set: { raw in
+                                    var parsed: [String: String] = [:]
+                                    for pair in raw.split(separator: ",") {
+                                        let parts = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                        if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
+                                            parsed[parts[0]] = parts[1]
+                                        }
+                                    }
+                                    partnerProfile.customGlossary = parsed
+                                }
+                            )
+                        )
+                        .font(.caption)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .onSubmit { onPersistSettings() }
+                    }
                 }
 
                 // Partner Language (for non-Thai pane)
@@ -228,6 +284,10 @@ public struct PartnerProfileCardView: View {
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .thaiText(for: lang, lineSpacing: 2)
                         Spacer()
+                        Button("Save Profile") { onPersistSettings() }
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(accentText)
+                            .buttonStyle(.plain)
                         let total = speakerMemory.vocabulary.count + speakerMemory.corrections.count
                         if total > 0 {
                             Text(copy.learnedCount(total))

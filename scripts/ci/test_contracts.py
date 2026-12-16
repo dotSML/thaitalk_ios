@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import plistlib
 import shutil
 import tempfile
@@ -102,6 +103,23 @@ class CheckContractsTests(unittest.TestCase):
             ).unlink()
             errors = validate_repo(copy_root)
             self.assertTrue(any("LaunchBackground.colorset" in err for err in errors))
+
+    def test_detects_zero_drift_contract_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            caps_path = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
+            caps = json.loads(caps_path.read_text(encoding="utf-8"))
+            caps["providers"].pop("apple", None)
+            caps_path.write_text(json.dumps(caps), encoding="utf-8")
+            ws_path = copy_root / "contracts" / "fixtures" / "v1" / "ws_live_server_frames.json"
+            ws_data = json.loads(ws_path.read_text(encoding="utf-8"))
+            ws_data["frames"] = [
+                f for f in ws_data["frames"] if f.get("type") != "guardrail_event"
+            ]
+            ws_path.write_text(json.dumps(ws_data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("providers.apple" in err for err in errors))
+            self.assertTrue(any("guardrail_event" in err for err in errors))
 
 
 if __name__ == "__main__":

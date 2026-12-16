@@ -9,15 +9,26 @@ public struct UncertainTextSegment: Sendable, Equatable, Identifiable {
 /// Pure UTF-16 code-unit segmenter matching Node/JS `string.slice(start, end)` offsets
 /// so Thai stacked vowels/tone marks never drift or crash on grapheme boundaries.
 public enum UncertainTextSegmenter {
-    public static func segment(text: String, spans: [UncertainSpan]?) -> [UncertainTextSegment] {
+    public static let defaultConfidenceThreshold: Double = 0.75
+
+    public static func segment(
+        text: String,
+        spans: [UncertainSpan]?,
+        confidenceThreshold: Double = defaultConfidenceThreshold
+    ) -> [UncertainTextSegment] {
         guard !text.isEmpty else { return [] }
         guard let spans, !spans.isEmpty else {
+            return [UncertainTextSegment(id: 0, text: text, span: nil)]
+        }
+        let threshold = confidenceThreshold.isFinite ? max(0, min(1, confidenceThreshold)) : defaultConfidenceThreshold
+        let uncertainSpans = spans.filter { $0.confidence < threshold }
+        guard !uncertainSpans.isEmpty else {
             return [UncertainTextSegment(id: 0, text: text, span: nil)]
         }
 
         let utf16 = text.utf16
         let totalUnits = utf16.count
-        let sorted = spans.sorted { lhs, rhs in
+        let sorted = uncertainSpans.sorted { lhs, rhs in
             if lhs.start != rhs.start { return lhs.start < rhs.start }
             return lhs.end < rhs.end
         }
@@ -189,6 +200,7 @@ public struct UncertainTextView: View {
     public let font: Font
     public let primaryColor: Color
     public let secondaryColor: Color
+    public let confidenceThreshold: Double
     public let onTapUncertain: (() -> Void)?
 
     public init(
@@ -198,6 +210,7 @@ public struct UncertainTextView: View {
         font: Font = .body,
         primaryColor: Color = .primary,
         secondaryColor: Color = .secondary,
+        confidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
         onTapUncertain: (() -> Void)? = nil
     ) {
         self.text = text
@@ -206,6 +219,7 @@ public struct UncertainTextView: View {
         self.font = font
         self.primaryColor = primaryColor
         self.secondaryColor = secondaryColor
+        self.confidenceThreshold = confidenceThreshold
         self.onTapUncertain = onTapUncertain
     }
 
@@ -214,7 +228,11 @@ public struct UncertainTextView: View {
             committed: text,
             provisional: provisionalText
         )
-        let segments = UncertainTextSegmenter.segment(text: joined.committed, spans: spans)
+        let segments = UncertainTextSegmenter.segment(
+            text: joined.committed,
+            spans: spans,
+            confidenceThreshold: confidenceThreshold
+        )
 
         Text(buildAttributedString(segments: segments, separator: joined.separator, provisional: joined.provisional))
             .font(font)

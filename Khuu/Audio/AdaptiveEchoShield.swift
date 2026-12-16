@@ -74,14 +74,17 @@ public struct EchoShieldDecision: Sendable, Equatable {
 
 /// Adaptive post-playback acoustic echo shield matching `src/utils/echoShieldLogic.ts`.
 public final class AdaptiveEchoShield: Sendable {
-    public static let decayMinDefaultMs: Double = 360
+    public static let decayMinDefaultMs: Double = 600
     public static let decayMaxDefaultMs: Double = 920
     public static let decayQuietMs: Double = 60
+    /// Post-drain residual VPIO echo gate window (configurable 500–800ms in DevSettings).
+    public static let postPlaybackGateDefaultMs: Double = 600
 
     private struct State: Sendable {
         var quietMsAfterPlayback: Double = 0
         var wasShielded: Bool = false
         var clearedPlaybackEndedAtMs: Double = 0
+        var lastPlaybackEndedAtMs: Double = 0
         var decayMinMs: Double = AdaptiveEchoShield.decayMinDefaultMs
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
     }
@@ -133,6 +136,22 @@ public final class AdaptiveEchoShield: Sendable {
             state.quietMsAfterPlayback = 0
             state.wasShielded = false
             state.clearedPlaybackEndedAtMs = 0
+            state.lastPlaybackEndedAtMs = 0
+        }
+    }
+
+    /// Immediately disarms any stale post-playback gate when fresh TTS audio arrives.
+    /// Marks the last observed playback end as cleared so the same stale timestamp
+    /// cannot re-arm the decay tail on the next capture frame.
+    public func disarmPostPlaybackGate(playbackEndedAtMs: Double? = nil) {
+        lock.withLock { state in
+            let observed = playbackEndedAtMs ?? state.lastPlaybackEndedAtMs
+            state.quietMsAfterPlayback = 0
+            state.wasShielded = false
+            state.clearedPlaybackEndedAtMs = max(
+                state.clearedPlaybackEndedAtMs,
+                observed.isFinite ? observed : 0
+            )
         }
     }
 
@@ -142,6 +161,9 @@ public final class AdaptiveEchoShield: Sendable {
             let playbackEndedAt = input.fullDuplex
                 ? input.externalPlaybackEndedAtMs
                 : max(input.playbackEndedAtMs, input.externalPlaybackEndedAtMs)
+            if playbackEndedAt.isFinite && playbackEndedAt > 0 {
+                state.lastPlaybackEndedAtMs = playbackEndedAt
+            }
 
             if input.turnMode == "manual" {
                 state.quietMsAfterPlayback = 0

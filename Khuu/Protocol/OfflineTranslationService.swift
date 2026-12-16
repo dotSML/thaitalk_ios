@@ -75,9 +75,30 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         speechAssetsInstalled = await Self.areOfflineSpeechAssetsInstalled()
     }
 
+    /// Dynamic runtime verification of `SpeechTranscriber.supportedLocales`.
+    /// Some iOS 26 builds omit Thai (`th-TH`), requiring `SFSpeechRecognizer` fallback.
+    nonisolated public static func speechTranscriberSupports(localeIdentifier: String) async -> Bool {
+        let target = Locale(identifier: localeIdentifier)
+        let supported = await SpeechTranscriber.supportedLocales
+        if supported.contains(where: { $0.identifier == target.identifier }) {
+            return true
+        }
+        let targetCode = target.language.languageCode?.identifier
+        return supported.contains(where: { $0.language.languageCode?.identifier == targetCode })
+    }
+
+    nonisolated public static func segmentThaiWords(_ text: String) -> [String] {
+        TranslationGuardrail.thaiWordTokens(text)
+    }
+
+    nonisolated public static func detectConstrainedLanguage(_ text: String) -> LanguageCode? {
+        TranslationGuardrail.constrainedLanguage(of: text)
+    }
+
     nonisolated private static func buildOfflineTranscriberModules() async -> [SpeechTranscriber] {
         var modules: [SpeechTranscriber] = []
         for id in ["en-US", "th-TH"] {
+            guard await speechTranscriberSupports(localeIdentifier: id) else { continue }
             if let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) {
                 modules.append(
                     SpeechTranscriber(
@@ -113,6 +134,15 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         } catch {
             Self.logger.warning("Offline SpeechTranscriber asset download failed: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// On-device back-translation ("Check Meaning") using the same TranslationSession.
+    public func backTranslate(
+        _ text: String,
+        from sourceLang: LanguageCode,
+        to targetLang: LanguageCode
+    ) async throws -> String {
+        try await translateText(text, sourceLang: sourceLang, targetLang: targetLang)
     }
 
     /// Triggers iOS's native offline EN <-> TH Translation pack download sheet AND pre-downloads
@@ -209,6 +239,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
 
         // Fallback via SwiftUI `.translationTask` host with bounded timeout & cancellation safety
+        // (iOS 26.4+ SDKs can opt into `.lowLatency` behind an availability check.)
         nextSlotId &+= 1
         let slotId = nextSlotId
 
@@ -307,12 +338,16 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
         guard !floats.isEmpty else { return "" }
 
-        let requestedLocale = Locale(identifier: language == .th ? "th-TH" : "en-US")
-        guard let supportedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: requestedLocale) else {
-            throw NSError(
-                domain: "KhuuOffline",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "On-device speech model unavailable for \(language.fullLabel)."]
+        let requestedLocaleId = language == .th ? "th-TH" : "en-US"
+        let requestedLocale = Locale(identifier: requestedLocaleId)
+        // Thai is absent from `SpeechTranscriber.supportedLocales` on several iOS 26 builds:
+        // dynamically verify at runtime and fall back to on-device SFSpeechRecognizer.
+        guard await Self.speechTranscriberSupports(localeIdentifier: requestedLocaleId),
+              let supportedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: requestedLocale) else {
+            return try await Self.transcribeWithSFSpeechRecognizerOnDevice(
+                floats: floats,
+                sampleRate: sampleRate,
+                language: language
             )
         }
 
@@ -411,6 +446,67 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     private final class SpeechAnalyzerBox: @unchecked Sendable {
         let analyzer: SpeechAnalyzer
         init(_ analyzer: SpeechAnalyzer) { self.analyzer = analyzer }
+    }
+
+    /// On-device `SFSpeechRecognizer` fallback used whenever `SpeechTranscriber`
+    /// does not advertise Thai at runtime. `requiresOnDeviceRecognition = true`
+    /// keeps offline mode strictly zero-network.
+    @MainActor
+    private static func transcribeWithSFSpeechRecognizerOnDevice(
+        floats: [Float],
+        sampleRate: Double,
+        language: LanguageCode
+    ) async throws -> String {
+        let authorization: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard authorization == .authorized else {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "Speech recognition permission is required for offline voice fallback."]
+            )
+        }
+        let localeId = language == .th ? "th-TH" : "en-US"
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
+              recognizer.isAvailable else {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "On-device speech model unavailable for \(language.fullLabel)."]
+            )
+        }
+
+        let pcm = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(floats).pcm16Data
+        guard !pcm.isEmpty else { return "" }
+        let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: Int(round(sampleRate)))
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khuu-offline-speech-\(UUID().uuidString).wav")
+        try wav.write(to: tempURL, options: [.atomic])
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let request = SFSpeechURLRecognitionRequest(url: tempURL)
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = false
+
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            _ = recognizer.recognitionTask(with: request) { result, error in
+                guard !settled.withLock({ $0 }) else { return }
+                if let error {
+                    settled.withLock { $0 = true }
+                    continuation.resume(throwing: error)
+                    return
+                }
+                guard let result, result.isFinal else { return }
+                settled.withLock { $0 = true }
+                let text = result.bestTranscription.formattedString
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                continuation.resume(returning: text)
+            }
+        }
     }
 
     nonisolated private static func convertBufferToEndOfStream(

@@ -357,13 +357,18 @@ public struct GatheringFeedView: View {
 
             if !live.output.isEmpty {
                 HStack(alignment: .lastTextBaseline, spacing: 6) {
-                    Text(live.output)
-                        .font(live.targetLang == .th ? KhuuFont.display(.th, size: 22) : .title3.weight(.bold))
-                        .if(live.targetLang == .th) {
-                            $0.lineSpacing(KhuuFont.lineSpacing(.th, size: 22))
-                                .typesettingLanguage(.init(languageCode: .thai))
-                        }
-                        .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                    UncertainTextView(
+                        text: live.committedText,
+                        provisionalText: live.volatileTailText,
+                        spans: nil,
+                        font: live.targetLang == .th ? KhuuFont.display(.th, size: 22) : .title3.weight(.bold),
+                        primaryColor: KhuuTheme.primaryText(colorScheme),
+                        secondaryColor: KhuuTheme.secondaryText(colorScheme)
+                    )
+                    .if(live.targetLang == .th) {
+                        $0.lineSpacing(KhuuFont.lineSpacing(.th, size: 22))
+                            .typesettingLanguage(.init(languageCode: .thai))
+                    }
                     PulsingDot(color: Tw.emerald500, size: 6)
                 }
             } else {

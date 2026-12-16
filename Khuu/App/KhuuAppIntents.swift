@@ -164,6 +164,13 @@ public struct QuickTranslateTextIntent: AppIntent {
                 proMode: true
             )
         )
+        guard TranslationGuardrail.evaluate(
+            sourceText: clean,
+            outputText: res.translation,
+            targetLang: res.targetLang ?? targetLang
+        ).ok else {
+            return .result(value: "Translation withheld: safety validation failed.")
+        }
         let spoken = res.phonetic.isEmpty ? res.translation : "\(res.translation) (\(res.phonetic))"
         return .result(value: spoken)
     }

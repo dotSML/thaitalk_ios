@@ -36,6 +36,9 @@ public struct PartnerPaneView: View {
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let activeHealthBanner: LiveHealthEvent?
+    public let uncertainConfidenceThreshold: Double
+    public let isCheckingMeaning: Bool
+    public let onCheckMeaning: ((ConversationTurn) -> Void)?
 
     @Binding public var settings: UserSettings
     @Binding public var speakerMemory: SpeakerMemory
@@ -121,7 +124,10 @@ public struct PartnerPaneView: View {
         onSpeakAlternative: @escaping (String, LanguageCode) -> Void,
         onCorrectTurn: @escaping (String, String) async -> Bool,
         onDismissHealth: @escaping () -> Void,
-        onSwitchToPtt: @escaping () -> Void
+        onSwitchToPtt: @escaping () -> Void,
+        uncertainConfidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
+        isCheckingMeaning: Bool = false,
+        onCheckMeaning: ((ConversationTurn) -> Void)? = nil
     ) {
         self.lang = lang
         self.partnerLanguage = partnerLanguage
@@ -152,6 +158,9 @@ public struct PartnerPaneView: View {
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.activeHealthBanner = activeHealthBanner
+        self.uncertainConfidenceThreshold = uncertainConfidenceThreshold
+        self.isCheckingMeaning = isCheckingMeaning
+        self.onCheckMeaning = onCheckMeaning
         self._settings = settings
         self._speakerMemory = speakerMemory
         self.onChangePartnerLanguage = onChangePartnerLanguage
@@ -222,6 +231,10 @@ public struct PartnerPaneView: View {
         let safeEdges: Edge.Set = isHorizontalSplit
             ? [.top, .bottom]
             : (isBottomPane ? .bottom : [])
+        let checkMeaningAction: (() -> Void)? = {
+            guard let onCheckMeaning, let turn = displayedTurn else { return nil }
+            return { onCheckMeaning(turn) }
+        }()
 
         ZStack {
             KhuuTheme.paneBackground(for: lang, colorScheme)
@@ -261,6 +274,8 @@ public struct PartnerPaneView: View {
                     replayingTurnId: replayingTurnId,
                     replayingSlow: replayingSlow,
                     editingTurnId: editingTurnId,
+                    backTranslationText: displayedTurn?.backTranslation,
+                    isCheckingMeaning: isCheckingMeaning,
                     onOpenProfile: {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
                             showProfileCard.toggle()
@@ -270,7 +285,8 @@ public struct PartnerPaneView: View {
                     onToggleLiveMute: onToggleLiveMute,
                     onInterruptLive: onInterruptLive,
                     onReplay: onReplay,
-                    onBeginFix: beginFix
+                    onBeginFix: beginFix,
+                    onCheckMeaning: checkMeaningAction
                 )
 
                 PartnerTurnStageView(
@@ -288,6 +304,7 @@ public struct PartnerPaneView: View {
                     isManualActiveForThisPane: isManualActiveForThisPane,
                     isManualTranslating: isManualTranslating,
                     isYourTurn: isYourTurn,
+                    confidenceThreshold: uncertainConfidenceThreshold,
                     editingTurnId: $editingTurnId,
                     editDraft: $editDraft,
                     isSavingFix: isSavingFix,
@@ -359,6 +376,7 @@ public struct PartnerPaneView: View {
                     autoPlayAudio: $settings.autoPlayAudio,
                     appearance: $settings.appearance,
                     speakerMemory: $speakerMemory,
+                    partnerProfile: $settings.partnerProfile,
                     onChangePartnerLanguage: onChangePartnerLanguage,
                     onSwapGenders: onSwapGenders,
                     onSwapSides: onSwapSides,

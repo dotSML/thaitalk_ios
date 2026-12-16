@@ -333,6 +333,24 @@ public final class WalkieViewModel {
     }
 
     @discardableResult
+    private func passesWalkieGuardrail(
+        sourceText: String,
+        translation: String,
+        targetLang: LanguageCode
+    ) -> Bool {
+        let verdict = TranslationGuardrail.evaluate(
+            sourceText: sourceText,
+            outputText: translation,
+            targetLang: targetLang
+        )
+        guard verdict.ok else {
+            errorMessage = "Translation was withheld because it failed deterministic safety validation."
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
     public func sendTextMessage(_ text: String, speakerMemory: SpeakerMemory) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let room, let token = activeMemberToken else { return false }
@@ -365,6 +383,11 @@ public final class WalkieViewModel {
                 walkieToken: token
             )
             guard roomSessionId == expectedSession else { return false }
+            guard passesWalkieGuardrail(
+                sourceText: trimmed,
+                translation: translated.translation,
+                targetLang: translated.targetLang ?? target
+            ) else { return false }
             let created = try await api.postWalkieMessage(
                 roomCode: room.roomCode,
                 memberToken: token,
@@ -529,6 +552,11 @@ public final class WalkieViewModel {
                   !res.translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return
             }
+            guard passesWalkieGuardrail(
+                sourceText: res.transcript,
+                translation: res.translation,
+                targetLang: res.targetLang ?? target
+            ) else { return }
             let created = try await api.postWalkieMessage(
                 roomCode: room.roomCode,
                 memberToken: token,
@@ -670,6 +698,11 @@ public final class WalkieViewModel {
                 walkieToken: token
             )
             guard roomSessionId == expectedSession else { return false }
+            guard passesWalkieGuardrail(
+                sourceText: clean,
+                translation: res.translation,
+                targetLang: message.targetLang
+            ) else { return false }
             let updated = try await api.correctWalkieMessage(
                 roomCode: room.roomCode,
                 messageId: message.id,

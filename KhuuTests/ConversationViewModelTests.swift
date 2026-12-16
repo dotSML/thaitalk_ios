@@ -406,7 +406,7 @@ final class ConversationViewModelTests: XCTestCase {
         // User's 2-person model is preserved in settings while Gathering connects with an LLM translator!
         XCTAssertEqual(vm.settings.liveModel, .gemini4Live)
         await vm.startAutoLive()
-        XCTAssertEqual(env.ws.connectedOptions.last?.liveModel, .gemini4Hydrogen)
+        XCTAssertEqual(env.ws.connectedOptions.last?.liveModel, .sonioxGeminiPolish)
 
         // Disabling devSettings while live sends explicit devConfigUpdate(nil) -> {"devConfig":{}}
         vm.devSettings.enabled = false
@@ -418,6 +418,135 @@ final class ConversationViewModelTests: XCTestCase {
             return false
         }
         XCTAssertTrue(sentDevClear)
+    }
+
+    func testGuardrailQuarantinesHttpNuanceHallucinationWithoutCommitOrTTS() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        env.api.setTranslateHandler { _ in
+            TranslateResponseDTO(
+                translation: "ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal.",
+                phonetic: "",
+                alternatives: [],
+                detectedSourceLang: .en,
+                targetLang: .th
+            )
+        }
+
+        await vm.sendTextTurn(text: "Never mind, it's totally fine", speaker: .en)
+
+        XCTAssertTrue(vm.turns.isEmpty)
+        XCTAssertEqual(vm.diagnostics.guardrailRejectCount, 1)
+        XCTAssertEqual(vm.diagnostics.lastGuardrailReason, TranslationGuardrailReason.lengthRatio.rawValue)
+        XCTAssertEqual(env.engine.playedWavCount, 0)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    func testVolatileOutputDebouncedAndGuardrailEventReconciled() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "gemini-live-translate",
+            liveModel: .geminiLiveTranslate,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "gemini_live_translate",
+            engineSubMode: "expressive_s2s"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        env.ws.onFrame?(.inputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(
+            (vm.activeTurns.first?.volatileTailText ?? "").isEmpty,
+            "Speculative tail must debounce before UI flush"
+        )
+        try? await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(vm.activeTurns.first?.committedText, "")
+        XCTAssertEqual(vm.activeTurns.first?.volatileTailText, "สวัสดี")
+
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.turns.count, 1)
+        XCTAssertEqual(vm.turns.first?.translatedText, "สวัสดี")
+        XCTAssertEqual(vm.turns.first?.turnSeq, 1)
+
+        // Duplicate turn_seq/turnComplete on reconnect must not duplicate the committed turn.
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.turns.count, 1)
+
+        env.ws.onFrame?(.guardrailEvent(
+            turnId: 2,
+            reason: "meta_commentary",
+            detail: "meta phrase: nuance",
+            action: "fallback",
+            targetLang: .th,
+            atMs: 100
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.diagnostics.guardrailRejectCount, 1)
+        XCTAssertEqual(vm.diagnostics.lastGuardrailReason, "meta_commentary")
     }
 
     func testAppIntentLaunchCoordinatorAndQuickTranslateGenderResolution() {

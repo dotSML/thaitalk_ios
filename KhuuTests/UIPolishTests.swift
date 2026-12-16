@@ -7,7 +7,7 @@ final class UIPolishTests: XCTestCase {
         let allHealthCodes: [LiveHealthEventCode] = [
             .aecOff, .echoLeak, .narrowbandBt, .micClipping, .micLow,
             .speakingFast, .asrStall, .rtfShedding, .queueBusy,
-            .modelFallback, .ttsFallback, .entityMismatch,
+            .modelFallback, .ttsFallback, .entityMismatch, .guardrailReject,
         ]
 
         for lang in LanguageCode.allCases {
@@ -136,7 +136,7 @@ final class UIPolishTests: XCTestCase {
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "TOO_LONG_CODE"))
     }
 
-    func testDevSettingCatalogModifiedCountCoversAll25SettingsAndFloatEpsilon() {
+    func testDevSettingCatalogModifiedCountCoversAll29SettingsAndFloatEpsilon() {
         var client = ClientDevConfig()
         var server = ServerDevConfig()
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
@@ -146,7 +146,7 @@ final class UIPolishTests: XCTestCase {
         client.outputBusGain -= 1e-7
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
 
-        // Flip all 19 client settings + all 6 server settings = 25 total
+        // Flip all 22 client settings + all 7 server settings = 29 total
         client.echoCancellation = false
         client.voiceProcessingAGC = false
         client.neuralVadEnabled = false
@@ -159,9 +159,12 @@ final class UIPolishTests: XCTestCase {
         client.speechGateHangoverMs = 1500
         client.speechGatePlaybackHangoverMs = 500
         client.speechGatePreRollMs = 300
+        client.speechGateMinOnsetMs = 400
         client.duplexMode = "half-duplex"
-        client.echoDecayMinMs = 400
+        client.echoDecayMinMs = 500
         client.echoDecayMaxMs = 1000
+        client.echoPostPlaybackGateMs = 650
+        client.uncertainConfidenceThreshold = 0.8
         client.outputBusGain = 1.25
         client.ttsOnsetRampMs = 150
         client.bargeInFadeOutMs = 40
@@ -170,11 +173,12 @@ final class UIPolishTests: XCTestCase {
         server.maxEndpointDelayMs = 1500
         server.sonioxRegion = "eu"
         server.geminiThinkingLevel = "low"
+        server.geminiLiveTranslateModel = "gemini-4-live-translate"
         server.emitTurnTelemetry = false
         server.echoGuardEnabled = false
         server.bargeInEnabled = true
 
-        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 25)
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 29)
     }
 
     func testSampleRateFormattingIncludes44Point1kHz() {

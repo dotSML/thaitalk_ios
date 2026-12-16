@@ -10,3 +10,5 @@ __pycache__/
 .swiftpm/
 xcuserdata/
 *.xcuserstate
+
+backend/node_modules

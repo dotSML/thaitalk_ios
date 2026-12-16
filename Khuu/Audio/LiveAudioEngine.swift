@@ -98,6 +98,7 @@ public struct AudioCaptureConfig: Sendable {
     public var playbackFirstBurstCushionMs: Double = 110.0
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
+    public var echoPostPlaybackGateMs: Double = 600
     public var narrowbandMode: Bool = false
     public var hardwareTailMs: Int = 120
     public var dualRouteSplitActive: Bool = false
@@ -225,6 +226,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var playbackEndedAtMs: Double = 0
         var externalPlaybackEndedAtMs: Double = 0
         var forcedHoldUntilMs: Double = 0
+        /// CFAbsoluteTime deadline guarded by `stateLock` (same lock as playback lanes).
+        var postPlaybackGateUntilCFAbsoluteTime: CFAbsoluteTime = 0
         var captureSampleRate: Int = 16_000
         var pendingCaptureSamples: [Float] = []
         var manualCapturePCM = Data()
@@ -602,6 +605,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
 
         engine?.inputNode.removeTap(onBus: 0)
+        // iOS 18+ AURemoteIO teardown requires disabling VPIO before engine.stop().
+        if engine?.inputNode.isVoiceProcessingEnabled == true {
+            engine?.inputNode.setVoiceProcessingEnabled(false)
+        }
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
         bothPlayerNode?.stop()
@@ -628,6 +635,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
+            state.postPlaybackGateUntilCFAbsoluteTime = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
             if !preserveTurnAudio {
@@ -687,31 +695,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let inputNode = newEngine.inputNode
         var vpioActive = false
 
-        if desiredAec {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                vpioActive = inputNode.isVoiceProcessingEnabled
-                if vpioActive {
-                    inputNode.isVoiceProcessingAGCEnabled = agcEnabled
-                    inputNode.isVoiceProcessingInputMuted = isMuted
-                    let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                        enableAdvancedDucking: true,
-                        duckingLevel: .default
-                    )
-                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
-                    _ = inputNode.setMutedSpeechActivityEventListener { [weak self] event in
-                        if event == .started {
-                            self?.emitMutedSpeechDetected()
-                        }
-                    }
-                }
-            } catch {
-                // Simulator or non-VPIO route may decline VPIO; keep user's config intent untouched.
-                Self.logger.warning("VPIO enable failed: \(error.localizedDescription, privacy: .public)")
-                vpioActive = false
-            }
-        }
-
         let splitMixer = AVAudioMixerNode()
         let spkNode = AVAudioPlayerNode()
         let earNode = AVAudioPlayerNode()
@@ -750,6 +733,33 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         let gain = stateLock.withLockUnchecked { $0.config.outputBusGain }
         mainMixer.outputVolume = Float(max(0.2, min(1.5, gain)))
+
+        // VPIO ordering requirement: attach/connect playback graph (players -> mainMixer)
+        // BEFORE enabling voice processing on the input node so AEC has a valid reference.
+        if desiredAec {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                vpioActive = inputNode.isVoiceProcessingEnabled
+                if vpioActive {
+                    inputNode.isVoiceProcessingAGCEnabled = agcEnabled
+                    inputNode.isVoiceProcessingInputMuted = isMuted
+                    let ducking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                        enableAdvancedDucking: true,
+                        duckingLevel: .default
+                    )
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking
+                    _ = inputNode.setMutedSpeechActivityEventListener { [weak self] event in
+                        if event == .started {
+                            self?.emitMutedSpeechDetected()
+                        }
+                    }
+                }
+            } catch {
+                // Simulator or non-VPIO route may decline VPIO; keep user's config intent untouched.
+                Self.logger.warning("VPIO enable failed: \(error.localizedDescription, privacy: .public)")
+                vpioActive = false
+            }
+        }
 
         engine = newEngine
         stereoSplitMixer = splitMixer
@@ -894,6 +904,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
+            state.postPlaybackGateUntilCFAbsoluteTime = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
             return (
@@ -1251,7 +1262,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     state.isExternalPlaying,
                     state.playbackEndedAtMs,
                     state.externalPlaybackEndedAtMs,
-                    state.forcedHoldUntilMs
+                    state.forcedHoldUntilMs,
+                    state.postPlaybackGateUntilCFAbsoluteTime
                 )
             }
 
@@ -1267,12 +1279,21 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 isExternalPlaying,
                 playbackEndedAtMs,
                 externalPlaybackEndedAtMs,
-                forcedHoldUntilMs
+                forcedHoldUntilMs,
+                postPlaybackGateUntilCFAbsoluteTime
             ) = extracted else {
                 break
             }
 
             let nowMs = Self.monotonicNowMs()
+            let postPlaybackHoldRemainingMs = max(
+                0,
+                (postPlaybackGateUntilCFAbsoluteTime - CFAbsoluteTimeGetCurrent()) * 1000.0
+            )
+            let effectiveForcedHoldUntilMs = max(
+                forcedHoldUntilMs,
+                postPlaybackHoldRemainingMs > 0 ? nowMs + postPlaybackHoldRemainingMs : 0
+            )
             let encoded = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(frame)
             let frameRms = Double(encoded.rms)
             let silence = cachedSilenceBase64OnDspQueue(sampleCount: frame.count)
@@ -1347,7 +1368,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     activeLiveSourcesCount: activeSpeakerAudibleBuffers,
                     isExternalPlaybackActive: isExternalPlaying,
                     playbackEndedAtMs: playbackEndedAtMs,
-                    forcedHoldUntilMs: forcedHoldUntilMs,
+                    forcedHoldUntilMs: effectiveForcedHoldUntilMs,
                     frameRms: frameRms,
                     noiseFloor: currentFloor,
                     frameDurationMs: 20,
@@ -1501,6 +1522,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
+        // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
+        // under the same lock that guards the playback ring/lane buffers.
+        stateLock.withLockUnchecked { state in
+            state.postPlaybackGateUntilCFAbsoluteTime = 0
+        }
+        echoShield.disarmPostPlaybackGate()
         do {
             _ = try ensureEnginePreparedOnQueue()
         } catch {
@@ -1708,6 +1735,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     lane.oddByteRemainder = nil
                     if kind != .earbud {
                         state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                        let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
+                        state.postPlaybackGateUntilCFAbsoluteTime =
+                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
                     }
                 }
                 self.setLaneState(lane, in: &state, for: kind)
@@ -1762,6 +1792,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.modelResponding = false
             if speakerWasActive {
                 state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
+                state.postPlaybackGateUntilCFAbsoluteTime =
+                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
             }
             return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
         }
@@ -1967,6 +2000,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     guard state.replayGeneration == expectedGen else { return nil }
                     state.isExternalPlaying = false
                     state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                    let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
+                    state.postPlaybackGateUntilCFAbsoluteTime =
+                        CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
                     let cb = state.pendingReplayCompletion
                     state.pendingReplayCompletion = nil
                     return cb
@@ -1993,6 +2029,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if state.isExternalPlaying {
                 state.isExternalPlaying = false
                 state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
+                state.postPlaybackGateUntilCFAbsoluteTime =
+                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
             }
             let cb = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil

@@ -85,6 +85,37 @@ final class PCMCodecAndTurnBufferTests: XCTestCase {
         XCTAssertGreaterThan(rms, 0)
     }
 
+    func testCommittedPrefixStaysImmutableAndVolatileTailCommitsOnFinal() {
+        let buffer = LiveTurnBuffer()
+        buffer.appendOutput(text: "สวัสดี", turnId: 1, isFinal: true)
+        buffer.appendOutput(text: "ครับ", turnId: 1, isFinal: false)
+        let withTail = buffer.getTurn(1)
+        XCTAssertEqual(withTail?.committedText, "สวัสดี")
+        XCTAssertEqual(withTail?.volatileTailText, "ครับ")
+        XCTAssertEqual(withTail?.output, "สวัสดีครับ")
+
+        buffer.commitVolatileOutput(turnId: 1)
+        buffer.appendOutput(text: "นะ", turnId: 1, isFinal: false)
+        let next = buffer.getTurn(1)
+        XCTAssertEqual(next?.committedText, "สวัสดีครับ")
+        XCTAssertEqual(next?.volatileTailText, "นะ")
+        XCTAssertEqual(next?.output, "สวัสดีครับนะ")
+    }
+
+    func testAudioPreRollRingBufferRetains250msWindow() {
+        var preRoll = AudioPreRollRingBuffer(sampleRate: 16_000, maxDurationMs: 250)
+        XCTAssertEqual(preRoll.capacitySamples, 4_000)
+        preRoll.append([Float](repeating: 0.1, count: 2_000))
+        preRoll.append([Float](repeating: 0.2, count: 3_000))
+        XCTAssertEqual(preRoll.count, 4_000)
+        let snapshot = preRoll.snapshot()
+        XCTAssertEqual(snapshot.count, 4_000)
+        XCTAssertEqual(snapshot.first, 0.2)
+        XCTAssertEqual(snapshot.last, 0.2)
+        preRoll.clear()
+        XCTAssertTrue(preRoll.snapshot().isEmpty)
+    }
+
     func testLiveTurnBufferIsolatesInterleavedTurnsEvictsAndPreservesMetadataOnDrain() {
         let buffer = LiveTurnBuffer()
         buffer.appendInput(text: "Hello ", turnId: 1, nowMs: 1000, sourceLang: .en, targetLang: .th)

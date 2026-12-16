@@ -15,6 +15,10 @@ public final class LocalPersistence: @unchecked Sendable {
         static let audioProfile = "khuu_audio_profile_v1"
         static let panesSwapped = "khuu_panes_swapped_v1"
         static let sideBySide = "khuu_side_by_side_v1"
+        static let partnerProfile = "khuu_partner_profile_v1"
+        static let politeParticle = "khuu_polite_particle_v1"
+        static let speechRegister = "khuu_register_v1"
+        static let customGlossary = "khuu_custom_glossary_v1"
     }
 
     public static let defaultServerURL = "https://khuu.sml.ee"
@@ -31,6 +35,28 @@ public final class LocalPersistence: @unchecked Sendable {
 
     public func saveSettings(_ settings: UserSettings) {
         writeCodable(settings, forKey: Keys.settings)
+    }
+
+    /// Structured Thai partner profile persisted with explicit politeParticle,
+    /// register, and customGlossary fields.
+    public func loadPartnerProfile() -> PartnerProfile {
+        if let data = defaults.data(forKey: Keys.partnerProfile),
+           let profile = try? JSONDecoder().decode(PartnerProfile.self, from: data) {
+            return profile
+        }
+        let particle = defaults.string(forKey: Keys.politeParticle)
+            .flatMap(ThaiPoliteParticle.init(rawValue:)) ?? .none
+        let register = defaults.string(forKey: Keys.speechRegister)
+            .flatMap(ThaiSpeechRegister.init(rawValue:)) ?? .casual
+        let glossary = defaults.dictionary(forKey: Keys.customGlossary) as? [String: String] ?? [:]
+        return PartnerProfile(politeParticle: particle, register: register, customGlossary: glossary)
+    }
+
+    public func savePartnerProfile(_ profile: PartnerProfile) {
+        writeCodable(profile, forKey: Keys.partnerProfile)
+        defaults.set(profile.politeParticle.rawValue, forKey: Keys.politeParticle)
+        defaults.set(profile.register.rawValue, forKey: Keys.speechRegister)
+        defaults.set(profile.customGlossary, forKey: Keys.customGlossary)
     }
 
     public func loadSpeakerMemory() -> SpeakerMemory {

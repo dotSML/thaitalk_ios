@@ -1,0 +1,296 @@
+import Foundation
+import NaturalLanguage
+#if canImport(Compression)
+import Compression
+#endif
+
+public enum TranslationGuardrailReason: String, Sendable, Equatable {
+    case emptyOutput = "empty_output"
+    case lengthRatio = "length_ratio"
+    case scriptPurity = "script_purity"
+    case metaCommentary = "meta_commentary"
+    case parentheticalGloss = "parenthetical_gloss"
+    case repetitionLoop = "repetition_loop"
+}
+
+public struct TranslationGuardrailResult: Sendable, Equatable {
+    public let ok: Bool
+    public let reason: TranslationGuardrailReason?
+    public let detail: String?
+
+    public init(ok: Bool, reason: TranslationGuardrailReason? = nil, detail: String? = nil) {
+        self.ok = ok
+        self.reason = reason
+        self.detail = detail
+    }
+}
+
+/// Deterministic iOS mirror of the backend `evaluateTranslationGuardrail`.
+/// Runs before rendering captions or calling TTS for every LLM-generated
+/// translation; calibrated for EN<->TH expansion and Thai script purity.
+public enum TranslationGuardrail {
+    private static let englishMetaPhrases: [String] = [
+        "nuance", "in thai", "literally means", "polite particle", "carries a",
+        "cultural", "as an ai", "here is the translation", "this phrase means",
+        "would you like me to", "note:",
+    ]
+
+    private static let thaiMetaPhrases: [String] = [
+        "ความหมายแฝง", "ในภาษาไทย", "คำลงท้าย", "ช่วยเน้นความหมาย",
+        "ฟังดูสุภาพ", "แปลเป็นภาษาไทยว่า", "หมายเหตุ",
+    ]
+
+    public static func evaluate(
+        sourceText: String,
+        outputText: String,
+        targetLang: LanguageCode
+    ) -> TranslationGuardrailResult {
+        evaluate(sourceText: sourceText, outputText: outputText, targetLang: targetLang.rawValue)
+    }
+
+    public static func evaluate(
+        sourceText: String,
+        outputText: String,
+        targetLang: String
+    ) -> TranslationGuardrailResult {
+        let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !output.isEmpty else {
+            return TranslationGuardrailResult(ok: false, reason: .emptyOutput, detail: "empty output")
+        }
+
+        let srcLen = source.unicodeScalars.count
+        let outLen = output.unicodeScalars.count
+        let target = String(targetLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
+
+        // 1. Piecewise length-ratio ceiling.
+        if srcLen > 0 {
+            if srcLen <= 12 {
+                let limit = max(3.5 * Double(srcLen), Double(srcLen + 30))
+                if Double(outLen) > limit {
+                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: "short-source expansion \(outLen)>\(Int(limit))")
+                }
+            } else if srcLen <= 40 {
+                let ratio = Double(outLen) / Double(srcLen)
+                let maxRatio = target == "th" ? 2.2 : 2.5
+                if ratio > maxRatio {
+                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "medium-source ratio %.2f>%.1f", ratio, maxRatio))
+                }
+            } else {
+                let ratio = Double(outLen) / Double(srcLen)
+                let maxRatio = target == "th" ? 1.8 : 2.0
+                if ratio > maxRatio {
+                    return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "long-source ratio %.2f>%.1f", ratio, maxRatio))
+                }
+            }
+        }
+
+        // 2. Target-script purity.
+        if target == "th" {
+            if outLen > 25 {
+                let stripped = stripSourceVerbatimLatinTokens(output: output, source: source)
+                let thaiCount = stripped.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
+                let latinCount = stripped.unicodeScalars.filter { isASCIILatinLetter($0) }.count
+                let total = thaiCount + latinCount
+                if total > 0, Double(latinCount) / Double(total) > 0.35 {
+                    return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "latin share %.2f>0.35", Double(latinCount) / Double(total)))
+                }
+            }
+        } else if target == "en" {
+            let thaiCount = output.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
+            let latinCount = output.unicodeScalars.filter { $0.properties.isAlphabetic && !($0.value >= 0x0E00 && $0.value <= 0x0E7F) }.count
+            let total = thaiCount + latinCount
+            if total > 0, Double(thaiCount) / Double(total) > 0.20 {
+                return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "thai share %.2f>0.20", Double(thaiCount) / Double(total)))
+            }
+        }
+
+        // 3. Bilingual meta-commentary blacklist (absent from source).
+        let outputLower = output.lowercased()
+        let sourceLower = source.lowercased()
+        for phrase in englishMetaPhrases where outputLower.contains(phrase) && !sourceLower.contains(phrase) {
+            return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(phrase)")
+        }
+        let matchedThaiMeta = thaiMetaPhrases.filter {
+            outputLower.contains($0) && !sourceLower.contains($0)
+        }
+        if !matchedThaiMeta.isEmpty {
+            let sourceAsksAboutLanguage = sourceAsksAboutLanguage(sourceLower)
+            let isQuestionLike = output.range(
+                of: #"(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*$"#,
+                options: [.regularExpression]
+            ) != nil
+            let shortEnough = outLen <= max(Int(Double(srcLen) * 1.8), 60)
+            let allowedLiteralQuestion = target == "th"
+                && sourceAsksAboutLanguage
+                && matchedThaiMeta.count == 1
+                && shortEnough
+                && isQuestionLike
+            if !allowedLiteralQuestion {
+                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedThaiMeta[0])")
+            }
+        }
+
+        // Trailing parenthetical / em-dash gloss > 30% when absent from source.
+        if !source.contains("("),
+           let match = firstMatch(in: output, pattern: #"\([^()]*\)\s*[.!?…]*$"#) {
+            let trailingLen = match.unicodeScalars.count
+            if Double(trailingLen) / Double(max(1, outLen)) > 0.3 {
+                return TranslationGuardrailResult(ok: false, reason: .parentheticalGloss, detail: "trailing parenthetical \(trailingLen)/\(outLen)")
+            }
+        }
+        if !source.contains("—"), !source.contains("–"), !source.contains(" - "),
+           let match = firstMatch(in: output, pattern: #"(?:—|–|--|\s-\s)[^—–]*?[.!?…]*$"#) {
+            let trailingLen = match.unicodeScalars.count
+            if Double(trailingLen) / Double(max(1, outLen)) > 0.3 {
+                return TranslationGuardrailResult(ok: false, reason: .parentheticalGloss, detail: "dash gloss \(trailingLen)/\(outLen)")
+            }
+        }
+
+        // 4. Decoder-loop guard: zlib/gzip ratio and repeated token spans.
+        let utf8Bytes = output.utf8.count
+        if utf8Bytes > 80, let compressed = zlibCompressedByteCount(Data(output.utf8)),
+           compressed > 0, Double(utf8Bytes) / Double(compressed) > 2.4 {
+            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: String(format: "compression ratio %.2f>2.4", Double(utf8Bytes) / Double(compressed)))
+        }
+        if hasRepeatingLoop(output) {
+            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: "repeated token span")
+        }
+
+        return TranslationGuardrailResult(ok: true)
+    }
+
+    public static func isRejected(
+        sourceText: String,
+        outputText: String,
+        targetLang: LanguageCode
+    ) -> Bool {
+        !evaluate(sourceText: sourceText, outputText: outputText, targetLang: targetLang).ok
+    }
+
+    /// `NLTokenizer(unit: .word)` with Thai language set for unspaced Thai text.
+    public static func thaiWordTokens(_ text: String) -> [String] {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.setLanguage(.thai)
+        tokenizer.string = text
+        var tokens: [String] = []
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let token = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty { tokens.append(token) }
+            return true
+        }
+        return tokens
+    }
+
+    /// Constrains `NLLanguageRecognizer` to Thai and English for script/dialect detection.
+    public static func constrainedLanguage(of text: String) -> LanguageCode? {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.languageConstraints = [.thai, .english]
+        recognizer.processString(text)
+        switch recognizer.dominantLanguage {
+        case .thai?: return .th
+        case .english?: return .en
+        default:
+            let thai = text.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
+            let latin = text.unicodeScalars.filter { isASCIILatinLetter($0) }.count
+            return thai > latin ? .th : .en
+        }
+    }
+
+    private static func isASCIILatinLetter(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)
+    }
+
+    private static func sourceAsksAboutLanguage(_ sourceLower: String) -> Bool {
+        sourceLower.range(
+            of: #"\b(?:nuance|meaning|means|note|particle|translate|translation|thai|thailand|word|phrase|culture|cultural)\b"#,
+            options: [.regularExpression]
+        ) != nil || sourceLower.range(of: #"(?:หมายถึง|แปลว่า|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)"#, options: [.regularExpression]) != nil
+    }
+
+    private static func stripSourceVerbatimLatinTokens(output: String, source: String) -> String {
+        guard !source.isEmpty, let regex = try? NSRegularExpression(pattern: "[A-Za-z]+") else {
+            return output
+        }
+        let ns = output as NSString
+        let sourceLower = source.lowercased()
+        let matches = regex.matches(in: output, range: NSRange(location: 0, length: ns.length))
+        var result = output
+        var seen = Set<String>()
+        for match in matches {
+            let token = ns.substring(with: match.range)
+            let key = token.lowercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            guard sourceLower.contains(key) else { continue }
+            result = result.replacingOccurrences(
+                of: "(?<![A-Za-z])\(NSRegularExpression.escapedPattern(for: token))(?![A-Za-z])",
+                with: " ",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        return result
+    }
+
+    private static func firstMatch(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else {
+            return nil
+        }
+        return (text as NSString).substring(with: match.range)
+    }
+
+    private static func hasRepeatingLoop(_ output: String) -> Bool {
+        if output.range(of: #"([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}"#, options: [.regularExpression]) != nil {
+            return true
+        }
+        if output.range(of: #"([A-Za-z]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        let tokens = output
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { token -> String in
+                String(token).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:\"'“”‘’()[]…"))
+            }
+            .filter { !$0.isEmpty }
+        guard tokens.count >= 12 else { return false }
+        let maxSpan = min(8, tokens.count / 3)
+        guard maxSpan >= 4 else { return false }
+        for span in 4...maxSpan {
+            for start in 0...(tokens.count - span * 3) {
+                var repeats = 1
+                while start + (repeats + 1) * span <= tokens.count {
+                    let next = tokens[(start + repeats * span)..<(start + (repeats + 1) * span)]
+                    let base = tokens[start..<(start + span)]
+                    if Array(next) == Array(base) { repeats += 1 } else { break }
+                }
+                if repeats >= 3 { return true }
+            }
+        }
+        return false
+    }
+
+    private static func zlibCompressedByteCount(_ data: Data) -> Int? {
+        #if canImport(Compression)
+        let capacity = max(128, data.count + 128)
+        var destination = [UInt8](repeating: 0, count: capacity)
+        let written = destination.withUnsafeMutableBufferPointer { dst in
+            data.withUnsafeBytes { src -> Int in
+                guard let base = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(
+                    dst.baseAddress,
+                    capacity,
+                    base,
+                    data.count,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        return written > 0 ? written : nil
+        #else
+        return nil
+        #endif
+    }
+}

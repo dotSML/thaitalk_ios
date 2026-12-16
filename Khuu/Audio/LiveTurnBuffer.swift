@@ -34,7 +34,20 @@ public struct LiveTurnSnapshot: Sendable, Equatable, Identifiable {
     public let turnId: Int
     public var input: String
     public var provisionalInput: String?
-    public var output: String
+    /// Immutable prefix locked from finalized (`is_final: true`) tokens.
+    public var committedText: String
+    /// Speculative non-final suffix rendered muted and debounced by the UI.
+    public var volatileTailText: String
+    /// Backwards-compatible combined output (committed + speculative tail).
+    public var output: String {
+        get { committedText + volatileTailText }
+        set {
+            committedText = newValue
+            volatileTailText = ""
+        }
+    }
+    public var turnSeq: Int?
+    public var segmentId: String?
     public var sourceLang: LanguageCode?
     public var targetLang: LanguageCode?
     public var avgConfidence: Double?
@@ -60,12 +73,17 @@ public struct LiveTurnSnapshot: Sendable, Equatable, Identifiable {
         speakerLabel: String? = nil,
         speakerColorIndex: Int? = nil,
         speakerVoiceStatus: GatheringSpeakerVoiceStatus? = nil,
-        updatedAtMs: Double = Date().timeIntervalSince1970 * 1000
+        updatedAtMs: Double = Date().timeIntervalSince1970 * 1000,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil
     ) {
         self.turnId = turnId
         self.input = input
         self.provisionalInput = provisionalInput
-        self.output = output
+        self.committedText = output
+        self.volatileTailText = ""
+        self.turnSeq = turnSeq
+        self.segmentId = segmentId
         self.sourceLang = sourceLang
         self.targetLang = targetLang
         self.avgConfidence = avgConfidence
@@ -181,15 +199,46 @@ public final class LiveTurnBuffer: Sendable {
         turnId: Int = 0,
         nowMs: Double = Date().timeIntervalSince1970 * 1000,
         sourceLang: LanguageCode? = nil,
-        targetLang: LanguageCode? = nil
+        targetLang: LanguageCode? = nil,
+        isFinal: Bool = true
     ) -> LiveTurnSnapshot {
         lock.withLock { state in
             var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
-            entry.output += text
+            if isFinal {
+                // Lock finalized tokens permanently into the committed prefix; any
+                // in-flight speculative tail stays after it until its own final token.
+                entry.committedText += text
+                entry.volatileTailText = ""
+            } else {
+                entry.volatileTailText += text
+            }
             if let sourceLang, let targetLang {
                 entry.sourceLang = sourceLang
                 entry.targetLang = targetLang
             }
+            state.turns[turnId] = entry
+            return entry
+        }
+    }
+
+    @discardableResult
+    public func commitVolatileOutput(turnId: Int = 0, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> LiveTurnSnapshot? {
+        lock.withLock { state in
+            guard var entry = state.turns[turnId] else { return nil }
+            entry.committedText += entry.volatileTailText
+            entry.volatileTailText = ""
+            entry.updatedAtMs = nowMs
+            state.turns[turnId] = entry
+            return entry
+        }
+    }
+
+    @discardableResult
+    public func setTurnIdentity(turnId: Int, turnSeq: Int?, segmentId: String?) -> LiveTurnSnapshot? {
+        lock.withLock { state in
+            guard var entry = state.turns[turnId] else { return nil }
+            if let turnSeq { entry.turnSeq = turnSeq }
+            if let segmentId { entry.segmentId = segmentId }
             state.turns[turnId] = entry
             return entry
         }
@@ -441,5 +490,41 @@ public final class LiveTurnBuffer: Sendable {
             state.order.removeAll()
             state.turns.removeAll()
         }
+    }
+}
+
+/// Fixed-window circular pre-roll buffer retaining `maxDurationMs` (default 250ms)
+/// of Float32 mono audio so speech onset never clips soft initial consonants/tones.
+public struct AudioPreRollRingBuffer: Sendable, Equatable {
+    public let sampleRate: Double
+    public let maxDurationMs: Double
+    private var samples: [Float] = []
+
+    public init(sampleRate: Double = 16_000, maxDurationMs: Double = 250) {
+        self.sampleRate = max(1, sampleRate)
+        self.maxDurationMs = max(0, maxDurationMs)
+    }
+
+    public var capacitySamples: Int {
+        Int(round((sampleRate * maxDurationMs) / 1000.0))
+    }
+
+    public mutating func append(_ chunk: [Float]) {
+        guard !chunk.isEmpty, capacitySamples > 0 else { return }
+        samples.append(contentsOf: chunk)
+        let overflow = samples.count - capacitySamples
+        if overflow > 0 {
+            samples.removeFirst(overflow)
+        }
+    }
+
+    public func snapshot() -> [Float] {
+        samples
+    }
+
+    public var count: Int { samples.count }
+
+    public mutating func clear() {
+        samples.removeAll(keepingCapacity: true)
     }
 }

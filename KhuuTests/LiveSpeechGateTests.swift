@@ -31,20 +31,22 @@ final class LiveSpeechGateTests: XCTestCase {
             XCTAssertEqual(res.framesToSend, [silence])
         }
 
-        // First loud frame starts onset streak (20ms < 40ms required)
-        let onset1 = gate.evaluateFrame(
-            SpeechGateFrameInput(
-                pcmBase64: frame,
-                silenceBase64: silence,
-                samplesLength: 320,
-                frameRms: 0.08,
-                noiseFloor: 0.002,
-                nowMs: 100
+        // 300ms sustained speech onset is required: first 14 frames (280ms) stay closed.
+        for idx in 0..<14 {
+            let onset = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.08,
+                    noiseFloor: 0.002,
+                    nowMs: 100 + Double(idx * 20)
+                )
             )
-        )
-        XCTAssertFalse(onset1.gateOpen)
+            XCTAssertFalse(onset.gateOpen, "Gate opened early at frame \(idx)")
+        }
 
-        // Second loud frame (40ms) opens gate and flushes coalesced pre-roll
+        // 15th loud frame (300ms) opens gate and flushes coalesced pre-roll (250ms window).
         let onset2 = gate.evaluateFrame(
             SpeechGateFrameInput(
                 pcmBase64: frame,
@@ -52,7 +54,7 @@ final class LiveSpeechGateTests: XCTestCase {
                 samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.002,
-                nowMs: 120,
+                nowMs: 380,
                 coalescePreRoll: true
             )
         )
@@ -60,11 +62,13 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertTrue(onset2.hasSpeechInTurn)
         XCTAssertEqual(onset2.framesToSend.count, 1)
         let flushedBytes = Data(base64Encoded: onset2.framesToSend[0])?.count ?? 0
-        XCTAssertGreaterThan(flushedBytes, 640) // more than a single 320-sample frame
+        XCTAssertGreaterThan(flushedBytes, 640)
+        XCTAssertEqual(LiveSpeechGate.preRollMs, 250)
+        XCTAssertEqual(LiveSpeechGate.softOnsetMs, 300)
     }
 
     func testHangoverClosesWithCosineFadeOutAndDoesNotDuplicateOnQuickResume() {
-        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 40))
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 40, minOnsetMs: 20))
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = makeToneBase64(amplitude: 0.3)
         let resumeFrame = makeToneBase64(amplitude: 0.4, phaseOffset: 1.0)
@@ -132,7 +136,7 @@ final class LiveSpeechGateTests: XCTestCase {
     }
 
     func testShieldedWipesPreRollAndClosesGate() {
-        let gate = LiveSpeechGate()
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(minOnsetMs: 20))
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let quietFrame = makeToneBase64(amplitude: 0.01, phaseOffset: 0.2)
         let speechFrame = makeToneBase64(amplitude: 0.25, phaseOffset: 0.8)
@@ -178,7 +182,7 @@ final class LiveSpeechGateTests: XCTestCase {
     }
 
     func testPlaybackBargeInAndRejectedNoiseSuppression() {
-        let gate = LiveSpeechGate()
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(minOnsetMs: 20))
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = makeToneBase64(amplitude: 0.2)
 

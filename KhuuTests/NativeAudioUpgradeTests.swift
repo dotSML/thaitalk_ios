@@ -174,6 +174,43 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertTrue(dev.ambientSoundAnalysisEnabled)
     }
 
+
+    func testNewClientAudioAndCaptionDefaultsMatchZeroDriftContract() throws {
+        let cfg = ClientDevConfig()
+        XCTAssertEqual(cfg.speechGatePreRollMs, 250)
+        XCTAssertEqual(cfg.speechGateMinOnsetMs, 300)
+        XCTAssertEqual(cfg.echoDecayMinMs, 600)
+        XCTAssertEqual(cfg.echoPostPlaybackGateMs, 600)
+        XCTAssertEqual(cfg.uncertainConfidenceThreshold, 0.75)
+
+        let capture = AudioCaptureConfig()
+        XCTAssertEqual(capture.echoPostPlaybackGateMs, 600)
+        let score = AdaptiveEchoShield()
+        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 600)
+        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 600)
+        XCTAssertFalse(score.evaluate(EchoShieldInput(
+            nowMs: 1000,
+            turnMode: "manual",
+            voiceOutputMuted: false,
+            modelResponding: false,
+            modelRespondingAtMs: 0,
+            activeLiveSourcesCount: 0,
+            isExternalPlaybackActive: false,
+            playbackEndedAtMs: 0,
+            forcedHoldUntilMs: 0,
+            frameRms: 0.01,
+            noiseFloor: 0.004
+        )).shielded)
+    }
+
+    @MainActor
+    func testExternalEchoWideningDefaultsAreSafeBeforeAnyRouteChange() {
+        let route = AudioRouteController()
+        XCTAssertFalse(route.isExternalPlaybackRoute)
+        XCTAssertFalse(route.requiresEchoWidening)
+        XCTAssertNil(route.echoProtectionAdvice)
+    }
+
     func testOfflineTranslationSupportsOnlyEnThPair() {
         XCTAssertTrue(OfflineTranslationService.supportsPair(source: .en, target: .th))
         XCTAssertTrue(OfflineTranslationService.supportsPair(source: .th, target: .en))

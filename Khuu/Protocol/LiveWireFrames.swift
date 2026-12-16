@@ -12,6 +12,7 @@ public struct TranslateRequestDTO: Codable, Sendable {
     public let contextHistory: [ContextMessage]
     public let speakerMemory: SpeakerMemory?
     public let proMode: Bool
+    public let partnerProfile: PartnerProfile?
 
     public init(
         text: String,
@@ -22,7 +23,8 @@ public struct TranslateRequestDTO: Codable, Sendable {
         speakerGender: SpeakerGender,
         contextHistory: [ContextMessage] = [],
         speakerMemory: SpeakerMemory? = nil,
-        proMode: Bool = false
+        proMode: Bool = false,
+        partnerProfile: PartnerProfile? = nil
     ) {
         self.text = text
         self.sourceLang = sourceLang
@@ -33,6 +35,7 @@ public struct TranslateRequestDTO: Codable, Sendable {
         self.contextHistory = contextHistory
         self.speakerMemory = speakerMemory
         self.proMode = proMode
+        self.partnerProfile = partnerProfile
     }
 }
 
@@ -88,6 +91,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
     public let speakerMemory: SpeakerMemory?
     public let includeAudio: Bool
     public let proMode: Bool
+    public let partnerProfile: PartnerProfile?
 
     public init(
         audioBase64: String,
@@ -103,7 +107,8 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         contextHistory: [ContextMessage] = [],
         speakerMemory: SpeakerMemory? = nil,
         includeAudio: Bool = true,
-        proMode: Bool = false
+        proMode: Bool = false,
+        partnerProfile: PartnerProfile? = nil
     ) {
         self.audioBase64 = audioBase64
         self.mimeType = mimeType
@@ -119,6 +124,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         self.speakerMemory = speakerMemory
         self.includeAudio = includeAudio
         self.proMode = proMode
+        self.partnerProfile = partnerProfile
     }
 }
 
@@ -242,7 +248,8 @@ public enum ClientLiveFrame: Sendable {
         scenePreset: LiveScenePreset,
         sessionGlossary: String,
         pausePacing: LivePausePacing,
-        devConfig: ServerDevConfig?
+        devConfig: ServerDevConfig?,
+        partnerProfile: PartnerProfile? = nil
     )
     case audio(base64Pcm: String)
     case activityStart
@@ -269,6 +276,15 @@ public enum ClientLiveFrame: Sendable {
         hardwareTailMs: Int?,
         startsInMs: Int?
     )
+    case playbackProgress(
+        turnId: Int?,
+        playedMs: Int?,
+        durationMs: Int?,
+        text: String?,
+        characterIndex: Int?,
+        audioEnded: Bool
+    )
+    case partnerProfile(PartnerProfile?)
 
     public func encodeJSON() throws -> String {
         switch self {
@@ -280,6 +296,8 @@ public enum ClientLiveFrame: Sendable {
             return #"{"type":"activityEnd"}"#
         case .audioStreamEnd:
             return #"{"type":"audioStreamEnd"}"#
+        case .partnerProfile(nil):
+            return #"{"type":"partner_profile","partnerProfile":null}"#
         case .audio(let b64):
             // Fast path for clean Base64 PCM chunks (50 Hz) avoiding JSONEncoder/Data allocations.
             if !b64.utf8.contains(where: { $0 == 0x22 || $0 == 0x5C || $0 < 0x20 }) {
@@ -296,7 +314,7 @@ public enum ClientLiveFrame: Sendable {
         switch self {
         case .ping, .activityStart, .activityEnd, .audioStreamEnd, .audio:
             return ""
-        case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev):
+        case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev, let partnerProfile):
             data = try encoder.encode(
                 SessionInitPayload(
                     enSpeakerName: enName,
@@ -306,7 +324,8 @@ public enum ClientLiveFrame: Sendable {
                     scenePreset: scene,
                     sessionGlossary: glossary,
                     pausePacing: pacing,
-                    devConfig: (dev?.isEmpty == false) ? dev : nil
+                    devConfig: (dev?.isEmpty == false) ? dev : nil,
+                    partnerProfile: partnerProfile
                 )
             )
         case .toneUpdate(let tone):
@@ -347,6 +366,19 @@ public enum ClientLiveFrame: Sendable {
                     startsInMs: startsIn
                 )
             )
+        case .playbackProgress(let turnId, let playedMs, let durationMs, let text, let characterIndex, let audioEnded):
+            data = try encoder.encode(
+                PlaybackProgressPayload(
+                    turnId: turnId,
+                    playedMs: playedMs,
+                    durationMs: durationMs,
+                    text: text,
+                    characterIndex: characterIndex,
+                    audioEnded: audioEnded
+                )
+            )
+        case .partnerProfile(let profile):
+            data = try encoder.encode(PartnerProfileUpdatePayload(partnerProfile: profile))
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -362,6 +394,7 @@ public enum ClientLiveFrame: Sendable {
         let sessionGlossary: String
         let pausePacing: LivePausePacing
         let devConfig: ServerDevConfig?
+        let partnerProfile: PartnerProfile?
     }
     private struct ToneUpdatePayload: Encodable {
         let type = "toneUpdate"
@@ -414,6 +447,19 @@ public enum ClientLiveFrame: Sendable {
         let hardwareTailMs: Int?
         let startsInMs: Int?
     }
+    private struct PlaybackProgressPayload: Encodable {
+        let type = "playback_progress"
+        let turnId: Int?
+        let playedMs: Int?
+        let durationMs: Int?
+        let text: String?
+        let characterIndex: Int?
+        let audioEnded: Bool
+    }
+    private struct PartnerProfileUpdatePayload: Encodable {
+        let type = "partner_profile"
+        let partnerProfile: PartnerProfile?
+    }
 }
 
 // MARK: - /ws/live-translate Server -> Client Frames
@@ -423,7 +469,9 @@ public enum ServerLiveFrame: Sendable, Equatable {
         model: String,
         liveModel: LiveModelId?,
         liveTts: LiveTtsBackend?,
-        sttRegion: String?
+        sttRegion: String?,
+        engine: String? = nil,
+        engineSubMode: String? = nil
     )
     case inputTranscript(
         text: String,
@@ -438,13 +486,17 @@ public enum ServerLiveFrame: Sendable, Equatable {
         speakerId: String?,
         speakerLabel: String?,
         speakerColorIndex: Int?,
-        speakerVoiceStatus: GatheringSpeakerVoiceStatus?
+        speakerVoiceStatus: GatheringSpeakerVoiceStatus?,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil
     )
     case outputTranscript(
         text: String,
         turnId: Int,
         sourceLang: LanguageCode?,
-        targetLang: LanguageCode?
+        targetLang: LanguageCode?,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil
     )
     case audio(base64Pcm24k: String, turnId: Int, targetLang: LanguageCode?)
     case turnProgress(turnId: Int)
@@ -461,10 +513,20 @@ public enum ServerLiveFrame: Sendable, Equatable {
         speakerLabel: String?,
         speakerColorIndex: Int?,
         speakerVoiceStatus: GatheringSpeakerVoiceStatus?,
-        telemetry: LiveTurnTelemetry?
+        telemetry: LiveTurnTelemetry?,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil
     )
     case bargeIn(turnId: Int?, sourceLang: LanguageCode?, text: String?)
     case health(LiveHealthEvent)
+    case guardrailEvent(
+        turnId: Int?,
+        reason: String,
+        detail: String?,
+        action: String,
+        targetLang: LanguageCode?,
+        atMs: Double?
+    )
     case devTelemetry(LiveTurnTelemetry)
     case devConfigAck(pendingRestartKeys: [String], appliedDevConfig: ServerDevConfig? = nil)
     case gatheringSpeaker(GatheringSpeakerProfile)
@@ -495,7 +557,9 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 model: raw.model ?? "",
                 liveModel: parsedLiveModel,
                 liveTts: parsedLiveTts,
-                sttRegion: raw.sttRegion
+                sttRegion: raw.sttRegion,
+                engine: raw.engine,
+                engineSubMode: raw.engineSubMode
             )
         case "inputTranscript":
             return .inputTranscript(
@@ -511,14 +575,18 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 speakerId: raw.speakerId,
                 speakerLabel: raw.speakerLabel,
                 speakerColorIndex: raw.speakerColorIndex,
-                speakerVoiceStatus: parsedVoiceStatus
+                speakerVoiceStatus: parsedVoiceStatus,
+                turnSeq: raw.turnSeq,
+                segmentId: raw.segmentId
             )
         case "outputTranscript":
             return .outputTranscript(
                 text: raw.text ?? "",
                 turnId: raw.turnId ?? 0,
                 sourceLang: parsedSourceLang,
-                targetLang: parsedTargetLang
+                targetLang: parsedTargetLang,
+                turnSeq: raw.turnSeq,
+                segmentId: raw.segmentId
             )
         case "audio":
             return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0, targetLang: parsedTargetLang)
@@ -538,7 +606,18 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 speakerLabel: raw.speakerLabel,
                 speakerColorIndex: raw.speakerColorIndex,
                 speakerVoiceStatus: parsedVoiceStatus,
-                telemetry: raw.telemetry
+                telemetry: raw.telemetry,
+                turnSeq: raw.turnSeq,
+                segmentId: raw.segmentId
+            )
+        case "guardrail_event":
+            return .guardrailEvent(
+                turnId: raw.turnId,
+                reason: raw.reason ?? "meta_commentary",
+                detail: raw.detail,
+                action: raw.action ?? "rejected",
+                targetLang: parsedTargetLang,
+                atMs: raw.atMs
             )
         case "bargeIn":
             return .bargeIn(turnId: raw.turnId, sourceLang: parsedSourceLang, text: raw.text)
@@ -582,6 +661,8 @@ public enum ServerLiveFrame: Sendable, Equatable {
     private struct RawServerFrame: Decodable {
         let type: String
         let model: String?
+        let engine: String?
+        let engineSubMode: String?
         let liveModel: String?
         let liveTts: String?
         let sttRegion: String?
@@ -611,6 +692,63 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let speaker: GatheringSpeakerProfile?
         let error: String?
         let fatal: Bool?
+        let turnSeq: Int?
+        let segmentId: String?
+        let reason: String?
+        let action: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, model, engine, engineSubMode, liveModel, liveTts, sttRegion
+            case text, audio, turnId, empty, sourceLang, targetLang, provisional
+            case avgConfidence, uncertainSpans, speakingRateWpm, echoFiltered
+            case speakerId, speakerLabel, speakerColorIndex, speakerVoiceStatus
+            case telemetry, code, severity, message, detail, atMs
+            case appliedDevConfig, pendingRestartKeys, speaker, error, fatal
+            case turnSeq = "turn_seq"
+            case segmentId = "segment_id"
+            case reason, action
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try c.decode(String.self, forKey: .type)
+            model = try c.decodeIfPresent(String.self, forKey: .model)
+            engine = try c.decodeIfPresent(String.self, forKey: .engine)
+            engineSubMode = try c.decodeIfPresent(String.self, forKey: .engineSubMode)
+            liveModel = try c.decodeIfPresent(String.self, forKey: .liveModel)
+            liveTts = try c.decodeIfPresent(String.self, forKey: .liveTts)
+            sttRegion = try c.decodeIfPresent(String.self, forKey: .sttRegion)
+            text = try c.decodeIfPresent(String.self, forKey: .text)
+            audio = try c.decodeIfPresent(String.self, forKey: .audio)
+            turnId = try c.decodeIfPresent(Int.self, forKey: .turnId)
+            empty = try c.decodeIfPresent(Bool.self, forKey: .empty)
+            sourceLang = try c.decodeIfPresent(String.self, forKey: .sourceLang)
+            targetLang = try c.decodeIfPresent(String.self, forKey: .targetLang)
+            provisional = try c.decodeIfPresent(Bool.self, forKey: .provisional)
+            avgConfidence = try c.decodeIfPresent(Double.self, forKey: .avgConfidence)
+            uncertainSpans = try c.decodeIfPresent([UncertainSpan].self, forKey: .uncertainSpans)
+            speakingRateWpm = try c.decodeIfPresent(Double.self, forKey: .speakingRateWpm)
+            echoFiltered = try c.decodeIfPresent(Bool.self, forKey: .echoFiltered)
+            speakerId = try c.decodeIfPresent(String.self, forKey: .speakerId)
+            speakerLabel = try c.decodeIfPresent(String.self, forKey: .speakerLabel)
+            speakerColorIndex = try c.decodeIfPresent(Int.self, forKey: .speakerColorIndex)
+            speakerVoiceStatus = try c.decodeIfPresent(String.self, forKey: .speakerVoiceStatus)
+            telemetry = try c.decodeIfPresent(LiveTurnTelemetry.self, forKey: .telemetry)
+            code = try c.decodeIfPresent(String.self, forKey: .code)
+            severity = try c.decodeIfPresent(String.self, forKey: .severity)
+            message = try c.decodeIfPresent(String.self, forKey: .message)
+            detail = try c.decodeIfPresent(String.self, forKey: .detail)
+            atMs = try c.decodeIfPresent(Double.self, forKey: .atMs)
+            appliedDevConfig = try c.decodeIfPresent(ServerDevConfig.self, forKey: .appliedDevConfig)
+            pendingRestartKeys = try c.decodeIfPresent([String].self, forKey: .pendingRestartKeys)
+            speaker = try c.decodeIfPresent(GatheringSpeakerProfile.self, forKey: .speaker)
+            error = try c.decodeIfPresent(String.self, forKey: .error)
+            fatal = try c.decodeIfPresent(Bool.self, forKey: .fatal)
+            turnSeq = try c.decodeIfPresent(Int.self, forKey: .turnSeq)
+            segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+            reason = try c.decodeIfPresent(String.self, forKey: .reason)
+            action = try c.decodeIfPresent(String.self, forKey: .action)
+        }
     }
 }
 

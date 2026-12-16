@@ -30,6 +30,8 @@ public struct PartnerStatusActionsView: View {
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let editingTurnId: String?
+    public let backTranslationText: String?
+    public let isCheckingMeaning: Bool
 
     public let onOpenProfile: () -> Void
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
@@ -37,6 +39,7 @@ public struct PartnerStatusActionsView: View {
     public let onInterruptLive: () -> Void
     public let onReplay: (ConversationTurn, Bool) -> Void
     public let onBeginFix: (ConversationTurn) -> Void
+    public let onCheckMeaning: (() -> Void)?
 
     public init(
         lang: LanguageCode,
@@ -62,12 +65,15 @@ public struct PartnerStatusActionsView: View {
         replayingTurnId: String?,
         replayingSlow: Bool,
         editingTurnId: String?,
+        backTranslationText: String? = nil,
+        isCheckingMeaning: Bool = false,
         onOpenProfile: @escaping () -> Void,
         onChangePartnerLanguage: @escaping (PartnerLanguage) -> Void,
         onToggleLiveMute: @escaping () -> Void,
         onInterruptLive: @escaping () -> Void,
         onReplay: @escaping (ConversationTurn, Bool) -> Void,
-        onBeginFix: @escaping (ConversationTurn) -> Void
+        onBeginFix: @escaping (ConversationTurn) -> Void,
+        onCheckMeaning: (() -> Void)? = nil
     ) {
         self.lang = lang
         self.copy = copy
@@ -92,12 +98,15 @@ public struct PartnerStatusActionsView: View {
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.editingTurnId = editingTurnId
+        self.backTranslationText = backTranslationText
+        self.isCheckingMeaning = isCheckingMeaning
         self.onOpenProfile = onOpenProfile
         self.onChangePartnerLanguage = onChangePartnerLanguage
         self.onToggleLiveMute = onToggleLiveMute
         self.onInterruptLive = onInterruptLive
         self.onReplay = onReplay
         self.onBeginFix = onBeginFix
+        self.onCheckMeaning = onCheckMeaning
     }
 
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
@@ -342,6 +351,30 @@ public struct PartnerStatusActionsView: View {
                             onBeginFix(turn)
                         }
                     }
+
+                    if let onCheckMeaning, !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        actionChip(
+                            active: false,
+                            prominent: false,
+                            showsLabel: tier.showsListenLabel,
+                            label: "Check Meaning",
+                            ariaLabel: "Check Meaning: back-translate this turn",
+                            symbol: "arrow.left.arrow.right",
+                            isBusy: isCheckingMeaning
+                        ) {
+                            onCheckMeaning()
+                        }
+                    }
+                }
+                if let back = backTranslationText?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
+                    KhuuPill(
+                        "↩ \(back)",
+                        foreground: Tw.emerald700,
+                        background: Tw.emerald500.opacity(0.13),
+                        border: Tw.emerald500.opacity(0.28)
+                    )
+                    .lineLimit(1)
+                    .accessibilityLabel("Back-translation check: \(back)")
                 }
             }
         }

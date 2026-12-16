@@ -2,10 +2,43 @@
   "providers": {
     "soniox": true,
     "gemini": true,
-    "anthropic": false
+    "anthropic": false,
+    "apple": true
   },
-  "defaultModel": "gemini-4-hydrogen",
+  "defaultModel": "soniox_gemini_polish",
   "models": [
+    {
+      "id": "soniox_sts_v6",
+      "provider": "soniox",
+      "pipeline": "soniox-direct",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "soniox_gemini_polish",
+      "provider": "soniox",
+      "pipeline": "soniox-gemini-polish",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "gemini_live_translate",
+      "provider": "gemini",
+      "pipeline": "gemini-live-translate",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false
+    },
+    {
+      "id": "apple_offline",
+      "provider": "apple",
+      "pipeline": "apple-offline",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false
+    },
     {
       "id": "soniox-direct",
       "provider": "soniox",
@@ -47,7 +80,7 @@
       "supportsTtsSelection": true
     }
   ],
-  "defaultTts": "gemini-3.8-tts",
+  "defaultTts": "soniox-tts-rt-v2",
   "ttsBackends": [
     {
       "id": "gemini-3.8-tts",
@@ -60,7 +93,7 @@
       "available": true
     }
   ],
-  "defaultProModel": "gemini-4-hydrogen",
+  "defaultProModel": "soniox_gemini_polish",
   "proModels": [
     {
       "id": "gemini-4-hydrogen",

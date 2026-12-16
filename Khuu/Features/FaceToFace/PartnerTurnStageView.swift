@@ -21,6 +21,7 @@ public struct PartnerTurnStageView: View {
     public let isManualActiveForThisPane: Bool
     public let isManualTranslating: Bool
     public let isYourTurn: Bool
+    public let confidenceThreshold: Double
 
     @Binding public var editingTurnId: String?
     @Binding public var editDraft: String
@@ -50,6 +51,7 @@ public struct PartnerTurnStageView: View {
         isManualActiveForThisPane: Bool,
         isManualTranslating: Bool,
         isYourTurn: Bool,
+        confidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
         editingTurnId: Binding<String?>,
         editDraft: Binding<String>,
         isSavingFix: Bool,
@@ -74,6 +76,7 @@ public struct PartnerTurnStageView: View {
         self.isManualActiveForThisPane = isManualActiveForThisPane
         self.isManualTranslating = isManualTranslating
         self.isYourTurn = isYourTurn
+        self.confidenceThreshold = confidenceThreshold
         self._editingTurnId = editingTurnId
         self._editDraft = editDraft
         self.isSavingFix = isSavingFix
@@ -93,7 +96,9 @@ public struct PartnerTurnStageView: View {
         guard let live = livePreview else { return 0 }
         let isIncoming = live.targetLang == lang
         if isIncoming {
-            return live.output.trimmingCharacters(in: .whitespacesAndNewlines).count
+            return (live.committedText + live.volatileTailText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .count
         }
         let cIn = live.input.trimmingCharacters(in: .whitespacesAndNewlines).count
         let pIn = (live.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count
@@ -161,11 +166,16 @@ public struct PartnerTurnStageView: View {
             if provIn.isEmpty { return committedIn }
             return live.sourceLang == .th ? committedIn + provIn : committedIn + " " + provIn
         }()
-        let liveOut = live.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let committed = isIncoming ? liveOut : committedIn
-        let provisional = isIncoming ? "" : provIn
-        let primaryText = isIncoming ? liveOut : combinedIn
-        let rawSecondary = isIncoming ? combinedIn : liveOut
+        // Flicker-free captions: finalized tokens stay byte-for-byte immutable in
+        // `committedText`; only the debounced speculative `volatileTailText` changes.
+        let liveOutCommitted = live.committedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveOutVolatile = live.volatileTailText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveOutCombined = (live.committedText + live.volatileTailText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let committed = isIncoming ? liveOutCommitted : committedIn
+        let provisional = isIncoming ? liveOutVolatile : provIn
+        let primaryText = isIncoming ? liveOutCombined : combinedIn
+        let rawSecondary = isIncoming ? combinedIn : liveOutCombined
         let secondaryText = rawSecondary == primaryText ? "" : rawSecondary
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
@@ -179,7 +189,8 @@ public struct PartnerTurnStageView: View {
                     spans: isIncoming ? nil : live.uncertainSpans,
                     font: KhuuFont.display(lang, size: size),
                     primaryColor: KhuuTheme.primaryText(colorScheme),
-                    secondaryColor: KhuuTheme.secondaryText(colorScheme)
+                    secondaryColor: KhuuTheme.secondaryText(colorScheme),
+                    confidenceThreshold: confidenceThreshold
                 )
                 .multilineTextAlignment(.center)
                 .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
@@ -242,6 +253,7 @@ public struct PartnerTurnStageView: View {
                 font: KhuuFont.display(lang, size: size),
                 primaryColor: KhuuTheme.primaryText(colorScheme),
                 secondaryColor: KhuuTheme.secondaryText(colorScheme),
+                confidenceThreshold: confidenceThreshold,
                 onTapUncertain: canFix ? { onBeginFix(turn) } : nil
             )
             .multilineTextAlignment(.center)

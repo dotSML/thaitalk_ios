@@ -111,15 +111,23 @@ public enum LiveModelProvider: String, Codable, Sendable {
     case soniox
     case gemini
     case anthropic
+    case apple
 }
 
 public enum LivePipelineKind: String, Codable, Sendable {
     case sonioxDirect = "soniox-direct"
+    case sonioxGeminiPolish = "soniox-gemini-polish"
     case geminiLiveNative = "gemini-live-native"
+    case geminiLiveTranslate = "gemini-live-translate"
     case llmTts = "llm-tts"
+    case appleOffline = "apple-offline"
 }
 
 public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
+    case sonioxStsV6 = "soniox_sts_v6"
+    case sonioxGeminiPolish = "soniox_gemini_polish"
+    case geminiLiveTranslate = "gemini_live_translate"
+    case appleOffline = "apple_offline"
     case sonioxDirect = "soniox-direct"
     case gemini4Live = "gemini-4-live"
     case gemini4Hydrogen = "gemini-4-hydrogen"
@@ -130,6 +138,10 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var shortLabel: String {
         switch self {
+        case .sonioxStsV6: return "STS v6"
+        case .sonioxGeminiPolish: return "Polish"
+        case .geminiLiveTranslate: return "Live Translate"
+        case .appleOffline: return "Offline"
         case .sonioxDirect: return "Direct"
         case .gemini4Live: return "Live"
         case .gemini4Hydrogen: return "Hydrogen"
@@ -140,6 +152,10 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var fullLabel: String {
         switch self {
+        case .sonioxStsV6: return "Soniox STS v6"
+        case .sonioxGeminiPolish: return "Soniox + Gemini Register Polish"
+        case .geminiLiveTranslate: return "Gemini Live Translate"
+        case .appleOffline: return "Apple On-Device Offline"
         case .sonioxDirect: return "Soniox Direct"
         case .gemini4Live: return "Gemini 4 Live"
         case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
@@ -150,13 +166,16 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var supportsGathering: Bool {
         switch self {
-        case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: return true
-        case .sonioxDirect, .gemini4Live: return false
+        case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: return true
+        case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .gemini4Live: return false
         }
     }
 
     public var supportsTtsSelection: Bool {
-        self != .gemini4Live
+        switch self {
+        case .geminiLiveTranslate, .appleOffline, .gemini4Live: return false
+        default: return true
+        }
     }
 }
 
@@ -193,19 +212,19 @@ public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable 
 
     public var subtitle: String {
         switch self {
-        case .fast: return "Lowest latency"
+        case .fast: return "Zero-drift Soniox direct"
         case .haiku: return "Ultra-fast AI"
-        case .regular: return "Native live voice"
-        case .pro: return "Deep nuance"
+        case .regular: return "Dedicated expressive interpreter"
+        case .pro: return "Schema-locked register polish"
         }
     }
 
     public var liveModel: LiveModelId {
         switch self {
-        case .fast: return .sonioxDirect
+        case .fast: return .sonioxStsV6
         case .haiku: return .claudeHaiku55
-        case .regular: return .gemini4Live
-        case .pro: return .gemini4Hydrogen
+        case .regular: return .geminiLiveTranslate
+        case .pro: return .sonioxGeminiPolish
         }
     }
 
@@ -214,7 +233,7 @@ public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable 
         case .fast: return .sonioxTtsRtV2
         case .haiku: return .gemini38Tts
         case .regular: return nil
-        case .pro: return .gemini38Tts
+        case .pro: return .sonioxTtsRtV2
         }
     }
 }
@@ -225,6 +244,57 @@ public enum LiveDirection: String, Codable, Sendable {
     case thToEn = "th-to-en"
     case etToTh = "et-to-th"
     case thToEt = "th-to-et"
+}
+
+public enum ThaiPoliteParticle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case khrap
+    case kha
+    case none
+
+    public var id: String { rawValue }
+
+    public var thaiParticle: String {
+        switch self {
+        case .khrap: return "ครับ"
+        case .kha: return "ค่ะ"
+        case .none: return ""
+        }
+    }
+}
+
+public enum ThaiSpeechRegister: String, CaseIterable, Codable, Sendable, Identifiable {
+    case polite
+    case casual
+    case formal
+
+    public var id: String { rawValue }
+}
+
+public struct PartnerProfile: Codable, Sendable, Equatable {
+    public var politeParticle: ThaiPoliteParticle
+    public var register: ThaiSpeechRegister
+    public var customGlossary: [String: String]
+
+    public init(
+        politeParticle: ThaiPoliteParticle = .none,
+        register: ThaiSpeechRegister = .casual,
+        customGlossary: [String: String] = [:]
+    ) {
+        self.politeParticle = politeParticle
+        self.register = register
+        self.customGlossary = customGlossary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case politeParticle, register, customGlossary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        politeParticle = try c.decodeIfPresent(ThaiPoliteParticle.self, forKey: .politeParticle) ?? .none
+        register = try c.decodeIfPresent(ThaiSpeechRegister.self, forKey: .register) ?? .casual
+        customGlossary = try c.decodeIfPresent([String: String].self, forKey: .customGlossary) ?? [:]
+    }
 }
 
 public enum LiveScenePreset: String, CaseIterable, Codable, Sendable, Identifiable {
@@ -375,6 +445,7 @@ public enum LiveHealthEventCode: String, Codable, Sendable {
     case modelFallback = "model_fallback"
     case ttsFallback = "tts_fallback"
     case entityMismatch = "entity_mismatch"
+    case guardrailReject = "guardrail_reject"
 }
 
 public struct LiveHealthEvent: Codable, Sendable, Equatable {
@@ -417,6 +488,10 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     public var shedLoad: Bool?
     public var queueDepth: Int?
     public var dropReason: String?
+    public var guardrailRejectCount: Int?
+    public var firstAudioLatencyMs: Double?
+    public var engine: String?
+    public var engineSubMode: String?
     public var timestamp: Double?
 }
 
@@ -456,6 +531,16 @@ public struct LiveDiagnosticsState: Sendable, Equatable {
     public var rejectedNoiseConfidence: Double = 0
     public var isAmbientNoisy: Bool = false
     public var dualRouteSplitActive: Bool = false
+    public var guardrailRejectCount: Int = 0
+    public var echoGateSuppressedMs: Double = 0
+    public var agentTextActive: Bool = false
+    public var firstAudioLatencyMs: Double?
+    public var captionFlickerRate: Double = 0
+    public var wsReconnectCount: Int = 0
+    public var activeEngine: String?
+    public var engineSubMode: String?
+    public var isStreamStalled: Bool = false
+    public var lastGuardrailReason: String?
 
     public init() {}
 }
@@ -521,6 +606,9 @@ public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
     public var speakerColorIndex: Int?
     public var speakerVoiceStatus: GatheringSpeakerVoiceStatus?
     public var isGatheringTurn: Bool?
+    public var turnSeq: Int?
+    public var segmentId: String?
+    public var backTranslation: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -539,7 +627,10 @@ public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
         speakerLabel: String? = nil,
         speakerColorIndex: Int? = nil,
         speakerVoiceStatus: GatheringSpeakerVoiceStatus? = nil,
-        isGatheringTurn: Bool? = nil
+        isGatheringTurn: Bool? = nil,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil,
+        backTranslation: String? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -558,6 +649,9 @@ public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
         self.speakerColorIndex = speakerColorIndex
         self.speakerVoiceStatus = speakerVoiceStatus
         self.isGatheringTurn = isGatheringTurn
+        self.turnSeq = turnSeq
+        self.segmentId = segmentId
+        self.backTranslation = backTranslation
     }
 }
 
@@ -602,8 +696,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var autoPlayAudio: Bool = true
     public var showPhonetics: Bool = true
     public var appearance: AppearancePref = .system
-    public var liveModel: LiveModelId = .claudeHaiku55
-    public var liveTts: LiveTtsBackend = .gemini38Tts
+    public var liveModel: LiveModelId = .sonioxGeminiPolish
+    public var liveTts: LiveTtsBackend = .sonioxTtsRtV2
     public var scenePreset: LiveScenePreset = .everyday
     public var sessionGlossary: String = ""
     public var pausePacing: LivePausePacing = .normal
@@ -616,6 +710,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var offlineFallbackEnabled: Bool = true
     public var autoCarAudioProfile: Bool = true
     public var carPlayLiveActivityEnabled: Bool = true
+    public var partnerProfile: PartnerProfile = PartnerProfile()
 
     public init() {}
 
@@ -644,6 +739,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case offlineFallbackEnabled
         case autoCarAudioProfile
         case carPlayLiveActivityEnabled
+        case partnerProfile
     }
 
     public init(from decoder: Decoder) throws {
@@ -663,8 +759,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         } else {
             appearance = .system
         }
-        liveModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .claudeHaiku55
-        liveTts = try c.decodeIfPresent(LiveTtsBackend.self, forKey: .liveTts) ?? .gemini38Tts
+        liveModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .sonioxGeminiPolish
+        liveTts = try c.decodeIfPresent(LiveTtsBackend.self, forKey: .liveTts) ?? .sonioxTtsRtV2
         scenePreset = try c.decodeIfPresent(LiveScenePreset.self, forKey: .scenePreset) ?? .everyday
         sessionGlossary = try c.decodeIfPresent(String.self, forKey: .sessionGlossary) ?? ""
         pausePacing = try c.decodeIfPresent(LivePausePacing.self, forKey: .pausePacing) ?? .normal
@@ -677,6 +773,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         offlineFallbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .offlineFallbackEnabled) ?? true
         autoCarAudioProfile = try c.decodeIfPresent(Bool.self, forKey: .autoCarAudioProfile) ?? true
         carPlayLiveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .carPlayLiveActivityEnabled) ?? true
+        partnerProfile = try c.decodeIfPresent(PartnerProfile.self, forKey: .partnerProfile) ?? PartnerProfile()
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -705,6 +802,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(offlineFallbackEnabled, forKey: .offlineFallbackEnabled)
         try c.encode(autoCarAudioProfile, forKey: .autoCarAudioProfile)
         try c.encode(carPlayLiveActivityEnabled, forKey: .carPlayLiveActivityEnabled)
+        try c.encode(partnerProfile, forKey: .partnerProfile)
     }
 
     public func engineSummary() -> String {
@@ -730,10 +828,13 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var speechGatePlaybackRmsMin: Double = 0.004
     public var speechGateHangoverMs: Double = 1900
     public var speechGatePlaybackHangoverMs: Double = 700
-    public var speechGatePreRollMs: Double = 400
+    public var speechGatePreRollMs: Double = 250
+    public var speechGateMinOnsetMs: Double = 300
     public var duplexMode: String = "auto"
-    public var echoDecayMinMs: Double = 360
+    public var echoDecayMinMs: Double = 600
     public var echoDecayMaxMs: Double = 920
+    public var echoPostPlaybackGateMs: Double = 600
+    public var uncertainConfidenceThreshold: Double = 0.75
     public var outputBusGain: Double = 1.1
     public var ttsOnsetRampMs: Double = 200
     public var bargeInFadeOutMs: Double = 25
@@ -754,9 +855,12 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case speechGateHangoverMs
         case speechGatePlaybackHangoverMs
         case speechGatePreRollMs
+        case speechGateMinOnsetMs
         case duplexMode
         case echoDecayMinMs
         case echoDecayMaxMs
+        case echoPostPlaybackGateMs
+        case uncertainConfidenceThreshold
         case outputBusGain
         case ttsOnsetRampMs
         case bargeInFadeOutMs
@@ -776,10 +880,13 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         speechGatePlaybackRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackRmsMin) ?? 0.004
         speechGateHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGateHangoverMs) ?? 1900
         speechGatePlaybackHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackHangoverMs) ?? 700
-        speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 400
+        speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 250
+        speechGateMinOnsetMs = try c.decodeIfPresent(Double.self, forKey: .speechGateMinOnsetMs) ?? 300
         duplexMode = try c.decodeIfPresent(String.self, forKey: .duplexMode) ?? "auto"
-        echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 360
+        echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 600
         echoDecayMaxMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMaxMs) ?? 920
+        echoPostPlaybackGateMs = try c.decodeIfPresent(Double.self, forKey: .echoPostPlaybackGateMs) ?? 600
+        uncertainConfidenceThreshold = try c.decodeIfPresent(Double.self, forKey: .uncertainConfidenceThreshold) ?? 0.75
         outputBusGain = try c.decodeIfPresent(Double.self, forKey: .outputBusGain) ?? 1.1
         ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 200
         bargeInFadeOutMs = try c.decodeIfPresent(Double.self, forKey: .bargeInFadeOutMs) ?? 25
@@ -791,6 +898,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
     public var maxEndpointDelayMs: Int?
     public var sonioxRegion: String?
     public var geminiThinkingLevel: String?
+    public var geminiLiveTranslateModel: String?
     public var echoGuardEnabled: Bool?
     public var bargeInEnabled: Bool?
     public var emitTurnTelemetry: Bool?
@@ -801,6 +909,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
         maxEndpointDelayMs == nil &&
         sonioxRegion == nil &&
         geminiThinkingLevel == nil &&
+        geminiLiveTranslateModel == nil &&
         echoGuardEnabled == nil &&
         bargeInEnabled == nil &&
         emitTurnTelemetry == nil
@@ -822,15 +931,17 @@ public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
     public let soniox: Bool
     public let gemini: Bool
     public let anthropic: Bool
+    public let apple: Bool
 
-    public init(soniox: Bool = false, gemini: Bool = false, anthropic: Bool = false) {
+    public init(soniox: Bool = false, gemini: Bool = false, anthropic: Bool = false, apple: Bool = false) {
         self.soniox = soniox
         self.gemini = gemini
         self.anthropic = anthropic
+        self.apple = apple
     }
 
     private enum CodingKeys: String, CodingKey {
-        case soniox, gemini, anthropic
+        case soniox, gemini, anthropic, apple
     }
 
     public init(from decoder: Decoder) throws {
@@ -838,6 +949,7 @@ public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
         soniox = try c.decodeIfPresent(Bool.self, forKey: .soniox) ?? false
         gemini = try c.decodeIfPresent(Bool.self, forKey: .gemini) ?? false
         anthropic = try c.decodeIfPresent(Bool.self, forKey: .anthropic) ?? false
+        apple = try c.decodeIfPresent(Bool.self, forKey: .apple) ?? false
     }
 }
 
@@ -959,9 +1071,10 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 provider = p
             } else {
                 switch modelId {
-                case .sonioxDirect: provider = .soniox
+                case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
                 case .claudeHaiku55: provider = .anthropic
-                case .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                case .appleOffline: provider = .apple
                 }
             }
             let pipeline: LivePipelineKind
@@ -969,7 +1082,10 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 pipeline = p
             } else {
                 switch modelId {
-                case .sonioxDirect: pipeline = .sonioxDirect
+                case .sonioxStsV6, .sonioxDirect: pipeline = .sonioxDirect
+                case .sonioxGeminiPolish: pipeline = .sonioxGeminiPolish
+                case .geminiLiveTranslate: pipeline = .geminiLiveTranslate
+                case .appleOffline: pipeline = .appleOffline
                 case .gemini4Live: pipeline = .geminiLiveNative
                 case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: pipeline = .llmTts
                 }
@@ -991,7 +1107,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         defaultModel = rawDefaultModel.flatMap(LiveModelId.init(rawValue:))
             ?? parsedModels.first(where: { $0.available })?.id
             ?? parsedModels.first?.id
-            ?? .gemini4Hydrogen
+            ?? .sonioxGeminiPolish
 
         let rawTtsBackends = try c.decodeIfPresent([RawTtsBackend].self, forKey: .ttsBackends) ?? []
         var parsedTts: [LiveCapabilitiesTtsBackend] = []
@@ -1011,7 +1127,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         defaultTts = rawDefaultTts.flatMap(LiveTtsBackend.init(rawValue:))
             ?? parsedTts.first(where: { $0.available })?.id
             ?? parsedTts.first?.id
-            ?? .gemini38Tts
+            ?? .sonioxTtsRtV2
 
         let rawDefaultPro = try c.decodeIfPresent(String.self, forKey: .defaultProModel)
         defaultProModel = rawDefaultPro.flatMap(LiveModelId.init(rawValue:))

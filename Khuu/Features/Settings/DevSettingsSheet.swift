@@ -38,6 +38,7 @@ public struct DevSettingsSheet: View {
             || shouldShow("Output Bus Gain", isModified: !DevSettingCatalog.approxEqual(draftClient.outputBusGain, d.outputBusGain))
             || shouldShow("TTS Onset Ramp", isModified: !DevSettingCatalog.approxEqual(draftClient.ttsOnsetRampMs, d.ttsOnsetRampMs))
             || shouldShow("Barge-In Fade Out", isModified: !DevSettingCatalog.approxEqual(draftClient.bargeInFadeOutMs, d.bargeInFadeOutMs))
+            || shouldShow("Uncertain Confidence Threshold", isModified: !DevSettingCatalog.approxEqual(draftClient.uncertainConfidenceThreshold, d.uncertainConfidenceThreshold))
     }
 
     private var hasMatchingGateRows: Bool {
@@ -46,6 +47,7 @@ public struct DevSettingsSheet: View {
             || shouldShow("Idle Floor Mult", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateIdleFloorMult, d.speechGateIdleFloorMult))
             || shouldShow("Playback RMS Min", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePlaybackRmsMin, d.speechGatePlaybackRmsMin))
             || shouldShow("Pre-Roll", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePreRollMs, d.speechGatePreRollMs))
+            || shouldShow("Min Speech Onset", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateMinOnsetMs, d.speechGateMinOnsetMs))
             || shouldShow("Hangover", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateHangoverMs, d.speechGateHangoverMs))
             || shouldShow("Playback Hangover", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePlaybackHangoverMs, d.speechGatePlaybackHangoverMs))
     }
@@ -55,12 +57,14 @@ public struct DevSettingsSheet: View {
         return shouldShow("Duplex Mode", isModified: draftClient.duplexMode != d.duplexMode)
             || shouldShow("Echo Decay Min", isModified: !DevSettingCatalog.approxEqual(draftClient.echoDecayMinMs, d.echoDecayMinMs))
             || shouldShow("Echo Decay Max", isModified: !DevSettingCatalog.approxEqual(draftClient.echoDecayMaxMs, d.echoDecayMaxMs))
+            || shouldShow("Post-Playback Echo Gate", isModified: !DevSettingCatalog.approxEqual(draftClient.echoPostPlaybackGateMs, d.echoPostPlaybackGateMs))
             || shouldShow("First-Burst Cushion", isModified: !DevSettingCatalog.approxEqual(draftClient.playbackFirstBurstCushionMs, d.playbackFirstBurstCushionMs))
     }
 
     private var hasMatchingServerRows: Bool {
         shouldShow("Soniox Region", isModified: draftServer.sonioxRegion != nil)
             || shouldShow("Gemini Thinking", isModified: draftServer.geminiThinkingLevel != nil)
+            || shouldShow("Gemini Live Translate Model", isModified: draftServer.geminiLiveTranslateModel != nil)
             || shouldShow("Max Endpoint Delay", isModified: draftServer.maxEndpointDelayMs != nil)
             || shouldShow("Emit Turn Telemetry", isModified: draftServer.emitTurnTelemetry != nil)
             || shouldShow("Server Echo Guard", isModified: draftServer.echoGuardEnabled != nil)
@@ -121,6 +125,8 @@ public struct DevSettingsSheet: View {
                                    defaultVal: defaultClient.ttsOnsetRampMs, range: 0...500, step: 25)
                         stepperRow("Barge-In Fade Out", unit: "ms", value: $draftClient.bargeInFadeOutMs,
                                    defaultVal: defaultClient.bargeInFadeOutMs, range: 0...150, step: 5)
+                        stepperRow("Uncertain Confidence Threshold", unit: "", decimals: 2, value: $draftClient.uncertainConfidenceThreshold,
+                                   defaultVal: defaultClient.uncertainConfidenceThreshold, range: 0.50...0.95, step: 0.05)
                     }
                 }
 
@@ -134,6 +140,8 @@ public struct DevSettingsSheet: View {
                                    defaultVal: defaultClient.speechGatePlaybackRmsMin, range: 0.0005...0.02, step: 0.0005)
                         stepperRow("Pre-Roll", unit: "ms", value: $draftClient.speechGatePreRollMs,
                                    defaultVal: defaultClient.speechGatePreRollMs, range: 0...800, step: 50)
+                        stepperRow("Min Speech Onset", unit: "ms", value: $draftClient.speechGateMinOnsetMs,
+                                   defaultVal: defaultClient.speechGateMinOnsetMs, range: 100...600, step: 50)
                         stepperRow("Hangover", unit: "ms", value: $draftClient.speechGateHangoverMs,
                                    defaultVal: defaultClient.speechGateHangoverMs, range: 400...3000, step: 100)
                         stepperRow("Playback Hangover", unit: "ms", value: $draftClient.speechGatePlaybackHangoverMs,
@@ -179,6 +187,8 @@ public struct DevSettingsSheet: View {
                             range: 400...1400,
                             step: 40
                         )
+                        stepperRow("Post-Playback Echo Gate", unit: "ms", value: $draftClient.echoPostPlaybackGateMs,
+                                   defaultVal: defaultClient.echoPostPlaybackGateMs, range: 500...800, step: 25)
                         stepperRow("First-Burst Cushion", unit: "ms", value: $draftClient.playbackFirstBurstCushionMs,
                                    defaultVal: defaultClient.playbackFirstBurstCushionMs, range: 40...260, step: 10)
                     }
@@ -205,6 +215,19 @@ public struct DevSettingsSheet: View {
                             ),
                             options: [("default", "Default"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium")]
                         ) { draftServer.geminiThinkingLevel = nil }
+
+                        pickerRow(
+                            "Gemini Live Translate Model",
+                            isModified: draftServer.geminiLiveTranslateModel != nil,
+                            selection: Binding(
+                                get: { draftServer.geminiLiveTranslateModel ?? "auto" },
+                                set: { draftServer.geminiLiveTranslateModel = ($0 == "auto" ? nil : $0) }
+                            ),
+                            options: [
+                                ("auto", "3.5 Live Translate Preview (Default)"),
+                                ("gemini-4-live-translate", "Gemini 4 Live Translate (Opt-in)"),
+                            ]
+                        ) { draftServer.geminiLiveTranslateModel = nil }
 
                         stepperRow(
                             "Max Endpoint Delay",
@@ -295,6 +318,10 @@ public struct DevSettingsSheet: View {
     private func commitDraftAndPersist() {
         var cleanClient = draftClient
         cleanClient.outputBusGain = max(0.5, min(1.5, cleanClient.outputBusGain))
+        cleanClient.echoPostPlaybackGateMs = max(500, min(800, cleanClient.echoPostPlaybackGateMs))
+        cleanClient.speechGatePreRollMs = max(0, min(800, cleanClient.speechGatePreRollMs))
+        cleanClient.speechGateMinOnsetMs = max(100, min(600, cleanClient.speechGateMinOnsetMs))
+        cleanClient.uncertainConfidenceThreshold = max(0.5, min(0.95, cleanClient.uncertainConfidenceThreshold))
         if cleanClient.echoDecayMaxMs < cleanClient.echoDecayMinMs {
             cleanClient.echoDecayMaxMs = cleanClient.echoDecayMinMs
         }
@@ -421,6 +448,9 @@ public enum DevSettingCatalog {
         if client.duplexMode != defC.duplexMode { count += 1 }
         if !approxEqual(client.echoDecayMinMs, defC.echoDecayMinMs) { count += 1 }
         if !approxEqual(client.echoDecayMaxMs, defC.echoDecayMaxMs) { count += 1 }
+        if !approxEqual(client.echoPostPlaybackGateMs, defC.echoPostPlaybackGateMs) { count += 1 }
+        if !approxEqual(client.uncertainConfidenceThreshold, defC.uncertainConfidenceThreshold) { count += 1 }
+        if !approxEqual(client.speechGateMinOnsetMs, defC.speechGateMinOnsetMs) { count += 1 }
         if !approxEqual(client.outputBusGain, defC.outputBusGain) { count += 1 }
         if !approxEqual(client.ttsOnsetRampMs, defC.ttsOnsetRampMs) { count += 1 }
         if !approxEqual(client.bargeInFadeOutMs, defC.bargeInFadeOutMs) { count += 1 }
@@ -429,6 +459,7 @@ public enum DevSettingCatalog {
         if server.maxEndpointDelayMs != nil { count += 1 }
         if server.sonioxRegion != nil { count += 1 }
         if server.geminiThinkingLevel != nil { count += 1 }
+        if server.geminiLiveTranslateModel != nil { count += 1 }
         if server.emitTurnTelemetry != nil { count += 1 }
         if server.echoGuardEnabled != nil { count += 1 }
         if server.bargeInEnabled != nil { count += 1 }

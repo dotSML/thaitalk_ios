@@ -8,6 +8,7 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var hangoverMs: Double?
     public var playbackHangoverMs: Double?
     public var preRollMs: Double?
+    public var minOnsetMs: Double?
 
     public init(
         idleRmsMin: Double? = nil,
@@ -15,7 +16,8 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         playbackRmsMin: Double? = nil,
         hangoverMs: Double? = nil,
         playbackHangoverMs: Double? = nil,
-        preRollMs: Double? = nil
+        preRollMs: Double? = nil,
+        minOnsetMs: Double? = nil
     ) {
         self.idleRmsMin = idleRmsMin
         self.idleFloorMult = idleFloorMult
@@ -23,6 +25,7 @@ public struct LiveSpeechGateConfig: Sendable, Equatable {
         self.hangoverMs = hangoverMs
         self.playbackHangoverMs = playbackHangoverMs
         self.preRollMs = preRollMs
+        self.minOnsetMs = minOnsetMs
     }
 }
 
@@ -89,11 +92,11 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
 
 /// Lossless pre-roll speech gate for hands-free Auto Live, matching `src/utils/liveSpeechGate.ts`.
 public final class LiveSpeechGate: Sendable {
-    public static let preRollMs: Double = 400
+    public static let preRollMs: Double = 250
     public static let playbackPreRollMs: Double = 100
     public static let hangoverMs: Double = 1900
     public static let playbackHangoverMs: Double = 700
-    public static let softOnsetMs: Double = 40
+    public static let softOnsetMs: Double = 300
     public static let playbackOnsetMs: Double = 80
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
@@ -134,6 +137,7 @@ public final class LiveSpeechGate: Sendable {
             if let v = config.hangoverMs, v.isFinite, v >= 0 { next.hangoverMs = v }
             if let v = config.playbackHangoverMs, v.isFinite, v >= 0 { next.playbackHangoverMs = v }
             if let v = config.preRollMs, v.isFinite, v >= 0 { next.preRollMs = v }
+            if let v = config.minOnsetMs, v.isFinite, v >= 0 { next.minOnsetMs = v }
         }
         let resolved = next
         lock.withLock { state in
@@ -256,6 +260,7 @@ public final class LiveSpeechGate: Sendable {
             let effectivePlaybackHangoverMs =
                 pickNonNeg(input.config?.playbackHangoverMs, state.config.playbackHangoverMs) ?? Self.playbackHangoverMs
             let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, state.config.preRollMs) ?? Self.preRollMs
+            let effectiveMinOnsetMs = pickNonNeg(input.config?.minOnsetMs, state.config.minOnsetMs) ?? Self.softOnsetMs
 
             let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
             let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
@@ -306,8 +311,8 @@ public final class LiveSpeechGate: Sendable {
 
             if input.isRejectedNoise {
                 state.consecutiveSoftMs = 0
-            } else if input.frameRms >= activeThreshold {
-                state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
+            } else if input.frameRms >= activeThreshold || input.isProcessorSpeech {
+                state.consecutiveSoftMs = min(1000.0, state.consecutiveSoftMs + onsetStepMs)
             } else {
                 state.consecutiveSoftMs = 0
             }
@@ -318,7 +323,7 @@ public final class LiveSpeechGate: Sendable {
                     ? (!input.isRejectedNoise && input.frameRms >= activeThreshold)
                     : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
             } else {
-                activeSpeechDetected = input.isProcessorSpeech || state.consecutiveSoftMs >= Self.softOnsetMs
+                activeSpeechDetected = state.consecutiveSoftMs >= effectiveMinOnsetMs
             }
 
             if activeSpeechDetected {

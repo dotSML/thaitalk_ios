@@ -260,6 +260,14 @@ public final class AudioRouteController {
     public private(set) var outputLatencyMs: Int = 120
     public private(set) var fallbackNotice: String?
     public private(set) var lastError: String?
+    /// True for external/wireless output routes where hardware AEC can lose its reference signal.
+    public private(set) var isExternalPlaybackRoute: Bool = false
+    /// When true, AdaptiveEchoShield automatically widens its post-playback capture gate.
+    public private(set) var requiresEchoWidening: Bool = false
+    public var echoProtectionAdvice: String? {
+        guard requiresEchoWidening else { return nil }
+        return "External audio route detected — echo protection widened. Use headphones or push-to-talk for the cleanest translation."
+    }
 
     /// Best representation of the user's selected iOS Microphone Mode even while capture is idle.
     public var effectiveMicrophoneMode: AVCaptureDevice.MicrophoneMode {
@@ -600,6 +608,12 @@ public final class AudioRouteController {
         let btPorts: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
         isBluetoothRoute = inputs.contains(where: { btPorts.contains($0.portType) })
             || outputs.contains(where: { btPorts.contains($0.portType) })
+
+        let externalPlaybackPorts: Set<AVAudioSession.Port> = [
+            .airPlay, .bluetoothA2DP, .usbAudio, .carAudio, .lineOut,
+        ]
+        isExternalPlaybackRoute = outputs.contains(where: { externalPlaybackPorts.contains($0.portType) })
+        requiresEchoWidening = isExternalPlaybackRoute || isBluetoothRoute
 
         let carDetection = CarAudioRouteDetection.detect(
             inputs: inputs.map { ($0.portType, $0.portName) },

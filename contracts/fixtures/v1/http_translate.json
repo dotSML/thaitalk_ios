@@ -14,7 +14,9 @@
       }
     ],
     "speakerMemory": {
-      "vocabulary": ["Sukhumvit"],
+      "vocabulary": [
+        "Sukhumvit"
+      ],
       "corrections": [
         {
           "id": "corr_1",
@@ -24,13 +26,23 @@
         }
       ]
     },
-    "proMode": true
+    "proMode": true,
+    "partnerProfile": {
+      "politeParticle": "khrap",
+      "register": "polite",
+      "customGlossary": {
+        "Siam": "สยาม"
+      }
+    }
   },
   "response": {
     "translation": "คืนนี้เราไปกินข้าวเย็นที่ไหนกันดี",
     "phonetic": "khuen-ni rao pai kin khao yen thi-nai kan di",
-    "alternatives": ["เย็นนี้กินอะไรดี"],
+    "alternatives": [
+      "เย็นนี้กินอะไรดี"
+    ],
     "detectedSourceLang": "en",
-    "targetLang": "th"
+    "targetLang": "th",
+    "status": "translated"
   }
 }

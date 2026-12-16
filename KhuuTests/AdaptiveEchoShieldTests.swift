@@ -66,7 +66,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         for step in 0..<2 {
             let settling = shield.evaluate(
                 EchoShieldInput(
-                    nowMs: endedAt + 380 + Double(step * 20),
+                    nowMs: endedAt + 620 + Double(step * 20),
                     turnMode: "auto",
                     voiceOutputMuted: false,
                     modelResponding: false,
@@ -85,7 +85,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         let reopened = shield.evaluate(
             EchoShieldInput(
-                nowMs: endedAt + 420,
+                nowMs: endedAt + 660,
                 turnMode: "auto",
                 voiceOutputMuted: false,
                 modelResponding: false,
@@ -102,6 +102,48 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertFalse(reopened.shielded)
         XCTAssertTrue(reopened.justReopened)
         XCTAssertEqual(reopened.reason, .open)
+    }
+
+    func testDefaultPostPlaybackEchoGateIs600msAndDisarmIsSafe() {
+        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 600)
+        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 600)
+        let shield = AdaptiveEchoShield()
+        let earlyAfter600 = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1600,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 1000,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.002,
+                noiseFloor: 0.004,
+                frameDurationMs: 20
+            )
+        )
+        XCTAssertTrue(earlyAfter600.shielded)
+        XCTAssertEqual(earlyAfter600.reason, .decayTail)
+        shield.disarmPostPlaybackGate()
+        let afterDisarm = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1620,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 1000,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.002,
+                noiseFloor: 0.004,
+                frameDurationMs: 20
+            )
+        )
+        XCTAssertFalse(afterDisarm.shielded)
     }
 
     func testHalfDuplexHonorsExternalPlaybackEndedAtMsTail() {

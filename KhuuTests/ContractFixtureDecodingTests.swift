@@ -25,11 +25,16 @@ final class ContractFixtureDecodingTests: XCTestCase {
         XCTAssertTrue(caps.providers.soniox)
         XCTAssertTrue(caps.providers.gemini)
         XCTAssertFalse(caps.providers.anthropic)
-        XCTAssertEqual(caps.defaultModel, .gemini4Hydrogen)
-        XCTAssertEqual(caps.models.count, 5)
-        XCTAssertEqual(caps.defaultTts, .gemini38Tts)
+        XCTAssertTrue(caps.providers.apple)
+        XCTAssertEqual(caps.defaultModel, .sonioxGeminiPolish)
+        XCTAssertEqual(caps.models.count, 9)
+        XCTAssertTrue(caps.models.contains { $0.id == .sonioxStsV6 && $0.pipeline == .sonioxDirect })
+        XCTAssertTrue(caps.models.contains { $0.id == .sonioxGeminiPolish && $0.pipeline == .sonioxGeminiPolish })
+        XCTAssertTrue(caps.models.contains { $0.id == .geminiLiveTranslate && $0.pipeline == .geminiLiveTranslate })
+        XCTAssertTrue(caps.models.contains { $0.id == .appleOffline && $0.pipeline == .appleOffline })
+        XCTAssertEqual(caps.defaultTts, .sonioxTtsRtV2)
         XCTAssertEqual(caps.ttsBackends.count, 2)
-        XCTAssertEqual(caps.defaultProModel, .gemini4Hydrogen)
+        XCTAssertEqual(caps.defaultProModel, .sonioxGeminiPolish)
         XCTAssertEqual(caps.proModels?.count, 3)
         XCTAssertEqual(caps.devConfigEnabled, true)
     }
@@ -44,6 +49,8 @@ final class ContractFixtureDecodingTests: XCTestCase {
         XCTAssertEqual(pair.request.sourceLang, .en)
         XCTAssertEqual(pair.request.targetLang, .th)
         XCTAssertEqual(pair.request.speakerMemory?.corrections.count, 1)
+        XCTAssertEqual(pair.request.partnerProfile?.politeParticle, .khrap)
+        XCTAssertEqual(pair.request.partnerProfile?.register, .polite)
         XCTAssertFalse(pair.response.translation.isEmpty)
         XCTAssertFalse(pair.response.phonetic.isEmpty)
         XCTAssertEqual(pair.response.alternatives.count, 1)
@@ -109,7 +116,9 @@ final class ContractFixtureDecodingTests: XCTestCase {
         let data = try loadFixtureData("ws_live_server_frames.json")
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let rawFrames = try XCTUnwrap(root["frames"] as? [[String: Any]])
-        XCTAssertGreaterThanOrEqual(rawFrames.count, 13)
+        XCTAssertGreaterThanOrEqual(rawFrames.count, 14)
+        XCTAssertTrue(rawFrames.contains { ($0["type"] as? String) == "guardrail_event" })
+        XCTAssertTrue(rawFrames.contains { ($0["type"] as? String) == "ready" && ($0["engine"] as? String) == "soniox_gemini_polish" })
 
         for raw in rawFrames {
             let frameData = try JSONSerialization.data(withJSONObject: raw)
@@ -124,7 +133,7 @@ final class ContractFixtureDecodingTests: XCTestCase {
         let data = try loadFixtureData("ws_live_client_frames.json")
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let rawFrames = try XCTUnwrap(root["frames"] as? [[String: Any]])
-        XCTAssertEqual(rawFrames.count, 16)
+        XCTAssertEqual(rawFrames.count, 18)
 
         // Verify every fixture frame type has a matching ClientLiveFrame encoder output
         let expectedTypes = Set(rawFrames.compactMap { $0["type"] as? String })
@@ -137,7 +146,8 @@ final class ContractFixtureDecodingTests: XCTestCase {
                 scenePreset: .dining,
                 sessionGlossary: "",
                 pausePacing: .normal,
-                devConfig: nil
+                devConfig: nil,
+                partnerProfile: PartnerProfile(politeParticle: .khrap, register: .polite, customGlossary: ["Siam": "สยาม"])
             ),
             .audio(base64Pcm: "AAAA"),
             .activityStart,
@@ -153,6 +163,8 @@ final class ContractFixtureDecodingTests: XCTestCase {
             .devConfigUpdate(nil),
             .cancelPlayback(turnId: 4),
             .playbackState(state: "started", turnId: 4, remainingMs: 1200, hardwareTailMs: 140, startsInMs: 90),
+            .playbackProgress(turnId: 4, playedMs: 400, durationMs: 1800, text: nil, characterIndex: 10, audioEnded: false),
+            .partnerProfile(PartnerProfile(politeParticle: .kha, register: .formal, customGlossary: [:])),
             .ping,
         ]
         var encodedTypes = Set<String>()

@@ -5,7 +5,9 @@
       "enSpeakerName": "Alex",
       "thSpeakerName": "May",
       "speakerMemory": {
-        "vocabulary": ["Ari"],
+        "vocabulary": [
+          "Ari"
+        ],
         "corrections": []
       },
       "recentContext": [
@@ -21,6 +23,14 @@
       "devConfig": {
         "bargeInEnabled": false,
         "emitTurnTelemetry": true
+      },
+      "partnerProfile": {
+        "politeParticle": "khrap",
+        "register": "polite",
+        "customGlossary": {
+          "kreng jai": "เกรงใจ",
+          "Siam": "สยาม"
+        }
       }
     },
     {
@@ -95,6 +105,24 @@
     },
     {
       "type": "ping"
+    },
+    {
+      "type": "playback_progress",
+      "turnId": 4,
+      "playedMs": 420,
+      "durationMs": 1800,
+      "characterIndex": 12,
+      "audioEnded": false
+    },
+    {
+      "type": "partner_profile",
+      "partnerProfile": {
+        "politeParticle": "kha",
+        "register": "formal",
+        "customGlossary": {
+          "Siam": "สยาม"
+        }
+      }
     }
   ]
 }

@@ -24,6 +24,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let textOnly: Bool
     public let devConfig: ServerDevConfig?
     public let walkieMemberToken: String?
+    public let partnerProfile: PartnerProfile?
 
     public init(
         direction: LiveDirection,
@@ -47,7 +48,8 @@ public struct LiveSessionStartOptions: Sendable {
         gatheringAutoClone: Bool = true,
         textOnly: Bool = false,
         devConfig: ServerDevConfig? = nil,
-        walkieMemberToken: String? = nil
+        walkieMemberToken: String? = nil,
+        partnerProfile: PartnerProfile? = nil
     ) {
         self.direction = direction
         self.partnerLang = partnerLang
@@ -71,6 +73,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.textOnly = textOnly
         self.devConfig = devConfig
         self.walkieMemberToken = walkieMemberToken
+        self.partnerProfile = partnerProfile
     }
 }
 
@@ -439,7 +442,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             scenePreset: options.scenePreset,
             sessionGlossary: options.sessionGlossary,
             pausePacing: options.pausePacing,
-            devConfig: options.devConfig
+            devConfig: options.devConfig,
+            partnerProfile: options.partnerProfile
         )
         let taskBox = TaskBox(wsTask)
         if let initText = try? initFrame.encodeJSON() {
