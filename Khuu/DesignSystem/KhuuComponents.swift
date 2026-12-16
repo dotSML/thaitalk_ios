@@ -10,12 +10,12 @@ public struct KhuuAlertBanner: View {
         case success
     }
 
-    public struct Action: Identifiable, Sendable {
+    public struct Action: Identifiable {
         public let id = UUID()
         public let title: String
-        public let handler: @MainActor @Sendable () -> Void
+        public let handler: @MainActor () -> Void
 
-        public init(_ title: String, handler: @escaping @MainActor @Sendable () -> Void) {
+        public init(_ title: String, handler: @escaping @MainActor () -> Void) {
             self.title = title
             self.handler = handler
         }
