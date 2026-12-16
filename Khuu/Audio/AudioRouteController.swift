@@ -57,7 +57,7 @@ public struct DualRouteChannelTopology: Sendable, Equatable {
     ) -> [(AVAudioSession.Port, Int)] {
         guard !outputs.isEmpty else { return [] }
         let stereoCapablePorts: Set<AVAudioSession.Port> = [
-            .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .hdmi, .usbAudio,
+            .builtInSpeaker, .headphones, .bluetoothA2DP, .bluetoothLE, .carAudio, .airPlay, .usbAudio,
         ]
 
         var resolved = outputs.map { port, reported -> (AVAudioSession.Port, Int, Bool) in
