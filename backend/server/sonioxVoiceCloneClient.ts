@@ -1,0 +1,873 @@
+export const SONIOX_VOICE_API_BASE_URL = 'https://api.soniox.com';
+export const SONIOX_VOICE_EU_API_BASE_URL = 'https://api.eu.soniox.com';
+
+export function resolveSonioxVoiceApiBaseUrl(region: 'eu' | 'global'): string {
+  return region === 'eu'
+    ? SONIOX_VOICE_EU_API_BASE_URL
+    : SONIOX_VOICE_API_BASE_URL;
+}
+
+const DEFAULT_TARGET_MODEL = 'tts-rt-v2';
+const DEFAULT_UPLOAD_TIMEOUT_MS = 15_000;
+const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
+const DEFAULT_POLL_TIMEOUT_MS = 25_000;
+const DEFAULT_POLL_INTERVAL_MS = 1_200;
+const DEFAULT_DELETE_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_CLONES = 6;
+const MAX_VOICE_NAME_LENGTH = 128;
+const MAX_ERROR_BODY_CHARS = 2_048;
+const FALLBACK_VOICE_NAME = 'ephemeral-voice';
+
+export interface SonioxVoiceModelStatus {
+  model?: string;
+  status?: string;
+  error_type?: string | null;
+  error_message?: string | null;
+}
+
+export interface SonioxClonedVoiceResponse {
+  id: string;
+  name: string;
+  models?: SonioxVoiceModelStatus[];
+}
+
+export interface CreateSonioxClonedVoiceParams {
+  apiKey: string;
+  name: string;
+  wavBuffer: Buffer | Uint8Array;
+  baseUrl?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface GetSonioxVoiceStatusParams {
+  apiKey: string;
+  voiceId: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface WaitForSonioxVoiceReadyParams {
+  apiKey: string;
+  voiceId: string;
+  targetModel?: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface DeleteSonioxClonedVoiceParams {
+  apiKey: string;
+  voiceId: string;
+  baseUrl?: string;
+  timeoutMs?: number;
+}
+
+export interface SonioxVoiceEnrollCallbacks {
+  onReady?: (voiceId: string) => void;
+  onFailed?: (reason: string) => void;
+}
+
+export interface SonioxEphemeralVoiceManagerOptions {
+  apiKey: string;
+  sessionTag: string;
+  maxClones?: number;
+  baseUrl?: string;
+  targetModel?: string;
+  uploadTimeoutMs?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  deleteTimeoutMs?: number;
+  logPrefix?: string;
+}
+
+function isConfiguredApiKey(apiKey: string | undefined): boolean {
+  if (typeof apiKey !== 'string') return false;
+  const trimmed = apiKey.trim();
+  return trimmed.length > 0 && trimmed.toLowerCase() !== 'unused';
+}
+
+function resolveBaseUrl(baseUrl?: string): string {
+  const raw = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+  return (raw || SONIOX_VOICE_API_BASE_URL).replace(/\/+$/, '');
+}
+
+function stripAsciiControlChars(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += input[i];
+    }
+  }
+  return out;
+}
+
+function sanitizeVoiceName(rawName: string): string {
+  const cleaned = stripAsciiControlChars(typeof rawName === 'string' ? rawName : '')
+    .replace(/[/\\"';:<>|*?]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, MAX_VOICE_NAME_LENGTH)
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned || FALLBACK_VOICE_NAME;
+}
+
+interface LinkedAbortHandle {
+  signal: AbortSignal;
+  cleanup: () => void;
+}
+
+function createLinkedAbortHandle(
+  timeoutMs: number,
+  timeoutMessage: string,
+  externalSignal?: AbortSignal
+): LinkedAbortHandle {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => {
+    controller.abort(
+      externalSignal?.reason ?? new Error('Soniox request was aborted.')
+    );
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  if (
+    !controller.signal.aborted &&
+    Number.isFinite(timeoutMs) &&
+    timeoutMs > 0
+  ) {
+    timer = setTimeout(() => {
+      controller.abort(new Error(timeoutMessage));
+    }, Math.max(1, Math.floor(timeoutMs)));
+    timer.unref?.();
+  }
+
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  };
+
+  return { signal: controller.signal, cleanup };
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted || ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, Math.max(1, Math.floor(ms)));
+    timer.unref?.();
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+function parseErrorDetail(rawBody: string, statusText: string): string {
+  const trimmed = rawBody.trim().slice(0, MAX_ERROR_BODY_CHARS);
+  if (!trimmed) {
+    return statusText || 'Request failed';
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof parsed.error_message === 'string' && parsed.error_message.trim()) {
+      return parsed.error_message.trim();
+    }
+    if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+    if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+      return parsed.detail.trim();
+    }
+    if (
+      parsed.error &&
+      typeof parsed.error === 'object' &&
+      typeof (parsed.error as Record<string, unknown>).message === 'string'
+    ) {
+      const nested = String((parsed.error as Record<string, unknown>).message).trim();
+      if (nested) return nested;
+    }
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Non-JSON error body; fall back to raw snippet
+  }
+  return trimmed;
+}
+
+function normalizeVoiceModels(rawModels: unknown): SonioxVoiceModelStatus[] | undefined {
+  if (!Array.isArray(rawModels)) {
+    return undefined;
+  }
+  const normalized: SonioxVoiceModelStatus[] = [];
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const entry: SonioxVoiceModelStatus = {};
+    if (typeof rec.model === 'string') {
+      entry.model = rec.model;
+    }
+    if (typeof rec.status === 'string') {
+      entry.status = rec.status;
+    }
+    if (typeof rec.error_type === 'string' || rec.error_type === null) {
+      entry.error_type = rec.error_type;
+    }
+    if (typeof rec.error_message === 'string' || rec.error_message === null) {
+      entry.error_message = rec.error_message;
+    }
+    normalized.push(entry);
+  }
+  return normalized;
+}
+
+type VoiceReadinessEvaluation =
+  | { state: 'ready' }
+  | { state: 'pending' }
+  | { state: 'failed'; reason: string };
+
+function evaluateVoiceModelsReadiness(
+  models: SonioxVoiceModelStatus[] | undefined,
+  targetModel: string
+): VoiceReadinessEvaluation {
+  if (!Array.isArray(models) || models.length === 0) {
+    return { state: 'pending' };
+  }
+
+  const normalizedTarget = targetModel.trim();
+  const matched =
+    models.find(
+      (entry) =>
+        typeof entry.model === 'string' &&
+        entry.model.trim() === normalizedTarget
+    ) ?? (models.length === 1 ? models[0] : undefined);
+
+  if (!matched) {
+    return { state: 'pending' };
+  }
+
+  const status =
+    typeof matched.status === 'string' ? matched.status.trim().toLowerCase() : '';
+  if (status === 'ready') {
+    return { state: 'ready' };
+  }
+  if (status === 'failed' || status === 'error') {
+    const detail =
+      (typeof matched.error_message === 'string' && matched.error_message.trim()) ||
+      (typeof matched.error_type === 'string' && matched.error_type.trim()) ||
+      `Voice cloning status is "${status}".`;
+    return { state: 'failed', reason: detail };
+  }
+
+  return { state: 'pending' };
+}
+
+/**
+ * Prepends a valid 44-byte mono 16-bit PCM RIFF/WAVE header (even-byte aligned)
+ * directly onto raw PCM16LE bytes and returns a single `Buffer`.
+ */
+export function pcm16BufferToWavBuffer(
+  pcm16: Buffer | Uint8Array,
+  sampleRate = 16000
+): Buffer {
+  const safeRate =
+    Number.isFinite(sampleRate) && sampleRate > 0
+      ? Math.round(sampleRate)
+      : 16000;
+  const evenByteLength = pcm16.byteLength - (pcm16.byteLength % 2);
+  const wav = Buffer.allocUnsafe(44 + evenByteLength);
+
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + evenByteLength, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16); // PCM format subchunk size
+  wav.writeUInt16LE(1, 20); // AudioFormat = 1 (PCM)
+  wav.writeUInt16LE(1, 22); // NumChannels = 1 (mono)
+  wav.writeUInt32LE(safeRate, 24); // SampleRate
+  wav.writeUInt32LE(safeRate * 2, 28); // ByteRate = SampleRate * 1 * 2
+  wav.writeUInt16LE(2, 32); // BlockAlign = 1 * 2
+  wav.writeUInt16LE(16, 34); // BitsPerSample = 16
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(evenByteLength, 40);
+
+  if (evenByteLength > 0) {
+    const slice =
+      evenByteLength === pcm16.byteLength
+        ? pcm16
+        : pcm16.subarray(0, evenByteLength);
+    wav.set(slice, 44);
+  }
+
+  return wav;
+}
+
+/**
+ * Uploads a WAV sample to `POST ${baseUrl}/v1/voices` to create an ephemeral
+ * Soniox cloned voice.
+ */
+export async function createSonioxClonedVoice(
+  params: CreateSonioxClonedVoiceParams
+): Promise<SonioxClonedVoiceResponse> {
+  if (!isConfiguredApiKey(params.apiKey)) {
+    throw new Error('Soniox API key is required to create a cloned voice.');
+  }
+  if (!params.wavBuffer || params.wavBuffer.byteLength === 0) {
+    throw new Error('Soniox voice clone upload requires a non-empty WAV buffer.');
+  }
+
+  const apiKey = params.apiKey.trim();
+  const safeName = sanitizeVoiceName(params.name);
+  const url = `${resolveBaseUrl(params.baseUrl)}/v1/voices`;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
+
+  const form = new FormData();
+  form.append('name', safeName);
+  form.append(
+    'file',
+    new Blob([new Uint8Array(params.wavBuffer)], { type: 'audio/wav' }),
+    `${safeName}.wav`
+  );
+
+  const abortHandle = createLinkedAbortHandle(
+    timeoutMs,
+    `Soniox voice clone upload timed out after ${timeoutMs}ms.`,
+    params.signal
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+      signal: abortHandle.signal,
+    });
+
+    if (!response.ok) {
+      const rawErrorText = await response.text().catch(() => '');
+      const detail = parseErrorDetail(rawErrorText, response.statusText);
+      throw new Error(
+        `Soniox voice clone upload failed (HTTP ${response.status}): ${detail}`
+      );
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Soniox voice clone upload returned invalid JSON.');
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Soniox voice clone upload returned an unexpected payload.');
+    }
+
+    const record = parsed as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    if (!id) {
+      throw new Error('Soniox voice clone response is missing a valid voice id.');
+    }
+
+    const name =
+      typeof record.name === 'string' && record.name.trim()
+        ? record.name.trim()
+        : safeName;
+    const models = normalizeVoiceModels(record.models);
+
+    return models !== undefined ? { id, name, models } : { id, name };
+  } finally {
+    abortHandle.cleanup();
+  }
+}
+
+/**
+ * Fetches the current voice cloning status from `GET ${baseUrl}/v1/voices/:id`.
+ */
+export async function getSonioxVoiceStatus(
+  params: GetSonioxVoiceStatusParams
+): Promise<SonioxClonedVoiceResponse> {
+  if (!isConfiguredApiKey(params.apiKey)) {
+    throw new Error('Soniox API key is required to check voice status.');
+  }
+  const voiceId = typeof params.voiceId === 'string' ? params.voiceId.trim() : '';
+  if (!voiceId) {
+    throw new Error('Soniox voiceId is required to check voice status.');
+  }
+
+  const apiKey = params.apiKey.trim();
+  const url = `${resolveBaseUrl(params.baseUrl)}/v1/voices/${encodeURIComponent(voiceId)}`;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_STATUS_TIMEOUT_MS;
+
+  const abortHandle = createLinkedAbortHandle(
+    timeoutMs,
+    `Soniox voice status request timed out after ${timeoutMs}ms.`,
+    params.signal
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: abortHandle.signal,
+    });
+
+    if (!response.ok) {
+      const rawErrorText = await response.text().catch(() => '');
+      const detail = parseErrorDetail(rawErrorText, response.statusText);
+      throw new Error(
+        `Soniox voice status check failed (HTTP ${response.status}): ${detail}`
+      );
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Soniox voice status check returned invalid JSON.');
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Soniox voice status check returned an unexpected payload.');
+    }
+
+    const record = parsed as Record<string, unknown>;
+    const id =
+      typeof record.id === 'string' && record.id.trim()
+        ? record.id.trim()
+        : voiceId;
+    const name = typeof record.name === 'string' ? record.name.trim() : '';
+    const models = normalizeVoiceModels(record.models);
+
+    return models !== undefined ? { id, name, models } : { id, name };
+  } finally {
+    abortHandle.cleanup();
+  }
+}
+
+/**
+ * Polls `GET /v1/voices/:id` until `targetModel` (or the sole model entry) reaches
+ * `status === 'ready'`. Always resolves a boolean and never throws unhandled errors.
+ */
+export async function waitForSonioxVoiceReady(
+  params: WaitForSonioxVoiceReadyParams
+): Promise<boolean> {
+  try {
+    if (
+      !isConfiguredApiKey(params.apiKey) ||
+      typeof params.voiceId !== 'string' ||
+      !params.voiceId.trim() ||
+      params.signal?.aborted
+    ) {
+      return false;
+    }
+
+    const targetModel = params.targetModel?.trim() || DEFAULT_TARGET_MODEL;
+    const timeoutMs =
+      typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
+        ? Math.floor(params.timeoutMs)
+        : DEFAULT_POLL_TIMEOUT_MS;
+    if (timeoutMs <= 0) {
+      return false;
+    }
+
+    const pollIntervalMs =
+      typeof params.pollIntervalMs === 'number' &&
+      Number.isFinite(params.pollIntervalMs)
+        ? Math.max(1, Math.floor(params.pollIntervalMs))
+        : DEFAULT_POLL_INTERVAL_MS;
+
+    const deadline = Date.now() + timeoutMs;
+
+    while (true) {
+      if (params.signal?.aborted) {
+        return false;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return false;
+      }
+
+      const status = await getSonioxVoiceStatus({
+        apiKey: params.apiKey,
+        voiceId: params.voiceId,
+        baseUrl: params.baseUrl,
+        timeoutMs: Math.min(remainingMs, DEFAULT_STATUS_TIMEOUT_MS),
+        signal: params.signal,
+      });
+
+      const evalResult = evaluateVoiceModelsReadiness(status.models, targetModel);
+      if (evalResult.state === 'ready') {
+        return true;
+      }
+      if (evalResult.state === 'failed') {
+        return false;
+      }
+
+      const sleepMs = Math.min(pollIntervalMs, deadline - Date.now());
+      if (sleepMs <= 0) {
+        return false;
+      }
+      await sleepAbortable(sleepMs, params.signal);
+    }
+  } catch {
+    // Resolve false on network, HTTP, timeout, or abort errors without throwing.
+    return false;
+  }
+}
+
+/**
+ * Best-effort `DELETE ${baseUrl}/v1/voices/:id`. Returns `true` on 2xx or 404,
+ * quietly catching all errors and returning `false` on failure.
+ */
+export async function deleteSonioxClonedVoice(
+  params: DeleteSonioxClonedVoiceParams
+): Promise<boolean> {
+  if (!isConfiguredApiKey(params.apiKey)) {
+    return false;
+  }
+  const voiceId = typeof params.voiceId === 'string' ? params.voiceId.trim() : '';
+  if (!voiceId) {
+    return false;
+  }
+
+  const apiKey = params.apiKey.trim();
+  const url = `${resolveBaseUrl(params.baseUrl)}/v1/voices/${encodeURIComponent(voiceId)}`;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_DELETE_TIMEOUT_MS;
+  const abortHandle = createLinkedAbortHandle(
+    timeoutMs,
+    `Soniox voice delete timed out after ${timeoutMs}ms.`
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: abortHandle.signal,
+    });
+    void response.body?.cancel().catch(() => {
+      // Ignore body cancel errors on cleanup
+    });
+    return response.ok || response.status === 404;
+  } catch {
+    // Best-effort cleanup never throws
+    return false;
+  } finally {
+    abortHandle.cleanup();
+  }
+}
+
+type SpeakerCloneState = 'cloning' | 'ready' | 'failed';
+
+/**
+ * Session-scoped manager for ephemeral Soniox cloned voices:
+ * - Enforces per-speaker deduplication and a configurable `maxClones` cap.
+ * - Tracks every created `voiceId` immediately upon `POST /v1/voices` response so
+ *   even mid-flight session closes delete every created voice cleanly.
+ * - Auto-deletes failed/timed-out voices and exposes an idempotent `cleanupAll()`.
+ */
+export class SonioxEphemeralVoiceManager {
+  private readonly apiKey: string;
+  private readonly sessionTag: string;
+  private readonly maxClones: number;
+  private readonly baseUrl?: string;
+  private readonly targetModel: string;
+  private readonly uploadTimeoutMs: number;
+  private readonly pollTimeoutMs: number;
+  private readonly pollIntervalMs: number;
+  private readonly deleteTimeoutMs: number;
+  private readonly logPrefix: string;
+
+  private readonly abortController = new AbortController();
+  private readonly speakerStates = new Map<string, SpeakerCloneState>();
+  private readonly readyVoiceBySpeaker = new Map<string, string>();
+  private readonly trackedVoiceIds = new Set<string>();
+  private readonly deletionPromises = new Map<string, Promise<boolean>>();
+  private readonly pendingEnrollments = new Set<Promise<void>>();
+  private closed = false;
+  private cleanupPromise: Promise<void> | null = null;
+
+  constructor(options: SonioxEphemeralVoiceManagerOptions) {
+    this.apiKey = isConfiguredApiKey(options.apiKey) ? options.apiKey.trim() : '';
+    this.sessionTag = sanitizeVoiceName(options.sessionTag || 'session');
+    this.maxClones =
+      typeof options.maxClones === 'number' && Number.isFinite(options.maxClones)
+        ? Math.max(0, Math.floor(options.maxClones))
+        : DEFAULT_MAX_CLONES;
+    this.baseUrl = options.baseUrl;
+    this.targetModel = options.targetModel?.trim() || DEFAULT_TARGET_MODEL;
+    this.uploadTimeoutMs = options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
+    this.pollTimeoutMs = options.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.deleteTimeoutMs = options.deleteTimeoutMs ?? DEFAULT_DELETE_TIMEOUT_MS;
+    this.logPrefix = options.logPrefix ?? '[SonioxVoiceClone]';
+  }
+
+  private getActiveOrReadyCloneCount(): number {
+    let count = 0;
+    for (const state of this.speakerStates.values()) {
+      if (state === 'cloning' || state === 'ready') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private deleteVoiceOnce(voiceId: string): Promise<boolean> {
+    const existing = this.deletionPromises.get(voiceId);
+    if (existing) {
+      return existing;
+    }
+    const deletion = deleteSonioxClonedVoice({
+      apiKey: this.apiKey,
+      voiceId,
+      baseUrl: this.baseUrl,
+      timeoutMs: this.deleteTimeoutMs,
+    }).finally(() => {
+      this.trackedVoiceIds.delete(voiceId);
+    });
+    this.deletionPromises.set(voiceId, deletion);
+    return deletion;
+  }
+
+  private invokeOnReady(
+    callbacks: SonioxVoiceEnrollCallbacks | undefined,
+    voiceId: string
+  ): void {
+    if (this.closed || !callbacks?.onReady) return;
+    try {
+      callbacks.onReady(voiceId);
+    } catch (err) {
+      console.warn(
+        `${this.logPrefix} onReady callback threw:`,
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  private invokeOnFailed(
+    callbacks: SonioxVoiceEnrollCallbacks | undefined,
+    reason: string
+  ): void {
+    if (this.closed || !callbacks?.onFailed) return;
+    try {
+      callbacks.onFailed(reason);
+    } catch (err) {
+      console.warn(
+        `${this.logPrefix} onFailed callback threw:`,
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  /**
+   * Starts a non-blocking ephemeral voice enrollment for `speakerId`.
+   * Returns `false` if closed, already cloning/cloned for `speakerId`, missing
+   * credentials/audio, or `maxClones` has been reached.
+   */
+  enrollSpeakerVoice(
+    speakerId: string,
+    pcm16: Buffer | Uint8Array,
+    sampleRate: number,
+    callbacks?: SonioxVoiceEnrollCallbacks
+  ): boolean {
+    const normalizedSpeakerId =
+      typeof speakerId === 'string' ? speakerId.trim() : '';
+    if (
+      this.closed ||
+      !this.apiKey ||
+      !normalizedSpeakerId ||
+      !pcm16 ||
+      pcm16.byteLength < 2
+    ) {
+      return false;
+    }
+
+    const existingState = this.speakerStates.get(normalizedSpeakerId);
+    if (existingState === 'cloning' || existingState === 'ready') {
+      return false;
+    }
+
+    if (this.getActiveOrReadyCloneCount() >= this.maxClones) {
+      return false;
+    }
+
+    this.speakerStates.set(normalizedSpeakerId, 'cloning');
+    const wavBuffer = pcm16BufferToWavBuffer(pcm16, sampleRate);
+    const voiceName = sanitizeVoiceName(
+      `khuu-${this.sessionTag}-spk-${normalizedSpeakerId}`
+    );
+
+    const task: Promise<void> = this.runEnrollment(
+      normalizedSpeakerId,
+      voiceName,
+      wavBuffer,
+      callbacks
+    ).finally(() => {
+      this.pendingEnrollments.delete(task);
+    });
+    this.pendingEnrollments.add(task);
+
+    return true;
+  }
+
+  private async runEnrollment(
+    speakerId: string,
+    voiceName: string,
+    wavBuffer: Buffer,
+    callbacks?: SonioxVoiceEnrollCallbacks
+  ): Promise<void> {
+    let createdVoiceId: string | null = null;
+    try {
+      const created = await createSonioxClonedVoice({
+        apiKey: this.apiKey,
+        name: voiceName,
+        wavBuffer,
+        baseUrl: this.baseUrl,
+        timeoutMs: this.uploadTimeoutMs,
+        signal: this.abortController.signal,
+      });
+
+      createdVoiceId = created.id;
+      // Track immediately on POST /v1/voices response so session teardown always cleans it up.
+      this.trackedVoiceIds.add(createdVoiceId);
+
+      if (this.closed) {
+        await this.deleteVoiceOnce(createdVoiceId);
+        return;
+      }
+
+      const initialEval = evaluateVoiceModelsReadiness(
+        created.models,
+        this.targetModel
+      );
+
+      let isReady = false;
+      let failureReason =
+        'Soniox cloned voice did not become ready before timeout or failed processing.';
+
+      if (initialEval.state === 'ready') {
+        isReady = true;
+      } else if (initialEval.state === 'failed') {
+        isReady = false;
+        failureReason = initialEval.reason;
+      } else {
+        isReady = await waitForSonioxVoiceReady({
+          apiKey: this.apiKey,
+          voiceId: createdVoiceId,
+          targetModel: this.targetModel,
+          baseUrl: this.baseUrl,
+          timeoutMs: this.pollTimeoutMs,
+          pollIntervalMs: this.pollIntervalMs,
+          signal: this.abortController.signal,
+        });
+      }
+
+      if (this.closed) {
+        await this.deleteVoiceOnce(createdVoiceId);
+        return;
+      }
+
+      if (!isReady) {
+        this.speakerStates.set(speakerId, 'failed');
+        this.readyVoiceBySpeaker.delete(speakerId);
+        await this.deleteVoiceOnce(createdVoiceId);
+        this.invokeOnFailed(callbacks, failureReason);
+        return;
+      }
+
+      this.speakerStates.set(speakerId, 'ready');
+      this.readyVoiceBySpeaker.set(speakerId, createdVoiceId);
+      this.invokeOnReady(callbacks, createdVoiceId);
+    } catch (err) {
+      if (createdVoiceId) {
+        await this.deleteVoiceOnce(createdVoiceId);
+      }
+      if (this.closed) {
+        return;
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      this.speakerStates.set(speakerId, 'failed');
+      this.readyVoiceBySpeaker.delete(speakerId);
+      console.warn(
+        `${this.logPrefix} Speaker "${speakerId}" voice enrollment failed: ${reason}`
+      );
+      this.invokeOnFailed(callbacks, reason);
+    }
+  }
+
+  getClonedVoiceId(speakerId: string): string | undefined {
+    if (this.closed) return undefined;
+    const normalized = typeof speakerId === 'string' ? speakerId.trim() : '';
+    if (!normalized) return undefined;
+    return this.readyVoiceBySpeaker.get(normalized);
+  }
+
+  /**
+   * Aborts all in-flight enrollment requests and deletes every tracked ephemeral
+   * voice ID via `Promise.allSettled`. Safe to call multiple times (idempotent).
+   */
+  cleanupAll(): Promise<void> {
+    if (this.cleanupPromise) {
+      return this.cleanupPromise;
+    }
+
+    this.closed = true;
+    this.abortController.abort(new Error('Soniox ephemeral voice manager closed.'));
+
+    this.cleanupPromise = (async () => {
+      const deleteTracked = async () => {
+        const ids = Array.from(this.trackedVoiceIds);
+        if (ids.length === 0) return;
+        await Promise.allSettled(ids.map((id) => this.deleteVoiceOnce(id)));
+      };
+
+      // Delete all voices already created so cleanup begins immediately.
+      await deleteTracked();
+
+      // Wait for in-flight uploads/polls to observe abort and delete any late-created IDs.
+      if (this.pendingEnrollments.size > 0) {
+        await Promise.allSettled(Array.from(this.pendingEnrollments));
+      }
+
+      // Final sweep for any voice ID registered right as enrollment tasks unwound.
+      await deleteTracked();
+
+      this.readyVoiceBySpeaker.clear();
+      this.speakerStates.clear();
+    })();
+
+    return this.cleanupPromise;
+  }
+}

@@ -1,0 +1,331 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user preferences and saved permanent couple room pointer.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "uiLocale": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "preferredLang": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["male", "female", "neutral"]
+        },
+        "lastRoomId": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^([A-Z0-9]{6})?$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "uiLocale", "preferredLang", "gender", "lastRoomId", "updatedAt"]
+    },
+    "WalkieRoom": {
+      "title": "WalkieRoom",
+      "description": "Permanent 2-device couple walkie-talkie translation room.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "creatorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "creatorDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "partnerDeviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "memberCount": {
+          "type": "number"
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["couple", "casual", "polite"]
+        },
+        "partnerLanguage": {
+          "type": "string",
+          "enum": ["en", "et"]
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "lastMessageSenderUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "name",
+        "creatorUid",
+        "partnerUid",
+        "memberCount",
+        "tone",
+        "partnerLanguage",
+        "lastMessagePreview",
+        "lastMessageSenderUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "Per-slot ('creator' or 'partner') device presence, language preference, and Web Push subscription.",
+      "type": "object",
+      "properties": {
+        "slot": {
+          "type": "string",
+          "enum": ["creator", "partner"]
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "lang": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "uiLocale": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["male", "female", "neutral"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "speaking", "translating", "offline"]
+        },
+        "voiceAutoPlay": {
+          "type": "boolean"
+        },
+        "pushEnabled": {
+          "type": "boolean"
+        },
+        "pushEndpoint": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "pushP256dh": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "pushAuth": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "slot",
+        "uid",
+        "deviceId",
+        "displayName",
+        "lang",
+        "uiLocale",
+        "gender",
+        "status",
+        "voiceAutoPlay",
+        "pushEnabled",
+        "pushEndpoint",
+        "pushP256dh",
+        "pushAuth",
+        "lastSeenAt",
+        "updatedAt"
+      ]
+    },
+    "WalkieMessage": {
+      "title": "WalkieMessage",
+      "description": "Cloud-synced translated walkie-talkie turn inside a permanent couple room.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderSlot": {
+          "type": "string",
+          "enum": ["creator", "partner"]
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "roomCreatorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomPartnerUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "allowedUids": {
+          "type": "array",
+          "description": "Strictly bounded 1..2 UID allowlist enabling index-free array-contains message queries."
+        },
+        "sourceLang": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "targetLang": {
+          "type": "string",
+          "enum": ["en", "et", "th"]
+        },
+        "originalText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "translatedText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "phonetic": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "nuanceNote": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["couple", "casual", "polite"]
+        },
+        "inputMode": {
+          "type": "string",
+          "enum": ["voice", "text"]
+        },
+        "clientCreatedAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "senderUid",
+        "senderSlot",
+        "senderName",
+        "roomCreatorUid",
+        "roomPartnerUid",
+        "allowedUids",
+        "sourceLang",
+        "targetLang",
+        "originalText",
+        "translatedText",
+        "phonetic",
+        "nuanceNote",
+        "tone",
+        "inputMode",
+        "clientCreatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private profile and permanent paired room pointer owned exclusively by userId."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/WalkieRoom" },
+      "description": "Permanent couple walkie-talkie room (max 2 device slots: creator and partner)."
+    },
+    "/rooms/{roomId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Deterministic 'creator' and 'partner' slot presence, locale, and Web Push subscription."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/WalkieMessage" },
+      "description": "Translated walkie-talkie message history synced in real time via bounded allowedUids."
+    }
+  }
+}

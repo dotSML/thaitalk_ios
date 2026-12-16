@@ -1,0 +1,1430 @@
+import type http from 'http';
+import { WebSocket, WebSocketServer } from 'ws';
+import type {
+  ContextMessage,
+  GatheringSpeakerProfile,
+  LanguageCode,
+  LiveDirection,
+  LiveHealthEvent,
+  LiveModelId,
+  LivePausePacing,
+  LiveScenePreset,
+  LiveTtsBackend,
+  LiveTurnTelemetry,
+  PartnerLanguage,
+  PartnerProfile,
+  SpeakerGender,
+  SpeakerMemory,
+  ToneRegister,
+} from '../src/types/translator.ts';
+import type { ServerDevConfig } from '../src/utils/devSettings.ts';
+import {
+  DEFAULT_LIVE_MODEL,
+  DEFAULT_LIVE_TTS,
+  getLiveModelSpec,
+  isLiveModelId,
+  isLiveTtsBackend,
+  parseLiveModel,
+  parseLiveTts,
+} from '../src/utils/liveModels.ts';
+import {
+  LiveSessionProtocolGuard,
+  sanitizeDevConfigUpdateFrame,
+  sanitizeGatheringSpeakerUpdateFrame,
+  sanitizeSessionInitFrame,
+  type ClientLiveFrame,
+  type SanitizedGatheringSpeakerUpdate,
+} from '../src/utils/liveProtocolLogic.ts';
+import {
+  SlidingWindowRateLimiter,
+  isAllowedWebSocketOrigin,
+  safeWsSend,
+} from '../src/utils/requestResilience.ts';
+import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
+import { parseSpeakerMemoryFromQuery } from '../src/utils/speakerMemoryLogic.ts';
+import { isAnthropicConfigured } from './anthropicClient.ts';
+import { isGeminiConfigured } from './geminiClient.ts';
+import {
+  getTrustedClientIpFromRequest,
+  isServerProduction,
+  wsRawDataToUtf8,
+} from './httpSecurity.ts';
+import type {
+  LiveBargeInEvent,
+  LiveGuardrailEvent,
+  LiveInputTranscriptMeta,
+  LiveTurnCompleteMeta,
+  SonioxLiveBridgeController,
+} from './liveBridgeTypes.ts';
+import { connectUnifiedLiveBridge } from './unifiedLiveBridge.ts';
+
+const WS_MAX_PAYLOAD_BYTES = 512 * 1024;
+const MAX_CONCURRENT_LIVE_SESSIONS = 100;
+const MAX_CONCURRENT_LIVE_SESSIONS_PER_IP = 8;
+export const MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES = 288_000;
+const CLIENT_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
+const AUTO_LIVE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const AUTO_LIVE_MAX_SESSION_AGE_MS = 90 * 60 * 1000;
+const MANUAL_LIVE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const MANUAL_LIVE_MAX_SESSION_AGE_MS = 30 * 60 * 1000;
+const SESSION_INIT_WAIT_MS = 1_500;
+const CLIENT_PING_INTERVAL_MS = 25_000;
+
+const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
+  'fast',
+  'soniox',
+  'soniox-fast',
+  'regular',
+  'gemini-live',
+  'gemini-live-native',
+  'hydrogen',
+  'neon',
+  'haiku',
+  'claude',
+  'default',
+  'polish',
+  'soniox-gemini-polish',
+  'soniox-sts-v6',
+  'gemini-live-translate',
+  'apple-offline',
+  'offline',
+]);
+
+const KNOWN_LIVE_TTS_ALIASES: ReadonlySet<string> = new Set([
+  'gemini',
+  'gemini-3.8',
+  'gemini3.8',
+  'soniox',
+  'soniox-tts',
+]);
+
+export function parseScenePreset(value: unknown): LiveScenePreset {
+  if (typeof value !== 'string') return 'everyday';
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'dining' ||
+    normalized === 'travel' ||
+    normalized === 'medical' ||
+    normalized === 'work' ||
+    normalized === 'everyday'
+    ? normalized
+    : 'everyday';
+}
+
+export function parsePausePacing(value: unknown): LivePausePacing {
+  if (typeof value !== 'string') return 'normal';
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'relaxed' || normalized === 'normal'
+    ? normalized
+    : 'normal';
+}
+
+interface ParsedLiveParams {
+  liveModel: LiveModelId;
+  liveTts: LiveTtsBackend;
+  direction: LiveDirection;
+  partnerLang: PartnerLanguage;
+  turnMode: 'manual' | 'auto';
+  tone: ToneRegister;
+  inputSampleRate: 8000 | 16000;
+  scenePreset: LiveScenePreset;
+  sessionGlossary: string;
+  pausePacing: LivePausePacing;
+  ambientNoisy: boolean;
+  enSpeakerGender: SpeakerGender;
+  thSpeakerGender: SpeakerGender;
+  enSpeakerName: string;
+  thSpeakerName: string;
+  recentContext: ContextMessage[];
+  speakerMemory: SpeakerMemory;
+  partnerProfile?: PartnerProfile;
+  gatheringMode: boolean;
+  gatheringAutoClone: boolean;
+  textOnly: boolean;
+  awaitInit: boolean;
+  devConfig?: Partial<ServerDevConfig>;
+}
+
+function isClientDevConfigEnabled(): boolean {
+  return process.env.DISABLE_CLIENT_DEV_CONFIG !== '1';
+}
+
+export interface AttachLiveTranslateOptions {
+  getSonioxApiKey?: () => string | undefined;
+  getGeminiApiKey?: () => string | undefined;
+  getAnthropicApiKey?: () => string | undefined;
+  connectUnified?: typeof connectUnifiedLiveBridge;
+  /** Optional auth verifier for WebSocket upgrades (returns false -> HTTP 401). */
+  verifyAuth?: (req: http.IncomingMessage) => boolean;
+  /** When true, ignore upgrades for paths other than `/ws/live-translate` instead of returning 404. */
+  skipUnhandledUpgrade?: boolean;
+  /** Optional overrides for deterministic unit testing. */
+  maxClientAudioBufferedBytes?: number;
+  clientAudioDropHealthThrottleMs?: number;
+}
+
+interface ProviderKeyReaders {
+  readSonioxKey: () => string | undefined;
+  readGeminiKey: () => string | undefined;
+  readAnthropicKey: () => string | undefined;
+}
+
+function validateEngineProviderKeys(
+  params: ParsedLiveParams,
+  readers: ProviderKeyReaders
+):
+  | {
+      ok: true;
+      sonioxKey: string;
+      geminiKey?: string;
+      effectiveLiveModel: LiveModelId;
+      effectiveLiveTts: LiveTtsBackend;
+    }
+  | { ok: false; errorMessage: string; closeReason: string } {
+  const sonioxKeyRaw = readers.readSonioxKey();
+  const sonioxAvailable = isSonioxLiveEnabled(sonioxKeyRaw);
+  const geminiRaw = readers.readGeminiKey();
+  const geminiAvailable = isGeminiConfigured(geminiRaw);
+  const anthropicAvailable = isAnthropicConfigured(readers.readAnthropicKey());
+
+  let effectiveLiveModel: LiveModelId = params.liveModel;
+  let spec = getLiveModelSpec(effectiveLiveModel);
+  if (spec.pipeline === 'apple-offline') {
+    return {
+      ok: false,
+      errorMessage:
+        'Apple Offline translation runs entirely on-device. Choose it offline in the app instead of opening a live WebSocket.',
+      closeReason: 'apple_offline is device-only',
+    };
+  }
+  if (spec.pipeline === 'gemini-live-translate') {
+    if (!geminiAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Gemini Live Translate is not configured on this server (missing GEMINI_API_KEY).',
+        closeReason: 'GEMINI_API_KEY not configured',
+      };
+    }
+    return {
+      ok: true,
+      sonioxKey: sonioxAvailable ? sonioxKeyRaw!.trim() : '',
+      geminiKey: geminiRaw!.trim(),
+      effectiveLiveModel,
+      effectiveLiveTts: params.liveTts,
+    };
+  }
+  if (!sonioxAvailable) {
+    return {
+      ok: false,
+      errorMessage:
+        'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+      closeReason: 'SONIOX_API_KEY not configured',
+    };
+  }
+
+  if (
+    params.gatheringMode &&
+    !spec.supportsGathering
+  ) {
+    effectiveLiveModel = geminiAvailable
+      ? 'gemini-4-hydrogen'
+      : anthropicAvailable
+      ? 'claude-haiku-5-5'
+      : 'gemini-4-hydrogen';
+    spec = getLiveModelSpec(effectiveLiveModel);
+  }
+
+  for (const requiredProvider of spec.requiredProviders) {
+    if (requiredProvider === 'gemini' && !geminiAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Translation service is not configured on this server (missing GEMINI_API_KEY).',
+        closeReason: 'GEMINI_API_KEY not configured',
+      };
+    }
+    if (requiredProvider === 'anthropic' && !anthropicAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Translation service is not configured on this server (missing ANTHROPIC_API_KEY).',
+        closeReason: 'ANTHROPIC_API_KEY not configured',
+      };
+    }
+  }
+
+  let effectiveLiveTts: LiveTtsBackend = params.liveTts;
+  if (
+    effectiveLiveTts === 'gemini-3.8-tts' &&
+    !geminiAvailable &&
+    (effectiveLiveModel === 'claude-haiku-5-5' ||
+      effectiveLiveModel === 'soniox-direct' ||
+      effectiveLiveModel === 'soniox_sts_v6' ||
+      effectiveLiveModel === 'soniox_gemini_polish')
+  ) {
+    effectiveLiveTts = 'soniox-tts-rt-v2';
+  }
+
+  return {
+    ok: true,
+    sonioxKey: sonioxKeyRaw!.trim(),
+    ...(geminiAvailable ? { geminiKey: geminiRaw!.trim() } : {}),
+    effectiveLiveModel,
+    effectiveLiveTts,
+  };
+}
+
+function safeParseRequestUrl(req: http.IncomingMessage): URL {
+  const host = req.headers.host || 'localhost';
+  try {
+    return new URL(req.url ?? '/', `http://${host}`);
+  } catch {
+    return new URL('/', 'http://localhost');
+  }
+}
+
+function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
+  const url = safeParseRequestUrl(req);
+  const directionParam = url.searchParams.get('direction');
+  const direction: LiveDirection =
+    directionParam === 'en-to-th' ||
+    directionParam === 'th-to-en' ||
+    directionParam === 'et-to-th' ||
+    directionParam === 'th-to-et'
+      ? directionParam
+      : 'auto';
+
+  const partnerLangParam = url.searchParams.get('partnerLang');
+  const partnerLang: PartnerLanguage =
+    partnerLangParam === 'et' ||
+    direction === 'et-to-th' ||
+    direction === 'th-to-et'
+      ? 'et'
+      : 'en';
+
+  const turnMode =
+    url.searchParams.get('turnMode') === 'manual' ? 'manual' : 'auto';
+  const toneParam = url.searchParams.get('tone');
+  const tone: ToneRegister =
+    toneParam === 'casual' || toneParam === 'polite' ? toneParam : 'couple';
+
+  const parseGender = (raw: string | null): SpeakerGender =>
+    raw === 'male' || raw === 'female' ? raw : 'neutral';
+
+  const rawModel = (
+    url.searchParams.get('liveModel') ??
+    url.searchParams.get('model') ??
+    url.searchParams.get('proModel') ??
+    ''
+  ).trim();
+  const rawTts = (
+    url.searchParams.get('liveTts') ??
+    url.searchParams.get('tts') ??
+    url.searchParams.get('proTts') ??
+    ''
+  ).trim();
+  const rawEngine = (url.searchParams.get('engine') ?? '').trim().toLowerCase();
+
+  let liveModel: LiveModelId;
+  let liveTts: LiveTtsBackend;
+
+  if (rawModel) {
+    const normalizedModel = rawModel.toLowerCase();
+    liveModel = parseLiveModel(rawModel);
+    if (
+      !isLiveModelId(normalizedModel) &&
+      !KNOWN_LIVE_MODEL_ALIASES.has(normalizedModel)
+    ) {
+      console.warn(
+        `[LiveBridge] Unknown liveModel "${rawModel.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_MODEL}.`
+      );
+    }
+    liveTts = parseLiveTts(rawTts || undefined);
+  } else if (rawEngine === 'fast') {
+    liveModel = 'soniox_sts_v6';
+    liveTts = parseLiveTts(rawTts || 'soniox-tts-rt-v2');
+  } else if (rawEngine === 'regular') {
+    liveModel = 'gemini_live_translate';
+    liveTts = parseLiveTts(rawTts || undefined);
+  } else if (rawEngine === 'pro') {
+    liveModel = DEFAULT_LIVE_MODEL;
+    liveTts = parseLiveTts(rawTts || undefined);
+  } else {
+    // Default to the zero-drift Soniox + optional schema-locked register polish spine.
+    liveModel = DEFAULT_LIVE_MODEL;
+    liveTts = parseLiveTts(rawTts || undefined);
+  }
+
+  const normalizedTts = rawTts.toLowerCase();
+  if (
+    rawTts &&
+    !isLiveTtsBackend(normalizedTts) &&
+    !KNOWN_LIVE_TTS_ALIASES.has(normalizedTts)
+  ) {
+    console.warn(
+      `[LiveBridge] Unknown liveTts "${rawTts.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_TTS}.`
+    );
+  }
+
+  const inputSampleRate: 8000 | 16000 =
+    (url.searchParams.get('inputSampleRate') ?? '').trim() === '8000'
+      ? 8000
+      : 16000;
+  const scenePreset: LiveScenePreset = parseScenePreset(
+    url.searchParams.get('scene')
+  );
+  const pausePacing: LivePausePacing = parsePausePacing(
+    url.searchParams.get('pausePacing')
+  );
+
+  return {
+    liveModel,
+    liveTts,
+    direction,
+    partnerLang,
+    turnMode,
+    tone,
+    inputSampleRate,
+    scenePreset,
+    sessionGlossary: '',
+    pausePacing,
+    ambientNoisy: url.searchParams.get('ambientNoisy') === '1',
+    enSpeakerGender: parseGender(url.searchParams.get('enGender')),
+    thSpeakerGender: parseGender(url.searchParams.get('thGender')),
+    enSpeakerName: (url.searchParams.get('enName') ?? '').trim().slice(0, 24),
+    thSpeakerName: (url.searchParams.get('thName') ?? '').trim().slice(0, 24),
+    recentContext: [],
+    speakerMemory: parseSpeakerMemoryFromQuery(
+      url.searchParams.get('mem') ?? ''
+    ),
+    gatheringMode: url.searchParams.get('gathering') === '1',
+    gatheringAutoClone: url.searchParams.get('autoClone') !== '0',
+    textOnly: url.searchParams.get('textOnly') === '1',
+    awaitInit: url.searchParams.get('awaitInit') === '1',
+  };
+}
+
+function mapSonioxBridgeError(err: unknown): {
+  message: string;
+  fatal: boolean;
+} {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/SONIOX_API_KEY/i.test(raw)) {
+    return {
+      message:
+        'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+      fatal: true,
+    };
+  }
+  if (/ANTHROPIC_API_KEY/i.test(raw)) {
+    return {
+      message:
+        /authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|x-api-key|bearer|token|credentials)/i.test(
+          raw
+        )
+          ? 'Anthropic API access was rejected. Please verify ANTHROPIC_API_KEY in Settings > Secrets.'
+          : 'Translation service is not configured on this server (missing ANTHROPIC_API_KEY).',
+      fatal: true,
+    };
+  }
+  if (
+    /Anthropic.*(?:credit balance|spend limit)|credit balance|spend limit/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Anthropic API credit balance or spend limit reached. Please check your Anthropic billing settings.',
+      fatal: true,
+    };
+  }
+  if (
+    !/invalid_request_error/i.test(raw) &&
+    /Anthropic.*(?:authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|x-api-key|bearer|token|credentials))|authentication_error|permission_error|invalid.*(?:x-api-key|bearer)/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Anthropic API access was rejected. Please verify ANTHROPIC_API_KEY in Settings > Secrets.',
+      fatal: true,
+    };
+  }
+  if (/GEMINI_API_KEY/i.test(raw)) {
+    return {
+      message:
+        /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|rejected|unauthorized|invalid/i.test(
+          raw
+        )
+          ? 'Gemini API access was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.'
+          : 'Translation service is not configured on this server (missing GEMINI_API_KEY).',
+      fatal: true,
+    };
+  }
+  if (
+    /Gemini.*(?:API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|rejected|unauthorized)/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Gemini API access was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      fatal: true,
+    };
+  }
+  if (
+    /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|unauthorized|invalid api key|API access was rejected/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Soniox API access was rejected. Please verify SONIOX_API_KEY in Settings > Secrets.',
+      fatal: true,
+    };
+  }
+  if (/not configured on this server/i.test(raw)) {
+    return {
+      message: raw,
+      fatal: true,
+    };
+  }
+  if (/429|rate limit|rate_limit_error|quota/i.test(raw)) {
+    return {
+      message:
+        'Live voice rate limit reached. Please wait a moment and try again.',
+      fatal: false,
+    };
+  }
+  if (
+    /\b529\b|overloaded|overloaded_error|high demand|momentarily busy/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'Translation model is momentarily busy. Please wait a moment and try again.',
+      fatal: false,
+    };
+  }
+  if (/timeout|timed out/i.test(raw)) {
+    return {
+      message: 'Live voice connection timed out. Please try again.',
+      fatal: false,
+    };
+  }
+  return {
+    message: 'Could not connect to live voice service. Please try again.',
+    fatal: false,
+  };
+}
+
+/**
+ * Attaches the `/ws/live-translate` WebSocket gateway backed by the single
+ * unified Always-Soniox live bridge (`soniox-direct`, `gemini-4-live`,
+ * `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`).
+ */
+export function attachLiveTranslateWebSocket(
+  server: http.Server,
+  options?: AttachLiveTranslateOptions
+): () => void {
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: WS_MAX_PAYLOAD_BYTES,
+  });
+  const wsUpgradeLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 180,
+    windowMs: 60_000,
+  });
+  const activeConnectionsByIp = new Map<string, number>();
+  let activeTotalConnections = 0;
+  const isProduction = isServerProduction();
+  const readSonioxKey =
+    options?.getSonioxApiKey ?? (() => process.env.SONIOX_API_KEY);
+  const readGeminiKey =
+    options?.getGeminiApiKey ?? (() => process.env.GEMINI_API_KEY);
+  const readAnthropicKey =
+    options?.getAnthropicApiKey ?? (() => process.env.ANTHROPIC_API_KEY);
+
+  server.on('upgrade', (request, socket, head) => {
+    const rejectUpgrade = (statusLine: string) => {
+      try {
+        socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+      } catch {
+        // Socket may already be destroyed
+      }
+    };
+
+    const url = safeParseRequestUrl(request);
+    if (url.pathname !== '/ws/live-translate') {
+      if (!options?.skipUnhandledUpgrade) {
+        rejectUpgrade('404 Not Found');
+      }
+      return;
+    }
+    if (socket.destroyed) return;
+
+    if (options?.verifyAuth && !options.verifyAuth(request)) {
+      rejectUpgrade('401 Unauthorized');
+      return;
+    }
+
+    if (
+      !isAllowedWebSocketOrigin({
+        originHeader:
+          typeof request.headers.origin === 'string'
+            ? request.headers.origin
+            : undefined,
+        hostHeader:
+          typeof request.headers.host === 'string'
+            ? request.headers.host
+            : undefined,
+        allowedOriginsEnv: process.env.ALLOWED_WS_ORIGINS,
+        isProduction,
+      })
+    ) {
+      rejectUpgrade('403 Forbidden');
+      return;
+    }
+
+    const clientIp = getTrustedClientIpFromRequest(request);
+    if (!wsUpgradeLimiter.check(clientIp).allowed) {
+      rejectUpgrade('429 Too Many Requests');
+      return;
+    }
+    if (activeTotalConnections >= MAX_CONCURRENT_LIVE_SESSIONS) {
+      rejectUpgrade('503 Service Unavailable');
+      return;
+    }
+    const currentIpCount = activeConnectionsByIp.get(clientIp) ?? 0;
+    if (currentIpCount >= MAX_CONCURRENT_LIVE_SESSIONS_PER_IP) {
+      rejectUpgrade('429 Too Many Requests');
+      return;
+    }
+
+    activeTotalConnections += 1;
+    activeConnectionsByIp.set(clientIp, currentIpCount + 1);
+    let released = false;
+    const releaseIpSlot = () => {
+      if (released) return;
+      released = true;
+      activeTotalConnections = Math.max(0, activeTotalConnections - 1);
+      const next = (activeConnectionsByIp.get(clientIp) ?? 1) - 1;
+      if (next <= 0) {
+        activeConnectionsByIp.delete(clientIp);
+      } else {
+        activeConnectionsByIp.set(clientIp, next);
+      }
+    };
+    socket.once('close', releaseIpSlot);
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.once('close', releaseIpSlot);
+      ws.once('error', releaseIpSlot);
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  wss.on('connection', (clientWs: WebSocket, req: http.IncomingMessage) => {
+    void handleClientConnection(
+      clientWs,
+      req,
+      { readSonioxKey, readGeminiKey, readAnthropicKey },
+      options?.connectUnified ?? connectUnifiedLiveBridge,
+      {
+        maxClientAudioBufferedBytes:
+          options?.maxClientAudioBufferedBytes ??
+          MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES,
+        clientAudioDropHealthThrottleMs:
+          options?.clientAudioDropHealthThrottleMs ??
+          CLIENT_AUDIO_DROP_HEALTH_THROTTLE_MS,
+      }
+    );
+  });
+
+  return () => {
+    for (const client of wss.clients) {
+      try {
+        if (client.readyState === WebSocket.OPEN) {
+          client.close(1001, 'Server restarting');
+        } else {
+          client.terminate();
+        }
+      } catch {
+        // Ignore shutdown close races
+      }
+    }
+    try {
+      wss.close();
+    } catch {
+      // Ignore wss close race
+    }
+  };
+}
+
+async function handleClientConnection(
+  clientWs: WebSocket,
+  req: http.IncomingMessage,
+  keyReaders: ProviderKeyReaders,
+  connectUnified: typeof connectUnifiedLiveBridge,
+  backpressureConfig: {
+    maxClientAudioBufferedBytes: number;
+    clientAudioDropHealthThrottleMs: number;
+  }
+): Promise<void> {
+  const params = parseLiveSessionParams(req);
+  const { direction, turnMode, tone } = params;
+  const protocolGuard = new LiveSessionProtocolGuard(turnMode);
+
+  let clientClosed = false;
+  let closingDown = false;
+  let readySent = false;
+  let sessionInitReceived = false;
+  let resolveSessionInit: (() => void) | null = null;
+  let activeBridge: SonioxLiveBridgeController | null = null;
+  let activeLiveModel: LiveModelId = params.liveModel;
+  const pendingGatheringSpeakerUpdates = new Map<
+    string,
+    SanitizedGatheringSpeakerUpdate
+  >();
+  let pendingPreReadyDevConfigUpdate: Partial<ServerDevConfig> | null = null;
+
+  const sessionStartedAt = Date.now();
+  let lastActivityAt = sessionStartedAt;
+  const markActivity = () => {
+    lastActivityAt = Date.now();
+  };
+
+  let droppedClientAudioChunks = 0;
+  let lastClientAudioDropHealthAt = 0;
+
+  const sendJson = (payload: Record<string, unknown>) => {
+    if (
+      payload.type === 'audio' &&
+      clientWs.bufferedAmount > backpressureConfig.maxClientAudioBufferedBytes
+    ) {
+      droppedClientAudioChunks += 1;
+      const now = Date.now();
+      if (
+        lastClientAudioDropHealthAt === 0 ||
+        now - lastClientAudioDropHealthAt >=
+          backpressureConfig.clientAudioDropHealthThrottleMs
+      ) {
+        lastClientAudioDropHealthAt = now;
+        console.warn(
+          `[LiveBridge] Dropping downstream audio chunk due to client WS backpressure (bufferedAmount=${clientWs.bufferedAmount}, limit=${backpressureConfig.maxClientAudioBufferedBytes}, dropped=${droppedClientAudioChunks}).`
+        );
+        safeWsSend(
+          clientWs,
+          JSON.stringify({
+            type: 'health',
+            code: 'queue_busy',
+            severity: 'warn',
+            message: 'Slow connection — skipped queued audio to stay live.',
+            detail: `clientWsBufferedBytes=${clientWs.bufferedAmount} dropped=${droppedClientAudioChunks}`,
+          })
+        );
+      }
+      return;
+    }
+    safeWsSend(clientWs, JSON.stringify(payload));
+  };
+
+  const closeBridge = () => {
+    const bridge = activeBridge;
+    activeBridge = null;
+    if (!bridge) return;
+    try {
+      bridge.close();
+    } catch {
+      // Ignore bridge close errors
+    }
+  };
+
+  let missedClientPongs = 0;
+  clientWs.on('pong', () => {
+    missedClientPongs = 0;
+  });
+
+  const keepaliveInterval = setInterval(() => {
+    if (clientWs.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const idleLimitMs =
+      turnMode === 'auto'
+        ? AUTO_LIVE_IDLE_TIMEOUT_MS
+        : MANUAL_LIVE_IDLE_TIMEOUT_MS;
+    const maxAgeLimitMs =
+      turnMode === 'auto'
+        ? AUTO_LIVE_MAX_SESSION_AGE_MS
+        : MANUAL_LIVE_MAX_SESSION_AGE_MS;
+
+    if (now - lastActivityAt >= idleLimitMs) {
+      clientClosed = true;
+      clearInterval(keepaliveInterval);
+      sendJson({
+        type: 'error',
+        error:
+          turnMode === 'auto'
+            ? 'Auto Live paused after 15 minutes of silence. Tap Live to resume.'
+            : 'Live session paused after 15 minutes of inactivity.',
+        fatal: true,
+      });
+      closeBridge();
+      try {
+        clientWs.close(1000, 'Idle timeout');
+      } catch {
+        // Ignore close race
+      }
+      return;
+    }
+
+    if (now - sessionStartedAt >= maxAgeLimitMs) {
+      clientClosed = true;
+      clearInterval(keepaliveInterval);
+      sendJson({
+        type: 'error',
+        error:
+          turnMode === 'auto'
+            ? 'Auto Live session reached the 90-minute limit. Tap Live to start a fresh session.'
+            : 'Live session reached its time limit. Please tap again to continue.',
+        fatal: true,
+      });
+      closeBridge();
+      try {
+        clientWs.close(1000, 'Max session age');
+      } catch {
+        // Ignore close race
+      }
+      return;
+    }
+
+    if (missedClientPongs >= 2) {
+      clientClosed = true;
+      clearInterval(keepaliveInterval);
+      closeBridge();
+      try {
+        clientWs.terminate();
+      } catch {
+        // Ignore terminate race
+      }
+      return;
+    }
+
+    missedClientPongs += 1;
+    try {
+      clientWs.ping();
+    } catch {
+      // Next tick or close handles dead socket
+    }
+  }, CLIENT_PING_INTERVAL_MS);
+  keepaliveInterval.unref?.();
+
+  const teardownClient = () => {
+    clientClosed = true;
+    resolveSessionInit?.();
+    resolveSessionInit = null;
+    pendingGatheringSpeakerUpdates.clear();
+    pendingPreReadyDevConfigUpdate = null;
+    clearInterval(keepaliveInterval);
+    closeBridge();
+  };
+
+  clientWs.on('error', (err) => {
+    console.warn(
+      '[LiveBridge] Client WebSocket error:',
+      err instanceof Error ? err.message : err
+    );
+    teardownClient();
+  });
+
+  clientWs.on('close', teardownClient);
+
+  clientWs.on('message', (raw) => {
+    missedClientPongs = 0;
+    try {
+      const parsed: unknown = JSON.parse(wsRawDataToUtf8(raw));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      const msg = parsed as ClientLiveFrame;
+
+      if ('type' in msg && msg.type === 'sessionInit') {
+        if (!sessionInitReceived) {
+          sessionInitReceived = true;
+          const sanitized = sanitizeSessionInitFrame(msg);
+          if (sanitized.enSpeakerName) params.enSpeakerName = sanitized.enSpeakerName;
+          if (sanitized.thSpeakerName) params.thSpeakerName = sanitized.thSpeakerName;
+          if (sanitized.speakerMemory) params.speakerMemory = sanitized.speakerMemory;
+          if (sanitized.recentContext.length > 0) {
+            params.recentContext = sanitized.recentContext;
+          }
+          if (sanitized.scenePreset) params.scenePreset = sanitized.scenePreset;
+          if (sanitized.sessionGlossary !== undefined) {
+            params.sessionGlossary = sanitized.sessionGlossary;
+          }
+          if (sanitized.pausePacing) params.pausePacing = sanitized.pausePacing;
+          if (sanitized.partnerProfile) {
+            params.partnerProfile = sanitized.partnerProfile;
+          }
+          if (sanitized.devConfig && isClientDevConfigEnabled()) {
+            params.devConfig = sanitized.devConfig;
+          }
+          resolveSessionInit?.();
+          resolveSessionInit = null;
+        }
+        return;
+      }
+
+      if (
+        !protocolGuard.isSetupComplete() &&
+        'type' in msg &&
+        msg.type === 'devConfigUpdate'
+      ) {
+        if (!isClientDevConfigEnabled()) {
+          sendJson({
+            type: 'devConfigAck',
+            appliedDevConfig: {},
+            pendingRestartKeys: [],
+          });
+          return;
+        }
+        const sanitized = sanitizeDevConfigUpdateFrame(msg);
+        if (sanitized !== undefined) {
+          pendingPreReadyDevConfigUpdate = sanitized;
+        }
+        return;
+      }
+
+      if (
+        !protocolGuard.isSetupComplete() &&
+        'type' in msg &&
+        msg.type === 'gatheringSpeakerUpdate'
+      ) {
+        const sanitized = sanitizeGatheringSpeakerUpdateFrame(msg);
+        if (sanitized) {
+          const existing = pendingGatheringSpeakerUpdates.get(
+            sanitized.speakerId
+          );
+          if (existing || pendingGatheringSpeakerUpdates.size < 32) {
+            pendingGatheringSpeakerUpdates.set(sanitized.speakerId, {
+              speakerId: sanitized.speakerId,
+              ...(existing?.customName !== undefined
+                ? { customName: existing.customName }
+                : {}),
+              ...(existing?.gender !== undefined
+                ? { gender: existing.gender }
+                : {}),
+              ...(sanitized.customName !== undefined
+                ? { customName: sanitized.customName }
+                : {}),
+              ...(sanitized.gender !== undefined
+                ? { gender: sanitized.gender }
+                : {}),
+            });
+          }
+        }
+        return;
+      }
+
+      const result = protocolGuard.handleClientFrame(msg);
+      if (result.emitPong) {
+        sendJson({ type: 'pong' });
+        return;
+      }
+      if (result.emitEmptyTurnComplete) {
+        sendJson({ type: 'turnComplete', empty: true });
+        return;
+      }
+      if (result.genderUpdate) {
+        params.enSpeakerGender = result.genderUpdate.enSpeakerGender;
+        params.thSpeakerGender = result.genderUpdate.thSpeakerGender;
+        activeBridge?.onGenderUpdate(
+          result.genderUpdate.enSpeakerGender,
+          result.genderUpdate.thSpeakerGender
+        );
+        return;
+      }
+      if (typeof result.voiceOutputMuted === 'boolean') {
+        params.textOnly = result.voiceOutputMuted;
+        activeBridge?.onVoiceOutputUpdate(result.voiceOutputMuted);
+        return;
+      }
+      if (result.contextSeed) {
+        params.recentContext = result.contextSeed;
+        activeBridge?.onContextSeed(result.contextSeed);
+        return;
+      }
+      if (result.toneUpdate) {
+        params.tone = result.toneUpdate;
+        activeBridge?.onToneUpdate(result.toneUpdate);
+        return;
+      }
+      if (result.memoryUpdate) {
+        if (result.memoryUpdate.speakerMemory) {
+          params.speakerMemory = result.memoryUpdate.speakerMemory;
+        }
+        if (result.memoryUpdate.sessionGlossary !== undefined) {
+          params.sessionGlossary = result.memoryUpdate.sessionGlossary;
+        }
+        if (result.memoryUpdate.scenePreset) {
+          params.scenePreset = result.memoryUpdate.scenePreset;
+        }
+        if (result.memoryUpdate.pausePacing) {
+          params.pausePacing = result.memoryUpdate.pausePacing;
+        }
+        activeBridge?.updateMemory?.(result.memoryUpdate);
+        return;
+      }
+      if (result.ambientUpdate) {
+        if (typeof result.ambientUpdate.ambientNoisy === 'boolean') {
+          params.ambientNoisy = result.ambientUpdate.ambientNoisy;
+        }
+        activeBridge?.updateAmbient?.(result.ambientUpdate);
+        return;
+      }
+      if (result.gatheringSpeakerUpdate) {
+        markActivity();
+        activeBridge?.updateGatheringSpeaker?.(result.gatheringSpeakerUpdate);
+        return;
+      }
+      if (result.devConfigUpdate !== undefined) {
+        markActivity();
+        if (!isClientDevConfigEnabled()) {
+          sendJson({
+            type: 'devConfigAck',
+            appliedDevConfig: {},
+            pendingRestartKeys: [],
+          });
+          return;
+        }
+        params.devConfig =
+          Object.keys(result.devConfigUpdate).length > 0
+            ? result.devConfigUpdate
+            : undefined;
+        const ack = activeBridge?.updateDevConfig?.(result.devConfigUpdate) ?? {
+          appliedDevConfig: result.devConfigUpdate,
+          pendingRestartKeys: [],
+        };
+        sendJson({
+          type: 'devConfigAck',
+          appliedDevConfig: ack.appliedDevConfig,
+          pendingRestartKeys: ack.pendingRestartKeys,
+        });
+        return;
+      }
+      if (!activeBridge) return;
+      if (result.cancelPlayback) {
+        activeBridge.onCancelPlayback(result.cancelPlayback.turnId);
+        return;
+      }
+      if (result.playbackState) {
+        activeBridge.onPlaybackState(result.playbackState);
+        return;
+      }
+      if (result.partnerProfileUpdate !== undefined) {
+        params.partnerProfile = result.partnerProfileUpdate ?? undefined;
+        activeBridge.updatePartnerProfile?.(result.partnerProfileUpdate);
+        return;
+      }
+      if (result.playbackProgress) {
+        activeBridge.onPlaybackProgress?.(result.playbackProgress);
+        return;
+      }
+      for (const payload of result.inputs) {
+        if ('audio' in payload && payload.audio.data) {
+          activeBridge.sendAudioBase64(payload.audio.data);
+        } else if ('activityEnd' in payload) {
+          activeBridge.onActivityEnd();
+        } else if ('audioStreamEnd' in payload) {
+          activeBridge.onAudioStreamEnd();
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[LiveBridge] Ignored client frame error:',
+        err instanceof Error ? err.message : err
+      );
+    }
+  });
+
+  const handleBridgeClose = (code: number, reason: string) => {
+    if (closingDown) return;
+    closingDown = true;
+    if (code && code !== 1000) {
+      console.error(
+        `[SonioxBridge close]`,
+        activeLiveModel,
+        direction,
+        turnMode,
+        `code=${code}`,
+        reason
+      );
+    }
+    closeBridge();
+    if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
+      clearInterval(keepaliveInterval);
+      if (code && code !== 1000 && reason) {
+        const mapped = mapSonioxBridgeError(new Error(reason));
+        sendJson({
+          type: 'error',
+          error: mapped.message,
+          ...(mapped.fatal ? { fatal: true } : {}),
+        });
+      }
+      try {
+        clientWs.close();
+      } catch {
+        // Ignore close race
+      }
+    }
+  };
+
+  try {
+    if (
+      params.awaitInit &&
+      !sessionInitReceived &&
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN
+    ) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          resolveSessionInit = null;
+          resolve();
+        }, SESSION_INIT_WAIT_MS);
+        resolveSessionInit = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    if (clientClosed || clientWs.readyState !== WebSocket.OPEN) {
+      teardownClient();
+      return;
+    }
+
+    const keyValidation = validateEngineProviderKeys(params, keyReaders);
+    if (!keyValidation.ok) {
+      clearInterval(keepaliveInterval);
+      sendJson({
+        type: 'error',
+        error: keyValidation.errorMessage,
+        fatal: true,
+      });
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close(1008, keyValidation.closeReason);
+      }
+      return;
+    }
+
+    activeLiveModel = keyValidation.effectiveLiveModel;
+    const effectiveLiveTts = keyValidation.effectiveLiveTts;
+
+    const bridge = await connectUnified({
+      apiKey: keyValidation.sonioxKey,
+      ...(keyValidation.geminiKey
+        ? { geminiApiKey: keyValidation.geminiKey }
+        : {}),
+      params: {
+        direction: params.direction,
+        partnerLang: params.partnerLang,
+        turnMode: params.turnMode,
+        tone: params.tone,
+        textOnly: params.textOnly,
+        liveModel: activeLiveModel,
+        liveTts: effectiveLiveTts,
+        inputSampleRate: params.inputSampleRate,
+        scenePreset: params.scenePreset,
+        sessionGlossary: params.sessionGlossary,
+        pausePacing: params.pausePacing,
+        ambientNoisy: params.ambientNoisy,
+        enableSpeakerDiarization:
+          params.gatheringMode ||
+          process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION === '1',
+        gatheringMode: params.gatheringMode,
+        gatheringAutoClone: params.gatheringAutoClone,
+        enSpeakerGender: params.enSpeakerGender,
+        thSpeakerGender: params.thSpeakerGender,
+        enSpeakerName: params.enSpeakerName,
+        thSpeakerName: params.thSpeakerName,
+        recentContext: params.recentContext,
+        speakerMemory: params.speakerMemory,
+        ...(params.partnerProfile
+          ? { partnerProfile: params.partnerProfile }
+          : {}),
+        ...(params.devConfig ? { devConfig: params.devConfig } : {}),
+      },
+      canUseGeminiFallback: () =>
+        isGeminiConfigured(keyReaders.readGeminiKey()),
+      isAborted: () => clientClosed || clientWs.readyState !== WebSocket.OPEN,
+      onInputTranscript: (
+        text: string,
+        turnId: number,
+        meta?: LiveInputTranscriptMeta
+      ) => {
+        markActivity();
+        sendJson({
+          type: 'inputTranscript',
+          text,
+          turnId,
+          turn_seq: turnId,
+          ...(meta?.sourceLang ? { sourceLang: meta.sourceLang } : {}),
+          ...(meta?.targetLang ? { targetLang: meta.targetLang } : {}),
+          ...(meta?.provisional ? { provisional: true } : {}),
+          ...(typeof meta?.avgConfidence === 'number' &&
+          Number.isFinite(meta.avgConfidence)
+            ? { avgConfidence: meta.avgConfidence }
+            : {}),
+          ...(Array.isArray(meta?.uncertainSpans) &&
+          meta.uncertainSpans.length > 0
+            ? { uncertainSpans: meta.uncertainSpans }
+            : {}),
+          ...(typeof meta?.speakingRateWpm === 'number' &&
+          Number.isFinite(meta.speakingRateWpm)
+            ? { speakingRateWpm: meta.speakingRateWpm }
+            : {}),
+          ...(meta?.echoFiltered ? { echoFiltered: true } : {}),
+          ...(meta?.speakerId ? { speakerId: meta.speakerId } : {}),
+          ...(meta?.speakerLabel ? { speakerLabel: meta.speakerLabel } : {}),
+          ...(typeof meta?.speakerColorIndex === 'number' &&
+          Number.isFinite(meta.speakerColorIndex)
+            ? { speakerColorIndex: meta.speakerColorIndex }
+            : {}),
+          ...(meta?.speakerVoiceStatus
+            ? { speakerVoiceStatus: meta.speakerVoiceStatus }
+            : {}),
+        });
+      },
+      onOutputTranscript: (
+        text: string,
+        turnId: number,
+        langs?: { sourceLang: LanguageCode; targetLang: LanguageCode }
+      ) => {
+        markActivity();
+        sendJson({
+          type: 'outputTranscript',
+          text,
+          turnId,
+          turn_seq: turnId,
+          ...(langs
+            ? { sourceLang: langs.sourceLang, targetLang: langs.targetLang }
+            : {}),
+        });
+      },
+      onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) => {
+        sendJson({
+          type: 'audio',
+          audio,
+          turnId,
+          ...(targetLang ? { targetLang } : {}),
+        });
+      },
+      onTurnComplete: (
+        empty: boolean | undefined,
+        turnId: number,
+        meta?: LiveTurnCompleteMeta
+      ) => {
+        if (!empty) markActivity();
+        protocolGuard.onServerTurnEnded();
+        sendJson({
+          type: 'turnComplete',
+          ...(empty ? { empty: true } : {}),
+          turnId,
+          turn_seq: turnId,
+          ...(meta?.sourceLang ? { sourceLang: meta.sourceLang } : {}),
+          ...(meta?.targetLang ? { targetLang: meta.targetLang } : {}),
+          ...(meta?.echoFiltered ? { echoFiltered: true } : {}),
+          ...(typeof meta?.avgConfidence === 'number' &&
+          Number.isFinite(meta.avgConfidence)
+            ? { avgConfidence: meta.avgConfidence }
+            : {}),
+          ...(Array.isArray(meta?.uncertainSpans) &&
+          meta.uncertainSpans.length > 0
+            ? { uncertainSpans: meta.uncertainSpans }
+            : {}),
+          ...(typeof meta?.speakingRateWpm === 'number' &&
+          Number.isFinite(meta.speakingRateWpm)
+            ? { speakingRateWpm: meta.speakingRateWpm }
+            : {}),
+          ...(meta?.speakerId ? { speakerId: meta.speakerId } : {}),
+          ...(meta?.speakerLabel ? { speakerLabel: meta.speakerLabel } : {}),
+          ...(typeof meta?.speakerColorIndex === 'number' &&
+          Number.isFinite(meta.speakerColorIndex)
+            ? { speakerColorIndex: meta.speakerColorIndex }
+            : {}),
+          ...(meta?.speakerVoiceStatus
+            ? { speakerVoiceStatus: meta.speakerVoiceStatus }
+            : {}),
+          ...(meta?.telemetry ? { telemetry: meta.telemetry } : {}),
+        });
+      },
+      onTurnProgress: (turnId: number) => {
+        sendJson({ type: 'turnProgress', turnId });
+      },
+      onBargeIn: (event: LiveBargeInEvent) => {
+        markActivity();
+        sendJson({
+          type: 'bargeIn',
+          ...(typeof event.turnId === 'number' ? { turnId: event.turnId } : {}),
+          ...(event.sourceLang ? { sourceLang: event.sourceLang } : {}),
+          ...(event.text ? { text: event.text } : {}),
+        });
+      },
+      onHealthEvent: (event: LiveHealthEvent) => {
+        sendJson({
+          type: 'health',
+          code: event.code,
+          severity: event.severity,
+          ...(event.message ? { message: event.message } : {}),
+          ...(event.detail ? { detail: event.detail } : {}),
+        });
+      },
+      onGuardrailEvent: (event: LiveGuardrailEvent) => {
+        sendJson({
+          type: 'guardrail_event',
+          reason: event.reason,
+          action: event.action,
+          ...(typeof event.turnId === 'number' ? { turnId: event.turnId } : {}),
+          ...(event.targetLang ? { targetLang: event.targetLang } : {}),
+          ...(event.detail ? { detail: event.detail } : {}),
+          atMs: event.atMs ?? Date.now(),
+        });
+      },
+      onTurnTelemetry: (telemetry: LiveTurnTelemetry) => {
+        sendJson({
+          type: 'devTelemetry',
+          telemetry,
+        });
+      },
+      onGatheringSpeaker: (speaker: GatheringSpeakerProfile) => {
+        markActivity();
+        sendJson({
+          type: 'gatheringSpeaker',
+          speaker,
+        });
+      },
+      onRuntimeError: (message: string) => {
+        console.error(
+          `[SonioxBridge error]`,
+          activeLiveModel,
+          direction,
+          message
+        );
+        const mapped = mapSonioxBridgeError(new Error(message));
+        const isMappedRuntimeError =
+          mapped.fatal ||
+          /429|rate limit|rate_limit_error|quota|\b529\b|overloaded|overloaded_error|busy|timeout|timed out/i.test(
+            message
+          );
+        sendJson({
+          type: 'error',
+          error: isMappedRuntimeError
+            ? mapped.message
+            : 'Live voice stream interrupted. Please try again.',
+          ...(mapped.fatal ? { fatal: true } : {}),
+        });
+      },
+      onRuntimeClose: handleBridgeClose,
+    });
+
+    if (clientClosed || clientWs.readyState !== WebSocket.OPEN) {
+      bridge.close();
+      return;
+    }
+
+    activeBridge = bridge;
+    protocolGuard.markSetupComplete();
+    if (!readySent && clientWs.readyState === WebSocket.OPEN) {
+      readySent = true;
+      const sttRegion = bridge.getSttRegion?.() ?? null;
+      const appliedDevConfig = isClientDevConfigEnabled()
+        ? bridge.getAppliedDevConfig?.() ?? params.devConfig
+        : undefined;
+      const engineSubMode =
+        activeLiveModel === 'soniox_gemini_polish'
+          ? 'register_polished'
+          : activeLiveModel === 'soniox_sts_v6'
+          ? 'fast_direct'
+          : activeLiveModel === 'gemini_live_translate'
+          ? 'expressive_s2s'
+          : activeLiveModel === 'apple_offline'
+          ? 'apple_offline'
+          : 'legacy';
+      sendJson({
+        type: 'ready',
+        direction,
+        turnMode,
+        tone,
+        model: bridge.model,
+        engine: activeLiveModel,
+        engineSubMode,
+        liveModel: activeLiveModel,
+        liveTts: effectiveLiveTts,
+        proModel: activeLiveModel,
+        proTts: effectiveLiveTts,
+        ...(sttRegion ? { sttRegion } : {}),
+        ...(appliedDevConfig && Object.keys(appliedDevConfig).length > 0
+          ? { appliedDevConfig }
+          : {}),
+      });
+    }
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingPreReadyDevConfigUpdate !== null
+    ) {
+      const queuedDevConfig = pendingPreReadyDevConfigUpdate;
+      pendingPreReadyDevConfigUpdate = null;
+      if (!isClientDevConfigEnabled()) {
+        sendJson({
+          type: 'devConfigAck',
+          appliedDevConfig: {},
+          pendingRestartKeys: [],
+        });
+      } else {
+        params.devConfig =
+          Object.keys(queuedDevConfig).length > 0 ? queuedDevConfig : undefined;
+        const ack = activeBridge?.updateDevConfig?.(queuedDevConfig) ?? {
+          appliedDevConfig: queuedDevConfig,
+          pendingRestartKeys: [],
+        };
+        sendJson({
+          type: 'devConfigAck',
+          appliedDevConfig: ack.appliedDevConfig,
+          pendingRestartKeys: ack.pendingRestartKeys,
+        });
+      }
+    }
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingGatheringSpeakerUpdates.size > 0
+    ) {
+      const queuedUpdates = Array.from(pendingGatheringSpeakerUpdates.values());
+      pendingGatheringSpeakerUpdates.clear();
+      for (const update of queuedUpdates) {
+        activeBridge?.updateGatheringSpeaker?.(update);
+      }
+    }
+  } catch (err) {
+    clearInterval(keepaliveInterval);
+    closeBridge();
+    console.error(
+      '[LiveBridge] Session setup failed:',
+      activeLiveModel,
+      direction,
+      err instanceof Error ? err.message : err
+    );
+    const mapped = mapSonioxBridgeError(err);
+    sendJson({
+      type: 'error',
+      error: mapped.message,
+      ...(mapped.fatal ? { fatal: true } : {}),
+    });
+    if (clientWs.readyState === WebSocket.OPEN) {
+      try {
+        clientWs.close();
+      } catch {
+        // Ignore close race
+      }
+    }
+  }
+}

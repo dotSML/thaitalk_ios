@@ -1,0 +1,512 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDeviceKey(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalDeviceKey(id) {
+      return id is string && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]*$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidMemberSlot(slot) {
+      return slot is string && (slot == 'creator' || slot == 'partner');
+    }
+
+    function isValidLang(lang) {
+      return lang is string && (lang == 'en' || lang == 'et' || lang == 'th');
+    }
+
+    function isValidPartnerLang(lang) {
+      return lang is string && (lang == 'en' || lang == 'et');
+    }
+
+    function isValidTone(tone) {
+      return tone is string && (tone == 'couple' || tone == 'casual' || tone == 'polite');
+    }
+
+    function isValidGender(gender) {
+      return gender is string && (gender == 'male' || gender == 'female' || gender == 'neutral');
+    }
+
+    function isValidMemberStatus(status) {
+      return status is string && (status == 'online' || status == 'speaking' || status == 'translating' || status == 'offline');
+    }
+
+    function isValidAllowedUids(uids, creatorUid, partnerUid) {
+      return uids is list &&
+        uids.size() >= 1 &&
+        uids.size() <= 2 &&
+        isValidId(uids[0]) &&
+        uids[0] == creatorUid &&
+        (
+          (
+            (partnerUid == '' || partnerUid == creatorUid) &&
+            uids.size() == 1
+          ) ||
+          (
+            partnerUid != '' &&
+            partnerUid != creatorUid &&
+            uids.size() == 2 &&
+            isValidId(uids[1]) &&
+            uids[1] == partnerUid
+          )
+        );
+    }
+
+    function isRoomMemberData(roomData) {
+      return roomData.creatorUid == request.auth.uid ||
+        (roomData.partnerUid is string && roomData.partnerUid.size() > 0 && roomData.partnerUid == request.auth.uid);
+    }
+
+    function isSlotOwner(roomData, slot) {
+      return (slot == 'creator' && roomData.creatorUid == request.auth.uid) ||
+        (slot == 'partner' && roomData.partnerUid is string && roomData.partnerUid.size() > 0 && roomData.partnerUid == request.auth.uid);
+    }
+
+    function getParentRoom(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    // Entity validation blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'uiLocale', 'preferredLang', 'gender', 'lastRoomId', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'uiLocale', 'preferredLang', 'gender', 'lastRoomId', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        isValidLang(data.uiLocale) &&
+        isValidLang(data.preferredLang) &&
+        isValidGender(data.gender) &&
+        data.lastRoomId is string && data.lastRoomId.size() <= 16 && data.lastRoomId.matches('^([A-Z0-9]{6})?$') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoom(data, roomId) {
+      return data.keys().hasAll([
+          'roomCode',
+          'name',
+          'creatorUid',
+          'partnerUid',
+          'memberCount',
+          'tone',
+          'partnerLanguage',
+          'lastMessagePreview',
+          'lastMessageSenderUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'roomCode',
+          'name',
+          'creatorUid',
+          'partnerUid',
+          'creatorDeviceId',
+          'partnerDeviceId',
+          'memberCount',
+          'tone',
+          'partnerLanguage',
+          'lastMessagePreview',
+          'lastMessageSenderUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidRoomCode(data.roomCode) &&
+        data.roomCode == roomId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        isValidId(data.creatorUid) &&
+        data.partnerUid is string && data.partnerUid.size() <= 128 && data.partnerUid.matches('^[a-zA-Z0-9_\\-]*$') &&
+        (!('creatorDeviceId' in data) || isValidDeviceKey(data.creatorDeviceId)) &&
+        (!('partnerDeviceId' in data) || isValidOptionalDeviceKey(data.partnerDeviceId)) &&
+        data.memberCount is int && (data.memberCount == 1 || data.memberCount == 2) &&
+        isValidTone(data.tone) &&
+        isValidPartnerLang(data.partnerLanguage) &&
+        data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240 &&
+        data.lastMessageSenderUid is string && data.lastMessageSenderUid.size() <= 128 && data.lastMessageSenderUid.matches('^[a-zA-Z0-9_\\-]*$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMember(data, memberId) {
+      return data.keys().hasAll([
+          'slot',
+          'uid',
+          'deviceId',
+          'displayName',
+          'lang',
+          'uiLocale',
+          'gender',
+          'status',
+          'voiceAutoPlay',
+          'pushEnabled',
+          'pushEndpoint',
+          'pushP256dh',
+          'pushAuth',
+          'lastSeenAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'slot',
+          'uid',
+          'deviceId',
+          'displayName',
+          'lang',
+          'uiLocale',
+          'gender',
+          'status',
+          'voiceAutoPlay',
+          'pushEnabled',
+          'pushEndpoint',
+          'pushP256dh',
+          'pushAuth',
+          'lastSeenAt',
+          'updatedAt'
+        ]) &&
+        isValidMemberSlot(data.slot) &&
+        data.slot == memberId &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        isValidDeviceKey(data.deviceId) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        isValidLang(data.lang) &&
+        isValidLang(data.uiLocale) &&
+        isValidGender(data.gender) &&
+        isValidMemberStatus(data.status) &&
+        data.voiceAutoPlay is bool &&
+        data.pushEnabled is bool &&
+        data.pushEndpoint is string && data.pushEndpoint.size() <= 1000 &&
+        data.pushP256dh is string && data.pushP256dh.size() <= 256 &&
+        data.pushAuth is string && data.pushAuth.size() <= 128 &&
+        data.lastSeenAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll([
+          'senderUid',
+          'senderSlot',
+          'senderName',
+          'roomCreatorUid',
+          'roomPartnerUid',
+          'allowedUids',
+          'sourceLang',
+          'targetLang',
+          'originalText',
+          'translatedText',
+          'phonetic',
+          'nuanceNote',
+          'tone',
+          'inputMode',
+          'clientCreatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'senderUid',
+          'senderSlot',
+          'senderName',
+          'roomCreatorUid',
+          'roomPartnerUid',
+          'allowedUids',
+          'sourceLang',
+          'targetLang',
+          'originalText',
+          'translatedText',
+          'phonetic',
+          'nuanceNote',
+          'tone',
+          'inputMode',
+          'clientCreatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.senderUid) &&
+        isValidMemberSlot(data.senderSlot) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+        isValidId(data.roomCreatorUid) &&
+        data.roomPartnerUid is string && data.roomPartnerUid.size() <= 128 && data.roomPartnerUid.matches('^[a-zA-Z0-9_\\-]*$') &&
+        isValidAllowedUids(data.allowedUids, data.roomCreatorUid, data.roomPartnerUid) &&
+        isValidLang(data.sourceLang) &&
+        isValidLang(data.targetLang) &&
+        data.originalText is string && data.originalText.size() >= 1 && data.originalText.size() <= 2000 &&
+        data.translatedText is string && data.translatedText.size() >= 1 && data.translatedText.size() <= 2000 &&
+        data.phonetic is string && data.phonetic.size() <= 1000 &&
+        data.nuanceNote is string && data.nuanceNote.size() <= 600 &&
+        isValidTone(data.tone) &&
+        data.inputMode is string && (data.inputMode == 'voice' || data.inputMode == 'text') &&
+        data.clientCreatedAtMs is int && data.clientCreatedAtMs > 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // 1. Private User Profile (strict owner-only, no list)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'uiLocale',
+          'preferredLang',
+          'gender',
+          'lastRoomId',
+          'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 2. Permanent 2-Device Walkie-Talkie Rooms
+    match /rooms/{roomId} {
+      allow get: if isVerifiedUser() &&
+        isValidRoomCode(roomId) &&
+        (
+          resource == null ||
+          isRoomMemberData(existing()) ||
+          existing().partnerUid == ''
+        );
+
+      allow list: if isVerifiedUser() &&
+        (
+          resource.data.creatorUid == request.auth.uid ||
+          resource.data.partnerUid == request.auth.uid
+        );
+
+      allow create: if isVerifiedUser() &&
+        isValidRoomCode(roomId) &&
+        isValidRoom(incoming(), roomId) &&
+        incoming().creatorUid == request.auth.uid &&
+        incoming().partnerUid == '' &&
+        incoming().memberCount == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidRoomCode(roomId) &&
+        isValidRoom(incoming(), roomId) &&
+        incoming().roomCode == existing().roomCode &&
+        incoming().creatorUid == existing().creatorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Second phone claims the open partner slot (different Google account OR second device on same account)
+          (
+            existing().partnerUid == '' &&
+            incoming().partnerUid == request.auth.uid &&
+            incoming().memberCount == 2 &&
+            (
+              request.auth.uid != existing().creatorUid ||
+              (
+                'partnerDeviceId' in incoming() &&
+                incoming().partnerDeviceId != '' &&
+                (!('creatorDeviceId' in existing()) || incoming().partnerDeviceId != existing().creatorDeviceId)
+              )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'partnerUid',
+              'partnerDeviceId',
+              'memberCount',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 2: Active room member updates shared room settings, own device registration, or latest message preview
+          (
+            isRoomMemberData(existing()) &&
+            incoming().partnerUid == existing().partnerUid &&
+            incoming().memberCount == existing().memberCount &&
+            (
+              !incoming().diff(existing()).affectedKeys().hasAny(['creatorDeviceId']) ||
+              existing().creatorUid == request.auth.uid
+            ) &&
+            (
+              !incoming().diff(existing()).affectedKeys().hasAny(['partnerDeviceId']) ||
+              existing().partnerUid == request.auth.uid
+            ) &&
+            (
+              !incoming().diff(existing()).affectedKeys().hasAny(['lastMessageSenderUid']) ||
+              incoming().lastMessageSenderUid == '' ||
+              incoming().lastMessageSenderUid == request.auth.uid
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'tone',
+              'partnerLanguage',
+              'creatorDeviceId',
+              'partnerDeviceId',
+              'lastMessagePreview',
+              'lastMessageSenderUid',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidRoomCode(roomId) &&
+        existing().creatorUid == request.auth.uid;
+
+      // 3. Deterministic 'creator' & 'partner' Device Presence, Locale & Web Push Subscription
+      match /members/{memberId} {
+        allow get: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidMemberSlot(memberId) &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isRoomMemberData(getParentRoom(roomId).data);
+
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidMemberSlot(memberId) &&
+          isValidRoomMember(incoming(), memberId) &&
+          incoming().lastSeenAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isSlotOwner(getParentRoom(roomId).data, memberId);
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidMemberSlot(memberId) &&
+          isValidRoomMember(incoming(), memberId) &&
+          incoming().slot == existing().slot &&
+          incoming().uid == existing().uid &&
+          incoming().lastSeenAt == request.time &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'deviceId',
+            'displayName',
+            'lang',
+            'uiLocale',
+            'gender',
+            'status',
+            'voiceAutoPlay',
+            'pushEnabled',
+            'pushEndpoint',
+            'pushP256dh',
+            'pushAuth',
+            'lastSeenAt',
+            'updatedAt'
+          ]) &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isSlotOwner(getParentRoom(roomId).data, memberId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidMemberSlot(memberId) &&
+          existing().uid == request.auth.uid;
+      }
+
+      // 4. Real-Time Translated Walkie-Talkie Messages
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidId(messageId) &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isRoomMemberData(getParentRoom(roomId).data);
+
+        allow list: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          request.auth.uid in resource.data.allowedUids;
+
+        allow create: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isSlotOwner(getParentRoom(roomId).data, incoming().senderSlot) &&
+          incoming().roomCreatorUid == getParentRoom(roomId).data.creatorUid &&
+          incoming().roomPartnerUid == getParentRoom(roomId).data.partnerUid;
+
+        allow update: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().senderUid == existing().senderUid &&
+          incoming().senderSlot == existing().senderSlot &&
+          incoming().roomCreatorUid == existing().roomCreatorUid &&
+          incoming().sourceLang == existing().sourceLang &&
+          incoming().targetLang == existing().targetLang &&
+          incoming().inputMode == existing().inputMode &&
+          incoming().clientCreatedAtMs == existing().clientCreatedAtMs &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isRoomMemberData(getParentRoom(roomId).data) &&
+          (
+            // Action 1: Message author corrects transcript/translation
+            (
+              existing().senderUid == request.auth.uid &&
+              incoming().roomPartnerUid == existing().roomPartnerUid &&
+              incoming().allowedUids == existing().allowedUids &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'originalText',
+                'translatedText',
+                'phonetic',
+                'nuanceNote',
+                'updatedAt'
+              ])
+            ) ||
+            // Action 2: Room creator shares pre-join messages with newly joined partner
+            (
+              existing().roomCreatorUid == request.auth.uid &&
+              existing().roomPartnerUid == '' &&
+              incoming().roomPartnerUid != '' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'roomPartnerUid',
+                'allowedUids',
+                'updatedAt'
+              ]) &&
+              incoming().roomPartnerUid == getParentRoom(roomId).data.partnerUid
+            )
+          );
+
+        allow delete: if isVerifiedUser() &&
+          isValidRoomCode(roomId) &&
+          isValidId(messageId) &&
+          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+          isRoomMemberData(getParentRoom(roomId).data);
+      }
+    }
+  }
+}

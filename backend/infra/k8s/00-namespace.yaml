@@ -1,0 +1,6 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: khuu
+  labels:
+    app.kubernetes.io/part-of: khuu

@@ -1,0 +1,516 @@
+import type {
+  AnthropicThinkingMode,
+  LiveLlmModelId,
+  LiveModelId,
+  LiveModelProvider,
+  LivePipelineKind,
+  LivePresetId,
+  LiveThinkingLevel,
+  LiveTtsBackend,
+} from '../types/translator.ts';
+
+export type {
+  AnthropicThinkingMode,
+  LiveLlmModelId,
+  LiveModelId,
+  LiveModelProvider,
+  LivePipelineKind,
+  LivePresetId,
+  LiveThinkingLevel,
+  LiveTtsBackend,
+};
+
+export interface LiveModelSpec {
+  id: LiveModelId;
+  apiModelId: string;
+  provider: LiveModelProvider;
+  providerLabel: string;
+  shortLabel: string;
+  fullLabel: string;
+  tier: 'fastest' | 'fast' | 'balanced' | 'quality';
+  pipeline: LivePipelineKind;
+  supportsTtsSelection: boolean;
+  supportsGathering: boolean;
+  supportsToneAndMemory: boolean;
+  requiredProviders: readonly LiveModelProvider[];
+  geminiThinkingLevel?: LiveThinkingLevel;
+  anthropicThinkingMode?: AnthropicThinkingMode;
+  maxOutputTokens?: number;
+  openTimeoutMs: number;
+  firstChunkTimeoutMs: number;
+  chunkStallTimeoutMs: number;
+  fallbackModelId: string | null;
+  fallbackProvider: LiveModelProvider | null;
+  fallbackThinkingLevel?: LiveThinkingLevel;
+  fallbackOpenTimeoutMs?: number;
+  fallbackFirstChunkTimeoutMs?: number;
+}
+
+export interface LiveLlmModelSpec extends LiveModelSpec {
+  id: LiveLlmModelId;
+  provider: 'gemini' | 'anthropic';
+  pipeline: 'llm-tts';
+  supportsTtsSelection: true;
+  supportsGathering: true;
+  supportsToneAndMemory: true;
+}
+
+export const DEFAULT_LIVE_MODEL: LiveModelId = 'soniox_gemini_polish';
+
+const SONIOX_STS_V6_SPEC: LiveModelSpec = Object.freeze({
+  id: 'soniox_sts_v6',
+  apiModelId: 'stt-rt-v6',
+  provider: 'soniox',
+  providerLabel: 'Soniox',
+  shortLabel: 'STS v6',
+  fullLabel: 'Soniox STS v6',
+  tier: 'fastest',
+  pipeline: 'soniox-direct',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: false,
+  requiredProviders: Object.freeze(['soniox'] as const),
+  openTimeoutMs: 6500,
+  firstChunkTimeoutMs: 6500,
+  chunkStallTimeoutMs: 5000,
+  fallbackModelId: null,
+  fallbackProvider: null,
+});
+
+const SONIOX_GEMINI_POLISH_SPEC: LiveModelSpec = Object.freeze({
+  id: 'soniox_gemini_polish',
+  apiModelId: 'stt-rt-v6+gemini-3.5-flash-lite',
+  provider: 'soniox',
+  providerLabel: 'Soniox + Gemini',
+  shortLabel: 'Polish',
+  fullLabel: 'Soniox + Gemini Register Polish',
+  tier: 'balanced',
+  pipeline: 'soniox-gemini-polish',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox'] as const),
+  geminiThinkingLevel: 'minimal',
+  openTimeoutMs: 6500,
+  firstChunkTimeoutMs: 6500,
+  chunkStallTimeoutMs: 5000,
+  fallbackModelId: null,
+  fallbackProvider: null,
+});
+
+const GEMINI_LIVE_TRANSLATE_SPEC: LiveModelSpec = Object.freeze({
+  id: 'gemini_live_translate',
+  apiModelId: 'gemini-3.5-live-translate-preview',
+  provider: 'gemini',
+  providerLabel: 'Gemini 3.5',
+  shortLabel: 'Live Translate',
+  fullLabel: 'Gemini Live Translate',
+  tier: 'balanced',
+  pipeline: 'gemini-live-translate',
+  supportsTtsSelection: false,
+  supportsGathering: false,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['gemini'] as const),
+  openTimeoutMs: 10000,
+  firstChunkTimeoutMs: 12000,
+  chunkStallTimeoutMs: 10000,
+  fallbackModelId: null,
+  fallbackProvider: null,
+});
+
+const APPLE_OFFLINE_SPEC: LiveModelSpec = Object.freeze({
+  id: 'apple_offline',
+  apiModelId: 'apple-translation-session',
+  provider: 'apple',
+  providerLabel: 'Apple On-Device',
+  shortLabel: 'Offline',
+  fullLabel: 'Apple On-Device Offline',
+  tier: 'fastest',
+  pipeline: 'apple-offline',
+  supportsTtsSelection: false,
+  supportsGathering: false,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze([] as const),
+  openTimeoutMs: 1000,
+  firstChunkTimeoutMs: 1000,
+  chunkStallTimeoutMs: 1000,
+  fallbackModelId: null,
+  fallbackProvider: null,
+});
+
+const SONIOX_DIRECT_SPEC: LiveModelSpec = Object.freeze({
+  id: 'soniox-direct',
+  apiModelId: 'stt-rt-v6',
+  provider: 'soniox',
+  providerLabel: 'Soniox',
+  shortLabel: 'Direct',
+  fullLabel: 'Soniox Direct',
+  tier: 'fastest',
+  pipeline: 'soniox-direct',
+  supportsTtsSelection: true,
+  supportsGathering: false,
+  supportsToneAndMemory: false,
+  requiredProviders: Object.freeze(['soniox'] as const),
+  openTimeoutMs: 6500,
+  firstChunkTimeoutMs: 6500,
+  chunkStallTimeoutMs: 5000,
+  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackProvider: 'gemini',
+  fallbackThinkingLevel: 'minimal',
+  fallbackOpenTimeoutMs: 8500,
+  fallbackFirstChunkTimeoutMs: 9000,
+});
+
+const GEMINI_4_LIVE_SPEC: LiveModelSpec = Object.freeze({
+  id: 'gemini-4-live',
+  apiModelId: 'gemini-4-live',
+  provider: 'gemini',
+  providerLabel: 'Gemini 4',
+  shortLabel: 'Live',
+  fullLabel: 'Gemini 4 Live',
+  tier: 'balanced',
+  pipeline: 'gemini-live-native',
+  supportsTtsSelection: false,
+  supportsGathering: false,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  openTimeoutMs: 9500,
+  firstChunkTimeoutMs: 10000,
+  chunkStallTimeoutMs: 7500,
+  fallbackModelId: 'gemini-3.8-live',
+  fallbackProvider: 'gemini',
+  fallbackOpenTimeoutMs: 9500,
+  fallbackFirstChunkTimeoutMs: 10000,
+});
+
+const GEMINI_4_HYDROGEN_SPEC: LiveLlmModelSpec = Object.freeze({
+  id: 'gemini-4-hydrogen',
+  apiModelId: 'gemini-4-hydrogen',
+  provider: 'gemini',
+  providerLabel: 'Gemini 4',
+  shortLabel: 'Hydrogen',
+  fullLabel: 'Gemini 4 Hydrogen',
+  tier: 'balanced',
+  pipeline: 'llm-tts',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  geminiThinkingLevel: 'low',
+  openTimeoutMs: 9500,
+  firstChunkTimeoutMs: 10000,
+  chunkStallTimeoutMs: 7500,
+  fallbackModelId: 'gemini-3.5-flash-lite',
+  fallbackProvider: 'gemini',
+  fallbackThinkingLevel: 'minimal',
+  fallbackOpenTimeoutMs: 8500,
+  fallbackFirstChunkTimeoutMs: 9000,
+});
+
+const GEMINI_4_NEON_SPEC: LiveLlmModelSpec = Object.freeze({
+  id: 'gemini-4-neon',
+  apiModelId: 'gemini-4-neon',
+  provider: 'gemini',
+  providerLabel: 'Gemini 4',
+  shortLabel: 'Neon',
+  fullLabel: 'Gemini 4 Neon',
+  tier: 'quality',
+  pipeline: 'llm-tts',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  geminiThinkingLevel: 'low',
+  openTimeoutMs: 11500,
+  firstChunkTimeoutMs: 13500,
+  chunkStallTimeoutMs: 8000,
+  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackProvider: 'gemini',
+  fallbackThinkingLevel: 'low',
+  fallbackOpenTimeoutMs: 9500,
+  fallbackFirstChunkTimeoutMs: 10000,
+});
+
+const CLAUDE_HAIKU_5_5_SPEC: LiveLlmModelSpec = Object.freeze({
+  id: 'claude-haiku-5-5',
+  apiModelId: 'claude-haiku-5-5',
+  provider: 'anthropic',
+  providerLabel: 'Claude',
+  shortLabel: 'Haiku 5.5',
+  fullLabel: 'Claude Haiku 5.5',
+  tier: 'fast',
+  pipeline: 'llm-tts',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox', 'anthropic'] as const),
+  anthropicThinkingMode: 'disabled',
+  maxOutputTokens: 1024,
+  openTimeoutMs: 9500,
+  firstChunkTimeoutMs: 10000,
+  chunkStallTimeoutMs: 7500,
+  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackProvider: 'gemini',
+  fallbackThinkingLevel: 'low',
+  fallbackOpenTimeoutMs: 9500,
+  fallbackFirstChunkTimeoutMs: 10000,
+});
+
+export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
+  SONIOX_STS_V6_SPEC,
+  SONIOX_GEMINI_POLISH_SPEC,
+  GEMINI_LIVE_TRANSLATE_SPEC,
+  APPLE_OFFLINE_SPEC,
+  SONIOX_DIRECT_SPEC,
+  GEMINI_4_LIVE_SPEC,
+  GEMINI_4_HYDROGEN_SPEC,
+  GEMINI_4_NEON_SPEC,
+  CLAUDE_HAIKU_5_5_SPEC,
+]);
+
+export const LIVE_LLM_MODELS: readonly LiveLlmModelSpec[] = Object.freeze([
+  GEMINI_4_HYDROGEN_SPEC,
+  GEMINI_4_NEON_SPEC,
+  CLAUDE_HAIKU_5_5_SPEC,
+]);
+
+export const LIVE_MODEL_MAP: ReadonlyMap<LiveModelId, LiveModelSpec> = new Map(
+  LIVE_MODELS.map((spec) => [spec.id, spec])
+);
+
+const LIVE_MODEL_ID_SET: ReadonlySet<string> = new Set(
+  LIVE_MODELS.map((spec) => spec.id)
+);
+
+const LIVE_LLM_MODEL_ID_SET: ReadonlySet<string> = new Set(
+  LIVE_LLM_MODELS.map((spec) => spec.id)
+);
+
+const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
+  ['default', 'soniox_gemini_polish'],
+  ['polish', 'soniox_gemini_polish'],
+  ['soniox-gemini-polish', 'soniox_gemini_polish'],
+  ['soniox_sts_v6', 'soniox_sts_v6'],
+  ['soniox-sts-v6', 'soniox_sts_v6'],
+  ['fast', 'soniox_sts_v6'],
+  ['soniox', 'soniox_sts_v6'],
+  ['soniox-fast', 'soniox_sts_v6'],
+  ['regular', 'gemini_live_translate'],
+  ['gemini-live-translate', 'gemini_live_translate'],
+  ['gemini-live', 'gemini_live_translate'],
+  ['gemini-live-native', 'gemini-4-live'],
+  ['apple_offline', 'apple_offline'],
+  ['apple-offline', 'apple_offline'],
+  ['offline', 'apple_offline'],
+  ['soniox-direct', 'soniox-direct'],
+  ['hydrogen', 'gemini-4-hydrogen'],
+  ['neon', 'gemini-4-neon'],
+  ['haiku', 'claude-haiku-5-5'],
+  ['claude', 'claude-haiku-5-5'],
+]);
+
+export function isLiveModelId(value: unknown): value is LiveModelId {
+  return typeof value === 'string' && LIVE_MODEL_ID_SET.has(value);
+}
+
+export function isLiveLlmModelId(value: unknown): value is LiveLlmModelId {
+  return typeof value === 'string' && LIVE_LLM_MODEL_ID_SET.has(value);
+}
+
+export function parseLiveModel(value: unknown): LiveModelId {
+  if (typeof value !== 'string') return DEFAULT_LIVE_MODEL;
+  const normalized = value.trim().toLowerCase();
+  if (isLiveModelId(normalized)) return normalized;
+  return LIVE_MODEL_ALIASES.get(normalized) ?? DEFAULT_LIVE_MODEL;
+}
+
+export function getLiveModelSpec(id: LiveModelId): LiveModelSpec {
+  return LIVE_MODEL_MAP.get(id) ?? SONIOX_GEMINI_POLISH_SPEC;
+}
+
+export interface LiveLoadShedConfig {
+  modelId: string;
+  provider: LiveModelProvider;
+  thinkingLevel?: LiveThinkingLevel;
+  anthropicThinkingMode?: AnthropicThinkingMode;
+  isShed: boolean;
+}
+
+/**
+ * Resolves the lower-latency MT model/thinking configuration used for `median RTF <= 1`
+ * load shedding when a live lane builds queue backlog or exceeds real-time latency:
+ * - `gemini-4-neon` -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
+ * - `gemini-4-hydrogen` (`low`) -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
+ * - `claude-haiku-5-5` -> stays on `claude-haiku-5-5` (already fast / thinking disabled)
+ * - Non-LLM models -> pass through unchanged with `isShed: false`
+ */
+export function resolveLoadShedLiveConfig(
+  spec: LiveModelSpec
+): LiveLoadShedConfig {
+  if (spec.id === 'soniox_gemini_polish') {
+    return {
+      modelId: 'soniox_gemini_polish',
+      provider: 'soniox',
+      thinkingLevel: 'minimal',
+      isShed: true,
+    };
+  }
+  if (spec.id === 'gemini-4-neon') {
+    return {
+      modelId: 'gemini-4-hydrogen',
+      provider: 'gemini',
+      thinkingLevel: 'minimal',
+      isShed: true,
+    };
+  }
+  if (spec.id === 'gemini-4-hydrogen') {
+    return {
+      modelId: 'gemini-4-hydrogen',
+      provider: 'gemini',
+      thinkingLevel: 'minimal',
+      isShed: true,
+    };
+  }
+  return {
+    modelId: spec.apiModelId,
+    provider: spec.provider,
+    ...(spec.geminiThinkingLevel ? { thinkingLevel: 'minimal' as const } : {}),
+    ...(spec.anthropicThinkingMode
+      ? { anthropicThinkingMode: 'disabled' as const }
+      : {}),
+    isShed: false,
+  };
+}
+
+export interface LiveTtsSpec {
+  id: LiveTtsBackend;
+  provider: 'gemini' | 'soniox';
+  label: string;
+  shortLabel: string;
+}
+
+export const DEFAULT_LIVE_TTS: LiveTtsBackend = 'soniox-tts-rt-v2';
+
+const GEMINI_3_8_TTS_SPEC: LiveTtsSpec = Object.freeze({
+  id: 'gemini-3.8-tts',
+  provider: 'gemini',
+  label: 'Gemini 3.8',
+  shortLabel: 'Gemini 3.8',
+});
+
+const SONIOX_TTS_RT_V2_SPEC: LiveTtsSpec = Object.freeze({
+  id: 'soniox-tts-rt-v2',
+  provider: 'soniox',
+  label: 'Soniox',
+  shortLabel: 'Soniox',
+});
+
+export const LIVE_TTS_OPTIONS: readonly LiveTtsSpec[] = Object.freeze([
+  GEMINI_3_8_TTS_SPEC,
+  SONIOX_TTS_RT_V2_SPEC,
+]);
+
+export const LIVE_TTS_MAP: ReadonlyMap<LiveTtsBackend, LiveTtsSpec> = new Map(
+  LIVE_TTS_OPTIONS.map((spec) => [spec.id, spec])
+);
+
+const LIVE_TTS_ID_SET: ReadonlySet<string> = new Set(
+  LIVE_TTS_OPTIONS.map((spec) => spec.id)
+);
+
+const LIVE_TTS_ALIASES: ReadonlyMap<string, LiveTtsBackend> = new Map([
+  ['gemini', 'gemini-3.8-tts'],
+  ['gemini-3.8', 'gemini-3.8-tts'],
+  ['gemini3.8', 'gemini-3.8-tts'],
+  ['soniox', 'soniox-tts-rt-v2'],
+  ['soniox-tts', 'soniox-tts-rt-v2'],
+]);
+
+export function isLiveTtsBackend(value: unknown): value is LiveTtsBackend {
+  return typeof value === 'string' && LIVE_TTS_ID_SET.has(value);
+}
+
+export function parseLiveTts(value: unknown): LiveTtsBackend {
+  if (typeof value !== 'string') return DEFAULT_LIVE_TTS;
+  const normalized = value.trim().toLowerCase();
+  if (isLiveTtsBackend(normalized)) return normalized;
+  return LIVE_TTS_ALIASES.get(normalized) ?? DEFAULT_LIVE_TTS;
+}
+
+export function getLiveTtsSpec(id: LiveTtsBackend): LiveTtsSpec {
+  return LIVE_TTS_MAP.get(id) ?? SONIOX_TTS_RT_V2_SPEC;
+}
+
+export interface LivePresetSpec {
+  id: LivePresetId;
+  liveModel: LiveModelId;
+  liveTts?: LiveTtsBackend;
+}
+
+const FAST_LIVE_PRESET_SPEC: LivePresetSpec = Object.freeze({
+  id: 'fast',
+  liveModel: 'soniox_sts_v6',
+  liveTts: 'soniox-tts-rt-v2',
+});
+
+const REGULAR_LIVE_PRESET_SPEC: LivePresetSpec = Object.freeze({
+  id: 'regular',
+  liveModel: 'gemini_live_translate',
+});
+
+const PRO_LIVE_PRESET_SPEC: LivePresetSpec = Object.freeze({
+  id: 'pro',
+  liveModel: 'soniox_gemini_polish',
+  liveTts: 'soniox-tts-rt-v2',
+});
+
+export const LIVE_PRESETS: readonly LivePresetSpec[] = Object.freeze([
+  FAST_LIVE_PRESET_SPEC,
+  REGULAR_LIVE_PRESET_SPEC,
+  PRO_LIVE_PRESET_SPEC,
+]);
+
+export const LIVE_PRESET_MAP: ReadonlyMap<LivePresetId, LivePresetSpec> =
+  new Map(LIVE_PRESETS.map((spec) => [spec.id, spec]));
+
+export function getLivePresetSpec(id: LivePresetId): LivePresetSpec {
+  return LIVE_PRESET_MAP.get(id) ?? PRO_LIVE_PRESET_SPEC;
+}
+
+export function detectMatchingLivePreset(
+  liveModel: LiveModelId,
+  liveTts: LiveTtsBackend
+): LivePresetId | null {
+  for (const preset of LIVE_PRESETS) {
+    if (preset.liveModel !== liveModel) continue;
+    if (preset.liveTts === undefined || preset.liveTts === liveTts) {
+      return preset.id;
+    }
+  }
+  return null;
+}
+
+export function buildLiveSessionModelName(
+  modelId: LiveModelId,
+  textOnly: boolean,
+  ttsBackend: LiveTtsBackend = DEFAULT_LIVE_TTS
+): string {
+  const spec = getLiveModelSpec(modelId);
+  if (spec.id === 'gemini-4-live') {
+    return textOnly
+      ? 'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+      : 'soniox-stt-rt-v6+gemini-4-live';
+  }
+  const resolvedTts = parseLiveTts(ttsBackend);
+  if (spec.pipeline === 'gemini-live-translate') {
+    return textOnly
+      ? 'soniox-stt-rt-v6+gemini_live_translate-text'
+      : 'gemini-live-translate';
+  }
+  if (spec.pipeline === 'apple-offline') {
+    return textOnly ? 'apple_offline-text' : 'apple_offline';
+  }
+  return textOnly
+    ? `soniox-stt-rt-v6+${spec.id}-text`
+    : `soniox-stt-rt-v6+${spec.id}+${resolvedTts}`;
+}

@@ -1,0 +1,588 @@
+import type {
+  ContextMessage,
+  LanguageCode,
+  LearnedCorrection,
+  LiveDirection,
+  PartnerLanguage,
+  SpeakerMemory,
+} from '../types/translator.ts';
+
+const MAX_VOCABULARY = 40;
+const MAX_CORRECTIONS = 12;
+const MAX_VOCAB_TERM_LEN = 48;
+const MAX_ASR_VOCAB_TERMS = 40;
+const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
+const THAI_COMBINING_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/;
+
+const GENERIC_SKIP_WORDS = new Set([
+  'you',
+  'partner',
+  'me',
+  'her',
+  'him',
+  'hello',
+  'hi',
+  'hey',
+  'okay',
+  'ok',
+  'yes',
+  'no',
+  'thanks',
+  'thank you',
+  'sorry',
+  'please',
+  'good',
+  'bad',
+  'food',
+  'water',
+  'home',
+  'work',
+  'today',
+  'tomorrow',
+  'สวัสดี',
+  'ขอบคุณ',
+  'ขอโทษ',
+  'โอเค',
+  'ครับ',
+  'ค่ะ',
+  'นะ',
+  'tere',
+  'aitäh',
+  'jah',
+  'ei',
+]);
+
+export function createEmptySpeakerMemory(): SpeakerMemory {
+  return {
+    vocabulary: [],
+    corrections: [],
+  };
+}
+
+export const EMPTY_SPEAKER_MEMORY: SpeakerMemory = createEmptySpeakerMemory();
+
+function cleanShortTerm(raw: string, maxLen = MAX_VOCAB_TERM_LEN): string {
+  return raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function isUsefulVocabTerm(term: string): boolean {
+  const cleaned = cleanShortTerm(term, MAX_VOCAB_TERM_LEN);
+  if (cleaned.length < 2) return false;
+  if (/^\d+$/.test(cleaned)) return false;
+  if (GENERIC_SKIP_WORDS.has(cleaned.toLowerCase())) return false;
+  return true;
+}
+
+export function sanitizeSpeakerMemory(raw: unknown): SpeakerMemory {
+  if (!raw || typeof raw !== 'object') {
+    return createEmptySpeakerMemory();
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const vocabSeen = new Set<string>();
+  const vocabulary: string[] = [];
+  if (Array.isArray(obj.vocabulary)) {
+    for (const item of obj.vocabulary) {
+      if (typeof item !== 'string') continue;
+      const cleaned = cleanShortTerm(item, MAX_VOCAB_TERM_LEN);
+      if (!isUsefulVocabTerm(cleaned)) continue;
+      const key = cleaned.toLowerCase();
+      if (vocabSeen.has(key)) continue;
+      vocabSeen.add(key);
+      vocabulary.push(cleaned);
+      if (vocabulary.length >= MAX_VOCABULARY) break;
+    }
+  }
+
+  const corrSeen = new Set<string>();
+  const corrections: LearnedCorrection[] = [];
+  if (Array.isArray(obj.corrections)) {
+    for (const item of obj.corrections) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const heard =
+        typeof rec.heard === 'string' ? cleanShortTerm(rec.heard, 40) : '';
+      const meant =
+        typeof rec.meant === 'string' ? cleanShortTerm(rec.meant, 40) : '';
+      const lang: LanguageCode =
+        rec.lang === 'th' ? 'th' : rec.lang === 'et' ? 'et' : 'en';
+      if (!heard || !meant || heard.toLowerCase() === meant.toLowerCase()) {
+        continue;
+      }
+      const key = `${lang}:${heard.toLowerCase()}`;
+      if (corrSeen.has(key)) continue;
+      corrSeen.add(key);
+      const rawId = typeof rec.id === 'string' ? cleanShortTerm(rec.id, 64) : '';
+      corrections.push({
+        id: rawId || `corr-${corrections.length + 1}`,
+        heard,
+        meant,
+        lang,
+      });
+      if (corrections.length >= MAX_CORRECTIONS) break;
+    }
+  }
+
+  return { vocabulary, corrections };
+}
+
+function segmentThaiWords(text: string): string[] | null {
+  if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') {
+    return null;
+  }
+  try {
+    const segmenter = new Intl.Segmenter('th', { granularity: 'word' });
+    const segments: string[] = [];
+    for (const part of segmenter.segment(text)) {
+      if (part.segment) {
+        segments.push(part.segment);
+      }
+    }
+    return segments.length > 1 ? segments : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractCharPrefixSuffixDiff(
+  orig: string,
+  next: string
+): { heard: string; meant: string } | null {
+  let prefix = 0;
+  const minLen = Math.min(orig.length, next.length);
+  while (prefix < minLen && orig[prefix] === next[prefix]) {
+    prefix += 1;
+  }
+  // Never split right before a Thai combining vowel or tone mark
+  while (prefix > 0 && THAI_COMBINING_RE.test(orig[prefix] ?? '')) {
+    prefix -= 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < orig.length - prefix &&
+    suffix < next.length - prefix &&
+    orig[orig.length - 1 - suffix] === next[next.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  while (
+    suffix > 0 &&
+    THAI_COMBINING_RE.test(orig[orig.length - suffix] ?? '')
+  ) {
+    suffix -= 1;
+  }
+
+  const heard = orig.slice(prefix, orig.length - suffix).trim();
+  const meant = next.slice(prefix, next.length - suffix).trim();
+  if (!heard || !meant) return null;
+  return { heard, meant };
+}
+
+/**
+ * Extracts the narrowest changed word/phrase pair between an original transcript
+ * and a user's edited correction so "Hey Laura are you ready" -> "Hey Laur are you ready"
+ * learns the crisp pair ("Laura" -> "Laur") and unspaced Thai sentences (including > 40 chars)
+ * segment cleanly via `Intl.Segmenter('th', { granularity: 'word' })`.
+ */
+export function extractCorrectionPair(
+  originalText: string,
+  correctedText: string
+): { heard: string; meant: string } | null {
+  const orig = cleanShortTerm(originalText, 160);
+  const next = cleanShortTerm(correctedText, 160);
+  if (!orig || !next || orig.toLowerCase() === next.toLowerCase()) {
+    return null;
+  }
+
+  const hasWordChar = (s: string) => /[\p{L}\p{N}]/u.test(s);
+  const stripPunct = (w: string) =>
+    w.replace(/^[.,!?;:"'“”‘’()]+|[.,!?;:"'“”‘’()]+$/g, '');
+  const origWords = orig.split(/\s+/).filter(Boolean);
+  const nextWords = next.split(/\s+/).filter(Boolean);
+
+  if (origWords.length > 1 && nextWords.length > 1) {
+    let prefix = 0;
+    while (prefix < origWords.length && prefix < nextWords.length) {
+      const origWord = origWords[prefix];
+      const nextWord = nextWords[prefix];
+      if (
+        origWord === undefined ||
+        nextWord === undefined ||
+        stripPunct(origWord).toLowerCase() !== stripPunct(nextWord).toLowerCase()
+      ) {
+        break;
+      }
+      prefix++;
+    }
+    let suffix = 0;
+    while (
+      suffix < origWords.length - prefix &&
+      suffix < nextWords.length - prefix
+    ) {
+      const origWord = origWords[origWords.length - 1 - suffix];
+      const nextWord = nextWords[nextWords.length - 1 - suffix];
+      if (
+        origWord === undefined ||
+        nextWord === undefined ||
+        stripPunct(origWord).toLowerCase() !== stripPunct(nextWord).toLowerCase()
+      ) {
+        break;
+      }
+      suffix++;
+    }
+    const heardDiff = origWords
+      .slice(prefix, origWords.length - suffix)
+      .map(stripPunct)
+      .filter(Boolean)
+      .join(' ');
+    const meantDiff = nextWords
+      .slice(prefix, nextWords.length - suffix)
+      .map(stripPunct)
+      .filter(Boolean)
+      .join(' ');
+    if (
+      heardDiff &&
+      meantDiff &&
+      hasWordChar(heardDiff) &&
+      hasWordChar(meantDiff) &&
+      heardDiff.length <= 40 &&
+      meantDiff.length <= 40 &&
+      heardDiff.toLowerCase() !== meantDiff.toLowerCase()
+    ) {
+      return { heard: heardDiff, meant: meantDiff };
+    }
+  }
+
+  // Unspaced Thai (or mixed Thai without spaces): use Intl.Segmenter('th', word)
+  // with common prefix/suffix fallback so edits in long Thai sentences learn crisp pairs.
+  if (THAI_SCRIPT_RE.test(orig) || THAI_SCRIPT_RE.test(next)) {
+    const origSegs = segmentThaiWords(orig);
+    const nextSegs = segmentThaiWords(next);
+    if (origSegs && nextSegs) {
+      let prefix = 0;
+      while (
+        prefix < origSegs.length &&
+        prefix < nextSegs.length &&
+        origSegs[prefix]!.toLowerCase() === nextSegs[prefix]!.toLowerCase()
+      ) {
+        prefix += 1;
+      }
+      let suffix = 0;
+      while (
+        suffix < origSegs.length - prefix &&
+        suffix < nextSegs.length - prefix &&
+        origSegs[origSegs.length - 1 - suffix]!.toLowerCase() ===
+          nextSegs[nextSegs.length - 1 - suffix]!.toLowerCase()
+      ) {
+        suffix += 1;
+      }
+      let heardSlice = origSegs.slice(prefix, origSegs.length - suffix).join('');
+      const meantRem = nextSegs.slice(prefix, nextSegs.length - suffix);
+      // Misheard Thai tokens can cause ICU's dictionary segmenter to glue the typo
+      // to an adjacent word (e.g. "พอ"+"ยกัน" vs "พลอย"+"กัน"). Trim whole boundary
+      // words from the user's corrected segments without ever splitting a single word.
+      while (meantRem.length > 1) {
+        const firstSeg = meantRem[0]!;
+        if (
+          firstSeg.length > 0 &&
+          heardSlice.length > firstSeg.length &&
+          heardSlice.toLowerCase().startsWith(firstSeg.toLowerCase()) &&
+          !THAI_COMBINING_RE.test(heardSlice[firstSeg.length] ?? '')
+        ) {
+          heardSlice = heardSlice.slice(firstSeg.length);
+          meantRem.shift();
+          continue;
+        }
+        const lastSeg = meantRem[meantRem.length - 1]!;
+        const remLen = heardSlice.length - lastSeg.length;
+        if (
+          lastSeg.length > 0 &&
+          remLen > 0 &&
+          heardSlice.toLowerCase().endsWith(lastSeg.toLowerCase()) &&
+          !THAI_COMBINING_RE.test(heardSlice[remLen] ?? '')
+        ) {
+          heardSlice = heardSlice.slice(0, remLen);
+          meantRem.pop();
+          continue;
+        }
+        break;
+      }
+      const heardDiff = stripPunct(heardSlice.trim());
+      const meantDiff = stripPunct(meantRem.join('').trim());
+      if (
+        heardDiff &&
+        meantDiff &&
+        hasWordChar(heardDiff) &&
+        hasWordChar(meantDiff) &&
+        heardDiff.length <= 40 &&
+        meantDiff.length <= 40 &&
+        heardDiff.toLowerCase() !== meantDiff.toLowerCase()
+      ) {
+        return { heard: heardDiff, meant: meantDiff };
+      }
+    }
+
+    const charDiff = extractCharPrefixSuffixDiff(orig, next);
+    if (charDiff) {
+      const heardDiff = stripPunct(charDiff.heard);
+      const meantDiff = stripPunct(charDiff.meant);
+      if (
+        heardDiff &&
+        meantDiff &&
+        hasWordChar(heardDiff) &&
+        hasWordChar(meantDiff) &&
+        heardDiff.length <= 40 &&
+        meantDiff.length <= 40 &&
+        heardDiff.toLowerCase() !== meantDiff.toLowerCase()
+      ) {
+        return { heard: heardDiff, meant: meantDiff };
+      }
+    }
+  }
+
+  if (orig.length <= 40 && next.length <= 40) {
+    const heard = stripPunct(orig);
+    const meant = stripPunct(next);
+    if (
+      heard &&
+      meant &&
+      hasWordChar(heard) &&
+      hasWordChar(meant) &&
+      heard.toLowerCase() !== meant.toLowerCase()
+    ) {
+      return { heard, meant };
+    }
+  }
+  return null;
+}
+
+export function addVocabularyTerm(
+  memory: SpeakerMemory,
+  term: string
+): SpeakerMemory {
+  const cleaned = cleanShortTerm(term, MAX_VOCAB_TERM_LEN);
+  if (!isUsefulVocabTerm(cleaned)) return memory;
+  const filtered = memory.vocabulary.filter(
+    (v) => v.toLowerCase() !== cleaned.toLowerCase()
+  );
+  return {
+    ...memory,
+    vocabulary: [cleaned, ...filtered].slice(0, MAX_VOCABULARY),
+  };
+}
+
+export function recordCorrection(
+  memory: SpeakerMemory,
+  params: { heard: string; meant: string; lang: LanguageCode }
+): SpeakerMemory {
+  const heard = cleanShortTerm(params.heard, 40);
+  const meant = cleanShortTerm(params.meant, 40);
+  if (!heard || !meant || heard.toLowerCase() === meant.toLowerCase()) {
+    return memory;
+  }
+
+  const nextCorrection: LearnedCorrection = {
+    id: `corr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    heard,
+    meant,
+    lang: params.lang,
+  };
+  const deduped = memory.corrections.filter(
+    (c) =>
+      !(
+        c.lang === params.lang &&
+        c.heard.toLowerCase() === heard.toLowerCase()
+      )
+  );
+  let updated: SpeakerMemory = {
+    ...memory,
+    corrections: [nextCorrection, ...deduped].slice(0, MAX_CORRECTIONS),
+  };
+
+  if (meant.length <= 28 && meant.split(/\s+/).length <= 3) {
+    updated = addVocabularyTerm(updated, meant);
+  }
+  return updated;
+}
+
+export type MemoryRemovalTarget =
+  | { kind: 'vocabulary'; value: string }
+  | { kind: 'correction'; id: string };
+
+export function removeMemoryItem(
+  memory: SpeakerMemory,
+  target: MemoryRemovalTarget
+): SpeakerMemory {
+  switch (target.kind) {
+    case 'vocabulary':
+      return {
+        ...memory,
+        vocabulary: memory.vocabulary.filter((v) => v !== target.value),
+      };
+    case 'correction':
+      return {
+        ...memory,
+        corrections: memory.corrections.filter((c) => c.id !== target.id),
+      };
+  }
+}
+
+/**
+ * Returns learned vocabulary hints (including cross-script proper nouns, brands,
+ * places, and up to 4-word phrases) for Live ASR contextual biasing (`context.terms`).
+ * Preserves cross-script terms even in directional turns so code-switched names/venues
+ * (e.g. "Starbucks" or "Laur" in Thai speech, "ส้มตำ" or "พลอย" in English speech) stay boosted.
+ */
+export function extractLearnedVocabForAsr(
+  memory: SpeakerMemory | undefined,
+  _direction: LiveDirection,
+  _partnerLang: PartnerLanguage
+): string[] {
+  if (!memory) return [];
+  const candidates = [
+    ...memory.corrections.map((c) => c.meant),
+    ...memory.vocabulary,
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const raw of candidates) {
+    const cleaned = cleanShortTerm(raw, MAX_VOCAB_TERM_LEN);
+    if (!isUsefulVocabTerm(cleaned)) continue;
+    if (cleaned.split(/\s+/).length > 4) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= MAX_ASR_VOCAB_TERMS) break;
+  }
+  return out;
+}
+
+/**
+ * Formats a compact prompt instruction block from SpeakerMemory.
+ * Returns empty string when nothing has been saved so prompts stay zero-overhead.
+ */
+export function buildSpeakerMemoryPromptBlock(
+  memory?: SpeakerMemory | null
+): string {
+  if (!memory) return '';
+  const lines: string[] = [];
+
+  if (memory.vocabulary.length > 0) {
+    lines.push(
+      `- Known names, nicknames & favorite terms: ${memory.vocabulary
+        .slice(0, 12)
+        .join(', ')}`
+    );
+  }
+  if (memory.corrections.length > 0) {
+    const pairs = memory.corrections
+      .slice(0, 6)
+      .map((c) => `"${c.heard}" → "${c.meant}"`)
+      .join('; ');
+    lines.push(`- Frequent speech mishearings to auto-fix: ${pairs}`);
+  }
+
+  if (lines.length === 0) return '';
+  return `LEARNED COUPLE MEMORY (apply ONLY when heard in the current turn—never insert unprompted):\n${lines.join('\n')}`;
+}
+
+/**
+ * Compact wire format for passing SpeakerMemory over WebSocket query strings.
+ */
+export function serializeSpeakerMemoryForQuery(
+  memory?: SpeakerMemory | null
+): string {
+  if (!memory) return '';
+  const nextVocab = memory.vocabulary.slice(0, 10).map((v) => v.slice(0, 32));
+  const nextCorr = memory.corrections
+    .slice(0, 6)
+    .map((c) => [c.heard.slice(0, 28), c.meant.slice(0, 28), c.lang] as const);
+
+  if (nextVocab.length === 0 && nextCorr.length === 0) {
+    return '';
+  }
+
+  for (let guard = 0; guard < 20; guard++) {
+    const encoded = JSON.stringify({ v: nextVocab, c: nextCorr });
+    if (encoded.length <= 950 && encodeURIComponent(encoded).length <= 1500) {
+      return encoded;
+    }
+    if (nextCorr.length > 0) {
+      nextCorr.pop();
+    } else if (nextVocab.length > 0) {
+      nextVocab.pop();
+    } else {
+      break;
+    }
+  }
+  return '';
+}
+
+export function serializeRecentContextForQuery(
+  recentContext?: ContextMessage[] | null,
+  maxBytes = 1100
+): string {
+  if (!Array.isArray(recentContext) || recentContext.length === 0) {
+    return '';
+  }
+  const normalized = recentContext
+    .filter(
+      (item): item is ContextMessage =>
+        Boolean(item) &&
+        (item.speaker === 'en' || item.speaker === 'et' || item.speaker === 'th') &&
+        typeof item.originalText === 'string' &&
+        typeof item.translatedText === 'string' &&
+        item.originalText.trim().length > 0 &&
+        item.originalText.trim() !== '(Spoken turn)' &&
+        item.translatedText.trim().length > 0
+    )
+    .slice(-4)
+    .map((item) => ({
+      speaker: item.speaker,
+      originalText: item.originalText.trim().slice(0, 100),
+      translatedText: item.translatedText.trim().slice(0, 100),
+    }));
+
+  while (normalized.length > 0) {
+    const encoded = JSON.stringify(normalized);
+    if (
+      encoded.length <= maxBytes &&
+      encodeURIComponent(encoded).length <= maxBytes
+    ) {
+      return encoded;
+    }
+    normalized.shift();
+  }
+  return '';
+}
+
+export function parseSpeakerMemoryFromQuery(raw: string): SpeakerMemory {
+  if (!raw || raw.length > 1200) return createEmptySpeakerMemory();
+  try {
+    const parsed = JSON.parse(raw) as { v?: unknown; c?: unknown };
+    const corrections: LearnedCorrection[] = Array.isArray(parsed.c)
+      ? parsed.c
+          .filter((row): row is [string, string, string?] => Array.isArray(row))
+          .map((row, idx) => ({
+            id: `q-${idx}`,
+            heard: typeof row[0] === 'string' ? row[0] : '',
+            meant: typeof row[1] === 'string' ? row[1] : '',
+            lang: row[2] === 'th' ? 'th' : row[2] === 'et' ? 'et' : 'en',
+          }))
+      : [];
+
+    return sanitizeSpeakerMemory({
+      vocabulary: Array.isArray(parsed.v) ? parsed.v : [],
+      corrections,
+    });
+  } catch {
+    return createEmptySpeakerMemory();
+  }
+}

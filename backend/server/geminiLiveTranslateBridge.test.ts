@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  connectGeminiLiveTranslateBridge,
+  type GeminiLiveTranslateSessionLike,
+  type OpenGeminiLiveTranslateSessionParams,
+} from './geminiLiveTranslateBridge.ts';
+import type {
+  LiveGuardrailEvent,
+  SonioxLiveSessionParams,
+} from './liveBridgeTypes.ts';
+
+function makeParams(
+  overrides: Partial<SonioxLiveSessionParams> = {}
+): SonioxLiveSessionParams {
+  return {
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    textOnly: false,
+    liveModel: 'gemini_live_translate',
+    liveTts: 'soniox-tts-rt-v2',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    recentContext: [],
+    speakerMemory: { vocabulary: [], corrections: [] },
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'formal',
+      customGlossary: { Siam: 'สยาม' },
+    },
+    ...overrides,
+  };
+}
+
+function createBaseOptions(
+  params: SonioxLiveSessionParams,
+  overrides: Partial<Parameters<typeof connectGeminiLiveTranslateBridge>[0]> = {}
+) {
+  const events = {
+    inputs: [] as Array<{ text: string; turnId: number; meta?: unknown }>,
+    outputs: [] as Array<{ text: string; turnId: number }>,
+    audio: [] as Array<{ data: string; turnId: number; targetLang?: string }>,
+    completes: [] as Array<{ empty: boolean | undefined; turnId: number }>,
+    guardrail: [] as LiveGuardrailEvent[],
+    bargeIns: [] as unknown[],
+  };
+  const options: Parameters<typeof connectGeminiLiveTranslateBridge>[0] = {
+    apiKey: 'gm_test_live_translate',
+    geminiApiKey: 'gm_test_live_translate',
+    params,
+    isAborted: () => false,
+    onInputTranscript: (text, turnId, meta) =>
+      events.inputs.push({ text, turnId, meta }),
+    onOutputTranscript: (text, turnId) =>
+      events.outputs.push({ text, turnId }),
+    onAudioChunk: (data, turnId, targetLang) =>
+      events.audio.push({ data, turnId, targetLang }),
+    onTurnComplete: (empty, turnId) =>
+      events.completes.push({ empty, turnId }),
+    onGuardrailEvent: (event) => events.guardrail.push(event),
+    onBargeIn: (event) => events.bargeIns.push(event),
+    onRuntimeError: () => {},
+    onRuntimeClose: () => {},
+    ...overrides,
+  };
+  return { options, events };
+}
+
+test('Gemini Live Translate opens setup-only 3.5 preview session with echo disabled, no resume/temperature, register instruction, and audio passthrough', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const sent: unknown[] = [];
+  let closedCount = 0;
+  const { options } = createBaseOptions(makeParams(), {
+    openLiveTranslateSession: async (params) => {
+      opens.push(params);
+      return {
+        sendRealtimeInput: (payload) => sent.push(payload),
+        close: () => {
+          closedCount += 1;
+        },
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(controller.model, 'gemini-3.5-live-translate-preview');
+  assert.equal(opens.length, 1);
+  assert.equal(opens[0]?.model, 'gemini-3.5-live-translate-preview');
+  assert.equal(opens[0]?.apiKey, 'gm_test_live_translate');
+  const config = opens[0]?.config as {
+    systemInstruction?: string;
+    sessionResumption?: unknown;
+    generationConfig?: {
+      translationConfig?: {
+        targetLanguageCode?: string;
+        echoTargetLanguage?: boolean;
+      };
+      temperature?: unknown;
+    };
+  };
+  assert.equal(
+    config.generationConfig?.translationConfig?.targetLanguageCode,
+    'th'
+  );
+  assert.equal(
+    config.generationConfig?.translationConfig?.echoTargetLanguage,
+    false
+  );
+  assert.equal('sessionResumption' in config, false);
+  assert.equal('temperature' in (config.generationConfig ?? {}), false);
+  assert.match(
+    config.systemInstruction ?? '',
+    /dedicated speech-to-speech interpreter/
+  );
+  assert.match(config.systemInstruction ?? '', /Register: formal/);
+  assert.match(config.systemInstruction ?? '', /ครับ/);
+  assert.match(config.systemInstruction ?? '', /"Siam" -> "สยาม"/);
+  assert.doesNotMatch(config.systemInstruction ?? '', /nuance/i);
+
+  controller.sendAudioBase64('AAAA');
+  controller.onActivityEnd();
+  assert.deepEqual(sent[0], {
+    audio: { data: 'AAAA', mimeType: 'audio/pcm;rate=16000' },
+  });
+  assert.deepEqual(sent[1], { audioStreamEnd: true });
+
+  controller.close();
+  assert.equal(closedCount, 1);
+});
+
+test('Gemini Live Translate auto mode opens two direction-locked sessions and supports opt-in 4-live-translate without temperature', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const fakeSession = (): GeminiLiveTranslateSessionLike => ({
+    sendRealtimeInput: () => {},
+    close: () => {},
+  });
+  const { options } = createBaseOptions(
+    makeParams({
+      direction: 'auto',
+      devConfig: { geminiLiveTranslateModel: 'gemini-4-live-translate' },
+    }),
+    {
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        return fakeSession();
+      },
+    }
+  );
+
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(controller.model, 'gemini-4-live-translate');
+  assert.equal(opens.length, 2);
+  assert.deepEqual(
+    opens.map((o) => o.model),
+    ['gemini-4-live-translate', 'gemini-4-live-translate']
+  );
+  const targets = opens.map(
+    (o) =>
+      (
+        (o.config as { translationConfig?: { targetLanguageCode?: string } })
+          .translationConfig ?? {}
+      ).targetLanguageCode
+  );
+  assert.deepEqual(targets.sort((a, b) => (a && b ? a.localeCompare(b) : 0)), ['en', 'th']);
+  for (const open of opens) {
+    const cfg = open.config as {
+      generationConfig?: { temperature?: unknown };
+      temperature?: unknown;
+    };
+    assert.equal('temperature' in (cfg.generationConfig ?? {}), false);
+    assert.equal('temperature' in cfg, false);
+  }
+  controller.close();
+});
+
+test('Gemini Live Translate guardrail quarantines meta-commentary output and audio for that turn, then recovers cleanly', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const { options, events } = createBaseOptions(makeParams(), {
+    openLiveTranslateSession: async (params) => {
+      callbacks = params.callbacks;
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {},
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const cb = callbacks!;
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello' },
+      outputTranscription: {
+        text: 'ความหมายแฝงของคำนี้คือความสุภาพและใช้กับผู้ชายในภาษาไทย',
+      },
+      modelTurn: {
+        parts: [{ inlineData: { data: 'BAD_AUDIO' } }],
+      },
+    },
+  });
+
+  assert.equal(events.guardrail.length, 1);
+  assert.equal(events.guardrail[0]?.reason, 'meta_commentary');
+  assert.equal(events.guardrail[0]?.action, 'rejected');
+  assert.equal(events.outputs.length, 0);
+  assert.equal(events.audio.length, 0);
+  assert.equal(events.inputs.length, 1);
+  assert.equal(events.inputs[0]?.text, 'Hello');
+
+  // Later chunks of the rejected turn must stay quarantined.
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: ' 추가al output' },
+      modelTurn: { parts: [{ inlineData: { data: 'BAD_AUDIO_2' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.guardrail.length, 1);
+  assert.equal(events.outputs.length, 0);
+  assert.equal(events.audio.length, 0);
+  assert.deepEqual(events.completes, [{ empty: true, turnId: 1 }]);
+
+  // Next turn recovers with clean caption + audio.
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'สวัสดีครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'GOOD_AUDIO' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 1);
+  assert.equal(events.outputs[0]?.text, 'สวัสดีครับ');
+  assert.equal(events.audio.length, 1);
+  assert.equal(events.audio[0]?.data, 'GOOD_AUDIO');
+  assert.equal(events.audio[0]?.targetLang, 'th');
+  assert.deepEqual(events.completes[1], { empty: false, turnId: 2 });
+
+  controller.close();
+});

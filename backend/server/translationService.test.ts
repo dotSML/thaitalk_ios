@@ -1,0 +1,1986 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ThinkingLevel } from '@google/genai';
+import {
+  getGeminiClient,
+  isGeminiConfigured,
+  mapGeminiError,
+} from './geminiClient.ts';
+import type { OpenAnthropicTextStreamParams } from './anthropicClient.ts';
+import { pcmChunksToWavBase64 } from '../src/utils/audioCodec.ts';
+import {
+  TranslationGuardrailError,
+  buildNativeTtsStyle,
+  generateNativeTranslation,
+  polishRegisterTranslation,
+  streamLiveTextTranslation,
+  streamNativeSpeech,
+  synthesizeNativeSpeech,
+  type StreamLiveTextTranslationParams,
+  type StreamNativeSpeechParams,
+  type SynthesizeNativeSpeechParams,
+} from './translationService.ts';
+
+
+function asString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  return value === undefined ? '' : JSON.stringify(value);
+}
+
+type StreamCallRecord = {
+  model: string;
+  contents: unknown;
+  systemInstruction?: string;
+  thinkingLevel?: unknown;
+};
+
+function createFakeStream(chunks: string[]): AsyncGenerator<{ text: string }> {
+  return (async function* () {
+    for (const text of chunks) {
+      yield { text };
+    }
+  })();
+}
+
+function makeMockAiClient(
+  handler: (req: {
+    model: string;
+    contents?: unknown;
+    config?: Record<string, unknown>;
+  }) => Promise<AsyncGenerator<{ text: string }>>
+): NonNullable<StreamLiveTextTranslationParams['aiClient']> {
+  return {
+    models: {
+      generateContentStream: (async (req: unknown) =>
+        handler(
+          req as {
+            model: string;
+            contents?: unknown;
+            config?: Record<string, unknown>;
+          }
+        )) as unknown as NonNullable<
+        StreamLiveTextTranslationParams['aiClient']
+      >['models']['generateContentStream'],
+    },
+  };
+}
+
+test('streamLiveTextTranslation keeps systemInstruction cache-stable, renders legacy recentContext into user prompt without duplicating <context>, and returns structured telemetry', async () => {
+  const calls: StreamCallRecord[] = [];
+  const deltas: string[] = [];
+
+  const aiClient = makeMockAiClient(async (req) => {
+    calls.push({
+      model: req.model,
+      contents: req.contents,
+      systemInstruction: req.config?.systemInstruction as string | undefined,
+      thinkingLevel: (
+        req.config?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+      )?.thinkingLevel,
+    });
+    return createFakeStream(['เดี๋ยวไป', 'กินข้าวกันนะ']);
+  });
+
+  const longPhrase = 'A'.repeat(180);
+  const recentContext = [
+    { speaker: 'en' as const, originalText: 'Turn 1', translatedText: 'เทิร์น 1' },
+    { speaker: 'th' as const, originalText: 'Turn 2', translatedText: 'เทิร์น 2' },
+    { speaker: 'en' as const, originalText: 'Turn 3', translatedText: 'เทิร์น 3' },
+    { speaker: 'th' as const, originalText: longPhrase, translatedText: longPhrase },
+  ];
+
+  const result = await streamLiveTextTranslation({
+    systemInstruction: 'BASE_INSTRUCTION',
+    turnPrompt: '[Translate English -> Thai]\nLet us go eat soon',
+    recentContext,
+    maxContextTurns: 4,
+    maxContextCharsPerSide: 160,
+    onTextDelta: (d) => deltas.push(d),
+    aiClient,
+  });
+
+  assert.equal(result.producedOutput, true);
+  assert.equal(result.fullText, 'เดี๋ยวไปกินข้าวกันนะ');
+  assert.equal(result.model, 'gemini-4-hydrogen');
+  assert.equal(result.usedFallback, false);
+  assert.equal(typeof result.ttftMs, 'number');
+  assert.ok((result.ttftMs ?? -1) >= 0);
+  assert.equal(typeof result.durationMs, 'number');
+  assert.ok(result.durationMs >= 0);
+  assert.deepEqual(deltas, ['เดี๋ยวไป', 'กินข้าวกันนะ']);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
+  // systemInstruction MUST remain strictly cache-stable (never appending recentContext)
+  assert.equal(calls[0]?.systemInstruction, 'BASE_INSTRUCTION');
+  const sentContents =
+    typeof calls[0]?.contents === 'string' ? calls[0].contents : '';
+  assert.match(sentContents, /<readonly_context>/);
+  assert.match(sentContents, /Turn 1/);
+  assert.match(sentContents, /Turn 2/);
+  assert.match(sentContents, /Turn 3/);
+  assert.ok(
+    sentContents.includes('A'.repeat(160)) && !sentContents.includes('A'.repeat(161)),
+    'Expected context text in user prompt to cap at maxContextCharsPerSide=160'
+  );
+
+  // When turnPrompt already includes <context> (e.g. from buildSonioxToGeminiLiveTurnPrompt),
+  // streamLiveTextTranslation must NOT duplicate <context> and must keep systemInstruction identical.
+  const prebuiltPrompt =
+    '[Translate English -> Thai]\n<context>\n- English speaker: "Hi" -> Thai: "สวัสดี"\n</context>\n<utterance>See you</utterance>';
+  await streamLiveTextTranslation({
+    systemInstruction: 'BASE_INSTRUCTION',
+    turnPrompt: prebuiltPrompt,
+    recentContext,
+    onTextDelta: () => {},
+    aiClient,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.systemInstruction, calls[0]?.systemInstruction);
+  assert.equal(calls[1]?.contents, prebuiltPrompt);
+});
+
+test('streamLiveTextTranslation falls back from gemini-4-hydrogen (LOW) to gemini-3.5-flash-lite (MINIMAL) on 529 OVERLOADED and empty primary', async () => {
+  const calls: StreamCallRecord[] = [];
+  const deltas: string[] = [];
+
+  const aiClient = makeMockAiClient(async (req) => {
+    calls.push({
+      model: req.model,
+      contents: req.contents,
+      thinkingLevel: (
+        req.config?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+      )?.thinkingLevel,
+    });
+    if (calls.length === 1) {
+      throw new Error('HTTP 529 OVERLOADED');
+    }
+    return createFakeStream(['สวัสดีนะ']);
+  });
+
+  const result = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Hello',
+    onTextDelta: (d) => deltas.push(d),
+    aiClient,
+  });
+
+  assert.equal(result.producedOutput, true);
+  assert.equal(result.fullText, 'สวัสดีนะ');
+  assert.equal(result.model, 'gemini-3.5-flash-lite');
+  assert.equal(result.usedFallback, true);
+  assert.equal(typeof result.ttftMs, 'number');
+  assert.equal(typeof result.durationMs, 'number');
+  assert.deepEqual(deltas, ['สวัสดีนะ']);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
+  assert.equal(calls[1]?.model, 'gemini-3.5-flash-lite');
+  assert.equal(calls[1]?.thinkingLevel, ThinkingLevel.MINIMAL);
+});
+
+test('streamLiveTextTranslation never falls back when signal.aborted is set or on 401/403 auth errors', async () => {
+  // Case 1a: signal aborts during primary open -> rejects with abort reason and never falls back
+  const abortCalls: string[] = [];
+  const ac = new AbortController();
+  const abortClient = makeMockAiClient(async (req) => {
+    abortCalls.push(req.model);
+    ac.abort(new Error('Client cancelled'));
+    throw new Error('503 UNAVAILABLE');
+  });
+
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        signal: ac.signal,
+        onTextDelta: () => {},
+        aiClient: abortClient,
+      }),
+    /Client cancelled/
+  );
+  assert.deepEqual(abortCalls, ['gemini-4-hydrogen']);
+
+  // Case 1b: signal aborts during stream iteration before any text -> empty primary throws, must NOT fall back
+  const streamAbortCalls: string[] = [];
+  const ac2 = new AbortController();
+  const streamAbortClient = makeMockAiClient(async (req) => {
+    streamAbortCalls.push(req.model);
+    return (async function* () {
+      ac2.abort(new Error('Mid-stream cancel'));
+      yield { text: '' };
+    })();
+  });
+
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        signal: ac2.signal,
+        onTextDelta: () => {},
+        aiClient: streamAbortClient,
+      }),
+    /Empty streaming translation response/
+  );
+  assert.deepEqual(streamAbortCalls, ['gemini-4-hydrogen']);
+
+  // Case 2: 403 API_KEY_INVALID -> must NOT fall back to secondary model
+  const authCalls: string[] = [];
+  const authClient = makeMockAiClient(async (req) => {
+    authCalls.push(req.model);
+    throw new Error('403 PERMISSION_DENIED API_KEY_INVALID');
+  });
+
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        onTextDelta: () => {},
+        aiClient: authClient,
+      }),
+    /403 PERMISSION_DENIED/
+  );
+  assert.deepEqual(authCalls, ['gemini-4-hydrogen']);
+});
+
+test('mapGeminiError maps HTTP 529 and OVERLOADED errors to 503 busy response', () => {
+  const res529 = mapGeminiError(new Error('Request failed with status 529'));
+  assert.equal(res529.status, 503);
+  assert.match(res529.message, /busy/i);
+
+  const resOverloaded = mapGeminiError(new Error('Model OVERLOADED'));
+  assert.equal(resOverloaded.status, 503);
+  assert.match(resOverloaded.message, /busy/i);
+});
+
+test('isGeminiConfigured and getGeminiClient treat blank and "unused" as unconfigured', () => {
+  assert.equal(isGeminiConfigured(undefined), false);
+  assert.equal(isGeminiConfigured(''), false);
+  assert.equal(isGeminiConfigured('   '), false);
+  assert.equal(isGeminiConfigured('unused'), false);
+  assert.equal(isGeminiConfigured(' UNUSED '), false);
+  assert.equal(isGeminiConfigured('gm_test_key'), true);
+
+  const prev = process.env.GEMINI_API_KEY;
+  try {
+    process.env.GEMINI_API_KEY = 'unused';
+    assert.equal(isGeminiConfigured(), false);
+    assert.throws(() => getGeminiClient(), /GEMINI_API_KEY is not configured/);
+  } finally {
+    if (prev === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prev;
+    }
+  }
+});
+
+test('streamLiveTextTranslation runs Anthropic-only cleanly without GEMINI_API_KEY (lazy Gemini init)', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    const anthropicCalls: OpenAnthropicTextStreamParams[] = [];
+    const deltas: string[] = [];
+
+    const result = await streamLiveTextTranslation({
+      systemInstruction: 'SYS_HAIKU',
+      turnPrompt: '[Translate English -> Thai]\nGood morning',
+      recentContext: [
+        { speaker: 'en', originalText: 'Hi', translatedText: 'หวัดดี' },
+      ],
+      primaryProvider: 'anthropic',
+      primaryModel: 'claude-haiku-5-5',
+      anthropicThinkingMode: 'disabled',
+      maxOutputTokens: 1024,
+      fallbackProvider: null,
+      fallbackModel: null,
+      maxContextTurns: 4,
+      maxContextCharsPerSide: 160,
+      onTextDelta: (d) => deltas.push(d),
+      anthropicStreamOpener: async (req) => {
+        anthropicCalls.push(req);
+        return (async function* () {
+          yield 'อรุณสวัสดิ์';
+          yield 'นะ';
+        })();
+      },
+    });
+
+    assert.equal(result.producedOutput, true);
+    assert.equal(result.fullText, 'อรุณสวัสดิ์นะ');
+    assert.equal(result.model, 'claude-haiku-5-5');
+    assert.equal(result.usedFallback, false);
+    assert.equal(typeof result.ttftMs, 'number');
+    assert.equal(typeof result.durationMs, 'number');
+    assert.deepEqual(deltas, ['อรุณสวัสดิ์', 'นะ']);
+    assert.equal(anthropicCalls.length, 1);
+    assert.equal(anthropicCalls[0]?.model, 'claude-haiku-5-5');
+    assert.equal(anthropicCalls[0]?.thinkingMode, 'disabled');
+    assert.equal(anthropicCalls[0]?.maxTokens, 1024);
+    // Cache-stable systemInstruction: dynamic recentContext stays in userPrompt, never systemInstruction
+    assert.equal(anthropicCalls[0]?.systemInstruction, 'SYS_HAIKU');
+    assert.match(anthropicCalls[0]?.userPrompt ?? '', /<readonly_context>/);
+    assert.match(anthropicCalls[0]?.userPrompt ?? '', /หวัดดี/);
+  } finally {
+    if (prevGeminiKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+  }
+});
+
+test('streamLiveTextTranslation supports Neon->Hydrogen fallback with string thinking levels and separate fallback timeouts', async () => {
+  const calls: StreamCallRecord[] = [];
+  const deltas: string[] = [];
+
+  const aiClient = makeMockAiClient(async (req) => {
+    calls.push({
+      model: req.model,
+      contents: req.contents,
+      thinkingLevel: (
+        req.config?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+      )?.thinkingLevel,
+    });
+    if (calls.length === 1) {
+      throw new Error('HTTP 503 UNAVAILABLE');
+    }
+    // Delay 70ms before first chunk so fallbackFirstChunkTimeoutMs (35ms) triggers if respected
+    return (async function* () {
+      await new Promise((r) => setTimeout(r, 70));
+      yield { text: 'ช้าไปหน่อย' };
+    })();
+  });
+
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        primaryProvider: 'gemini',
+        primaryModel: 'gemini-4-neon',
+        primaryThinkingLevel: 'low',
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-hydrogen',
+        fallbackThinkingLevel: 'low',
+        openTimeoutMs: 500,
+        firstChunkTimeoutMs: 500,
+        fallbackOpenTimeoutMs: 500,
+        fallbackFirstChunkTimeoutMs: 35,
+        onTextDelta: (d) => deltas.push(d),
+        aiClient,
+      }),
+    /Live text translation stream \(gemini-4-hydrogen\) stalled/
+  );
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.model, 'gemini-4-neon');
+  assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
+  assert.equal(calls[1]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[1]?.thinkingLevel, ThinkingLevel.LOW);
+  assert.equal(deltas.join(''), '');
+});
+
+test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback, honors fallbackProvider: null, and blocks fallback on 400/401/403 or post-first-delta', async () => {
+  // 1. Haiku 529 before first delta -> falls back to Gemini 4 Hydrogen
+  const geminiCalls: string[] = [];
+  const deltas1: string[] = [];
+  const fallbackRes = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Good night',
+    primaryProvider: 'anthropic',
+    primaryModel: 'claude-haiku-5-5',
+    fallbackProvider: 'gemini',
+    fallbackModel: 'gemini-4-hydrogen',
+    fallbackThinkingLevel: 'low',
+    onTextDelta: (d) => deltas1.push(d),
+    anthropicStreamOpener: async () => {
+      throw new Error('Anthropic API (529 overloaded_error): Overloaded');
+    },
+    aiClient: makeMockAiClient(async (req) => {
+      geminiCalls.push(req.model);
+      return createFakeStream(['ฝันดีนะ']);
+    }),
+  });
+  assert.equal(fallbackRes.producedOutput, true);
+  assert.equal(fallbackRes.fullText, 'ฝันดีนะ');
+  assert.equal(fallbackRes.model, 'gemini-4-hydrogen');
+  assert.equal(fallbackRes.usedFallback, true);
+  assert.deepEqual(deltas1, ['ฝันดีนะ']);
+  assert.deepEqual(geminiCalls, ['gemini-4-hydrogen']);
+
+  // 2. fallbackProvider: null -> never falls back to gemini-3.5-flash-lite even on 529
+  let unexpectedGeminiCalls = 0;
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Good night',
+        primaryProvider: 'anthropic',
+        primaryModel: 'claude-haiku-5-5',
+        fallbackProvider: null,
+        onTextDelta: () => {},
+        anthropicStreamOpener: async () => {
+          throw new Error('Anthropic API (529 overloaded_error): Overloaded');
+        },
+        aiClient: makeMockAiClient(async () => {
+          unexpectedGeminiCalls += 1;
+          return createFakeStream(['should not run']);
+        }),
+      }),
+    /529 overloaded_error/
+  );
+  assert.equal(unexpectedGeminiCalls, 0);
+
+  // 3. Anthropic 400 invalid_request_error (containing "unsupported") and 401/403 NEVER fall back
+  for (const errText of [
+    'Anthropic API (400 invalid_request_error): temperature is unsupported',
+    'Anthropic API (401 authentication_error): Invalid bearer token',
+    'Anthropic API (403 permission_error): Forbidden',
+  ]) {
+    let fbCalls = 0;
+    await assert.rejects(
+      () =>
+        streamLiveTextTranslation({
+          systemInstruction: 'BASE',
+          turnPrompt: 'Hi',
+          primaryProvider: 'anthropic',
+          primaryModel: 'claude-haiku-5-5',
+          fallbackProvider: 'gemini',
+          fallbackModel: 'gemini-4-hydrogen',
+          onTextDelta: () => {},
+          anthropicStreamOpener: async () => {
+            throw new Error(errText);
+          },
+          aiClient: makeMockAiClient(async () => {
+            fbCalls += 1;
+            return createFakeStream(['never']);
+          }),
+        }),
+      new RegExp(errText.replace(/[()]/g, '\\$&'))
+    );
+    assert.equal(fbCalls, 0);
+  }
+
+  // 4. Mid-stream 529 AFTER first delta must NOT fall back
+  let postDeltaFbCalls = 0;
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hi',
+        primaryProvider: 'anthropic',
+        primaryModel: 'claude-haiku-5-5',
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-hydrogen',
+        onTextDelta: () => {},
+        anthropicStreamOpener: async () =>
+          (async function* () {
+            yield 'สวัสดี';
+            throw new Error('Anthropic API (529 overloaded_error): Overloaded');
+          })(),
+        aiClient: makeMockAiClient(async () => {
+          postDeltaFbCalls += 1;
+          return createFakeStream(['never']);
+        }),
+      }),
+    /529 overloaded_error/
+  );
+  assert.equal(postDeltaFbCalls, 0);
+});
+
+test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydrogen (MINIMAL) and gemini-4-hydrogen (LOW) -> MINIMAL with graceful fallback', async () => {
+  // 1. gemini-4-neon with shedLoad=true -> steps to gemini-4-hydrogen (MINIMAL), and on 529 falls back to gemini-3.5-flash-lite (MINIMAL)
+  const neonCalls: StreamCallRecord[] = [];
+  const neonClient = makeMockAiClient(async (req) => {
+    neonCalls.push({
+      model: req.model,
+      contents: req.contents,
+      systemInstruction: req.config?.systemInstruction as string | undefined,
+      thinkingLevel: (
+        req.config?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+      )?.thinkingLevel,
+    });
+    if (neonCalls.length === 1) {
+      throw new Error('HTTP 529 OVERLOADED');
+    }
+    return createFakeStream(['ไปกันเถอะ']);
+  });
+
+  const neonRes = await streamLiveTextTranslation({
+    systemInstruction: 'SYS_SCENE_DINING',
+    turnPrompt: '[Translate English -> Thai]\n<utterance>Let us go</utterance>',
+    primaryProvider: 'gemini',
+    primaryModel: 'gemini-4-neon',
+    primaryThinkingLevel: 'low',
+    fallbackProvider: 'gemini',
+    fallbackModel: 'gemini-4-hydrogen',
+    fallbackThinkingLevel: 'low',
+    shedLoad: true,
+    onTextDelta: () => {},
+    aiClient: neonClient,
+  });
+
+  assert.equal(neonCalls.length, 2);
+  assert.equal(neonCalls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(neonCalls[0]?.thinkingLevel, ThinkingLevel.MINIMAL);
+  assert.equal(neonCalls[0]?.systemInstruction, 'SYS_SCENE_DINING');
+  assert.equal(neonCalls[1]?.model, 'gemini-3.5-flash-lite');
+  assert.equal(neonCalls[1]?.thinkingLevel, ThinkingLevel.MINIMAL);
+  assert.equal(neonRes.model, 'gemini-3.5-flash-lite');
+  assert.equal(neonRes.usedFallback, true);
+  assert.equal(neonRes.fullText, 'ไปกันเถอะ');
+
+  // 2. gemini-4-hydrogen (LOW) with shedLoad=true -> stays on gemini-4-hydrogen at MINIMAL thinking
+  const hydroCalls: StreamCallRecord[] = [];
+  const hydroClient = makeMockAiClient(async (req) => {
+    hydroCalls.push({
+      model: req.model,
+      contents: req.contents,
+      thinkingLevel: (
+        req.config?.thinkingConfig as { thinkingLevel?: unknown } | undefined
+      )?.thinkingLevel,
+    });
+    return createFakeStream(['ขอบคุณนะ']);
+  });
+
+  const hydroRes = await streamLiveTextTranslation({
+    systemInstruction: 'SYS_BASE',
+    turnPrompt: '[Translate English -> Thai]\n<utterance>Thanks</utterance>',
+    primaryProvider: 'gemini',
+    primaryModel: 'gemini-4-hydrogen',
+    primaryThinkingLevel: 'low',
+    shedLoad: true,
+    onTextDelta: () => {},
+    aiClient: hydroClient,
+  });
+
+  assert.equal(hydroCalls.length, 1);
+  assert.equal(hydroCalls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(hydroCalls[0]?.thinkingLevel, ThinkingLevel.MINIMAL);
+  assert.equal(hydroRes.model, 'gemini-4-hydrogen');
+  assert.equal(hydroRes.usedFallback, false);
+
+  // 3. claude-haiku-5-5 with shedLoad=true -> remains claude-haiku-5-5 with thinking disabled
+  const haikuCalls: OpenAnthropicTextStreamParams[] = [];
+  const haikuRes = await streamLiveTextTranslation({
+    systemInstruction: 'SYS_HAIKU',
+    turnPrompt: '[Translate English -> Thai]\n<utterance>Hello</utterance>',
+    primaryProvider: 'anthropic',
+    primaryModel: 'claude-haiku-5-5',
+    anthropicThinkingMode: 'adaptive_low',
+    fallbackProvider: null,
+    shedLoad: true,
+    onTextDelta: () => {},
+    anthropicStreamOpener: async (req) => {
+      haikuCalls.push(req);
+      return (async function* () {
+        yield 'สวัสดี';
+      })();
+    },
+  });
+
+  assert.equal(haikuCalls.length, 1);
+  assert.equal(haikuCalls[0]?.model, 'claude-haiku-5-5');
+  assert.equal(haikuCalls[0]?.thinkingMode, 'disabled');
+  assert.equal(haikuRes.model, 'claude-haiku-5-5');
+  assert.equal(haikuRes.usedFallback, false);
+});
+
+type FakeAudioChunk = {
+  candidates?: Array<{
+    finishReason?: string;
+    content?: {
+      parts?: Array<{
+        text?: string;
+        inlineData?: { data?: string; mimeType?: string };
+      }>;
+    };
+  }>;
+  usageMetadata?: Record<string, unknown>;
+};
+
+function makeMockAudioAiClient(
+  handler: (req: {
+    model: string;
+    contents?: unknown;
+    config?: Record<string, unknown>;
+  }) => Promise<AsyncIterable<FakeAudioChunk>>
+): NonNullable<StreamNativeSpeechParams['aiClient']> {
+  return {
+    models: {
+      generateContentStream: (async (req: unknown) =>
+        handler(
+          req as {
+            model: string;
+            contents?: unknown;
+            config?: Record<string, unknown>;
+          }
+        )) as unknown as NonNullable<
+        StreamNativeSpeechParams['aiClient']
+      >['models']['generateContentStream'],
+    },
+  };
+}
+
+function makeFakeAudioStream(
+  chunks: FakeAudioChunk[]
+): AsyncGenerator<FakeAudioChunk> {
+  return (async function* () {
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+  })();
+}
+
+function makeCustomWavWithJunk(pcmBytes: Buffer): Buffer {
+  const junkBody = Buffer.from('JUNKDATA', 'ascii'); // 8 bytes
+  const riffSize = 4 + (8 + 16) + (8 + junkBody.length) + (8 + pcmBytes.length);
+  const header = Buffer.alloc(12 + 24 + 8 + junkBody.length + 8);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(riffSize, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(24000, 24);
+  header.writeUInt32LE(48000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('JUNK', 36, 'ascii');
+  header.writeUInt32LE(junkBody.length, 40);
+  junkBody.copy(header, 44);
+  const dataOffset = 44 + junkBody.length;
+  header.write('data', dataOffset, 'ascii');
+  header.writeUInt32LE(pcmBytes.length, dataOffset + 4);
+  return Buffer.concat([header, pcmBytes]);
+}
+
+test('buildNativeTtsStyle and streamNativeSpeech route Thai to gemini-3.8-flash-tts with speechMetadata.style and Puck/Kore/Zephyr voices', async () => {
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'th', tone: 'couple' }),
+    'Native Bangkok Thai speaker, warm, affectionate, conversational tone'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'et', tone: 'polite', slow: true }),
+    'Warm, clear native Estonian speaker, polite, gentle, respectful tone, spoken slightly slower and clearly for pronunciation practice'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'en', tone: 'casual' }),
+    'Warm, clear native English speaker, relaxed, natural everyday tone'
+  );
+
+  const cases: Array<{
+    voiceGender: 'male' | 'female' | 'neutral' | undefined;
+    expectedVoice: 'Puck' | 'Kore' | 'Zephyr';
+    tone: 'couple' | 'polite' | 'casual';
+    slow?: boolean;
+  }> = [
+    { voiceGender: 'male', expectedVoice: 'Puck', tone: 'couple' },
+    { voiceGender: 'female', expectedVoice: 'Kore', tone: 'polite', slow: true },
+    { voiceGender: 'neutral', expectedVoice: 'Zephyr', tone: 'casual' },
+    { voiceGender: undefined, expectedVoice: 'Zephyr', tone: 'couple' },
+  ];
+
+  for (const tc of cases) {
+    const recorded: Array<{
+      model: string;
+      contents?: unknown;
+      config?: Record<string, unknown>;
+    }> = [];
+    const emitted: string[] = [];
+    const samplePcm = Buffer.alloc(4800, 0x33);
+
+    const res = await streamNativeSpeech({
+      text: 'เดี๋ยวไปกินข้าวกันนะ',
+      targetLang: 'th',
+      tone: tc.tone,
+      voiceGender: tc.voiceGender,
+      slow: tc.slow,
+      onAudioChunk: (chunk) => emitted.push(chunk),
+      aiClient: makeMockAudioAiClient(async (req) => {
+        recorded.push(req);
+        return makeFakeAudioStream([
+          {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'audio/l16;codec=pcm;rate=24000',
+                        data: samplePcm.toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ]);
+      }),
+    });
+
+    assert.equal(res.emittedAudio, true);
+    assert.equal(res.model, 'gemini-3.8-flash-tts');
+    assert.equal(res.totalBytes, 4800);
+    assert.equal(res.chunkCount, 1);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0]?.model, 'gemini-3.8-flash-tts');
+
+    const contents = recorded[0]?.contents as Array<{
+      role?: string;
+      parts?: Array<{ text?: string; speechMetadata?: { style?: string } }>;
+    }>;
+    assert.equal(contents[0]?.role, 'user');
+    assert.equal(contents[0]?.parts?.[0]?.text, 'เดี๋ยวไปกินข้าวกันนะ');
+    assert.equal(
+      contents[0]?.parts?.[0]?.speechMetadata?.style,
+      buildNativeTtsStyle({ targetLang: 'th', tone: tc.tone, slow: tc.slow })
+    );
+
+    const config = recorded[0]?.config as {
+      responseModalities?: string[];
+      abortSignal?: AbortSignal;
+      speechConfig?: {
+        voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+      };
+    };
+    assert.deepEqual(config.responseModalities, ['AUDIO']);
+    assert.ok(config.abortSignal instanceof AbortSignal);
+    assert.equal(
+      config.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+      tc.expectedVoice
+    );
+    assert.equal(Buffer.from(emitted[0]!, 'base64').equals(samplePcm), true);
+  }
+});
+
+test('streamNativeSpeech routes EN/ET to flash-lite-tts with fallback to flash-tts, and Thai NEVER falls back to flash-lite-tts', async () => {
+  // 1. EN 503 on flash-lite-tts -> falls back immediately to flash-tts
+  const enCalls: string[] = [];
+  const enChunks: string[] = [];
+  const enRes = await streamNativeSpeech({
+    text: 'See you soon',
+    targetLang: 'en',
+    tone: 'couple',
+    voiceGender: 'male',
+    onAudioChunk: (c) => enChunks.push(c),
+    aiClient: makeMockAudioAiClient(async (req) => {
+      enCalls.push(req.model);
+      if (enCalls.length === 1) {
+        throw new Error('503 UNAVAILABLE');
+      }
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;rate=24000',
+                      data: Buffer.alloc(4800, 0x12).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(enCalls, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.equal(enRes.model, 'gemini-3.8-flash-tts');
+  assert.equal(enChunks.length, 1);
+
+  // 2. ET empty/0-audio on flash-lite-tts -> falls back to flash-tts
+  const etCalls: string[] = [];
+  const etChunks: string[] = [];
+  const etRes = await streamNativeSpeech({
+    text: 'Tere hommikust',
+    targetLang: 'et',
+    tone: 'polite',
+    voiceGender: 'female',
+    onAudioChunk: (c) => etChunks.push(c),
+    aiClient: makeMockAudioAiClient(async (req) => {
+      etCalls.push(req.model);
+      if (etCalls.length === 1) {
+        return makeFakeAudioStream([
+          { candidates: [{ finishReason: 'STOP', content: { parts: [] } }] },
+        ]);
+      }
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;rate=24000',
+                      data: Buffer.alloc(4800, 0x24).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(etCalls, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.equal(etRes.model, 'gemini-3.8-flash-tts');
+  assert.equal(etChunks.length, 1);
+
+  // 3. Thai trap: 503 retries gemini-3.8-flash-tts (NEVER flash-lite-tts)
+  const thTransientCalls: string[] = [];
+  const thRes = await streamNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      thTransientCalls.push(req.model);
+      if (thTransientCalls.length === 1) {
+        throw new Error('503 UNAVAILABLE');
+      }
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      data: Buffer.alloc(4800, 0x44).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(thTransientCalls, [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.equal(thRes.model, 'gemini-3.8-flash-tts');
+
+  // 4. Thai trap: 404 NOT_FOUND must NOT route to flash-lite-tts
+  const th404Calls: string[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'ขอบคุณนะ',
+        targetLang: 'th',
+        tone: 'couple',
+        onAudioChunk: () => {},
+        aiClient: makeMockAudioAiClient(async (req) => {
+          th404Calls.push(req.model);
+          throw new Error('404 NOT_FOUND');
+        }),
+      }),
+    /404 NOT_FOUND/
+  );
+  assert.deepEqual(th404Calls, ['gemini-3.8-flash-tts']);
+});
+
+test('streamNativeSpeech strips leading RIFF/WAVE header, preserves 2-byte PCM16LE carry, skips metadata chunks, coalesces small bursts, and slices >9600B frames', async () => {
+  // Part A: Leading RIFF/WAVE header (with JUNK subchunk) + odd-byte carry across chunks + empty/metadata chunks
+  const expectedPcmA = Buffer.alloc(6000);
+  for (let i = 0; i < expectedPcmA.length; i++) {
+    expectedPcmA[i] = (i * 13 + 7) & 0xff;
+  }
+  const wavWithJunkFirstPart = makeCustomWavWithJunk(expectedPcmA.subarray(0, 1001));
+  const secondOddPart = expectedPcmA.subarray(1001, 2004); // 1003 bytes -> total 2004 (even)
+  const thirdOddPart = expectedPcmA.subarray(2004, 4805); // 2801 bytes -> total 4805 (odd, 1B carried)
+  const fourthOddPart = expectedPcmA.subarray(4805, 6000); // 1195 bytes -> +1B carried = 1196 (even)
+
+  const emittedA: Buffer[] = [];
+  const resA = await streamNativeSpeech({
+    text: 'Hello',
+    targetLang: 'en',
+    tone: 'couple',
+    onAudioChunk: (b64) => emittedA.push(Buffer.from(b64, 'base64')),
+    aiClient: makeMockAudioAiClient(async () =>
+      makeFakeAudioStream([
+        { candidates: [{ content: { parts: [{ text: '' }] } }] },
+        { candidates: [{ content: { parts: [{ inlineData: { data: '' } }] } }] },
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/wav',
+                      data: wavWithJunkFirstPart.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: secondOddPart.toString('base64'),
+                    },
+                  },
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: thirdOddPart.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: fourthOddPart.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          candidates: [{ finishReason: 'STOP', content: { parts: [] } }],
+          usageMetadata: { totalTokenCount: 42 },
+        },
+      ])
+    ),
+  });
+
+  assert.equal(resA.emittedAudio, true);
+  assert.equal(resA.totalBytes, 6000);
+  // First 1001 + 1003 + 2800 = 4804B coalesced (>=4800), then remaining 1 + 1195 = 1196B flushed on end
+  assert.deepEqual(
+    emittedA.map((b) => b.length),
+    [4804, 1196]
+  );
+  for (const buf of emittedA) {
+    assert.equal(buf.length % 2, 0, 'Every emitted PCM chunk must be 2-byte aligned');
+    assert.ok(buf.length <= 9600, 'Every emitted PCM chunk must be <= 9600 bytes');
+  }
+  assert.equal(Buffer.concat(emittedA).equals(expectedPcmA), true);
+
+  // Part B: Standard 44-byte WAV via pcmChunksToWavBase64 with non-wav mimeType + oversized 20,000B burst sliced <= 9,600B
+  const bigPcm = Buffer.alloc(20_000);
+  for (let i = 0; i < bigPcm.length; i++) {
+    bigPcm[i] = (i * 7 + 3) & 0xff;
+  }
+  const wavBase64 = pcmChunksToWavBase64([bigPcm.toString('base64')], 24000)!;
+  const emittedB: Buffer[] = [];
+  const resB = await streamNativeSpeech({
+    text: 'Longer phrase',
+    targetLang: 'en',
+    tone: 'casual',
+    onAudioChunk: (b64) => emittedB.push(Buffer.from(b64, 'base64')),
+    aiClient: makeMockAudioAiClient(async () =>
+      makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      // Even without 'wav' in mimeType, RIFF....WAVE magic must still strip header
+                      mimeType: 'audio/L16;rate=24000',
+                      data: wavBase64,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ])
+    ),
+  });
+
+  assert.equal(resB.totalBytes, 20_000);
+  assert.deepEqual(
+    emittedB.map((b) => b.length),
+    [9600, 9600, 800]
+  );
+  assert.equal(Buffer.concat(emittedB).equals(bigPcm), true);
+
+  // Part C: Small burst flushes after pcmCoalesceMaxWaitMs while stream pauses before next chunk
+  const emittedC: Array<{ bytes: number; at: number }> = [];
+  const startC = Date.now();
+  await streamNativeSpeech({
+    text: 'Hi',
+    targetLang: 'en',
+    tone: 'couple',
+    pcmCoalesceMaxWaitMs: 30,
+    onAudioChunk: (b64) =>
+      emittedC.push({ bytes: Buffer.from(b64, 'base64').length, at: Date.now() - startC }),
+    aiClient: makeMockAudioAiClient(async () =>
+      (async function* () {
+        yield {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { inlineData: { data: Buffer.alloc(1200, 0x05).toString('base64') } },
+                ],
+              },
+            },
+          ],
+        };
+        await new Promise((r) => setTimeout(r, 80));
+        yield {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { inlineData: { data: Buffer.alloc(1400, 0x06).toString('base64') } },
+                ],
+              },
+            },
+          ],
+        };
+      })()
+    ),
+  });
+  assert.deepEqual(
+    emittedC.map((e) => e.bytes),
+    [1200, 1400]
+  );
+  assert.ok(
+    emittedC[0]!.at < 75,
+    `Expected first small chunk to flush on max-wait timer before second chunk arrived, got ${emittedC[0]!.at}ms`
+  );
+});
+
+test('streamNativeSpeech enforces zero-audio error, no post-audio fallback, 401/403 no-retry, stall timeout, and AbortSignal teardown', async () => {
+  // 1. Zero-audio stream (even with 1 stray odd byte) throws exact error after fallback
+  const emptyCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'couple',
+        onAudioChunk: () => {},
+        aiClient: makeMockAudioAiClient(async (req) => {
+          emptyCalls.push(req.model);
+          return makeFakeAudioStream([
+            {
+              candidates: [
+                {
+                  content: {
+                    parts: [{ inlineData: { data: Buffer.from([0x7f]).toString('base64') } }],
+                  },
+                },
+              ],
+            },
+          ]);
+        }),
+      }),
+    /Speech synthesis did not return audio data\./
+  );
+  assert.deepEqual(emptyCalls, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+
+  // 2. Post-audio mid-stream 503 MUST NOT fall back to secondary model
+  const postAudioCalls: string[] = [];
+  const postAudioChunks: string[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello there',
+        targetLang: 'en',
+        tone: 'couple',
+        onAudioChunk: (c) => postAudioChunks.push(c),
+        aiClient: makeMockAudioAiClient(async (req) => {
+          postAudioCalls.push(req.model);
+          return (async function* () {
+            yield {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        inlineData: {
+                          data: Buffer.alloc(4800, 0x22).toString('base64'),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+            throw new Error('503 UNAVAILABLE mid-stream');
+          })();
+        }),
+      }),
+    /503 UNAVAILABLE mid-stream/
+  );
+  assert.deepEqual(postAudioCalls, ['gemini-3.8-flash-lite-tts']);
+  assert.equal(postAudioChunks.length, 1);
+
+  // 3. 401/403/API_KEY_INVALID/PERMISSION_DENIED NEVER retries or falls back
+  for (const authMsg of [
+    '401 API_KEY_INVALID',
+    '403 PERMISSION_DENIED',
+  ]) {
+    const authCalls: string[] = [];
+    await assert.rejects(
+      () =>
+        streamNativeSpeech({
+          text: 'Hello',
+          targetLang: 'en',
+          tone: 'couple',
+          onAudioChunk: () => {},
+          aiClient: makeMockAudioAiClient(async (req) => {
+            authCalls.push(req.model);
+            throw new Error(authMsg);
+          }),
+        }),
+      new RegExp(authMsg)
+    );
+    assert.deepEqual(authCalls, ['gemini-3.8-flash-lite-tts']);
+  }
+
+  // 4. First-chunk stall timeout triggers EN fallback; inter-chunk stall after audio does NOT fall back
+  const timeoutCalls: string[] = [];
+  const timeoutRes = await streamNativeSpeech({
+    text: 'Hello',
+    targetLang: 'en',
+    tone: 'couple',
+    firstChunkTimeoutMs: 35,
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      timeoutCalls.push(req.model);
+      if (timeoutCalls.length === 1) {
+        return (async function* () {
+          await new Promise((r) => setTimeout(r, 120));
+          yield {
+            candidates: [
+              {
+                content: {
+                  parts: [{ inlineData: { data: Buffer.alloc(4800).toString('base64') } }],
+                },
+              },
+            ],
+          };
+        })();
+      }
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { data: Buffer.alloc(4800, 0x11).toString('base64') } }],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(timeoutCalls, [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.equal(timeoutRes.model, 'gemini-3.8-flash-tts');
+
+  const interChunkStallCalls: string[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Hello',
+        targetLang: 'en',
+        tone: 'couple',
+        chunkStallTimeoutMs: 35,
+        onAudioChunk: () => {},
+        aiClient: makeMockAudioAiClient(async (req) => {
+          interChunkStallCalls.push(req.model);
+          return (async function* () {
+            yield {
+              candidates: [
+                {
+                  content: {
+                    parts: [{ inlineData: { data: Buffer.alloc(4800, 0x11).toString('base64') } }],
+                  },
+                },
+              ],
+            };
+            await new Promise((r) => setTimeout(r, 120));
+          })();
+        }),
+      }),
+    /stalled/
+  );
+  assert.deepEqual(interChunkStallCalls, ['gemini-3.8-flash-lite-tts']);
+
+  // 5. AbortSignal teardown mid-stream: calls iterator.return(), drops buffered small chunk, never falls back
+  const abortCalls: string[] = [];
+  const abortEmitted: string[] = [];
+  let iteratorReturned = false;
+  const ac = new AbortController();
+
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Cancel mid stream',
+        targetLang: 'en',
+        tone: 'couple',
+        pcmCoalesceMaxWaitMs: 40,
+        signal: ac.signal,
+        onAudioChunk: (c) => abortEmitted.push(c),
+        aiClient: makeMockAudioAiClient(async (req) => {
+          abortCalls.push(req.model);
+          let step = 0;
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                async next() {
+                  step += 1;
+                  if (step === 1) {
+                    // Small <4800B chunk arms the 40ms coalesce timer
+                    return {
+                      done: false,
+                      value: {
+                        candidates: [
+                          {
+                            content: {
+                              parts: [
+                                {
+                                  inlineData: {
+                                    data: Buffer.alloc(1000, 0x09).toString('base64'),
+                                  },
+                                },
+                              ],
+                            },
+                          },
+                        ],
+                      },
+                    };
+                  }
+                  // Abort while awaiting next chunk
+                  setTimeout(() => ac.abort(new Error('Playback cancelled')), 10);
+                  return await new Promise<IteratorResult<FakeAudioChunk>>(() => {
+                    // Never resolves on its own; must be unblocked by AbortSignal immediately
+                  });
+                },
+                async return() {
+                  iteratorReturned = true;
+                  return { done: true as const, value: undefined };
+                },
+              };
+            },
+          };
+        }),
+      }),
+    /Playback cancelled/
+  );
+  // Wait past the 40ms coalesce timer window to verify it was cleared and never fired post-abort
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(abortCalls, ['gemini-3.8-flash-lite-tts']);
+  assert.equal(iteratorReturned, true);
+  assert.equal(abortEmitted.length, 0);
+});
+
+test('streamNativeSpeech strips WAV headers split across small odd chunks, preserves raw PCM starting with "R", and drops incomplete RIFF headers', async () => {
+  // 1. WAV with JUNK subchunk split across small chunks at odd offsets, tested both with and without audio/wav mimeType
+  const expectedPcm = Buffer.alloc(4820);
+  for (let i = 0; i < expectedPcm.length; i++) {
+    expectedPcm[i] = (i * 19 + 5) & 0xff;
+  }
+  const fullWav = makeCustomWavWithJunk(expectedPcm); // 60-byte header + 4820-byte PCM
+  const splitSlices = [
+    fullWav.subarray(0, 5), // 5B: 'RIFF' + 1 size byte (odd!)
+    fullWav.subarray(5, 11), // 6B: rest of size + 'WAV' (incomplete WAVE)
+    fullWav.subarray(11, 39), // 28B: 'E' + fmt chunk + partial JUNK id
+    fullWav.subarray(39, 55), // 16B: rest of JUNK + partial 'data' header
+    fullWav.subarray(55, 65), // 10B: rest of 'data' header + 5B odd PCM!
+    fullWav.subarray(65, 2400), // raw PCM continuation
+    fullWav.subarray(2400), // remainder
+  ];
+
+  for (const mimeType of ['audio/wav', 'audio/L16;rate=24000']) {
+    const emitted: Buffer[] = [];
+    const res = await streamNativeSpeech({
+      text: 'Split WAV test',
+      targetLang: 'en',
+      tone: 'couple',
+      onAudioChunk: (b64) => emitted.push(Buffer.from(b64, 'base64')),
+      aiClient: makeMockAudioAiClient(async () =>
+        makeFakeAudioStream(
+          splitSlices.map((slice) => ({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType,
+                        data: slice.toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }))
+        )
+      ),
+    });
+
+    assert.equal(res.emittedAudio, true);
+    assert.equal(res.totalBytes, expectedPcm.length);
+    for (const buf of emitted) {
+      assert.equal(buf.length % 2, 0);
+      assert.ok(buf.length <= 9600);
+    }
+    assert.equal(
+      Buffer.concat(emitted).equals(expectedPcm),
+      true,
+      `Split WAV header (mimeType=${mimeType}) must decode bit-identical PCM without header leak or sample shift`
+    );
+  }
+
+  // 2a. Tiny non-WAV raw PCM first chunk starting with 'R' (0x52) resolves cleanly without dropping bytes
+  const rawStartingWithR = Buffer.from([0x52, 0x01, 0x02, 0x03, 0x04, 0x05]);
+  const emittedR: Buffer[] = [];
+  await streamNativeSpeech({
+    text: 'Raw R',
+    targetLang: 'en',
+    tone: 'couple',
+    onAudioChunk: (b64) => emittedR.push(Buffer.from(b64, 'base64')),
+    aiClient: makeMockAudioAiClient(async () =>
+      makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: rawStartingWithR.subarray(0, 2).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: rawStartingWithR.subarray(2).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ])
+    ),
+  });
+  assert.equal(Buffer.concat(emittedR).equals(rawStartingWithR), true);
+
+  // 2b. Standalone 2-byte raw PCM clip matching 'RI' prefix flushes on stream end
+  const tinyRiPcm = Buffer.from([0x52, 0x49]);
+  const emittedRi: Buffer[] = [];
+  await streamNativeSpeech({
+    text: 'Tiny RI',
+    targetLang: 'en',
+    tone: 'couple',
+    onAudioChunk: (b64) => emittedRi.push(Buffer.from(b64, 'base64')),
+    aiClient: makeMockAudioAiClient(async () =>
+      makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: tinyRiPcm.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ])
+    ),
+  });
+  assert.equal(Buffer.concat(emittedRi).equals(tinyRiPcm), true);
+
+  // 3. Incomplete RIFF header without `data` chunk is dropped and throws no-audio error
+  const truncatedRiff = fullWav.subarray(0, 32);
+  const emittedTrunc: Buffer[] = [];
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'Truncated WAV',
+        targetLang: 'th',
+        tone: 'couple',
+        skipRetry: true,
+        onAudioChunk: (b64) => emittedTrunc.push(Buffer.from(b64, 'base64')),
+        aiClient: makeMockAudioAiClient(async () =>
+          makeFakeAudioStream([
+            {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: 'audio/wav',
+                          data: truncatedRiff.toString('base64'),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ])
+        ),
+      }),
+    /Speech synthesis did not return audio data\./
+  );
+  assert.equal(emittedTrunc.length, 0);
+
+  // 4. Aborting during Thai same-model retry wait throws abort error (not stale 503) and skips retry
+  const thaiAbortCalls: string[] = [];
+  const thaiAc = new AbortController();
+  await assert.rejects(
+    () =>
+      streamNativeSpeech({
+        text: 'ทดสอบยกเลิก',
+        targetLang: 'th',
+        tone: 'couple',
+        signal: thaiAc.signal,
+        onAudioChunk: () => {},
+        aiClient: makeMockAudioAiClient(async (req) => {
+          thaiAbortCalls.push(req.model);
+          setTimeout(() => thaiAc.abort(new Error('Cancelled during retry backoff')), 25);
+          throw new Error('503 UNAVAILABLE');
+        }),
+      }),
+    /Cancelled during retry backoff/
+  );
+  assert.deepEqual(thaiAbortCalls, ['gemini-3.8-flash-tts']);
+});
+
+test('streamNativeSpeech and synthesizeNativeSpeech honor trimmed voiceNameOverride and fall back to gender voice when blank', async () => {
+  // 1. streamNativeSpeech passes trimmed voiceNameOverride (including across fallback retry)
+  const streamVoices: Array<{ model: string; voiceName?: string }> = [];
+  await streamNativeSpeech({
+    text: 'สวัสดีทุกคน',
+    targetLang: 'en',
+    tone: 'casual',
+    voiceGender: 'female',
+    voiceNameOverride: '  Charon  ',
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      const cfg = req.config as {
+        speechConfig?: {
+          voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+        };
+      };
+      streamVoices.push({
+        model: req.model,
+        voiceName: cfg.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+      });
+      if (streamVoices.length === 1) {
+        throw new Error('503 UNAVAILABLE');
+      }
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: Buffer.alloc(4800, 0x22).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(streamVoices, [
+    { model: 'gemini-3.8-flash-lite-tts', voiceName: 'Charon' },
+    { model: 'gemini-3.8-flash-tts', voiceName: 'Charon' },
+  ]);
+
+  // 2. streamNativeSpeech ignores whitespace-only voiceNameOverride and keeps gender voice
+  const streamFallbackVoices: Array<string | undefined> = [];
+  await streamNativeSpeech({
+    text: 'สวัสดีครับ',
+    targetLang: 'th',
+    tone: 'polite',
+    voiceGender: 'male',
+    voiceNameOverride: '   ',
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      const cfg = req.config as {
+        speechConfig?: {
+          voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+        };
+      };
+      streamFallbackVoices.push(
+        cfg.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName
+      );
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: Buffer.alloc(4800, 0x11).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.deepEqual(streamFallbackVoices, ['Puck']);
+
+  // 3. synthesizeNativeSpeech forwards trimmed voiceNameOverride and preserves default gender behavior when blank/omitted
+  const synthVoices: Array<string | undefined> = [];
+  const makeSynthClient = (): NonNullable<
+    SynthesizeNativeSpeechParams['aiClient']
+  > => ({
+    models: {
+      generateContent: (async (req: unknown) => {
+        const typedReq = req as {
+          config?: {
+            speechConfig?: {
+              voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+            };
+          };
+        };
+        synthVoices.push(
+          typedReq.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig
+            ?.voiceName
+        );
+        return {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;rate=24000',
+                      data: Buffer.alloc(4800, 0x33).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }) as unknown as NonNullable<
+        SynthesizeNativeSpeechParams['aiClient']
+      >['models']['generateContent'],
+    },
+  });
+
+  const synthClient = makeSynthClient();
+  const wavOverride = await synthesizeNativeSpeech({
+    text: 'ยินดีที่ได้รู้จัก',
+    targetLang: 'th',
+    tone: 'polite',
+    voiceGender: 'male',
+    voiceNameOverride: '  Aoede  ',
+    aiClient: synthClient,
+  });
+  assert.ok(wavOverride.length > 0);
+
+  await synthesizeNativeSpeech({
+    text: 'ยินดีที่ได้รู้จัก',
+    targetLang: 'th',
+    tone: 'polite',
+    voiceGender: 'female',
+    voiceNameOverride: '   ',
+    aiClient: synthClient,
+  });
+
+  await synthesizeNativeSpeech({
+    text: 'Hello everyone',
+    targetLang: 'en',
+    tone: 'casual',
+    voiceGender: 'neutral',
+    aiClient: synthClient,
+  });
+
+  assert.deepEqual(synthVoices, ['Aoede', 'Kore', 'Zephyr']);
+});
+
+test('generateNativeTranslation uses schema-locked gemini-3.5-flash-lite minimal thinking, guardrail validation, and honors KHUU_TRANSLATION_MODEL', async () => {
+  const prevEnv = process.env.KHUU_TRANSLATION_MODEL;
+  delete process.env.KHUU_TRANSLATION_MODEL;
+  try {
+    const calls: Array<{
+      model: string;
+      config?: Record<string, unknown>;
+      contents?: unknown;
+    }> = [];
+    const mockClient = {
+      models: {
+        generateContent: async (req: unknown) => {
+          const payload = req as {
+            model: string;
+            config?: Record<string, unknown>;
+            contents?: unknown;
+          };
+          calls.push(payload);
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'สวัสดีครับ',
+            }),
+          };
+        },
+      },
+    };
+
+    const res = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'polite',
+      speakerGender: 'male',
+      contextHistory: [{ speaker: 'en', originalText: 'Hi', translatedText: 'หวัดดี' }],
+      proMode: true,
+      aiClient: mockClient,
+    });
+    assert.equal(res.translation, 'สวัสดีครับ');
+    assert.equal(res.status, 'translated');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.model, 'gemini-3.5-flash-lite');
+    assert.equal(calls[0]?.config?.responseMimeType, 'application/json');
+    assert.deepEqual(
+      (calls[0]?.config?.responseSchema as { required?: string[] })?.required,
+      ['status', 'source_lang', 'target_lang', 'translation']
+    );
+    assert.deepEqual(
+      (calls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })?.thinkingLevel,
+      ThinkingLevel.MINIMAL
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        calls[0]?.config?.thinkingConfig ?? {},
+        'thinkingBudget'
+      ),
+      false
+    );
+    const contents = asString(calls[0]?.contents);
+    assert.match(contents, /<source_utterance lang="en" target="th">Hello<\/source_utterance>/);
+    assert.match(contents, /<readonly_context>/);
+    const sys = asString(calls[0]?.config?.systemInstruction);
+    assert.doesNotMatch(sys, /nuance/i);
+    assert.match(sys, /literal speech-translation compiler/);
+
+    process.env.KHUU_TRANSLATION_MODEL = 'gemini-3.5-flash-lite';
+    const overrideCalls: string[] = [];
+    const overrideRes = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      proMode: true,
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const model = (req as { model: string }).model;
+            overrideCalls.push(model);
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'en',
+                target_lang: 'th',
+                translation: 'หวัดดีนะ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(overrideRes.translation, 'หวัดดีนะ');
+    assert.deepEqual(overrideCalls, ['gemini-3.5-flash-lite']);
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env.KHUU_TRANSLATION_MODEL;
+    } else {
+      process.env.KHUU_TRANSLATION_MODEL = prevEnv;
+    }
+  }
+});
+
+test('generateNativeTranslation guardrail fails closed with one clean zero-history retry before rejecting nuance commentary', async () => {
+  const seenContents: string[] = [];
+  const mockClient = {
+    models: {
+      generateContent: async (req: unknown) => {
+        seenContents.push(asString((req as { contents?: unknown }).contents));
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation:
+              'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal.',
+          }),
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      generateNativeTranslation({
+        text: "Never mind, it's totally fine",
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        contextHistory: [{ speaker: 'en', originalText: 'prior', translatedText: 'ก่อนหน้า' }],
+        aiClient: mockClient,
+      }),
+    /guardrail/i
+  );
+  assert.equal(seenContents.length, 2);
+  assert.match(seenContents[0] ?? '', /<readonly_context>/);
+  assert.doesNotMatch(seenContents[1] ?? '', /<readonly_context>/);
+});
+
+
+
+test('polishRegisterTranslation uses schema-locked gemini-3.5-flash-lite with bounded verified context and partner profile', async () => {
+  const calls: Array<{
+    model: string;
+    contents: unknown;
+    config?: Record<string, unknown>;
+  }> = [];
+  const mockClient = {
+    models: {
+      generateContent: async (req: unknown) => {
+        const payload = req as {
+          model: string;
+          contents?: unknown;
+          config?: Record<string, unknown>;
+        };
+        calls.push({
+          model: payload.model,
+          contents: payload.contents,
+          config: payload.config,
+        });
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation: 'ไม่เป็นไรนะครับ ไม่มีปัญหาเลย',
+          }),
+        };
+      },
+    },
+  };
+
+  const result = await polishRegisterTranslation({
+    sourceText: "Never mind, it's totally fine",
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'formal',
+      customGlossary: { Siam: 'สยาม' },
+    },
+    verifiedContext: [
+      { speaker: 'en', originalText: 'turn1', translatedText: 'หนึ่ง' },
+      { speaker: 'th', originalText: 'turn2', translatedText: 'สอง' },
+      { speaker: 'en', originalText: 'turn3', translatedText: 'สาม' },
+      { speaker: 'th', originalText: 'turn4', translatedText: 'สี่' },
+    ],
+    aiClient: mockClient,
+  });
+
+  assert.equal(result.translation, 'ไม่เป็นไรนะครับ ไม่มีปัญหาเลย');
+  assert.equal(result.model, 'gemini-3.5-flash-lite');
+  assert.equal(result.usedGuardrailFallback, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.model, 'gemini-3.5-flash-lite');
+  assert.equal(calls[0]?.config?.responseMimeType, 'application/json');
+  assert.deepEqual(
+    (calls[0]?.config?.responseSchema as { required?: string[] })?.required,
+    ['status', 'source_lang', 'target_lang', 'translation']
+  );
+  assert.deepEqual(
+    (calls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+      ?.thinkingLevel,
+    ThinkingLevel.MINIMAL
+  );
+  const system = asString(calls[0]?.config?.systemInstruction);
+  assert.match(system, /Register: formal/);
+  assert.match(system, /ครับ/);
+  assert.match(system, /Preferred glossary: "Siam" -> "สยาม"/);
+  const contents = asString(calls[0]?.contents);
+  assert.match(contents, /<readonly_context>/);
+  assert.doesNotMatch(contents, /turn1/);
+  assert.match(contents, /turn2/);
+  assert.match(contents, /turn4/);
+  assert.match(
+    contents,
+    /<source_utterance lang="en" target="th">Never mind, it's totally fine<\/source_utterance>/
+  );
+});
+
+test('polishRegisterTranslation rejects guardrail-violating polish and empty polish responses', async () => {
+  let calls = 0;
+  const metaClient = {
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation:
+              'ไม่เป็นไรนะครับ — This phrase carries a warm Thai nuance that softens the refusal.',
+          }),
+        };
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      polishRegisterTranslation({
+        sourceText: "Never mind, it's totally fine",
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        aiClient: metaClient,
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'length_ratio' ||
+      (err instanceof TranslationGuardrailError &&
+        err.reason === 'meta_commentary')
+  );
+  assert.equal(calls, 2);
+
+  const noopClient = {
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({
+          status: 'noop_same_language',
+          source_lang: 'en',
+          target_lang: 'th',
+          translation: '',
+        }),
+      }),
+    },
+  };
+  await assert.rejects(
+    () =>
+      polishRegisterTranslation({
+        sourceText: 'Hello',
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        aiClient: noopClient,
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError && err.reason === 'empty_output'
+  );
+});
+
+test('streamLiveTextTranslation rejects guardrail-violating streamed output when guardrail context is provided', async () => {
+  const deltas: string[] = [];
+  const aiClient = makeMockAiClient(async () =>
+    createFakeStream([
+      'ไม่เป็นไรนะ — This phrase carries a warm Thai ',
+      'nuance that softens the refusal.',
+    ])
+  );
+
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'Translate literally.',
+        turnPrompt: '<source_utterance lang="en" target="th">Never mind, it\'s totally fine</source_utterance>',
+        sourceText: "Never mind, it's totally fine",
+        targetLang: 'th',
+        onTextDelta: (d) => deltas.push(d),
+        aiClient,
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'length_ratio'
+  );
+  assert.equal(deltas.join(''), 'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal.');
+});

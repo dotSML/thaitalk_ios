@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" id="viewport-meta" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Khuu — Real-Time English, Estonian &amp; Thai Voice Translator</title>
+    <meta
+      name="description"
+      content="Real-time English, Estonian, and Thai voice interpreter PWA with face-to-face live translation, multi-speaker Gathering Mode, 2-phone walkie-talkie rooms, and phonetic guides."
+    />
+    <meta property="og:title" content="Khuu — Real-Time English, Estonian &amp; Thai Voice Translator" />
+    <meta
+      property="og:description"
+      content="Real-time English, Estonian, and Thai voice interpreter PWA with face-to-face live translation, multi-speaker Gathering Mode, 2-phone walkie-talkie rooms, and phonetic guides."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" id="theme-color-meta" content="#F6FAF9" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Khuu" />
+    <script>
+      (function () {
+        try {
+          var nav = window.navigator || {};
+          var ua = nav.userAgent || '';
+          var isIPad =
+            !/iPhone|iPod/i.test(ua) &&
+            (/iPad/i.test(ua) ||
+              ((nav.platform === 'MacIntel' || /Macintosh/i.test(ua)) &&
+                nav.maxTouchPoints > 1));
+          var vpMeta = document.getElementById('viewport-meta');
+          if (vpMeta && isIPad) {
+            vpMeta.setAttribute('content', 'width=device-width, initial-scale=1.0');
+          }
+
+          var raw = localStorage.getItem('khuu_user_settings_v1');
+          var parsedSettings = raw ? JSON.parse(raw) : null;
+          var isDark = Boolean(parsedSettings && parsedSettings.darkMode);
+          var prefsRaw = localStorage.getItem('khuu_f2f_prefs_v1');
+          var parsedPrefs = prefsRaw ? JSON.parse(prefsRaw) : null;
+          var swapped = Boolean(parsedPrefs && parsedPrefs.swapped);
+          var search = window.location ? window.location.search || '' : '';
+          var isWalkie = /[?&](room=|mode=walkie)/i.test(search);
+
+          var bg = isWalkie
+            ? isDark
+              ? '#111923'
+              : '#FFFFFF'
+            : swapped
+            ? isDark
+              ? '#0B1117'
+              : '#F8FAFC'
+            : isDark
+            ? '#0D1519'
+            : '#F6FAF9';
+
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          root.style.backgroundColor = bg;
+          var meta = document.getElementById('theme-color-meta');
+          if (meta) meta.setAttribute('content', bg);
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F8F9FA] text-slate-900 dark:bg-[#0B1117] dark:text-slate-100 antialiased selection:bg-blue-600/20">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

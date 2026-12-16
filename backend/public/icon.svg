@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E3A5F"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="sapphire" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- Left English speech bubble -->
+  <path d="M128 164C128 138 149 117 175 117H289C315 117 336 138 336 164V234C336 260 315 281 289 281H198L148 318V281C136 274 128 256 128 234V164Z" fill="url(#sapphire)"/>
+  <!-- Right Thai speech bubble -->
+  <path d="M176 264C176 238 197 217 223 217H337C363 217 384 238 384 264V334C384 356 376 374 364 381V418L314 381H223C197 381 176 360 176 334V264Z" fill="url(#teal)" opacity="0.96"/>
+  <!-- Minimal audio wave bars inside bottom bubble -->
+  <rect x="242" y="284" width="14" height="32" rx="7" fill="#FFFFFF"/>
+  <rect x="273" y="268" width="14" height="64" rx="7" fill="#FFFFFF"/>
+  <rect x="304" y="284" width="14" height="32" rx="7" fill="#FFFFFF"/>
+  <!-- Minimal EN dots inside top bubble -->
+  <circle cx="204" cy="186" r="10" fill="#FFFFFF" opacity="0.92"/>
+  <circle cx="240" cy="186" r="10" fill="#FFFFFF" opacity="0.92"/>
+</svg>

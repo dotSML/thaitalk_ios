@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflare-ddns-khuu-sml
+  namespace: default
+  labels:
+    app: cloudflare-ddns-khuu-sml
+    app.kubernetes.io/part-of: khuu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cloudflare-ddns-khuu-sml
+  template:
+    metadata:
+      labels:
+        app: cloudflare-ddns-khuu-sml
+    spec:
+      containers:
+        - name: cloudflare-ddns
+          image: oznu/cloudflare-ddns:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ZONE
+              value: "sml.ee"
+            - name: SUBDOMAIN
+              value: "khuu"
+            - name: PROXIED
+              value: "false"
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflare-ddns-secret
+                  key: api-key
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

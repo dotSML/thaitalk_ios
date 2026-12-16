@@ -1,0 +1,111 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: khuu-config
+  namespace: khuu
+  labels:
+    app.kubernetes.io/part-of: khuu
+data:
+  NODE_ENV: "production"
+  PORT: "3000"
+  TRUST_PROXY: "1"
+  KHUU_DATA_DIR: "/app/data"
+  VAPID_KEYS_PATH: "/app/data/.vapid-keys.json"
+  ALLOWED_WS_ORIGINS: "https://khuu.sml.ee"
+  DISABLE_CLIENT_DEV_CONFIG: "0"
+  APP_URL: "https://khuu.sml.ee"
+  SONIOX_WS_URL: "wss://stt-rt.soniox.com/transcribe-websocket"
+  KHUU_TRANSLATION_MODEL: "gemini-3.1-flash-lite"
+  KHUU_TRANSCRIBE_FALLBACK_MODEL: "gemini-3.1-flash-lite"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: khuu
+  namespace: khuu
+  labels:
+    app: khuu
+    app.kubernetes.io/part-of: khuu
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: khuu
+  template:
+    metadata:
+      labels:
+        app: khuu
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: fix-data-perms
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - mkdir -p /app/data/sidestore && chown -R 1000:1000 /app/data
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+      containers:
+        - name: khuu
+          image: docker.io/stenml/khuu:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: khuu-config
+            - secretRef:
+                name: khuu-secrets
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /api/ready
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: khuu-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: khuu
+  namespace: khuu
+  labels:
+    app: khuu
+    app.kubernetes.io/part-of: khuu
+spec:
+  type: ClusterIP
+  selector:
+    app: khuu
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+      protocol: TCP

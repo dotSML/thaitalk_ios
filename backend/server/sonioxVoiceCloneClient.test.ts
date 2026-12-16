@@ -1,0 +1,956 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  SONIOX_VOICE_API_BASE_URL,
+  SONIOX_VOICE_EU_API_BASE_URL,
+  SonioxEphemeralVoiceManager,
+  createSonioxClonedVoice,
+  deleteSonioxClonedVoice,
+  getSonioxVoiceStatus,
+  pcm16BufferToWavBuffer,
+  resolveSonioxVoiceApiBaseUrl,
+  waitForSonioxVoiceReady,
+} from './sonioxVoiceCloneClient.ts';
+
+async function withMockServer(
+  handler: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ) => void | Promise<void>,
+  run: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const server = http.createServer((req, res) => {
+    void Promise.resolve(handler(req, res));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  const port = (server.address() as AddressInfo).port;
+  try {
+    await run(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+  }
+}
+
+async function readRequestBuffer(req: http.IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(
+      Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    );
+  }
+  return Buffer.concat(chunks);
+}
+
+interface ParsedMultipartPart {
+  name: string;
+  filename?: string;
+  contentType?: string;
+  body: Buffer;
+}
+
+function parseMultipartFormData(
+  contentTypeHeader: string | undefined,
+  rawBody: Buffer
+): ParsedMultipartPart[] {
+  assert.ok(contentTypeHeader, 'Expected Content-Type header');
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(
+    contentTypeHeader
+  );
+  assert.ok(boundaryMatch, `Missing multipart boundary in ${contentTypeHeader}`);
+  const boundary = boundaryMatch[1] ?? boundaryMatch[2]!;
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const headerSep = Buffer.from('\r\n\r\n', 'latin1');
+
+  const parts: ParsedMultipartPart[] = [];
+  let searchFrom = rawBody.indexOf(delimiter);
+  while (searchFrom !== -1) {
+    const partStart = searchFrom + delimiter.length;
+    if (
+      rawBody[partStart] === 0x2d &&
+      rawBody[partStart + 1] === 0x2d
+    ) {
+      // Closing `--boundary--`
+      break;
+    }
+    const contentStart =
+      rawBody[partStart] === 0x0d && rawBody[partStart + 1] === 0x0a
+        ? partStart + 2
+        : partStart;
+    const nextDelimiter = rawBody.indexOf(delimiter, contentStart);
+    if (nextDelimiter === -1) break;
+
+    const headerEnd = rawBody.indexOf(headerSep, contentStart);
+    assert.ok(
+      headerEnd !== -1 && headerEnd < nextDelimiter,
+      'Malformed multipart headers'
+    );
+    const headerBlock = rawBody
+      .subarray(contentStart, headerEnd)
+      .toString('utf8');
+    let bodyEnd = nextDelimiter;
+    if (
+      bodyEnd >= 2 &&
+      rawBody[bodyEnd - 2] === 0x0d &&
+      rawBody[bodyEnd - 1] === 0x0a
+    ) {
+      bodyEnd -= 2;
+    }
+    const body = rawBody.subarray(headerEnd + 4, bodyEnd);
+
+    const dispLine = headerBlock
+      .split('\r\n')
+      .find((line) => /^content-disposition:/i.test(line));
+    const typeLine = headerBlock
+      .split('\r\n')
+      .find((line) => /^content-type:/i.test(line));
+    const nameMatch = /\bname="([^"]+)"/.exec(dispLine ?? '');
+    const fileMatch = /\bfilename="([^"]+)"/.exec(dispLine ?? '');
+    assert.ok(nameMatch?.[1], `Missing part name in ${headerBlock}`);
+
+    parts.push({
+      name: nameMatch[1],
+      filename: fileMatch?.[1],
+      contentType: typeLine?.split(':').slice(1).join(':').trim(),
+      body,
+    });
+    searchFrom = nextDelimiter;
+  }
+  return parts;
+}
+
+test('resolveSonioxVoiceApiBaseUrl maps EU and Global regions to their region-scoped Soniox REST endpoints', () => {
+  assert.equal(SONIOX_VOICE_EU_API_BASE_URL, 'https://api.eu.soniox.com');
+  assert.equal(SONIOX_VOICE_API_BASE_URL, 'https://api.soniox.com');
+  assert.equal(
+    resolveSonioxVoiceApiBaseUrl('eu'),
+    'https://api.eu.soniox.com'
+  );
+  assert.equal(
+    resolveSonioxVoiceApiBaseUrl('global'),
+    'https://api.soniox.com'
+  );
+});
+
+test('pcm16BufferToWavBuffer builds a valid 44-byte mono PCM16 RIFF/WAVE header with even-byte alignment', () => {
+  const rawPcm = Buffer.from([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+  const wav = pcm16BufferToWavBuffer(rawPcm, 16000);
+
+  assert.equal(wav.length, 44 + 6);
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.readUInt32LE(4), 36 + 6);
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.toString('ascii', 12, 16), 'fmt ');
+  assert.equal(wav.readUInt32LE(16), 16); // PCM chunk size
+  assert.equal(wav.readUInt16LE(20), 1); // PCM format
+  assert.equal(wav.readUInt16LE(22), 1); // Mono
+  assert.equal(wav.readUInt32LE(24), 16000); // Sample rate
+  assert.equal(wav.readUInt32LE(28), 32000); // Byte rate
+  assert.equal(wav.readUInt16LE(32), 2); // Block align
+  assert.equal(wav.readUInt16LE(34), 16); // Bits per sample
+  assert.equal(wav.toString('ascii', 36, 40), 'data');
+  assert.equal(wav.readUInt32LE(40), 6);
+  assert.equal(wav.subarray(44).equals(rawPcm), true);
+
+  // Odd-length Uint8Array slice with non-zero byteOffset trims trailing odd byte
+  const backing = new Uint8Array([0xaa, 0xbb, 0x01, 0x02, 0x03, 0x04, 0x99]);
+  const oddView = backing.subarray(2, 7); // 5 bytes -> aligned to 4 bytes
+  const wav8k = pcm16BufferToWavBuffer(oddView, 8000);
+  assert.equal(wav8k.length, 44 + 4);
+  assert.equal(wav8k.readUInt32LE(4), 40);
+  assert.equal(wav8k.readUInt32LE(24), 8000);
+  assert.equal(wav8k.readUInt32LE(28), 16000);
+  assert.equal(wav8k.readUInt32LE(40), 4);
+  assert.deepEqual(
+    Array.from(wav8k.subarray(44)),
+    [0x01, 0x02, 0x03, 0x04]
+  );
+
+  // Empty/1-byte input and invalid sampleRate fall back safely
+  const emptyWav = pcm16BufferToWavBuffer(Buffer.from([0x7f]), -100);
+  assert.equal(emptyWav.length, 44);
+  assert.equal(emptyWav.readUInt32LE(4), 36);
+  assert.equal(emptyWav.readUInt32LE(24), 16000);
+  assert.equal(emptyWav.readUInt32LE(40), 0);
+});
+
+test('createSonioxClonedVoice sends Bearer auth, sanitized multipart name, and WAV blob, and validates errors', async () => {
+  const pcm = Buffer.alloc(640, 0x2a);
+  const wav = pcm16BufferToWavBuffer(pcm, 16000);
+
+  let seenMethod = '';
+  let seenPath = '';
+  let seenAuth = '';
+  let seenParts: ParsedMultipartPart[] = [];
+
+  await withMockServer(
+    async (req, res) => {
+      seenMethod = req.method ?? '';
+      seenPath = req.url ?? '';
+      seenAuth = String(req.headers.authorization ?? '');
+      const rawBody = await readRequestBuffer(req);
+      seenParts = parseMultipartFormData(req.headers['content-type'], rawBody);
+
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_abc123',
+          name: seenParts.find((p) => p.name === 'name')?.body.toString('utf8'),
+          models: [
+            {
+              model: 'tts-rt-v2',
+              status: 'processing',
+              error_type: null,
+              error_message: null,
+            },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const longDirtyName = `  ../spk\u0007/"${'x'.repeat(160)}  `;
+      const created = await createSonioxClonedVoice({
+        apiKey: 'sx_test_key_01',
+        name: longDirtyName,
+        wavBuffer: wav,
+        baseUrl: `${baseUrl}/`,
+      });
+
+      assert.equal(seenMethod, 'POST');
+      assert.equal(seenPath, '/v1/voices');
+      assert.equal(seenAuth, 'Bearer sx_test_key_01');
+
+      const namePart = seenParts.find((p) => p.name === 'name');
+      const filePart = seenParts.find((p) => p.name === 'file');
+      assert.ok(namePart, 'Expected multipart name field');
+      assert.ok(filePart, 'Expected multipart file field');
+
+      const sentName = namePart.body.toString('utf8');
+      assert.ok(sentName.length >= 1 && sentName.length <= 128);
+      assert.equal(sentName.includes('/'), false);
+      assert.equal(sentName.includes('"'), false);
+      assert.equal(sentName.includes('\u0007'), false);
+      assert.equal(filePart.filename, `${sentName}.wav`);
+      assert.equal(filePart.contentType, 'audio/wav');
+      assert.equal(filePart.body.equals(wav), true);
+
+      assert.equal(created.id, 'voice_abc123');
+      assert.equal(created.name, sentName);
+      assert.deepEqual(created.models, [
+        {
+          model: 'tts-rt-v2',
+          status: 'processing',
+          error_type: null,
+          error_message: null,
+        },
+      ]);
+    }
+  );
+
+  // Error responses: HTTP 400 and 200 missing id
+  let reqIdx = 0;
+  await withMockServer(
+    (_req, res) => {
+      reqIdx += 1;
+      if (reqIdx === 1) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error_message: 'Audio sample too short' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ name: 'missing-id' }));
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        () =>
+          createSonioxClonedVoice({
+            apiKey: 'sx_test_key',
+            name: 'test-voice',
+            wavBuffer: wav,
+            baseUrl,
+          }),
+        /HTTP 400.*Audio sample too short/
+      );
+      await assert.rejects(
+        () =>
+          createSonioxClonedVoice({
+            apiKey: 'sx_test_key',
+            name: 'test-voice',
+            wavBuffer: wav,
+            baseUrl,
+          }),
+        /missing a valid voice id/i
+      );
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      createSonioxClonedVoice({
+        apiKey: 'unused',
+        name: 'test-voice',
+        wavBuffer: wav,
+      }),
+    /API key is required/i
+  );
+  await assert.rejects(
+    () =>
+      createSonioxClonedVoice({
+        apiKey: 'sx_key',
+        name: 'test-voice',
+        wavBuffer: Buffer.alloc(0),
+      }),
+    /non-empty WAV buffer/i
+  );
+});
+
+test('getSonioxVoiceStatus and waitForSonioxVoiceReady handle polling transitions, failures, timeouts, aborts, and network errors without throwing', async () => {
+  // 1. Poll processing -> processing -> ready (ignoring other already-ready models)
+  let pollCount = 0;
+  let seenAuth = '';
+  let seenPath = '';
+
+  await withMockServer(
+    (req, res) => {
+      pollCount += 1;
+      seenAuth = String(req.headers.authorization ?? '');
+      seenPath = req.url ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const targetStatus = pollCount < 3 ? 'processing' : 'ready';
+      res.end(
+        JSON.stringify({
+          id: 'voice/special id',
+          name: 'spk-1',
+          models: [
+            { model: 'other-model', status: 'ready' },
+            { model: 'tts-rt-v2', status: targetStatus },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const singleStatus = await getSonioxVoiceStatus({
+        apiKey: 'sx_poll_key',
+        voiceId: 'voice/special id',
+        baseUrl,
+      });
+      assert.equal(seenAuth, 'Bearer sx_poll_key');
+      assert.equal(seenPath, '/v1/voices/voice%2Fspecial%20id');
+      assert.equal(singleStatus.id, 'voice/special id');
+      assert.equal(singleStatus.models?.[1]?.status, 'processing');
+
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_poll_key',
+        voiceId: 'voice/special id',
+        targetModel: 'tts-rt-v2',
+        baseUrl,
+        timeoutMs: 2_000,
+        pollIntervalMs: 15,
+      });
+      assert.equal(ready, true);
+      assert.equal(pollCount, 3);
+    }
+  );
+
+  // 2. Single-model entry fallback resolves true even if model name differs
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_single',
+          name: 'single',
+          models: [{ model: 'tts-v2-default', status: 'ready' }],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'voice_single',
+        targetModel: 'tts-rt-v2',
+        baseUrl,
+        timeoutMs: 1_000,
+        pollIntervalMs: 10,
+      });
+      assert.equal(ready, true);
+    }
+  );
+
+  // 3. Immediate false on 'failed' or 'error' (no extra polls!)
+  for (const terminalStatus of ['failed', 'error']) {
+    let calls = 0;
+    await withMockServer(
+      (_req, res) => {
+        calls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'voice_bad',
+            name: 'bad',
+            models: [
+              {
+                model: 'tts-rt-v2',
+                status: terminalStatus,
+                error_type: 'invalid_audio',
+                error_message: 'Clip too noisy',
+              },
+            ],
+          })
+        );
+      },
+      async (baseUrl) => {
+        const ready = await waitForSonioxVoiceReady({
+          apiKey: 'sx_key',
+          voiceId: 'voice_bad',
+          baseUrl,
+          timeoutMs: 2_000,
+          pollIntervalMs: 15,
+        });
+        assert.equal(ready, false);
+        assert.equal(calls, 1);
+      }
+    );
+  }
+
+  // 4. Timeout resolves false cleanly
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_slow',
+          name: 'slow',
+          models: [{ model: 'tts-rt-v2', status: 'processing' }],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'voice_slow',
+        baseUrl,
+        timeoutMs: 55,
+        pollIntervalMs: 20,
+      });
+      assert.equal(ready, false);
+    }
+  );
+
+  // 5. AbortSignal resolves false immediately during poll sleep
+  await withMockServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_abort',
+          name: 'abort',
+          models: [{ model: 'tts-rt-v2', status: 'processing' }],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const ac = new AbortController();
+      const started = Date.now();
+      setTimeout(() => ac.abort(new Error('cancelled')), 25);
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'voice_abort',
+        baseUrl,
+        timeoutMs: 5_000,
+        pollIntervalMs: 2_000,
+        signal: ac.signal,
+      });
+      assert.equal(ready, false);
+      assert.ok(Date.now() - started < 500, 'Expected immediate return on abort');
+    }
+  );
+
+  // 6. Network / HTTP error resolves false without throwing
+  const networkFailed = await waitForSonioxVoiceReady({
+    apiKey: 'sx_key',
+    voiceId: 'voice_net',
+    baseUrl: 'http://127.0.0.1:1',
+    timeoutMs: 1_000,
+    pollIntervalMs: 20,
+  });
+  assert.equal(networkFailed, false);
+});
+
+test('deleteSonioxClonedVoice returns true on 2xx/404 and false quietly on server/network failures', async () => {
+  const statuses = [204, 200, 404, 500];
+  let idx = 0;
+  const seenDeletes: Array<{ method: string; url: string; auth: string }> = [];
+
+  await withMockServer(
+    (req, res) => {
+      seenDeletes.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        auth: String(req.headers.authorization ?? ''),
+      });
+      const code = statuses[idx++] ?? 500;
+      res.writeHead(code);
+      res.end();
+    },
+    async (baseUrl) => {
+      assert.equal(
+        await deleteSonioxClonedVoice({
+          apiKey: 'sx_del_key',
+          voiceId: 'voice_1',
+          baseUrl,
+        }),
+        true
+      );
+      assert.equal(
+        await deleteSonioxClonedVoice({
+          apiKey: 'sx_del_key',
+          voiceId: 'voice_2',
+          baseUrl,
+        }),
+        true
+      );
+      assert.equal(
+        await deleteSonioxClonedVoice({
+          apiKey: 'sx_del_key',
+          voiceId: 'voice_missing',
+          baseUrl,
+        }),
+        true
+      );
+      assert.equal(
+        await deleteSonioxClonedVoice({
+          apiKey: 'sx_del_key',
+          voiceId: 'voice_err',
+          baseUrl,
+        }),
+        false
+      );
+    }
+  );
+
+  assert.equal(seenDeletes.length, 4);
+  assert.equal(seenDeletes[0]?.method, 'DELETE');
+  assert.equal(seenDeletes[0]?.url, '/v1/voices/voice_1');
+  assert.equal(seenDeletes[0]?.auth, 'Bearer sx_del_key');
+
+  assert.equal(
+    await deleteSonioxClonedVoice({
+      apiKey: 'sx_del_key',
+      voiceId: 'voice_offline',
+      baseUrl: 'http://127.0.0.1:1',
+      timeoutMs: 500,
+    }),
+    false
+  );
+});
+
+test('SonioxEphemeralVoiceManager handles polling readiness, deduplication, maxClones cap, failed auto-delete, and idempotent cleanupAll', async () => {
+  let nextId = 0;
+  const voicePollCounts = new Map<string, number>();
+  const voiceModeById = new Map<string, 'ready-after-2' | 'fail'>();
+  const createdIds: string[] = [];
+  const deletedIds: string[] = [];
+
+  await withMockServer(
+    async (req, res) => {
+      const url = req.url ?? '';
+      if (req.method === 'POST' && url === '/v1/voices') {
+        const raw = await readRequestBuffer(req);
+        const parts = parseMultipartFormData(req.headers['content-type'], raw);
+        const name =
+          parts.find((p) => p.name === 'name')?.body.toString('utf8') ?? '';
+        nextId += 1;
+        const id = `v_${nextId}`;
+        createdIds.push(id);
+        voicePollCounts.set(id, 0);
+        voiceModeById.set(
+          id,
+          name.includes('fail') ? 'fail' : 'ready-after-2'
+        );
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id,
+            name,
+            models: [{ model: 'tts-rt-v2', status: 'processing' }],
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'GET' && url.startsWith('/v1/voices/')) {
+        const id = decodeURIComponent(url.slice('/v1/voices/'.length));
+        const count = (voicePollCounts.get(id) ?? 0) + 1;
+        voicePollCounts.set(id, count);
+        const mode = voiceModeById.get(id) ?? 'ready-after-2';
+        const status =
+          mode === 'fail'
+            ? 'failed'
+            : count >= 2
+            ? 'ready'
+            : 'processing';
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id,
+            name: id,
+            models: [
+              {
+                model: 'tts-rt-v2',
+                status,
+                error_message: mode === 'fail' ? 'Low SNR audio' : null,
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'DELETE' && url.startsWith('/v1/voices/')) {
+        const id = decodeURIComponent(url.slice('/v1/voices/'.length));
+        deletedIds.push(id);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const manager = new SonioxEphemeralVoiceManager({
+        apiKey: 'sx_mgr_key',
+        sessionTag: 'gathering-1',
+        maxClones: 2,
+        baseUrl,
+        pollTimeoutMs: 2_000,
+        pollIntervalMs: 15,
+      });
+
+      const samplePcm = Buffer.alloc(1_600, 0x11);
+
+      // 1. Failing speaker is auto-deleted and triggers onFailed without locking a slot
+      let failedReason = '';
+      const failedDone = new Promise<void>((resolve) => {
+        const accepted = manager.enrollSpeakerVoice('fail-spk', samplePcm, 16000, {
+          onFailed: (reason) => {
+            failedReason = reason;
+            resolve();
+          },
+        });
+        assert.equal(accepted, true);
+      });
+      await failedDone;
+      assert.ok(failedReason.length > 0);
+      assert.equal(manager.getClonedVoiceId('fail-spk'), undefined);
+      assert.deepEqual(deletedIds, ['v_1']);
+
+      // 2. Enroll 2 valid speakers up to maxClones=2; duplicate & 3rd speaker rejected
+      const readyEvents: Array<{ speaker: string; voiceId: string }> = [];
+      let resolveSpk1!: () => void;
+      let resolveSpk2!: () => void;
+      const spk1Done = new Promise<void>((r) => {
+        resolveSpk1 = r;
+      });
+      const spk2Done = new Promise<void>((r) => {
+        resolveSpk2 = r;
+      });
+
+      assert.equal(
+        manager.enrollSpeakerVoice('1', samplePcm, 16000, {
+          onReady: (voiceId) => {
+            readyEvents.push({ speaker: '1', voiceId });
+            resolveSpk1();
+          },
+        }),
+        true
+      );
+      // Duplicate while cloning -> rejected
+      assert.equal(manager.enrollSpeakerVoice('1', samplePcm, 16000), false);
+      // Not ready yet while polling
+      assert.equal(manager.getClonedVoiceId('1'), undefined);
+
+      assert.equal(
+        manager.enrollSpeakerVoice('2', samplePcm, 16000, {
+          onReady: (voiceId) => {
+            readyEvents.push({ speaker: '2', voiceId });
+            resolveSpk2();
+          },
+        }),
+        true
+      );
+      // maxClones = 2 reached -> speaker 3 rejected
+      assert.equal(manager.enrollSpeakerVoice('3', samplePcm, 16000), false);
+
+      await Promise.all([spk1Done, spk2Done]);
+      assert.equal(manager.getClonedVoiceId('1'), 'v_2');
+      assert.equal(manager.getClonedVoiceId('2'), 'v_3');
+      // Duplicate after ready -> rejected
+      assert.equal(manager.enrollSpeakerVoice('1', samplePcm, 16000), false);
+      assert.equal(readyEvents.length, 2);
+
+      // 3. cleanupAll deletes every tracked voice and is idempotent across concurrent/repeated calls
+      await Promise.all([manager.cleanupAll(), manager.cleanupAll()]);
+      await manager.cleanupAll();
+
+      assert.equal(manager.getClonedVoiceId('1'), undefined);
+      assert.equal(manager.getClonedVoiceId('2'), undefined);
+      assert.equal(manager.enrollSpeakerVoice('4', samplePcm, 16000), false);
+
+      assert.deepEqual([...createdIds].sort(), ['v_1', 'v_2', 'v_3']);
+      // Exactly one DELETE per created voice (v_1 auto-deleted on failure, v_2 & v_3 on cleanupAll)
+      assert.deepEqual([...deletedIds].sort(), ['v_1', 'v_2', 'v_3']);
+      assert.equal(deletedIds.length, 3);
+    }
+  );
+});
+
+test('SonioxEphemeralVoiceManager cleanupAll deletes voices created right before/during mid-flight close without hanging', async () => {
+  const deletedIds: string[] = [];
+  let resolvePollStarted!: () => void;
+  const pollStarted = new Promise<void>((r) => {
+    resolvePollStarted = r;
+  });
+  let resolveUploadStarted!: () => void;
+  const uploadStarted = new Promise<void>((r) => {
+    resolveUploadStarted = r;
+  });
+  const openResponses: http.ServerResponse[] = [];
+  let postCount = 0;
+
+  await withMockServer(
+    async (req, res) => {
+      const url = req.url ?? '';
+      if (req.method === 'POST' && url === '/v1/voices') {
+        postCount += 1;
+        await readRequestBuffer(req);
+        if (postCount === 1) {
+          // Speaker 1: POST succeeds immediately; GET polling will stay processing
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'v_midpoll',
+              name: 'midpoll',
+              models: [{ model: 'tts-rt-v2', status: 'processing' }],
+            })
+          );
+          return;
+        }
+        // Speaker 2: POST hangs mid-upload until aborted by cleanupAll
+        openResponses.push(res);
+        resolveUploadStarted();
+        return;
+      }
+
+      if (req.method === 'GET' && url === '/v1/voices/v_midpoll') {
+        resolvePollStarted();
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'v_midpoll',
+            name: 'midpoll',
+            models: [{ model: 'tts-rt-v2', status: 'processing' }],
+          })
+        );
+        return;
+      }
+
+      if (req.method === 'DELETE' && url.startsWith('/v1/voices/')) {
+        const id = decodeURIComponent(url.slice('/v1/voices/'.length));
+        deletedIds.push(id);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const manager = new SonioxEphemeralVoiceManager({
+        apiKey: 'sx_midflight_key',
+        sessionTag: 'midflight',
+        baseUrl,
+        uploadTimeoutMs: 10_000,
+        pollTimeoutMs: 10_000,
+        pollIntervalMs: 5_000,
+      });
+
+      const samplePcm = Buffer.alloc(800, 0x33);
+      let readyCalled = false;
+      let failedCalled = false;
+
+      assert.equal(
+        manager.enrollSpeakerVoice('spk-poll', samplePcm, 16000, {
+          onReady: () => {
+            readyCalled = true;
+          },
+          onFailed: () => {
+            failedCalled = true;
+          },
+        }),
+        true
+      );
+      await pollStarted;
+
+      assert.equal(
+        manager.enrollSpeakerVoice('spk-upload', samplePcm, 16000, {
+          onReady: () => {
+            readyCalled = true;
+          },
+          onFailed: () => {
+            failedCalled = true;
+          },
+        }),
+        true
+      );
+      await uploadStarted;
+
+      const startedCleanup = Date.now();
+      await manager.cleanupAll();
+      const cleanupElapsedMs = Date.now() - startedCleanup;
+
+      for (const openRes of openResponses) {
+        if (!openRes.writableEnded) openRes.end();
+      }
+
+      assert.ok(
+        cleanupElapsedMs < 1_000,
+        `Expected cleanupAll to abort mid-flight requests promptly, took ${cleanupElapsedMs}ms`
+      );
+      assert.deepEqual(deletedIds, ['v_midpoll']);
+      assert.equal(readyCalled, false);
+      assert.equal(failedCalled, false);
+      assert.equal(manager.getClonedVoiceId('spk-poll'), undefined);
+    }
+  );
+});
+
+test('SonioxEphemeralVoiceManager handles immediate POST ready/failed responses and upload HTTP errors cleanly', async () => {
+  const deletedIds: string[] = [];
+  let getCalls = 0;
+
+  await withMockServer(
+    async (req, res) => {
+      const url = req.url ?? '';
+      if (req.method === 'POST' && url === '/v1/voices') {
+        const raw = await readRequestBuffer(req);
+        const parts = parseMultipartFormData(req.headers['content-type'], raw);
+        const name =
+          parts.find((p) => p.name === 'name')?.body.toString('utf8') ?? '';
+
+        if (name.includes('instant-ready')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'v_instant_ready',
+              name,
+              models: [{ model: 'tts-rt-v2', status: 'ready' }],
+            })
+          );
+          return;
+        }
+        if (name.includes('instant-fail')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'v_instant_fail',
+              name,
+              models: [
+                {
+                  model: 'tts-rt-v2',
+                  status: 'error',
+                  error_message: 'Unsupported audio clip',
+                },
+              ],
+            })
+          );
+          return;
+        }
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Internal clone failure' }));
+        return;
+      }
+
+      if (req.method === 'GET' && url.startsWith('/v1/voices/')) {
+        getCalls += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'unexpected', name: 'unexpected' }));
+        return;
+      }
+
+      if (req.method === 'DELETE' && url.startsWith('/v1/voices/')) {
+        deletedIds.push(decodeURIComponent(url.slice('/v1/voices/'.length)));
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const manager = new SonioxEphemeralVoiceManager({
+        apiKey: 'sx_instant_key',
+        sessionTag: '   ',
+        baseUrl,
+      });
+      const pcm = Buffer.alloc(640, 0x15);
+
+      const readyVoiceId = await new Promise<string>((resolve) => {
+        assert.equal(
+          manager.enrollSpeakerVoice('instant-ready', pcm, 16000, {
+            onReady: resolve,
+          }),
+          true
+        );
+      });
+      assert.equal(readyVoiceId, 'v_instant_ready');
+      assert.equal(manager.getClonedVoiceId('instant-ready'), 'v_instant_ready');
+
+      const instantFailReason = await new Promise<string>((resolve) => {
+        assert.equal(
+          manager.enrollSpeakerVoice('instant-fail', pcm, 16000, {
+            onFailed: resolve,
+          }),
+          true
+        );
+      });
+      assert.equal(instantFailReason, 'Unsupported audio clip');
+      assert.equal(manager.getClonedVoiceId('instant-fail'), undefined);
+
+      const uploadErrReason = await new Promise<string>((resolve) => {
+        assert.equal(
+          manager.enrollSpeakerVoice('upload-err', pcm, 16000, {
+            onFailed: resolve,
+          }),
+          true
+        );
+      });
+      assert.match(uploadErrReason, /HTTP 500.*Internal clone failure/);
+      assert.equal(manager.getClonedVoiceId('upload-err'), undefined);
+
+      // Invalid/empty inputs rejected cleanly
+      assert.equal(manager.enrollSpeakerVoice('', pcm, 16000), false);
+      assert.equal(manager.enrollSpeakerVoice('tiny', Buffer.from([1]), 16000), false);
+
+      await manager.cleanupAll();
+      assert.equal(getCalls, 0);
+      assert.deepEqual([...deletedIds].sort(), [
+        'v_instant_fail',
+        'v_instant_ready',
+      ]);
+    }
+  );
+});

@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "Khuu — Native English & Thai Translator",
+  "short_name": "Khuu",
+  "description": "Real-time turn-by-turn English and Thai voice translator crafted for couples, with 2-phone walkie-talkie rooms and push notifications.",
+  "theme_color": "#F8F9FA",
+  "background_color": "#F8F9FA",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

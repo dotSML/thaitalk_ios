@@ -1,0 +1,448 @@
+import type { GoogleGenAI, LiveServerMessage } from '@google/genai';
+import type { WebSocket } from 'ws';
+import type {
+  ContextMessage,
+  GatheringSpeakerProfile,
+  GatheringSpeakerVoiceStatus,
+  LanguageCode,
+  LiveDirection,
+  LiveHealthEvent,
+  LiveModelId,
+  LivePausePacing,
+  LiveScenePreset,
+  LiveTtsBackend,
+  LiveTurnTelemetry,
+  PartnerLanguage,
+  PartnerProfile,
+  SpeakerGender,
+  SpeakerMemory,
+  ToneRegister,
+  UncertainSpan,
+} from '../src/types/translator.ts';
+import type {
+  GeminiTtsVoice,
+  ServerDevConfig,
+  SonioxTtsVoice,
+} from '../src/utils/devSettings.ts';
+import type {
+  ClientPlaybackStateEvent,
+  SanitizedAmbientUpdate,
+  SanitizedGatheringSpeakerUpdate,
+  SanitizedMemoryUpdate,
+} from '../src/utils/liveProtocolLogic.ts';
+import type {
+  CompletedSonioxTurn,
+  SonioxGeminiSlotConfig,
+  SonioxSessionContextTracker,
+  SonioxStreamMessage,
+} from '../src/utils/sonioxLiveLogic.ts';
+import type {
+  SonioxLaneId,
+  SpokenAudioTurnSequencer,
+  SpokenOutputEchoTracker,
+} from '../src/utils/sonioxDuplexLogic.ts';
+import type {
+  SonioxRegion,
+  SonioxTtsWebSocketClient,
+} from './sonioxTtsClient.ts';
+import type { SonioxEphemeralVoiceManager } from './sonioxVoiceCloneClient.ts';
+import type {
+  StreamLiveTextTranslationParams,
+  StreamLiveTextTranslationResult,
+  streamNativeSpeech,
+  synthesizeNativeSpeech,
+} from './translationService.ts';
+
+export type GeminiLiveSession = Awaited<
+  ReturnType<GoogleGenAI['live']['connect']>
+>;
+
+export interface LiveTurnLanguagePair {
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+}
+
+export interface SonioxLiveSessionParams {
+  direction: LiveDirection;
+  partnerLang: PartnerLanguage;
+  turnMode: 'manual' | 'auto';
+  tone: ToneRegister;
+  textOnly?: boolean;
+  liveModel: LiveModelId;
+  liveTts: LiveTtsBackend;
+  inputSampleRate?: 8000 | 16000;
+  scenePreset?: LiveScenePreset;
+  sessionGlossary?: string;
+  pausePacing?: LivePausePacing;
+  ambientNoisy?: boolean;
+  enableSpeakerDiarization?: boolean;
+  gatheringMode?: boolean;
+  gatheringAutoClone?: boolean;
+  enSpeakerGender: SpeakerGender;
+  thSpeakerGender: SpeakerGender;
+  enSpeakerName: string;
+  thSpeakerName: string;
+  recentContext: ContextMessage[];
+  speakerMemory: SpeakerMemory;
+  partnerProfile?: PartnerProfile;
+  devConfig?: Partial<ServerDevConfig>;
+}
+
+export interface LiveGuardrailEvent {
+  turnId?: number;
+  reason: string;
+  detail?: string;
+  action: 'rejected' | 'fallback';
+  targetLang?: LanguageCode;
+  atMs?: number;
+}
+
+export interface LivePlaybackProgressEvent {
+  turnId?: number;
+  playedMs?: number;
+  durationMs?: number;
+  text?: string;
+  characterIndex?: number;
+  audioEnded?: boolean;
+}
+
+export interface LiveInputTranscriptMeta {
+  sourceLang?: LanguageCode;
+  targetLang?: LanguageCode;
+  provisional?: boolean;
+  avgConfidence?: number;
+  uncertainSpans?: UncertainSpan[];
+  speakingRateWpm?: number;
+  echoFiltered?: boolean;
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColorIndex?: number;
+  speakerVoiceStatus?: GatheringSpeakerVoiceStatus;
+}
+
+export interface LiveTurnCompleteMeta {
+  sourceLang?: LanguageCode;
+  targetLang?: LanguageCode;
+  echoFiltered?: boolean;
+  avgConfidence?: number;
+  uncertainSpans?: UncertainSpan[];
+  speakingRateWpm?: number;
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColorIndex?: number;
+  speakerVoiceStatus?: GatheringSpeakerVoiceStatus;
+  telemetry?: LiveTurnTelemetry;
+}
+
+export interface LiveDevConfigUpdateResult {
+  appliedDevConfig: Partial<ServerDevConfig>;
+  pendingRestartKeys: string[];
+}
+
+export interface LiveBargeInEvent {
+  turnId?: number;
+  sourceLang?: LanguageCode;
+  text?: string;
+}
+
+export interface SonioxLiveBridgeController {
+  readonly model: string;
+  sendAudioBase64: (base64Pcm16k: string) => void;
+  onActivityEnd: () => void;
+  onAudioStreamEnd: () => void;
+  onToneUpdate: (tone: ToneRegister) => void;
+  onGenderUpdate: (
+    enSpeakerGender: SpeakerGender,
+    thSpeakerGender: SpeakerGender
+  ) => void;
+  onVoiceOutputUpdate: (muted: boolean) => void;
+  onContextSeed: (turns: ContextMessage[]) => void;
+  onCancelPlayback: (turnId?: number) => void;
+  onPlaybackState: (event: ClientPlaybackStateEvent) => void;
+  onPlaybackProgress?: (event: LivePlaybackProgressEvent) => void;
+  updatePartnerProfile?: (profile: PartnerProfile | null) => void;
+  updateMemory?: (update: SanitizedMemoryUpdate) => void;
+  updateAmbient?: (update: SanitizedAmbientUpdate) => void;
+  updateGatheringSpeaker?: (update: SanitizedGatheringSpeakerUpdate) => void;
+  updateDevConfig?: (
+    overrides: Partial<ServerDevConfig>
+  ) => LiveDevConfigUpdateResult;
+  getAppliedDevConfig?: () => Partial<ServerDevConfig>;
+  getSttRegion?: () => 'eu' | 'global' | null;
+  close: () => void;
+}
+
+export type UnifiedStreamTextTranslationFn = (
+  params: StreamLiveTextTranslationParams
+) => Promise<
+  | StreamLiveTextTranslationResult
+  | {
+      producedOutput: boolean;
+      fullText: string;
+      model?: string;
+      usedFallback?: boolean;
+      ttftMs?: number | null;
+      durationMs?: number;
+    }
+>;
+
+export interface OpenGeminiLiveSessionParams {
+  sessionParams: SonioxLiveSessionParams;
+  slotConfig: SonioxGeminiSlotConfig;
+  tone: ToneRegister;
+  enSpeakerGender: SpeakerGender;
+  thSpeakerGender: SpeakerGender;
+  speakerMemory?: SpeakerMemory;
+  scenePreset?: LiveScenePreset;
+  recentContext?: ContextMessage[];
+  allowModelFallback?: boolean;
+  isAborted: () => boolean;
+  onMessage: (message: LiveServerMessage) => void;
+  onError: (err: ErrorEvent) => void;
+  onClose: () => void;
+}
+
+export type OpenGeminiLiveSessionFn = (
+  params: OpenGeminiLiveSessionParams
+) => Promise<{ session: GeminiLiveSession; model: string }>;
+
+export interface GatheringVoiceCloneClientOptions {
+  baseUrl?: string;
+  targetModel?: string;
+  maxClones?: number;
+  uploadTimeoutMs?: number;
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
+  deleteTimeoutMs?: number;
+}
+
+export type SonioxWebSocketFactory = (
+  url: string,
+  options: { headers: Record<string, string> }
+) => WebSocket;
+
+export interface ConnectUnifiedLiveBridgeOptions {
+  apiKey: string;
+  geminiApiKey?: string;
+  params: SonioxLiveSessionParams;
+  isAborted: () => boolean;
+  onInputTranscript: (
+    text: string,
+    turnId: number,
+    meta?: LiveInputTranscriptMeta
+  ) => void;
+  onOutputTranscript: (
+    text: string,
+    turnId: number,
+    langs?: LiveTurnLanguagePair
+  ) => void;
+  onAudioChunk: (
+    base64Pcm24k: string,
+    turnId: number,
+    targetLang?: LanguageCode
+  ) => void;
+  onTurnComplete: (
+    empty: boolean | undefined,
+    turnId: number,
+    meta?: LiveTurnCompleteMeta
+  ) => void;
+  onTurnProgress?: (turnId: number) => void;
+  onBargeIn?: (event: LiveBargeInEvent) => void;
+  onHealthEvent?: (event: LiveHealthEvent) => void;
+  onGuardrailEvent?: (event: LiveGuardrailEvent) => void;
+  onTurnTelemetry?: (telemetry: LiveTurnTelemetry) => void;
+  onGatheringSpeaker?: (speaker: GatheringSpeakerProfile) => void;
+  onRuntimeError: (message: string) => void;
+  onRuntimeClose: (code: number, reason: string) => void;
+  /** Optional Gathering Mode overrides (defaults to `params.gatheringMode` / `params.gatheringAutoClone`). */
+  gatheringMode?: boolean;
+  gatheringAutoClone?: boolean;
+  /** Optional voice-cloning client options or injected manager for deterministic unit tests. */
+  voiceCloneClientOptions?: GatheringVoiceCloneClientOptions;
+  voiceManager?: SonioxEphemeralVoiceManager;
+  /** Optional endpoint overrides for deterministic regional failover tests. */
+  sttCandidateUrls?: string[];
+  ttsCandidateUrls?: string[];
+  /** Optional WebSocket factory for deterministic transport unit tests. */
+  webSocketFactory?: SonioxWebSocketFactory;
+  /** Optional timing & dependency overrides for deterministic unit tests. */
+  sttConnectTimeoutMs?: number;
+  sttVerifyTimeoutMs?: number;
+  sttHedgeDelayMs?: number;
+  sttPingIntervalMs?: number;
+  sttStaleTimeoutMs?: number;
+  sttAsrStallTimeoutMs?: number;
+  sttRefreshIdleDelayMs?: number;
+  provisionalThrottleMs?: number;
+  maxSonioxWsBufferedBytes?: number;
+  ttsConnectTimeoutMs?: number;
+  ttsHedgeDelayMs?: number;
+  ttsPingIntervalMs?: number;
+  ttsStreamIdleTimeoutMs?: number;
+  ttsPcmCoalesceMaxWaitMs?: number;
+  manualFinalizeFallbackMs?: number;
+  /** Optional `soniox-direct` coordinator timing overrides for deterministic unit tests. */
+  trailingSettleMs?: number;
+  maxSettleMs?: number;
+  waitAfterEndMs?: number;
+  manualFinalizeSettleMs?: number;
+  manualFinalizeMaxSettleMs?: number;
+  manualFinalizeWaitEmptyMs?: number;
+  /** Optional translator & TTS overrides for deterministic unit tests. */
+  streamTextTranslation?: UnifiedStreamTextTranslationFn;
+  streamNativeSpeech?: typeof streamNativeSpeech;
+  synthesizeFallbackSpeech?: typeof synthesizeNativeSpeech;
+  openGeminiSession?: OpenGeminiLiveSessionFn;
+  /** Optional availability check for Gemini streaming TTS & cross-provider Gemini fallback. */
+  canUseGeminiFallback?: () => boolean;
+}
+
+export interface DispatchedLiveTurnTask {
+  turn: CompletedSonioxTurn;
+  turnId: number;
+  langs: LiveTurnLanguagePair;
+  lane?: SonioxLaneId;
+  cleanedOriginal: string;
+  mtInputText: string;
+  alignedUncertainSpans?: UncertainSpan[];
+  gatheringSpeakerId?: string;
+  gatheringSpeakerProfile?: GatheringSpeakerProfile;
+  enqueuedAt: number;
+  sttLagMs: number;
+}
+
+/**
+ * Shared spine services exposed by `unifiedLiveBridge.ts` to whichever
+ * `LiveTurnTranslator` executor is active for the session.
+ */
+export interface LiveTranslatorHost {
+  readonly params: SonioxLiveSessionParams;
+  readonly gatheringMode: boolean;
+  readonly isClosedOrAborted: () => boolean;
+  readonly getIsTextOnly: () => boolean;
+  readonly getTone: () => ToneRegister;
+  readonly getEnSpeakerGender: () => SpeakerGender;
+  readonly getThSpeakerGender: () => SpeakerGender;
+  readonly getSpeakerMemory: () => SpeakerMemory;
+  readonly getSessionGlossary: () => string;
+  readonly getScenePreset: () => LiveScenePreset;
+  readonly getDevConfig: () => ServerDevConfig;
+  readonly getDevOverrides: () => Partial<ServerDevConfig>;
+  readonly getSttRegion: () => SonioxRegion;
+  readonly resolveGeminiVoiceOverride: (
+    targetLang: LanguageCode
+  ) => GeminiTtsVoice | undefined;
+  readonly resolveSonioxVoiceOverride: (
+    targetLang: LanguageCode
+  ) => SonioxTtsVoice | undefined;
+  readonly getEffectiveSpeakerMemory: () => SpeakerMemory;
+  readonly getKnownCopyThroughTerms: () => string[];
+  readonly getGatheringSpeakerProfile: (
+    speakerId: string
+  ) => GatheringSpeakerProfile | undefined;
+  readonly hasActiveOrPendingClonedVoices: () => boolean;
+  readonly contextTracker: SonioxSessionContextTracker;
+  readonly audioSequencer: SpokenAudioTurnSequencer;
+  readonly echoTracker: SpokenOutputEchoTracker;
+  readonly getOrCreateSonioxTtsClient: () => SonioxTtsWebSocketClient;
+  readonly getExistingSonioxTtsClient: () => SonioxTtsWebSocketClient | null;
+  readonly setTurnLanguages: (
+    turnId: number,
+    langs: LiveTurnLanguagePair
+  ) => void;
+  readonly getTurnLanguages: (
+    turnId: number
+  ) => LiveTurnLanguagePair | undefined;
+  readonly mergeTurnMeta: (
+    turnId: number,
+    patch: Partial<LiveTurnCompleteMeta>
+  ) => void;
+  readonly emitOutputTranscript: (text: string, turnId: number) => void;
+  readonly setFinalOutputText: (
+    turnId: number,
+    text: string,
+    hadAudibleAudio: boolean
+  ) => void;
+  readonly emitTurnComplete: (
+    empty: boolean | undefined,
+    turnId: number
+  ) => void;
+  readonly emitTurnProgress: (turnId: number) => void;
+  readonly emitHealthEvent: (event: LiveHealthEvent) => void;
+  readonly emitGuardrailEvent: (event: LiveGuardrailEvent) => void;
+  readonly getPartnerProfile: () => PartnerProfile | undefined;
+  readonly sendAgentText: (text: string, endOfSegment: boolean) => void;
+  readonly attachTurnTelemetry: (
+    turnId: number,
+    patch: Partial<LiveTurnTelemetry>
+  ) => void;
+  readonly emitTurnTelemetry: (telemetry: LiveTurnTelemetry) => void;
+  readonly emitRuntimeError: (message: string) => void;
+  readonly reportProviderAuthOrConfigError: (
+    err: unknown,
+    provider: 'gemini' | 'anthropic'
+  ) => void;
+  readonly isTurnAudioCancelled: (turnId: number) => boolean;
+  readonly markTurnAudioCancelled: (turnId: number) => void;
+  readonly pruneCancelledTurnIds: () => void;
+  readonly clearClientPlaybackDeadline: () => void;
+  readonly resolveLangPairForLane: (
+    lane?: SonioxLaneId
+  ) => LiveTurnLanguagePair | undefined;
+  readonly reserveLaneFirstAudioBarrier: (targetLang: LanguageCode) => {
+    prevBarrier: Promise<void>;
+    markReady: () => void;
+  };
+}
+
+/**
+ * Shared pluggable executor contract implemented by:
+ * - `LlmTurnTranslator` (`gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`)
+ * - `SonioxDirectTurnTranslator` (`soniox-direct`)
+ * - `GeminiLiveSlotTranslator` (`gemini-4-live`)
+ */
+export interface LiveTurnTranslator {
+  readonly modelName: string;
+  /** Optional pre-warm hook invoked in parallel with Soniox STT handshake (`gemini-4-live`). */
+  startPrewarm?: () => void;
+  /** Optional grace wait after STT connects (`gemini-4-live` in Auto Live). */
+  awaitInitialPrewarmIfNeeded?: () => Promise<void>;
+  /** Optional post-STT hook (e.g. pre-warm Soniox TTS or background Gemini pre-warm). */
+  onSttConnected?: () => void;
+  /** Optional raw Soniox frame interceptor (`soniox-direct` segments original + translation tokens). */
+  handleRawSttMessage?: (
+    msg: SonioxStreamMessage,
+    pushOriginalMessage: (originalMsg: SonioxStreamMessage) => void
+  ) => void;
+  /** Called whenever `SonioxLanguageLaneRouter` emits an unheld finalized `inputTranscript`. */
+  onInputTranscriptEmitted?: (
+    lane: SonioxLaneId,
+    turnId: number,
+    langs?: LiveTurnLanguagePair
+  ) => void;
+  /** Called when `SonioxLanguageLaneRouter` drops an utterance as speaker echo. */
+  onEchoDropped?: (lane: SonioxLaneId, turnId: number) => void;
+  /** Called when shared input hygiene / oscillation breaker drops a completed turn before translation. */
+  onTurnDropped?: (lane: SonioxLaneId | undefined, turnId: number) => void;
+  /** Translates & speaks a hygiene-validated completed turn. */
+  onTurnDispatched: (task: DispatchedLiveTurnTask) => void;
+  /** Called on keepalive tick to refresh client progress watchdogs for active/queued turns. */
+  emitTurnProgressTick: () => void;
+  onToneUpdate?: (tone: ToneRegister) => void;
+  onGenderUpdate?: (
+    enSpeakerGender: SpeakerGender,
+    thSpeakerGender: SpeakerGender
+  ) => void;
+  onVoiceOutputUpdate?: (muted: boolean) => void;
+  onContextSeed?: (
+    turns: ContextMessage[],
+    hadContextBefore: boolean,
+    seeded: boolean
+  ) => void;
+  onMemoryUpdate?: (update: SanitizedMemoryUpdate) => void;
+  onPartnerProfileUpdate?: (profile: PartnerProfile | null) => void;
+  onPlaybackProgress?: (event: LivePlaybackProgressEvent) => void;
+  onDevConfigUpdate?: (prev: ServerDevConfig, next: ServerDevConfig) => void;
+  onCancelPlayback: (turnId?: number) => void;
+  dispose: () => void;
+}

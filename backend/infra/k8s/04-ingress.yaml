@@ -1,0 +1,35 @@
+# Ingress configuration for Khuu (`khuu.sml.ee`).
+# Note: The k8s-01 cluster runs Traefik configured with the `kubernetesIngressNGINX`
+# provider (`ingressClassName: nginx`), supporting standard `nginx.ingress.kubernetes.io/*`
+# annotations without `traefik.io/v1alpha1` CRDs.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: khuu-ingress
+  namespace: khuu
+  labels:
+    app.kubernetes.io/part-of: khuu
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "20m"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - khuu.sml.ee
+      secretName: khuu-sml-tls
+  rules:
+    - host: khuu.sml.ee
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: khuu
+                port:
+                  number: 3000

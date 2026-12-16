@@ -1,0 +1,940 @@
+import { WebSocket } from 'ws';
+import type { LanguageCode } from '../src/types/translator.ts';
+import {
+  SONIOX_TTS_EU_WS_URL,
+  SONIOX_TTS_GLOBAL_WS_URL,
+  buildSonioxTtsCancelMessage,
+  buildSonioxTtsStreamConfig,
+  buildSonioxTtsTextChunk,
+  parseSonioxTtsServerMessage,
+} from '../src/utils/sonioxFastLiveLogic.ts';
+import { wsRawDataToUtf8 } from './httpSecurity.ts';
+
+export type SonioxRegion = 'eu' | 'global';
+
+const SONIOX_TTS_CONNECT_TIMEOUT_MS = 4_500;
+const SONIOX_TTS_HEDGE_DELAY_MS = 750;
+const SONIOX_TTS_PING_INTERVAL_MS = 15_000;
+const SONIOX_TTS_STREAM_IDLE_TIMEOUT_MS = 12_000;
+const SONIOX_TTS_STREAM_MAX_TIMEOUT_MS = 30_000;
+const SONIOX_TTS_MAX_CONCURRENT_STREAMS = 5;
+/**
+ * Coalesce small streaming 24 kHz 16-bit mono PCM packets into smooth >= 100ms
+ * chunks (24000 Hz * 2 bytes * 0.10s = 4800 bytes) with strict 2-byte alignment
+ * so tiny network bursts or odd-byte frames never cause client stutter or clicks.
+ */
+const SONIOX_TTS_MIN_EMIT_PCM_BYTES = 4_800;
+const SONIOX_TTS_PCM_COALESCE_MAX_WAIT_MS = 60;
+const SONIOX_TTS_RETRY_MAX_ELAPSED_MS = 3_000;
+
+export function terminateSocketQuietly(ws: WebSocket): void {
+  ws.removeAllListeners();
+  ws.on('error', () => {
+    // Ignore errors from discarded/terminated sockets
+  });
+  try {
+    ws.terminate();
+  } catch {
+    // Socket may already be terminated
+  }
+}
+
+interface PendingTtsPayload {
+  raw: string;
+  isConfig?: boolean;
+}
+
+export interface SonioxTtsTimestamps {
+  characterStartTimesSeconds: number[];
+  characterEndTimesSeconds: number[];
+}
+
+export interface SonioxTtsStreamResult {
+  hadError: boolean;
+  receivedAudio: boolean;
+  characterStartTimesSeconds?: number[];
+  characterEndTimesSeconds?: number[];
+}
+
+interface ActiveTtsStream {
+  streamId: string;
+  turnId: number;
+  targetLang: LanguageCode;
+  voice: string;
+  accumulatedText: string;
+  pendingPayloads: PendingTtsPayload[];
+  sentConfigOnWire: boolean;
+  textEnded: boolean;
+  startedAt: number;
+  retriedOnFreshSocket: boolean;
+  pcmRemainder: Buffer;
+  pcmBuffers: Buffer[];
+  pcmBufferedBytes: number;
+  pcmFlushTimer: ReturnType<typeof setTimeout> | null;
+  receivedAudio: boolean;
+  settled: boolean;
+  cancelled: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  maxTimer: ReturnType<typeof setTimeout> | null;
+  characterStartTimesSeconds: number[];
+  characterEndTimesSeconds: number[];
+  onAudio: (audioBase64: string, timestamps?: SonioxTtsTimestamps) => void;
+  onDone: (result: SonioxTtsStreamResult) => void;
+}
+
+interface OpenedTtsSocket {
+  ws: WebSocket;
+  wsUrl: string;
+  hasTempFailure: () => boolean;
+  detachTempListeners: () => void;
+}
+
+export interface SonioxTtsWebSocketClientOptions {
+  apiKey: string;
+  isClosed: () => boolean;
+  initialRegion?: SonioxRegion;
+  regionPreference?: 'auto' | 'eu' | 'global';
+  candidateUrls?: string[];
+  connectTimeoutMs?: number;
+  hedgeDelayMs?: number;
+  pingIntervalMs?: number;
+  streamIdleTimeoutMs?: number;
+  pcmCoalesceMaxWaitMs?: number;
+  streamIdPrefix?: string;
+  logPrefix?: string;
+}
+
+/**
+ * Persistent multiplexed WebSocket client for Soniox `tts-rt-v2` (`pcm_s16le`, 24 kHz):
+ * - EU/Global 750ms Happy Eyeballs hedging with safe error-listener handoff.
+ * - 15s `ws.ping()` + `pong` liveness tracking (`missedPongs >= 2` detaches stale socket).
+ * - Strict 2-byte PCM16 alignment (`pcmRemainder`) + 100ms (`4,800 B`) / 60ms coalescing.
+ * - 1-shot transparent reconnect & buffered-text replay if an idle socket drops with zero audio.
+ * - Max-5 concurrent stream guard, accurate `sentConfigOnWire` cancel framing, `textEnd` on
+ *   `startStream`, and honest `receivedAudio` / `terminated` error reporting for HTTP TTS fallback.
+ */
+export class SonioxTtsWebSocketClient {
+  private readonly apiKey: string;
+  private readonly isClosed: () => boolean;
+  private readonly regionPreference: 'auto' | 'eu' | 'global';
+  private readonly overrideCandidateUrls?: string[];
+  private readonly connectTimeoutMs: number;
+  private readonly hedgeDelayMs: number;
+  private readonly pingIntervalMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private pcmCoalesceMaxWaitMs: number;
+  private readonly streamIdPrefix: string;
+  private readonly logPrefix: string;
+
+  private ws: WebSocket | null = null;
+  private connectingPromise: Promise<WebSocket | null> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private missedPongs = 0;
+  private preferredEndpointIdx = 0;
+  private streamSeq = 0;
+  private closed = false;
+  private readonly streamsById = new Map<string, ActiveTtsStream>();
+  private readonly streamIdByTurn = new Map<number, string>();
+
+  constructor(options: SonioxTtsWebSocketClientOptions) {
+    this.apiKey = options.apiKey;
+    this.isClosed = options.isClosed;
+    this.regionPreference = options.regionPreference ?? 'auto';
+    this.overrideCandidateUrls = options.candidateUrls;
+    this.preferredEndpointIdx =
+      this.regionPreference === 'global' ||
+      (this.regionPreference !== 'eu' && options.initialRegion === 'global')
+        ? 1
+        : 0;
+    this.connectTimeoutMs =
+      options.connectTimeoutMs ?? SONIOX_TTS_CONNECT_TIMEOUT_MS;
+    this.hedgeDelayMs = options.hedgeDelayMs ?? SONIOX_TTS_HEDGE_DELAY_MS;
+    this.pingIntervalMs =
+      options.pingIntervalMs ?? SONIOX_TTS_PING_INTERVAL_MS;
+    this.streamIdleTimeoutMs =
+      options.streamIdleTimeoutMs ?? SONIOX_TTS_STREAM_IDLE_TIMEOUT_MS;
+    this.pcmCoalesceMaxWaitMs =
+      options.pcmCoalesceMaxWaitMs ?? SONIOX_TTS_PCM_COALESCE_MAX_WAIT_MS;
+    this.streamIdPrefix = options.streamIdPrefix ?? 'fast';
+    this.logPrefix = options.logPrefix ?? '[SonioxFastLive]';
+  }
+
+  setPcmCoalesceMaxWaitMs(ms: number): void {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+      this.pcmCoalesceMaxWaitMs = Math.round(ms);
+    }
+  }
+
+  prewarm(): void {
+    if (this.closed || this.isClosed()) return;
+    void this.ensureConnected().catch(() => {
+      // Prewarm failure is handled lazily when a turn starts
+    });
+  }
+
+  private openSingleSocket(
+    wsUrl: string,
+    abortSignal: AbortSignal
+  ): Promise<OpenedTtsSocket> {
+    return new Promise((resolve, reject) => {
+      if (abortSignal.aborted || this.closed || this.isClosed()) {
+        reject(new Error('Soniox TTS connection aborted.'));
+        return;
+      }
+
+      let settled = false;
+      const ws = new WebSocket(wsUrl, {
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+      });
+
+      const cleanupHandshake = () => {
+        clearTimeout(timer);
+        abortSignal.removeEventListener('abort', onAbort);
+        ws.removeListener('open', onOpen);
+        ws.removeListener('error', onError);
+        ws.removeListener('close', onClose);
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupHandshake();
+        terminateSocketQuietly(ws);
+        reject(err);
+      };
+
+      const onAbort = () => fail(new Error('Soniox TTS connection aborted.'));
+      const timer = setTimeout(
+        () => fail(new Error(`Soniox TTS connection timed out (${wsUrl}).`)),
+        this.connectTimeoutMs
+      );
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        if (abortSignal.aborted || this.closed || this.isClosed()) {
+          cleanupHandshake();
+          terminateSocketQuietly(ws);
+          reject(new Error('Session closed while opening Soniox TTS.'));
+          return;
+        }
+        // Bind temporary error/close guards BEFORE detaching handshake listeners so
+        // there is zero microtask window with no 'error' listener on `ws`.
+        let tempFailed = false;
+        const onTempError = () => {
+          tempFailed = true;
+        };
+        const onTempClose = () => {
+          tempFailed = true;
+        };
+        ws.on('error', onTempError);
+        ws.on('close', onTempClose);
+        cleanupHandshake();
+
+        resolve({
+          ws,
+          wsUrl,
+          hasTempFailure: () => tempFailed,
+          detachTempListeners: () => {
+            ws.removeListener('error', onTempError);
+            ws.removeListener('close', onTempClose);
+          },
+        });
+      };
+
+      const onError = (err: Error) => fail(err);
+      const onClose = (code: number) =>
+        fail(new Error(`Soniox TTS closed during handshake (code ${code}).`));
+
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      ws.on('open', onOpen);
+      ws.on('error', onError);
+      ws.on('close', onClose);
+    });
+  }
+
+  private openHedgedSocket(): Promise<OpenedTtsSocket | null> {
+    const defaultCandidates =
+      this.regionPreference === 'eu'
+        ? [SONIOX_TTS_EU_WS_URL]
+        : this.regionPreference === 'global'
+        ? [SONIOX_TTS_GLOBAL_WS_URL]
+        : this.preferredEndpointIdx === 1
+        ? [SONIOX_TTS_GLOBAL_WS_URL, SONIOX_TTS_EU_WS_URL]
+        : [SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL];
+    const candidates =
+      this.overrideCandidateUrls && this.overrideCandidateUrls.length > 0
+        ? this.overrideCandidateUrls.filter(Boolean)
+        : defaultCandidates;
+
+    if (candidates.length === 0) return Promise.resolve(null);
+    if (candidates.length === 1) {
+      const ac = new AbortController();
+      return this.openSingleSocket(candidates[0]!, ac.signal).catch((err) => {
+        console.warn(
+          `${this.logPrefix} TTS WebSocket unavailable:`,
+          err instanceof Error ? err.message : err
+        );
+        return null;
+      });
+    }
+
+    return new Promise<OpenedTtsSocket | null>((resolve) => {
+      const controllers = candidates.map(() => new AbortController());
+      let winner: OpenedTtsSocket | null = null;
+      let startedCount = 0;
+      let finishedCount = 0;
+      let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearHedge = () => {
+        if (hedgeTimer) {
+          clearTimeout(hedgeTimer);
+          hedgeTimer = null;
+        }
+      };
+
+      const finish = (opened: OpenedTtsSocket | null, winnerIdx = -1) => {
+        clearHedge();
+        for (let i = 0; i < controllers.length; i++) {
+          if (i !== winnerIdx) {
+            controllers[i]?.abort();
+          }
+        }
+        if (opened && !this.overrideCandidateUrls) {
+          this.preferredEndpointIdx =
+            opened.wsUrl === SONIOX_TTS_GLOBAL_WS_URL ? 1 : 0;
+        }
+        resolve(opened);
+      };
+
+      const launch = (idx: number) => {
+        if (winner || idx >= candidates.length) return;
+        const wsUrl = candidates[idx];
+        const ac = controllers[idx];
+        if (!wsUrl || !ac) return;
+        startedCount += 1;
+
+        this.openSingleSocket(wsUrl, ac.signal).then(
+          (opened) => {
+            if (winner || this.closed || this.isClosed()) {
+              opened.detachTempListeners();
+              terminateSocketQuietly(opened.ws);
+              return;
+            }
+            winner = opened;
+            finish(opened, idx);
+          },
+          (err) => {
+            finishedCount += 1;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (winner) return;
+            // Always fail over immediately even on HTTP 401/403 (Soniox keys are region-scoped).
+            if (startedCount < candidates.length) {
+              console.warn(
+                `${this.logPrefix} TTS endpoint ${wsUrl} failed (${msg}); trying backup region.`
+              );
+              clearHedge();
+              launch(startedCount);
+              return;
+            }
+            if (finishedCount >= candidates.length) {
+              console.warn(`${this.logPrefix} TTS WebSocket unavailable:`, msg);
+              finish(null);
+            }
+          }
+        );
+      };
+
+      launch(0);
+      hedgeTimer = setTimeout(() => {
+        hedgeTimer = null;
+        if (!winner && startedCount < candidates.length) {
+          launch(startedCount);
+        }
+      }, this.hedgeDelayMs);
+    });
+  }
+
+  private async ensureConnected(): Promise<WebSocket | null> {
+    if (this.closed || this.isClosed()) return null;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.ws;
+    }
+    if (this.connectingPromise) {
+      return this.connectingPromise;
+    }
+
+    const currentConnect = this.openHedgedSocket()
+      .then((opened) => {
+        if (this.connectingPromise === currentConnect) {
+          this.connectingPromise = null;
+        }
+        if (!opened) return null;
+        if (
+          this.closed ||
+          this.isClosed() ||
+          opened.hasTempFailure() ||
+          opened.ws.readyState !== WebSocket.OPEN
+        ) {
+          opened.detachTempListeners();
+          terminateSocketQuietly(opened.ws);
+          return null;
+        }
+        this.attachSocket(opened);
+        return opened.ws;
+      })
+      .finally(() => {
+        if (this.connectingPromise === currentConnect) {
+          this.connectingPromise = null;
+        }
+      });
+
+    this.connectingPromise = currentConnect;
+    return currentConnect;
+  }
+
+  private attachSocket(opened: OpenedTtsSocket): void {
+    this.detachSocket();
+    const sock = opened.ws;
+    this.ws = sock;
+    this.missedPongs = 0;
+
+    sock.on('pong', () => {
+      if (this.ws === sock) {
+        this.missedPongs = 0;
+      }
+    });
+
+    sock.on('message', (raw) => {
+      if (this.ws === sock) {
+        this.missedPongs = 0;
+      }
+      const text = wsRawDataToUtf8(raw);
+      const msg = parseSonioxTtsServerMessage(text);
+      if (!msg) return;
+
+      if (!msg.streamId) {
+        if (msg.errorMessage || typeof msg.errorCode === 'number') {
+          console.warn(
+            `${this.logPrefix} TTS connection error:`,
+            msg.errorType ?? msg.errorCode,
+            msg.errorMessage ?? ''
+          );
+          if (this.ws === sock) {
+            this.detachSocket();
+          }
+          this.failAllActiveStreams();
+        }
+        return;
+      }
+
+      const stream = this.streamsById.get(msg.streamId);
+      if (!stream) return;
+
+      if (msg.errorMessage || typeof msg.errorCode === 'number') {
+        console.warn(
+          `${this.logPrefix} TTS stream ${msg.streamId} error:`,
+          msg.errorType ?? msg.errorCode,
+          msg.errorMessage ?? ''
+        );
+        this.settleStream(stream, true);
+        return;
+      }
+
+      if (msg.characterStartTimesSeconds) {
+        stream.characterStartTimesSeconds.push(
+          ...msg.characterStartTimesSeconds
+        );
+      }
+      if (msg.characterEndTimesSeconds) {
+        stream.characterEndTimesSeconds.push(...msg.characterEndTimesSeconds);
+      }
+
+      if (msg.audio && !stream.cancelled && !stream.settled) {
+        this.resetIdleTimer(stream);
+        this.pushPcmChunk(stream, msg.audio);
+      }
+
+      if (msg.audioEnd || msg.terminated) {
+        this.flushPcmChunks(stream, true);
+        const hadError = Boolean(
+          msg.terminated && !msg.audioEnd && !stream.cancelled
+        );
+        this.settleStream(stream, hadError);
+      }
+    });
+
+    sock.on('error', (err) => {
+      console.warn(
+        `${this.logPrefix} TTS socket error:`,
+        err instanceof Error ? err.message : err
+      );
+      if (this.ws === sock) {
+        this.detachSocket();
+        this.handleUnexpectedSocketDrop();
+      }
+    });
+
+    sock.on('close', () => {
+      if (this.ws === sock) {
+        this.detachSocket();
+        this.handleUnexpectedSocketDrop();
+      }
+    });
+
+    // Runtime listeners are bound -> safe to remove temporary handshake guards.
+    opened.detachTempListeners();
+
+    this.pingTimer = setInterval(() => {
+      if (!this.ws || this.ws !== sock || this.ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (this.missedPongs >= 2) {
+        console.warn(
+          `${this.logPrefix} TTS socket missed consecutive pongs; detaching stale socket.`
+        );
+        this.detachSocket();
+        this.handleUnexpectedSocketDrop();
+        return;
+      }
+      this.missedPongs += 1;
+      try {
+        this.ws.ping();
+      } catch {
+        this.detachSocket();
+        this.handleUnexpectedSocketDrop();
+      }
+    }, this.pingIntervalMs);
+    this.pingTimer.unref?.();
+
+    // Flush any streams queued while the TTS socket was opening (or reconnecting)
+    for (const stream of Array.from(this.streamsById.values())) {
+      this.flushStreamQueue(stream);
+    }
+  }
+
+  private detachSocket(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.missedPongs = 0;
+    const prev = this.ws;
+    this.ws = null;
+    if (prev) {
+      terminateSocketQuietly(prev);
+    }
+  }
+
+  private handleUnexpectedSocketDrop(): void {
+    if (this.closed || this.isClosed()) {
+      this.failAllActiveStreams();
+      return;
+    }
+
+    const nowMs = Date.now();
+    const retryStreams: ActiveTtsStream[] = [];
+    for (const stream of Array.from(this.streamsById.values())) {
+      if (stream.settled || stream.cancelled) continue;
+      const canReplayOnce =
+        !stream.receivedAudio &&
+        !stream.retriedOnFreshSocket &&
+        nowMs - stream.startedAt <= SONIOX_TTS_RETRY_MAX_ELAPSED_MS &&
+        stream.accumulatedText.length > 0;
+      if (canReplayOnce) {
+        stream.retriedOnFreshSocket = true;
+        stream.sentConfigOnWire = false;
+        stream.characterStartTimesSeconds = [];
+        stream.characterEndTimesSeconds = [];
+        this.clearPcmBuffers(stream);
+        this.streamsById.delete(stream.streamId);
+        const freshStreamId = `${this.streamIdPrefix}-t${stream.turnId}-${++this.streamSeq}`;
+        stream.streamId = freshStreamId;
+        this.streamsById.set(freshStreamId, stream);
+        this.streamIdByTurn.set(stream.turnId, freshStreamId);
+        stream.pendingPayloads = [
+          {
+            isConfig: true,
+            raw: JSON.stringify(
+              buildSonioxTtsStreamConfig({
+                streamId: freshStreamId,
+                targetLang: stream.targetLang,
+                voice: stream.voice,
+              })
+            ),
+          },
+          {
+            raw: JSON.stringify(
+              buildSonioxTtsTextChunk({
+                streamId: freshStreamId,
+                text: stream.accumulatedText,
+                textEnd: stream.textEnded,
+              })
+            ),
+          },
+        ];
+        this.resetIdleTimer(stream);
+        retryStreams.push(stream);
+      } else {
+        this.settleStream(stream, true);
+      }
+    }
+
+    if (retryStreams.length === 0) return;
+
+    void this.ensureConnected().then((sock) => {
+      if (sock) return;
+      for (const stream of retryStreams) {
+        if (!stream.settled && !stream.cancelled) {
+          this.settleStream(stream, true);
+        }
+      }
+    });
+  }
+
+  private clearPcmBuffers(stream: ActiveTtsStream): void {
+    if (stream.pcmFlushTimer) {
+      clearTimeout(stream.pcmFlushTimer);
+      stream.pcmFlushTimer = null;
+    }
+    stream.pcmBuffers.length = 0;
+    stream.pcmBufferedBytes = 0;
+    stream.pcmRemainder = Buffer.alloc(0);
+  }
+
+  private clearStreamTimers(stream: ActiveTtsStream): void {
+    if (stream.idleTimer) {
+      clearTimeout(stream.idleTimer);
+      stream.idleTimer = null;
+    }
+    if (stream.maxTimer) {
+      clearTimeout(stream.maxTimer);
+      stream.maxTimer = null;
+    }
+    if (stream.pcmFlushTimer) {
+      clearTimeout(stream.pcmFlushTimer);
+      stream.pcmFlushTimer = null;
+    }
+  }
+
+  private resetIdleTimer(stream: ActiveTtsStream): void {
+    if (stream.idleTimer) {
+      clearTimeout(stream.idleTimer);
+    }
+    stream.idleTimer = setTimeout(() => {
+      if (!stream.settled) {
+        console.warn(
+          `${this.logPrefix} TTS stream ${stream.streamId} timed out waiting for audio.`
+        );
+        this.sendCancelFrame(stream);
+        this.settleStream(stream, true);
+      }
+    }, this.streamIdleTimeoutMs);
+  }
+
+  private pushPcmChunk(stream: ActiveTtsStream, audioBase64: string): void {
+    const raw = Buffer.from(audioBase64, 'base64');
+    if (raw.length === 0) return;
+
+    const combined =
+      stream.pcmRemainder.length > 0
+        ? Buffer.concat([stream.pcmRemainder, raw])
+        : raw;
+    const evenLen = combined.length & ~1;
+    stream.pcmRemainder =
+      evenLen < combined.length ? combined.subarray(evenLen) : Buffer.alloc(0);
+
+    if (evenLen <= 0) return;
+    const aligned =
+      evenLen === combined.length ? combined : combined.subarray(0, evenLen);
+    stream.pcmBuffers.push(aligned);
+    stream.pcmBufferedBytes += aligned.length;
+
+    if (stream.pcmBufferedBytes >= SONIOX_TTS_MIN_EMIT_PCM_BYTES) {
+      this.flushPcmChunks(stream, false);
+    } else if (!stream.pcmFlushTimer) {
+      stream.pcmFlushTimer = setTimeout(() => {
+        stream.pcmFlushTimer = null;
+        this.flushPcmChunks(stream, true);
+      }, this.pcmCoalesceMaxWaitMs);
+    }
+  }
+
+  private flushPcmChunks(stream: ActiveTtsStream, force: boolean): void {
+    if (stream.pcmFlushTimer) {
+      clearTimeout(stream.pcmFlushTimer);
+      stream.pcmFlushTimer = null;
+    }
+    if (stream.cancelled || stream.settled) return;
+    if (stream.pcmBufferedBytes === 0) return;
+    if (!force && stream.pcmBufferedBytes < SONIOX_TTS_MIN_EMIT_PCM_BYTES) {
+      return;
+    }
+
+    const merged =
+      stream.pcmBuffers.length === 1
+        ? stream.pcmBuffers[0]!
+        : Buffer.concat(stream.pcmBuffers, stream.pcmBufferedBytes);
+    stream.pcmBuffers.length = 0;
+    stream.pcmBufferedBytes = 0;
+    if (merged.length >= 2) {
+      // Only mark receivedAudio AFTER aligned PCM bytes are actually emitted
+      stream.receivedAudio = true;
+      stream.onAudio(
+        merged.toString('base64'),
+        stream.characterStartTimesSeconds.length > 0 ||
+          stream.characterEndTimesSeconds.length > 0
+          ? {
+              characterStartTimesSeconds: [
+                ...stream.characterStartTimesSeconds,
+              ],
+              characterEndTimesSeconds: [...stream.characterEndTimesSeconds],
+            }
+          : undefined
+      );
+    }
+  }
+
+  private settleStream(stream: ActiveTtsStream, hadError: boolean): void {
+    if (stream.settled) return;
+    stream.settled = true;
+    this.clearPcmBuffers(stream);
+    this.clearStreamTimers(stream);
+    this.streamsById.delete(stream.streamId);
+    if (this.streamIdByTurn.get(stream.turnId) === stream.streamId) {
+      this.streamIdByTurn.delete(stream.turnId);
+    }
+    stream.onDone({
+      hadError,
+      receivedAudio: stream.receivedAudio,
+      ...(stream.characterStartTimesSeconds.length > 0
+        ? {
+            characterStartTimesSeconds: [
+              ...stream.characterStartTimesSeconds,
+            ],
+          }
+        : {}),
+      ...(stream.characterEndTimesSeconds.length > 0
+        ? {
+            characterEndTimesSeconds: [
+              ...stream.characterEndTimesSeconds,
+            ],
+          }
+        : {}),
+    });
+  }
+
+  private failAllActiveStreams(): void {
+    for (const stream of Array.from(this.streamsById.values())) {
+      this.settleStream(stream, true);
+    }
+  }
+
+  private sendRaw(payload: string): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private sendCancelFrame(stream: ActiveTtsStream): void {
+    if (!stream.sentConfigOnWire) return;
+    this.sendRaw(JSON.stringify(buildSonioxTtsCancelMessage(stream.streamId)));
+  }
+
+  private flushStreamQueue(stream: ActiveTtsStream): void {
+    if (stream.settled || stream.cancelled) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    while (stream.pendingPayloads.length > 0) {
+      const next = stream.pendingPayloads[0];
+      if (!next) break;
+      if (!this.sendRaw(next.raw)) {
+        return;
+      }
+      if (next.isConfig) {
+        stream.sentConfigOnWire = true;
+      }
+      stream.pendingPayloads.shift();
+    }
+  }
+
+  startStream(params: {
+    turnId: number;
+    targetLang: LanguageCode;
+    voice: string;
+    initialText: string;
+    textEnd?: boolean;
+    onAudio: (
+      audioBase64: string,
+      timestamps?: SonioxTtsTimestamps
+    ) => void;
+    onDone: (result: SonioxTtsStreamResult) => void;
+  }): void {
+    if (this.closed || this.isClosed()) {
+      params.onDone({ hadError: true, receivedAudio: false });
+      return;
+    }
+    if (this.streamIdByTurn.has(params.turnId)) {
+      this.cancelTurn(params.turnId);
+    }
+    // Soniox tts-rt-v2 multiplexes at most 5 concurrent streams per WebSocket
+    if (this.streamsById.size >= SONIOX_TTS_MAX_CONCURRENT_STREAMS) {
+      console.warn(
+        `${this.logPrefix} TTS max concurrent streams (${SONIOX_TTS_MAX_CONCURRENT_STREAMS}) reached; deferring turn ${params.turnId} to fallback TTS.`
+      );
+      params.onDone({ hadError: true, receivedAudio: false });
+      return;
+    }
+
+    const streamId = `${this.streamIdPrefix}-t${params.turnId}-${++this.streamSeq}`;
+    const endImmediately = Boolean(params.textEnd);
+    const configFrame = JSON.stringify(
+      buildSonioxTtsStreamConfig({
+        streamId,
+        targetLang: params.targetLang,
+        voice: params.voice,
+      })
+    );
+    const initialTextFrame = JSON.stringify(
+      buildSonioxTtsTextChunk({
+        streamId,
+        text: params.initialText,
+        textEnd: endImmediately,
+      })
+    );
+
+    const stream: ActiveTtsStream = {
+      streamId,
+      turnId: params.turnId,
+      targetLang: params.targetLang,
+      voice: params.voice,
+      accumulatedText: params.initialText,
+      pendingPayloads: [
+        { isConfig: true, raw: configFrame },
+        { raw: initialTextFrame },
+      ],
+      sentConfigOnWire: false,
+      textEnded: endImmediately,
+      startedAt: Date.now(),
+      retriedOnFreshSocket: false,
+      pcmRemainder: Buffer.alloc(0),
+      pcmBuffers: [],
+      pcmBufferedBytes: 0,
+      pcmFlushTimer: null,
+      receivedAudio: false,
+      settled: false,
+      cancelled: false,
+      idleTimer: null,
+      maxTimer: null,
+      characterStartTimesSeconds: [],
+      characterEndTimesSeconds: [],
+      onAudio: params.onAudio,
+      onDone: params.onDone,
+    };
+
+    this.streamsById.set(streamId, stream);
+    this.streamIdByTurn.set(params.turnId, streamId);
+    this.resetIdleTimer(stream);
+    stream.maxTimer = setTimeout(() => {
+      if (!stream.settled) {
+        this.sendCancelFrame(stream);
+        this.settleStream(stream, true);
+      }
+    }, SONIOX_TTS_STREAM_MAX_TIMEOUT_MS);
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.flushStreamQueue(stream);
+    } else {
+      void this.ensureConnected().then((sock) => {
+        if (stream.settled || stream.cancelled) return;
+        if (!sock) {
+          this.settleStream(stream, true);
+          return;
+        }
+        this.flushStreamQueue(stream);
+      });
+    }
+  }
+
+  appendText(turnId: number, delta: string): void {
+    if (!delta) return;
+    const streamId = this.streamIdByTurn.get(turnId);
+    if (!streamId) return;
+    const stream = this.streamsById.get(streamId);
+    if (!stream || stream.settled || stream.cancelled || stream.textEnded) {
+      return;
+    }
+    this.resetIdleTimer(stream);
+    stream.accumulatedText += delta;
+    stream.pendingPayloads.push({
+      raw: JSON.stringify(
+        buildSonioxTtsTextChunk({
+          streamId: stream.streamId,
+          text: delta,
+          textEnd: false,
+        })
+      ),
+    });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.flushStreamQueue(stream);
+    } else if (!this.connectingPromise) {
+      void this.ensureConnected();
+    }
+  }
+
+  finishText(turnId: number): void {
+    const streamId = this.streamIdByTurn.get(turnId);
+    if (!streamId) return;
+    const stream = this.streamsById.get(streamId);
+    if (!stream || stream.settled || stream.cancelled || stream.textEnded) {
+      return;
+    }
+    stream.textEnded = true;
+    this.resetIdleTimer(stream);
+    stream.pendingPayloads.push({
+      raw: JSON.stringify(
+        buildSonioxTtsTextChunk({
+          streamId: stream.streamId,
+          text: '',
+          textEnd: true,
+        })
+      ),
+    });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.flushStreamQueue(stream);
+    } else if (!this.connectingPromise) {
+      void this.ensureConnected();
+    }
+  }
+
+  cancelTurn(turnId: number): void {
+    const streamId = this.streamIdByTurn.get(turnId);
+    if (!streamId) return;
+    const stream = this.streamsById.get(streamId);
+    if (!stream) return;
+    stream.cancelled = true;
+    stream.pendingPayloads.length = 0;
+    this.sendCancelFrame(stream);
+    this.settleStream(stream, false);
+  }
+
+  cancelAll(): void {
+    for (const stream of Array.from(this.streamsById.values())) {
+      stream.cancelled = true;
+      stream.pendingPayloads.length = 0;
+      this.sendCancelFrame(stream);
+      this.settleStream(stream, false);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.cancelAll();
+    this.detachSocket();
+  }
+}

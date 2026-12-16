@@ -1,0 +1,115 @@
+{
+  "providers": {
+    "soniox": true,
+    "gemini": true,
+    "anthropic": false,
+    "apple": true
+  },
+  "defaultModel": "soniox_gemini_polish",
+  "models": [
+    {
+      "id": "soniox_sts_v6",
+      "provider": "soniox",
+      "pipeline": "soniox-direct",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "soniox_gemini_polish",
+      "provider": "soniox",
+      "pipeline": "soniox-gemini-polish",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "gemini_live_translate",
+      "provider": "gemini",
+      "pipeline": "gemini-live-translate",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false
+    },
+    {
+      "id": "apple_offline",
+      "provider": "apple",
+      "pipeline": "apple-offline",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false
+    },
+    {
+      "id": "soniox-direct",
+      "provider": "soniox",
+      "pipeline": "soniox-direct",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "gemini-4-live",
+      "provider": "gemini",
+      "pipeline": "gemini-live-native",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "provider": "gemini",
+      "pipeline": "llm-tts",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "gemini-4-neon",
+      "provider": "gemini",
+      "pipeline": "llm-tts",
+      "available": true,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "pipeline": "llm-tts",
+      "available": false,
+      "supportsGathering": true,
+      "supportsTtsSelection": true
+    }
+  ],
+  "defaultTts": "soniox-tts-rt-v2",
+  "ttsBackends": [
+    {
+      "id": "gemini-3.8-tts",
+      "provider": "gemini",
+      "available": true
+    },
+    {
+      "id": "soniox-tts-rt-v2",
+      "provider": "soniox",
+      "available": true
+    }
+  ],
+  "defaultProModel": "soniox_gemini_polish",
+  "proModels": [
+    {
+      "id": "gemini-4-hydrogen",
+      "provider": "gemini",
+      "available": true
+    },
+    {
+      "id": "gemini-4-neon",
+      "provider": "gemini",
+      "available": true
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "available": false
+    }
+  ],
+  "devConfigEnabled": true
+}

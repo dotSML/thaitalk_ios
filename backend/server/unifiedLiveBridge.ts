@@ -1,0 +1,2053 @@
+import type {
+  ContextMessage,
+  GatheringSpeakerProfile,
+  LanguageCode,
+  LiveHealthEvent,
+  LivePausePacing,
+  LiveScenePreset,
+  LiveTurnTelemetry,
+  PartnerProfile,
+  SpeakerGender,
+  SpeakerMemory,
+  ToneRegister,
+  UncertainSpan,
+} from '../src/types/translator.ts';
+import { estimatePcm16ChunksDurationMs } from '../src/utils/audioCodec.ts';
+import {
+  SERVER_SESSION_ONLY_KEYS,
+  isGeminiTtsVoice,
+  isSonioxTtsVoice,
+  resolveServerDevConfig,
+  sanitizeServerDevConfig,
+  type GeminiTtsVoice,
+  type ServerDevConfig,
+  type SonioxTtsVoice,
+} from '../src/utils/devSettings.ts';
+import {
+  GATHERING_RING_BUFFER_DEFAULT_MS,
+  GatheringSpeakerRegistry,
+  SpeakerPcmRingBuffer,
+} from '../src/utils/gatheringLogic.ts';
+import { getLiveModelSpec, parseLiveModel } from '../src/utils/liveModels.ts';
+import {
+  parseGlossaryTerms,
+  type ClientPlaybackStateEvent,
+  type SanitizedAmbientUpdate,
+  type SanitizedGatheringSpeakerUpdate,
+  type SanitizedMemoryUpdate,
+} from '../src/utils/liveProtocolLogic.ts';
+import {
+  cleanLiveTranscript,
+  deloopTranscript,
+  detectPrimaryLanguage,
+  isConfidenceGatedPhantom,
+  isForeignOrNoiseHallucination,
+  isShortTurnRatePhantom,
+} from '../src/utils/liveTranscriptLogic.ts';
+import {
+  SonioxLanguageLaneRouter,
+  SpokenAudioTurnSequencer,
+  SpokenOutputEchoTracker,
+  detectEchoOscillation,
+  resolveOutputLane,
+  type SonioxLaneId,
+} from '../src/utils/sonioxDuplexLogic.ts';
+import {
+  SONIOX_TTS_SAMPLE_RATE,
+  buildSonioxFastStartConfig,
+} from '../src/utils/sonioxFastLiveLogic.ts';
+import {
+  SonioxSessionContextTracker,
+  buildSonioxLiveStartConfig,
+  isLowConfidenceAutoNoiseFragment,
+  resolveLaneAwareTurnLanguages,
+  restoreMissingQuestionMark,
+  type AutoTurnCoalesceTuning,
+  type CompletedSonioxTurn,
+  type SonioxLiveConfigParams,
+  type SonioxStreamMessage,
+} from '../src/utils/sonioxLiveLogic.ts';
+import type {
+  ConnectUnifiedLiveBridgeOptions,
+  DispatchedLiveTurnTask,
+  LiveDevConfigUpdateResult,
+  LiveGuardrailEvent,
+  LivePlaybackProgressEvent,
+  LiveTranslatorHost,
+  LiveTurnCompleteMeta,
+  LiveTurnLanguagePair,
+  LiveTurnTranslator,
+  SonioxLiveBridgeController,
+} from './liveBridgeTypes.ts';
+import { connectGeminiLiveTranslateBridge } from './geminiLiveTranslateBridge.ts';
+import { createGeminiLiveSlotTranslator } from './liveTranslators/geminiLiveSlotTranslator.ts';
+import {
+  MAX_PENDING_TURNS_PER_LANE,
+  createLlmTurnTranslator,
+} from './liveTranslators/llmTurnTranslator.ts';
+import { createSonioxDirectTurnTranslator } from './liveTranslators/sonioxDirectTurnTranslator.ts';
+import {
+  MAX_SONIOX_WS_BUFFERED_BYTES,
+  SONIOX_STT_ASR_STALL_TIMEOUT_MS,
+  SonioxSttSession,
+  resetSonioxSttRegionPreferenceForTests,
+} from './sonioxSttSession.ts';
+import {
+  SonioxTtsWebSocketClient,
+  type SonioxRegion,
+} from './sonioxTtsClient.ts';
+import {
+  SonioxEphemeralVoiceManager,
+  resolveSonioxVoiceApiBaseUrl,
+} from './sonioxVoiceCloneClient.ts';
+
+export {
+  MAX_PENDING_TURNS_PER_LANE,
+  MAX_SONIOX_WS_BUFFERED_BYTES,
+  SONIOX_STT_ASR_STALL_TIMEOUT_MS,
+  resetSonioxSttRegionPreferenceForTests,
+};
+
+const PROVISIONAL_EMIT_THROTTLE_MS = 100;
+const ECHO_OSCILLATION_RETENTION_MS = 10_000;
+const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
+
+export function alignUncertainSpans(
+  text: string,
+  spans?: UncertainSpan[]
+): UncertainSpan[] | undefined {
+  if (!text || !Array.isArray(spans) || spans.length === 0) return undefined;
+
+  const candidates = spans
+    .filter(
+      (s): s is UncertainSpan =>
+        Boolean(s) &&
+        typeof s.start === 'number' &&
+        typeof s.end === 'number' &&
+        Number.isInteger(s.start) &&
+        Number.isInteger(s.end) &&
+        s.start >= 0 &&
+        s.end > s.start &&
+        typeof s.text === 'string' &&
+        s.text.length > 0
+    )
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (candidates.length === 0) return undefined;
+
+  const findNearestMatch = (
+    needle: string,
+    targetStart: number,
+    minStart: number
+  ): number => {
+    if (!needle || minStart > text.length - needle.length) return -1;
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    let searchFrom = Math.max(0, minStart);
+    while (searchFrom <= text.length - needle.length) {
+      const idx = text.indexOf(needle, searchFrom);
+      if (idx < 0) break;
+      const dist = Math.abs(idx - targetStart);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+      if (idx >= targetStart && dist > bestDist) {
+        break;
+      }
+      searchFrom = idx + 1;
+    }
+    return bestIdx;
+  };
+
+  const aligned: UncertainSpan[] = [];
+  let cursor = 0;
+
+  for (const span of candidates) {
+    if (
+      span.start >= cursor &&
+      span.end <= text.length &&
+      text.slice(span.start, span.end) === span.text
+    ) {
+      aligned.push({ ...span });
+      cursor = span.end;
+      continue;
+    }
+
+    const exactIdx = findNearestMatch(span.text, span.start, cursor);
+    if (exactIdx >= 0) {
+      const relocatedEnd = exactIdx + span.text.length;
+      aligned.push({
+        ...span,
+        start: exactIdx,
+        end: relocatedEnd,
+      });
+      cursor = relocatedEnd;
+      continue;
+    }
+
+    // Handle `restoreMissingQuestionMark` changing a trailing `.` to `?` on a final uncertain token
+    if (
+      span.text.endsWith('.') &&
+      !span.text.endsWith('..') &&
+      span.text.length > 1
+    ) {
+      const baseText = span.text.slice(0, -1).trimEnd();
+      if (baseText.length > 0) {
+        const qIdx = findNearestMatch(`${baseText}?`, span.start, cursor);
+        if (qIdx >= 0) {
+          const relocatedEnd = qIdx + baseText.length;
+          aligned.push({
+            ...span,
+            start: qIdx,
+            end: relocatedEnd,
+            text: baseText,
+          });
+          cursor = relocatedEnd;
+          continue;
+        }
+      }
+    }
+
+    // Handle `cleanLiveTranscript` collapsing internal spaces before punctuation inside the span
+    const cleanedNeedle = cleanLiveTranscript(span.text);
+    if (cleanedNeedle && cleanedNeedle !== span.text) {
+      const cleanedIdx = findNearestMatch(cleanedNeedle, span.start, cursor);
+      if (cleanedIdx >= 0) {
+        const relocatedEnd = cleanedIdx + cleanedNeedle.length;
+        aligned.push({
+          ...span,
+          start: cleanedIdx,
+          end: relocatedEnd,
+          text: cleanedNeedle,
+        });
+        cursor = relocatedEnd;
+      }
+    }
+  }
+
+  return aligned.length > 0 ? aligned : undefined;
+}
+
+function mergeGlossaryIntoSpeakerMemory(
+  memory: SpeakerMemory,
+  sessionGlossary: string
+): SpeakerMemory {
+  const glossaryTerms = parseGlossaryTerms(sessionGlossary);
+  if (glossaryTerms.length === 0) return memory;
+  const seen = new Set(memory.vocabulary.map((v) => v.toLowerCase()));
+  const mergedVocab = [...memory.vocabulary];
+  for (const term of glossaryTerms) {
+    const key = term.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      mergedVocab.push(term);
+    }
+  }
+  return {
+    vocabulary: mergedVocab,
+    corrections: memory.corrections,
+  };
+}
+
+function countConfirmedSpeechWordsAndChars(text: string): {
+  words: number;
+  compactChars: number;
+} {
+  const cleaned = cleanLiveTranscript(text);
+  if (!cleaned) return { words: 0, compactChars: 0 };
+  const words = cleaned
+    .split(/\s+/)
+    .filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+  const compactChars = cleaned.replace(/[^\p{L}\p{M}\p{N}]/gu, '').length;
+  return { words, compactChars };
+}
+
+interface ProvisionalThrottleState {
+  turnId: number;
+  lane?: SonioxLaneId;
+  lastEmitAt: number;
+  lastText: string;
+  lastSeenFrameSeq: number;
+  pendingText?: string;
+  pendingLane?: SonioxLaneId;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface RecentSpokenOutput {
+  turnId: number;
+  text: string;
+  at: number;
+}
+
+/**
+ * Unified Live bridge backed by a single resilient Soniox `stt-rt-v6` pipeline spine:
+ * - `SonioxSttSession` (EU/Global Happy Eyeballs hedging, `SONIOX_WS_URL`, 5s JSON ping,
+ *   40s stale-silence close, 12s deaf-ASR stall recycle, silence-gated `memoryUpdate` refresh,
+ *   96 KB upstream backpressure guard).
+ * - `SonioxLanguageLaneRouter` (full-duplex lanes, `pausePacing`, `splitOnSpeakerChange`,
+ *   auto+manual `SpokenOutputEchoTracker`, confirmed-ASR barge-in, `detectEchoOscillation` breaker).
+ * - Full input hygiene (`deloopTranscript`, confidence-gated phantoms, short-turn rate bursts,
+ *   calibrated low-conf filters, `?` restoration, `<uncertain>` span alignment).
+ * - Gathering Mode (`SpeakerPcmRingBuffer`, `GatheringSpeakerRegistry`, `SonioxEphemeralVoiceManager`).
+ * - Pluggable translator executors:
+ *   - `soniox-direct` -> `SonioxDirectTurnTranslator`
+ *   - `gemini-4-live` -> `GeminiLiveSlotTranslator`
+ *   - `gemini-4-hydrogen` | `gemini-4-neon` | `claude-haiku-5-5` -> `LlmTurnTranslator`
+ */
+export async function connectUnifiedLiveBridge(
+  options: ConnectUnifiedLiveBridgeOptions
+): Promise<SonioxLiveBridgeController> {
+  const { apiKey, params, isAborted } = options;
+  const modelSpec = getLiveModelSpec(parseLiveModel(params.liveModel));
+  if (modelSpec.pipeline === 'gemini-live-translate') {
+    return connectGeminiLiveTranslateBridge(options);
+  }
+  if (modelSpec.pipeline === 'apple-offline') {
+    throw new Error(
+      'Apple Offline translation runs on-device and does not open a server live WebSocket.'
+    );
+  }
+  const inputSampleRate: 8000 | 16000 =
+    params.inputSampleRate === 8000 ? 8000 : 16000;
+  const gatheringMode = Boolean(options.gatheringMode ?? params.gatheringMode);
+  const gatheringAutoClone =
+    gatheringMode &&
+    params.turnMode === 'auto' &&
+    (options.gatheringAutoClone ?? params.gatheringAutoClone) !== false;
+  const enableSpeakerDiarization =
+    gatheringMode || Boolean(params.enableSpeakerDiarization);
+  const provisionalThrottleMs =
+    options.provisionalThrottleMs ?? PROVISIONAL_EMIT_THROTTLE_MS;
+
+  let closed = false;
+  let isTextOnly = Boolean(params.textOnly);
+  let currentTone: ToneRegister = params.tone;
+  let currentEnGender: SpeakerGender = params.enSpeakerGender;
+  let currentThGender: SpeakerGender = params.thSpeakerGender;
+  let currentSpeakerMemory: SpeakerMemory = params.speakerMemory;
+  let currentSessionGlossary: string = params.sessionGlossary ?? '';
+  let currentScenePreset: LiveScenePreset = params.scenePreset ?? 'everyday';
+  let currentPausePacing: LivePausePacing = params.pausePacing ?? 'normal';
+  let currentAmbientNoisy = Boolean(params.ambientNoisy);
+  let currentAecActive = true;
+  let currentPartnerProfile: PartnerProfile | undefined = params.partnerProfile;
+  let guardrailRejectCount = 0;
+  const agentTextSentCharsByTurn = new Map<number, number>();
+  const agentTextEndedTurns = new Set<number>();
+
+  let devOverrides: Partial<ServerDevConfig> = sanitizeServerDevConfig(
+    params.devConfig
+  );
+  let devConfig: ServerDevConfig = resolveServerDevConfig(devOverrides);
+  const initialSessionDevConfig: Readonly<ServerDevConfig> = { ...devConfig };
+  const initialSessionDevOverrides: Readonly<Partial<ServerDevConfig>> = {
+    ...devOverrides,
+  };
+
+  let finalizeTimer: ReturnType<typeof setTimeout> | null = null;
+  let awaitingFinalizeAck = false;
+  let awaitingFinalizeEmitEmpty = false;
+  let clientPlaybackActiveUntilAt = 0;
+
+  let activeSttRegion: SonioxRegion = 'eu';
+  let sonioxTtsClient: SonioxTtsWebSocketClient | null = null;
+  let sttSessionRef: SonioxSttSession | null = null;
+
+  const contextTracker = new SonioxSessionContextTracker(
+    params.recentContext,
+    8
+  );
+  const echoTracker = new SpokenOutputEchoTracker({
+    partnerLang: params.partnerLang,
+    tailMs: devConfig.echoTailMs,
+    dropMinScore: devConfig.echoDropMinScore,
+  });
+
+  const laneTtsFirstAudioBarrier = new Map<LanguageCode, Promise<void>>();
+  const turnSourceLangById = new Map<number, LanguageCode>();
+  const turnTargetLangById = new Map<number, LanguageCode>();
+  const turnMetaById = new Map<number, LiveTurnCompleteMeta>();
+  const turnTelemetryById = new Map<number, Partial<LiveTurnTelemetry>>();
+  const turnOutputTextById = new Map<number, string>();
+  const committedInputTextByTurnId = new Map<number, string>();
+  const bargeInEmittedForTurnIds = new Set<number>();
+  const provisionalStateByKey = new Map<string, ProvisionalThrottleState>();
+  let provisionalFrameSeq = 0;
+  const cancelledAudioTurnIds = new Set<number>();
+  const recentSpokenOutputs: RecentSpokenOutput[] = [];
+  const echoDroppedTurnIds = new Set<number>();
+
+  const buildCoalesceTuning = (
+    overrides: Partial<ServerDevConfig>,
+    resolved: ServerDevConfig
+  ): AutoTurnCoalesceTuning => ({
+    ...(overrides.coalesceMaxMerges !== undefined
+      ? { maxMerges: resolved.coalesceMaxMerges }
+      : {}),
+    ...(overrides.coalesceConnectorMs !== undefined
+      ? { connectorMs: resolved.coalesceConnectorMs }
+      : {}),
+    ...(overrides.coalesceNumberMs !== undefined
+      ? { numberMs: resolved.coalesceNumberMs }
+      : {}),
+    ...(overrides.coalesceBilingualGraceMs !== undefined
+      ? { bilingualGraceMs: resolved.coalesceBilingualGraceMs }
+      : {}),
+  });
+
+  const defaultSplitOnSpeakerChange =
+    gatheringMode &&
+    params.turnMode === 'auto' &&
+    params.direction !== 'th-to-en' &&
+    params.direction !== 'th-to-et';
+
+  const resolveSplitOnSpeakerChange = (
+    cfg: ServerDevConfig
+  ): { enabled: boolean; allLanes: boolean } => {
+    if (cfg.splitOnSpeakerChange === 'on') {
+      return { enabled: true, allLanes: true };
+    }
+    if (cfg.splitOnSpeakerChange === 'off') {
+      return { enabled: false, allLanes: false };
+    }
+    return { enabled: defaultSplitOnSpeakerChange, allLanes: false };
+  };
+
+  const resolveGeminiVoiceOverride = (
+    targetLang: LanguageCode
+  ): GeminiTtsVoice | undefined => {
+    const raw =
+      targetLang === 'th'
+        ? devConfig.ttsVoiceEnToTh
+        : devConfig.ttsVoiceThToPartner;
+    return raw !== 'auto' && isGeminiTtsVoice(raw) ? raw : undefined;
+  };
+
+  const resolveSonioxVoiceOverride = (
+    targetLang: LanguageCode
+  ): SonioxTtsVoice | undefined => {
+    const raw =
+      targetLang === 'th'
+        ? devConfig.ttsVoiceEnToTh
+        : devConfig.ttsVoiceThToPartner;
+    return raw !== 'auto' && isSonioxTtsVoice(raw) ? raw : undefined;
+  };
+
+  const effectiveMaxClonedSpeakers =
+    devOverrides.maxClonedSpeakers !== undefined
+      ? devConfig.maxClonedSpeakers
+      : options.voiceCloneClientOptions?.maxClones;
+
+  const pcmRingBuffer = gatheringMode
+    ? new SpeakerPcmRingBuffer({
+        maxDurationMs: GATHERING_RING_BUFFER_DEFAULT_MS,
+        sampleRate: inputSampleRate,
+      })
+    : null;
+  const speakerRegistry = gatheringMode
+    ? new GatheringSpeakerRegistry({
+        ...(effectiveMaxClonedSpeakers !== undefined
+          ? { maxClonedSpeakers: effectiveMaxClonedSpeakers }
+          : {}),
+        cloneMinSpeechMs: devConfig.cloneMinSpeechMs,
+      })
+    : null;
+  const gatheringSessionTag = `${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  let voiceManager: SonioxEphemeralVoiceManager | null = null;
+
+  const emitHealthEvent = (event: LiveHealthEvent) => {
+    if (closed || isAborted()) return;
+    options.onHealthEvent?.({
+      ...event,
+      atMs: event.atMs ?? Date.now(),
+    });
+  };
+
+  const emitGuardrailEvent = (event: LiveGuardrailEvent) => {
+    if (closed || isAborted()) return;
+    guardrailRejectCount += 1;
+    const emitted: LiveGuardrailEvent = {
+      ...event,
+      atMs: event.atMs ?? Date.now(),
+    };
+    if (typeof emitted.turnId === 'number') {
+      attachTurnTelemetry(emitted.turnId, {
+        guardrailRejectCount,
+      });
+    }
+    options.onGuardrailEvent?.(emitted);
+    emitHealthEvent({
+      code: 'guardrail_reject',
+      severity: 'info',
+      message: 'Withheld a translation that failed safety validation.',
+      detail: `${emitted.reason}${emitted.detail ? `:${emitted.detail}` : ''}`,
+    });
+  };
+
+  const sendAgentText = (text: string, endOfSegment: boolean): void => {
+    sttSessionRef?.sendAgentText(text, endOfSegment);
+  };
+
+  const handlePlaybackProgress = (event: LivePlaybackProgressEvent): void => {
+    if (closed || isAborted()) return;
+    const turnId =
+      typeof event.turnId === 'number' && event.turnId > 0
+        ? event.turnId
+        : audioSequencer.speakingTurnId ?? undefined;
+    if (turnId === undefined) {
+      if (event.audioEnded) sendAgentText('', true);
+      return;
+    }
+    if (agentTextEndedTurns.has(turnId)) return;
+    const text =
+      (typeof event.text === 'string' && event.text) ||
+      turnOutputTextById.get(turnId) ||
+      '';
+    const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
+    let playedChars: number;
+    if (typeof event.characterIndex === 'number' && Number.isFinite(event.characterIndex)) {
+      playedChars = Math.max(0, Math.min(text.length, Math.round(event.characterIndex)));
+    } else if (
+      typeof event.playedMs === 'number' &&
+      Number.isFinite(event.playedMs) &&
+      typeof event.durationMs === 'number' &&
+      event.durationMs > 0 &&
+      text.length > 0
+    ) {
+      playedChars = Math.max(
+        0,
+        Math.min(text.length, Math.round((event.playedMs / event.durationMs) * text.length))
+      );
+    } else {
+      playedChars = sentChars;
+    }
+    // Send 500ms of upcoming speech ahead of the real iPhone speaker clock.
+    const durationMs =
+      typeof event.durationMs === 'number' && event.durationMs > 0
+        ? event.durationMs
+        : Math.max(250, text.length * 55);
+    const lookaheadChars = Math.max(4, Math.ceil((text.length * 500) / durationMs));
+    const targetChars = event.audioEnded
+      ? text.length
+      : Math.min(text.length, playedChars + lookaheadChars);
+    if (text && targetChars > sentChars) {
+      const chunk = text.slice(sentChars, targetChars);
+      if (chunk) {
+        sendAgentText(chunk, false);
+        agentTextSentCharsByTurn.set(turnId, targetChars);
+      }
+    }
+    if (event.audioEnded) {
+      sendAgentText('', true);
+      agentTextEndedTurns.add(turnId);
+    }
+  };
+
+  const attachTurnTelemetry = (
+    turnId: number,
+    patch: Partial<LiveTurnTelemetry>
+  ) => {
+    const existing = turnTelemetryById.get(turnId);
+    turnTelemetryById.set(turnId, {
+      ...(existing ?? {}),
+      ...patch,
+    });
+  };
+
+  const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
+    if (!devConfig.emitTurnTelemetry || closed || isAborted()) return;
+    options.onTurnTelemetry?.({
+      ...telemetry,
+      sttRegion: telemetry.sttRegion ?? sttSessionRef?.region ?? activeSttRegion,
+      timestamp: telemetry.timestamp ?? Date.now(),
+    });
+  };
+
+  // Only emit fatal auth/config/billing errors to onRuntimeError (never non-fatal
+  // 429/529, which would trigger Auto Live's socket reconnect loop).
+  const reportProviderAuthOrConfigError = (
+    err: unknown,
+    provider: 'gemini' | 'anthropic'
+  ) => {
+    if (closed || isAborted()) return;
+    const errMsg =
+      err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+    if (provider === 'anthropic') {
+      if (/GEMINI_API_KEY|\bGemini\b/i.test(errMsg)) {
+        return;
+      }
+      if (/ANTHROPIC_API_KEY is not configured/i.test(errMsg)) {
+        options.onRuntimeError(
+          'Translation service is not configured on this server (missing ANTHROPIC_API_KEY).'
+        );
+      } else if (/credit balance|spend limit/i.test(errMsg)) {
+        options.onRuntimeError(
+          'Anthropic API credit balance or spend limit reached. Please check your Anthropic billing settings.'
+        );
+      } else if (/invalid_request_error/i.test(errMsg)) {
+        return;
+      } else if (
+        /Anthropic.*(?:authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|x-api-key|bearer|token|credentials))|authentication_error|permission_error|invalid.*(?:x-api-key|bearer)/i.test(
+          errMsg
+        )
+      ) {
+        options.onRuntimeError(
+          'Anthropic API access was rejected. Please verify ANTHROPIC_API_KEY in Settings > Secrets.'
+        );
+      }
+      return;
+    }
+
+    if (/GEMINI_API_KEY is not configured/i.test(errMsg)) {
+      options.onRuntimeError(
+        'Translation service is not configured on this server (missing GEMINI_API_KEY).'
+      );
+    } else if (/API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b/i.test(errMsg)) {
+      options.onRuntimeError(
+        'Gemini API access was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.'
+      );
+    }
+  };
+
+  const getOrCreateSonioxTtsClient = (): SonioxTtsWebSocketClient => {
+    if (!sonioxTtsClient) {
+      const pcmCoalesceMaxWaitMs =
+        devOverrides.ttsPcmCoalesceMaxWaitMs !== undefined
+          ? devConfig.ttsPcmCoalesceMaxWaitMs
+          : options.ttsPcmCoalesceMaxWaitMs;
+      sonioxTtsClient = new SonioxTtsWebSocketClient({
+        apiKey,
+        isClosed: () => closed || isAborted(),
+        initialRegion: sttSessionRef?.region ?? activeSttRegion,
+        regionPreference: initialSessionDevConfig.sonioxRegion,
+        candidateUrls: options.ttsCandidateUrls,
+        connectTimeoutMs: options.ttsConnectTimeoutMs,
+        hedgeDelayMs: options.ttsHedgeDelayMs,
+        pingIntervalMs: options.ttsPingIntervalMs,
+        streamIdleTimeoutMs: options.ttsStreamIdleTimeoutMs,
+        pcmCoalesceMaxWaitMs,
+        streamIdPrefix:
+          modelSpec.pipeline === 'soniox-direct' ? 'direct' : 'live',
+        logPrefix: '[UnifiedLiveBridge]',
+      });
+    }
+    return sonioxTtsClient;
+  };
+
+  const clearFinalizeTimer = () => {
+    if (finalizeTimer) {
+      clearTimeout(finalizeTimer);
+      finalizeTimer = null;
+    }
+  };
+
+  const clearProvisionalStateForTurn = (turnId: number) => {
+    for (const [key, state] of provisionalStateByKey.entries()) {
+      if (state.turnId === turnId) {
+        if (state.timer) clearTimeout(state.timer);
+        provisionalStateByKey.delete(key);
+      }
+    }
+  };
+
+  const clearAllProvisionalState = () => {
+    for (const state of provisionalStateByKey.values()) {
+      if (state.timer) clearTimeout(state.timer);
+    }
+    provisionalStateByKey.clear();
+  };
+
+  const resolveLangPairForLane = (
+    lane?: SonioxLaneId
+  ): LiveTurnLanguagePair | undefined => {
+    if (lane === 'th') {
+      return { sourceLang: 'th', targetLang: params.partnerLang };
+    }
+    if (lane === 'partner') {
+      return { sourceLang: params.partnerLang, targetLang: 'th' };
+    }
+    if (params.direction === 'th-to-en') {
+      return { sourceLang: 'th', targetLang: 'en' };
+    }
+    if (params.direction === 'en-to-th') {
+      return { sourceLang: 'en', targetLang: 'th' };
+    }
+    if (params.direction === 'th-to-et') {
+      return { sourceLang: 'th', targetLang: 'et' };
+    }
+    if (params.direction === 'et-to-th') {
+      return { sourceLang: 'et', targetLang: 'th' };
+    }
+    return undefined;
+  };
+
+  const emitProvisionalCaption = (
+    text: string,
+    turnId: number,
+    lane?: SonioxLaneId
+  ) => {
+    if (closed || isAborted()) return;
+    const key = `${lane ?? 'all'}:${turnId}`;
+    const existing = provisionalStateByKey.get(key);
+    const trimmed = text.trim();
+
+    if (!trimmed) {
+      if (!existing) return;
+      if (existing.timer) {
+        clearTimeout(existing.timer);
+      }
+      provisionalStateByKey.delete(key);
+      if (existing.lastText) {
+        const langs = resolveLangPairForLane(lane ?? existing.lane);
+        options.onInputTranscript('', turnId, {
+          ...(langs ?? {}),
+          provisional: true,
+        });
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (existing) {
+      existing.lastSeenFrameSeq = provisionalFrameSeq;
+      if (existing.lastText === text && !existing.pendingText) {
+        return;
+      }
+    }
+    const langs = resolveLangPairForLane(lane);
+
+    const flushNow = (emitText: string, emitLane?: SonioxLaneId) => {
+      if (closed || isAborted() || !emitText.trim()) return;
+      const emitLangs = resolveLangPairForLane(emitLane);
+      options.onInputTranscript(emitText, turnId, {
+        ...(emitLangs ?? {}),
+        provisional: true,
+      });
+    };
+
+    if (!existing || now - existing.lastEmitAt >= provisionalThrottleMs) {
+      if (existing?.timer) {
+        clearTimeout(existing.timer);
+      }
+      provisionalStateByKey.set(key, {
+        turnId,
+        lane,
+        lastEmitAt: now,
+        lastText: text,
+        lastSeenFrameSeq: provisionalFrameSeq,
+      });
+      options.onInputTranscript(text, turnId, {
+        ...(langs ?? {}),
+        provisional: true,
+      });
+      return;
+    }
+
+    existing.pendingText = text;
+    existing.pendingLane = lane;
+    if (!existing.timer) {
+      const waitMs = Math.max(
+        1,
+        provisionalThrottleMs - (now - existing.lastEmitAt)
+      );
+      existing.timer = setTimeout(() => {
+        existing.timer = undefined;
+        const pending = existing.pendingText;
+        const pendingLane = existing.pendingLane;
+        existing.pendingText = undefined;
+        existing.pendingLane = undefined;
+        if (!pending || pending === existing.lastText) return;
+        existing.lastEmitAt = Date.now();
+        existing.lastText = pending;
+        flushNow(pending, pendingLane);
+      }, waitMs);
+    }
+  };
+
+  const recordSpokenOutputForOscillation = (
+    turnId: number,
+    text: string,
+    now = Date.now()
+  ) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const existing = recentSpokenOutputs.find((entry) => entry.turnId === turnId);
+    if (existing) {
+      existing.text = clean;
+      existing.at = now;
+    } else {
+      recentSpokenOutputs.push({ turnId, text: clean, at: now });
+      while (recentSpokenOutputs.length > 4) {
+        recentSpokenOutputs.shift();
+      }
+    }
+  };
+
+  const audioSequencer = new SpokenAudioTurnSequencer({
+    emitAudio: (turnId, chunk) => {
+      if (closed || isAborted() || cancelledAudioTurnIds.has(turnId)) return;
+      const now = Date.now();
+      const targetLang = turnTargetLangById.get(turnId);
+      const chunkDurationMs = estimatePcm16ChunksDurationMs(
+        [chunk],
+        SONIOX_TTS_SAMPLE_RATE
+      );
+      if (targetLang) {
+        echoTracker.noteAudioEmitted(
+          turnId,
+          resolveOutputLane(targetLang),
+          chunkDurationMs
+        );
+      }
+      clientPlaybackActiveUntilAt =
+        Math.max(clientPlaybackActiveUntilAt, now + 150) + chunkDurationMs;
+      const spokenText = turnOutputTextById.get(turnId);
+      if (spokenText) {
+        recordSpokenOutputForOscillation(turnId, spokenText, now);
+      }
+      options.onAudioChunk(chunk, turnId, targetLang);
+    },
+    emitComplete: (turnId, empty) => {
+      const sourceLang = turnSourceLangById.get(turnId);
+      const targetLang = turnTargetLangById.get(turnId);
+      const storedMeta = turnMetaById.get(turnId);
+      const storedTelemetry = turnTelemetryById.get(turnId);
+      turnSourceLangById.delete(turnId);
+      turnTargetLangById.delete(turnId);
+      turnMetaById.delete(turnId);
+      turnTelemetryById.delete(turnId);
+      turnOutputTextById.delete(turnId);
+      committedInputTextByTurnId.delete(turnId);
+      bargeInEmittedForTurnIds.delete(turnId);
+      echoDroppedTurnIds.delete(turnId);
+      clearProvisionalStateForTurn(turnId);
+      cancelledAudioTurnIds.delete(turnId);
+      if (agentTextSentCharsByTurn.has(turnId) && !agentTextEndedTurns.has(turnId)) {
+        sttSessionRef?.sendAgentText('', true);
+      }
+      agentTextSentCharsByTurn.delete(turnId);
+      agentTextEndedTurns.delete(turnId);
+      echoTracker.forget(turnId);
+      if (isAborted()) return;
+      const telemetry: LiveTurnTelemetry | undefined =
+        devConfig.emitTurnTelemetry && !empty && storedTelemetry
+          ? {
+              turnId,
+              sttRegion: sttSessionRef?.region ?? activeSttRegion,
+              ...storedTelemetry,
+              timestamp: storedTelemetry.timestamp ?? Date.now(),
+            }
+          : undefined;
+      const meta: LiveTurnCompleteMeta | undefined =
+        storedMeta || (sourceLang && targetLang) || telemetry
+          ? {
+              ...(sourceLang && targetLang ? { sourceLang, targetLang } : {}),
+              ...(storedMeta ?? {}),
+              ...(telemetry ? { telemetry } : {}),
+            }
+          : undefined;
+      options.onTurnComplete(empty, turnId, meta);
+    },
+  });
+
+  const isPlaybackActiveNow = (now = Date.now()): boolean =>
+    !isTextOnly &&
+    (audioSequencer.speakingTurnId !== null ||
+      audioSequencer.hasQueuedAudio() ||
+      now < clientPlaybackActiveUntilAt);
+
+  const emitOutputTranscript = (text: string, turnId: number) => {
+    if (!text || closed || isAborted()) return;
+    const sourceLang = turnSourceLangById.get(turnId);
+    const targetLang = turnTargetLangById.get(turnId);
+    const nextAccumulated = (turnOutputTextById.get(turnId) ?? '') + text;
+    turnOutputTextById.set(turnId, nextAccumulated);
+    if (targetLang) {
+      echoTracker.noteOutputText(turnId, resolveOutputLane(targetLang), text);
+    }
+    options.onOutputTranscript(
+      text,
+      turnId,
+      sourceLang && targetLang ? { sourceLang, targetLang } : undefined
+    );
+  };
+
+  const emitTurnComplete = (empty: boolean | undefined, turnId: number) => {
+    audioSequencer.complete(turnId, empty);
+  };
+
+  const pruneCancelledTurnIds = () => {
+    while (cancelledAudioTurnIds.size > 32) {
+      const oldest = cancelledAudioTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      cancelledAudioTurnIds.delete(oldest);
+    }
+  };
+
+  const getEffectiveSpeakerMemory = (): SpeakerMemory =>
+    mergeGlossaryIntoSpeakerMemory(currentSpeakerMemory, currentSessionGlossary);
+
+  const getKnownCopyThroughTerms = (): string[] => {
+    const effectiveSpeakerMemory = getEffectiveSpeakerMemory();
+    const gatheringCustomNames = speakerRegistry
+      ? speakerRegistry
+          .getAllProfiles()
+          .map((profile) => profile.customName ?? '')
+      : [];
+    return [
+      params.enSpeakerName,
+      params.thSpeakerName,
+      ...gatheringCustomNames,
+      ...effectiveSpeakerMemory.vocabulary,
+    ].filter((term) => typeof term === 'string' && term.trim().length >= 2);
+  };
+
+  const reserveLaneFirstAudioBarrier = (targetLang: LanguageCode) => {
+    const prevBarrier =
+      laneTtsFirstAudioBarrier.get(targetLang) ?? Promise.resolve();
+    let resolveThisTurn: (() => void) | null = null;
+    let resolved = false;
+    const markReady = () => {
+      if (resolved) return;
+      resolved = true;
+      resolveThisTurn?.();
+      resolveThisTurn = null;
+    };
+    const nextBarrier = new Promise<void>((resolve) => {
+      resolveThisTurn = resolve;
+    });
+    laneTtsFirstAudioBarrier.set(targetLang, nextBarrier);
+    return { prevBarrier, markReady };
+  };
+
+  const host: LiveTranslatorHost = {
+    params,
+    gatheringMode,
+    isClosedOrAborted: () => closed || isAborted(),
+    getIsTextOnly: () => isTextOnly,
+    getTone: () => currentTone,
+    getEnSpeakerGender: () => currentEnGender,
+    getThSpeakerGender: () => currentThGender,
+    getSpeakerMemory: () => currentSpeakerMemory,
+    getSessionGlossary: () => currentSessionGlossary,
+    getScenePreset: () => currentScenePreset,
+    getDevConfig: () => devConfig,
+    getDevOverrides: () => devOverrides,
+    getSttRegion: () => sttSessionRef?.region ?? activeSttRegion,
+    resolveGeminiVoiceOverride,
+    resolveSonioxVoiceOverride,
+    getEffectiveSpeakerMemory,
+    getKnownCopyThroughTerms,
+    getGatheringSpeakerProfile: (speakerId) =>
+      speakerRegistry?.getProfile(speakerId),
+    hasActiveOrPendingClonedVoices: () =>
+      Boolean(
+        speakerRegistry
+          ?.getAllProfiles()
+          .some(
+            (profile) =>
+              profile.voiceStatus === 'cloning' ||
+              profile.voiceStatus === 'cloned'
+          )
+      ),
+    contextTracker,
+    audioSequencer,
+    echoTracker,
+    getOrCreateSonioxTtsClient,
+    getExistingSonioxTtsClient: () => sonioxTtsClient,
+    setTurnLanguages: (turnId, langs) => {
+      turnSourceLangById.set(turnId, langs.sourceLang);
+      turnTargetLangById.set(turnId, langs.targetLang);
+    },
+    getTurnLanguages: (turnId) => {
+      const sourceLang = turnSourceLangById.get(turnId);
+      const targetLang = turnTargetLangById.get(turnId);
+      return sourceLang && targetLang ? { sourceLang, targetLang } : undefined;
+    },
+    mergeTurnMeta: (turnId, patch) => {
+      const existing = turnMetaById.get(turnId);
+      turnMetaById.set(turnId, {
+        ...(existing ?? {}),
+        ...patch,
+      });
+    },
+    emitOutputTranscript,
+    setFinalOutputText: (turnId, text, hadAudibleAudio) => {
+      turnOutputTextById.set(turnId, text);
+      if (hadAudibleAudio) {
+        recordSpokenOutputForOscillation(turnId, text, Date.now());
+      }
+    },
+    emitTurnComplete,
+    emitTurnProgress: (turnId) => {
+      if (!closed && !isAborted()) {
+        options.onTurnProgress?.(turnId);
+      }
+    },
+    emitHealthEvent,
+    emitGuardrailEvent,
+    getPartnerProfile: () => currentPartnerProfile,
+    sendAgentText,
+    attachTurnTelemetry,
+    emitTurnTelemetry,
+    emitRuntimeError: (message) => {
+      if (!closed && !isAborted()) {
+        options.onRuntimeError(message);
+      }
+    },
+    reportProviderAuthOrConfigError,
+    isTurnAudioCancelled: (turnId) => cancelledAudioTurnIds.has(turnId),
+    markTurnAudioCancelled: (turnId) => {
+      cancelledAudioTurnIds.add(turnId);
+    },
+    pruneCancelledTurnIds,
+    clearClientPlaybackDeadline: () => {
+      clientPlaybackActiveUntilAt = 0;
+    },
+    resolveLangPairForLane,
+    reserveLaneFirstAudioBarrier,
+  };
+
+  const translator: LiveTurnTranslator =
+    modelSpec.pipeline === 'soniox-direct' ||
+    modelSpec.pipeline === 'soniox-gemini-polish'
+      ? createSonioxDirectTurnTranslator(host, options)
+      : modelSpec.pipeline === 'gemini-live-native'
+      ? createGeminiLiveSlotTranslator(host, options)
+      : createLlmTurnTranslator(host, options);
+
+  const buildCurrentStartConfig = () => {
+    const cfgParams: SonioxLiveConfigParams = {
+      direction: params.direction,
+      partnerLang: params.partnerLang,
+      turnMode: params.turnMode,
+      tone: currentTone,
+      enSpeakerName: params.enSpeakerName,
+      thSpeakerName: params.thSpeakerName,
+      recentContext: params.recentContext,
+      speakerMemory: currentSpeakerMemory,
+      sampleRate: inputSampleRate,
+      scenePreset: currentScenePreset,
+      sessionGlossary: currentSessionGlossary || undefined,
+      pausePacing: currentPausePacing,
+      enableSpeakerDiarization,
+      partnerProfile: currentPartnerProfile,
+      enableAgentTextInput: true,
+      enableReconnect: true,
+      idleTimeoutMs: 15000,
+      endpointLatencyAdjustmentLevel: 1,
+      endpointSensitivity: 0.2,
+      ...(devOverrides.maxEndpointDelayMs !== undefined
+        ? { maxEndpointDelayMs: devConfig.maxEndpointDelayMs }
+        : {}),
+      ...(devConfig.languageHintsStrict !== 'auto'
+        ? { languageHintsStrict: devConfig.languageHintsStrict }
+        : {}),
+    };
+    return modelSpec.pipeline === 'soniox-direct' ||
+      modelSpec.pipeline === 'soniox-gemini-polish'
+      ? buildSonioxFastStartConfig(cfgParams)
+      : buildSonioxLiveStartConfig(cfgParams);
+  };
+
+  // Start optional parallel translator pre-warm (e.g. `gemini-4-live` slots) before Soniox handshake
+  translator.startPrewarm?.();
+
+  let sttSession: SonioxSttSession;
+  try {
+    sttSession = await SonioxSttSession.connect({
+      apiKey,
+      inputSampleRate,
+      ambientNoisy: currentAmbientNoisy,
+      isAborted,
+      buildStartConfig: buildCurrentStartConfig,
+      candidateUrls: options.sttCandidateUrls,
+      regionPreference: initialSessionDevConfig.sonioxRegion,
+      webSocketFactory: options.webSocketFactory,
+      connectTimeoutMs: options.sttConnectTimeoutMs,
+      verifyTimeoutMs: options.sttVerifyTimeoutMs,
+      hedgeDelayMs: options.sttHedgeDelayMs,
+      pingIntervalMs: options.sttPingIntervalMs,
+      staleTimeoutMs: options.sttStaleTimeoutMs,
+      asrStallTimeoutMs: options.sttAsrStallTimeoutMs,
+      getAsrStallTimeoutMs: () =>
+        devOverrides.asrStallTimeoutMs !== undefined
+          ? devConfig.asrStallTimeoutMs
+          : options.sttAsrStallTimeoutMs ?? SONIOX_STT_ASR_STALL_TIMEOUT_MS,
+      refreshIdleDelayMs: options.sttRefreshIdleDelayMs,
+      maxBufferedBytes: options.maxSonioxWsBufferedBytes,
+      logPrefix: '[UnifiedLiveBridge]',
+    });
+    sttSessionRef = sttSession;
+    activeSttRegion = sttSession.region;
+
+    await translator.awaitInitialPrewarmIfNeeded?.();
+    sttSession.assertPostHandshakeHealthy();
+  } catch (setupErr) {
+    closed = true;
+    translator.dispose();
+    throw setupErr;
+  }
+
+  voiceManager =
+    gatheringMode && gatheringAutoClone
+      ? options.voiceManager ??
+        new SonioxEphemeralVoiceManager({
+          apiKey,
+          sessionTag: gatheringSessionTag,
+          ...(options.voiceCloneClientOptions ?? {}),
+          ...(effectiveMaxClonedSpeakers !== undefined
+            ? { maxClones: effectiveMaxClonedSpeakers }
+            : {}),
+          baseUrl:
+            options.voiceCloneClientOptions?.baseUrl ??
+            resolveSonioxVoiceApiBaseUrl(activeSttRegion),
+          logPrefix: '[UnifiedLiveBridge][VoiceClone]',
+        })
+      : null;
+
+  translator.onSttConnected?.();
+
+  const dispatchValidatedTurn = (
+    turn: CompletedSonioxTurn,
+    turnId: number,
+    lane?: SonioxLaneId
+  ) => {
+    clearProvisionalStateForTurn(turnId);
+    const now = Date.now();
+    const rawCleaned = cleanLiveTranscript(turn.text);
+    const deloopedInput = deloopTranscript(rawCleaned);
+    const cleanedOriginal = deloopedInput.droppedEntirely
+      ? ''
+      : deloopedInput.text;
+    const cleanedForLang = cleanedOriginal || rawCleaned || turn.text;
+    const langs = resolveLaneAwareTurnLanguages({
+      text: cleanedForLang,
+      lane,
+      direction: params.direction,
+      partnerLang: params.partnerLang,
+      detectedLangHint: turn.detectedLangHint,
+    });
+    const confLabel =
+      typeof turn.avgConfidence === 'number'
+        ? turn.avgConfidence.toFixed(2)
+        : 'n/a';
+
+    // 1. Confidence-gated phantom, short-turn rate burst, loop, and calibrated noise checks
+    const phantomOptions = {
+      calibratedConfidence: turn.avgConfidence,
+      durationMs: turn.durationMs,
+      isAuto: params.turnMode === 'auto',
+      phantomFilterConfidence: devConfig.phantomFilterConfidence,
+    };
+    const isPhantom =
+      Boolean(cleanedOriginal) &&
+      isConfidenceGatedPhantom(cleanedOriginal, phantomOptions);
+    const isForeignOrNoise =
+      !cleanedOriginal ||
+      isPhantom ||
+      isForeignOrNoiseHallucination(
+        cleanedOriginal,
+        params.partnerLang,
+        phantomOptions
+      );
+    const isRatePhantom =
+      !isForeignOrNoise &&
+      devConfig.enableRatePhantomGate &&
+      isShortTurnRatePhantom(
+        cleanedOriginal,
+        turn.durationMs,
+        turn.avgConfidence,
+        langs.sourceLang,
+        { confidenceThreshold: devConfig.phantomFilterConfidence }
+      );
+    const isLowConfNoise =
+      !isForeignOrNoise &&
+      !isRatePhantom &&
+      isLowConfidenceAutoNoiseFragment(turn, params.turnMode, cleanedOriginal, {
+        ...(devOverrides.asrMinConfidenceFloor !== undefined
+          ? { minConfidenceFloor: devConfig.asrMinConfidenceFloor }
+          : {}),
+        enableRatePhantomGate: devConfig.enableRatePhantomGate,
+        phantomFilterConfidence: devConfig.phantomFilterConfidence,
+      });
+
+    if (isForeignOrNoise || isRatePhantom || isLowConfNoise) {
+      const dropReason = !rawCleaned
+        ? 'empty'
+        : deloopedInput.droppedEntirely
+        ? 'loop'
+        : isPhantom
+        ? 'phantom'
+        : isForeignOrNoise
+        ? 'foreign-noise'
+        : isRatePhantom
+        ? 'rate-phantom'
+        : 'low-conf';
+      console.info(
+        `[UnifiedLiveBridge] Dropped turn ${turnId} (${lane ?? 'all'}, ${cleanedOriginal.length} chars, conf=${confLabel}, reason=${dropReason}).`
+      );
+      emitTurnTelemetry({
+        turnId,
+        sttRegion: sttSessionRef?.region ?? activeSttRegion,
+        dropReason,
+        ...(typeof turn.rawAvgConfidence === 'number'
+          ? { rawAvgConfidence: turn.rawAvgConfidence }
+          : {}),
+        ...(typeof turn.avgConfidence === 'number'
+          ? { calibratedConfidence: turn.avgConfidence }
+          : {}),
+        ...(typeof turn.durationMs === 'number'
+          ? { turnDurationMs: turn.durationMs }
+          : {}),
+        sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
+        timestamp: now,
+      });
+      translator.onTurnDropped?.(lane, turnId);
+      if (!closed && !isAborted()) {
+        emitTurnComplete(true, turnId);
+      }
+      return;
+    }
+
+    // 2. Consecutive-turn echo-oscillation circuit breaker: break Turn N output -> Turn N+1 input loops
+    while (
+      recentSpokenOutputs.length > 0 &&
+      now - recentSpokenOutputs[0]!.at > ECHO_OSCILLATION_RETENTION_MS
+    ) {
+      recentSpokenOutputs.shift();
+    }
+    if (devConfig.echoOscillationEnabled) {
+      for (let i = recentSpokenOutputs.length - 1; i >= 0; i--) {
+        const prevSpoken = recentSpokenOutputs[i]!;
+        if (
+          prevSpoken.turnId !== turnId &&
+          detectEchoOscillation(
+            prevSpoken.text,
+            cleanedOriginal,
+            now - prevSpoken.at
+          )
+        ) {
+          console.warn(
+            `[UnifiedLiveBridge] Echo oscillation circuit breaker tripped on turn ${turnId} (matched spoken turn ${prevSpoken.turnId}, elapsed=${now - prevSpoken.at}ms).`
+          );
+          turnMetaById.set(turnId, {
+            sourceLang: langs.sourceLang,
+            targetLang: langs.targetLang,
+            echoFiltered: true,
+          });
+          emitHealthEvent({
+            code: 'echo_leak',
+            severity: 'warn',
+            message:
+              'Speaker echo detected — switching to safer echo protection.',
+            detail: `turn=${turnId} matchedTurn=${prevSpoken.turnId} elapsedMs=${Math.max(0, now - prevSpoken.at)}`,
+          });
+          emitTurnTelemetry({
+            turnId,
+            sttRegion: sttSessionRef?.region ?? activeSttRegion,
+            dropReason: 'echo-oscillation',
+            ...(typeof turn.rawAvgConfidence === 'number'
+              ? { rawAvgConfidence: turn.rawAvgConfidence }
+              : {}),
+            ...(typeof turn.avgConfidence === 'number'
+              ? { calibratedConfidence: turn.avgConfidence }
+              : {}),
+            ...(typeof turn.durationMs === 'number'
+              ? { turnDurationMs: turn.durationMs }
+              : {}),
+            sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
+            timestamp: now,
+          });
+          translator.onTurnDropped?.(lane, turnId);
+          if (!closed && !isAborted()) {
+            emitTurnComplete(true, turnId);
+          }
+          return;
+        }
+      }
+    }
+
+    // 3. Zero-word-mutation question restoration & span alignment
+    const mtInputText = restoreMissingQuestionMark(
+      cleanedOriginal,
+      langs.sourceLang
+    );
+    const alignedUncertainSpans = alignUncertainSpans(
+      mtInputText,
+      turn.uncertainSpans
+    );
+
+    // 3b. Gathering Mode room-speaker registration, clean PCM extraction, and async voice cloning
+    let gatheringSpeakerId: string | undefined;
+    let gatheringSpeakerProfile: GatheringSpeakerProfile | undefined;
+    if (gatheringMode && speakerRegistry && langs.targetLang === 'th') {
+      const resolvedSpeakerId = speakerRegistry.resolveEffectiveSpeakerId(
+        turn.speaker,
+        now
+      );
+      gatheringSpeakerId = resolvedSpeakerId;
+      const wasNewSpeaker = !speakerRegistry.getProfile(resolvedSpeakerId);
+      let profile = speakerRegistry.ensureSpeaker(resolvedSpeakerId);
+      let shouldEmitPresetProfile = wasNewSpeaker;
+      let readyClonePcm: Buffer | undefined;
+
+      if (
+        pcmRingBuffer &&
+        typeof turn.turnStartMs === 'number' &&
+        typeof turn.turnEndMs === 'number' &&
+        typeof turn.durationMs === 'number' &&
+        turn.durationMs >= 700 &&
+        (turn.avgConfidence ?? 1) >= 0.65
+      ) {
+        const cleanSlice = pcmRingBuffer.extractCleanRange(
+          turn.turnStartMs,
+          turn.turnEndMs
+        );
+        if (cleanSlice.pcm.byteLength > 0) {
+          const speechResult = speakerRegistry.recordSpeakerSpeech(
+            resolvedSpeakerId,
+            cleanSlice.pcm,
+            inputSampleRate,
+            now
+          );
+          profile = speechResult.profile;
+          if (speechResult.changed) {
+            shouldEmitPresetProfile = true;
+          }
+          if (
+            speechResult.readyForClone &&
+            speechResult.enrollmentPcm &&
+            voiceManager &&
+            gatheringAutoClone
+          ) {
+            readyClonePcm = speechResult.enrollmentPcm;
+          }
+        }
+      }
+
+      if (shouldEmitPresetProfile && !closed && !isAborted()) {
+        options.onGatheringSpeaker?.(profile);
+      }
+
+      if (
+        readyClonePcm &&
+        voiceManager &&
+        gatheringAutoClone &&
+        !closed &&
+        !isAborted()
+      ) {
+        if (speakerRegistry.markCloning(resolvedSpeakerId)) {
+          const cloningProfile = speakerRegistry.getProfile(resolvedSpeakerId);
+          if (cloningProfile) {
+            profile = cloningProfile;
+            options.onGatheringSpeaker?.(cloningProfile);
+          }
+          if (!isTextOnly) {
+            getOrCreateSonioxTtsClient().prewarm();
+          }
+          const started = voiceManager.enrollSpeakerVoice(
+            resolvedSpeakerId,
+            readyClonePcm,
+            inputSampleRate,
+            {
+              onReady: (voiceId) => {
+                if (closed || isAborted()) return;
+                if (speakerRegistry.markCloned(resolvedSpeakerId, voiceId)) {
+                  const updated = speakerRegistry.getProfile(resolvedSpeakerId);
+                  if (updated) {
+                    options.onGatheringSpeaker?.(updated);
+                  }
+                }
+              },
+              onFailed: () => {
+                if (closed || isAborted()) return;
+                if (speakerRegistry.markCloneFailed(resolvedSpeakerId)) {
+                  const updated = speakerRegistry.getProfile(resolvedSpeakerId);
+                  if (updated) {
+                    options.onGatheringSpeaker?.(updated);
+                  }
+                }
+              },
+            }
+          );
+          if (!started) {
+            if (speakerRegistry.markCloneFailed(resolvedSpeakerId)) {
+              const failedProfile =
+                speakerRegistry.getProfile(resolvedSpeakerId);
+              if (failedProfile) {
+                profile = failedProfile;
+                options.onGatheringSpeaker?.(failedProfile);
+              }
+            }
+          }
+        }
+      }
+
+      gatheringSpeakerProfile = profile;
+    }
+
+    const turnCompleteMeta: LiveTurnCompleteMeta = {
+      sourceLang: langs.sourceLang,
+      targetLang: langs.targetLang,
+      ...(typeof turn.avgConfidence === 'number'
+        ? { avgConfidence: turn.avgConfidence }
+        : {}),
+      ...(alignedUncertainSpans && alignedUncertainSpans.length > 0
+        ? { uncertainSpans: alignedUncertainSpans }
+        : {}),
+      ...(typeof turn.speakingRateWpm === 'number'
+        ? { speakingRateWpm: turn.speakingRateWpm }
+        : {}),
+      ...(gatheringSpeakerProfile
+        ? {
+            speakerId: gatheringSpeakerProfile.speakerId,
+            speakerLabel:
+              gatheringSpeakerProfile.customName ||
+              gatheringSpeakerProfile.label,
+            speakerColorIndex: gatheringSpeakerProfile.colorIndex,
+            speakerVoiceStatus: gatheringSpeakerProfile.voiceStatus,
+          }
+        : {}),
+    };
+    turnMetaById.set(turnId, turnCompleteMeta);
+    turnSourceLangById.set(turnId, langs.sourceLang);
+    turnTargetLangById.set(turnId, langs.targetLang);
+
+    const hasInputMetadata =
+      typeof turn.avgConfidence === 'number' ||
+      Boolean(alignedUncertainSpans && alignedUncertainSpans.length > 0) ||
+      typeof turn.speakingRateWpm === 'number' ||
+      Boolean(gatheringSpeakerProfile);
+    if (turn.unemittedInputDelta || hasInputMetadata) {
+      options.onInputTranscript(turn.unemittedInputDelta ?? '', turnId, {
+        ...turnCompleteMeta,
+        echoFiltered: true,
+      });
+    }
+
+    const currentSttLagMs = sttSession.getCurrentSttLagMs();
+    attachTurnTelemetry(turnId, {
+      turnId,
+      sttLagMs: Math.round(currentSttLagMs),
+      ...(typeof turn.durationMs === 'number'
+        ? { turnDurationMs: turn.durationMs }
+        : {}),
+      ...(typeof turn.rawAvgConfidence === 'number'
+        ? { rawAvgConfidence: turn.rawAvgConfidence }
+        : {}),
+      ...(typeof turn.avgConfidence === 'number'
+        ? { calibratedConfidence: turn.avgConfidence }
+        : {}),
+    });
+
+    const task: DispatchedLiveTurnTask = {
+      turn,
+      turnId,
+      langs,
+      lane,
+      cleanedOriginal,
+      mtInputText,
+      alignedUncertainSpans,
+      ...(gatheringSpeakerId ? { gatheringSpeakerId } : {}),
+      ...(gatheringSpeakerProfile ? { gatheringSpeakerProfile } : {}),
+      enqueuedAt: now,
+      sttLagMs: currentSttLagMs,
+    };
+    translator.onTurnDispatched(task);
+  };
+
+  const initialSplitConfig = resolveSplitOnSpeakerChange(devConfig);
+  const laneRouter = new SonioxLanguageLaneRouter({
+    direction: params.direction,
+    partnerLang: params.partnerLang,
+    turnMode: params.turnMode,
+    pausePacing: currentPausePacing,
+    splitOnSpeakerChange: initialSplitConfig.enabled,
+    splitOnSpeakerChangeAllLanes: initialSplitConfig.allLanes,
+    coalesceTuning: buildCoalesceTuning(devOverrides, devConfig),
+    ...(devOverrides.laneIdleFlushMs !== undefined
+      ? { laneIdleFlushMs: devConfig.laneIdleFlushMs }
+      : {}),
+    // Enable SpokenOutputEchoTracker during active playback drain in both auto and manual modes
+    echoGuard: echoTracker,
+    echoGuardEnabled: devConfig.echoGuardEnabled,
+    callbacks: {
+      onInputTranscript: (text, turnId, lane) => {
+        if (closed || isAborted()) return;
+        clearProvisionalStateForTurn(turnId);
+        const langs = resolveLangPairForLane(lane);
+
+        const committed = (committedInputTextByTurnId.get(turnId) ?? '') + text;
+        committedInputTextByTurnId.set(turnId, committed);
+
+        // Confirmed-ASR barge-in: fire when finalized non-echo speech (>= minWords or
+        // >= minChars, not matching active playback echo) arrives while TTS is active.
+        const now = Date.now();
+        if (
+          devConfig.bargeInEnabled &&
+          isPlaybackActiveNow(now) &&
+          !bargeInEmittedForTurnIds.has(turnId)
+        ) {
+          const cleanCommitted = cleanLiveTranscript(committed);
+          const { words, compactChars } =
+            countConfirmedSpeechWordsAndChars(cleanCommitted);
+          if (
+            (words >= devConfig.bargeInMinWords ||
+              compactChars >= devConfig.bargeInMinChars) &&
+            !isForeignOrNoiseHallucination(cleanCommitted, params.partnerLang)
+          ) {
+            const laneId: SonioxLaneId = lane ?? 'all';
+            const windowStart = Math.max(0, now - 6_000);
+            const matchesEcho = devConfig.echoGuardEnabled
+              ? echoTracker.echoScore('all', cleanCommitted, windowStart) >=
+                  devConfig.bargeInMaxEchoScore ||
+                echoTracker.shouldDropAsEcho(laneId, cleanCommitted, windowStart) ||
+                echoTracker.shouldDropCrossLaneEcho(
+                  laneId,
+                  cleanCommitted,
+                  windowStart
+                )
+              : false;
+            if (!matchesEcho) {
+              bargeInEmittedForTurnIds.add(turnId);
+              const sourceLang =
+                langs?.sourceLang ??
+                detectPrimaryLanguage(cleanCommitted, params.partnerLang);
+              options.onBargeIn?.({
+                turnId,
+                sourceLang,
+                text: cleanCommitted,
+              });
+            }
+          }
+        }
+
+        options.onInputTranscript(text, turnId, {
+          ...(langs ?? {}),
+          echoFiltered: true,
+        });
+        translator.onInputTranscriptEmitted?.(lane ?? 'all', turnId, langs);
+      },
+      onProvisionalTranscript: (text, turnId, lane) => {
+        emitProvisionalCaption(text, turnId, lane);
+      },
+      onDispatchTurn: (turn, turnId, lane) => {
+        if (closed || isAborted()) return;
+        clearFinalizeTimer();
+        awaitingFinalizeAck = false;
+        awaitingFinalizeEmitEmpty = false;
+        dispatchValidatedTurn(turn, turnId, lane);
+      },
+      onEmptyTurnComplete: (turnId) => {
+        if (isAborted()) return;
+        clearProvisionalStateForTurn(turnId);
+        emitTurnComplete(true, turnId);
+      },
+      onEchoDropped: (turn, turnId, lane) => {
+        clearProvisionalStateForTurn(turnId);
+        const langs = resolveLangPairForLane(lane);
+        turnMetaById.set(turnId, {
+          ...(langs ?? {}),
+          echoFiltered: true,
+        });
+        echoDroppedTurnIds.add(turnId);
+        translator.onEchoDropped?.(lane, turnId);
+        console.info(
+          `[UnifiedLiveBridge] Dropped speaker echo (${lane}, turn ${turnId}, ${turn.text.length} chars).`
+        );
+        emitTurnTelemetry({
+          turnId,
+          sttRegion: sttSessionRef?.region ?? activeSttRegion,
+          dropReason: 'echo',
+          ...(typeof turn.rawAvgConfidence === 'number'
+            ? { rawAvgConfidence: turn.rawAvgConfidence }
+            : {}),
+          ...(typeof turn.avgConfidence === 'number'
+            ? { calibratedConfidence: turn.avgConfidence }
+            : {}),
+          ...(typeof turn.durationMs === 'number'
+            ? { turnDurationMs: turn.durationMs }
+            : {}),
+          sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
+          timestamp: Date.now(),
+        });
+        // In manual mode, if captions were held during playback drain and dropped as echo,
+        // SonioxLanguageLaneRouter skips onEmptyTurnComplete; settle turnId cleanly so the
+        // client's finishing-turn wait never stalls.
+        if (params.turnMode === 'manual') {
+          queueMicrotask(() => {
+            if (closed || isAborted()) return;
+            if (echoDroppedTurnIds.has(turnId)) {
+              emitTurnComplete(true, turnId);
+            }
+          });
+        }
+      },
+    },
+  });
+
+  const getManualFinalizeFallbackMs = () =>
+    devOverrides.manualFinalizeFallbackMs !== undefined
+      ? devConfig.manualFinalizeFallbackMs
+      : options.manualFinalizeFallbackMs ?? SONIOX_MANUAL_FINALIZE_FALLBACK_MS;
+
+  const armFinalizeTimer = (emitEmptyIfMissing: boolean) => {
+    clearFinalizeTimer();
+    finalizeTimer = setTimeout(() => {
+      finalizeTimer = null;
+      awaitingFinalizeAck = false;
+      awaitingFinalizeEmitEmpty = false;
+      if (closed || isAborted()) return;
+      laneRouter.forceFlush(emitEmptyIfMissing);
+    }, getManualFinalizeFallbackMs());
+  };
+
+  const pushOriginalSonioxMessage = (msg: SonioxStreamMessage) => {
+    if (closed || isAborted()) return;
+    provisionalFrameSeq += 1;
+    const currentFrameSeq = provisionalFrameSeq;
+    const routed = laneRouter.pushMessage(msg);
+
+    if (typeof routed.finalAudioProcMs === 'number') {
+      sttSession.noteFinalAudioProcMs(routed.finalAudioProcMs);
+    }
+
+    if (routed.error) {
+      console.error('[UnifiedLiveBridge] Upstream error:', routed.error);
+      options.onRuntimeError(routed.error);
+      sttSession.terminateActiveSocket();
+      return;
+    }
+
+    // Clear stale provisional captions if Soniox retracted non-final tokens without finalizing
+    if (
+      Array.isArray(msg.tokens) &&
+      !routed.receivedFinalizeAck &&
+      !awaitingFinalizeAck &&
+      provisionalStateByKey.size > 0
+    ) {
+      const staleEntries: Array<{ turnId: number; lane?: SonioxLaneId }> = [];
+      for (const state of provisionalStateByKey.values()) {
+        if (state.lastSeenFrameSeq < currentFrameSeq) {
+          staleEntries.push({ turnId: state.turnId, lane: state.lane });
+        }
+      }
+      for (const stale of staleEntries) {
+        emitProvisionalCaption('', stale.turnId, stale.lane);
+      }
+    }
+
+    if (routed.hadInputDelta && awaitingFinalizeAck) {
+      armFinalizeTimer(awaitingFinalizeEmitEmpty);
+    }
+
+    if (routed.completedTurn) {
+      awaitingFinalizeAck = false;
+      awaitingFinalizeEmitEmpty = false;
+      clearFinalizeTimer();
+    }
+
+    if (!routed.completedTurn && routed.receivedFinalizeAck) {
+      const wasAwaitingFinalize = awaitingFinalizeAck;
+      const shouldEmitEmpty = awaitingFinalizeAck && awaitingFinalizeEmitEmpty;
+      awaitingFinalizeAck = false;
+      awaitingFinalizeEmitEmpty = false;
+      clearFinalizeTimer();
+      if (shouldEmitEmpty) {
+        laneRouter.handleMissingTurn(true);
+      } else if (wasAwaitingFinalize && laneRouter.hasPendingHold()) {
+        laneRouter.flushPendingNow();
+      }
+    }
+  };
+
+  const handleSonioxMessage = (msg: SonioxStreamMessage) => {
+    if (closed || isAborted()) return;
+    if (translator.handleRawSttMessage) {
+      translator.handleRawSttMessage(msg, pushOriginalSonioxMessage);
+      return;
+    }
+    pushOriginalSonioxMessage(msg);
+  };
+
+  const flushRouterBeforeSocketSwap = () => {
+    clearFinalizeTimer();
+    const shouldEmitEmpty = awaitingFinalizeAck && awaitingFinalizeEmitEmpty;
+    awaitingFinalizeAck = false;
+    awaitingFinalizeEmitEmpty = false;
+    if (laneRouter.hasPendingText() || laneRouter.hasPendingHold()) {
+      laneRouter.forceFlush(shouldEmitEmpty);
+    } else if (shouldEmitEmpty) {
+      laneRouter.handleMissingTurn(true);
+    }
+    for (const state of Array.from(provisionalStateByKey.values())) {
+      emitProvisionalCaption('', state.turnId, state.lane);
+    }
+    clearAllProvisionalState();
+  };
+
+  const cleanupAll = () => {
+    clearFinalizeTimer();
+    clearAllProvisionalState();
+    translator.dispose();
+    laneRouter.dispose();
+    sonioxTtsClient?.close();
+    audioSequencer.reset();
+    echoTracker.reset();
+    pcmRingBuffer?.clear();
+    if (voiceManager) {
+      void voiceManager.cleanupAll().catch(() => {
+        // Best-effort ephemeral cloned voice deletion
+      });
+    }
+    cancelledAudioTurnIds.clear();
+    turnSourceLangById.clear();
+    turnTargetLangById.clear();
+    turnMetaById.clear();
+    turnTelemetryById.clear();
+    turnOutputTextById.clear();
+    committedInputTextByTurnId.clear();
+    bargeInEmittedForTurnIds.clear();
+    echoDroppedTurnIds.clear();
+    laneTtsFirstAudioBarrier.clear();
+    recentSpokenOutputs.length = 0;
+    clientPlaybackActiveUntilAt = 0;
+  };
+
+  sttSession.start({
+    onMessage: handleSonioxMessage,
+    onHealthEvent: emitHealthEvent,
+    onRuntimeError: (message) => {
+      if (!closed && !isAborted()) {
+        options.onRuntimeError(message);
+      }
+    },
+    onRuntimeClose: (code, reason) => {
+      if (closed) return;
+      closed = true;
+      laneRouter.abortOnClose();
+      cleanupAll();
+      options.onRuntimeClose(code, reason);
+    },
+    onKeepaliveTick: () => {
+      if (!closed && !isAborted()) {
+        translator.emitTurnProgressTick();
+      }
+    },
+    isRouterIdle: () =>
+      !laneRouter.hasPendingText() &&
+      !laneRouter.hasPendingHold() &&
+      !awaitingFinalizeAck,
+    onBeforeAsrStallSwap: () => {
+      flushRouterBeforeSocketSwap();
+    },
+    onBeforeSocketCommit: (reason) => {
+      if (reason === 'memory_refresh') {
+        clearAllProvisionalState();
+      } else {
+        flushRouterBeforeSocketSwap();
+      }
+      pcmRingBuffer?.clear();
+    },
+  });
+
+  const triggerFinalize = (emitEmptyIfMissing: boolean) => {
+    if (closed || isAborted() || !sttSession.sendFinalize()) {
+      return;
+    }
+    awaitingFinalizeAck = true;
+    awaitingFinalizeEmitEmpty = emitEmptyIfMissing;
+    laneRouter.markPendingFlush();
+    armFinalizeTimer(emitEmptyIfMissing);
+  };
+
+  return {
+    get model() {
+      return translator.modelName;
+    },
+    sendAudioBase64: (base64Pcm: string) => {
+      if (closed || isAborted()) return;
+      sttSession.sendAudioBase64(base64Pcm, (payload, now) => {
+        if (pcmRingBuffer) {
+          pcmRingBuffer.pushPcm(payload, {
+            playbackActive:
+              isPlaybackActiveNow(now) ||
+              (devConfig.echoGuardEnabled &&
+                echoTracker.isEchoRisk('all', now)),
+          });
+        }
+      });
+    },
+    onActivityEnd: () => {
+      triggerFinalize(true);
+    },
+    onAudioStreamEnd: () => {
+      if (closed || isAborted()) return;
+      if (laneRouter.hasPendingText()) {
+        triggerFinalize(false);
+      } else if (laneRouter.hasPendingHold()) {
+        laneRouter.flushPendingNow();
+      }
+    },
+    onToneUpdate: (nextTone: ToneRegister) => {
+      if (closed || currentTone === nextTone) return;
+      currentTone = nextTone;
+      translator.onToneUpdate?.(nextTone);
+    },
+    onGenderUpdate: (
+      nextEnGender: SpeakerGender,
+      nextThGender: SpeakerGender
+    ) => {
+      if (
+        closed ||
+        (currentEnGender === nextEnGender && currentThGender === nextThGender)
+      ) {
+        return;
+      }
+      currentEnGender = nextEnGender;
+      currentThGender = nextThGender;
+      translator.onGenderUpdate?.(nextEnGender, nextThGender);
+    },
+    onVoiceOutputUpdate: (muted: boolean) => {
+      const nextTextOnly = Boolean(muted);
+      if (isTextOnly === nextTextOnly) return;
+      isTextOnly = nextTextOnly;
+      translator.onVoiceOutputUpdate?.(nextTextOnly);
+    },
+    onContextSeed: (turns: ContextMessage[]) => {
+      if (closed) return;
+      const hadContext = contextTracker.getRecent(1).length > 0;
+      const seeded = contextTracker.seed(turns);
+      translator.onContextSeed?.(turns, hadContext, seeded);
+    },
+    onCancelPlayback: (turnId?: number) => {
+      if (closed) return;
+      const hadAgentText = agentTextSentCharsByTurn.size > 0;
+      if (hadAgentText) {
+        sttSessionRef?.sendAgentText('', true);
+      }
+      agentTextSentCharsByTurn.clear();
+      agentTextEndedTurns.clear();
+      translator.onCancelPlayback(turnId);
+    },
+    onPlaybackProgress: (event: LivePlaybackProgressEvent) => {
+      handlePlaybackProgress(event);
+    },
+    updatePartnerProfile: (profile: PartnerProfile | null) => {
+      if (closed) return;
+      const next = profile ?? undefined;
+      if (JSON.stringify(next) === JSON.stringify(currentPartnerProfile)) return;
+      currentPartnerProfile = next;
+      translator.onPartnerProfileUpdate?.(profile);
+      sttSession.scheduleMemoryRefresh();
+    },
+    onPlaybackState: (event: ClientPlaybackStateEvent) => {
+      if (closed) return;
+      const now = Date.now();
+      if (event.state === 'started') {
+        const startsInMs =
+          typeof event.startsInMs === 'number' &&
+          Number.isFinite(event.startsInMs)
+            ? event.startsInMs
+            : 0;
+        const remainingMs =
+          typeof event.remainingMs === 'number' &&
+          Number.isFinite(event.remainingMs)
+            ? event.remainingMs
+            : 2_000;
+        clientPlaybackActiveUntilAt = Math.max(
+          clientPlaybackActiveUntilAt,
+          now + startsInMs + remainingMs
+        );
+        echoTracker.noteClientPlaybackStarted({
+          turnId: event.turnId,
+          remainingMs: event.remainingMs,
+          hardwareTailMs: event.hardwareTailMs,
+          startsInMs: event.startsInMs,
+        });
+      } else if (event.state === 'ended') {
+        if (
+          audioSequencer.speakingTurnId === null &&
+          !audioSequencer.hasQueuedAudio()
+        ) {
+          clientPlaybackActiveUntilAt = 0;
+        }
+        if (event.turnId !== undefined) {
+          handlePlaybackProgress({
+            turnId: event.turnId,
+            audioEnded: true,
+          });
+        }
+        echoTracker.noteClientPlaybackEnded({
+          turnId: event.turnId,
+          hardwareTailMs: event.hardwareTailMs,
+        });
+      }
+    },
+    updateMemory: (update: SanitizedMemoryUpdate) => {
+      if (closed) return;
+      let needsSttRefresh = false;
+      let needsTranslatorUpdate = false;
+      if (update.speakerMemory) {
+        currentSpeakerMemory = update.speakerMemory;
+        needsSttRefresh = true;
+        needsTranslatorUpdate = true;
+      }
+      if (
+        update.sessionGlossary !== undefined &&
+        update.sessionGlossary !== currentSessionGlossary
+      ) {
+        currentSessionGlossary = update.sessionGlossary;
+        needsSttRefresh = true;
+        needsTranslatorUpdate = true;
+      }
+      if (update.scenePreset && update.scenePreset !== currentScenePreset) {
+        currentScenePreset = update.scenePreset;
+        needsSttRefresh = true;
+        needsTranslatorUpdate = true;
+      }
+      if (update.pausePacing && update.pausePacing !== currentPausePacing) {
+        currentPausePacing = update.pausePacing;
+        laneRouter.setPausePacing(currentPausePacing);
+        needsSttRefresh = true;
+      }
+      if (needsTranslatorUpdate) {
+        translator.onMemoryUpdate?.(update);
+      }
+      if (needsSttRefresh) {
+        sttSession.scheduleMemoryRefresh();
+      }
+    },
+    updateAmbient: (update: SanitizedAmbientUpdate) => {
+      if (closed) return;
+      if (typeof update.ambientNoisy === 'boolean') {
+        currentAmbientNoisy = update.ambientNoisy;
+        sttSession.updateAmbientNoisy(currentAmbientNoisy);
+      }
+      if (typeof update.aecActive === 'boolean') {
+        const changed = currentAecActive !== update.aecActive;
+        currentAecActive = update.aecActive;
+        if (changed && !currentAecActive) {
+          console.info(
+            '[UnifiedLiveBridge] Client reported AEC inactive; maintaining strict server-side echo protection.'
+          );
+        }
+      }
+    },
+    updateGatheringSpeaker: (update: SanitizedGatheringSpeakerUpdate) => {
+      if (closed || isAborted() || !gatheringMode || !speakerRegistry) return;
+      const updated = speakerRegistry.applyUserUpdate(update.speakerId, {
+        ...(update.customName !== undefined
+          ? { customName: update.customName }
+          : {}),
+        ...(update.gender !== undefined ? { gender: update.gender } : {}),
+      });
+      options.onGatheringSpeaker?.(updated);
+    },
+    updateDevConfig: (
+      nextOverrides: Partial<ServerDevConfig>
+    ): LiveDevConfigUpdateResult => {
+      const sanitized = sanitizeServerDevConfig(nextOverrides);
+      const nextResolvedRaw = resolveServerDevConfig(sanitized);
+      const pendingRestartKeys: string[] = [];
+      const appliedOverrides: Partial<ServerDevConfig> = { ...sanitized };
+      const appliedResolved: ServerDevConfig = { ...nextResolvedRaw };
+      const writableAppliedOverrides = appliedOverrides as unknown as Record<
+        string,
+        unknown
+      >;
+      const writableAppliedResolved = appliedResolved as unknown as Record<
+        string,
+        unknown
+      >;
+
+      for (const key of SERVER_SESSION_ONLY_KEYS) {
+        if (nextResolvedRaw[key] !== initialSessionDevConfig[key]) {
+          pendingRestartKeys.push(key);
+        }
+        writableAppliedResolved[key] = initialSessionDevConfig[key];
+        if (
+          Object.prototype.hasOwnProperty.call(initialSessionDevOverrides, key)
+        ) {
+          writableAppliedOverrides[key] = initialSessionDevOverrides[key];
+        } else {
+          delete writableAppliedOverrides[key];
+        }
+      }
+
+      if (closed) {
+        return {
+          appliedDevConfig: { ...appliedOverrides },
+          pendingRestartKeys,
+        };
+      }
+
+      const prevDevConfig = devConfig;
+      const prevMaxEndpointOverride =
+        devOverrides.maxEndpointDelayMs !== undefined
+          ? prevDevConfig.maxEndpointDelayMs
+          : undefined;
+      const nextMaxEndpointOverride =
+        appliedOverrides.maxEndpointDelayMs !== undefined
+          ? appliedResolved.maxEndpointDelayMs
+          : undefined;
+
+      devOverrides = appliedOverrides;
+      devConfig = appliedResolved;
+
+      // Update runtime subsystems in place
+      echoTracker.updateTuning({
+        tailMs: devConfig.echoTailMs,
+        dropMinScore: devConfig.echoDropMinScore,
+      });
+
+      const nextSplit = resolveSplitOnSpeakerChange(devConfig);
+      laneRouter.updateDevConfig({
+        laneIdleFlushMs:
+          devOverrides.laneIdleFlushMs !== undefined
+            ? devConfig.laneIdleFlushMs
+            : null,
+        coalesceTuning: buildCoalesceTuning(devOverrides, devConfig),
+        echoGuardEnabled: devConfig.echoGuardEnabled,
+        splitOnSpeakerChange: nextSplit.enabled,
+        splitOnSpeakerChangeAllLanes: nextSplit.allLanes,
+      });
+
+      speakerRegistry?.setCloneMinSpeechMs(devConfig.cloneMinSpeechMs);
+
+      if (sonioxTtsClient) {
+        sonioxTtsClient.setPcmCoalesceMaxWaitMs(
+          devOverrides.ttsPcmCoalesceMaxWaitMs !== undefined
+            ? devConfig.ttsPcmCoalesceMaxWaitMs
+            : options.ttsPcmCoalesceMaxWaitMs ?? 60
+        );
+      }
+
+      translator.onDevConfigUpdate?.(prevDevConfig, devConfig);
+
+      const sttStartConfigChanged =
+        prevMaxEndpointOverride !== nextMaxEndpointOverride ||
+        prevDevConfig.languageHintsStrict !== devConfig.languageHintsStrict;
+      if (sttStartConfigChanged) {
+        sttSession.scheduleMemoryRefresh();
+      }
+
+      return {
+        appliedDevConfig: { ...devOverrides },
+        pendingRestartKeys,
+      };
+    },
+    getAppliedDevConfig: () => ({ ...devOverrides }),
+    getSttRegion: () => sttSessionRef?.region ?? activeSttRegion,
+    close: () => {
+      if (closed) return;
+      closed = true;
+      cleanupAll();
+      sttSession.close();
+    },
+  };
+}

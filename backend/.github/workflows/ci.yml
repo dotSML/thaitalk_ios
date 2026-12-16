@@ -1,0 +1,79 @@
+name: CI — Backend, Web & Contracts
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend-and-web:
+    name: Node 24 Lint, Test & Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint (oxlint + tsc)
+        run: npm run lint
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Build production web bundle (server Walkie mode)
+        env:
+          VITE_WALKIE_BACKEND: server
+        run: npm run build
+
+  contracts-and-scripts:
+    name: Protocol Contracts & Manifests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML for manifest validation
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Validate backend protocol contracts
+        run: python3 scripts/ci/check_contracts.py
+
+      - name: Run Python CI script unit tests
+        run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Validate YAML files (Workflows & Kubernetes)
+        run: |
+          python3 -c '
+          import glob, yaml
+          files = (
+              sorted(glob.glob(".github/workflows/*.yml"))
+              + sorted(glob.glob("infra/k8s/*.yaml"))
+          )
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  list(yaml.safe_load_all(fh))
+              print(f"[OK] {path}")
+          '
