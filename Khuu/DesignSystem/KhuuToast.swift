@@ -24,6 +24,7 @@ public final class ToastCenter {
         public var persistent: Bool
         public var actionTitle: String?
         public var onAction: (@MainActor @Sendable () -> Void)?
+        public var onDismiss: (@MainActor @Sendable () -> Void)?
 
         public init(
             id: String,
@@ -32,7 +33,8 @@ public final class ToastCenter {
             placement: Placement = .top,
             persistent: Bool = false,
             actionTitle: String? = nil,
-            onAction: (@MainActor @Sendable () -> Void)? = nil
+            onAction: (@MainActor @Sendable () -> Void)? = nil,
+            onDismiss: (@MainActor @Sendable () -> Void)? = nil
         ) {
             self.id = id
             self.message = message
@@ -41,6 +43,7 @@ public final class ToastCenter {
             self.persistent = persistent
             self.actionTitle = actionTitle
             self.onAction = onAction
+            self.onDismiss = onDismiss
         }
 
         public static func == (lhs: Item, rhs: Item) -> Bool {
@@ -53,6 +56,7 @@ public final class ToastCenter {
         }
     }
 
+    public var hapticsEnabled: Bool = true
     public private(set) var items: [Item] = []
     private var dismissTasks: [String: Task<Void, Never>] = [:]
     private let maxPerPlacement = 3
@@ -64,39 +68,64 @@ public final class ToastCenter {
         dismissTasks[item.id] = nil
 
         if let existingIdx = items.firstIndex(where: { $0.id == item.id }) {
+            let placementChanged = items[existingIdx].placement != item.placement
             items[existingIdx] = item
-        } else {
-            // Enforce max 3 per placement, evicting oldest non-persistent first.
-            let samePlacement = items.filter { $0.placement == item.placement }
-            if samePlacement.count >= maxPerPlacement {
-                if let evict = samePlacement.first(where: { !$0.persistent }) ?? samePlacement.first {
-                    dismiss(id: evict.id)
-                }
+            if placementChanged {
+                enforceMaxPerPlacement(item.placement, excludingId: item.id)
             }
+        } else {
+            enforceMaxPerPlacement(item.placement, excludingId: nil)
             items.append(item)
         }
 
-        if item.tone == .error {
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
-        } else if item.tone == .success {
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        if hapticsEnabled {
+            if item.tone == .error {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } else if item.tone == .success {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            }
         }
         AccessibilityNotification.Announcement(item.message).post()
 
         if !item.persistent {
             let id = item.id
+            let durationSeconds: Double
+            if UIAccessibility.isVoiceOverRunning {
+                durationSeconds = 10.0
+            } else if item.actionTitle != nil {
+                durationSeconds = 7.0
+            } else {
+                durationSeconds = 4.0
+            }
             dismissTasks[id] = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(durationSeconds))
                 guard !Task.isCancelled else { return }
-                self?.dismiss(id: id)
+                self?.dismiss(id: id, notifyDismiss: true)
             }
         }
     }
 
-    public func dismiss(id: String) {
+    public func dismiss(id: String, notifyDismiss: Bool = false) {
         dismissTasks[id]?.cancel()
         dismissTasks[id] = nil
+        let removed = items.filter { $0.id == id }
         items.removeAll { $0.id == id }
+        if notifyDismiss {
+            for item in removed {
+                item.onDismiss?()
+            }
+        }
+    }
+
+    private func enforceMaxPerPlacement(_ placement: Placement, excludingId: String?) {
+        while true {
+            let samePlacement = items.filter { $0.placement == placement }
+            let limit = excludingId == nil ? maxPerPlacement : (maxPerPlacement + 1)
+            guard samePlacement.count >= limit else { break }
+            let candidates = samePlacement.filter { $0.id != excludingId }
+            guard let evict = candidates.first(where: { !$0.persistent }) ?? candidates.first else { break }
+            dismiss(id: evict.id, notifyDismiss: true)
+        }
     }
 }
 
@@ -106,34 +135,59 @@ private struct KhuuToastHostModifier: ViewModifier {
     var center: ToastCenter
 
     func body(content: Content) -> some View {
+        let persistentTop = center.items.filter { $0.persistent && $0.placement == .top }
+        let transientTop = center.items.filter { !$0.persistent && $0.placement == .top }
+        let bottomItems = center.items.filter { $0.placement == .bottom }
+
         content
+            // Persistent status banners (e.g. Offline mode) occupy a non-occluding top safe-area inset
+            // so they never block the bottom Tap-to-Speak dock or top pane actions.
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !persistentTop.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(persistentTop) { item in
+                            toastCard(item)
+                                .transition(
+                                    reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+                                )
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
+                    .padding(.bottom, 4)
+                    .animation(
+                        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+                        value: persistentTop
+                    )
+                }
+            }
             .overlay(alignment: .top) {
-                toastStack(for: .top)
-                    .padding(.top, 8)
+                toastStack(items: transientTop, placement: .top)
+                    .padding(.top, persistentTop.isEmpty ? 8 : 54)
             }
             .overlay(alignment: .bottom) {
-                toastStack(for: .bottom)
+                toastStack(items: bottomItems, placement: .bottom)
                     .padding(.bottom, 12)
             }
-            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85), value: center.items)
     }
 
     @ViewBuilder
-    private func toastStack(for placement: ToastCenter.Placement) -> some View {
-        let filtered = center.items.filter { $0.placement == placement }
-        if !filtered.isEmpty {
-            VStack(spacing: 6) {
-                ForEach(filtered) { item in
-                    toastCard(item)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: placement == .top ? .top : .bottom).combined(with: .opacity)
-                        )
-                }
+    private func toastStack(items filtered: [ToastCenter.Item], placement: ToastCenter.Placement) -> some View {
+        VStack(spacing: 6) {
+            ForEach(filtered) { item in
+                toastCard(item)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: placement == .top ? .top : .bottom).combined(with: .opacity)
+                    )
             }
-            .padding(.horizontal, 14)
         }
+        .padding(.horizontal, 14)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+            value: filtered
+        )
     }
 
     private func toastCard(_ item: ToastCenter.Item) -> some View {
@@ -158,6 +212,7 @@ private struct KhuuToastHostModifier: ViewModifier {
             Image(systemName: icon)
                 .font(.subheadline)
                 .foregroundStyle(accent)
+                .accessibilityHidden(true)
 
             Text(item.message)
                 .font(.caption.weight(.semibold))
@@ -169,14 +224,15 @@ private struct KhuuToastHostModifier: ViewModifier {
 
             if let actionTitle = item.actionTitle, let onAction = item.onAction {
                 Button {
+                    // Dismiss before invoking action so action-triggered transitions/toasts aren't clobbered.
+                    center.dismiss(id: item.id, notifyDismiss: false)
                     onAction()
-                    center.dismiss(id: item.id)
                 } label: {
                     Text(actionTitle)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                         .background(accent.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -184,19 +240,20 @@ private struct KhuuToastHostModifier: ViewModifier {
 
             if !item.persistent {
                 Button {
-                    center.dismiss(id: item.id)
+                    center.dismiss(id: item.id, notifyDismiss: true)
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
-                        .padding(6)
+                        .frame(minWidth: 32, minHeight: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss")
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, item.persistent ? 8 : 10)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)

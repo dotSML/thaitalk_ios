@@ -102,6 +102,19 @@ public struct QuickTranslateTextIntent: AppIntent {
 
     public init() {}
 
+    /// Picks speaker gender aligned with the source language (Thai vs partner language).
+    public static func resolvedSpeakerGender(
+        phrase: String,
+        sourceLang: LanguageCode?,
+        settings: UserSettings
+    ) -> SpeakerGender {
+        if let sourceLang {
+            return sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
+        }
+        let hasThai = phrase.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+        return hasThai ? settings.thSpeakerGender : settings.enSpeakerGender
+    }
+
     public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let clean = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
@@ -112,6 +125,7 @@ public struct QuickTranslateTextIntent: AppIntent {
         let persistence = LocalPersistence()
         let settings = persistence.loadSettings()
         let memory = persistence.loadSpeakerMemory()
+        // Scoped client whose private ephemeral URLSession is invalidated on deinit.
         let api = KhuuAPIClient(keychain: keychain)
 
         let sourceLang: LanguageCode?
@@ -131,6 +145,12 @@ public struct QuickTranslateTextIntent: AppIntent {
             targetLang = .et
         }
 
+        let speakerGender = Self.resolvedSpeakerGender(
+            phrase: clean,
+            sourceLang: sourceLang,
+            settings: settings
+        )
+
         let res = try await api.translateText(
             TranslateRequestDTO(
                 text: clean,
@@ -138,7 +158,7 @@ public struct QuickTranslateTextIntent: AppIntent {
                 targetLang: targetLang,
                 partnerLanguage: settings.partnerLanguage,
                 tone: settings.defaultTone,
-                speakerGender: settings.enSpeakerGender,
+                speakerGender: speakerGender,
                 contextHistory: [],
                 speakerMemory: memory,
                 proMode: true

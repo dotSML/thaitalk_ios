@@ -4,36 +4,47 @@ import Translation
 @main
 public struct KhuuApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var container = AppContainer()
+    @State private var container: AppContainer?
 
-    public init() {}
+    private static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    public init() {
+        // Isolate Simulator unit tests so KhuuTests never boots NWPathMonitor, AVAudioSession, or live HTTP calls.
+        _container = State(initialValue: Self.isRunningUnderXCTest ? nil : AppContainer())
+    }
 
     public var body: some Scene {
         WindowGroup {
-            let offlineService = container.offlineService
-            RootContentView(container: container)
-                .preferredColorScheme(container.conversationVM.settings.appearance.colorScheme)
-                .task {
-                    await container.onAppLaunch()
-                }
-                .onOpenURL { url in
-                    container.handleDeepLink(url)
-                }
-                .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .active:
-                        container.handleSceneDidBecomeActive()
-                    case .background:
-                        container.handleSceneDidEnterBackground()
-                    case .inactive:
-                        break
-                    @unknown default:
-                        break
+            if let container {
+                let offlineService = container.offlineService
+                RootContentView(container: container)
+                    .preferredColorScheme(container.conversationVM.settings.appearance.colorScheme)
+                    .task {
+                        await container.onAppLaunch()
                     }
-                }
-                .translationTask(offlineService.translationConfiguration) { session in
-                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
-                }
+                    .onOpenURL { url in
+                        container.handleDeepLink(url)
+                    }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        switch newPhase {
+                        case .active:
+                            container.handleSceneDidBecomeActive()
+                        case .background:
+                            container.handleSceneDidEnterBackground()
+                        case .inactive:
+                            break
+                        @unknown default:
+                            break
+                        }
+                    }
+                    .translationTask(offlineService.translationConfiguration) { session in
+                        await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
+                    }
+            } else {
+                EmptyView()
+            }
         }
     }
 }
@@ -111,7 +122,7 @@ private struct RootContentView: View {
                     id: "offline",
                     message: offlineMsg,
                     tone: .warning,
-                    placement: .bottom,
+                    placement: .top,
                     persistent: true
                 ))
             } else {
@@ -120,33 +131,37 @@ private struct RootContentView: View {
         }
         .onChange(of: container.conversationVM.errorMessage) { _, msg in
             if let msg {
-                container.toastCenter.show(.init(id: "live-error", message: msg, tone: .error, placement: .top))
+                container.toastCenter.show(.init(
+                    id: "live-error",
+                    message: msg,
+                    tone: .error,
+                    placement: .top,
+                    onDismiss: { [weak container] in
+                        if container?.conversationVM.errorMessage == msg {
+                            container?.conversationVM.dismissError()
+                        }
+                    }
+                ))
             } else {
                 container.toastCenter.dismiss(id: "live-error")
             }
         }
         .onChange(of: container.walkieVM.errorMessage) { _, msg in
             if let msg {
-                container.toastCenter.show(.init(id: "walkie-error", message: msg, tone: .error, placement: .top))
+                container.toastCenter.show(.init(
+                    id: "walkie-error",
+                    message: msg,
+                    tone: .error,
+                    placement: .top,
+                    onDismiss: { [weak container] in
+                        if container?.walkieVM.errorMessage == msg {
+                            container?.walkieVM.dismissError()
+                        }
+                    }
+                ))
             } else {
                 container.toastCenter.dismiss(id: "walkie-error")
             }
-        }
-        .onChange(of: container.walkieVM.messages.last?.id) { _, lastId in
-            guard container.screenMode != .walkie,
-                  let lastId,
-                  let msg = container.walkieVM.messages.first(where: { $0.id == lastId }),
-                  msg.senderSlot != container.walkieVM.mySlot else { return }
-            let copy = WalkieCopy.make(locale: container.walkieVM.myLang)
-            let sender = msg.senderName.isEmpty ? copy.partnerFallback : msg.senderName
-            container.toastCenter.show(.init(
-                id: "walkie-incoming-\(lastId)",
-                message: "\(sender): \(msg.translatedText)",
-                tone: .info,
-                placement: .top,
-                actionTitle: copy.notifIncomingOpen,
-                onAction: { container.openWalkieMode() }
-            ))
         }
         .khuuToastHost(container.toastCenter)
         .sheet(isPresented: $container.showServerSetupSheet) {

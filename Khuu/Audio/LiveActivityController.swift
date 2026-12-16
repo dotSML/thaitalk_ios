@@ -45,15 +45,23 @@ public struct LiveActivityUpdateGate: Sendable {
 /// Lock Screen, StandBy, and Dynamic Island — without restricted CarPlay entitlements or App Groups.
 @MainActor
 public final class LiveActivityController {
+    public static let staleIntervalSeconds: TimeInterval = 90
+    private static let heartbeatIntervalSeconds: TimeInterval = 45
+
     public var isEnabled: Bool = true
 
     private var activeActivityId: String?
     private var isStarting: Bool = false
     private var startGeneration: Int = 0
     private var pendingStartSnapshot: CarPlaySurfaceSnapshot?
+    private var lastSubmittedState: KhuuLiveActivityAttributes.ContentState?
     private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 450)
     private var pendingTrailingState: KhuuLiveActivityAttributes.ContentState?
     private var trailingTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var stateObserverTask: Task<Void, Never>?
+    private var commandQueueTask: Task<Void, Never>?
+    private var suppressedAutoRestartForSession: Bool = false
 
     public init() {}
 
@@ -92,8 +100,16 @@ public final class LiveActivityController {
         )
     }
 
+    private func enqueueActivityCommand(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = commandQueueTask
+        commandQueueTask = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+
     public func cleanupOrphanedActivities() {
-        Task {
+        enqueueActivityCommand {
             await Self.endAllActivitiesOnBackground(finalState: nil)
         }
     }
@@ -101,6 +117,8 @@ public final class LiveActivityController {
     public func start(snapshot: CarPlaySurfaceSnapshot) {
         guard isEnabled else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+
+        suppressedAutoRestartForSession = false
 
         if isStarting {
             pendingStartSnapshot = snapshot
@@ -114,37 +132,69 @@ public final class LiveActivityController {
         updateGate.reset()
 
         let initialState = Self.makeContentState(from: snapshot)
-        let nowMs = Date().timeIntervalSince1970 * 1000
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
+        lastSubmittedState = initialState
 
         if let existingId = activeActivityId {
-            Task {
-                await Self.updateActivityById(existingId, state: initialState)
+            let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+            enqueueActivityCommand {
+                await Self.updateActivityById(existingId, state: initialState, staleDate: staleDate)
             }
+            startStaleHeartbeat(activityId: existingId)
             return
         }
 
         isStarting = true
         startGeneration += 1
         let expectedGen = startGeneration
-        Task { @MainActor [weak self] in
+        let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+
+        enqueueActivityCommand { [weak self] in
             await Self.endAllActivitiesOnBackground(finalState: nil)
-            guard let self, self.startGeneration == expectedGen, self.isEnabled else {
-                self?.isStarting = false
-                return
-            }
-            let requestedId = Self.requestActivitySync(initialState: initialState)
-            self.isStarting = false
-            guard self.startGeneration == expectedGen, self.isEnabled else {
-                if let requestedId {
-                    await Self.endActivityById(requestedId, finalState: nil)
+            let shouldRequest = await MainActor.run { [weak self] () -> Bool in
+                guard let self else { return false }
+                guard self.startGeneration == expectedGen else {
+                    // A newer start/end owns `isStarting` now — never clobber it.
+                    return false
                 }
-                return
+                guard self.isEnabled else {
+                    self.isStarting = false
+                    return false
+                }
+                return true
             }
-            self.activeActivityId = requestedId
-            if let pending = self.pendingStartSnapshot {
-                self.pendingStartSnapshot = nil
-                self.update(snapshot: pending, immediate: true)
+            guard shouldRequest else { return }
+
+            let requestedId = Self.requestActivitySync(initialState: initialState, staleDate: staleDate)
+            let shouldEndImmediately = await MainActor.run { [weak self] () -> Bool in
+                guard let self else { return requestedId != nil }
+                guard self.startGeneration == expectedGen else {
+                    // Superseded while Activity.request ran — do not touch newer `isStarting`, clean up requestedId.
+                    return requestedId != nil
+                }
+                self.isStarting = false
+                guard self.isEnabled else {
+                    return requestedId != nil
+                }
+                if let requestedId {
+                    self.activeActivityId = requestedId
+                    self.startStateObserver(for: requestedId)
+                    self.startStaleHeartbeat(activityId: requestedId)
+                    if let pending = self.pendingStartSnapshot {
+                        self.pendingStartSnapshot = nil
+                        self.update(snapshot: pending, immediate: true)
+                    }
+                } else {
+                    // Prevent repeated Activity.request spam (e.g. if app is backgrounded).
+                    self.suppressedAutoRestartForSession = true
+                    self.pendingStartSnapshot = nil
+                }
+                return false
+            }
+
+            if shouldEndImmediately, let requestedId {
+                await Self.endActivityById(requestedId, finalState: nil)
             }
         }
     }
@@ -165,11 +215,13 @@ public final class LiveActivityController {
 
         let nextState = Self.makeContentState(from: snapshot)
         guard let activityId = activeActivityId else {
-            start(snapshot: snapshot)
+            if !suppressedAutoRestartForSession {
+                start(snapshot: snapshot)
+            }
             return
         }
 
-        let nowMs = Date().timeIntervalSince1970 * 1000
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         switch updateGate.evaluate(state: nextState, immediate: immediate, nowMs: nowMs) {
         case .skipDuplicate:
             return
@@ -177,8 +229,10 @@ public final class LiveActivityController {
             trailingTask?.cancel()
             trailingTask = nil
             pendingTrailingState = nil
-            Task {
-                await Self.updateActivityById(activityId, state: nextState)
+            lastSubmittedState = nextState
+            let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+            enqueueActivityCommand {
+                await Self.updateActivityById(activityId, state: nextState, staleDate: staleDate)
             }
         case .deferTrailing(let delayMs):
             pendingTrailingState = nextState
@@ -189,9 +243,13 @@ public final class LiveActivityController {
                 self.trailingTask = nil
                 guard let flushed = self.pendingTrailingState, let id = self.activeActivityId else { return }
                 self.pendingTrailingState = nil
-                let flushNow = Date().timeIntervalSince1970 * 1000
+                let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
                 _ = self.updateGate.evaluate(state: flushed, immediate: true, nowMs: flushNow)
-                await Self.updateActivityById(id, state: flushed)
+                self.lastSubmittedState = flushed
+                let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+                self.enqueueActivityCommand {
+                    await Self.updateActivityById(id, state: flushed, staleDate: staleDate)
+                }
             }
         }
     }
@@ -199,26 +257,72 @@ public final class LiveActivityController {
     public func end(finalSnapshot: CarPlaySurfaceSnapshot? = nil) {
         startGeneration += 1
         isStarting = false
+        suppressedAutoRestartForSession = false
         pendingStartSnapshot = nil
+        lastSubmittedState = nil
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        stateObserverTask?.cancel()
+        stateObserverTask = nil
         updateGate.reset()
 
         let finalState = finalSnapshot.map { Self.makeContentState(from: $0) }
         activeActivityId = nil
-        Task {
+        enqueueActivityCommand {
             await Self.endAllActivitiesOnBackground(finalState: finalState)
+        }
+    }
+
+    // MARK: - Heartbeat & Lock Screen Dismissal Observation
+
+    private func startStaleHeartbeat(activityId: String) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Self.heartbeatIntervalSeconds))
+                guard !Task.isCancelled, let self else { return }
+                guard self.isEnabled,
+                      self.activeActivityId == activityId,
+                      let state = self.lastSubmittedState else {
+                    return
+                }
+                let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+                self.enqueueActivityCommand {
+                    await Self.updateActivityById(activityId, state: state, staleDate: staleDate)
+                }
+            }
+        }
+    }
+
+    private func startStateObserver(for activityId: String) {
+        stateObserverTask?.cancel()
+        stateObserverTask = Task { [weak self] in
+            await Self.observeActivityDismissal(id: activityId) {
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeActivityId == activityId else { return }
+                    self.activeActivityId = nil
+                    self.suppressedAutoRestartForSession = true
+                    self.heartbeatTask?.cancel()
+                    self.heartbeatTask = nil
+                    self.trailingTask?.cancel()
+                    self.trailingTask = nil
+                    self.pendingTrailingState = nil
+                }
+            }
         }
     }
 
     // MARK: - Swift 6 Isolation-Safe ActivityKit Helpers
 
     private nonisolated static func requestActivitySync(
-        initialState: KhuuLiveActivityAttributes.ContentState
+        initialState: KhuuLiveActivityAttributes.ContentState,
+        staleDate: Date
     ) -> String? {
         let attributes = KhuuLiveActivityAttributes()
-        let content = ActivityContent(state: initialState, staleDate: nil)
+        let content = ActivityContent(state: initialState, staleDate: staleDate)
         do {
             let activity = try Activity<KhuuLiveActivityAttributes>.request(
                 attributes: attributes,
@@ -233,12 +337,13 @@ public final class LiveActivityController {
 
     private nonisolated static func updateActivityById(
         _ id: String,
-        state: KhuuLiveActivityAttributes.ContentState
+        state: KhuuLiveActivityAttributes.ContentState,
+        staleDate: Date
     ) async {
         guard let activity = Activity<KhuuLiveActivityAttributes>.activities.first(where: { $0.id == id }) else {
             return
         }
-        await activity.update(ActivityContent(state: state, staleDate: nil))
+        await activity.update(ActivityContent(state: state, staleDate: staleDate))
     }
 
     private nonisolated static func endActivityById(
@@ -259,6 +364,27 @@ public final class LiveActivityController {
         for activity in activities {
             let content = finalState.map { ActivityContent(state: $0, staleDate: nil) }
             await activity.end(content, dismissalPolicy: .immediate)
+        }
+    }
+
+    private nonisolated static func observeActivityDismissal(
+        id: String,
+        onEnded: @escaping @Sendable () -> Void
+    ) async {
+        guard let activity = Activity<KhuuLiveActivityAttributes>.activities.first(where: { $0.id == id }) else {
+            return
+        }
+        for await state in activity.activityStateUpdates {
+            if Task.isCancelled { return }
+            switch state {
+            case .dismissed, .ended:
+                onEnded()
+                return
+            case .active, .stale, .pending:
+                continue
+            @unknown default:
+                continue
+            }
         }
     }
 }

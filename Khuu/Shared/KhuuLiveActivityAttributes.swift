@@ -83,6 +83,14 @@ public struct KhuuLiveActivityAttributes: ActivityAttributes, Sendable {
             return "\(Self.shortLanguageLabel(partnerLangRaw)) ↔ ไทย"
         }
 
+        /// Ultra-compact badge for Dynamic Island `compactLeading` so text never truncates.
+        public var compactDirectionBadge: String {
+            if hasTranslationContent {
+                return "\(Self.compactAsciiLanguageLabel(sourceLangRaw))→\(Self.compactAsciiLanguageLabel(targetLangRaw))"
+            }
+            return "\(Self.compactAsciiLanguageLabel(partnerLangRaw))↔TH"
+        }
+
         public var statusLabel: String {
             switch status {
             case .connecting: return "Connecting"
@@ -148,6 +156,14 @@ public struct KhuuLiveActivityAttributes: ActivityAttributes, Sendable {
             default: return "EN"
             }
         }
+
+        public static func compactAsciiLanguageLabel(_ raw: String) -> String {
+            switch raw {
+            case "th": return "TH"
+            case "et": return "ET"
+            default: return "EN"
+            }
+        }
     }
 
     public var sessionId: String
@@ -176,8 +192,11 @@ public final class KhuuLiveActivityActionBus {
 
     private init() {}
 
-    public func dispatch(_ action: KhuuLiveActivityAction) {
-        onAction?(action)
+    @discardableResult
+    public func dispatch(_ action: KhuuLiveActivityAction) -> Bool {
+        guard let onAction else { return false }
+        onAction(action)
+        return true
     }
 }
 
@@ -189,7 +208,7 @@ public struct ToggleKhuuLiveMuteIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
+        _ = KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
         return .result()
     }
 }
@@ -202,7 +221,7 @@ public struct ReplayKhuuLastTurnIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
+        _ = KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
         return .result()
     }
 }
@@ -215,7 +234,17 @@ public struct StopKhuuLiveSessionIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
+        let handledInProcess = KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
+        if !handledInProcess {
+            // Cold-launch / orphaned Lock Screen Live Activity fallback: end all activities directly.
+            await Self.endAllOrphanedActivities()
+        }
         return .result()
+    }
+
+    private nonisolated static func endAllOrphanedActivities() async {
+        for activity in Activity<KhuuLiveActivityAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
     }
 }
