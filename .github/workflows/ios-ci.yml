@@ -1,0 +1,246 @@
+name: iOS Build, Test & SideStore IPA
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+    paths:
+      - "ios/**"
+      - "contracts/**"
+      - "scripts/ci/**"
+      - ".github/workflows/ios-ci.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - "contracts/**"
+      - "scripts/ci/**"
+      - ".github/workflows/ios-ci.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release + SideStore source.json to GitHub Pages"
+        required: false
+        default: "true"
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Unsigned IPA (macos-26 / Xcode 26)
+    runs-on: macos-26
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26.2+
+        run: |
+          for candidate in \
+            /Applications/Xcode_26.4.1.app \
+            /Applications/Xcode_26.4.app \
+            /Applications/Xcode_26.3.app \
+            /Applications/Xcode_26.2.app \
+            /Applications/Xcode.app; do
+            if [ -d "$candidate" ]; then
+              sudo xcode-select -s "$candidate/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project from ios/project.yml
+        run: xcodegen generate --spec ios/project.yml
+
+      - name: Compute version metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_PUBLISH="true"
+          else
+            VERSION="1.9.4"
+            TAG="v1.9.4-build.${GITHUB_RUN_NUMBER}"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]] || [[ "${{ inputs.publish_release }}" == "true" ]]; then
+              SHOULD_PUBLISH="true"
+            else
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+
+      - name: Run KhuuTests on iOS 26 Simulator
+        run: |
+          SIM_UDID="$(xcrun simctl list devices available iPhone --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime in sorted(data.keys(), reverse=True):
+              if "iOS-26" in runtime:
+                  for dev in data[runtime]:
+                      if dev.get("isAvailable"):
+                          print(dev["udid"])
+                          sys.exit(0)
+          for runtime in sorted(data.keys(), reverse=True):
+              for dev in data[runtime]:
+                  if dev.get("isAvailable"):
+                      print(dev["udid"])
+                      sys.exit(0)
+          ')"
+          echo "Selected Simulator UDID: ${SIM_UDID}"
+          xcodebuild test \
+            -project ios/Khuu.xcodeproj \
+            -scheme Khuu \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build unsigned Release archive & package Khuu.ipa
+        run: |
+          ARCHIVE_PATH="${RUNNER_TEMP}/Khuu.xcarchive"
+          PAYLOAD_DIR="${RUNNER_TEMP}/Payload"
+          rm -rf "${ARCHIVE_PATH}" "${PAYLOAD_DIR}" dist
+          mkdir -p dist
+
+          xcodebuild archive \
+            -project ios/Khuu.xcodeproj \
+            -scheme Khuu \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "${ARCHIVE_PATH}" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+          mkdir -p "${PAYLOAD_DIR}"
+          cp -R "${ARCHIVE_PATH}/Products/Applications/Khuu.app" "${PAYLOAD_DIR}/"
+          test -f "${PAYLOAD_DIR}/Khuu.app/Assets.car"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "${PAYLOAD_DIR}/Khuu.app/Info.plist"
+          (cd "${RUNNER_TEMP}" && zip -qry "${GITHUB_WORKSPACE}/dist/Khuu.ipa" Payload)
+          ls -lh dist/Khuu.ipa
+          shasum -a 256 dist/Khuu.ipa
+
+      - name: Upload unsigned IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Khuu-unsigned-ipa
+          path: dist/Khuu.ipa
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release & Stage SideStore source.json
+    needs: build-and-test
+    if: needs.build-and-test.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download unsigned IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Khuu-unsigned-ipa
+          path: dist
+
+      - name: Check whether GitHub Pages is enabled
+        id: check_pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Pages is not enabled on this repository. Khuu.ipa and source.json will still be published to the GitHub Release; enable Pages (or make repo public) to auto-deploy SideStore OTA."
+          fi
+
+      - name: Setup GitHub Pages
+        id: pages
+        if: steps.check_pages.outputs.enabled == 'true'
+        uses: actions/configure-pages@v6
+
+      - name: Generate AltSource v2 source.json & stage icon for SideStore
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          mkdir -p pages
+          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
+          if [[ -n "${PAGES_BASE_URL}" ]]; then
+            BASE_URL="${PAGES_BASE_URL%/}"
+          else
+            BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          fi
+          ICON_URL="${BASE_URL}/icon.png"
+          EXISTING_ARG=()
+          if curl -fsSL "${BASE_URL}/source.json" -o /tmp/existing-source.json 2>/dev/null; then
+            EXISTING_ARG=(--existing /tmp/existing-source.json)
+          fi
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ needs.build-and-test.outputs.tag }}/Khuu.ipa"
+          python3 scripts/ci/generate_source_json.py \
+            --ipa dist/Khuu.ipa \
+            --version "${{ needs.build-and-test.outputs.version }}" \
+            --build-version "${{ needs.build-and-test.outputs.build_number }}" \
+            --download-url "${DOWNLOAD_URL}" \
+            --icon-url "${ICON_URL}" \
+            "${EXISTING_ARG[@]}" \
+            --output pages/source.json \
+            --release-notes "Automated macos-26 build (${{ needs.build-and-test.outputs.tag }})."
+
+      - name: Publish unsigned IPA & source.json to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build-and-test.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/Khuu.ipa pages/source.json --clobber
+          else
+            gh release create "${TAG}" dist/Khuu.ipa pages/source.json \
+              --title "Khuu ${TAG}" \
+              --notes "Automated unsigned iOS 26.2+ build for SideStore sideloading."
+          fi
+
+      - name: Upload Pages artifact
+        if: steps.check_pages.outputs.enabled == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: pages
+
+  deploy-pages:
+    name: Deploy SideStore source.json to GitHub Pages
+    needs: publish-release
+    if: needs.publish-release.outputs.pages_enabled == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

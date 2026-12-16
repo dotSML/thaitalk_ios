@@ -1,0 +1,224 @@
+import SwiftUI
+
+public struct UncertainTextSegment: Sendable, Equatable, Identifiable {
+    public let id: Int
+    public let text: String
+    public let span: UncertainSpan?
+}
+
+/// Pure UTF-16 code-unit segmenter matching Node/JS `string.slice(start, end)` offsets
+/// so Thai stacked vowels/tone marks never drift or crash on grapheme boundaries.
+public enum UncertainTextSegmenter {
+    public static func segment(text: String, spans: [UncertainSpan]?) -> [UncertainTextSegment] {
+        guard !text.isEmpty else { return [] }
+        guard let spans, !spans.isEmpty else {
+            return [UncertainTextSegment(id: 0, text: text, span: nil)]
+        }
+
+        let utf16 = text.utf16
+        let totalUnits = utf16.count
+        let sorted = spans.sorted { lhs, rhs in
+            if lhs.start != rhs.start { return lhs.start < rhs.start }
+            return lhs.end < rhs.end
+        }
+
+        var resolved: [(range: Range<String.Index>, span: UncertainSpan)] = []
+        var cursorUnits = 0
+
+        for span in sorted {
+            guard !span.text.isEmpty else { continue }
+            guard let match = resolveSpanRange(
+                in: text,
+                utf16: utf16,
+                totalUnits: totalUnits,
+                span: span,
+                minStartUnits: cursorUnits
+            ) else {
+                continue
+            }
+            resolved.append((match.range, span))
+            cursorUnits = match.endUnits
+        }
+
+        guard !resolved.isEmpty else {
+            return [UncertainTextSegment(id: 0, text: text, span: nil)]
+        }
+
+        var segments: [UncertainTextSegment] = []
+        var currentIndex = text.startIndex
+        var nextId = 0
+
+        for item in resolved {
+            if currentIndex < item.range.lowerBound {
+                let prefix = String(text[currentIndex..<item.range.lowerBound])
+                if !prefix.isEmpty {
+                    segments.append(UncertainTextSegment(id: nextId, text: prefix, span: nil))
+                    nextId += 1
+                }
+            }
+            let highlighted = String(text[item.range])
+            if !highlighted.isEmpty {
+                segments.append(UncertainTextSegment(id: nextId, text: highlighted, span: item.span))
+                nextId += 1
+            }
+            currentIndex = item.range.upperBound
+        }
+
+        if currentIndex < text.endIndex {
+            let tail = String(text[currentIndex..<text.endIndex])
+            if !tail.isEmpty {
+                segments.append(UncertainTextSegment(id: nextId, text: tail, span: nil))
+            }
+        }
+
+        return segments
+    }
+
+    public static func joinCommittedAndProvisional(
+        committed: String,
+        provisional: String?
+    ) -> (committed: String, separator: String, provisional: String) {
+        let cleanProvisional = provisional ?? ""
+        guard !committed.isEmpty, !cleanProvisional.isEmpty else {
+            return (committed, "", cleanProvisional)
+        }
+        let endsWithSpace = committed.last?.isWhitespace ?? false
+        let startsWithSpace = cleanProvisional.first?.isWhitespace ?? false
+        if endsWithSpace || startsWithSpace {
+            return (committed, "", cleanProvisional)
+        }
+        let lastIsThai = isThaiScalar(committed.unicodeScalars.last)
+        let firstIsThai = isThaiScalar(cleanProvisional.unicodeScalars.first)
+        let sep = (lastIsThai && firstIsThai) ? "" : " "
+        return (committed, sep, cleanProvisional)
+    }
+
+    private static func isThaiScalar(_ scalar: UnicodeScalar?) -> Bool {
+        guard let v = scalar?.value else { return false }
+        return v >= 0x0E00 && v <= 0x0E7F
+    }
+
+    private static func resolveSpanRange(
+        in text: String,
+        utf16: String.UTF16View,
+        totalUnits: Int,
+        span: UncertainSpan,
+        minStartUnits: Int
+    ) -> (range: Range<String.Index>, endUnits: Int)? {
+        let clampedStart = max(minStartUnits, min(totalUnits, span.start))
+        let clampedEnd = max(clampedStart, min(totalUnits, span.end))
+
+        if clampedEnd > clampedStart,
+           let directRange = utf16RangeToStringRange(in: text, utf16: utf16, start: clampedStart, end: clampedEnd),
+           String(text[directRange]) == span.text {
+            return (directRange, clampedEnd)
+        }
+
+        // Bounded ±32 UTF-16 code-unit drift search matching `UncertainText.tsx`
+        let searchMin = max(minStartUnits, clampedStart - 32)
+        let searchMax = min(totalUnits, clampedEnd + 32)
+        guard searchMin < searchMax,
+              let windowRange = utf16RangeToStringRange(in: text, utf16: utf16, start: searchMin, end: searchMax) else {
+            return nil
+        }
+
+        if let found = text.range(of: span.text, range: windowRange) {
+            let foundEndUnits = utf16.distance(from: utf16.startIndex, to: found.upperBound.samePosition(in: utf16) ?? utf16.endIndex)
+            return (found, foundEndUnits)
+        }
+        return nil
+    }
+
+    private static func utf16RangeToStringRange(
+        in text: String,
+        utf16: String.UTF16View,
+        start: Int,
+        end: Int
+    ) -> Range<String.Index>? {
+        guard start >= 0, end > start, end <= utf16.count else { return nil }
+        let uStart = utf16.index(utf16.startIndex, offsetBy: start)
+        let uEnd = utf16.index(utf16.startIndex, offsetBy: end)
+        let sStart = uStart.samePosition(in: text) ?? text.rangeOfComposedCharacterSequence(at: uStart).lowerBound
+        let sEnd: String.Index
+        if let exactEnd = uEnd.samePosition(in: text) {
+            sEnd = exactEnd
+        } else if uEnd < text.endIndex {
+            sEnd = text.rangeOfComposedCharacterSequence(at: uEnd).upperBound
+        } else {
+            sEnd = text.endIndex
+        }
+        guard sStart < sEnd, sEnd <= text.endIndex else { return nil }
+        return sStart..<sEnd
+    }
+}
+
+/// Renders committed text with amber-underlined uncertain spans + muted trailing provisional captions.
+public struct UncertainTextView: View {
+    public let text: String
+    public let provisionalText: String?
+    public let spans: [UncertainSpan]?
+    public let font: Font
+    public let primaryColor: Color
+    public let secondaryColor: Color
+
+    public init(
+        text: String,
+        provisionalText: String? = nil,
+        spans: [UncertainSpan]? = nil,
+        font: Font = .body,
+        primaryColor: Color = .primary,
+        secondaryColor: Color = .secondary
+    ) {
+        self.text = text
+        self.provisionalText = provisionalText
+        self.spans = spans
+        self.font = font
+        self.primaryColor = primaryColor
+        self.secondaryColor = secondaryColor
+    }
+
+    public var body: some View {
+        let joined = UncertainTextSegmenter.joinCommittedAndProvisional(
+            committed: text,
+            provisional: provisionalText
+        )
+        let segments = UncertainTextSegmenter.segment(text: joined.committed, spans: spans)
+
+        Text(buildAttributedString(segments: segments, separator: joined.separator, provisional: joined.provisional))
+            .font(font)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func buildAttributedString(
+        segments: [UncertainTextSegment],
+        separator: String,
+        provisional: String
+    ) -> AttributedString {
+        var result = AttributedString()
+        for segment in segments {
+            var part = AttributedString(segment.text)
+            part.foregroundColor = primaryColor
+            if let span = segment.span {
+                let isSevere = span.confidence < 0.65 || (span.isEntityOrNumber == true)
+                part.underlineStyle = Text.LineStyle(
+                    pattern: isSevere ? .solid : .dot,
+                    color: KhuuTheme.amber
+                )
+                part.backgroundColor = KhuuTheme.amber.opacity(isSevere ? 0.16 : 0.08)
+            }
+            result.append(part)
+        }
+        if !separator.isEmpty {
+            var sep = AttributedString(separator)
+            sep.foregroundColor = secondaryColor
+            result.append(sep)
+        }
+        if !provisional.isEmpty {
+            var prov = AttributedString(provisional)
+            prov.foregroundColor = secondaryColor.opacity(0.85)
+            prov.font = font.italic()
+            result.append(prov)
+        }
+        return result
+    }
+}

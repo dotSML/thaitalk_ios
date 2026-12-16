@@ -1,0 +1,672 @@
+import Foundation
+
+public enum PartnerLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
+    case en
+    case et
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .en: return "EN"
+        case .et: return "ET"
+        }
+    }
+
+    public var fullLabel: String {
+        switch self {
+        case .en: return "English"
+        case .et: return "Estonian"
+        }
+    }
+}
+
+public enum LanguageCode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case en
+    case et
+    case th
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .en: return "EN"
+        case .et: return "ET"
+        case .th: return "ไทย"
+        }
+    }
+
+    public var fullLabel: String {
+        switch self {
+        case .en: return "English"
+        case .et: return "Estonian"
+        case .th: return "ภาษาไทย"
+        }
+    }
+
+    public var isThai: Bool { self == .th }
+}
+
+public enum ToneRegister: String, CaseIterable, Codable, Sendable, Identifiable {
+    case couple
+    case casual
+    case polite
+
+    public var id: String { rawValue }
+
+    public var next: ToneRegister {
+        switch self {
+        case .couple: return .casual
+        case .casual: return .polite
+        case .polite: return .couple
+        }
+    }
+
+    public func label(for lang: LanguageCode) -> String {
+        switch (self, lang) {
+        case (.couple, .th): return "แฟน"
+        case (.casual, .th): return "กันเอง"
+        case (.polite, .th): return "สุภาพ"
+        case (.couple, .et): return "Paar"
+        case (.casual, .et): return "Vaba"
+        case (.polite, .et): return "Viisakas"
+        case (.couple, .en): return "Couple"
+        case (.casual, .en): return "Casual"
+        case (.polite, .en): return "Polite"
+        }
+    }
+}
+
+public enum SpeakerGender: String, CaseIterable, Codable, Sendable, Identifiable {
+    case male
+    case female
+    case neutral
+
+    public var id: String { rawValue }
+
+    public func shortLabel(for lang: LanguageCode) -> String {
+        switch (self, lang) {
+        case (.male, .th): return "ชาย · ครับ"
+        case (.female, .th): return "หญิง · ค่ะ"
+        case (.neutral, .th): return "ไม่ระบุ"
+        case (.male, .et): return "Mees · ครับ"
+        case (.female, .et): return "Naine · ค่ะ"
+        case (.neutral, .et): return "Neutraalne"
+        case (.male, .en): return "Male · ครับ"
+        case (.female, .en): return "Female · ค่ะ"
+        case (.neutral, .en): return "Neutral"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .male: return "♂"
+        case .female: return "♀"
+        case .neutral: return "○"
+        }
+    }
+}
+
+public enum LiveModelProvider: String, Codable, Sendable {
+    case soniox
+    case gemini
+    case anthropic
+}
+
+public enum LivePipelineKind: String, Codable, Sendable {
+    case sonioxDirect = "soniox-direct"
+    case geminiLiveNative = "gemini-live-native"
+    case llmTts = "llm-tts"
+}
+
+public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
+    case sonioxDirect = "soniox-direct"
+    case gemini4Live = "gemini-4-live"
+    case gemini4Hydrogen = "gemini-4-hydrogen"
+    case gemini4Neon = "gemini-4-neon"
+    case claudeHaiku55 = "claude-haiku-5-5"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .sonioxDirect: return "Direct"
+        case .gemini4Live: return "Live"
+        case .gemini4Hydrogen: return "Hydrogen"
+        case .gemini4Neon: return "Neon"
+        case .claudeHaiku55: return "Haiku 5.5"
+        }
+    }
+
+    public var fullLabel: String {
+        switch self {
+        case .sonioxDirect: return "Soniox Direct"
+        case .gemini4Live: return "Gemini 4 Live"
+        case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
+        case .gemini4Neon: return "Gemini 4 Neon"
+        case .claudeHaiku55: return "Claude Haiku 5.5"
+        }
+    }
+
+    public var supportsGathering: Bool {
+        switch self {
+        case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: return true
+        case .sonioxDirect, .gemini4Live: return false
+        }
+    }
+
+    public var supportsTtsSelection: Bool {
+        self != .gemini4Live
+    }
+}
+
+public enum LiveTtsBackend: String, CaseIterable, Codable, Sendable, Identifiable {
+    case gemini38Tts = "gemini-3.8-tts"
+    case sonioxTtsRtV2 = "soniox-tts-rt-v2"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .gemini38Tts: return "Gemini 3.8"
+        case .sonioxTtsRtV2: return "Soniox"
+        }
+    }
+}
+
+public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable {
+    case fast
+    case regular
+    case pro
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .fast: return "Fast"
+        case .regular: return "Regular"
+        case .pro: return "Pro"
+        }
+    }
+
+    public var liveModel: LiveModelId {
+        switch self {
+        case .fast: return .sonioxDirect
+        case .regular: return .gemini4Live
+        case .pro: return .gemini4Hydrogen
+        }
+    }
+
+    public var liveTts: LiveTtsBackend? {
+        switch self {
+        case .fast: return .sonioxTtsRtV2
+        case .regular: return nil
+        case .pro: return .gemini38Tts
+        }
+    }
+}
+
+public enum LiveDirection: String, Codable, Sendable {
+    case auto
+    case enToTh = "en-to-th"
+    case thToEn = "th-to-en"
+    case etToTh = "et-to-th"
+    case thToEt = "th-to-et"
+}
+
+public enum LiveScenePreset: String, CaseIterable, Codable, Sendable, Identifiable {
+    case everyday
+    case dining
+    case travel
+    case medical
+    case work
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .everyday: return "Everyday"
+        case .dining: return "Dining"
+        case .travel: return "Travel"
+        case .medical: return "Medical"
+        case .work: return "Work"
+        }
+    }
+}
+
+public enum LivePausePacing: String, CaseIterable, Codable, Sendable, Identifiable {
+    case normal
+    case relaxed
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .normal: return "Normal"
+        case .relaxed: return "Relaxed"
+        }
+    }
+}
+
+public enum GatheringSpeakerVoiceStatus: String, Codable, Sendable {
+    case preset
+    case cloning
+    case cloned
+    case failed
+}
+
+public struct GatheringSpeakerProfile: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { speakerId }
+    public let speakerId: String
+    public var label: String
+    public var customName: String?
+    public var gender: SpeakerGender
+    public var estimatedPitchHz: Double?
+    public var geminiVoiceName: String
+    public var sonioxVoiceName: String
+    public var clonedVoiceId: String?
+    public var voiceStatus: GatheringSpeakerVoiceStatus
+    public var colorIndex: Int
+    public var speechDurationMs: Double
+
+    public var displayName: String {
+        if let customName, !customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return customName
+        }
+        return label
+    }
+}
+
+public struct UncertainSpan: Codable, Sendable, Equatable {
+    public let start: Int
+    public let end: Int
+    public let text: String
+    public let confidence: Double
+    public let isEntityOrNumber: Bool?
+
+    public init(
+        start: Int,
+        end: Int,
+        text: String,
+        confidence: Double,
+        isEntityOrNumber: Bool? = nil
+    ) {
+        self.start = start
+        self.end = end
+        self.text = text
+        self.confidence = confidence
+        self.isEntityOrNumber = isEntityOrNumber
+    }
+}
+
+public enum LiveHealthEventCode: String, Codable, Sendable {
+    case aecOff = "aec_off"
+    case echoLeak = "echo_leak"
+    case narrowbandBt = "narrowband_bt"
+    case micClipping = "mic_clipping"
+    case micLow = "mic_low"
+    case speakingFast = "speaking_fast"
+    case asrStall = "asr_stall"
+    case rtfShedding = "rtf_shedding"
+    case queueBusy = "queue_busy"
+    case modelFallback = "model_fallback"
+    case ttsFallback = "tts_fallback"
+    case entityMismatch = "entity_mismatch"
+}
+
+public struct LiveHealthEvent: Codable, Sendable, Equatable {
+    public let code: LiveHealthEventCode
+    public let severity: String
+    public let message: String?
+    public let detail: String?
+    public var atMs: Double?
+
+    public init(
+        code: LiveHealthEventCode,
+        severity: String,
+        message: String? = nil,
+        detail: String? = nil,
+        atMs: Double? = nil
+    ) {
+        self.code = code
+        self.severity = severity
+        self.message = message
+        self.detail = detail
+        self.atMs = atMs
+    }
+}
+
+public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
+    public var turnId: Int?
+    public var sttRegion: String?
+    public var sttLagMs: Double?
+    public var turnDurationMs: Double?
+    public var rawAvgConfidence: Double?
+    public var calibratedConfidence: Double?
+    public var mtModel: String?
+    public var mtUsedFallback: Bool?
+    public var mtTtftMs: Double?
+    public var mtDurationMs: Double?
+    public var ttsFirstAudioMs: Double?
+    public var e2eMs: Double?
+    public var rtf: Double?
+    public var rollingMedianRtf: Double?
+    public var shedLoad: Bool?
+    public var queueDepth: Int?
+    public var dropReason: String?
+    public var timestamp: Double?
+}
+
+public enum LiveStreamState: String, Codable, Sendable {
+    case idle
+    case connecting
+    case reconnecting
+    case listening
+    case speaking
+    case translating
+    case muted
+}
+
+public struct LiveDiagnosticsState: Sendable, Equatable {
+    public var aecActive: Bool = true
+    public var sampleRateHz: Int = 16_000
+    public var isBluetoothRoute: Bool = false
+    public var narrowbandDetected: Bool = false
+    public var clippingRatio: Double = 0
+    public var micLowWarning: Bool = false
+    public var speakingRateWpm: Double?
+    public var playbackUnderrunCount: Int = 0
+    public var rtfShedding: Bool = false
+    public var lastHealthEvent: LiveHealthEvent?
+    public var sessionModel: String?
+    public var sttRegion: String?
+    public var isFullDuplex: Bool = false
+    public var wsRttMs: Double?
+    public var frameRms: Double = 0
+    public var noiseFloor: Double = 0.005
+    public var gateOpen: Bool = false
+    public var shieldReason: String?
+    public var reconnectAttempts: Int = 0
+    public var latestTurnTelemetry: LiveTurnTelemetry?
+    public var pendingServerRestartKeys: [String] = []
+
+    public init() {}
+}
+
+public struct ContextMessage: Codable, Sendable, Equatable {
+    public let speaker: LanguageCode
+    public let originalText: String
+    public let translatedText: String
+    public let speakerLabel: String?
+
+    public init(
+        speaker: LanguageCode,
+        originalText: String,
+        translatedText: String,
+        speakerLabel: String? = nil
+    ) {
+        self.speaker = speaker
+        self.originalText = originalText
+        self.translatedText = translatedText
+        self.speakerLabel = speakerLabel
+    }
+}
+
+public struct LearnedCorrection: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let heard: String
+    public let meant: String
+    public let lang: LanguageCode
+
+    public init(id: String = UUID().uuidString, heard: String, meant: String, lang: LanguageCode) {
+        self.id = id
+        self.heard = heard
+        self.meant = meant
+        self.lang = lang
+    }
+}
+
+public struct SpeakerMemory: Codable, Sendable, Equatable {
+    public var vocabulary: [String]
+    public var corrections: [LearnedCorrection]
+
+    public init(vocabulary: [String] = [], corrections: [LearnedCorrection] = []) {
+        self.vocabulary = vocabulary
+        self.corrections = corrections
+    }
+}
+
+public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let speaker: LanguageCode
+    public let sourceLang: LanguageCode
+    public let targetLang: LanguageCode
+    public var originalText: String
+    public var translatedText: String
+    public var phonetic: String
+    public var alternatives: [String]
+    public let tone: ToneRegister
+    public let timestamp: Double
+    public var uncertainSpans: [UncertainSpan]?
+    public var avgConfidence: Double?
+    public var speakerId: String?
+    public var speakerLabel: String?
+    public var speakerColorIndex: Int?
+    public var speakerVoiceStatus: GatheringSpeakerVoiceStatus?
+    public var isGatheringTurn: Bool?
+
+    public init(
+        id: String = UUID().uuidString,
+        speaker: LanguageCode,
+        sourceLang: LanguageCode,
+        targetLang: LanguageCode,
+        originalText: String,
+        translatedText: String,
+        phonetic: String = "",
+        alternatives: [String] = [],
+        tone: ToneRegister = .couple,
+        timestamp: Double = Date().timeIntervalSince1970 * 1000,
+        uncertainSpans: [UncertainSpan]? = nil,
+        avgConfidence: Double? = nil,
+        speakerId: String? = nil,
+        speakerLabel: String? = nil,
+        speakerColorIndex: Int? = nil,
+        speakerVoiceStatus: GatheringSpeakerVoiceStatus? = nil,
+        isGatheringTurn: Bool? = nil
+    ) {
+        self.id = id
+        self.speaker = speaker
+        self.sourceLang = sourceLang
+        self.targetLang = targetLang
+        self.originalText = originalText
+        self.translatedText = translatedText
+        self.phonetic = phonetic
+        self.alternatives = alternatives
+        self.tone = tone
+        self.timestamp = timestamp
+        self.uncertainSpans = uncertainSpans
+        self.avgConfidence = avgConfidence
+        self.speakerId = speakerId
+        self.speakerLabel = speakerLabel
+        self.speakerColorIndex = speakerColorIndex
+        self.speakerVoiceStatus = speakerVoiceStatus
+        self.isGatheringTurn = isGatheringTurn
+    }
+}
+
+public struct UserSettings: Codable, Sendable, Equatable {
+    public var partnerLanguage: PartnerLanguage = .en
+    public var enSpeakerName: String = "You"
+    public var thSpeakerName: String = "Partner"
+    public var enSpeakerGender: SpeakerGender = .male
+    public var thSpeakerGender: SpeakerGender = .female
+    public var defaultTone: ToneRegister = .couple
+    public var autoPlayAudio: Bool = true
+    public var showPhonetics: Bool = true
+    public var darkMode: Bool = false
+    public var liveModel: LiveModelId = .gemini4Hydrogen
+    public var liveTts: LiveTtsBackend = .gemini38Tts
+    public var scenePreset: LiveScenePreset = .everyday
+    public var sessionGlossary: String = ""
+    public var pausePacing: LivePausePacing = .normal
+    public var gatheringMode: Bool = false
+    public var gatheringAutoClone: Bool = true
+
+    public init() {}
+
+    public func engineSummary() -> String {
+        if !liveModel.supportsTtsSelection {
+            return liveModel.fullLabel
+        }
+        if liveModel == .sonioxDirect && liveTts == .sonioxTtsRtV2 {
+            return liveModel.fullLabel
+        }
+        return "\(liveModel.shortLabel) · \(liveTts.label)"
+    }
+}
+
+public struct ClientDevConfig: Codable, Sendable, Equatable {
+    public var echoCancellation: Bool = true
+    public var highPassCutoffHz: Double = 65
+    public var whisperSafeMode: String = "auto"
+    public var speechGateIdleRmsMin: Double = 0.0015
+    public var speechGateIdleFloorMult: Double = 1.35
+    public var speechGatePlaybackRmsMin: Double = 0.004
+    public var speechGateHangoverMs: Double = 1900
+    public var speechGatePlaybackHangoverMs: Double = 700
+    public var speechGatePreRollMs: Double = 400
+    public var duplexMode: String = "auto"
+    public var echoDecayMinMs: Double = 360
+    public var echoDecayMaxMs: Double = 920
+    public var outputBusGain: Double = 1.1
+    public var ttsOnsetRampMs: Double = 200
+    public var bargeInFadeOutMs: Double = 25
+    public var playbackFirstBurstCushionMs: Double = 110
+
+    public init() {}
+}
+
+public struct ServerDevConfig: Codable, Sendable, Equatable {
+    public var maxEndpointDelayMs: Int?
+    public var sonioxRegion: String?
+    public var geminiThinkingLevel: String?
+    public var echoGuardEnabled: Bool?
+    public var bargeInEnabled: Bool?
+    public var emitTurnTelemetry: Bool?
+
+    public init() {}
+
+    public var isEmpty: Bool {
+        maxEndpointDelayMs == nil &&
+        sonioxRegion == nil &&
+        geminiThinkingLevel == nil &&
+        echoGuardEnabled == nil &&
+        bargeInEnabled == nil &&
+        emitTurnTelemetry == nil
+    }
+}
+
+public struct DevSettingsState: Codable, Sendable, Equatable {
+    public var enabled: Bool = false
+    public var showHud: Bool = false
+    public var client: ClientDevConfig = ClientDevConfig()
+    public var server: ServerDevConfig = ServerDevConfig()
+
+    public init() {}
+}
+
+// MARK: - Capabilities & Walkie Models
+
+public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
+    public let soniox: Bool
+    public let gemini: Bool
+    public let anthropic: Bool
+}
+
+public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable {
+    public let id: LiveModelId
+    public let provider: LiveModelProvider
+    public let pipeline: LivePipelineKind
+    public let available: Bool
+    public let supportsGathering: Bool
+    public let supportsTtsSelection: Bool
+}
+
+public struct LiveCapabilitiesTtsBackend: Codable, Sendable, Equatable, Identifiable {
+    public let id: LiveTtsBackend
+    public let provider: String
+    public let available: Bool
+}
+
+public struct LiveCapabilities: Codable, Sendable, Equatable {
+    public let providers: LiveCapabilitiesProviders
+    public let defaultModel: LiveModelId
+    public let models: [LiveCapabilitiesModel]
+    public let defaultTts: LiveTtsBackend
+    public let ttsBackends: [LiveCapabilitiesTtsBackend]
+    public let devConfigEnabled: Bool?
+}
+
+public enum WalkieMemberStatus: String, Codable, Sendable {
+    case online
+    case speaking
+    case translating
+    case offline
+}
+
+public enum WalkieMemberSlot: String, Codable, Sendable {
+    case creator
+    case partner
+}
+
+public struct WalkieRoom: Codable, Sendable, Equatable {
+    public let roomCode: String
+    public var name: String
+    public let creatorUid: String
+    public var partnerUid: String
+    public var creatorDeviceId: String?
+    public var partnerDeviceId: String?
+    public var memberCount: Int
+    public var tone: ToneRegister
+    public var partnerLanguage: PartnerLanguage
+    public var lastMessagePreview: String
+    public var lastMessageSenderUid: String
+    public let createdAtMs: Double
+    public var updatedAtMs: Double
+}
+
+public struct WalkieRoomMember: Codable, Sendable, Equatable {
+    public let slot: WalkieMemberSlot
+    public let uid: String
+    public let deviceId: String
+    public var displayName: String
+    public var lang: LanguageCode
+    public var uiLocale: LanguageCode
+    public var gender: SpeakerGender
+    public var status: WalkieMemberStatus
+    public var voiceAutoPlay: Bool
+    public var pushEnabled: Bool
+    public var pushEndpoint: String
+    public var pushP256dh: String
+    public var pushAuth: String
+    public var lastSeenAtMs: Double
+    public var updatedAtMs: Double
+}
+
+public struct WalkieMessage: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let senderUid: String
+    public let senderSlot: WalkieMemberSlot
+    public let senderName: String
+    public let roomCreatorUid: String
+    public let roomPartnerUid: String
+    public let allowedUids: [String]
+    public let sourceLang: LanguageCode
+    public let targetLang: LanguageCode
+    public var originalText: String
+    public var translatedText: String
+    public var phonetic: String
+    public let tone: ToneRegister
+    public let inputMode: String
+    public let clientCreatedAtMs: Double
+}

@@ -1,0 +1,9 @@
+{
+  "request": {
+    "thaiText": "สวัสดีครับ",
+    "partnerLanguage": "en"
+  },
+  "response": {
+    "phonetic": "sa-wat-di khrap"
+  }
+}

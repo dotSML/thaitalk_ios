@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Read-only diagnostic checking Linux USB sideloading prerequisites for iPhone/iPad (iOS 26.2+).
+set -euo pipefail
+
+export PATH="${HOME}/.local/bin:${PATH}"
+
+echo "=== ThaiTalk Khuu Linux iOS Host Diagnostic ==="
+echo "OS: $(uname -srm)"
+
+check_cmd() {
+  local name="$1"
+  if command -v "${name}" >/dev/null 2>&1; then
+    echo "[OK]   ${name}: $(command -v "${name}")"
+    return 0
+  else
+    echo "[MISS] ${name}: not found in PATH"
+    return 1
+  fi
+}
+
+echo ""
+echo "--- Toolchain ---"
+check_cmd usbmuxd || echo "       Install on Fedora: sudo dnf install usbmuxd libimobiledevice-utils"
+check_cmd pymobiledevice3 || echo "       Install: uv tool install pymobiledevice3 (or pipx install pymobiledevice3)"
+check_cmd gh || echo "       Install: sudo dnf install gh"
+check_cmd iloader || echo "       Optional GUI/CLI bootstrapper: https://github.com/nab138/iloader/releases"
+
+echo ""
+echo "--- usbmuxd service ---"
+if command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet usbmuxd 2>/dev/null; then
+    echo "[OK]   usbmuxd systemd unit is active"
+  else
+    echo "[WARN] usbmuxd systemd unit is not active (start via: sudo systemctl enable --now usbmuxd)"
+  fi
+elif pgrep -x usbmuxd >/dev/null 2>&1; then
+  echo "[OK]   usbmuxd process is running"
+else
+  echo "[WARN] usbmuxd does not appear to be running"
+fi
+
+echo ""
+echo "--- Connected USB iOS Devices ---"
+if command -v pymobiledevice3 >/dev/null 2>&1; then
+  pymobiledevice3 usbmux list || true
+  echo ""
+  echo "--- Lockdown Version Check ---"
+  if LOCKDOWN_OUT="$(pymobiledevice3 lockdown info 2>/dev/null)"; then
+    echo "${LOCKDOWN_OUT}" | grep -E 'DeviceName|ProductType|ProductVersion|UniqueDeviceID' || true
+  else
+    echo "[INFO] No trusted/unlocked iPhone/iPad detected over USB right now."
+    echo "       Plug in iPhone/iPad via USB, unlock it, and tap 'Trust This Computer'."
+  fi
+else
+  echo "[SKIP] pymobiledevice3 not installed."
+fi

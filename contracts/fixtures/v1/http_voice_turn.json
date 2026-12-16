@@ -1,0 +1,27 @@
+{
+  "request": {
+    "audioBase64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=",
+    "mimeType": "audio/wav",
+    "sourceLang": "en",
+    "targetLang": "th",
+    "partnerLanguage": "en",
+    "tone": "couple",
+    "speakerGender": "male",
+    "enSpeakerName": "Alex",
+    "thSpeakerName": "May",
+    "ambientNoisy": false,
+    "contextHistory": [],
+    "includeAudio": true,
+    "proMode": true
+  },
+  "response": {
+    "transcript": "I am hungry",
+    "translation": "เค้าหิวแล้วนะ",
+    "phonetic": "khao hiu laeo na",
+    "alternatives": ["ผมหิวแล้วครับ"],
+    "detectedSourceLang": "en",
+    "targetLang": "th",
+    "audioBase64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=",
+    "audioMimeType": "audio/wav"
+  }
+}

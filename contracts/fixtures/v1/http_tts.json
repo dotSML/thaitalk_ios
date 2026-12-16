@@ -1,0 +1,13 @@
+{
+  "request": {
+    "text": "คิดถึงนะ",
+    "targetLang": "th",
+    "tone": "couple",
+    "voiceGender": "male",
+    "slow": false
+  },
+  "response": {
+    "audioBase64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=",
+    "mimeType": "audio/wav"
+  }
+}

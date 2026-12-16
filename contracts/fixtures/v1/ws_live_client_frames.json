@@ -1,0 +1,100 @@
+{
+  "frames": [
+    {
+      "type": "sessionInit",
+      "enSpeakerName": "Alex",
+      "thSpeakerName": "May",
+      "speakerMemory": {
+        "vocabulary": ["Ari"],
+        "corrections": []
+      },
+      "recentContext": [
+        {
+          "speaker": "en",
+          "originalText": "Good morning",
+          "translatedText": "อรุณสวัสดิ์นะ"
+        }
+      ],
+      "scenePreset": "dining",
+      "sessionGlossary": "ผัดกะเพรา, ส้มตำ",
+      "pausePacing": "normal",
+      "devConfig": {
+        "bargeInEnabled": false,
+        "emitTurnTelemetry": true
+      }
+    },
+    {
+      "audio": "AAAA"
+    },
+    {
+      "type": "activityStart"
+    },
+    {
+      "type": "activityEnd"
+    },
+    {
+      "type": "audioStreamEnd"
+    },
+    {
+      "type": "toneUpdate",
+      "tone": "polite"
+    },
+    {
+      "type": "genderUpdate",
+      "enSpeakerGender": "male",
+      "thSpeakerGender": "female"
+    },
+    {
+      "type": "voiceOutputUpdate",
+      "muted": false
+    },
+    {
+      "type": "contextSeed",
+      "turns": [
+        {
+          "speaker": "th",
+          "originalText": "อร่อยมาก",
+          "translatedText": "So delicious"
+        }
+      ]
+    },
+    {
+      "type": "memoryUpdate",
+      "scenePreset": "travel",
+      "pausePacing": "relaxed",
+      "sessionGlossary": "Suvarnabhumi"
+    },
+    {
+      "type": "ambientUpdate",
+      "ambientNoisy": true,
+      "aecActive": true
+    },
+    {
+      "type": "gatheringSpeakerUpdate",
+      "speakerId": "spk_1",
+      "customName": "Somchai",
+      "gender": "male"
+    },
+    {
+      "type": "devConfigUpdate",
+      "devConfig": {
+        "echoGuardEnabled": true
+      }
+    },
+    {
+      "type": "cancelPlayback",
+      "turnId": 4
+    },
+    {
+      "type": "playbackState",
+      "state": "started",
+      "turnId": 4,
+      "remainingMs": 1200,
+      "hardwareTailMs": 140,
+      "startsInMs": 90
+    },
+    {
+      "type": "ping"
+    }
+  ]
+}
