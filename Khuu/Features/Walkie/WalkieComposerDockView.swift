@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Walkie-Talkie bottom composer dock: hold-to-talk + tap-latch mic, cancel while recording, timer, rose halo, and collapsible keyboard.
+/// Walkie-Talkie bottom composer dock: hold-to-talk + tap-latch mic, slide-up cancel, timer, rose halo, and collapsible keyboard.
 public struct WalkieComposerDockView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var walkieVM: WalkieViewModel
@@ -9,9 +9,11 @@ public struct WalkieComposerDockView: View {
 
     @State private var showKeyboard: Bool = false
     @State private var draftText: String = ""
-    @State private var pressStartTime: Date? = nil
+    @GestureState private var isPressingPTT: Bool = false
     @State private var holdTriggered: Bool = false
+    @State private var dragCancelActive: Bool = false
     @State private var startedDuringThisPress: Bool = false
+    @State private var holdTimerTask: Task<Void, Never>?
     @FocusState private var isComposerFocused: Bool
 
     public init(walkieVM: WalkieViewModel, speakerMemory: SpeakerMemory, copy: WalkieCopy) {
@@ -44,10 +46,12 @@ public struct WalkieComposerDockView: View {
                         .focused($isComposerFocused)
                         .submitLabel(.send)
                         .onSubmit { submitText() }
+                        .onAppear { isComposerFocused = true }
                         .padding(.horizontal, 12)
                         .frame(height: 46)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
+                    let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !walkieVM.isSending
                     Button(action: submitText) {
                         Group {
                             if walkieVM.isSending {
@@ -60,16 +64,18 @@ public struct WalkieComposerDockView: View {
                         .foregroundStyle(.white)
                         .frame(width: 46, height: 46)
                         .background(accentFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .opacity(canSend ? 1.0 : 0.45)
                     }
                     .buttonStyle(.plain)
-                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || walkieVM.isSending)
+                    .disabled(!canSend)
                     .accessibilityLabel(copy.sendBtn)
                 }
             } else {
                 HStack(spacing: 10) {
-                    // Leading: Cancel while recording, else Auto-Voice toggle
+                    // Leading: Cancel while recording, else Auto-Voice toggle synced to server
                     if walkieVM.isRecordingVoice {
                         Button {
+                            resetGestureState()
                             walkieVM.cancelVoiceRecording()
                         } label: {
                             Image(systemName: "xmark")
@@ -82,8 +88,7 @@ public struct WalkieComposerDockView: View {
                         .accessibilityLabel(copy.cancelBtn)
                     } else {
                         Button {
-                            walkieVM.voiceAutoPlay.toggle()
-                            walkieVM.savePreferences()
+                            Task { await walkieVM.toggleVoiceAutoPlay() }
                         } label: {
                             Image(systemName: walkieVM.voiceAutoPlay ? "speaker.wave.2.fill" : "speaker.slash.fill")
                                 .font(.subheadline.weight(.semibold))
@@ -103,13 +108,13 @@ public struct WalkieComposerDockView: View {
                     if !walkieVM.isRecordingVoice {
                         Button {
                             showKeyboard = true
-                            isComposerFocused = true
                         } label: {
                             Image(systemName: "keyboard")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                                 .frame(width: 48, height: 52)
                                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .opacity(walkieVM.isSending ? 0.45 : 1.0)
                         }
                         .buttonStyle(.plain)
                         .disabled(walkieVM.isSending)
@@ -126,7 +131,16 @@ public struct WalkieComposerDockView: View {
         .overlay(alignment: .top) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
         }
-        .sensoryFeedback(.start, trigger: walkieVM.isRecordingVoice)
+        .onChange(of: isPressingPTT) { wasPressing, nowPressing in
+            // System gesture interruption (e.g. notification pull-down, incoming call):
+            // @GestureState resets cleanly to false even if DragGesture.onEnded never fires.
+            if wasPressing && !nowPressing {
+                handlePressEndedOrCancelled()
+            }
+        }
+        .onDisappear {
+            resetGestureState()
+        }
     }
 
     private var pttBar: some View {
@@ -135,8 +149,8 @@ public struct WalkieComposerDockView: View {
 
         return ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isRec ? Tw.rose600 : accentFill)
-            if isRec {
+                .fill(dragCancelActive ? Tw.slate600 : (isRec ? Tw.rose600 : accentFill))
+            if isRec && !dragCancelActive {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(Tw.rose500.opacity(0.28), lineWidth: 4)
                     .padding(-2)
@@ -150,21 +164,31 @@ public struct WalkieComposerDockView: View {
                         .foregroundStyle(.white)
                         .thaiText(lineSpacing: 2)
                 } else if isRec {
-                    AudioBarsView(
-                        level: walkieVM.audioLevel,
-                        color: .white,
-                        active: true,
-                        voiceDetected: walkieVM.isVoiceDetected,
-                        barHeight: 16
-                    )
-                    Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .thaiText(lineSpacing: 2)
-                    if let started = walkieVM.recordingStartedAt {
-                        Text(timerInterval: started...Date.distantFuture, countsDown: false)
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(.white.opacity(0.85))
+                    if dragCancelActive {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                        Text(copy.releaseToCancel)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .thaiText(lineSpacing: 2)
+                    } else {
+                        AudioBarsView(
+                            level: walkieVM.audioLevel,
+                            color: .white,
+                            active: true,
+                            voiceDetected: walkieVM.isVoiceDetected,
+                            barHeight: 16
+                        )
+                        Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .thaiText(lineSpacing: 2)
+                        if let started = walkieVM.recordingStartedAt {
+                            Text(timerInterval: started...Date.distantFuture, countsDown: false)
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
                     }
                 } else {
                     Image(systemName: "mic.fill")
@@ -184,35 +208,24 @@ public struct WalkieComposerDockView: View {
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .gesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
+                .updating($isPressingPTT) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
                     guard !isSending else { return }
-                    if pressStartTime == nil {
-                        pressStartTime = Date()
-                        holdTriggered = false
+                    if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered && !dragCancelActive {
                         if !walkieVM.isRecordingVoice {
                             startedDuringThisPress = true
-                            Task { await walkieVM.startVoiceRecording() }
-                        } else {
-                            startedDuringThisPress = false
+                            Task { await walkieVM.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
+                            holdTimerTask = Task {
+                                try? await Task.sleep(for: .milliseconds(500))
+                                guard !Task.isCancelled else { return }
+                                holdTriggered = true
+                            }
                         }
-                    } else if startedDuringThisPress, !holdTriggered, let t0 = pressStartTime,
-                              Date().timeIntervalSince(t0) >= 0.5 {
-                        holdTriggered = true
                     }
-                }
-                .onEnded { _ in
-                    defer {
-                        pressStartTime = nil
-                        holdTriggered = false
-                        startedDuringThisPress = false
-                    }
-                    guard !isSending else { return }
-                    if startedDuringThisPress {
-                        if let t0 = pressStartTime, Date().timeIntervalSince(t0) >= 0.5 {
-                            Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
-                        }
-                    } else if walkieVM.isRecordingVoice {
-                        Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+                    if walkieVM.isRecordingVoice || startedDuringThisPress {
+                        dragCancelActive = value.translation.height < -60
                     }
                 }
         )
@@ -225,9 +238,39 @@ public struct WalkieComposerDockView: View {
             if walkieVM.isRecordingVoice {
                 Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
             } else {
-                Task { await walkieVM.startVoiceRecording() }
+                Task { await walkieVM.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
             }
         }
+    }
+
+    private func handlePressEndedOrCancelled() {
+        let wasStartedThisPress = startedDuringThisPress
+        let wasHold = holdTriggered
+        let shouldCancel = dragCancelActive
+        resetGestureState()
+
+        guard !walkieVM.isSending else { return }
+        if shouldCancel {
+            walkieVM.cancelVoiceRecording()
+            return
+        }
+        if wasStartedThisPress {
+            if wasHold && walkieVM.isRecordingVoice {
+                Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+            }
+            // If released < 500ms, stay latched in recording mode (tap-to-talk).
+        } else if walkieVM.isRecordingVoice {
+            // Second tap while latched sends the voice message.
+            Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+        }
+    }
+
+    private func resetGestureState() {
+        holdTimerTask?.cancel()
+        holdTimerTask = nil
+        holdTriggered = false
+        dragCancelActive = false
+        startedDuringThisPress = false
     }
 
     private func submitText() {
@@ -235,7 +278,8 @@ public struct WalkieComposerDockView: View {
         guard !clean.isEmpty, !walkieVM.isSending else { return }
         Task {
             let sent = await walkieVM.sendTextMessage(clean, speakerMemory: speakerMemory)
-            if sent {
+            // Only clear if the user hasn't started typing a different draft while awaiting send.
+            if sent && draftText.trimmingCharacters(in: .whitespacesAndNewlines) == clean {
                 draftText = ""
             }
         }

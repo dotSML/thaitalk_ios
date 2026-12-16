@@ -4,15 +4,21 @@ import UIKit
 
 /// Room QR code share sheet, room rename, tone cycle, clear messages, and leave/forget room actions.
 public struct WalkieShareSheet: View {
+    private static let sharedCIContext = CIContext()
+
     @Environment(\.dismiss) private var dismiss
     @Bindable public var walkieVM: WalkieViewModel
     public var nearbyDiscovery: NearbyWalkieDiscovery?
 
     @State private var roomNameDraft: String = ""
+    @State private var cachedQRURL: String = ""
+    @State private var cachedQRImage: UIImage? = nil
     @State private var copiedCode: Bool = false
     @State private var showClearConfirm: Bool = false
     @State private var showForgetConfirm: Bool = false
     @State private var isSavingName: Bool = false
+    @State private var isCyclingTone: Bool = false
+    @State private var isClearingMessages: Bool = false
 
     public init(walkieVM: WalkieViewModel, nearbyDiscovery: NearbyWalkieDiscovery? = nil) {
         self.walkieVM = walkieVM
@@ -39,7 +45,7 @@ public struct WalkieShareSheet: View {
                 if let room = walkieVM.room {
                     Section(copy.roomCodeLabel) {
                         VStack(spacing: 12) {
-                            if let qrImage = generateQRCode(from: walkieVM.shareURLString) {
+                            if let qrImage = cachedQRImage {
                                 Image(uiImage: qrImage)
                                     .interpolation(.none)
                                     .resizable()
@@ -55,12 +61,17 @@ public struct WalkieShareSheet: View {
                                 .tracking(4)
 
                             if nearbyDiscovery?.isAdvertising == true {
-                                Label("Broadcasting to nearby iPhones", systemImage: "wave.3.right")
+                                Label(copy.nearbyBroadcasting, systemImage: "wave.3.right")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Tw.teal600)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
                                     .background(Tw.teal500.opacity(0.12), in: Capsule())
+                            } else if nearbyDiscovery?.localNetworkDenied == true {
+                                Text(copy.nearbyPermissionDenied)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
                             }
 
                             Text(copy.scanOnceHint)
@@ -100,10 +111,18 @@ public struct WalkieShareSheet: View {
                         HStack {
                             TextField(copy.roomNameLabel, text: $roomNameDraft)
                             Button {
+                                guard !isSavingName else { return }
                                 isSavingName = true
                                 Task {
-                                    await walkieVM.renameRoom(roomNameDraft)
+                                    let saved = await walkieVM.renameRoom(roomNameDraft)
                                     isSavingName = false
+                                    if saved, let updatedRoom = walkieVM.room {
+                                        nearbyDiscovery?.startAdvertising(
+                                            roomCode: updatedRoom.roomCode,
+                                            roomName: updatedRoom.name,
+                                            hostName: walkieVM.myName
+                                        )
+                                    }
                                 }
                             } label: {
                                 if isSavingName {
@@ -116,17 +135,27 @@ public struct WalkieShareSheet: View {
                         }
 
                         Button {
-                            Task { await walkieVM.cycleRoomTone() }
+                            guard !isCyclingTone else { return }
+                            isCyclingTone = true
+                            Task {
+                                await walkieVM.cycleRoomTone()
+                                isCyclingTone = false
+                            }
                         } label: {
                             HStack {
                                 Label(room.tone.label(for: walkieVM.myLang), systemImage: KhuuTheme.toneIconName(room.tone))
                                     .foregroundStyle(KhuuTheme.toneColor(room.tone))
                                 Spacer()
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                if isCyclingTone {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
+                        .disabled(isCyclingTone)
                     }
 
                     Section {
@@ -135,18 +164,26 @@ public struct WalkieShareSheet: View {
                         } label: {
                             Label(copy.clearMessagesBtn, systemImage: "trash")
                         }
+                        .disabled(isClearingMessages)
                         .confirmationDialog(copy.clearMessagesConfirm, isPresented: $showClearConfirm, titleVisibility: .visible) {
                             Button(copy.clearMessagesBtn, role: .destructive) {
+                                guard !isClearingMessages else { return }
+                                isClearingMessages = true
                                 Task {
-                                    await walkieVM.clearMessages()
-                                    dismiss()
+                                    let ok = await walkieVM.clearMessages()
+                                    isClearingMessages = false
+                                    if ok {
+                                        dismiss()
+                                    }
                                 }
                             }
                         }
 
                         Button {
-                            walkieVM.leaveRoom(forgetSaved: false)
-                            dismiss()
+                            Task {
+                                await walkieVM.leaveRoomAsync(forgetSaved: false)
+                                dismiss()
+                            }
                         } label: {
                             Label(copy.switchRoomBtn, systemImage: "rectangle.portrait.and.arrow.right")
                         }
@@ -158,8 +195,10 @@ public struct WalkieShareSheet: View {
                         }
                         .confirmationDialog(copy.forgetRoomConfirm, isPresented: $showForgetConfirm, titleVisibility: .visible) {
                             Button(copy.forgetRoomBtn, role: .destructive) {
-                                walkieVM.leaveRoom(forgetSaved: true)
-                                dismiss()
+                                Task {
+                                    await walkieVM.leaveRoomAsync(forgetSaved: true)
+                                    dismiss()
+                                }
                             }
                         }
                     }
@@ -174,6 +213,7 @@ public struct WalkieShareSheet: View {
             }
             .onAppear {
                 roomNameDraft = walkieVM.room?.name ?? ""
+                refreshCachedQR(for: walkieVM.shareURLString)
                 if let room = walkieVM.room {
                     nearbyDiscovery?.startAdvertising(
                         roomCode: room.roomCode,
@@ -182,20 +222,28 @@ public struct WalkieShareSheet: View {
                     )
                 }
             }
+            .onChange(of: walkieVM.shareURLString) { _, newURL in
+                refreshCachedQR(for: newURL)
+            }
             .onDisappear {
                 nearbyDiscovery?.stopAdvertising()
             }
         }
     }
 
-    private func generateQRCode(from string: String) -> UIImage? {
-        let context = CIContext()
+    private func refreshCachedQR(for string: String) {
+        guard !string.isEmpty, string != cachedQRURL || cachedQRImage == nil else { return }
+        cachedQRURL = string
+        cachedQRImage = Self.generateQRCode(from: string)
+    }
+
+    private static func generateQRCode(from string: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = sharedCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cgImage)
     }
 }

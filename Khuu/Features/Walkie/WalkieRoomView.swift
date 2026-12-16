@@ -5,6 +5,7 @@ import UserNotifications
 /// Persistent 2-phone Walkie-Talkie room view with localized presence, WebSocket status strip, feed, and composer dock.
 public struct WalkieRoomView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable public var walkieVM: WalkieViewModel
     public var nearbyDiscovery: NearbyWalkieDiscovery?
     public let speakerMemory: SpeakerMemory
@@ -43,7 +44,7 @@ public struct WalkieRoomView: View {
                 KhuuAlertBanner(
                     tone: .warning,
                     icon: "wifi.exclamationmark",
-                    message: copy.offlineTitle
+                    message: walkieVM.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -52,8 +53,10 @@ public struct WalkieRoomView: View {
             WalkieMessageFeedView(
                 walkieVM: walkieVM,
                 copy: copy,
+                showPhonetics: showPhonetics,
                 onOpenShare: { showShareSheet = true },
                 onEditMessage: { msg in
+                    walkieVM.dismissError()
                     editingMessage = msg
                     editDraft = msg.originalText
                 }
@@ -69,8 +72,12 @@ public struct WalkieRoomView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.viewAria)
         .task {
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            notifStatus = settings.authorizationStatus
+            await refreshNotificationStatus()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task { await refreshNotificationStatus() }
+            }
         }
         .sheet(isPresented: $showShareSheet) {
             WalkieShareSheet(walkieVM: walkieVM, nearbyDiscovery: nearbyDiscovery)
@@ -78,6 +85,15 @@ public struct WalkieRoomView: View {
         .sheet(item: $editingMessage) { msg in
             NavigationStack {
                 Form {
+                    if let error = walkieVM.errorMessage {
+                        Section {
+                            KhuuAlertBanner(tone: .error, message: error) {
+                                walkieVM.dismissError()
+                            }
+                        }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                    }
                     TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
                         .lineLimit(3...6)
                 }
@@ -117,6 +133,11 @@ public struct WalkieRoomView: View {
         }
     }
 
+    private func refreshNotificationStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notifStatus = settings.authorizationStatus
+    }
+
     // MARK: - Header
 
     private var roomHeader: some View {
@@ -131,7 +152,7 @@ public struct WalkieRoomView: View {
                 }
                 .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
-                .frame(minHeight: 34)
+                .frame(minHeight: 44)
                 .background(Tw.teal600.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -159,7 +180,7 @@ public struct WalkieRoomView: View {
                     Text(walkieVM.myLang.rawValue.uppercased())
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .frame(width: 34, height: 34)
+                        .frame(minWidth: 40, minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .accessibilityLabel(copy.yourLanguageLabel)
@@ -168,13 +189,15 @@ public struct WalkieRoomView: View {
                     if notifStatus == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     } else {
-                        walkieVM.requestNotificationPermission()
+                        Task {
+                            notifStatus = await walkieVM.requestNotificationPermission()
+                        }
                     }
                 } label: {
                     Image(systemName: notifStatus == .authorized ? "bell.badge.fill" : (notifStatus == .denied ? "bell.slash.fill" : "bell.fill"))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(notifStatus == .authorized ? Tw.emerald600 : (notifStatus == .denied ? Tw.amber600 : KhuuTheme.secondaryText(colorScheme)))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 40, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -186,7 +209,7 @@ public struct WalkieRoomView: View {
                     Image(systemName: "qrcode")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 40, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -196,7 +219,7 @@ public struct WalkieRoomView: View {
         .frame(maxWidth: 720)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
         .background(KhuuTheme.surfaceBackground(colorScheme))
         .overlay(alignment: .bottom) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)

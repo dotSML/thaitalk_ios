@@ -69,7 +69,8 @@ public final class AppContainer {
         let liveActivity = LiveActivityController()
         let networkMonitor = NetworkMonitor()
         let offlineService = OfflineTranslationService()
-        let nearbyDiscovery = NearbyWalkieDiscovery()
+        let deviceId = persistence.loadOrCreateDeviceId(keychain: keychain)
+        let nearbyDiscovery = NearbyWalkieDiscovery(deviceId: deviceId)
         let toastCenter = ToastCenter()
 
         let liveWS = LiveWebSocketClient(keychain: keychain)
@@ -173,6 +174,7 @@ public final class AppContainer {
         haptics.restartEngineIfNeeded()
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
+        nearbyDiscovery.resumeIfNeeded()
         walkieVM.reconnectNowIfNeeded()
         if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" || walkieVM.isRecordingVoice {
             UIApplication.shared.isIdleTimerDisabled = true
@@ -185,8 +187,7 @@ public final class AppContainer {
     public func handleSceneDidEnterBackground() {
         // Keep active background audio running, but allow display sleep while screen is off/backgrounded
         UIApplication.shared.isIdleTimerDisabled = false
-        nearbyDiscovery.stopAdvertising()
-        nearbyDiscovery.stopBrowsing()
+        nearbyDiscovery.pauseForBackground()
     }
 
     private func wireSystemIntegrations() {
