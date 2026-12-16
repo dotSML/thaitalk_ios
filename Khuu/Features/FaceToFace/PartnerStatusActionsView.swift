@@ -369,7 +369,7 @@ public struct PartnerStatusActionsView: View {
                 if let back = backTranslationText?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
                     KhuuPill(
                         "↩ \(back)",
-                        foreground: Tw.emerald700,
+                        foreground: colorScheme == .dark ? Tw.emerald200 : Tw.emerald800,
                         background: Tw.emerald500.opacity(0.13),
                         border: Tw.emerald500.opacity(0.28)
                     )

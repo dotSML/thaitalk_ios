@@ -277,11 +277,14 @@ public enum TranslationGuardrail {
         var destination = [UInt8](repeating: 0, count: capacity)
         let written = destination.withUnsafeMutableBufferPointer { dst in
             data.withUnsafeBytes { src -> Int in
-                guard let base = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                guard let dstBase = dst.baseAddress,
+                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else {
+                    return 0
+                }
                 return compression_encode_buffer(
-                    dst.baseAddress,
+                    dstBase,
                     capacity,
-                    base,
+                    srcBase,
                     data.count,
                     nil,
                     COMPRESSION_ZLIB
