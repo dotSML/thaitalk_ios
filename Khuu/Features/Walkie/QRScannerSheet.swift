@@ -2,7 +2,7 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Camera QR code scanner for joining a 6-character Walkie room code or deep-link URL.
+/// Camera QR code scanner for joining a 6-character ASCII Walkie room code or deep-link URL.
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     public let onCodeScanned: (String) -> Void
@@ -10,59 +10,123 @@ public struct QRScannerSheet: View {
     public let hint: String
     public let invalidMessage: String
     public let cancelTitle: String
+    public let permissionTitle: String
+    public let permissionBody: String
+    public let openSettingsTitle: String
+    public let unavailableTitle: String
 
+    @State private var authStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    @State private var isCameraRunning: Bool = false
+    @State private var isCameraUnavailable: Bool = false
     @State private var invalidCodeMessage: String? = nil
+    @State private var invalidBannerTask: Task<Void, Never>?
 
     public init(
         title: String = "Scan Walkie QR",
         hint: String = "Point camera at your partner's Khuu QR code",
         invalidMessage: String = "Not a Khuu room QR code",
         cancelTitle: String = "Cancel",
+        permissionTitle: String = "Camera Access Needed",
+        permissionBody: String = "Allow Camera access in Settings to scan your partner's Khuu QR code.",
+        openSettingsTitle: String = "Open Settings",
+        unavailableTitle: String = "Camera unavailable on this device",
         onCodeScanned: @escaping (String) -> Void
     ) {
         self.title = title
         self.hint = hint
         self.invalidMessage = invalidMessage
         self.cancelTitle = cancelTitle
+        self.permissionTitle = permissionTitle
+        self.permissionBody = permissionBody
+        self.openSettingsTitle = openSettingsTitle
+        self.unavailableTitle = unavailableTitle
         self.onCodeScanned = onCodeScanned
     }
 
     public var body: some View {
         NavigationStack {
             ZStack {
-                QRScannerRepresentable(
-                    onDetected: { code in
-                        UINotificationFeedbackGenerator().notificationOccurred(.success)
-                        onCodeScanned(code)
-                    },
-                    onInvalidCode: {
-                        invalidCodeMessage = invalidMessage
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.8))
-                            invalidCodeMessage = nil
-                        }
-                    }
-                )
-                .ignoresSafeArea(edges: .bottom)
+                Color.black.ignoresSafeArea()
 
-                VStack(spacing: 10) {
-                    Spacer()
-                    if let invalidCodeMessage {
-                        Text(invalidCodeMessage)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(KhuuTheme.dangerRed.opacity(0.9), in: Capsule())
-                            .transition(.opacity)
-                    }
-                    Text(hint)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
+                switch authStatus {
+                case .authorized:
+                    QRScannerRepresentable(
+                        unavailableMessage: unavailableTitle,
+                        onDetected: { code in
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            onCodeScanned(code)
+                        },
+                        onInvalidCode: {
+                            showInvalidCodeBanner()
+                        },
+                        onCameraStateChange: { running, unavailable in
+                            isCameraRunning = running
+                            isCameraUnavailable = unavailable
+                        }
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+
+                    if isCameraRunning && !isCameraUnavailable {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            if let invalidCodeMessage {
+                                Text(invalidCodeMessage)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(KhuuTheme.dangerRed.opacity(0.92), in: Capsule())
+                                    .transition(.opacity)
+                            }
+                            Text(hint)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(.black.opacity(0.68), in: Capsule())
+                                .padding(.bottom, 32)
+                        }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.black.opacity(0.65), in: Capsule())
-                        .padding(.bottom, 32)
+                    }
+
+                case .notDetermined:
+                    ProgressView()
+                        .tint(.white)
+
+                case .denied, .restricted:
+                    VStack(spacing: 16) {
+                        Image(systemName: "camera.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.white.opacity(0.75))
+                        Text(permissionTitle)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        Text(permissionBody)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.8))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                        Button {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        } label: {
+                            Text(openSettingsTitle)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 12)
+                                .background(KhuuTheme.teal, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(24)
+
+                @unknown default:
+                    Text(unavailableTitle)
+                        .foregroundStyle(.white)
                 }
             }
             .navigationTitle(title)
@@ -72,47 +136,112 @@ public struct QRScannerSheet: View {
                     Button(cancelTitle) { dismiss() }
                 }
             }
+            .task {
+                let status = AVCaptureDevice.authorizationStatus(for: .video)
+                authStatus = status
+                if status == .notDetermined {
+                    let granted = await AVCaptureDevice.requestAccess(for: .video)
+                    authStatus = granted ? .authorized : .denied
+                }
+            }
+            .onDisappear {
+                invalidBannerTask?.cancel()
+                invalidBannerTask = nil
+            }
         }
     }
 
+    private func showInvalidCodeBanner() {
+        invalidBannerTask?.cancel()
+        invalidCodeMessage = invalidMessage
+        invalidBannerTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            invalidCodeMessage = nil
+        }
+    }
+
+    /// Extracts and validates a 6-character ASCII `A-Z0-9` Walkie room code from either:
+    /// - A `khuu://` deep link containing `?room=XXXXXX`
+    /// - An `http(s)://` URL containing both `mode=walkie` and `room=XXXXXX`
+    /// - A bare 6-character ASCII `A-Z0-9` code
     public static func extractRoomCode(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let comps = URLComponents(string: trimmed),
-           let item = comps.queryItems?.first(where: { $0.name.lowercased() == "room" }),
-           let val = item.value?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-           val.count == 6 {
-            return val
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.contains("://") {
+            guard let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased() else {
+                return nil
+            }
+            let isKhuuScheme = (scheme == "khuu")
+            let isHttpWalkie = (scheme == "http" || scheme == "https")
+                && (comps.queryItems?.contains(where: {
+                    $0.name.lowercased() == "mode" && $0.value?.lowercased() == "walkie"
+                }) == true)
+            guard isKhuuScheme || isHttpWalkie else { return nil }
+
+            guard let rawVal = comps.queryItems?.first(where: { $0.name.lowercased() == "room" })?.value else {
+                return nil
+            }
+            let upper = rawVal.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return NearbyWalkieDiscovery.isValidRoomCode(upper) ? upper : nil
         }
+
         let upper = trimmed.uppercased()
-        if upper.count == 6, upper.allSatisfy({ $0.isLetter || $0.isNumber }) {
-            return upper
-        }
-        return nil
+        return NearbyWalkieDiscovery.isValidRoomCode(upper) ? upper : nil
     }
 }
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
+    let unavailableMessage: String
     let onDetected: (String) -> Void
     let onInvalidCode: () -> Void
+    let onCameraStateChange: (_ running: Bool, _ unavailable: Bool) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
+        vc.unavailableMessage = unavailableMessage
         vc.onDetected = onDetected
         vc.onInvalidCode = onInvalidCode
+        vc.onCameraStateChange = onCameraStateChange
         return vc
     }
 
-    func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
+        uiViewController.unavailableMessage = unavailableMessage
+        uiViewController.onDetected = onDetected
+        uiViewController.onInvalidCode = onInvalidCode
+        uiViewController.onCameraStateChange = onCameraStateChange
+    }
 }
 
-private final class CaptureSessionBox: @unchecked Sendable {
+private final class CaptureSessionHolder: @unchecked Sendable {
     let session = AVCaptureSession()
+    let queue = DispatchQueue(label: "ee.personal.khuu.qr-camera", qos: .userInitiated)
+    var isConfigured = false
+
+    func stopImmediately() {
+        let session = self.session
+        queue.async {
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+    }
+
+    deinit {
+        stopImmediately()
+    }
 }
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    var unavailableMessage: String = "Camera unavailable on this device"
     var onDetected: ((String) -> Void)?
     var onInvalidCode: (() -> Void)?
-    private let sessionBox = CaptureSessionBox()
+    var onCameraStateChange: ((_ running: Bool, _ unavailable: Bool) -> Void)?
+
+    private let holder = CaptureSessionHolder()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didEmit = false
     private var lastInvalidAt: Date = .distantPast
@@ -121,46 +250,96 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         super.viewDidLoad()
         view.backgroundColor = .black
 
-        let session = sessionBox.session
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else {
-            showUnavailableLabel()
-            return
-        }
-        session.addInput(input)
-
-        let output = AVCaptureMetadataOutput()
-        if session.canAddOutput(output) {
-            session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: .main)
-            output.metadataObjectTypes = [.qr]
-        }
-
-        let preview = AVCaptureVideoPreviewLayer(session: session)
+        let preview = AVCaptureVideoPreviewLayer(session: holder.session)
         preview.videoGravity = .resizeAspectFill
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         previewLayer = preview
 
-        let box = sessionBox
-        DispatchQueue.global(qos: .userInitiated).async {
-            box.session.startRunning()
+        configureAndStartSession()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updatePreviewRotation()
+        guard !didEmit else { return }
+        let holder = self.holder
+        holder.queue.async { [weak self] in
+            guard holder.isConfigured else { return }
+            if !holder.session.isRunning {
+                holder.session.startRunning()
+            }
+            let running = holder.session.isRunning
+            Task { @MainActor [weak self] in
+                self?.onCameraStateChange?(running, false)
+            }
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewRotation()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        let box = sessionBox
-        DispatchQueue.global(qos: .userInitiated).async {
-            if box.session.isRunning {
-                box.session.stopRunning()
+        holder.stopImmediately()
+        onCameraStateChange?(false, false)
+    }
+
+    private func configureAndStartSession() {
+        let holder = self.holder
+        holder.queue.async { [weak self] in
+            let session = holder.session
+            session.beginConfiguration()
+            var configuredOK = false
+            if let device = AVCaptureDevice.default(for: .video),
+               let input = try? AVCaptureDeviceInput(device: device),
+               session.canAddInput(input) {
+                session.addInput(input)
+                let output = AVCaptureMetadataOutput()
+                if session.canAddOutput(output) {
+                    session.addOutput(output)
+                    if output.availableMetadataObjectTypes.contains(.qr) {
+                        output.setMetadataObjectsDelegate(self, queue: .main)
+                        output.metadataObjectTypes = [.qr]
+                        configuredOK = true
+                    }
+                }
             }
+            session.commitConfiguration()
+            holder.isConfigured = configuredOK
+
+            if configuredOK {
+                session.startRunning()
+                let running = session.isRunning
+                Task { @MainActor [weak self] in
+                    self?.updatePreviewRotation()
+                    self?.onCameraStateChange?(running, false)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.showUnavailableLabel()
+                    self?.onCameraStateChange?(false, true)
+                }
+            }
+        }
+    }
+
+    private func updatePreviewRotation() {
+        guard let connection = previewLayer?.connection else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        let angle: CGFloat
+        switch orientation {
+        case .portrait: angle = 90
+        case .landscapeRight: angle = 0
+        case .portraitUpsideDown: angle = 270
+        case .landscapeLeft: angle = 180
+        default: angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
         }
     }
 
@@ -169,19 +348,26 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let str = obj.stringValue else { return }
+        let candidates = metadataObjects
+            .compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+        guard !candidates.isEmpty else { return }
         Task { @MainActor [weak self] in
-            self?.handleDetectedCode(str)
+            self?.handleDetectedCodes(candidates)
         }
     }
 
-    private func handleDetectedCode(_ str: String) {
+    private func handleDetectedCodes(_ candidates: [String]) {
         guard !didEmit else { return }
-        if let parsed = QRScannerSheet.extractRoomCode(from: str) {
-            didEmit = true
-            onDetected?(parsed)
-        } else if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
+        for str in candidates {
+            if let parsed = QRScannerSheet.extractRoomCode(from: str) {
+                didEmit = true
+                holder.stopImmediately()
+                onCameraStateChange?(false, false)
+                onDetected?(parsed)
+                return
+            }
+        }
+        if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
             lastInvalidAt = Date()
             onInvalidCode?()
         }
@@ -189,14 +375,17 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     private func showUnavailableLabel() {
         let label = UILabel()
-        label.text = "Camera unavailable on this device"
+        label.text = unavailableMessage
         label.textColor = .white
         label.textAlignment = .center
+        label.numberOfLines = 0
         label.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(label)
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
         ])
     }
 }

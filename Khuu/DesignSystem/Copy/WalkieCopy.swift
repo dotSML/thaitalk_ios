@@ -11,6 +11,12 @@ public struct WalkieCopy: Sendable {
     public let yourLanguageLabel: String
     public let yourNameLabel: String
     public let yourNamePlaceholder: String
+    public let genderLabel: String
+    public let nearbyHeader: String
+    public let nearbyHostedBy: @Sendable (String, String) -> String
+    public let nearbyJoinBtn: String
+    public let nearbyBroadcasting: String
+    public let nearbyPermissionDenied: String
     public let createRoomTitle: String
     public let createRoomDesc: String
     public let createRoomBtn: String
@@ -36,6 +42,7 @@ public struct WalkieCopy: Sendable {
     public let invitePartnerBtn: String
     public let holdOrTapToTalk: String
     public let releaseToSend: String
+    public let releaseToCancel: String
     public let tapToSend: String
     public let translatingVoice: String
     public let cancelBtn: String
@@ -78,10 +85,15 @@ public struct WalkieCopy: Sendable {
     public let myLangEstonian: String
     public let offlineTitle: String
     public let offlineBody: String
+    public let reconnectingBanner: String
     public let scanBtn: String
     public let scanTitle: String
     public let scanHint: String
     public let invalidQrMessage: String
+    public let cameraPermissionTitle: String
+    public let cameraPermissionBody: String
+    public let openSettingsBtn: String
+    public let cameraUnavailable: String
     public let partnerFallback: String
 
     public static func make(locale: LanguageCode, partnerNonThai: PartnerLanguage = .en) -> WalkieCopy {
@@ -98,6 +110,12 @@ public struct WalkieCopy: Sendable {
                 yourLanguageLabel: "ภาษาของเครื่องนี้",
                 yourNameLabel: "ชื่อของคุณ",
                 yourNamePlaceholder: "เช่น พลอย / แฟน",
+                genderLabel: "เพศของเสียง",
+                nearbyHeader: "ห้อง Khuu ใกล้เคียง",
+                nearbyHostedBy: { host, code in "โดย \(host) · รหัส \(code)" },
+                nearbyJoinBtn: "เข้าร่วม",
+                nearbyBroadcasting: "กำลังส่งสัญญาณให้ iPhone ใกล้เคียง",
+                nearbyPermissionDenied: "อนุญาตเครือข่ายท้องถิ่นในการตั้งค่า iOS เพื่อค้นหาห้องใกล้เคียง",
                 createRoomTitle: "สร้างห้องใหม่",
                 createRoomDesc: "ได้รหัสห้อง 6 ตัวและ QR สำหรับส่งให้แฟนผูกครั้งเดียว",
                 createRoomBtn: "สร้างห้องถาวร",
@@ -123,6 +141,7 @@ public struct WalkieCopy: Sendable {
                 invitePartnerBtn: "แชร์รหัส / QR ให้แฟน",
                 holdOrTapToTalk: "กดค้าง หรือแตะเพื่อพูดภาษาไทย",
                 releaseToSend: "ปล่อยมือเพื่อส่งคำแปล",
+                releaseToCancel: "ปล่อยมือเพื่อยกเลิก",
                 tapToSend: "แตะเพื่อส่งคำแปล",
                 translatingVoice: "กำลังแปลและส่ง…",
                 cancelBtn: "ยกเลิก",
@@ -165,10 +184,15 @@ public struct WalkieCopy: Sendable {
                 myLangEstonian: "Eesti",
                 offlineTitle: "ไม่มีการเชื่อมต่ออินเทอร์เน็ต",
                 offlineBody: "จะซิงก์ข้อความให้อัตโนมัติเมื่อกลับมาออนไลน์",
+                reconnectingBanner: "กำลังเชื่อมต่อห้องใหม่…",
                 scanBtn: "สแกน",
                 scanTitle: "สแกน QR ห้อง Khuu",
                 scanHint: "หันกล้องไปที่ QR โค้ดของแฟน",
                 invalidQrMessage: "ไม่ใช่ QR โค้ดห้อง Khuu",
+                cameraPermissionTitle: "ต้องอนุญาตการเข้าถึงกล้อง",
+                cameraPermissionBody: "อนุญาตการใช้กล้องในการตั้งค่าเพื่อสแกน QR โค้ดห้อง Khuu ของแฟน",
+                openSettingsBtn: "เปิดการตั้งค่า",
+                cameraUnavailable: "อุปกรณ์นี้ไม่รองรับกล้อง",
                 partnerFallback: "แฟน"
             )
         case .et:
@@ -183,6 +207,12 @@ public struct WalkieCopy: Sendable {
                 yourLanguageLabel: "Selle telefoni keel",
                 yourNameLabel: "Sinu nimi",
                 yourNamePlaceholder: "nt Laur / Mari",
+                genderLabel: "Hääle sugu",
+                nearbyHeader: "LÄHEDAL ASUVAD KHUU TOAD",
+                nearbyHostedBy: { host, code in "Looja \(host) · Kood \(code)" },
+                nearbyJoinBtn: "Liitu",
+                nearbyBroadcasting: "Jagamine lähedal olevatele iPhone’idele",
+                nearbyPermissionDenied: "Luba kohaliku võrgu ligipääs iOS-i seadetes, et leida lähedal olevaid tube.",
                 createRoomTitle: "Loo uus tuba",
                 createRoomDesc: "Saad 6-kohalise koodi ja QR-i ühekordseks sidumiseks",
                 createRoomBtn: "Loo püsiv tuba",
@@ -208,6 +238,7 @@ public struct WalkieCopy: Sendable {
                 invitePartnerBtn: "Jaga koodi / QR-i",
                 holdOrTapToTalk: "Hoia all või puuduta rääkimiseks",
                 releaseToSend: "Lase lahti saatmiseks",
+                releaseToCancel: "Lase lahti tühistamiseks",
                 tapToSend: "Puuduta saatmiseks",
                 translatingVoice: "Tõlgin ja saadan…",
                 cancelBtn: "Tühista",
@@ -250,10 +281,15 @@ public struct WalkieCopy: Sendable {
                 myLangEstonian: "Eesti",
                 offlineTitle: "Internetiühendus puudub",
                 offlineBody: "Sõnumid sünkroonitakse automaatselt, kui ühendus taastub.",
+                reconnectingBanner: "Ühendan toaga uuesti…",
                 scanBtn: "Skanni",
                 scanTitle: "Skanni Walkie QR",
                 scanHint: "Suuna kaamera partneri Khuu QR-koodile",
                 invalidQrMessage: "Pole Khuu toa QR-kood",
+                cameraPermissionTitle: "Kaamera luba vajalik",
+                cameraPermissionBody: "Luba kaamera ligipääs seadetes, et skannida partneri Khuu QR-koodi.",
+                openSettingsBtn: "Ava seaded",
+                cameraUnavailable: "Kaamera pole selles seadmes saadaval",
                 partnerFallback: "Partner"
             )
         case .en:
@@ -264,10 +300,16 @@ public struct WalkieCopy: Sendable {
                 modeTitle: "2-Phone Walkie",
                 modeSubtitle: "Permanently paired cloud room with translated push notifications",
                 pairingTitle: "Your Permanent Room",
-                pairingSubtitle: "Create your couple’s room once, or enter your partner’s 6-letter code",
+                pairingSubtitle: "Create your couple’s room once, or enter your partner’s 6-character code",
                 yourLanguageLabel: "This phone’s language",
                 yourNameLabel: "Your name",
                 yourNamePlaceholder: "e.g. Laur / Alex",
+                genderLabel: "Voice Gender",
+                nearbyHeader: "NEARBY KHUUS",
+                nearbyHostedBy: { host, code in "Hosted by \(host) · Code \(code)" },
+                nearbyJoinBtn: "Join",
+                nearbyBroadcasting: "Broadcasting to nearby iPhones",
+                nearbyPermissionDenied: "Allow Local Network access in iOS Settings to discover nearby rooms.",
                 createRoomTitle: "Create Permanent Room",
                 createRoomDesc: "Get a 6-character code & QR to pair your partner’s phone once",
                 createRoomBtn: "Create Room",
@@ -293,6 +335,7 @@ public struct WalkieCopy: Sendable {
                 invitePartnerBtn: "Share Code / QR",
                 holdOrTapToTalk: "Hold or tap to speak",
                 releaseToSend: "Release to send translation",
+                releaseToCancel: "Release to cancel",
                 tapToSend: "Tap to send translation",
                 translatingVoice: "Translating & sending…",
                 cancelBtn: "Cancel",
@@ -335,10 +378,15 @@ public struct WalkieCopy: Sendable {
                 myLangEstonian: "Eesti",
                 offlineTitle: "You are offline",
                 offlineBody: "Messages will sync automatically when you reconnect.",
+                reconnectingBanner: "Reconnecting to room…",
                 scanBtn: "Scan",
                 scanTitle: "Scan Walkie QR",
                 scanHint: "Point camera at your partner's Khuu QR code",
                 invalidQrMessage: "Not a Khuu room QR code",
+                cameraPermissionTitle: "Camera Access Needed",
+                cameraPermissionBody: "Allow Camera access in Settings to scan your partner's Khuu QR code.",
+                openSettingsBtn: "Open Settings",
+                cameraUnavailable: "Camera unavailable on this device",
                 partnerFallback: "Partner"
             )
         }

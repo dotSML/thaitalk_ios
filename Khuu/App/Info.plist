@@ -49,6 +49,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_khuu-walkie._tcp</string>
+		<string>_khuu-walkie._udp</string>
 	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Khuu captures live speech in English, Estonian, and Thai for real-time translation.</string>

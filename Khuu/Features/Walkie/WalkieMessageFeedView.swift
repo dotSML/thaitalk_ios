@@ -7,17 +7,20 @@ public struct WalkieMessageFeedView: View {
 
     @Bindable public var walkieVM: WalkieViewModel
     public let copy: WalkieCopy
+    public let showPhonetics: Bool
     public let onOpenShare: () -> Void
     public let onEditMessage: (WalkieMessage) -> Void
 
     public init(
         walkieVM: WalkieViewModel,
         copy: WalkieCopy,
+        showPhonetics: Bool = true,
         onOpenShare: @escaping () -> Void,
         onEditMessage: @escaping (WalkieMessage) -> Void
     ) {
         self.walkieVM = walkieVM
         self.copy = copy
+        self.showPhonetics = showPhonetics
         self.onOpenShare = onOpenShare
         self.onEditMessage = onEditMessage
     }
@@ -59,7 +62,8 @@ public struct WalkieMessageFeedView: View {
                     }
 
                     if let partner = walkieVM.partnerMember,
-                       partner.status == .speaking || partner.status == .translating {
+                       let presence = Optional(walkieVM.partnerPresence()),
+                       presence == .speaking || presence == .translating {
                         partnerActivityPill(partner)
                             .id("partner-activity")
                     }
@@ -100,6 +104,7 @@ public struct WalkieMessageFeedView: View {
                 .foregroundStyle(.white)
                 .frame(width: 52, height: 52)
                 .background(KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .accessibilityHidden(true)
 
             Text(copy.emptyRoomTitle)
                 .font(.headline.weight(.bold))
@@ -179,7 +184,7 @@ public struct WalkieMessageFeedView: View {
                     .if(msg.targetLang == .th) { $0.thaiText(lineSpacing: 6) }
                     .textSelection(.enabled)
 
-                if msg.targetLang == .th, !msg.phonetic.isEmpty {
+                if showPhonetics, msg.targetLang == .th, !msg.phonetic.isEmpty {
                     Text(msg.phonetic)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(isMine ? .white.opacity(0.85) : KhuuTheme.phoneticText(colorScheme))
@@ -197,7 +202,7 @@ public struct WalkieMessageFeedView: View {
                     .if(msg.sourceLang == .th) { $0.thaiText(lineSpacing: 4) }
                     .textSelection(.enabled)
 
-                // Footer: timestamp + replay/slow/fix
+                // Footer: timestamp + replay/slow/fix (individually focusable for VoiceOver via .contain)
                 HStack(spacing: 8) {
                     Text(Date(timeIntervalSince1970: msg.clientCreatedAtMs / 1000), format: .dateTime.hour().minute())
                         .font(.caption2.monospacedDigit())
@@ -211,8 +216,8 @@ public struct WalkieMessageFeedView: View {
                         Label(copy.listenBtn, systemImage: isPlaying ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(isMine ? .white : KhuuTheme.primaryText(colorScheme))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
                             .background(
                                 isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
                                 in: Capsule()
@@ -227,8 +232,8 @@ public struct WalkieMessageFeedView: View {
                         Image(systemName: "tortoise.fill")
                             .font(.caption2)
                             .foregroundStyle(isMine ? .white.opacity(0.9) : KhuuTheme.secondaryText(colorScheme))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
                             .background(
                                 isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
                                 in: Capsule()
@@ -244,8 +249,8 @@ public struct WalkieMessageFeedView: View {
                             Image(systemName: "pencil")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
                                 .background(Color.white.opacity(0.18), in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -265,7 +270,7 @@ public struct WalkieMessageFeedView: View {
 
             if !isMine { Spacer(minLength: 36) }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private func partnerActivityPill(_ partner: WalkieRoomMember) -> some View {
