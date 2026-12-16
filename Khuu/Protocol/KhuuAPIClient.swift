@@ -1,8 +1,9 @@
 import Foundation
+import os
 
-public enum KhuuAPIError: LocalizedError, Sendable {
+public enum KhuuAPIError: LocalizedError, Sendable, Equatable {
     case invalidBaseURL
-    case unauthorized
+    case unauthorized(String? = nil)
     case httpStatus(Int, String)
     case decodingFailed
     case transport(String)
@@ -11,7 +12,10 @@ public enum KhuuAPIError: LocalizedError, Sendable {
         switch self {
         case .invalidBaseURL:
             return "Invalid server URL. Check Server Settings."
-        case .unauthorized:
+        case .unauthorized(let msg):
+            if let msg, !msg.isEmpty {
+                return msg
+            }
             return "Server access token rejected (401). Update your API token in Settings."
         case .httpStatus(_, let msg):
             return msg
@@ -23,23 +27,214 @@ public enum KhuuAPIError: LocalizedError, Sendable {
     }
 }
 
+/// Protocol seam allowing deterministic unit testing of ViewModels without network I/O.
+public protocol KhuuAPIProviding: Sendable {
+    func currentBaseURLString() -> String
+    func currentAPIToken() -> String
+    func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO
+    func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities
+    func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO
+    func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO
+    func fetchTTS(_ request: TTSRequestDTO, walkieToken: String?) async throws -> Data
+    func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?)
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String
+    func createWalkieRoom(
+        deviceId: String,
+        displayName: String,
+        roomName: String,
+        lang: LanguageCode,
+        uiLocale: LanguageCode,
+        gender: SpeakerGender,
+        tone: ToneRegister,
+        partnerLanguage: PartnerLanguage
+    ) async throws -> WalkieRoomResponseDTO
+    func joinWalkieRoom(
+        roomCode: String,
+        deviceId: String,
+        memberToken: String?,
+        displayName: String,
+        lang: LanguageCode,
+        uiLocale: LanguageCode,
+        gender: SpeakerGender
+    ) async throws -> WalkieRoomResponseDTO
+    func updateWalkieRoom(
+        roomCode: String,
+        memberToken: String,
+        name: String?,
+        tone: ToneRegister?,
+        partnerLanguage: PartnerLanguage?
+    ) async throws -> WalkieRoom
+    func updateWalkieMember(
+        roomCode: String,
+        memberToken: String,
+        displayName: String?,
+        lang: LanguageCode?,
+        uiLocale: LanguageCode?,
+        gender: SpeakerGender?,
+        status: WalkieMemberStatus?,
+        voiceAutoPlay: Bool?
+    ) async throws -> WalkieRoomMember
+    func postWalkieMessage(
+        roomCode: String,
+        memberToken: String,
+        senderName: String,
+        sourceLang: LanguageCode,
+        targetLang: LanguageCode,
+        originalText: String,
+        translatedText: String,
+        phonetic: String,
+        tone: ToneRegister,
+        inputMode: String
+    ) async throws -> WalkieMessage
+    func correctWalkieMessage(
+        roomCode: String,
+        messageId: String,
+        memberToken: String,
+        originalText: String,
+        translatedText: String,
+        phonetic: String
+    ) async throws -> WalkieMessage
+    func clearWalkieMessages(roomCode: String, memberToken: String) async throws
+}
+
+public extension KhuuAPIProviding {
+    func checkHealth(baseURLOverride: String? = nil) async throws -> HealthResponseDTO {
+        try await checkHealth(baseURLOverride: baseURLOverride)
+    }
+
+    func fetchLiveCapabilities(
+        baseURLOverride: String? = nil,
+        tokenOverride: String? = nil
+    ) async throws -> LiveCapabilities {
+        try await fetchLiveCapabilities(baseURLOverride: baseURLOverride, tokenOverride: tokenOverride)
+    }
+
+    func translateText(_ request: TranslateRequestDTO, walkieToken: String? = nil) async throws -> TranslateResponseDTO {
+        try await translateText(request, walkieToken: walkieToken)
+    }
+
+    func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String? = nil) async throws -> VoiceTurnResponseDTO {
+        try await submitVoiceTurn(request, walkieToken: walkieToken)
+    }
+
+    func fetchTTS(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> Data {
+        try await fetchTTS(request, walkieToken: walkieToken)
+    }
+
+    func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> (data: Data, mimeType: String?) {
+        try await fetchTTSAudio(request, walkieToken: walkieToken)
+    }
+
+    func updateWalkieRoom(
+        roomCode: String,
+        memberToken: String,
+        name: String? = nil,
+        tone: ToneRegister? = nil,
+        partnerLanguage: PartnerLanguage? = nil
+    ) async throws -> WalkieRoom {
+        try await updateWalkieRoom(
+            roomCode: roomCode,
+            memberToken: memberToken,
+            name: name,
+            tone: tone,
+            partnerLanguage: partnerLanguage
+        )
+    }
+
+    func updateWalkieMember(
+        roomCode: String,
+        memberToken: String,
+        displayName: String? = nil,
+        lang: LanguageCode? = nil,
+        uiLocale: LanguageCode? = nil,
+        gender: SpeakerGender? = nil,
+        status: WalkieMemberStatus? = nil,
+        voiceAutoPlay: Bool? = nil
+    ) async throws -> WalkieRoomMember {
+        try await updateWalkieMember(
+            roomCode: roomCode,
+            memberToken: memberToken,
+            displayName: displayName,
+            lang: lang,
+            uiLocale: uiLocale,
+            gender: gender,
+            status: status,
+            voiceAutoPlay: voiceAutoPlay
+        )
+    }
+}
+
+/// Strips sensitive auth headers on cross-origin or HTTPS->HTTP downgrade redirects.
+private final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        let originalURL = task.originalRequest?.url ?? task.currentRequest?.url
+        let nextURL = request.url
+        if Self.shouldStripAuthHeaders(from: originalURL, to: nextURL) {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Walkie-Token")
+            completionHandler(sanitized)
+            return
+        }
+        completionHandler(request)
+    }
+
+    static func shouldStripAuthHeaders(from original: URL?, to next: URL?) -> Bool {
+        guard let orig = original, let dest = next else { return true }
+        let origScheme = orig.scheme?.lowercased()
+        let destScheme = dest.scheme?.lowercased()
+        let origHost = orig.host?.lowercased()
+        let destHost = dest.host?.lowercased()
+        if origScheme != destScheme || origHost != destHost {
+            return true
+        }
+        let origPort = orig.port ?? (origScheme == "https" ? 443 : (origScheme == "http" ? 80 : nil))
+        let destPort = dest.port ?? (destScheme == "https" ? 443 : (destScheme == "http" ? 80 : nil))
+        return origPort != destPort
+    }
+}
+
 /// Async REST client for Khuu backend (`/api/*`), supporting Bearer auth and Walkie member tokens.
-public final class KhuuAPIClient: Sendable {
+public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "KhuuAPIClient")
+
     private let keychain: KeychainStore
     private let session: URLSession
+    private let ownsSession: Bool
 
-    public init(keychain: KeychainStore) {
+    public init(keychain: KeychainStore, session: URLSession? = nil) {
         self.keychain = keychain
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = URLSession(configuration: config)
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.waitsForConnectivity = false
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForResource = 60
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            self.session = URLSession(configuration: config, delegate: AuthStrippingRedirectDelegate(), delegateQueue: nil)
+            self.ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
     }
 
     public func currentBaseURLString() -> String {
-        let saved = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let saved, !saved.isEmpty {
-            return saved.hasSuffix("/") ? String(saved.dropLast()) : saved
+        if let saved = keychain.readString(for: .serverBaseURL),
+           let normalized = KhuuURLBuilder.normalizeBaseURLString(saved, allowBareHost: true) {
+            return normalized
         }
         return LocalPersistence.defaultServerURL
     }
@@ -73,12 +268,19 @@ public final class KhuuAPIClient: Sendable {
         try await post(path: "/api/voice-turn", body: request, timeout: 42, walkieToken: walkieToken)
     }
 
-    public func fetchTTS(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> Data {
+    public func fetchTTSAudio(
+        _ request: TTSRequestDTO,
+        walkieToken: String? = nil
+    ) async throws -> (data: Data, mimeType: String?) {
         let response: TTSResponseDTO = try await post(path: "/api/tts", body: request, timeout: 30, walkieToken: walkieToken)
-        guard let data = Data(base64Encoded: response.audioBase64), !data.isEmpty else {
+        guard let data = Data(base64Encoded: response.audioBase64, options: .ignoreUnknownCharacters), !data.isEmpty else {
             throw KhuuAPIError.decodingFailed
         }
-        return data
+        return (data, response.mimeType)
+    }
+
+    public func fetchTTS(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> Data {
+        try await fetchTTSAudio(request, walkieToken: walkieToken).data
     }
 
     public func enrichThaiPhonetics(
@@ -144,6 +346,9 @@ public final class KhuuAPIClient: Sendable {
         uiLocale: LanguageCode,
         gender: SpeakerGender
     ) async throws -> WalkieRoomResponseDTO {
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
         struct Body: Encodable {
             let deviceId: String
             let memberToken: String?
@@ -152,18 +357,20 @@ public final class KhuuAPIClient: Sendable {
             let uiLocale: LanguageCode
             let gender: SpeakerGender
         }
+        let trimmedToken = memberToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
         return try await post(
-            path: "/api/walkie/rooms/\(roomCode.uppercased())/join",
+            path: "/api/walkie/rooms/\(encodedCode)/join",
             body: Body(
                 deviceId: deviceId,
-                memberToken: memberToken,
+                memberToken: effectiveToken,
                 displayName: displayName,
                 lang: lang,
                 uiLocale: uiLocale,
                 gender: gender
             ),
             timeout: 12,
-            walkieToken: memberToken
+            walkieToken: effectiveToken
         )
     }
 
@@ -174,6 +381,9 @@ public final class KhuuAPIClient: Sendable {
         tone: ToneRegister? = nil,
         partnerLanguage: PartnerLanguage? = nil
     ) async throws -> WalkieRoom {
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
         struct Body: Encodable {
             let name: String?
             let tone: ToneRegister?
@@ -182,7 +392,7 @@ public final class KhuuAPIClient: Sendable {
         struct Resp: Decodable { let room: WalkieRoom }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(roomCode.uppercased())",
+            path: "/api/walkie/rooms/\(encodedCode)",
             body: Body(name: name, tone: tone, partnerLanguage: partnerLanguage),
             timeout: 10,
             walkieToken: memberToken
@@ -200,6 +410,9 @@ public final class KhuuAPIClient: Sendable {
         status: WalkieMemberStatus? = nil,
         voiceAutoPlay: Bool? = nil
     ) async throws -> WalkieRoomMember {
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
         struct Body: Encodable {
             let displayName: String?
             let lang: LanguageCode?
@@ -211,7 +424,7 @@ public final class KhuuAPIClient: Sendable {
         struct Resp: Decodable { let member: WalkieRoomMember }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(roomCode.uppercased())/member",
+            path: "/api/walkie/rooms/\(encodedCode)/member",
             body: Body(
                 displayName: displayName,
                 lang: lang,
@@ -238,6 +451,9 @@ public final class KhuuAPIClient: Sendable {
         tone: ToneRegister,
         inputMode: String
     ) async throws -> WalkieMessage {
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
         struct Body: Encodable {
             let senderName: String
             let sourceLang: LanguageCode
@@ -251,7 +467,7 @@ public final class KhuuAPIClient: Sendable {
         }
         struct Resp: Decodable { let message: WalkieMessage }
         let res: Resp = try await post(
-            path: "/api/walkie/rooms/\(roomCode.uppercased())/messages",
+            path: "/api/walkie/rooms/\(encodedCode)/messages",
             body: Body(
                 senderName: senderName,
                 sourceLang: sourceLang,
@@ -277,6 +493,10 @@ public final class KhuuAPIClient: Sendable {
         translatedText: String,
         phonetic: String
     ) async throws -> WalkieMessage {
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()),
+              let encodedMessageId = KhuuURLBuilder.encodePathSegment(messageId) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
         struct Body: Encodable {
             let originalText: String
             let translatedText: String
@@ -285,7 +505,7 @@ public final class KhuuAPIClient: Sendable {
         struct Resp: Decodable { let message: WalkieMessage }
         let res: Resp = try await send(
             method: "PATCH",
-            path: "/api/walkie/rooms/\(roomCode.uppercased())/messages/\(messageId)",
+            path: "/api/walkie/rooms/\(encodedCode)/messages/\(encodedMessageId)",
             body: Body(originalText: originalText, translatedText: translatedText, phonetic: phonetic),
             timeout: 12,
             walkieToken: memberToken
@@ -294,24 +514,67 @@ public final class KhuuAPIClient: Sendable {
     }
 
     public func clearWalkieMessages(roomCode: String, memberToken: String) async throws {
-        struct Resp: Decodable { let ok: Bool }
-        let _: Resp = try await sendEmptyBody(
-            method: "DELETE",
-            path: "/api/walkie/rooms/\(roomCode.uppercased())/messages",
-            timeout: 10,
-            walkieToken: memberToken
-        )
+        guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
+        let url = try makeURL(percentEncodedPath: "/api/walkie/rooms/\(encodedCode)/messages")
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 10
+        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: memberToken, includeAuth: true)
+
+        let (data, http) = try await executeRaw(req)
+        if http.statusCode == 204 || data.isEmpty {
+            return
+        }
+        struct Resp: Decodable { let ok: Bool? }
+        do {
+            let res = try JSONDecoder().decode(Resp.self, from: data)
+            if res.ok == false {
+                throw KhuuAPIError.httpStatus(http.statusCode, "Server declined clearing Walkie messages.")
+            }
+        } catch let apiErr as KhuuAPIError {
+            throw apiErr
+        } catch {
+            logDecodingError(error, endpoint: req.url?.path ?? "/api/walkie/rooms/*/messages")
+            throw KhuuAPIError.decodingFailed
+        }
     }
 
     // MARK: - Internal Request Plumbing
 
-    private func makeURL(path: String, baseURLOverride: String? = nil) throws -> URL {
-        let baseRaw = (baseURLOverride ?? currentBaseURLString()).trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedBase = baseRaw.hasSuffix("/") ? String(baseRaw.dropLast()) : baseRaw
-        guard let url = URL(string: "\(normalizedBase)\(path)") else {
+    private func makeURL(percentEncodedPath: String, baseURLOverride: String? = nil) throws -> URL {
+        let baseRaw: String
+        if let override = baseURLOverride {
+            let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw KhuuAPIError.invalidBaseURL
+            }
+            baseRaw = trimmed
+        } else {
+            baseRaw = currentBaseURLString()
+        }
+        guard let url = KhuuURLBuilder.buildHTTPURL(baseURLString: baseRaw, percentEncodedPath: percentEncodedPath) else {
             throw KhuuAPIError.invalidBaseURL
         }
         return url
+    }
+
+    private func applyAuthHeaders(
+        _ req: inout URLRequest,
+        tokenOverride: String?,
+        walkieToken: String?,
+        includeAuth: Bool
+    ) {
+        if includeAuth {
+            let token = (tokenOverride ?? currentAPIToken()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+        }
+        if let trimmedWalkie = walkieToken?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedWalkie.isEmpty {
+            req.setValue(trimmedWalkie, forHTTPHeaderField: "X-Walkie-Token")
+        }
     }
 
     private func get<T: Decodable>(
@@ -321,16 +584,11 @@ public final class KhuuAPIClient: Sendable {
         tokenOverride: String? = nil,
         includeAuth: Bool = true
     ) async throws -> T {
-        let url = try makeURL(path: path, baseURLOverride: baseURLOverride)
+        let url = try makeURL(percentEncodedPath: path, baseURLOverride: baseURLOverride)
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = timeout
-        if includeAuth {
-            let token = (tokenOverride ?? currentAPIToken()).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !token.isEmpty {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            }
-        }
+        applyAuthHeaders(&req, tokenOverride: tokenOverride, walkieToken: nil, includeAuth: includeAuth)
         return try await execute(req)
     }
 
@@ -350,51 +608,40 @@ public final class KhuuAPIClient: Sendable {
         timeout: TimeInterval,
         walkieToken: String? = nil
     ) async throws -> T {
-        let url = try makeURL(path: path)
+        let url = try makeURL(percentEncodedPath: path)
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let token = currentAPIToken()
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        if let walkieToken, !walkieToken.isEmpty {
-            req.setValue(walkieToken, forHTTPHeaderField: "X-Walkie-Token")
-        }
+        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: walkieToken, includeAuth: true)
         req.httpBody = try JSONEncoder().encode(body)
-        return try await execute(req)
-    }
-
-    private func sendEmptyBody<T: Decodable>(
-        method: String,
-        path: String,
-        timeout: TimeInterval,
-        walkieToken: String? = nil
-    ) async throws -> T {
-        let url = try makeURL(path: path)
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.timeoutInterval = timeout
-        let token = currentAPIToken()
-        if !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
-        if let walkieToken, !walkieToken.isEmpty {
-            req.setValue(walkieToken, forHTTPHeaderField: "X-Walkie-Token")
-        }
         return try await execute(req)
     }
 
     private struct ErrorPayload: Decodable {
         let error: String?
+        let message: String?
+        let detail: String?
+
+        var bestMessage: String? {
+            for candidate in [error, message, detail] {
+                if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+            return nil
+        }
     }
 
-    private func execute<T: Decodable>(_ request: URLRequest) async throws -> T {
+    private func executeRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw KhuuAPIError.transport(error.localizedDescription)
         }
@@ -403,20 +650,72 @@ public final class KhuuAPIClient: Sendable {
             throw KhuuAPIError.decodingFailed
         }
 
+        let serverMessage = (try? JSONDecoder().decode(ErrorPayload.self, from: data))?.bestMessage
+
         if http.statusCode == 401 {
-            throw KhuuAPIError.unauthorized
+            throw KhuuAPIError.unauthorized(serverMessage)
         }
 
         if !(200...299).contains(http.statusCode) {
-            let message = (try? JSONDecoder().decode(ErrorPayload.self, from: data))?.error
-                ?? "Server returned HTTP \(http.statusCode)."
+            let message: String
+            switch http.statusCode {
+            case 403:
+                message = serverMessage ?? "Access forbidden (403). Check your server credentials or room access."
+            case 429:
+                let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+                    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if let retryAfter, retryAfter > 0 {
+                    if let serverMessage {
+                        message = "\(serverMessage) (retry after \(retryAfter)s)"
+                    } else {
+                        message = "Rate limit exceeded (429). Please retry in \(retryAfter)s."
+                    }
+                } else {
+                    message = serverMessage ?? "Rate limit exceeded (429). Please wait a moment and try again."
+                }
+            case 500...599:
+                message = serverMessage ?? "Translation server unavailable (HTTP \(http.statusCode))."
+            default:
+                message = serverMessage ?? "Server returned HTTP \(http.statusCode)."
+            }
             throw KhuuAPIError.httpStatus(http.statusCode, message)
         }
 
+        return (data, http)
+    }
+
+    private func execute<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let (data, _) = try await executeRaw(request)
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
+            logDecodingError(error, endpoint: request.url?.path ?? "<unknown>")
             throw KhuuAPIError.decodingFailed
+        }
+    }
+
+    private func logDecodingError(_ error: Error, endpoint: String) {
+        if let decodingError = error as? DecodingError {
+            let summary: String
+            switch decodingError {
+            case .keyNotFound(let key, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                summary = "keyNotFound(\(key.stringValue)) at \(path)"
+            case .typeMismatch(let type, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                summary = "typeMismatch(\(type)) at \(path)"
+            case .valueNotFound(let type, let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                summary = "valueNotFound(\(type)) at \(path)"
+            case .dataCorrupted(let ctx):
+                let path = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                summary = "dataCorrupted at \(path)"
+            @unknown default:
+                summary = "unknownDecodingError"
+            }
+            Self.logger.error("Decoding failed for \(endpoint, privacy: .public): \(summary, privacy: .public)")
+        } else {
+            Self.logger.error("Decoding failed for \(endpoint, privacy: .public): \(String(describing: type(of: error)), privacy: .public)")
         }
     }
 }

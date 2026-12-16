@@ -74,19 +74,44 @@ public struct LiveSessionStartOptions: Sendable {
     }
 }
 
+/// Protocol seam allowing deterministic unit testing of `ConversationViewModel` without real sockets.
+public protocol LiveWebSocketProviding: AnyObject, Sendable {
+    var onFrame: (@Sendable (ServerLiveFrame) -> Void)? { get set }
+    var onRttMeasured: (@Sendable (Double) -> Void)? { get set }
+    var onDisconnected: (@Sendable (String?) -> Void)? { get set }
+    var onReconnecting: (@Sendable (Int) -> Void)? { get set }
+    var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? { get set }
+
+    func connect(options: LiveSessionStartOptions)
+    func disconnect()
+    func updateOptions(_ options: LiveSessionStartOptions)
+    func reconnectNowIfWaiting()
+    func forceReconnect()
+    func send(_ frame: ClientLiveFrame)
+}
+
 /// Native `URLSessionWebSocketTask` client for `/ws/live-translate` with Bearer auth,
-/// immediate `sessionInit` handshake, 25s ping/pong RTT telemetry, and bounded reconnects.
-public final class LiveWebSocketClient: @unchecked Sendable {
+/// immediate `sessionInit` handshake, 25s ping/10s pong watchdog, and bounded jittered reconnects.
+public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Sendable {
+    private static let maxReconnectAttempts = 5
+    private static let pingIntervalSeconds: Double = 25.0
+    private static let pongTimeoutSeconds: Double = 10.0
+    private static let maxInFlightAudioSends = 8
+
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
         var receiveLoopTask: Task<Void, Never>?
         var pingLoopTask: Task<Void, Never>?
         var lastPingSentUptime: TimeInterval = 0
+        var awaitingPongSinceUptime: TimeInterval? = nil
         var isExplicitlyClosed: Bool = false
+        var didEmitFatalError: Bool = false
         var activeGeneration: UInt64 = 0
         var lastOptions: LiveSessionStartOptions?
+        var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
+        var inFlightAudioSends: Int = 0
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
@@ -95,6 +120,7 @@ public final class LiveWebSocketClient: @unchecked Sendable {
 
     private let keychain: KeychainStore
     private let session: URLSession
+    private let ownsSession: Bool
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveWebSocketClient")
 
@@ -118,39 +144,82 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         set { lock.withLock { $0.onReconnecting = newValue } }
     }
 
-    public init(keychain: KeychainStore) {
+    public var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
+        get { lock.withLock { $0.optionsProvider } }
+        set { lock.withLock { $0.optionsProvider = newValue } }
+    }
+
+    public init(keychain: KeychainStore, session: URLSession? = nil) {
         self.keychain = keychain
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        self.session = URLSession(configuration: config)
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.waitsForConnectivity = false
+            config.urlCache = nil
+            config.httpCookieStorage = nil
+            self.session = URLSession(configuration: config)
+            self.ownsSession = true
+        }
     }
 
     deinit {
-        disconnect()
+        shutdownWithoutCallbacks()
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
+    }
+
+    public func updateOptions(_ options: LiveSessionStartOptions) {
+        lock.withLock { state in
+            if !state.isExplicitlyClosed {
+                state.lastOptions = options
+            }
+        }
     }
 
     public func connect(options: LiveSessionStartOptions) {
-        let gen: UInt64 = lock.withLock { state in
+        let (gen, oldTask, oldRecv, oldPing, oldSleep) = lock.withLock {
+            state -> (UInt64, URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = false
+            state.didEmitFatalError = false
             state.lastOptions = options
             state.reconnectAttempt = 0
-            state.receiveLoopTask?.cancel()
-            state.pingLoopTask?.cancel()
-            state.reconnectSleepTask?.cancel()
-            state.reconnectSleepTask = nil
-            state.task?.cancel(with: .normalClosure, reason: nil)
+            state.awaitingPongSinceUptime = nil
+            state.lastPingSentUptime = 0
+            state.inFlightAudioSends = 0
+            let t = state.task
+            let r = state.receiveLoopTask
+            let p = state.pingLoopTask
+            let s = state.reconnectSleepTask
             state.task = nil
-            return state.activeGeneration
+            state.receiveLoopTask = nil
+            state.pingLoopTask = nil
+            state.reconnectSleepTask = nil
+            return (state.activeGeneration, t, r, p, s)
         }
+        oldSleep?.cancel()
+        oldRecv?.cancel()
+        oldPing?.cancel()
+        oldTask?.cancel(with: .normalClosure, reason: nil)
         openSocket(options: options, generation: gen)
     }
 
     public func disconnect() {
-        let (task, recv, ping, sleepTask) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+        shutdownWithoutCallbacks()
+    }
+
+    private func shutdownWithoutCallbacks() {
+        let (task, recv, ping, sleepTask) = lock.withLock {
+            state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = true
             state.lastOptions = nil
+            state.awaitingPongSinceUptime = nil
+            state.lastPingSentUptime = 0
+            state.inFlightAudioSends = 0
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
@@ -172,10 +241,12 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         let retryInfo: (LiveSessionStartOptions, UInt64, Task<Void, Never>?)? = lock.withLock { state in
             guard !state.isExplicitlyClosed,
                   state.task == nil,
-                  let opts = state.lastOptions,
-                  opts.turnMode == "auto" else {
+                  let fallback = state.lastOptions,
+                  fallback.turnMode == "auto" else {
                 return nil
             }
+            let opts = state.optionsProvider?() ?? fallback
+            state.lastOptions = opts
             let sleepTask = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
@@ -187,13 +258,78 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         openSocket(options: opts, generation: gen)
     }
 
+    /// Tears down a potentially half-open socket (e.g. Wi-Fi <-> Cellular interface switch) and reconnects immediately.
+    public func forceReconnect() {
+        let info: (
+            LiveSessionStartOptions,
+            UInt64,
+            URLSessionWebSocketTask?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            (@Sendable (Int) -> Void)?
+        )? = lock.withLock { state in
+            guard !state.isExplicitlyClosed,
+                  let fallback = state.lastOptions,
+                  fallback.turnMode == "auto" else {
+                return nil
+            }
+            let opts = state.optionsProvider?() ?? fallback
+            state.lastOptions = opts
+            let oldTask = state.task
+            let oldRecv = state.receiveLoopTask
+            let oldPing = state.pingLoopTask
+            let oldSleep = state.reconnectSleepTask
+            state.task = nil
+            state.receiveLoopTask = nil
+            state.pingLoopTask = nil
+            state.reconnectSleepTask = nil
+            state.awaitingPongSinceUptime = nil
+            state.inFlightAudioSends = 0
+            state.reconnectAttempt = 1
+            state.activeGeneration &+= 1
+            return (opts, state.activeGeneration, oldTask, oldRecv, oldPing, oldSleep, state.onReconnecting)
+        }
+        guard let (opts, gen, oldTask, oldRecv, oldPing, oldSleep, onReconnecting) = info else { return }
+        oldSleep?.cancel()
+        oldRecv?.cancel()
+        oldPing?.cancel()
+        oldTask?.cancel(with: .goingAway, reason: nil)
+        onReconnecting?(1)
+        openSocket(options: opts, generation: gen)
+    }
+
     public func send(_ frame: ClientLiveFrame) {
         guard let text = try? frame.encodeJSON() else { return }
-        let task = lock.withLock { $0.task }
-        guard let task else { return }
+        let isAudio: Bool
+        if case .audio = frame {
+            isAudio = true
+        } else {
+            isAudio = false
+        }
+
+        let target: (URLSessionWebSocketTask, UInt64)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed, let task = state.task else { return nil }
+            if isAudio {
+                guard state.inFlightAudioSends < Self.maxInFlightAudioSends else {
+                    return nil
+                }
+                state.inFlightAudioSends += 1
+            }
+            return (task, state.activeGeneration)
+        }
+        guard let (task, gen) = target else { return }
         task.send(.string(text)) { [weak self] err in
+            guard let self else { return }
+            if isAudio {
+                self.lock.withLock { state in
+                    if state.activeGeneration == gen {
+                        state.inFlightAudioSends = max(0, state.inFlightAudioSends - 1)
+                    }
+                }
+            }
             if let err {
-                self?.logger.debug("WS send error: \(err.localizedDescription)")
+                self.handleSendError(err, task: task, generation: gen)
             }
         }
     }
@@ -202,10 +338,6 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         baseURLString: String,
         options: LiveSessionStartOptions
     ) -> URL? {
-        let cleanBase = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var components = URLComponents(string: cleanBase) else { return nil }
-        components.scheme = (components.scheme == "http") ? "ws" : "wss"
-        components.path = "/ws/live-translate"
         var items: [URLQueryItem] = [
             URLQueryItem(name: "direction", value: options.direction.rawValue),
             URLQueryItem(name: "partnerLang", value: options.partnerLang.rawValue),
@@ -232,15 +364,29 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         if options.textOnly {
             items.append(URLQueryItem(name: "textOnly", value: "1"))
         }
-        components.queryItems = items
-        return components.url
+        return KhuuURLBuilder.buildWebSocketURL(
+            baseURLString: baseURLString,
+            path: "/ws/live-translate",
+            queryItems: items
+        )
+    }
+
+    /// Computes jittered exponential backoff delay in seconds for reconnect attempt `attempt` (1-based).
+    public static func reconnectBackoffSeconds(attempt: Int, jitterFactor: Double? = nil) -> Double {
+        let base = min(12.0, pow(1.6, Double(max(1, attempt))))
+        let jitter = jitterFactor ?? Double.random(in: 0.8...1.2)
+        return base * max(0.5, min(1.5, jitter))
     }
 
     private func openSocket(options: LiveSessionStartOptions, generation: UInt64) {
         let baseURL = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = (baseURL?.isEmpty == false) ? baseURL! : LocalPersistence.defaultServerURL
         guard let url = Self.buildWebSocketURL(baseURLString: effectiveBase, options: options) else {
-            let cb = lock.withLock { $0.onDisconnected }
+            let cb = lock.withLock { state -> (@Sendable (String?) -> Void)? in
+                guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
+                state.isExplicitlyClosed = true
+                return state.onDisconnected
+            }
             cb?("Invalid server URL.")
             return
         }
@@ -251,31 +397,51 @@ public final class LiveWebSocketClient: @unchecked Sendable {
            !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let walkieToken = options.walkieMemberToken, !walkieToken.isEmpty {
+        if let walkieToken = options.walkieMemberToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !walkieToken.isEmpty {
             request.setValue(walkieToken, forHTTPHeaderField: "X-Walkie-Token")
         }
 
         let wsTask = session.webSocketTask(with: request)
         wsTask.maximumMessageSize = 1024 * 1024
-        lock.withLock { state in
-            guard state.activeGeneration == generation else { return }
+
+        let (isCurrent, displacedTask) = lock.withLock { state -> (Bool, URLSessionWebSocketTask?) in
+            guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                return (false, nil)
+            }
+            let prev = state.task
             state.task = wsTask
+            state.awaitingPongSinceUptime = nil
+            state.lastPingSentUptime = 0
+            state.inFlightAudioSends = 0
+            return (true, prev)
         }
+        displacedTask?.cancel(with: .goingAway, reason: nil)
+        guard isCurrent else {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            return
+        }
+
         wsTask.resume()
 
-        // Immediately send sessionInit payload over the newly opened WebSocket
-        send(
-            .sessionInit(
-                enSpeakerName: options.enSpeakerName,
-                thSpeakerName: options.thSpeakerName,
-                speakerMemory: options.speakerMemory,
-                recentContext: options.recentContext,
-                scenePreset: options.scenePreset,
-                sessionGlossary: options.sessionGlossary,
-                pausePacing: options.pausePacing,
-                devConfig: options.devConfig
-            )
+        // Immediately send sessionInit directly on THIS wsTask (never via self.send) to avoid cross-generation injection.
+        let initFrame = ClientLiveFrame.sessionInit(
+            enSpeakerName: options.enSpeakerName,
+            thSpeakerName: options.thSpeakerName,
+            speakerMemory: options.speakerMemory,
+            recentContext: options.recentContext,
+            scenePreset: options.scenePreset,
+            sessionGlossary: options.sessionGlossary,
+            pausePacing: options.pausePacing,
+            devConfig: options.devConfig
         )
+        if let initText = try? initFrame.encodeJSON() {
+            wsTask.send(.string(initText)) { [weak self] err in
+                if let err {
+                    self?.handleSendError(err, task: wsTask, generation: generation)
+                }
+            }
+        }
 
         let receiveTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
@@ -283,16 +449,30 @@ public final class LiveWebSocketClient: @unchecked Sendable {
         }
         let pingTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runPingLoop(generation: generation)
+            await self.runPingLoop(task: wsTask, generation: generation)
         }
-        lock.withLock { state in
-            guard state.activeGeneration == generation else {
-                receiveTask.cancel()
-                pingTask.cancel()
-                return
+        let attached = lock.withLock { state -> Bool in
+            guard state.activeGeneration == generation, !state.isExplicitlyClosed, state.task === wsTask else {
+                return false
             }
             state.receiveLoopTask = receiveTask
             state.pingLoopTask = pingTask
+            return true
+        }
+        if !attached {
+            receiveTask.cancel()
+            pingTask.cancel()
+            wsTask.cancel(with: .normalClosure, reason: nil)
+        }
+    }
+
+    private func handleSendError(_ error: Error, task: URLSessionWebSocketTask, generation: UInt64) {
+        logger.debug("WS send error: \(error.localizedDescription, privacy: .public)")
+        let shouldAbortTask = lock.withLock { state in
+            state.activeGeneration == generation && !state.isExplicitlyClosed && state.task === task
+        }
+        if shouldAbortTask {
+            task.cancel(with: .goingAway, reason: nil)
         }
     }
 
@@ -310,8 +490,13 @@ public final class LiveWebSocketClient: @unchecked Sendable {
                     continue
                 }
                 guard let frame = try? ServerLiveFrame.decode(from: data) else { continue }
+
                 if case .pong = frame {
                     let (rtt, cb) = lock.withLock { state -> (Double?, (@Sendable (Double) -> Void)?) in
+                        guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                            return (nil, nil)
+                        }
+                        state.awaitingPongSinceUptime = nil
                         guard state.lastPingSentUptime > 0 else { return (nil, nil) }
                         let ms = (ProcessInfo.processInfo.systemUptime - state.lastPingSentUptime) * 1000.0
                         state.lastPingSentUptime = 0
@@ -322,87 +507,222 @@ public final class LiveWebSocketClient: @unchecked Sendable {
                     }
                     continue
                 }
-                if case .ready = frame {
-                    lock.withLock { state in
-                        if state.activeGeneration == generation {
-                            state.reconnectAttempt = 0
-                        }
+
+                let callback: (@Sendable (ServerLiveFrame) -> Void)? = lock.withLock { state in
+                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
+                    if case .ready = frame {
+                        state.reconnectAttempt = 0
                     }
+                    if case .error(_, let fatal) = frame, fatal {
+                        state.isExplicitlyClosed = true
+                        state.didEmitFatalError = true
+                    }
+                    return state.onFrame
                 }
-                let callback = lock.withLock { $0.onFrame }
                 callback?(frame)
-                if case .error(_, let fatal) = frame, fatal {
-                    lock.withLock { state in
-                        if state.activeGeneration == generation {
-                            state.isExplicitlyClosed = true
-                        }
-                    }
-                }
             } catch {
-                await handleSocketFailure(error: error, generation: generation)
+                await handleSocketFailure(task: task, error: error, generation: generation)
                 return
             }
         }
     }
 
-    private func runPingLoop(generation: UInt64) async {
+    private func runPingLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
+        let remainingAfterWatchdog = max(1.0, Self.pingIntervalSeconds - Self.pongTimeoutSeconds)
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(25))
+            try? await Task.sleep(for: .seconds(remainingAfterWatchdog))
             if Task.isCancelled { return }
-            let stillActive = lock.withLock { state -> Bool in
-                guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return false }
-                state.lastPingSentUptime = ProcessInfo.processInfo.systemUptime
-                return state.task != nil
+
+            let sentAt = ProcessInfo.processInfo.systemUptime
+            let activeTask: URLSessionWebSocketTask? = lock.withLock { state in
+                guard state.activeGeneration == generation, !state.isExplicitlyClosed, state.task === task else {
+                    return nil
+                }
+                state.lastPingSentUptime = sentAt
+                state.awaitingPongSinceUptime = sentAt
+                return task
             }
-            guard stillActive else { return }
-            send(.ping)
+            guard let activeTask else { return }
+
+            if let pingText = try? ClientLiveFrame.ping.encodeJSON() {
+                activeTask.send(.string(pingText)) { [weak self] err in
+                    if let err {
+                        self?.handleSendError(err, task: activeTask, generation: generation)
+                    }
+                }
+            }
+
+            // 10s pong watchdog: if no pong arrives within 10s, tear down the dead half-open socket.
+            try? await Task.sleep(for: .seconds(Self.pongTimeoutSeconds))
+            if Task.isCancelled { return }
+
+            let timedOut = lock.withLock { state -> Bool in
+                guard state.activeGeneration == generation,
+                      !state.isExplicitlyClosed,
+                      state.task === task,
+                      let waitingSince = state.awaitingPongSinceUptime else {
+                    return false
+                }
+                return waitingSince == sentAt
+            }
+            if timedOut {
+                logger.warning("Live WS pong watchdog timed out after \(Self.pongTimeoutSeconds)s; forcing reconnect")
+                task.cancel(with: .goingAway, reason: nil)
+                return
+            }
         }
     }
 
-    private func handleSocketFailure(error: Error, generation: UInt64) async {
-        let decision = lock.withLock { state -> (shouldReconnect: Bool, attempt: Int, options: LiveSessionStartOptions?, onReconnecting: (@Sendable (Int) -> Void)?, onDisconnected: (@Sendable (String?) -> Void)?) in
+    private static func isNonRetryableFailure(task: URLSessionWebSocketTask) -> String? {
+        if let http = task.response as? HTTPURLResponse {
+            switch http.statusCode {
+            case 401:
+                return "Server access token rejected (401). Update your API token in Settings."
+            case 403:
+                return "Live translation access forbidden (403)."
+            case 404:
+                return "Live translation endpoint not found (404). Check Server URL."
+            default:
+                break
+            }
+        }
+        switch task.closeCode {
+        case .policyViolation:
+            return "Live session closed due to policy violation."
+        case .protocolError, .unsupportedData:
+            return "Live session protocol error."
+        default:
+            return nil
+        }
+    }
+
+    private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error, generation: UInt64) async {
+        let nonRetryableMessage = Self.isNonRetryableFailure(task: task)
+
+        struct FailureDecision {
+            let shouldReconnect: Bool
+            let attempt: Int
+            let options: LiveSessionStartOptions?
+            let oldTask: URLSessionWebSocketTask?
+            let onReconnecting: (@Sendable (Int) -> Void)?
+            let onDisconnected: (@Sendable (String?) -> Void)?
+            let disconnectMessage: String?
+        }
+
+        let decision = lock.withLock { state -> FailureDecision in
             guard state.activeGeneration == generation else {
-                return (false, 0, nil, nil, nil)
+                return FailureDecision(
+                    shouldReconnect: false,
+                    attempt: 0,
+                    options: nil,
+                    oldTask: nil,
+                    onReconnecting: nil,
+                    onDisconnected: nil,
+                    disconnectMessage: nil
+                )
             }
             state.pingLoopTask?.cancel()
             state.pingLoopTask = nil
+            state.awaitingPongSinceUptime = nil
+            state.inFlightAudioSends = 0
+            let prevTask = state.task
             state.task = nil
 
-            guard !state.isExplicitlyClosed,
-                  let opts = state.lastOptions,
-                  opts.turnMode == "auto",
-                  state.reconnectAttempt < 5 else {
-                return (false, state.reconnectAttempt, nil, nil, state.onDisconnected)
+            // Do not overwrite fatal server errors or fire callbacks after explicit close.
+            if state.isExplicitlyClosed || state.didEmitFatalError {
+                return FailureDecision(
+                    shouldReconnect: false,
+                    attempt: state.reconnectAttempt,
+                    options: nil,
+                    oldTask: prevTask,
+                    onReconnecting: nil,
+                    onDisconnected: nil,
+                    disconnectMessage: nil
+                )
             }
+
+            if let nonRetryableMessage {
+                state.isExplicitlyClosed = true
+                return FailureDecision(
+                    shouldReconnect: false,
+                    attempt: state.reconnectAttempt,
+                    options: nil,
+                    oldTask: prevTask,
+                    onReconnecting: nil,
+                    onDisconnected: state.onDisconnected,
+                    disconnectMessage: nonRetryableMessage
+                )
+            }
+
+            guard let fallbackOpts = state.lastOptions,
+                  fallbackOpts.turnMode == "auto",
+                  state.reconnectAttempt < Self.maxReconnectAttempts else {
+                return FailureDecision(
+                    shouldReconnect: false,
+                    attempt: state.reconnectAttempt,
+                    options: nil,
+                    oldTask: prevTask,
+                    onReconnecting: nil,
+                    onDisconnected: state.onDisconnected,
+                    disconnectMessage: error.localizedDescription
+                )
+            }
+
             state.reconnectAttempt += 1
-            return (true, state.reconnectAttempt, opts, state.onReconnecting, state.onDisconnected)
+            let nextOpts = state.optionsProvider?() ?? fallbackOpts
+            state.lastOptions = nextOpts
+            return FailureDecision(
+                shouldReconnect: true,
+                attempt: state.reconnectAttempt,
+                options: nextOpts,
+                oldTask: prevTask,
+                onReconnecting: state.onReconnecting,
+                onDisconnected: nil,
+                disconnectMessage: nil
+            )
         }
 
-        guard decision.shouldReconnect, let opts = decision.options else {
-            decision.onDisconnected?(error.localizedDescription)
+        decision.oldTask?.cancel(with: .goingAway, reason: nil)
+
+        guard decision.shouldReconnect else {
+            if let cb = decision.onDisconnected {
+                cb(decision.disconnectMessage)
+            }
             return
         }
 
         decision.onReconnecting?(decision.attempt)
-        let backoffSeconds = min(12.0, pow(1.6, Double(decision.attempt)))
+        let backoffSeconds = Self.reconnectBackoffSeconds(attempt: decision.attempt)
         let sleepTask = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(backoffSeconds))
         }
-        lock.withLock { state in
-            if state.activeGeneration == generation {
-                state.reconnectSleepTask = sleepTask
+        let storedSleep = lock.withLock { state -> Bool in
+            guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                return false
             }
+            state.reconnectSleepTask = sleepTask
+            return true
         }
+        if !storedSleep {
+            sleepTask.cancel()
+            return
+        }
+
         await sleepTask.value
 
-        let stillValid = lock.withLock { state -> Bool in
+        let latestOptions: LiveSessionStartOptions? = lock.withLock { state in
             if state.activeGeneration == generation {
                 state.reconnectSleepTask = nil
             }
-            return state.activeGeneration == generation && !state.isExplicitlyClosed
+            guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
+            let resolved = state.optionsProvider?() ?? state.lastOptions ?? decision.options
+            if let resolved {
+                state.lastOptions = resolved
+            }
+            return resolved
         }
-        if stillValid {
-            openSocket(options: opts, generation: generation)
+        if let latestOptions {
+            openSocket(options: latestOptions, generation: generation)
         }
     }
 }

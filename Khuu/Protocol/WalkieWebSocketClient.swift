@@ -8,8 +8,35 @@ public enum WalkieWSConnectionState: String, Sendable, Equatable {
     case reconnecting
 }
 
+/// Protocol seam allowing deterministic unit testing of `WalkieViewModel` without live sockets.
+public protocol WalkieWebSocketProviding: AnyObject, Sendable {
+    var onEvent: (@Sendable (WalkieServerEvent) -> Void)? { get set }
+    var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)? { get set }
+
+    func connect(roomCode: String, memberToken: String)
+    func disconnect()
+    func reconnectNowIfNeeded(roomCode: String?, memberToken: String?)
+    func forceReconnect()
+    func sendPresence(_ status: WalkieMemberStatus)
+    func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int) async
+}
+
+public extension WalkieWebSocketProviding {
+    func reconnectNowIfNeeded(roomCode: String? = nil, memberToken: String? = nil) {
+        reconnectNowIfNeeded(roomCode: roomCode, memberToken: memberToken)
+    }
+
+    func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int = 350) async {
+        await sendPresenceAndWait(status, timeoutMs: timeoutMs)
+    }
+}
+
 /// Native `URLSessionWebSocketTask` client for self-hosted `/ws/walkie` real-time rooms.
-public final class WalkieWebSocketClient: @unchecked Sendable {
+public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked Sendable {
+    private static let maxReconnectAttempts = 8
+    private static let pingIntervalSeconds: Double = 25.0
+    private static let pongTimeoutSeconds: Double = 10.0
+
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
         var receiveTask: Task<Void, Never>?
@@ -20,13 +47,16 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         var memberToken: String?
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
+        var awaitingPongSinceUptime: TimeInterval? = nil
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
     }
 
     private let keychain: KeychainStore
     private let session: URLSession
+    private let ownsSession: Bool
     private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let logger = Logger(subsystem: "ee.personal.khuu", category: "WalkieWebSocketClient")
 
     public var onEvent: (@Sendable (WalkieServerEvent) -> Void)? {
         get { lock.withLock { $0.onEvent } }
@@ -38,42 +68,103 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         set { lock.withLock { $0.onStateChange = newValue } }
     }
 
-    public init(keychain: KeychainStore) {
+    public init(keychain: KeychainStore, session: URLSession? = nil) {
         self.keychain = keychain
-        let cfg = URLSessionConfiguration.default
-        cfg.waitsForConnectivity = true
-        self.session = URLSession(configuration: cfg)
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.waitsForConnectivity = false
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = nil
+            self.session = URLSession(configuration: cfg)
+            self.ownsSession = true
+        }
     }
 
     deinit {
-        disconnect()
+        shutdownWithoutCallbacks()
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
+    }
+
+    public static func buildWebSocketURL(baseURLString: String, roomCode: String) -> URL? {
+        let cleanCode = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanCode.isEmpty else { return nil }
+        return KhuuURLBuilder.buildWebSocketURL(
+            baseURLString: baseURLString,
+            path: "/ws/walkie",
+            queryItems: [URLQueryItem(name: "room", value: cleanCode)]
+        )
+    }
+
+    public static func reconnectBackoffSeconds(attempt: Int, jitterFactor: Double? = nil) -> Double {
+        let base = min(15.0, pow(1.6, Double(max(1, attempt))))
+        let jitter = jitterFactor ?? Double.random(in: 0.8...1.2)
+        return base * max(0.5, min(1.5, jitter))
     }
 
     public func connect(roomCode: String, memberToken: String) {
-        let gen: UInt64 = lock.withLock { state in
+        let cleanCode = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleanToken = memberToken.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let (gen, oldTask, oldRecv, oldPing, oldSleep, stateCb) = lock.withLock {
+            state -> (
+                UInt64,
+                URLSessionWebSocketTask?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                (@Sendable (WalkieWSConnectionState) -> Void)?
+            ) in
             state.generation &+= 1
             state.isClosed = false
-            state.roomCode = roomCode.uppercased()
-            state.memberToken = memberToken
+            state.roomCode = cleanCode
+            state.memberToken = cleanToken
             state.reconnectAttempt = 0
-            state.receiveTask?.cancel()
-            state.pingTask?.cancel()
-            state.reconnectSleepTask?.cancel()
-            state.reconnectSleepTask = nil
-            state.task?.cancel(with: .normalClosure, reason: nil)
+            state.awaitingPongSinceUptime = nil
+            let t = state.task
+            let r = state.receiveTask
+            let p = state.pingTask
+            let s = state.reconnectSleepTask
             state.task = nil
-            return state.generation
+            state.receiveTask = nil
+            state.pingTask = nil
+            state.reconnectSleepTask = nil
+            return (state.generation, t, r, p, s, state.onStateChange)
         }
-        openSocket(roomCode: roomCode.uppercased(), memberToken: memberToken, generation: gen)
-        lock.withLock { $0.onStateChange }?(.connecting)
+        oldSleep?.cancel()
+        oldRecv?.cancel()
+        oldPing?.cancel()
+        oldTask?.cancel(with: .normalClosure, reason: nil)
+
+        // Emit .connecting BEFORE opening socket so a fast snapshot can never be overwritten.
+        stateCb?(.connecting)
+        openSocket(roomCode: cleanCode, memberToken: cleanToken, generation: gen)
     }
 
     public func disconnect() {
-        let (task, recv, ping, sleepTask, cb) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?) in
+        let cb = shutdownWithoutCallbacks()
+        cb?(.disconnected)
+    }
+
+    @discardableResult
+    private func shutdownWithoutCallbacks() -> (@Sendable (WalkieWSConnectionState) -> Void)? {
+        let (task, recv, ping, sleepTask, cb) = lock.withLock {
+            state -> (
+                URLSessionWebSocketTask?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                (@Sendable (WalkieWSConnectionState) -> Void)?
+            ) in
             state.generation &+= 1
             state.isClosed = true
             state.roomCode = nil
             state.memberToken = nil
+            state.awaitingPongSinceUptime = nil
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
@@ -89,25 +180,71 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         recv?.cancel()
         ping?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
-        cb?(.disconnected)
+        return cb
     }
 
     public func reconnectNowIfNeeded(roomCode: String? = nil, memberToken: String? = nil) {
-        let info: (String, String, UInt64, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?)? = lock.withLock { state in
+        let info: (
+            String,
+            String,
+            UInt64,
+            Task<Void, Never>?,
+            (@Sendable (WalkieWSConnectionState) -> Void)?
+        )? = lock.withLock { state in
             guard !state.isClosed, state.task == nil else { return nil }
-            let code = roomCode?.uppercased() ?? state.roomCode
-            let token = memberToken ?? state.memberToken
-            guard let code, let token else { return nil }
+            let code = (roomCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) ?? state.roomCode
+            let token = (memberToken?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? state.memberToken
+            guard let code, !code.isEmpty, let token, !token.isEmpty else { return nil }
+            state.roomCode = code
+            state.memberToken = token
             let sleep = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
+            state.awaitingPongSinceUptime = nil
             state.generation &+= 1
             return (code, token, state.generation, sleep, state.onStateChange)
         }
         guard let (code, token, gen, sleep, cb) = info else { return }
         sleep?.cancel()
-        openSocket(roomCode: code, memberToken: token, generation: gen)
         cb?(.reconnecting)
+        openSocket(roomCode: code, memberToken: token, generation: gen)
+    }
+
+    /// Tears down a potentially half-open Walkie socket (e.g. Wi-Fi <-> 5G switch) and reconnects immediately.
+    public func forceReconnect() {
+        let info: (
+            String,
+            String,
+            UInt64,
+            URLSessionWebSocketTask?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            (@Sendable (WalkieWSConnectionState) -> Void)?
+        )? = lock.withLock { state in
+            guard !state.isClosed,
+                  let code = state.roomCode, !code.isEmpty,
+                  let token = state.memberToken, !token.isEmpty else { return nil }
+            let oldTask = state.task
+            let oldRecv = state.receiveTask
+            let oldPing = state.pingTask
+            let oldSleep = state.reconnectSleepTask
+            state.task = nil
+            state.receiveTask = nil
+            state.pingTask = nil
+            state.reconnectSleepTask = nil
+            state.awaitingPongSinceUptime = nil
+            state.reconnectAttempt = 0
+            state.generation &+= 1
+            return (code, token, state.generation, oldTask, oldRecv, oldPing, oldSleep, state.onStateChange)
+        }
+        guard let (code, token, gen, oldTask, oldRecv, oldPing, oldSleep, cb) = info else { return }
+        oldSleep?.cancel()
+        oldRecv?.cancel()
+        oldPing?.cancel()
+        oldTask?.cancel(with: .goingAway, reason: nil)
+        cb?(.reconnecting)
+        openSocket(roomCode: code, memberToken: token, generation: gen)
     }
 
     public func sendPresence(_ status: WalkieMemberStatus) {
@@ -117,27 +254,97 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         }
         guard let data = try? JSONEncoder().encode(Payload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
-        let task = lock.withLock { $0.task }
-        task?.send(.string(text)) { _ in }
+        let target: (URLSessionWebSocketTask, UInt64)? = lock.withLock { state in
+            guard !state.isClosed, let task = state.task else { return nil }
+            return (task, state.generation)
+        }
+        guard let (task, gen) = target else { return }
+        task.send(.string(text)) { [weak self] err in
+            if let err {
+                self?.handleSendError(err, task: task, generation: gen)
+            }
+        }
+    }
+
+    /// Sends a presence update and awaits completion up to `timeoutMs` (useful for graceful `.offline` flush).
+    public func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int = 350) async {
+        struct Payload: Encodable {
+            let type = "presence"
+            let status: WalkieMemberStatus
+        }
+        guard let data = try? JSONEncoder().encode(Payload(status: status)),
+              let text = String(data: data, encoding: .utf8) else { return }
+        let task: URLSessionWebSocketTask? = lock.withLock { state in
+            guard !state.isClosed else { return nil }
+            return state.task
+        }
+        guard let task else { return }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable () -> Void = {
+                let shouldResume = resumed.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .milliseconds(max(50, timeoutMs)))
+                finish()
+            }
+            task.send(.string(text)) { _ in
+                timeoutTask.cancel()
+                finish()
+            }
+        }
     }
 
     private func openSocket(roomCode: String, memberToken: String, generation: UInt64) {
         let rawBase = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = (rawBase?.isEmpty == false) ? rawBase! : LocalPersistence.defaultServerURL
-        guard var comps = URLComponents(string: base) else { return }
-        comps.scheme = (comps.scheme == "http") ? "ws" : "wss"
-        comps.path = "/ws/walkie"
-        comps.queryItems = [URLQueryItem(name: "room", value: roomCode)]
-        guard let url = comps.url else { return }
+        guard let url = Self.buildWebSocketURL(baseURLString: base, roomCode: roomCode) else {
+            let (stateCb, eventCb) = lock.withLock {
+                state -> ((@Sendable (WalkieWSConnectionState) -> Void)?, (@Sendable (WalkieServerEvent) -> Void)?) in
+                guard state.generation == generation, !state.isClosed else { return (nil, nil) }
+                state.isClosed = true
+                return (state.onStateChange, state.onEvent)
+            }
+            stateCb?(.disconnected)
+            eventCb?(.error("Invalid server URL."))
+            return
+        }
 
         var req = URLRequest(url: url)
-        req.setValue(memberToken, forHTTPHeaderField: "X-Walkie-Token")
+        req.timeoutInterval = 15
+        if let apiToken = keychain.readString(for: .backendAPIToken)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !apiToken.isEmpty {
+            req.setValue("Bearer \(apiToken)", forHTTPHeaderField: "Authorization")
+        }
+        let trimmedMemberToken = memberToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMemberToken.isEmpty {
+            req.setValue(trimmedMemberToken, forHTTPHeaderField: "X-Walkie-Token")
+        }
 
         let wsTask = session.webSocketTask(with: req)
-        lock.withLock { state in
-            guard state.generation == generation else { return }
+        let (isCurrent, displacedTask) = lock.withLock { state -> (Bool, URLSessionWebSocketTask?) in
+            guard state.generation == generation, !state.isClosed else {
+                return (false, nil)
+            }
+            let prev = state.task
             state.task = wsTask
+            state.awaitingPongSinceUptime = nil
+            return (true, prev)
         }
+        displacedTask?.cancel(with: .goingAway, reason: nil)
+        guard isCurrent else {
+            wsTask.cancel(with: .normalClosure, reason: nil)
+            return
+        }
+
         wsTask.resume()
 
         let recv = Task<Void, Never> { [weak self] in
@@ -146,16 +353,30 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         }
         let ping = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runPingLoop(generation: generation)
+            await self.runPingLoop(task: wsTask, generation: generation)
         }
-        lock.withLock { state in
-            guard state.generation == generation else {
-                recv.cancel()
-                ping.cancel()
-                return
+        let attached = lock.withLock { state -> Bool in
+            guard state.generation == generation, !state.isClosed, state.task === wsTask else {
+                return false
             }
             state.receiveTask = recv
             state.pingTask = ping
+            return true
+        }
+        if !attached {
+            recv.cancel()
+            ping.cancel()
+            wsTask.cancel(with: .normalClosure, reason: nil)
+        }
+    }
+
+    private func handleSendError(_ error: Error, task: URLSessionWebSocketTask, generation: UInt64) {
+        logger.debug("Walkie WS send error: \(error.localizedDescription, privacy: .public)")
+        let shouldAbort = lock.withLock { state in
+            state.generation == generation && !state.isClosed && state.task === task
+        }
+        if shouldAbort {
+            task.cancel(with: .goingAway, reason: nil)
         }
     }
 
@@ -170,59 +391,200 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
                 @unknown default: continue
                 }
                 guard let event = try? WalkieServerEvent.decode(from: data) else { continue }
-                if case .snapshot = event {
-                    let stateCb = lock.withLock { state -> (@Sendable (WalkieWSConnectionState) -> Void)? in
-                        if state.generation == generation {
-                            state.reconnectAttempt = 0
-                            return state.onStateChange
-                        }
-                        return nil
+
+                if case .pong = event {
+                    let eventCb: (@Sendable (WalkieServerEvent) -> Void)? = lock.withLock { state in
+                        guard state.generation == generation, !state.isClosed else { return nil }
+                        state.awaitingPongSinceUptime = nil
+                        return state.onEvent
                     }
-                    stateCb?(.connected)
+                    eventCb?(event)
+                    continue
                 }
-                let cb = lock.withLock { $0.onEvent }
-                cb?(event)
+
+                let (stateCb, eventCb) = lock.withLock {
+                    state -> ((@Sendable (WalkieWSConnectionState) -> Void)?, (@Sendable (WalkieServerEvent) -> Void)?) in
+                    guard state.generation == generation, !state.isClosed else { return (nil, nil) }
+                    var connectedCb: (@Sendable (WalkieWSConnectionState) -> Void)? = nil
+                    if case .snapshot = event {
+                        state.reconnectAttempt = 0
+                        connectedCb = state.onStateChange
+                    }
+                    return (connectedCb, state.onEvent)
+                }
+                stateCb?(.connected)
+                eventCb?(event)
             } catch {
-                await scheduleReconnect(generation: generation)
+                await scheduleReconnect(task: task, generation: generation)
                 return
             }
         }
     }
 
-    private func runPingLoop(generation: UInt64) async {
+    private func runPingLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
+        let remainingAfterWatchdog = max(1.0, Self.pingIntervalSeconds - Self.pongTimeoutSeconds)
         while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(25))
+            try? await Task.sleep(for: .seconds(remainingAfterWatchdog))
             if Task.isCancelled { return }
-            let task = lock.withLock { state -> URLSessionWebSocketTask? in
-                guard state.generation == generation, !state.isClosed else { return nil }
-                return state.task
+
+            let sentAt = ProcessInfo.processInfo.systemUptime
+            let activeTask: URLSessionWebSocketTask? = lock.withLock { state in
+                guard state.generation == generation, !state.isClosed, state.task === task else { return nil }
+                state.awaitingPongSinceUptime = sentAt
+                return task
             }
-            task?.send(.string("{\"type\":\"ping\"}")) { _ in }
+            guard let activeTask else { return }
+
+            activeTask.send(.string(#"{"type":"ping"}"#)) { [weak self] err in
+                if let err {
+                    self?.handleSendError(err, task: activeTask, generation: generation)
+                }
+            }
+
+            try? await Task.sleep(for: .seconds(Self.pongTimeoutSeconds))
+            if Task.isCancelled { return }
+
+            let timedOut = lock.withLock { state -> Bool in
+                guard state.generation == generation,
+                      !state.isClosed,
+                      state.task === task,
+                      let waitingSince = state.awaitingPongSinceUptime else {
+                    return false
+                }
+                return waitingSince == sentAt
+            }
+            if timedOut {
+                logger.warning("Walkie WS pong watchdog timed out after \(Self.pongTimeoutSeconds)s; forcing reconnect")
+                task.cancel(with: .goingAway, reason: nil)
+                return
+            }
         }
     }
 
-    private func scheduleReconnect(generation: UInt64) async {
-        let info = lock.withLock { state -> (String, String, Int)? in
-            guard state.generation == generation, !state.isClosed,
-                  let code = state.roomCode, let token = state.memberToken else {
-                return nil
+    private static func nonRetryableReason(for task: URLSessionWebSocketTask) -> String? {
+        if let http = task.response as? HTTPURLResponse {
+            switch http.statusCode {
+            case 401:
+                return "Server access token rejected (401)."
+            case 403:
+                return "Room access denied (403)."
+            case 404:
+                return "Walkie room not found (404)."
+            default:
+                break
+            }
+        }
+        switch task.closeCode {
+        case .policyViolation:
+            return "Walkie session closed by server policy."
+        case .protocolError, .unsupportedData:
+            return "Walkie protocol error."
+        default:
+            return nil
+        }
+    }
+
+    private func scheduleReconnect(task: URLSessionWebSocketTask, generation: UInt64) async {
+        let fatalMessage = Self.nonRetryableReason(for: task)
+
+        struct ReconnectDecision {
+            let shouldRetry: Bool
+            let code: String?
+            let token: String?
+            let attempt: Int
+            let oldTask: URLSessionWebSocketTask?
+            let stateCb: (@Sendable (WalkieWSConnectionState) -> Void)?
+            let eventCb: (@Sendable (WalkieServerEvent) -> Void)?
+            let errorMessage: String?
+        }
+
+        let decision = lock.withLock { state -> ReconnectDecision in
+            guard state.generation == generation, !state.isClosed else {
+                return ReconnectDecision(
+                    shouldRetry: false,
+                    code: nil,
+                    token: nil,
+                    attempt: 0,
+                    oldTask: nil,
+                    stateCb: nil,
+                    eventCb: nil,
+                    errorMessage: nil
+                )
             }
             state.pingTask?.cancel()
             state.pingTask = nil
+            state.awaitingPongSinceUptime = nil
+            let prevTask = state.task
             state.task = nil
-            state.reconnectAttempt = min(state.reconnectAttempt + 1, 8)
-            return (code, token, state.reconnectAttempt)
+
+            if let fatalMessage {
+                state.isClosed = true
+                return ReconnectDecision(
+                    shouldRetry: false,
+                    code: nil,
+                    token: nil,
+                    attempt: state.reconnectAttempt,
+                    oldTask: prevTask,
+                    stateCb: state.onStateChange,
+                    eventCb: state.onEvent,
+                    errorMessage: fatalMessage
+                )
+            }
+
+            guard let code = state.roomCode, !code.isEmpty,
+                  let token = state.memberToken, !token.isEmpty,
+                  state.reconnectAttempt < Self.maxReconnectAttempts else {
+                state.isClosed = true
+                return ReconnectDecision(
+                    shouldRetry: false,
+                    code: nil,
+                    token: nil,
+                    attempt: state.reconnectAttempt,
+                    oldTask: prevTask,
+                    stateCb: state.onStateChange,
+                    eventCb: state.onEvent,
+                    errorMessage: "Unable to reconnect to Walkie room."
+                )
+            }
+
+            state.reconnectAttempt += 1
+            return ReconnectDecision(
+                shouldRetry: true,
+                code: code,
+                token: token,
+                attempt: state.reconnectAttempt,
+                oldTask: prevTask,
+                stateCb: state.onStateChange,
+                eventCb: nil,
+                errorMessage: nil
+            )
         }
-        guard let (code, token, attempt) = info else { return }
-        let delay = min(15.0, pow(1.6, Double(attempt)))
+
+        decision.oldTask?.cancel(with: .goingAway, reason: nil)
+
+        guard decision.shouldRetry, let code = decision.code, let token = decision.token else {
+            decision.stateCb?(.disconnected)
+            if let errorMessage = decision.errorMessage {
+                decision.eventCb?(.error(errorMessage))
+            }
+            return
+        }
+
+        decision.stateCb?(.reconnecting)
+        let delay = Self.reconnectBackoffSeconds(attempt: decision.attempt)
         let sleepTask = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(delay))
         }
-        lock.withLock { state in
-            if state.generation == generation {
-                state.reconnectSleepTask = sleepTask
-            }
+        let stored = lock.withLock { state -> Bool in
+            guard state.generation == generation, !state.isClosed else { return false }
+            state.reconnectSleepTask = sleepTask
+            return true
         }
+        if !stored {
+            sleepTask.cancel()
+            return
+        }
+
         await sleepTask.value
 
         let stillValid = lock.withLock { state -> Bool in

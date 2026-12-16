@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import Speech
 import Translation
+import os
 
 public enum OfflinePackStatus: String, Sendable, Equatable {
     case unknown
@@ -11,11 +12,11 @@ public enum OfflinePackStatus: String, Sendable, Equatable {
     case unsupported
 }
 
-/// Transfers Apple's non-Sendable `TranslationSession` from `.translationTask` cleanly across
-/// Swift 6 isolation boundaries while `.translationTask` awaits completion.
-public struct SendableTranslationSession: @unchecked Sendable {
-    public let session: TranslationSession
-    public init(_ session: TranslationSession) {
+/// Internal transfer box for Apple's non-Sendable `TranslationSession` from `.translationTask`
+/// across Swift 6 isolation boundaries while `.translationTask` awaits completion.
+internal struct SendableTranslationSession: @unchecked Sendable {
+    let session: TranslationSession
+    init(_ session: TranslationSession) {
         self.session = session
     }
 }
@@ -25,18 +26,28 @@ public struct SendableTranslationSession: @unchecked Sendable {
 @MainActor
 @Observable
 public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDelegate {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "OfflineTranslationService")
+
     public private(set) var packStatus: OfflinePackStatus = .unknown
+    public private(set) var speechAssetsInstalled: Bool = false
     public private(set) var isSpeaking: Bool = false
     public var translationConfiguration: TranslationSession.Configuration?
 
+    public var isFullyReadyOffline: Bool {
+        packStatus == .installed && speechAssetsInstalled
+    }
+
     private let synthesizer = AVSpeechSynthesizer()
-    private var pendingTranslationText: String?
-    private var pendingTranslationContinuation: CheckedContinuation<String, Error>?
-    private var pendingDownloadContinuation: CheckedContinuation<Bool, Never>?
+    private weak var activeUtterance: AVSpeechUtterance?
     private var speakCompletion: (@Sendable () -> Void)?
+
+    private var nextSlotId: UInt64 = 0
+    private var pendingTranslation: (id: UInt64, text: String, continuation: CheckedContinuation<String, Error>, timeoutTask: Task<Void, Never>)?
+    private var pendingDownload: (id: UInt64, continuation: CheckedContinuation<Bool, Never>, timeoutTask: Task<Void, Never>)?
 
     public override init() {
         super.init()
+        synthesizer.usesApplicationAudioSession = false
         synthesizer.delegate = self
     }
 
@@ -48,30 +59,118 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         let availability = LanguageAvailability()
         let en = Locale.Language(identifier: "en")
         let th = Locale.Language(identifier: "th")
-        let status = await availability.status(from: en, to: th)
-        switch status {
-        case .installed:
+        let enToTh = await availability.status(from: en, to: th)
+        let thToEn = await availability.status(from: th, to: en)
+
+        if enToTh == .installed && thToEn == .installed {
             packStatus = .installed
-        case .supported:
-            packStatus = .downloadable
-        case .unsupported:
+        } else if enToTh == .unsupported || thToEn == .unsupported {
             packStatus = .unsupported
-        @unknown default:
+        } else if enToTh == .supported || thToEn == .supported || enToTh == .installed || thToEn == .installed {
+            packStatus = .downloadable
+        } else {
             packStatus = .unknown
+        }
+
+        speechAssetsInstalled = await Self.areOfflineSpeechAssetsInstalled()
+    }
+
+    nonisolated private static func buildOfflineTranscriberModules() async -> [SpeechTranscriber] {
+        var modules: [SpeechTranscriber] = []
+        for id in ["en-US", "th-TH"] {
+            if let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) {
+                modules.append(
+                    SpeechTranscriber(
+                        locale: locale,
+                        transcriptionOptions: [],
+                        reportingOptions: [],
+                        attributeOptions: []
+                    )
+                )
+            }
+        }
+        return modules
+    }
+
+    nonisolated private static func areOfflineSpeechAssetsInstalled() async -> Bool {
+        let modules = await buildOfflineTranscriberModules()
+        guard !modules.isEmpty else { return false }
+        do {
+            let req = try await AssetInventory.assetInstallationRequest(supporting: modules)
+            return req == nil
+        } catch {
+            return false
         }
     }
 
-    /// Triggers iOS's native offline EN <-> TH language pack download sheet via `.translationTask`.
+    nonisolated private static func downloadOfflineSpeechAssets() async {
+        let modules = await buildOfflineTranscriberModules()
+        guard !modules.isEmpty else { return }
+        do {
+            if let installReq = try await AssetInventory.assetInstallationRequest(supporting: modules) {
+                try await installReq.downloadAndInstall()
+            }
+        } catch {
+            Self.logger.warning("Offline SpeechTranscriber asset download failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Triggers iOS's native offline EN <-> TH Translation pack download sheet AND pre-downloads
+    /// on-device `SpeechTranscriber` assets for both `en-US` and `th-TH`.
     public func prepareOfflineLanguagePack() async -> Bool {
         await refreshPackStatus()
-        if packStatus == .installed { return true }
         if packStatus == .unsupported { return false }
 
-        return await withCheckedContinuation { continuation in
-            pendingDownloadContinuation = continuation
-            pendingTranslationText = nil
-            triggerTranslationTask(source: .en, target: .th)
+        var translationReady = (packStatus == .installed)
+        if !translationReady {
+            translationReady = await requestTranslationPackDownload()
         }
+
+        // Pre-download both en-US and th-TH SpeechTranscriber assets while online so offline voice works immediately.
+        await Self.downloadOfflineSpeechAssets()
+
+        await refreshPackStatus()
+        return translationReady || packStatus == .installed
+    }
+
+    private func requestTranslationPackDownload() async -> Bool {
+        nextSlotId &+= 1
+        let slotId = nextSlotId
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                // Cleanly resume any superseded download waiter before storing the new one.
+                if let displaced = pendingDownload {
+                    pendingDownload = nil
+                    displaced.timeoutTask.cancel()
+                    displaced.continuation.resume(returning: false)
+                }
+                let timeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(120))
+                    self?.completePendingDownload(slotId: slotId, installed: false)
+                }
+                pendingDownload = (slotId, continuation, timeout)
+                triggerTranslationTask(source: .en, target: .th)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.completePendingDownload(slotId: slotId, installed: false)
+            }
+        }
+    }
+
+    private func completePendingDownload(slotId: UInt64, installed: Bool) {
+        guard let current = pendingDownload, current.id == slotId else { return }
+        pendingDownload = nil
+        current.timeoutTask.cancel()
+        current.continuation.resume(returning: installed)
+    }
+
+    private func completePendingTranslation(slotId: UInt64, result: Result<String, Error>) {
+        guard let current = pendingTranslation, current.id == slotId else { return }
+        pendingTranslation = nil
+        current.timeoutTask.cancel()
+        current.continuation.resume(with: result)
     }
 
     public func translateText(
@@ -91,32 +190,69 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         let src = Locale.Language(identifier: sourceLang.rawValue)
         let dst = Locale.Language(identifier: targetLang.rawValue)
-
-        // Fast path when offline language packs are already installed locally
+        let directStatus = await LanguageAvailability().status(from: src, to: dst)
         await refreshPackStatus()
-        if packStatus == .installed {
+
+        if directStatus == .unsupported || packStatus == .unsupported {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "On-device translation for this language pair is unsupported on this device."]
+            )
+        }
+
+        // Fast path when the requested offline language pair is installed locally
+        if directStatus == .installed {
             let session = TranslationSession(installedSource: src, target: dst)
             let response = try await session.translate(clean)
             return response.targetText
         }
 
-        // Fallback via SwiftUI `.translationTask` host to download/translate interactively
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingTranslationText = clean
-            pendingTranslationContinuation = continuation
-            triggerTranslationTask(source: sourceLang, target: targetLang)
+        // Fallback via SwiftUI `.translationTask` host with bounded timeout & cancellation safety
+        nextSlotId &+= 1
+        let slotId = nextSlotId
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                if let displaced = pendingTranslation {
+                    pendingTranslation = nil
+                    displaced.timeoutTask.cancel()
+                    displaced.continuation.resume(throwing: CancellationError())
+                }
+                let timeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(25))
+                    self?.completePendingTranslation(
+                        slotId: slotId,
+                        result: .failure(
+                            NSError(
+                                domain: "KhuuOffline",
+                                code: 5,
+                                userInfo: [NSLocalizedDescriptionKey: "Offline translation timed out. Download the offline pack in Server & Audio."]
+                            )
+                        )
+                    )
+                }
+                pendingTranslation = (slotId, clean, continuation, timeout)
+                triggerTranslationTask(source: sourceLang, target: targetLang)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.completePendingTranslation(slotId: slotId, result: .failure(CancellationError()))
+            }
         }
     }
 
     /// Invoked by `RootContentView`'s `.translationTask(offlineService.translationConfiguration)`.
-    nonisolated public func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
+    internal nonisolated func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
         let session = box.session
-        let downloadCont: CheckedContinuation<Bool, Never>? = await MainActor.run {
-            let cont = self.pendingDownloadContinuation
-            self.pendingDownloadContinuation = nil
-            return cont
+
+        let downloadSlot: (UInt64, CheckedContinuation<Bool, Never>, Task<Void, Never>)? = await MainActor.run {
+            guard let item = self.pendingDownload else { return nil }
+            self.pendingDownload = nil
+            item.timeoutTask.cancel()
+            return (item.id, item.continuation, item.timeoutTask)
         }
-        if let downloadCont {
+        if let (_, downloadCont, _) = downloadSlot {
             do {
                 try await session.prepareTranslation()
                 await refreshPackStatus()
@@ -129,14 +265,13 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return
         }
 
-        let pending: (String, CheckedContinuation<String, Error>)? = await MainActor.run {
-            guard let text = self.pendingTranslationText,
-                  let cont = self.pendingTranslationContinuation else { return nil }
-            self.pendingTranslationText = nil
-            self.pendingTranslationContinuation = nil
-            return (text, cont)
+        let translationSlot: (String, CheckedContinuation<String, Error>)? = await MainActor.run {
+            guard let item = self.pendingTranslation else { return nil }
+            self.pendingTranslation = nil
+            item.timeoutTask.cancel()
+            return (item.text, item.continuation)
         }
-        if let (text, cont) = pending {
+        if let (text, cont) = translationSlot {
             do {
                 let response = try await session.translate(text)
                 await refreshPackStatus()
@@ -147,9 +282,19 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
 
-    /// Transcribes recorded 16 kHz PCM16 data completely on-device using iOS 26 `SpeechAnalyzer`.
-    public func transcribePCM16(
+    /// Transcribes recorded PCM16 data completely on-device using iOS 26 `SpeechAnalyzer` off the MainActor.
+    nonisolated public func transcribePCM16(
         _ pcm16Data: Data,
+        sampleRate: Double,
+        language: LanguageCode
+    ) async throws -> String {
+        let floats = PCMCodec.decodeInt16DataToFloat32(pcm16Data)
+        return try await transcribeFloat32PCM(floats, sampleRate: sampleRate, language: language)
+    }
+
+    /// Transcribes decoded Float32 mono PCM samples completely on-device off the MainActor.
+    nonisolated public func transcribeFloat32PCM(
+        _ floats: [Float],
         sampleRate: Double,
         language: LanguageCode
     ) async throws -> String {
@@ -160,6 +305,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 userInfo: [NSLocalizedDescriptionKey: "Offline speech recognition supports English and Thai only."]
             )
         }
+        guard !floats.isEmpty else { return "" }
 
         let requestedLocale = Locale(identifier: language == .th ? "th-TH" : "en-US")
         guard let supportedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: requestedLocale) else {
@@ -177,8 +323,15 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             attributeOptions: []
         )
 
-        if let installReq = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-            try await installReq.downloadAndInstall()
+        // Verify assets are installed locally instead of blocking on a network download while offline.
+        if (try await AssetInventory.assetInstallationRequest(supporting: [transcriber])) != nil {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 6,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Offline speech model for \(language.fullLabel) is not installed yet. Download Offline Packs in Server & Audio while online."
+                ]
+            )
         }
 
         let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
@@ -191,9 +344,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return ""
         }
 
-        let floats = PCMCodec.decodeInt16DataToFloat32(pcm16Data)
-        guard !floats.isEmpty,
-              let srcBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(floats.count)),
+        guard let srcBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(floats.count)),
               let dstPtr = srcBuffer.floatChannelData?[0] else {
             return ""
         }
@@ -205,26 +356,15 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
 
         let feedBuffer: AVAudioPCMBuffer
-        if let targetFormat, targetFormat != sourceFormat,
-           let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) {
-            let ratio = targetFormat.sampleRate / max(1.0, sourceFormat.sampleRate)
-            let cap = AVAudioFrameCount(max(64, Int(ceil(Double(srcBuffer.frameLength) * ratio)) + 64))
-            if let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: cap) {
-                var err: NSError?
-                var didSupply = false
-                converter.convert(to: converted, error: &err) { _, outStatus in
-                    if didSupply {
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-                    didSupply = true
-                    outStatus.pointee = .haveData
-                    return srcBuffer
-                }
-                feedBuffer = (err == nil && converted.frameLength > 0) ? converted : srcBuffer
-            } else {
-                feedBuffer = srcBuffer
+        if let targetFormat, targetFormat != sourceFormat {
+            guard let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+                throw NSError(
+                    domain: "KhuuOffline",
+                    code: 7,
+                    userInfo: [NSLocalizedDescriptionKey: "Unable to convert audio format for offline speech recognition."]
+                )
             }
+            feedBuffer = try Self.convertBufferToEndOfStream(srcBuffer, using: converter, targetFormat: targetFormat)
         } else {
             feedBuffer = srcBuffer
         }
@@ -235,6 +375,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         let collectTask = Task<String, Error> {
             var chunks: [String] = []
             for try await result in transcriber.results {
+                try Task.checkCancellation()
                 let piece = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !piece.isEmpty {
                     chunks.append(piece)
@@ -243,12 +384,114 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return chunks.joined(separator: language == .th ? "" : " ")
         }
 
-        try await analyzer.start(inputSequence: inputSequence)
-        inputBuilder.yield(AnalyzerInput(buffer: feedBuffer))
-        inputBuilder.finish()
-        try await analyzer.finalizeAndFinishThroughEndOfInput()
+        return try await withTaskCancellationHandler {
+            do {
+                try await analyzer.start(inputSequence: inputSequence)
+                inputBuilder.yield(AnalyzerInput(buffer: feedBuffer))
+                inputBuilder.finish()
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+                return try await collectTask.value
+            } catch {
+                inputBuilder.finish()
+                collectTask.cancel()
+                await analyzer.cancelAndFinishNow()
+                throw error
+            }
+        } onCancel: {
+            inputBuilder.finish()
+            collectTask.cancel()
+            Task {
+                await analyzer.cancelAndFinishNow()
+            }
+        }
+    }
 
-        return try await collectTask.value
+    nonisolated private static func convertBufferToEndOfStream(
+        _ srcBuffer: AVAudioPCMBuffer,
+        using converter: AVAudioConverter,
+        targetFormat: AVAudioFormat
+    ) throws -> AVAudioPCMBuffer {
+        let ratio = targetFormat.sampleRate / max(1.0, srcBuffer.format.sampleRate)
+        let estimatedFrames = max(64, Int(ceil(Double(srcBuffer.frameLength) * ratio)) + 128)
+        let chunkCapacity: AVAudioFrameCount = 8192
+        var chunks: [AVAudioPCMBuffer] = []
+        var totalFrames: AVAudioFrameCount = 0
+
+        let supplied = OSAllocatedUnfairLock(initialState: false)
+        while true {
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkCapacity) else {
+                throw NSError(
+                    domain: "KhuuOffline",
+                    code: 8,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to allocate audio buffer for offline transcription."]
+                )
+            }
+            var err: NSError?
+            let status = converter.convert(to: chunk, error: &err) { _, outStatus in
+                let already = supplied.withLock { done -> Bool in
+                    if done { return true }
+                    done = true
+                    return false
+                }
+                if already {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                outStatus.pointee = .haveData
+                return srcBuffer
+            }
+            if let err {
+                throw err
+            }
+            if chunk.frameLength > 0 {
+                chunks.append(chunk)
+                totalFrames += chunk.frameLength
+            }
+            if status == .endOfStream || status == .error || (status == .noDataNow && chunk.frameLength == 0) {
+                break
+            }
+        }
+
+        guard totalFrames > 0 else {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 9,
+                userInfo: [NSLocalizedDescriptionKey: "Audio conversion produced no frames for offline transcription."]
+            )
+        }
+        if chunks.count == 1 {
+            return chunks[0]
+        }
+
+        let capacity = max(totalFrames, AVAudioFrameCount(estimatedFrames))
+        guard let merged = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to merge converted audio buffer."]
+            )
+        }
+        merged.frameLength = totalFrames
+        let channelCount = Int(targetFormat.channelCount)
+        let bytesPerFrame = Int(targetFormat.streamDescription.pointee.mBytesPerFrame)
+        let isInterleaved = targetFormat.isInterleaved
+
+        let dstList = UnsafeMutableAudioBufferListPointer(merged.mutableAudioBufferList)
+        var frameOffset = 0
+        for chunk in chunks {
+            let frames = Int(chunk.frameLength)
+            let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: chunk.audioBufferList))
+            let bufferCount = isInterleaved ? 1 : channelCount
+            let copyBytes = frames * bytesPerFrame
+            let byteOffset = frameOffset * bytesPerFrame
+            for b in 0..<min(bufferCount, min(srcList.count, dstList.count)) {
+                if let srcBase = srcList[b].mData, let dstBase = dstList[b].mData, copyBytes > 0 {
+                    memcpy(dstBase.advanced(by: byteOffset), srcBase, copyBytes)
+                }
+            }
+            frameOffset += frames
+        }
+        return merged
     }
 
     public func speak(
@@ -263,7 +506,6 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return
         }
         stopSpeaking()
-        speakCompletion = onComplete
 
         let utterance = AVSpeechUtterance(string: clean)
         let localeId: String
@@ -274,16 +516,22 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
         utterance.voice = AVSpeechSynthesisVoice(language: localeId)
         utterance.rate = slow ? 0.36 : AVSpeechUtteranceDefaultSpeechRate
+
+        activeUtterance = utterance
+        speakCompletion = onComplete
         isSpeaking = true
         synthesizer.speak(utterance)
     }
 
     public func stopSpeaking() {
+        let displaced = speakCompletion
+        speakCompletion = nil
+        activeUtterance = nil
+        isSpeaking = false
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        isSpeaking = false
-        speakCompletion = nil
+        displaced?()
     }
 
     private func triggerTranslationTask(source: LanguageCode, target: LanguageCode) {
@@ -302,19 +550,25 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     // MARK: - AVSpeechSynthesizerDelegate
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let finishedId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.isSpeaking = false
-            let cb = self?.speakCompletion
-            self?.speakCompletion = nil
+            guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == finishedId else { return }
+            self.activeUtterance = nil
+            self.isSpeaking = false
+            let cb = self.speakCompletion
+            self.speakCompletion = nil
             cb?()
         }
     }
 
     public nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let canceledId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
-            self?.isSpeaking = false
-            let cb = self?.speakCompletion
-            self?.speakCompletion = nil
+            guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == canceledId else { return }
+            self.activeUtterance = nil
+            self.isSpeaking = false
+            let cb = self.speakCompletion
+            self.speakCompletion = nil
             cb?()
         }
     }

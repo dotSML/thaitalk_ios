@@ -42,6 +42,35 @@ public struct TranslateResponseDTO: Codable, Sendable, Equatable {
     public let alternatives: [String]
     public let detectedSourceLang: LanguageCode?
     public let targetLang: LanguageCode?
+
+    public init(
+        translation: String,
+        phonetic: String = "",
+        alternatives: [String] = [],
+        detectedSourceLang: LanguageCode? = nil,
+        targetLang: LanguageCode? = nil
+    ) {
+        self.translation = translation
+        self.phonetic = phonetic
+        self.alternatives = alternatives
+        self.detectedSourceLang = detectedSourceLang
+        self.targetLang = targetLang
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case translation, phonetic, alternatives, detectedSourceLang, targetLang
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        translation = try c.decodeIfPresent(String.self, forKey: .translation) ?? ""
+        phonetic = try c.decodeIfPresent(String.self, forKey: .phonetic) ?? ""
+        alternatives = try c.decodeIfPresent([String].self, forKey: .alternatives) ?? []
+        let rawSrc = try c.decodeIfPresent(String.self, forKey: .detectedSourceLang)
+        detectedSourceLang = rawSrc.flatMap(LanguageCode.init(rawValue:))
+        let rawTgt = try c.decodeIfPresent(String.self, forKey: .targetLang)
+        targetLang = rawTgt.flatMap(LanguageCode.init(rawValue:))
+    }
 }
 
 public struct VoiceTurnRequestDTO: Codable, Sendable {
@@ -59,6 +88,38 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
     public let speakerMemory: SpeakerMemory?
     public let includeAudio: Bool
     public let proMode: Bool
+
+    public init(
+        audioBase64: String,
+        mimeType: String,
+        sourceLang: String,
+        targetLang: LanguageCode,
+        partnerLanguage: PartnerLanguage,
+        tone: ToneRegister,
+        speakerGender: SpeakerGender,
+        enSpeakerName: String,
+        thSpeakerName: String,
+        ambientNoisy: Bool,
+        contextHistory: [ContextMessage] = [],
+        speakerMemory: SpeakerMemory? = nil,
+        includeAudio: Bool = true,
+        proMode: Bool = false
+    ) {
+        self.audioBase64 = audioBase64
+        self.mimeType = mimeType
+        self.sourceLang = sourceLang
+        self.targetLang = targetLang
+        self.partnerLanguage = partnerLanguage
+        self.tone = tone
+        self.speakerGender = speakerGender
+        self.enSpeakerName = enSpeakerName
+        self.thSpeakerName = thSpeakerName
+        self.ambientNoisy = ambientNoisy
+        self.contextHistory = contextHistory
+        self.speakerMemory = speakerMemory
+        self.includeAudio = includeAudio
+        self.proMode = proMode
+    }
 }
 
 public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
@@ -70,6 +131,45 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
     public let targetLang: LanguageCode?
     public let audioBase64: String?
     public let audioMimeType: String?
+
+    public init(
+        transcript: String,
+        translation: String,
+        phonetic: String = "",
+        alternatives: [String] = [],
+        detectedSourceLang: LanguageCode? = nil,
+        targetLang: LanguageCode? = nil,
+        audioBase64: String? = nil,
+        audioMimeType: String? = nil
+    ) {
+        self.transcript = transcript
+        self.translation = translation
+        self.phonetic = phonetic
+        self.alternatives = alternatives
+        self.detectedSourceLang = detectedSourceLang
+        self.targetLang = targetLang
+        self.audioBase64 = audioBase64
+        self.audioMimeType = audioMimeType
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transcript, translation, phonetic, alternatives
+        case detectedSourceLang, targetLang, audioBase64, audioMimeType
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transcript = try c.decodeIfPresent(String.self, forKey: .transcript) ?? ""
+        translation = try c.decodeIfPresent(String.self, forKey: .translation) ?? ""
+        phonetic = try c.decodeIfPresent(String.self, forKey: .phonetic) ?? ""
+        alternatives = try c.decodeIfPresent([String].self, forKey: .alternatives) ?? []
+        let rawSrc = try c.decodeIfPresent(String.self, forKey: .detectedSourceLang)
+        detectedSourceLang = rawSrc.flatMap(LanguageCode.init(rawValue:))
+        let rawTgt = try c.decodeIfPresent(String.self, forKey: .targetLang)
+        targetLang = rawTgt.flatMap(LanguageCode.init(rawValue:))
+        audioBase64 = try c.decodeIfPresent(String.self, forKey: .audioBase64)
+        audioMimeType = try c.decodeIfPresent(String.self, forKey: .audioMimeType)
+    }
 }
 
 public struct TTSRequestDTO: Codable, Sendable {
@@ -78,24 +178,56 @@ public struct TTSRequestDTO: Codable, Sendable {
     public let tone: ToneRegister
     public let voiceGender: SpeakerGender
     public let slow: Bool
+
+    public init(
+        text: String,
+        targetLang: LanguageCode,
+        tone: ToneRegister,
+        voiceGender: SpeakerGender,
+        slow: Bool
+    ) {
+        self.text = text
+        self.targetLang = targetLang
+        self.tone = tone
+        self.voiceGender = voiceGender
+        self.slow = slow
+    }
 }
 
 public struct TTSResponseDTO: Codable, Sendable, Equatable {
     public let audioBase64: String
     public let mimeType: String?
+
+    public init(audioBase64: String, mimeType: String? = nil) {
+        self.audioBase64 = audioBase64
+        self.mimeType = mimeType
+    }
 }
 
 public struct PhoneticEnrichRequestDTO: Codable, Sendable {
     public let thaiText: String
     public let partnerLanguage: PartnerLanguage
+
+    public init(thaiText: String, partnerLanguage: PartnerLanguage) {
+        self.thaiText = thaiText
+        self.partnerLanguage = partnerLanguage
+    }
 }
 
 public struct PhoneticEnrichResponseDTO: Codable, Sendable, Equatable {
     public let phonetic: String
+
+    public init(phonetic: String) {
+        self.phonetic = phonetic
+    }
 }
 
 public struct HealthResponseDTO: Codable, Sendable, Equatable {
     public let ok: Bool
+
+    public init(ok: Bool) {
+        self.ok = ok
+    }
 }
 
 // MARK: - /ws/live-translate Client -> Server Frames
@@ -139,11 +271,31 @@ public enum ClientLiveFrame: Sendable {
     )
 
     public func encodeJSON() throws -> String {
+        switch self {
+        case .ping:
+            return #"{"type":"ping"}"#
+        case .activityStart:
+            return #"{"type":"activityStart"}"#
+        case .activityEnd:
+            return #"{"type":"activityEnd"}"#
+        case .audioStreamEnd:
+            return #"{"type":"audioStreamEnd"}"#
+        case .audio(let b64):
+            // Fast path for clean Base64 PCM chunks (50 Hz) avoiding JSONEncoder/Data allocations.
+            if !b64.utf8.contains(where: { $0 == 0x22 || $0 == 0x5C || $0 < 0x20 }) {
+                return "{\"audio\":\"\(b64)\"}"
+            }
+            let data = try JSONEncoder().encode(AudioPayload(audio: b64))
+            return String(decoding: data, as: UTF8.self)
+        default:
+            break
+        }
+
         let encoder = JSONEncoder()
         let data: Data
         switch self {
-        case .ping:
-            data = try encoder.encode(TypeOnlyFrame(type: "ping"))
+        case .ping, .activityStart, .activityEnd, .audioStreamEnd, .audio:
+            return ""
         case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev):
             data = try encoder.encode(
                 SessionInitPayload(
@@ -157,14 +309,6 @@ public enum ClientLiveFrame: Sendable {
                     devConfig: (dev?.isEmpty == false) ? dev : nil
                 )
             )
-        case .audio(let b64):
-            data = try encoder.encode(AudioPayload(audio: b64))
-        case .activityStart:
-            data = try encoder.encode(TypeOnlyFrame(type: "activityStart"))
-        case .activityEnd:
-            data = try encoder.encode(TypeOnlyFrame(type: "activityEnd"))
-        case .audioStreamEnd:
-            data = try encoder.encode(TypeOnlyFrame(type: "audioStreamEnd"))
         case .toneUpdate(let tone):
             data = try encoder.encode(ToneUpdatePayload(tone: tone))
         case .genderUpdate(let enG, let thG):
@@ -189,7 +333,8 @@ public enum ClientLiveFrame: Sendable {
                 GatheringSpeakerUpdatePayload(speakerId: spkId, customName: name, gender: gender)
             )
         case .devConfigUpdate(let cfg):
-            data = try encoder.encode(DevConfigUpdatePayload(devConfig: cfg))
+            // Always emit explicit "devConfig": {} when clearing overrides instead of omitting the key.
+            data = try encoder.encode(DevConfigUpdatePayload(devConfig: cfg ?? ServerDevConfig()))
         case .cancelPlayback(let turnId):
             data = try encoder.encode(CancelPlaybackPayload(turnId: turnId))
         case .playbackState(let state, let turnId, let rem, let tail, let startsIn):
@@ -206,7 +351,6 @@ public enum ClientLiveFrame: Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    private struct TypeOnlyFrame: Encodable { let type: String }
     private struct AudioPayload: Encodable { let audio: String }
     private struct SessionInitPayload: Encodable {
         let type = "sessionInit"
@@ -256,7 +400,7 @@ public enum ClientLiveFrame: Sendable {
     }
     private struct DevConfigUpdatePayload: Encodable {
         let type = "devConfigUpdate"
-        let devConfig: ServerDevConfig?
+        let devConfig: ServerDevConfig
     }
     private struct CancelPlaybackPayload: Encodable {
         let type = "cancelPlayback"
@@ -322,11 +466,20 @@ public enum ServerLiveFrame: Sendable, Equatable {
     case bargeIn(turnId: Int?, sourceLang: LanguageCode?, text: String?)
     case health(LiveHealthEvent)
     case devTelemetry(LiveTurnTelemetry)
-    case devConfigAck(pendingRestartKeys: [String])
+    case devConfigAck(pendingRestartKeys: [String], appliedDevConfig: ServerDevConfig? = nil)
     case gatheringSpeaker(GatheringSpeakerProfile)
     case error(message: String, fatal: Bool)
     case pong
     case unknown(String)
+
+    private static func firstNonEmpty(_ candidates: String?...) -> String? {
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
 
     public static func decode(from data: Data) throws -> ServerLiveFrame {
         let raw = try JSONDecoder().decode(RawServerFrame.self, from: data)
@@ -397,7 +550,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
                         severity: raw.severity ?? "info",
                         message: raw.message,
                         detail: raw.detail,
-                        atMs: Date().timeIntervalSince1970 * 1000
+                        atMs: raw.atMs ?? (Date().timeIntervalSince1970 * 1000)
                     )
                 )
             }
@@ -405,7 +558,10 @@ public enum ServerLiveFrame: Sendable, Equatable {
         case "devTelemetry":
             return .devTelemetry(raw.telemetry ?? LiveTurnTelemetry())
         case "devConfigAck":
-            return .devConfigAck(pendingRestartKeys: raw.pendingRestartKeys ?? [])
+            return .devConfigAck(
+                pendingRestartKeys: raw.pendingRestartKeys ?? [],
+                appliedDevConfig: raw.appliedDevConfig
+            )
         case "gatheringSpeaker":
             if let speaker = raw.speaker {
                 return .gatheringSpeaker(speaker)
@@ -413,7 +569,7 @@ public enum ServerLiveFrame: Sendable, Equatable {
             return .unknown("gatheringSpeaker")
         case "error":
             return .error(
-                message: raw.error ?? "Live voice connection interrupted.",
+                message: firstNonEmpty(raw.error, raw.message) ?? "Live voice connection interrupted.",
                 fatal: raw.fatal ?? false
             )
         case "pong":
@@ -449,6 +605,8 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let severity: String?
         let message: String?
         let detail: String?
+        let atMs: Double?
+        let appliedDevConfig: ServerDevConfig?
         let pendingRestartKeys: [String]?
         let speaker: GatheringSpeakerProfile?
         let error: String?
@@ -465,6 +623,37 @@ public struct WalkieRoomResponseDTO: Codable, Sendable, Equatable {
     public let messages: [WalkieMessage]
     public let memberToken: String?
     public let deviceId: String?
+
+    public init(
+        room: WalkieRoom,
+        slot: WalkieMemberSlot,
+        members: [String: WalkieRoomMember] = [:],
+        messages: [WalkieMessage] = [],
+        memberToken: String? = nil,
+        deviceId: String? = nil
+    ) {
+        self.room = room
+        self.slot = slot
+        self.members = members
+        self.messages = messages
+        self.memberToken = memberToken
+        self.deviceId = deviceId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case room, slot, members, messages, memberToken, deviceId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        room = try c.decode(WalkieRoom.self, forKey: .room)
+        let rawSlot = try c.decodeIfPresent(String.self, forKey: .slot)
+        slot = rawSlot.flatMap(WalkieMemberSlot.init(rawValue:)) ?? .partner
+        members = try c.decodeIfPresent([String: WalkieRoomMember].self, forKey: .members) ?? [:]
+        messages = try c.decodeIfPresent([WalkieMessage].self, forKey: .messages) ?? []
+        memberToken = try c.decodeIfPresent(String.self, forKey: .memberToken)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
+    }
 }
 
 public enum WalkieServerEvent: Sendable, Equatable {
@@ -477,6 +666,15 @@ public enum WalkieServerEvent: Sendable, Equatable {
     case pong
     case error(String)
     case unknown(String)
+
+    private static func firstNonEmpty(_ candidates: String?...) -> String? {
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
 
     public static func decode(from data: Data) throws -> WalkieServerEvent {
         let raw = try JSONDecoder().decode(RawWalkieEvent.self, from: data)
@@ -510,7 +708,7 @@ public enum WalkieServerEvent: Sendable, Equatable {
         case "pong":
             return .pong
         case "error":
-            return .error(raw.error ?? "Walkie connection error.")
+            return .error(firstNonEmpty(raw.error, raw.errorMessage) ?? "Walkie connection error.")
         default:
             return .unknown(raw.type)
         }
@@ -525,5 +723,29 @@ public enum WalkieServerEvent: Sendable, Equatable {
         let messages: [WalkieMessage]?
         let message: WalkieMessage?
         let error: String?
+        let errorMessage: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, room, slot, members, member, messages, message, error
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try c.decode(String.self, forKey: .type)
+            room = try c.decodeIfPresent(WalkieRoom.self, forKey: .room)
+            let rawSlot = try c.decodeIfPresent(String.self, forKey: .slot)
+            slot = rawSlot.flatMap(WalkieMemberSlot.init(rawValue:))
+            members = try c.decodeIfPresent([String: WalkieRoomMember].self, forKey: .members)
+            member = try c.decodeIfPresent(WalkieRoomMember.self, forKey: .member)
+            messages = try c.decodeIfPresent([WalkieMessage].self, forKey: .messages)
+            error = try c.decodeIfPresent(String.self, forKey: .error)
+            if type == "error" {
+                message = nil
+                errorMessage = try? c.decodeIfPresent(String.self, forKey: .message)
+            } else {
+                message = try c.decodeIfPresent(WalkieMessage.self, forKey: .message)
+                errorMessage = nil
+            }
+        }
     }
 }

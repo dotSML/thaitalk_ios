@@ -282,6 +282,56 @@ public struct GatheringSpeakerProfile: Codable, Sendable, Equatable, Identifiabl
     public var colorIndex: Int
     public var speechDurationMs: Double
 
+    public init(
+        speakerId: String,
+        label: String,
+        customName: String? = nil,
+        gender: SpeakerGender = .neutral,
+        estimatedPitchHz: Double? = nil,
+        geminiVoiceName: String = "",
+        sonioxVoiceName: String = "",
+        clonedVoiceId: String? = nil,
+        voiceStatus: GatheringSpeakerVoiceStatus = .preset,
+        colorIndex: Int = 0,
+        speechDurationMs: Double = 0
+    ) {
+        self.speakerId = speakerId
+        self.label = label
+        self.customName = customName
+        self.gender = gender
+        self.estimatedPitchHz = estimatedPitchHz
+        self.geminiVoiceName = geminiVoiceName
+        self.sonioxVoiceName = sonioxVoiceName
+        self.clonedVoiceId = clonedVoiceId
+        self.voiceStatus = voiceStatus
+        self.colorIndex = colorIndex
+        self.speechDurationMs = speechDurationMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case speakerId, label, customName, gender, estimatedPitchHz
+        case geminiVoiceName, sonioxVoiceName, clonedVoiceId, voiceStatus
+        case colorIndex, speechDurationMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .speakerId)
+        speakerId = id
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        customName = try c.decodeIfPresent(String.self, forKey: .customName)
+        let rawGender = try c.decodeIfPresent(String.self, forKey: .gender)
+        gender = rawGender.flatMap(SpeakerGender.init(rawValue:)) ?? .neutral
+        estimatedPitchHz = try c.decodeIfPresent(Double.self, forKey: .estimatedPitchHz)
+        geminiVoiceName = try c.decodeIfPresent(String.self, forKey: .geminiVoiceName) ?? ""
+        sonioxVoiceName = try c.decodeIfPresent(String.self, forKey: .sonioxVoiceName) ?? ""
+        clonedVoiceId = try c.decodeIfPresent(String.self, forKey: .clonedVoiceId)
+        let rawStatus = try c.decodeIfPresent(String.self, forKey: .voiceStatus)
+        voiceStatus = rawStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)) ?? .preset
+        colorIndex = try c.decodeIfPresent(Int.self, forKey: .colorIndex) ?? 0
+        speechDurationMs = try c.decodeIfPresent(Double.self, forKey: .speechDurationMs) ?? 0
+    }
+
     public var displayName: String {
         if let customName, !customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return customName
@@ -772,6 +822,23 @@ public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
     public let soniox: Bool
     public let gemini: Bool
     public let anthropic: Bool
+
+    public init(soniox: Bool = false, gemini: Bool = false, anthropic: Bool = false) {
+        self.soniox = soniox
+        self.gemini = gemini
+        self.anthropic = anthropic
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case soniox, gemini, anthropic
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        soniox = try c.decodeIfPresent(Bool.self, forKey: .soniox) ?? false
+        gemini = try c.decodeIfPresent(Bool.self, forKey: .gemini) ?? false
+        anthropic = try c.decodeIfPresent(Bool.self, forKey: .anthropic) ?? false
+    }
 }
 
 public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable {
@@ -781,12 +848,46 @@ public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable 
     public let available: Bool
     public let supportsGathering: Bool
     public let supportsTtsSelection: Bool
+
+    public init(
+        id: LiveModelId,
+        provider: LiveModelProvider,
+        pipeline: LivePipelineKind,
+        available: Bool,
+        supportsGathering: Bool,
+        supportsTtsSelection: Bool
+    ) {
+        self.id = id
+        self.provider = provider
+        self.pipeline = pipeline
+        self.available = available
+        self.supportsGathering = supportsGathering
+        self.supportsTtsSelection = supportsTtsSelection
+    }
 }
 
 public struct LiveCapabilitiesTtsBackend: Codable, Sendable, Equatable, Identifiable {
     public let id: LiveTtsBackend
     public let provider: String
     public let available: Bool
+
+    public init(id: LiveTtsBackend, provider: String, available: Bool) {
+        self.id = id
+        self.provider = provider
+        self.available = available
+    }
+}
+
+public struct LiveCapabilitiesProModel: Codable, Sendable, Equatable, Identifiable {
+    public let id: LiveModelId
+    public let provider: String
+    public let available: Bool
+
+    public init(id: LiveModelId, provider: String, available: Bool) {
+        self.id = id
+        self.provider = provider
+        self.available = available
+    }
 }
 
 public struct LiveCapabilities: Codable, Sendable, Equatable {
@@ -795,7 +896,137 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
     public let models: [LiveCapabilitiesModel]
     public let defaultTts: LiveTtsBackend
     public let ttsBackends: [LiveCapabilitiesTtsBackend]
+    public let defaultProModel: LiveModelId?
+    public let proModels: [LiveCapabilitiesProModel]?
     public let devConfigEnabled: Bool?
+
+    public init(
+        providers: LiveCapabilitiesProviders,
+        defaultModel: LiveModelId,
+        models: [LiveCapabilitiesModel],
+        defaultTts: LiveTtsBackend,
+        ttsBackends: [LiveCapabilitiesTtsBackend],
+        defaultProModel: LiveModelId? = nil,
+        proModels: [LiveCapabilitiesProModel]? = nil,
+        devConfigEnabled: Bool? = nil
+    ) {
+        self.providers = providers
+        self.defaultModel = defaultModel
+        self.models = models
+        self.defaultTts = defaultTts
+        self.ttsBackends = ttsBackends
+        self.defaultProModel = defaultProModel
+        self.proModels = proModels
+        self.devConfigEnabled = devConfigEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case providers, defaultModel, models, defaultTts, ttsBackends
+        case defaultProModel, proModels, devConfigEnabled
+    }
+
+    private struct RawModel: Decodable {
+        let id: String
+        let provider: String?
+        let pipeline: String?
+        let available: Bool?
+        let supportsGathering: Bool?
+        let supportsTtsSelection: Bool?
+    }
+
+    private struct RawTtsBackend: Decodable {
+        let id: String
+        let provider: String?
+        let available: Bool?
+    }
+
+    private struct RawProModel: Decodable {
+        let id: String
+        let provider: String?
+        let available: Bool?
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providers = try c.decodeIfPresent(LiveCapabilitiesProviders.self, forKey: .providers) ?? LiveCapabilitiesProviders()
+
+        let rawModels = try c.decodeIfPresent([RawModel].self, forKey: .models) ?? []
+        var parsedModels: [LiveCapabilitiesModel] = []
+        for raw in rawModels {
+            guard let modelId = LiveModelId(rawValue: raw.id) else { continue }
+            let provider: LiveModelProvider
+            if let rawProv = raw.provider, let p = LiveModelProvider(rawValue: rawProv) {
+                provider = p
+            } else {
+                switch modelId {
+                case .sonioxDirect: provider = .soniox
+                case .claudeHaiku55: provider = .anthropic
+                case .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                }
+            }
+            let pipeline: LivePipelineKind
+            if let rawPipe = raw.pipeline, let p = LivePipelineKind(rawValue: rawPipe) {
+                pipeline = p
+            } else {
+                switch modelId {
+                case .sonioxDirect: pipeline = .sonioxDirect
+                case .gemini4Live: pipeline = .geminiLiveNative
+                case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: pipeline = .llmTts
+                }
+            }
+            parsedModels.append(
+                LiveCapabilitiesModel(
+                    id: modelId,
+                    provider: provider,
+                    pipeline: pipeline,
+                    available: raw.available ?? false,
+                    supportsGathering: raw.supportsGathering ?? modelId.supportsGathering,
+                    supportsTtsSelection: raw.supportsTtsSelection ?? modelId.supportsTtsSelection
+                )
+            )
+        }
+        models = parsedModels
+
+        let rawDefaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        defaultModel = rawDefaultModel.flatMap(LiveModelId.init(rawValue:))
+            ?? parsedModels.first(where: { $0.available })?.id
+            ?? parsedModels.first?.id
+            ?? .gemini4Hydrogen
+
+        let rawTtsBackends = try c.decodeIfPresent([RawTtsBackend].self, forKey: .ttsBackends) ?? []
+        var parsedTts: [LiveCapabilitiesTtsBackend] = []
+        for raw in rawTtsBackends {
+            guard let ttsId = LiveTtsBackend(rawValue: raw.id) else { continue }
+            parsedTts.append(
+                LiveCapabilitiesTtsBackend(
+                    id: ttsId,
+                    provider: raw.provider ?? "",
+                    available: raw.available ?? false
+                )
+            )
+        }
+        ttsBackends = parsedTts
+
+        let rawDefaultTts = try c.decodeIfPresent(String.self, forKey: .defaultTts)
+        defaultTts = rawDefaultTts.flatMap(LiveTtsBackend.init(rawValue:))
+            ?? parsedTts.first(where: { $0.available })?.id
+            ?? parsedTts.first?.id
+            ?? .gemini38Tts
+
+        let rawDefaultPro = try c.decodeIfPresent(String.self, forKey: .defaultProModel)
+        defaultProModel = rawDefaultPro.flatMap(LiveModelId.init(rawValue:))
+
+        if let rawPro = try c.decodeIfPresent([RawProModel].self, forKey: .proModels) {
+            proModels = rawPro.compactMap { raw in
+                guard let id = LiveModelId(rawValue: raw.id) else { return nil }
+                return LiveCapabilitiesProModel(id: id, provider: raw.provider ?? "", available: raw.available ?? false)
+            }
+        } else {
+            proModels = nil
+        }
+
+        devConfigEnabled = try c.decodeIfPresent(Bool.self, forKey: .devConfigEnabled)
+    }
 }
 
 public enum WalkieMemberStatus: String, Codable, Sendable {
@@ -824,6 +1055,61 @@ public struct WalkieRoom: Codable, Sendable, Equatable {
     public var lastMessageSenderUid: String
     public let createdAtMs: Double
     public var updatedAtMs: Double
+
+    public init(
+        roomCode: String,
+        name: String,
+        creatorUid: String,
+        partnerUid: String = "",
+        creatorDeviceId: String? = nil,
+        partnerDeviceId: String? = nil,
+        memberCount: Int = 1,
+        tone: ToneRegister = .couple,
+        partnerLanguage: PartnerLanguage = .en,
+        lastMessagePreview: String = "",
+        lastMessageSenderUid: String = "",
+        createdAtMs: Double = 0,
+        updatedAtMs: Double = 0
+    ) {
+        self.roomCode = roomCode
+        self.name = name
+        self.creatorUid = creatorUid
+        self.partnerUid = partnerUid
+        self.creatorDeviceId = creatorDeviceId
+        self.partnerDeviceId = partnerDeviceId
+        self.memberCount = memberCount
+        self.tone = tone
+        self.partnerLanguage = partnerLanguage
+        self.lastMessagePreview = lastMessagePreview
+        self.lastMessageSenderUid = lastMessageSenderUid
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case roomCode, name, creatorUid, partnerUid, creatorDeviceId, partnerDeviceId
+        case memberCount, tone, partnerLanguage, lastMessagePreview, lastMessageSenderUid
+        case createdAtMs, updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        roomCode = try c.decode(String.self, forKey: .roomCode)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        creatorUid = try c.decodeIfPresent(String.self, forKey: .creatorUid) ?? ""
+        partnerUid = try c.decodeIfPresent(String.self, forKey: .partnerUid) ?? ""
+        creatorDeviceId = try c.decodeIfPresent(String.self, forKey: .creatorDeviceId)
+        partnerDeviceId = try c.decodeIfPresent(String.self, forKey: .partnerDeviceId)
+        memberCount = try c.decodeIfPresent(Int.self, forKey: .memberCount) ?? 1
+        let rawTone = try c.decodeIfPresent(String.self, forKey: .tone)
+        tone = rawTone.flatMap(ToneRegister.init(rawValue:)) ?? .couple
+        let rawPartnerLang = try c.decodeIfPresent(String.self, forKey: .partnerLanguage)
+        partnerLanguage = rawPartnerLang.flatMap(PartnerLanguage.init(rawValue:)) ?? .en
+        lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview) ?? ""
+        lastMessageSenderUid = try c.decodeIfPresent(String.self, forKey: .lastMessageSenderUid) ?? ""
+        createdAtMs = try c.decodeIfPresent(Double.self, forKey: .createdAtMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Double.self, forKey: .updatedAtMs) ?? 0
+    }
 }
 
 public struct WalkieRoomMember: Codable, Sendable, Equatable {
@@ -842,6 +1128,70 @@ public struct WalkieRoomMember: Codable, Sendable, Equatable {
     public var pushAuth: String
     public var lastSeenAtMs: Double
     public var updatedAtMs: Double
+
+    public init(
+        slot: WalkieMemberSlot,
+        uid: String,
+        deviceId: String,
+        displayName: String,
+        lang: LanguageCode = .en,
+        uiLocale: LanguageCode = .en,
+        gender: SpeakerGender = .neutral,
+        status: WalkieMemberStatus = .offline,
+        voiceAutoPlay: Bool = false,
+        pushEnabled: Bool = false,
+        pushEndpoint: String = "",
+        pushP256dh: String = "",
+        pushAuth: String = "",
+        lastSeenAtMs: Double = 0,
+        updatedAtMs: Double = 0
+    ) {
+        self.slot = slot
+        self.uid = uid
+        self.deviceId = deviceId
+        self.displayName = displayName
+        self.lang = lang
+        self.uiLocale = uiLocale
+        self.gender = gender
+        self.status = status
+        self.voiceAutoPlay = voiceAutoPlay
+        self.pushEnabled = pushEnabled
+        self.pushEndpoint = pushEndpoint
+        self.pushP256dh = pushP256dh
+        self.pushAuth = pushAuth
+        self.lastSeenAtMs = lastSeenAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case slot, uid, deviceId, displayName, lang, uiLocale, gender, status
+        case voiceAutoPlay, pushEnabled, pushEndpoint, pushP256dh, pushAuth
+        case lastSeenAtMs, updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawSlot = try c.decodeIfPresent(String.self, forKey: .slot)
+        slot = rawSlot.flatMap(WalkieMemberSlot.init(rawValue:)) ?? .partner
+        uid = try c.decodeIfPresent(String.self, forKey: .uid) ?? ""
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? uid
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        let rawLang = try c.decodeIfPresent(String.self, forKey: .lang)
+        lang = rawLang.flatMap(LanguageCode.init(rawValue:)) ?? .en
+        let rawLocale = try c.decodeIfPresent(String.self, forKey: .uiLocale)
+        uiLocale = rawLocale.flatMap(LanguageCode.init(rawValue:)) ?? lang
+        let rawGender = try c.decodeIfPresent(String.self, forKey: .gender)
+        gender = rawGender.flatMap(SpeakerGender.init(rawValue:)) ?? .neutral
+        let rawStatus = try c.decodeIfPresent(String.self, forKey: .status)
+        status = rawStatus.flatMap(WalkieMemberStatus.init(rawValue:)) ?? .offline
+        voiceAutoPlay = try c.decodeIfPresent(Bool.self, forKey: .voiceAutoPlay) ?? false
+        pushEnabled = try c.decodeIfPresent(Bool.self, forKey: .pushEnabled) ?? false
+        pushEndpoint = try c.decodeIfPresent(String.self, forKey: .pushEndpoint) ?? ""
+        pushP256dh = try c.decodeIfPresent(String.self, forKey: .pushP256dh) ?? ""
+        pushAuth = try c.decodeIfPresent(String.self, forKey: .pushAuth) ?? ""
+        lastSeenAtMs = try c.decodeIfPresent(Double.self, forKey: .lastSeenAtMs) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Double.self, forKey: .updatedAtMs) ?? 0
+    }
 }
 
 public struct WalkieMessage: Codable, Sendable, Equatable, Identifiable {
@@ -860,4 +1210,67 @@ public struct WalkieMessage: Codable, Sendable, Equatable, Identifiable {
     public let tone: ToneRegister
     public let inputMode: String
     public let clientCreatedAtMs: Double
+
+    public init(
+        id: String,
+        senderUid: String,
+        senderSlot: WalkieMemberSlot,
+        senderName: String,
+        roomCreatorUid: String = "",
+        roomPartnerUid: String = "",
+        allowedUids: [String] = [],
+        sourceLang: LanguageCode,
+        targetLang: LanguageCode,
+        originalText: String,
+        translatedText: String,
+        phonetic: String = "",
+        tone: ToneRegister = .couple,
+        inputMode: String = "text",
+        clientCreatedAtMs: Double = 0
+    ) {
+        self.id = id
+        self.senderUid = senderUid
+        self.senderSlot = senderSlot
+        self.senderName = senderName
+        self.roomCreatorUid = roomCreatorUid
+        self.roomPartnerUid = roomPartnerUid
+        self.allowedUids = allowedUids
+        self.sourceLang = sourceLang
+        self.targetLang = targetLang
+        self.originalText = originalText
+        self.translatedText = translatedText
+        self.phonetic = phonetic
+        self.tone = tone
+        self.inputMode = inputMode
+        self.clientCreatedAtMs = clientCreatedAtMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, senderUid, senderSlot, senderName, roomCreatorUid, roomPartnerUid
+        case allowedUids, sourceLang, targetLang, originalText, translatedText
+        case phonetic, tone, inputMode, clientCreatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        senderUid = try c.decodeIfPresent(String.self, forKey: .senderUid) ?? ""
+        let rawSlot = try c.decodeIfPresent(String.self, forKey: .senderSlot)
+        senderSlot = rawSlot.flatMap(WalkieMemberSlot.init(rawValue:)) ?? .partner
+        senderName = try c.decodeIfPresent(String.self, forKey: .senderName) ?? ""
+        roomCreatorUid = try c.decodeIfPresent(String.self, forKey: .roomCreatorUid) ?? ""
+        roomPartnerUid = try c.decodeIfPresent(String.self, forKey: .roomPartnerUid) ?? ""
+        allowedUids = try c.decodeIfPresent([String].self, forKey: .allowedUids) ?? []
+        let rawSrc = try c.decodeIfPresent(String.self, forKey: .sourceLang)
+        sourceLang = rawSrc.flatMap(LanguageCode.init(rawValue:)) ?? .en
+        let rawTgt = try c.decodeIfPresent(String.self, forKey: .targetLang)
+        targetLang = rawTgt.flatMap(LanguageCode.init(rawValue:)) ?? .th
+        originalText = try c.decodeIfPresent(String.self, forKey: .originalText) ?? ""
+        translatedText = try c.decodeIfPresent(String.self, forKey: .translatedText) ?? ""
+        phonetic = try c.decodeIfPresent(String.self, forKey: .phonetic) ?? ""
+        let rawTone = try c.decodeIfPresent(String.self, forKey: .tone)
+        tone = rawTone.flatMap(ToneRegister.init(rawValue:)) ?? .couple
+        inputMode = try c.decodeIfPresent(String.self, forKey: .inputMode) ?? "text"
+        clientCreatedAtMs = try c.decodeIfPresent(Double.self, forKey: .clientCreatedAtMs) ?? 0
+    }
 }
