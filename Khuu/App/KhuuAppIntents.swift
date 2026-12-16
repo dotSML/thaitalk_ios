@@ -164,10 +164,19 @@ public struct QuickTranslateTextIntent: AppIntent {
                 proMode: true
             )
         )
+        let fallbackSource = res.detectedSourceLang ?? sourceLang
+        let resolvedTarget: LanguageCode
+        if let explicitTarget = res.targetLang ?? targetLang {
+            resolvedTarget = explicitTarget
+        } else if fallbackSource == .th {
+            resolvedTarget = settings.partnerLanguage == .et ? .et : .en
+        } else {
+            resolvedTarget = .th
+        }
         guard TranslationGuardrail.evaluate(
             sourceText: clean,
             outputText: res.translation,
-            targetLang: res.targetLang ?? targetLang
+            targetLang: resolvedTarget
         ).ok else {
             return .result(value: "Translation withheld: safety validation failed.")
         }
