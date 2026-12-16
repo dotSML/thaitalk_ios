@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Modern carded 2-Phone Walkie-Talkie pairing screen with zero-login room creation, 6-char code join, and QR scanner.
+/// Walkie-Talkie room creation, code entry, and QR pairing screen, localized via WalkieCopy.
 public struct WalkiePairingView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var walkieVM: WalkieViewModel
@@ -24,78 +24,90 @@ public struct WalkiePairingView: View {
         self.onBack = onBack
     }
 
+    private var copy: WalkieCopy {
+        WalkieCopy.make(locale: walkieVM.myLang, partnerNonThai: partnerLanguage)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            header
 
             ScrollView {
                 VStack(spacing: 16) {
-                    if let error = walkieVM.errorMessage {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(KhuuTheme.dangerRed)
-                            Text(error)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            Spacer()
-                            Button("OK") { walkieVM.dismissError() }
-                                .font(.caption.bold())
-                                .foregroundStyle(KhuuTheme.dangerRed)
+                    heroCard
+
+                    if let savedCode = walkieVM.savedRoomCode {
+                        Button {
+                            Task { await walkieVM.joinRoom(code: savedCode) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.uturn.forward.circle.fill")
+                                Text(copy.rejoinSavedBtn(savedCode))
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .background(Tw.emerald600, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
-                        .padding(12)
-                        .background(KhuuTheme.dangerRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .buttonStyle(.plain)
+                        .disabled(walkieVM.isLoading)
                     }
 
-                    if let saved = walkieVM.savedRoomCode, !saved.isEmpty {
-                        resumeCard(code: saved)
-                    }
-
-                    profileCard
+                    identityCard
                     createRoomCard
                     joinRoomCard
                 }
+                .frame(maxWidth: 540)
+                .frame(maxWidth: .infinity)
                 .padding(16)
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
         .sheet(isPresented: $showQRScanner) {
-            QRScannerSheet { scannedCode in
+            QRScannerSheet(
+                title: copy.scanTitle,
+                hint: copy.scanHint,
+                invalidMessage: copy.invalidQrMessage,
+                cancelTitle: copy.cancelBtn
+            ) { code in
+                roomCodeInput = code
                 showQRScanner = false
-                roomCodeInput = scannedCode
-                Task { await walkieVM.joinRoom(code: scannedCode) }
+                Task { await walkieVM.joinRoom(code: code) }
             }
         }
     }
 
-    private var headerBar: some View {
+    private var header: some View {
         HStack(spacing: 10) {
             Button(action: onBack) {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.left")
                         .font(.subheadline.weight(.bold))
-                    Text("Face-to-Face")
+                    Text(copy.backToF2f)
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                 }
-                .foregroundStyle(KhuuTheme.deepTeal)
+                .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(KhuuTheme.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Tw.teal600.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(copy.backAria)
 
             Spacer()
 
-            VStack(spacing: 1) {
-                Text("2-Phone Walkie")
-                    .font(.headline.weight(.bold))
-                Text("Zero-login private rooms")
-                    .font(.caption2)
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+            Picker(copy.yourLanguageLabel, selection: Binding(
+                get: { walkieVM.myLang },
+                set: { walkieVM.setMyLang($0) }
+            )) {
+                Text("ไทย").tag(LanguageCode.th)
+                Text("EN").tag(LanguageCode.en)
+                Text("ET").tag(LanguageCode.et)
             }
-
-            Spacer()
-            Color.clear.frame(width: 84, height: 1)
+            .pickerStyle(.segmented)
+            .frame(width: 148)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -105,78 +117,71 @@ public struct WalkiePairingView: View {
         }
     }
 
-    private func resumeCard(code: String) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            Task { await walkieVM.joinRoom(code: code) }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "arrow.clockwise.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Resume Previous Room")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                    Text("Code \(code) · Tap to reconnect")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-                Spacer()
-                if walkieVM.isLoading {
-                    ProgressView().tint(.white)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-            }
-            .padding(16)
-            .background(KhuuTheme.deepSapphire, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    private var heroCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 48, height: 48)
+                .background(KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            Text(copy.pairingTitle)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .thaiText(lineSpacing: 4)
+
+            Text(copy.pairingSubtitle)
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .multilineTextAlignment(.center)
+                .thaiText(lineSpacing: 3)
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 8)
     }
 
-    private var profileCard: some View {
+    private var identityCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("YOUR PROFILE ON THIS PHONE")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
+            Text(copy.yourLanguageLabel)
+                .font(.caption.weight(.bold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(lineSpacing: 2)
 
-            TextField("Your Name", text: $walkieVM.myName)
-                .font(.body.weight(.medium))
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .onChange(of: walkieVM.myName) { _, _ in walkieVM.savePreferences() }
-
-            HStack(spacing: 6) {
-                ForEach([LanguageCode.en, .et, .th]) { code in
-                    let selected = walkieVM.myLang == code
+            HStack(spacing: 8) {
+                ForEach(LanguageCode.allCases) { lang in
+                    let selected = walkieVM.myLang == lang
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        walkieVM.myLang = code
-                        walkieVM.savePreferences()
+                        walkieVM.setMyLang(lang)
                     } label: {
-                        Text(code.fullLabel)
-                            .font(.caption.weight(.bold))
+                        Text(langLabel(lang))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(selected ? .white : KhuuTheme.primaryText(colorScheme))
                             .frame(maxWidth: .infinity)
-                            .frame(height: 36)
+                            .padding(.vertical, 10)
                             .background(
-                                selected ? KhuuTheme.accent(for: code) : KhuuTheme.elevatedSurface(colorScheme),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                selected ? KhuuTheme.accentFill(for: lang, colorScheme) : KhuuTheme.elevatedSurface(colorScheme),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                     }
                     .buttonStyle(.plain)
+                    .sensoryFeedback(.selection, trigger: walkieVM.myLang)
                 }
             }
 
-            Picker("Gender & Thai Particle", selection: $walkieVM.myGender) {
-                ForEach(SpeakerGender.allCases) { g in
-                    Text(g.shortLabel(for: walkieVM.myLang)).tag(g)
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(copy.yourNameLabel)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                TextField(copy.yourNamePlaceholder, text: $walkieVM.myName)
+                    .font(.body)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Picker("Gender", selection: $walkieVM.myGender) {
+                Text("♂").tag(SpeakerGender.male)
+                Text("♀").tag(SpeakerGender.female)
+                Text("○").tag(SpeakerGender.neutral)
             }
             .pickerStyle(.segmented)
         }
@@ -189,20 +194,24 @@ public struct WalkiePairingView: View {
     }
 
     private var createRoomCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("START A NEW ROOM")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+        VStack(alignment: .leading, spacing: 10) {
+            Text(copy.createRoomTitle)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .thaiText(lineSpacing: 3)
 
-            TextField("Room name (optional, e.g. Bangkok Trip)", text: $roomNameInput)
+            Text(copy.createRoomDesc)
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(lineSpacing: 3)
+
+            TextField(copy.defaultRoomName, text: $roomNameInput)
                 .font(.body)
                 .padding(.horizontal, 12)
-                .frame(height: 44)
+                .padding(.vertical, 10)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 Task {
                     await walkieVM.createRoom(
                         roomName: roomNameInput,
@@ -213,17 +222,19 @@ public struct WalkiePairingView: View {
             } label: {
                 HStack(spacing: 8) {
                     if walkieVM.isLoading {
-                        ProgressView().tint(.white)
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text(copy.creatingRoom)
+                            .font(.body.weight(.bold))
                     } else {
-                        Image(systemName: "plus.bubble.fill")
-                        Text("Create Walkie Room")
+                        Image(systemName: "plus.circle.fill")
+                        Text(copy.createRoomBtn)
                             .font(.body.weight(.bold))
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .background(KhuuTheme.deepTeal, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(KhuuTheme.accentFill(for: .th, colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(walkieVM.isLoading)
@@ -237,14 +248,19 @@ public struct WalkiePairingView: View {
     }
 
     private var joinRoomCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("JOIN PARTNER'S ROOM")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(copy.joinRoomTitle)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                .thaiText(lineSpacing: 3)
+
+            Text(copy.joinRoomDesc)
+                .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(lineSpacing: 3)
 
             HStack(spacing: 10) {
-                TextField("6-CHAR CODE", text: $roomCodeInput)
+                TextField(copy.roomCodePlaceholder, text: $roomCodeInput)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
                     .keyboardType(.asciiCapable)
@@ -261,37 +277,42 @@ public struct WalkiePairingView: View {
                     }
 
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showQRScanner = true
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: "qrcode.viewfinder")
                             .font(.title3.weight(.semibold))
-                        Text("Scan")
+                        Text(copy.scanBtn)
                             .font(.caption2.weight(.bold))
                     }
-                    .foregroundStyle(KhuuTheme.deepSapphire)
+                    .foregroundStyle(KhuuTheme.accentText(for: .en, colorScheme))
                     .frame(width: 64, height: 50)
-                    .background(KhuuTheme.sapphire.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(Tw.blue600.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(copy.scanTitle)
             }
 
             let canJoin = roomCodeInput.count == 6 && !walkieVM.isLoading
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 Task { await walkieVM.joinRoom(code: roomCodeInput) }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                    Text("Join Room")
-                        .font(.body.weight(.bold))
+                    if walkieVM.isLoading {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text(copy.joiningRoom)
+                            .font(.body.weight(.bold))
+                    } else {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                        Text(copy.joinRoomBtn)
+                            .font(.body.weight(.bold))
+                    }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
                 .background(
-                    canJoin ? KhuuTheme.deepSapphire : KhuuTheme.secondaryText(colorScheme).opacity(0.35),
+                    canJoin ? KhuuTheme.accentFill(for: .en, colorScheme) : KhuuTheme.secondaryText(colorScheme).opacity(0.35),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
             }
@@ -304,5 +325,13 @@ public struct WalkiePairingView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
         )
+    }
+
+    private func langLabel(_ lang: LanguageCode) -> String {
+        switch lang {
+        case .th: return copy.myLangThai
+        case .en: return copy.myLangEnglish
+        case .et: return copy.myLangEstonian
+        }
     }
 }

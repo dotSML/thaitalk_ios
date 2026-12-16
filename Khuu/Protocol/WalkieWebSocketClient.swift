@@ -1,6 +1,13 @@
 import Foundation
 import os
 
+public enum WalkieWSConnectionState: String, Sendable, Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting
+}
+
 /// Native `URLSessionWebSocketTask` client for self-hosted `/ws/walkie` real-time rooms.
 public final class WalkieWebSocketClient: @unchecked Sendable {
     private struct State: Sendable {
@@ -13,6 +20,7 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         var memberToken: String?
         var reconnectAttempt: Int = 0
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
+        var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
     }
 
     private let keychain: KeychainStore
@@ -22,6 +30,11 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
     public var onEvent: (@Sendable (WalkieServerEvent) -> Void)? {
         get { lock.withLock { $0.onEvent } }
         set { lock.withLock { $0.onEvent = newValue } }
+    }
+
+    public var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)? {
+        get { lock.withLock { $0.onStateChange } }
+        set { lock.withLock { $0.onStateChange = newValue } }
     }
 
     public init(keychain: KeychainStore) {
@@ -49,10 +62,11 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
             return state.generation
         }
         openSocket(roomCode: roomCode.uppercased(), memberToken: memberToken, generation: gen)
+        lock.withLock { $0.onStateChange }?(.connecting)
     }
 
     public func disconnect() {
-        let (task, recv, ping) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (task, recv, ping, cb) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?) in
             state.generation &+= 1
             state.isClosed = true
             state.roomCode = nil
@@ -60,14 +74,16 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
+            let cb = state.onStateChange
             state.task = nil
             state.receiveTask = nil
             state.pingTask = nil
-            return (t, r, p)
+            return (t, r, p, cb)
         }
         recv?.cancel()
         ping?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
+        cb?(.disconnected)
     }
 
     public func sendPresence(_ status: WalkieMemberStatus) {
@@ -131,11 +147,14 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
                 }
                 guard let event = try? WalkieServerEvent.decode(from: data) else { continue }
                 if case .snapshot = event {
-                    lock.withLock { state in
+                    let stateCb = lock.withLock { state -> (@Sendable (WalkieWSConnectionState) -> Void)? in
                         if state.generation == generation {
                             state.reconnectAttempt = 0
+                            return state.onStateChange
                         }
+                        return nil
                     }
+                    stateCb?(.connected)
                 }
                 let cb = lock.withLock { $0.onEvent }
                 cb?(event)

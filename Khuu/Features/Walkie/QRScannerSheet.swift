@@ -6,10 +6,24 @@ import UIKit
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     public let onCodeScanned: (String) -> Void
+    public let title: String
+    public let hint: String
+    public let invalidMessage: String
+    public let cancelTitle: String
 
     @State private var invalidCodeMessage: String? = nil
 
-    public init(onCodeScanned: @escaping (String) -> Void) {
+    public init(
+        title: String = "Scan Walkie QR",
+        hint: String = "Point camera at your partner's Khuu QR code",
+        invalidMessage: String = "Not a Khuu room QR code",
+        cancelTitle: String = "Cancel",
+        onCodeScanned: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.hint = hint
+        self.invalidMessage = invalidMessage
+        self.cancelTitle = cancelTitle
         self.onCodeScanned = onCodeScanned
     }
 
@@ -22,7 +36,7 @@ public struct QRScannerSheet: View {
                         onCodeScanned(code)
                     },
                     onInvalidCode: {
-                        invalidCodeMessage = "Not a Khuu room QR code"
+                        invalidCodeMessage = invalidMessage
                         Task {
                             try? await Task.sleep(for: .seconds(1.8))
                             invalidCodeMessage = nil
@@ -42,7 +56,7 @@ public struct QRScannerSheet: View {
                             .background(KhuuTheme.dangerRed.opacity(0.9), in: Capsule())
                             .transition(.opacity)
                     }
-                    Text("Point camera at your partner's Khuu QR code")
+                    Text(hint)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
@@ -51,11 +65,11 @@ public struct QRScannerSheet: View {
                         .padding(.bottom, 32)
                 }
             }
-            .navigationTitle("Scan Walkie QR")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(cancelTitle) { dismiss() }
                 }
             }
         }
