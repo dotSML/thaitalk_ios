@@ -10,6 +10,7 @@ public struct KhuuApp: App {
 
     public var body: some Scene {
         WindowGroup {
+            let offlineService = container.offlineService
             RootContentView(container: container)
                 .preferredColorScheme(container.conversationVM.settings.appearance.colorScheme)
                 .task {
@@ -30,8 +31,8 @@ public struct KhuuApp: App {
                         break
                     }
                 }
-                .translationTask(container.offlineService.translationConfiguration) { session in
-                    await container.offlineService.handleTranslationTaskSession(session)
+                .translationTask(offlineService.translationConfiguration) { session in
+                    await offlineService.handleTranslationTaskSession(session)
                 }
         }
     }
