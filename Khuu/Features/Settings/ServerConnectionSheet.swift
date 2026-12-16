@@ -20,7 +20,7 @@ public struct ServerConnectionSheet: View {
         self.offlineService = offlineService
     }
 
-    public static func formatSampleRate(_ hz: Int) -> String {
+    nonisolated public static func formatSampleRate(_ hz: Int) -> String {
         guard hz > 0 else { return "—" }
         if hz % 1000 == 0 {
             return "\(hz / 1000) kHz"

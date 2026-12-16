@@ -371,6 +371,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         let (inputSequence, inputBuilder) = AsyncStream.makeStream(of: AnalyzerInput.self)
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzerBox = SpeechAnalyzerBox(analyzer)
 
         let collectTask = Task<String, Error> {
             var chunks: [String] = []
@@ -400,10 +401,16 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         } onCancel: {
             inputBuilder.finish()
             collectTask.cancel()
+            let box = analyzerBox
             Task {
-                await analyzer.cancelAndFinishNow()
+                await box.analyzer.cancelAndFinishNow()
             }
         }
+    }
+
+    private final class SpeechAnalyzerBox: @unchecked Sendable {
+        let analyzer: SpeechAnalyzer
+        init(_ analyzer: SpeechAnalyzer) { self.analyzer = analyzer }
     }
 
     nonisolated private static func convertBufferToEndOfStream(
@@ -447,7 +454,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 chunks.append(chunk)
                 totalFrames += chunk.frameLength
             }
-            if status == .endOfStream || status == .error || (status == .noDataNow && chunk.frameLength == 0) {
+            if status == .endOfStream || status == .error || (status == .inputRanDry && chunk.frameLength == 0) {
                 break
             }
         }

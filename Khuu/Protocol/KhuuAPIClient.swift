@@ -165,7 +165,7 @@ public extension KhuuAPIProviding {
 }
 
 /// Strips sensitive auth headers on cross-origin or HTTPS->HTTP downgrade redirects.
-private final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+private final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

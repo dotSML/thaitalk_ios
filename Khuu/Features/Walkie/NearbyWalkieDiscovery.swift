@@ -93,14 +93,14 @@ public final class NearbyWalkieDiscovery: NSObject {
 
     /// Generates a unique ASCII peer ID guaranteed to be 1...63 UTF-8 bytes so iOS 16+ devices
     /// never collide on generic `"iPhone"` names or throw `NSInvalidArgumentException` on >63B names.
-    public static func makeSafePeerDisplayName(deviceId: String) -> String {
-        let asciiOnly = deviceId.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    nonisolated public static func makeSafePeerDisplayName(deviceId: String) -> String {
+        let asciiOnly = deviceId.filter { ch in ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-") }
         let suffix = asciiOnly.isEmpty ? String(UUID().uuidString.prefix(12)) : String(asciiOnly.prefix(48))
         return "khuu-\(suffix)"
     }
 
     /// Validates strict 6-character ASCII alphanumeric Walkie room codes (`A-Z0-9`).
-    public static func isValidRoomCode(_ raw: String) -> Bool {
+    nonisolated public static func isValidRoomCode(_ raw: String) -> Bool {
         let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard upper.count == 6 else { return false }
         return upper.allSatisfy { ch in
@@ -110,7 +110,7 @@ public final class NearbyWalkieDiscovery: NSObject {
 
     /// Truncates a string on grapheme boundaries to stay strictly within `maxBytes` UTF-8 bytes
     /// (critical for Bonjour TXT discovery records containing 3-byte Thai characters).
-    public static func truncateUTF8(_ value: String, maxBytes: Int) -> String {
+    nonisolated public static func truncateUTF8(_ value: String, maxBytes: Int) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard maxBytes > 0, trimmed.utf8.count > maxBytes else { return trimmed }
         var out = ""
@@ -203,6 +203,13 @@ public final class NearbyWalkieDiscovery: NSObject {
         stopBrowsingInternal(clearDesired: false)
     }
 
+    private func handleDiscoveryError(_ description: String, code: Int?) {
+        if code == -72008 || description.lowercased().contains("policy") {
+            localNetworkDenied = true
+        }
+        lastError = description
+    }
+
     /// Resumes any Bonjour advertising/browsing paused when the app backgrounded.
     public func resumeIfNeeded() {
         if let adv = desiredAdvertising, !isAdvertising {
@@ -215,11 +222,7 @@ public final class NearbyWalkieDiscovery: NSObject {
 
     private func handleDiscoveryError(_ error: Error) {
         let nsErr = error as NSError
-        // NSNetServicesPolicyDeniedError (-72008) / Local Network permission denied
-        if nsErr.code == -72008 || nsErr.localizedDescription.lowercased().contains("policy") {
-            localNetworkDenied = true
-        }
-        lastError = error.localizedDescription
+        handleDiscoveryError(error.localizedDescription, code: nsErr.code)
     }
 }
 
@@ -243,10 +246,12 @@ extension NearbyWalkieDiscovery: MCNearbyServiceAdvertiserDelegate {
         didNotStartAdvertisingPeer error: Error
     ) {
         let advId = ObjectIdentifier(advertiser)
+        let message = error.localizedDescription
+        let nsCode = (error as NSError).code
         Task { @MainActor [weak self] in
             guard let self, let current = self.advertiser, ObjectIdentifier(current) == advId else { return }
             self.isAdvertising = false
-            self.handleDiscoveryError(error)
+            self.handleDiscoveryError(message, code: nsCode)
         }
     }
 }
@@ -306,10 +311,12 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
         didNotStartBrowsingForPeers error: Error
     ) {
         let browserId = ObjectIdentifier(browser)
+        let message = error.localizedDescription
+        let nsCode = (error as NSError).code
         Task { @MainActor [weak self] in
             guard let self, let current = self.browser, ObjectIdentifier(current) == browserId else { return }
             self.isBrowsing = false
-            self.handleDiscoveryError(error)
+            self.handleDiscoveryError(message, code: nsCode)
         }
     }
 }

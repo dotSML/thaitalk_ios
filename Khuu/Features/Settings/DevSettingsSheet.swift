@@ -264,9 +264,6 @@ public struct DevSettingsSheet: View {
                 Button("Reset All", role: .destructive) {
                     draftClient = ClientDevConfig()
                     draftServer = ServerDevConfig()
-                    vm.devSettings.client = draftClient
-                    vm.devSettings.server = draftServer
-                    vm.persistDevSettings()
                 }
             }
             .searchable(text: $searchQuery, prompt: "Filter settings")

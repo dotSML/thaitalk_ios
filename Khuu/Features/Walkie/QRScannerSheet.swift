@@ -165,7 +165,7 @@ public struct QRScannerSheet: View {
     /// - A `khuu://` deep link containing `?room=XXXXXX`
     /// - An `http(s)://` URL containing both `mode=walkie` and `room=XXXXXX`
     /// - A bare 6-character ASCII `A-Z0-9` code
-    public static func extractRoomCode(from raw: String) -> String? {
+    nonisolated public static func extractRoomCode(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -235,6 +235,13 @@ private final class CaptureSessionHolder: @unchecked Sendable {
     }
 }
 
+private final class WeakScannerControllerBox: @unchecked Sendable {
+    weak var controller: QRScannerViewController?
+    init(_ controller: QRScannerViewController) {
+        self.controller = controller
+    }
+}
+
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var unavailableMessage: String = "Camera unavailable on this device"
     var onDetected: ((String) -> Void)?
@@ -264,14 +271,15 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         updatePreviewRotation()
         guard !didEmit else { return }
         let holder = self.holder
-        holder.queue.async { [weak self] in
+        let ownerBox = WeakScannerControllerBox(self)
+        holder.queue.async {
             guard holder.isConfigured else { return }
             if !holder.session.isRunning {
                 holder.session.startRunning()
             }
             let running = holder.session.isRunning
-            Task { @MainActor [weak self] in
-                self?.onCameraStateChange?(running, false)
+            Task { @MainActor in
+                ownerBox.controller?.onCameraStateChange?(running, false)
             }
         }
     }
@@ -290,7 +298,8 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     private func configureAndStartSession() {
         let holder = self.holder
-        holder.queue.async { [weak self] in
+        let ownerBox = WeakScannerControllerBox(self)
+        holder.queue.async {
             let session = holder.session
             session.beginConfiguration()
             var configuredOK = false
@@ -302,7 +311,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                 if session.canAddOutput(output) {
                     session.addOutput(output)
                     if output.availableMetadataObjectTypes.contains(.qr) {
-                        output.setMetadataObjectsDelegate(self, queue: .main)
+                        output.setMetadataObjectsDelegate(ownerBox.controller, queue: .main)
                         output.metadataObjectTypes = [.qr]
                         configuredOK = true
                     }
@@ -314,14 +323,14 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
             if configuredOK {
                 session.startRunning()
                 let running = session.isRunning
-                Task { @MainActor [weak self] in
-                    self?.updatePreviewRotation()
-                    self?.onCameraStateChange?(running, false)
+                Task { @MainActor in
+                    ownerBox.controller?.updatePreviewRotation()
+                    ownerBox.controller?.onCameraStateChange?(running, false)
                 }
             } else {
-                Task { @MainActor [weak self] in
-                    self?.showUnavailableLabel()
-                    self?.onCameraStateChange?(false, true)
+                Task { @MainActor in
+                    ownerBox.controller?.showUnavailableLabel()
+                    ownerBox.controller?.onCameraStateChange?(false, true)
                 }
             }
         }
