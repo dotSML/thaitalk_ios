@@ -78,7 +78,7 @@ public final class NowPlayingSessionController {
             image = rendered
         }
 
-        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        let artwork = Self.makeArtwork(image: image)
         let info: [String: Any] = [
             MPMediaItemPropertyTitle: snapshot.nowPlayingTitle,
             MPMediaItemPropertyArtist: snapshot.nowPlayingArtist,
@@ -103,8 +103,7 @@ public final class NowPlayingSessionController {
             MPNowPlayingInfoPropertyPlaybackRate: isMuted ? 0.0 : 1.0,
         ]
         if let appIcon = UIImage(named: "AppIcon") {
-            let artwork = MPMediaItemArtwork(boundsSize: appIcon.size) { _ in appIcon }
-            info[MPMediaItemPropertyArtwork] = artwork
+            info[MPMediaItemPropertyArtwork] = Self.makeArtwork(image: appIcon)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = isMuted ? .paused : .playing
@@ -129,6 +128,25 @@ public final class NowPlayingSessionController {
         center.likeCommand.isActive = (snapshot.tone == .couple)
     }
 
+    /// Builds `MPMediaItemArtwork` in a `nonisolated` context so Swift 6 does NOT wrap the Obj-C
+    /// `requestHandler` block in a `@MainActor` executor check (`_swift_task_checkIsolatedSwift`),
+    /// which would crash when `MPNowPlayingInfoCenter` reads artwork on its background `accessQueue`.
+    nonisolated public static func makeArtwork(image: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+
+    /// Registers an `MPRemoteCommand` target in a `nonisolated` context so MediaRemote callbacks
+    /// arriving on background queues never trip Swift 6's `@MainActor` executor assertion.
+    nonisolated private static func bindRemoteCommand(
+        _ command: MPRemoteCommand,
+        action: @escaping @Sendable () -> Void
+    ) -> Any {
+        command.addTarget { _ in
+            action()
+            return .success
+        }
+    }
+
     private func registerCommands() {
         let center = MPRemoteCommandCenter.shared()
 
@@ -137,15 +155,14 @@ public final class NowPlayingSessionController {
         center.skipBackwardCommand.isEnabled = false
 
         center.togglePlayPauseCommand.isEnabled = true
-        toggleTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        toggleTarget = Self.bindRemoteCommand(center.togglePlayPauseCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onToggleMute?()
             }
-            return .success
         }
 
         center.playCommand.isEnabled = true
-        playTarget = center.playCommand.addTarget { [weak self] _ in
+        playTarget = Self.bindRemoteCommand(center.playCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 if let setMuted = self?.onSetMuted {
                     setMuted(false)
@@ -153,11 +170,10 @@ public final class NowPlayingSessionController {
                     self?.onToggleMute?()
                 }
             }
-            return .success
         }
 
         center.pauseCommand.isEnabled = true
-        pauseTarget = center.pauseCommand.addTarget { [weak self] _ in
+        pauseTarget = Self.bindRemoteCommand(center.pauseCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 if let setMuted = self?.onSetMuted {
                     setMuted(true)
@@ -165,44 +181,39 @@ public final class NowPlayingSessionController {
                     self?.onToggleMute?()
                 }
             }
-            return .success
         }
 
         center.nextTrackCommand.isEnabled = true
-        nextTarget = center.nextTrackCommand.addTarget { [weak self] _ in
+        nextTarget = Self.bindRemoteCommand(center.nextTrackCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onInterruptOrCommit?()
             }
-            return .success
         }
 
         center.previousTrackCommand.isEnabled = true
-        prevTarget = center.previousTrackCommand.addTarget { [weak self] _ in
+        prevTarget = Self.bindRemoteCommand(center.previousTrackCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onReplayLast?()
             }
-            return .success
         }
 
         center.likeCommand.isEnabled = true
         center.likeCommand.localizedTitle = "Cycle Tone"
         center.likeCommand.localizedShortTitle = "Tone"
-        likeTarget = center.likeCommand.addTarget { [weak self] _ in
+        likeTarget = Self.bindRemoteCommand(center.likeCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onCycleTone?()
             }
-            return .success
         }
 
         center.bookmarkCommand.isEnabled = true
         center.bookmarkCommand.localizedTitle = "Slow Replay"
         center.bookmarkCommand.localizedShortTitle = "Slow"
         center.bookmarkCommand.isActive = false
-        bookmarkTarget = center.bookmarkCommand.addTarget { [weak self] _ in
+        bookmarkTarget = Self.bindRemoteCommand(center.bookmarkCommand) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onSlowReplayLast?()
             }
-            return .success
         }
     }
 

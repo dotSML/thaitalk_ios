@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import MediaPlayer
 import UIKit
 import XCTest
 @testable import Khuu
@@ -298,6 +299,36 @@ final class CarPlaySupportTests: XCTestCase {
         )
         let idleImage = NowPlayingCardRenderer.renderCardImage(for: idleSnap)
         XCTAssertEqual(idleImage.size, CGSize(width: 600, height: 600))
+    }
+
+    private struct SendableArtworkBox: @unchecked Sendable {
+        let artwork: MPMediaItemArtwork
+    }
+
+    /// Regression test for Swift 6 `_swift_task_checkIsolatedSwift` SIGTRAP crash when
+    /// `MPNowPlayingInfoCenter` invokes `MPMediaItemArtwork`'s request handler on a background queue.
+    func testNowPlayingArtworkRequestHandlerIsSafeOffMainActor() async {
+        let box = await MainActor.run {
+            let snap = CarPlaySurfaceSnapshot.build(
+                liveState: .listening,
+                isMicMuted: false,
+                isPlayingLiveAudio: false,
+                settings: UserSettings(),
+                activeTurns: [],
+                turns: [],
+                isCarAudio: true,
+                carPortName: "CarPlay"
+            )
+            let image = NowPlayingCardRenderer.renderCardImage(for: snap)
+            return SendableArtworkBox(artwork: NowPlayingSessionController.makeArtwork(image: image))
+        }
+        let fetchedSize: CGSize? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let fetched = box.artwork.image(at: CGSize(width: 600, height: 600))
+                continuation.resume(returning: fetched?.size)
+            }
+        }
+        XCTAssertEqual(fetchedSize, CGSize(width: 600, height: 600))
     }
 
     @MainActor
