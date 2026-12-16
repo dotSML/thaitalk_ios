@@ -27,7 +27,6 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         let shield = AdaptiveEchoShield()
         let endedAt: Double = 1000
 
-        // During active playback -> shielded
         let active = shield.evaluate(
             EchoShieldInput(
                 nowMs: 950,
@@ -46,7 +45,6 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertTrue(active.shielded)
         XCTAssertEqual(active.reason, .activePlayback)
 
-        // 200ms after playback ended (< 360ms floor) -> still decayTail even if quiet
         let early = shield.evaluate(
             EchoShieldInput(
                 nowMs: endedAt + 200,
@@ -65,7 +63,6 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertTrue(early.shielded)
         XCTAssertEqual(early.reason, .decayTail)
 
-        // After 360ms floor: 3 consecutive 20ms quiet frames (= 60ms) reopens shield
         for step in 0..<2 {
             let settling = shield.evaluate(
                 EchoShieldInput(
@@ -105,6 +102,168 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertFalse(reopened.shielded)
         XCTAssertTrue(reopened.justReopened)
         XCTAssertEqual(reopened.reason, .open)
+    }
+
+    func testHalfDuplexHonorsExternalPlaybackEndedAtMsTail() {
+        let shield = AdaptiveEchoShield()
+        // Replay ended at 2000ms while live playbackEndedAtMs is older (500ms)
+        let decision = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 2150,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 500,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.001,
+                noiseFloor: 0.004,
+                fullDuplex: false,
+                externalPlaybackEndedAtMs: 2000
+            )
+        )
+        XCTAssertTrue(decision.shielded)
+        XCTAssertEqual(decision.reason, .decayTail)
+    }
+
+    func testModelRespondingFourSecondTimeoutAndVoiceOutputMuted() {
+        let shield = AdaptiveEchoShield()
+
+        let within4s = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 4999,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: true,
+                modelRespondingAtMs: 1000,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.002,
+                noiseFloor: 0.004
+            )
+        )
+        XCTAssertTrue(within4s.shielded)
+        XCTAssertEqual(within4s.reason, .activePlayback)
+
+        // At >= 4000ms timeout, shield reopens
+        let after4s = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 5000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: true,
+                modelRespondingAtMs: 1000,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.002,
+                noiseFloor: 0.004
+            )
+        )
+        XCTAssertFalse(after4s.shielded)
+        XCTAssertTrue(after4s.justReopened)
+
+        // When voiceOutputMuted is true, modelResponding does NOT shield
+        let mutedVoice = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1500,
+                turnMode: "auto",
+                voiceOutputMuted: true,
+                modelResponding: true,
+                modelRespondingAtMs: 1000,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.002,
+                noiseFloor: 0.004
+            )
+        )
+        XCTAssertFalse(mutedVoice.shielded)
+    }
+
+    func testFullDuplexForcedHoldAndNoisyRoomDecayMax() {
+        let shield = AdaptiveEchoShield(initialConfig: AdaptiveEchoShieldConfig(decayMinMs: 300, decayMaxMs: 700))
+
+        // Full-duplex ignores activeLiveSourcesCount and modelResponding
+        let fdLive = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: true,
+                modelRespondingAtMs: 900,
+                activeLiveSourcesCount: 2,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 950,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.05,
+                noiseFloor: 0.005,
+                fullDuplex: true
+            )
+        )
+        XCTAssertFalse(fdLive.shielded)
+
+        // Forced hold still shields
+        let forced = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 1000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 1200,
+                frameRms: 0.001,
+                noiseFloor: 0.005,
+                fullDuplex: true
+            )
+        )
+        XCTAssertTrue(forced.shielded)
+        XCTAssertEqual(forced.reason, .decayTail)
+
+        // Noisy room stays shielded past decayMinMs until decayMaxMs elapses
+        let noisyMid = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 2500, // 500ms after endedAt=2000 (between 300 and 700)
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 2000,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.09,
+                noiseFloor: 0.005
+            )
+        )
+        XCTAssertTrue(noisyMid.shielded)
+
+        let noisyMax = shield.evaluate(
+            EchoShieldInput(
+                nowMs: 2700, // >= decayMaxMs (700)
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 2000,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.09,
+                noiseFloor: 0.005
+            )
+        )
+        XCTAssertFalse(noisyMax.shielded)
+        XCTAssertEqual(noisyMax.reason, .open)
     }
 
     func testFullDuplexSessionPolicy() {

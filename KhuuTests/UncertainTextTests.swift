@@ -3,9 +3,6 @@ import XCTest
 
 final class UncertainTextTests: XCTestCase {
     func testThaiCombiningMarksUTF16OffsetsSliceExactly() {
-        // Thai string with stacked vowels & tone marks:
-        // "ฉันชอบกินน้ำแข็งใสมากครับ"
-        // In JS/Node (UTF-16), "น้ำแข็งใส" starts at UTF-16 offset 9 and ends at 18 (9 UTF-16 code units).
         let text = "ฉันชอบกินน้ำแข็งใสมากครับ"
         let target = "น้ำแข็งใส"
         let ns = text as NSString
@@ -30,18 +27,28 @@ final class UncertainTextTests: XCTestCase {
         XCTAssertNil(segments[2].span)
     }
 
-    func testDriftSearchRecoversSlightlyShiftedSpan() {
-        let text = "Let us meet at Chiang Mai station at 14:30"
-        let span = UncertainSpan(
-            start: 10, // drifted by 5 code units
-            end: 20,
-            text: "Chiang Mai",
-            confidence: 0.62,
-            isEntityOrNumber: true
-        )
+    func testDriftSearchRecoversSlightlyShiftedSpanAndPicksNearestDuplicate() {
+        let text = "go go to go home"
+        // "go" occurs at UTF-16 offsets 0, 3, and 9. A drifted span targeting offset 10 must pick the one at 9, NOT 0 or 3.
+        let span = UncertainSpan(start: 10, end: 12, text: "go", confidence: 0.52)
         let segments = UncertainTextSegmenter.segment(text: text, spans: [span])
         XCTAssertEqual(segments.map(\.text).joined(), text)
-        XCTAssertEqual(segments.first(where: { $0.span != nil })?.text, "Chiang Mai")
+        XCTAssertEqual(segments.count, 3)
+        XCTAssertEqual(segments[0].text, "go go to ")
+        XCTAssertEqual(segments[1].text, "go")
+        XCTAssertNotNil(segments[1].span)
+        XCTAssertEqual(segments[2].text, " home")
+    }
+
+    func testOverlappingAndMidGraphemeSpansNeverCrashOrDuplicateText() {
+        let text = "กื้ขื้คื้"
+        // Overlapping spans splitting mid-combining-mark UTF-16 offsets
+        let spans = [
+            UncertainSpan(start: 0, end: 2, text: "กื้", confidence: 0.5),
+            UncertainSpan(start: 1, end: 5, text: "ขื้", confidence: 0.6),
+        ]
+        let segments = UncertainTextSegmenter.segment(text: text, spans: spans)
+        XCTAssertEqual(segments.map(\.text).joined(), text)
     }
 
     func testJoinCommittedAndProvisionalRespectsThaiSpacing() {

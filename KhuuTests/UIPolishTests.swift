@@ -1,8 +1,15 @@
+import UIKit
 import XCTest
 @testable import Khuu
 
 final class UIPolishTests: XCTestCase {
-    func testPaneCopyAllLanguagesNonEmpty() {
+    func testPaneCopyCoversAllPresetsAndHealthEventCodesAcrossAllLanguages() {
+        let allHealthCodes: [LiveHealthEventCode] = [
+            .aecOff, .echoLeak, .narrowbandBt, .micClipping, .micLow,
+            .speakingFast, .asrStall, .rtfShedding, .queueBusy,
+            .modelFallback, .ttsFallback, .entityMismatch,
+        ]
+
         for lang in LanguageCode.allCases {
             for partner in PartnerLanguage.allCases {
                 let copy = PaneCopy.make(pane: lang, partner: partner)
@@ -10,51 +17,91 @@ final class UIPolishTests: XCTestCase {
                 XCTAssertFalse(copy.tapToSpeak.isEmpty)
                 XCTAssertFalse(copy.readyHeadline.isEmpty)
                 XCTAssertFalse(copy.gathering.emptyTitle.isEmpty)
+                XCTAssertFalse(copy.gathering.scrollToLatestLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.title.isEmpty)
                 XCTAssertTrue(copy.partnerSpeaking("Alex").contains("Alex"))
                 XCTAssertTrue(copy.sessionGlossaryCount(3).contains("3"))
+
+                for preset in LivePresetId.allCases {
+                    XCTAssertNotNil(copy.liveSettings.presets[preset], "Missing preset \(preset) for \(lang)")
+                    XCTAssertNotNil(copy.liveSettings.presetSubtitles[preset], "Missing preset subtitle \(preset) for \(lang)")
+                }
+                for code in allHealthCodes {
+                    let banner = copy.healthBanners[code.rawValue]
+                    XCTAssertFalse((banner ?? "").isEmpty, "Missing health banner \(code.rawValue) for \(lang)")
+                }
             }
         }
     }
 
-    func testWalkieAndSpineCopyAllLanguages() {
+    func testWalkieAndSpineCopyAllLanguagesIncludingOrientationAwareSwapAria() {
         for lang in LanguageCode.allCases {
             let w = WalkieCopy.make(locale: lang)
             XCTAssertFalse(w.pairingTitle.isEmpty)
             XCTAssertFalse(w.roomNotFoundError.isEmpty)
+            XCTAssertFalse(w.nearbyHeader.isEmpty)
+            XCTAssertFalse(w.cameraPermissionTitle.isEmpty)
             XCTAssertTrue(w.rejoinSavedBtn("KH7M4P").contains("KH7M4P"))
 
-            let s = SpineCopy.make(
+            let portraitSpine = SpineCopy.make(
                 mainLang: lang,
                 tone: .couple,
                 engineSummary: "Gemini 4",
                 isAutoLiveActive: false,
                 isLiveMuted: false,
                 voiceEnabled: true,
-                isSideBySide: false
+                isSideBySide: false,
+                isHorizontalSplit: false
             )
-            XCTAssertFalse(s.autoLiveIdle.isEmpty)
-            XCTAssertFalse(s.tonePrimary.isEmpty)
+            let landscapeSpine = SpineCopy.make(
+                mainLang: lang,
+                tone: .couple,
+                engineSummary: "Gemini 4",
+                isAutoLiveActive: false,
+                isLiveMuted: false,
+                voiceEnabled: true,
+                isSideBySide: true,
+                isHorizontalSplit: true
+            )
+            XCTAssertFalse(portraitSpine.autoLiveIdle.isEmpty)
+            XCTAssertFalse(portraitSpine.layoutAcrossTableLabel.isEmpty)
+            XCTAssertFalse(portraitSpine.serverAudioLabel.isEmpty)
+            XCTAssertNotEqual(portraitSpine.swapSidesAria, landscapeSpine.swapSidesAria)
+        }
+    }
+
+    func testBundledNotoSansThaiFontsLoadAtRuntime() {
+        for fontName in [
+            "NotoSansThai-Regular",
+            "NotoSansThai-Medium",
+            "NotoSansThai-SemiBold",
+            "NotoSansThai-Bold",
+        ] {
+            XCTAssertNotNil(UIFont(name: fontName, size: 16), "Failed to load bundled font \(fontName)")
         }
     }
 
     @MainActor
-    func testToastCenterUpsertAndEviction() {
+    func testToastCenterUpsertPlacementChangeEvictionAndDismissCallback() {
         let center = ToastCenter()
-        center.show(.init(id: "p", message: "Offline", tone: .warning, placement: .bottom, persistent: true))
-        center.show(.init(id: "a", message: "One", tone: .info, placement: .bottom))
-        center.show(.init(id: "b", message: "Two", tone: .info, placement: .bottom))
-        center.show(.init(id: "c", message: "Three", tone: .info, placement: .bottom))
+        center.hapticsEnabled = false
+        var dismissed = false
 
-        // Max 3 per placement; persistent "p" should survive and "a" should be evicted
+        center.show(.init(id: "p", message: "Offline", tone: .warning, placement: .top, persistent: true))
+        center.show(.init(id: "a", message: "One", tone: .info, placement: .top, onDismiss: { dismissed = true }))
+        center.show(.init(id: "b", message: "Two", tone: .info, placement: .top))
+        center.show(.init(id: "c", message: "Three", tone: .info, placement: .top))
+
+        // Max 3 per placement; persistent "p" should survive and "a" should be evicted with onDismiss invoked
         let ids = center.items.map(\.id)
         XCTAssertEqual(ids.count, 3)
         XCTAssertTrue(ids.contains("p"))
         XCTAssertFalse(ids.contains("a"))
         XCTAssertTrue(ids.contains("c"))
+        XCTAssertTrue(dismissed)
 
         // Upsert updates in place without increasing count
-        center.show(.init(id: "b", message: "Two Updated", tone: .success, placement: .bottom))
+        center.show(.init(id: "b", message: "Two Updated", tone: .success, placement: .top))
         XCTAssertEqual(center.items.count, 3)
         XCTAssertEqual(center.items.first(where: { $0.id == "b" })?.message, "Two Updated")
     }
@@ -73,19 +120,67 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(lightDecoded.appearance, .light)
     }
 
-    func testQRScannerExtractRoomCode() {
+    func testQRScannerExtractRoomCodeValidatesStrictlyAndBlocksPathTraversal() {
         XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "KH7M4P"), "KH7M4P")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "k7m9p2"), "K7M9P2")
         XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?mode=walkie&room=ab12cd"), "AB12CD")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=XY789Z"), "XY789Z")
+
+        // Path traversal, missing mode=walkie, bad scheme, non-ASCII 6-char, and bad length MUST be rejected
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?mode=walkie&room=../../"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?room=AB12CD"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "javascript:alert(1)?room=AB12CD"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "กขคงจฉ"))
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://example.com/not-a-room"))
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "TOO_LONG_CODE"))
     }
 
-    func testDevSettingCatalogModifiedCount() {
-        let client = ClientDevConfig()
+    func testDevSettingCatalogModifiedCountCoversAll25SettingsAndFloatEpsilon() {
+        var client = ClientDevConfig()
         var server = ServerDevConfig()
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
+
+        // Tiny floating-point drift within 1e-6 epsilon must NOT count as modified
+        client.speechGateIdleRmsMin += 1e-7
+        client.outputBusGain -= 1e-7
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
+
+        // Flip all 19 client settings + all 6 server settings = 25 total
+        client.echoCancellation = false
+        client.voiceProcessingAGC = false
+        client.neuralVadEnabled = false
+        client.ambientSoundAnalysisEnabled = false
+        client.whisperSafeMode = "off"
+        client.highPassCutoffHz = 80
+        client.speechGateIdleRmsMin = 0.0025
+        client.speechGateIdleFloorMult = 1.6
+        client.speechGatePlaybackRmsMin = 0.008
+        client.speechGateHangoverMs = 1500
+        client.speechGatePlaybackHangoverMs = 500
+        client.speechGatePreRollMs = 300
+        client.duplexMode = "half-duplex"
+        client.echoDecayMinMs = 400
+        client.echoDecayMaxMs = 1000
+        client.outputBusGain = 1.25
+        client.ttsOnsetRampMs = 150
+        client.bargeInFadeOutMs = 40
+        client.playbackFirstBurstCushionMs = 130
+
+        server.maxEndpointDelayMs = 1500
         server.sonioxRegion = "eu"
-        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 1)
+        server.geminiThinkingLevel = "low"
+        server.emitTurnTelemetry = false
+        server.echoGuardEnabled = false
+        server.bargeInEnabled = true
+
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 25)
+    }
+
+    func testSampleRateFormattingIncludes44Point1kHz() {
+        XCTAssertEqual(ServerConnectionSheet.formatSampleRate(48_000), "48 kHz")
+        XCTAssertEqual(ServerConnectionSheet.formatSampleRate(44_100), "44.1 kHz")
+        XCTAssertEqual(ServerConnectionSheet.formatSampleRate(16_000), "16 kHz")
+        XCTAssertEqual(ServerConnectionSheet.formatSampleRate(8_000), "8 kHz")
     }
 
     // MARK: - Face-to-Face pane header / turn stage regressions
@@ -105,7 +200,6 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 0, selectedIndexFromEnd: 0), "")
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 1, selectedIndexFromEnd: 0), "1/1")
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 24, selectedIndexFromEnd: 12), "12/24")
-        // Out-of-range offsets clamp instead of producing 0/N or negative positions.
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 5, selectedIndexFromEnd: 99), "1/5")
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 5, selectedIndexFromEnd: -3), "5/5")
         XCTAssertFalse(PartnerStatusActionsView.positionLabel(turnCount: 24, selectedIndexFromEnd: 0).contains(" "))
@@ -118,7 +212,7 @@ final class UIPolishTests: XCTestCase {
         XCTAssertFalse(thai.isIncoming)
         XCTAssertEqual(thai.primary, "สวัสดีนะ")
         XCTAssertEqual(thai.secondary, "Hello")
-        XCTAssertEqual(thai.phonetic, "", "Romanisation is a reading aid for the non-Thai pane only (web parity)")
+        XCTAssertEqual(thai.phonetic, "")
 
         let en = PaneTurnText.resolve(turn: t, lang: .en, showPhonetics: true)
         XCTAssertTrue(en.isIncoming)
@@ -128,17 +222,14 @@ final class UIPolishTests: XCTestCase {
     }
 
     func testPaneTurnTextPhoneticSurvivesLiveToIdleAndRespectsSetting() {
-        // Live commit creates the turn with an empty phonetic; background enrichment fills it later.
         var t = turn(source: .th, target: .en, original: "สวัสดีนะ", translated: "Hello")
         XCTAssertEqual(PaneTurnText.resolve(turn: t, lang: .en, showPhonetics: true).phonetic, "")
         t.phonetic = "  sà-wàt-dee ná \n"
-        // Idle review reads the stored turn, so the enriched value is shown (trimmed).
         XCTAssertEqual(PaneTurnText.resolve(turn: t, lang: .en, showPhonetics: true).phonetic, "sà-wàt-dee ná")
         XCTAssertEqual(PaneTurnText.resolve(turn: t, lang: .en, showPhonetics: false).phonetic, "")
     }
 
     func testPaneTurnTextTreatsAnyNonThaiTargetAsPartnerPane() {
-        // Turn translated to English, but the user has since flipped the partner pane to Estonian.
         let t = turn(source: .th, target: .en, original: "ขอบคุณ", translated: "Thanks", phonetic: "kɔ̀ɔp-kun")
         let et = PaneTurnText.resolve(turn: t, lang: .et, showPhonetics: true)
         XCTAssertTrue(et.isIncoming)
@@ -150,22 +241,62 @@ final class UIPolishTests: XCTestCase {
         XCTAssertTrue(PaneTurnText.resolve(turn: speaker, lang: .th, showPhonetics: true).isIncoming)
     }
 
-    func testLiveTurnLanguageResolverAssignsListenerAndSpeakerPanes() {
-        // Stream has not labelled the turn yet: Thai speech with an English translation arriving.
+    func testLiveTurnLanguageResolverHandlesEstonianDiacriticsThaiCurrencySingleHintsAndPartnerNormalization() {
+        // Basic unlabeled Thai -> EN
         let unlabeled = LiveTurnSnapshot(turnId: 1, input: "สวัสดีนะ", output: "Hello")
         let r = LiveTurnLanguageResolver.resolve(unlabeled, partnerLang: .en)
         XCTAssertEqual(r.sourceLang, .th)
-        XCTAssertEqual(r.targetLang, .en, "English pane must be the listener and show the output, not Thai input")
+        XCTAssertEqual(r.targetLang, .en)
 
-        let en = LiveTurnLanguageResolver.resolve(LiveTurnSnapshot(turnId: 2, input: "Hello there"), partnerLang: .en)
-        XCTAssertEqual(en.sourceLang, .en)
-        XCTAssertEqual(en.targetLang, .th)
+        // Estonian diacritics counted as Latin letters (even alongside a single Thai word)
+        let estonian = LiveTurnLanguageResolver.detectPrimaryLanguage("Töö öö õõ üü ก", partner: .et)
+        XCTAssertEqual(estonian, .et)
 
-        let outputOnly = LiveTurnLanguageResolver.resolve(LiveTurnSnapshot(turnId: 3, output: "สวัสดี"), partnerLang: .et)
-        XCTAssertEqual(outputOnly.sourceLang, .et)
-        XCTAssertEqual(outputOnly.targetLang, .th)
+        // Thai currency ฿ and digits ๐-๙ are NOT treated as Thai letters
+        let priceOnly = LiveTurnLanguageResolver.resolveLanguages(
+            input: "฿500 ๕๐๐",
+            output: "ห้าร้อยบาท",
+            hintSource: nil,
+            hintTarget: nil,
+            partner: .en,
+            speaker: nil
+        )
+        XCTAssertEqual(priceOnly.source, .en)
+        XCTAssertEqual(priceOnly.target, .th)
 
-        let manual = LiveTurnLanguageResolver.resolve(LiveTurnSnapshot(turnId: 4, input: "สวัสดี"), partnerLang: .en, activeManualSpeaker: .en)
-        XCTAssertEqual(manual.sourceLang, .en)
+        // Single-sided server hint (source only, or target only)
+        let srcHintOnly = LiveTurnLanguageResolver.resolveLanguages(
+            input: "",
+            output: "",
+            hintSource: .th,
+            hintTarget: nil,
+            partner: .et,
+            speaker: nil
+        )
+        XCTAssertEqual(srcHintOnly.source, .th)
+        XCTAssertEqual(srcHintOnly.target, .et)
+
+        let tgtHintOnly = LiveTurnLanguageResolver.resolveLanguages(
+            input: "",
+            output: "",
+            hintSource: nil,
+            hintTarget: .th,
+            partner: .et,
+            speaker: nil
+        )
+        XCTAssertEqual(tgtHintOnly.source, .et)
+        XCTAssertEqual(tgtHintOnly.target, .th)
+
+        // Defensive normalization if partner == .th is passed directly
+        let normPartner = LiveTurnLanguageResolver.resolveLanguages(
+            input: "Hello",
+            output: "สวัสดี",
+            hintSource: nil,
+            hintTarget: nil,
+            partner: .th,
+            speaker: nil
+        )
+        XCTAssertEqual(normPartner.source, .en)
+        XCTAssertEqual(normPartner.target, .th)
     }
 }

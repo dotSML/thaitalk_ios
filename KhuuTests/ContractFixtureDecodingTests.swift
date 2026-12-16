@@ -1,0 +1,183 @@
+import Foundation
+import XCTest
+@testable import Khuu
+
+/// Loads and decodes all 9 shared JSON contract fixtures from `contracts/fixtures/v1/*.json`
+/// bundled into `KhuuTests` resources, guaranteeing Swift DTOs & wire codecs never drift from the contract.
+final class ContractFixtureDecodingTests: XCTestCase {
+    private func loadFixtureData(_ name: String) throws -> Data {
+        let bundle = Bundle(for: Self.self)
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        if let url = bundle.url(forResource: base, withExtension: ext, subdirectory: "v1") {
+            return try Data(contentsOf: url)
+        }
+        if let url = bundle.url(forResource: base, withExtension: ext) {
+            return try Data(contentsOf: url)
+        }
+        XCTFail("Missing bundled contract fixture: \(name)")
+        throw NSError(domain: "ContractFixtures", code: 404)
+    }
+
+    func testDecodeHttpLiveCapabilitiesFixture() throws {
+        let data = try loadFixtureData("http_live_capabilities.json")
+        let caps = try JSONDecoder().decode(LiveCapabilities.self, from: data)
+        XCTAssertTrue(caps.providers.soniox)
+        XCTAssertTrue(caps.providers.gemini)
+        XCTAssertFalse(caps.providers.anthropic)
+        XCTAssertEqual(caps.defaultModel, .gemini4Hydrogen)
+        XCTAssertEqual(caps.models.count, 5)
+        XCTAssertEqual(caps.defaultTts, .gemini38Tts)
+        XCTAssertEqual(caps.ttsBackends.count, 2)
+        XCTAssertEqual(caps.defaultProModel, .gemini4Hydrogen)
+        XCTAssertEqual(caps.proModels?.count, 3)
+        XCTAssertEqual(caps.devConfigEnabled, true)
+    }
+
+    func testDecodeHttpTranslateFixture() throws {
+        struct Pair: Decodable {
+            let request: TranslateRequestDTO
+            let response: TranslateResponseDTO
+        }
+        let data = try loadFixtureData("http_translate.json")
+        let pair = try JSONDecoder().decode(Pair.self, from: data)
+        XCTAssertEqual(pair.request.sourceLang, .en)
+        XCTAssertEqual(pair.request.targetLang, .th)
+        XCTAssertEqual(pair.request.speakerMemory?.corrections.count, 1)
+        XCTAssertFalse(pair.response.translation.isEmpty)
+        XCTAssertFalse(pair.response.phonetic.isEmpty)
+        XCTAssertEqual(pair.response.alternatives.count, 1)
+        XCTAssertEqual(pair.response.detectedSourceLang, .en)
+        XCTAssertEqual(pair.response.targetLang, .th)
+    }
+
+    func testDecodeHttpVoiceTurnFixture() throws {
+        struct Pair: Decodable {
+            let request: VoiceTurnRequestDTO
+            let response: VoiceTurnResponseDTO
+        }
+        let data = try loadFixtureData("http_voice_turn.json")
+        let pair = try JSONDecoder().decode(Pair.self, from: data)
+        XCTAssertEqual(pair.request.mimeType, "audio/wav")
+        XCTAssertEqual(pair.request.targetLang, .th)
+        XCTAssertEqual(pair.response.transcript, "I am hungry")
+        XCTAssertEqual(pair.response.detectedSourceLang, .en)
+        XCTAssertNotNil(pair.response.audioBase64)
+        XCTAssertEqual(pair.response.audioMimeType, "audio/wav")
+    }
+
+    func testDecodeHttpTTSFixture() throws {
+        struct Pair: Decodable {
+            let request: TTSRequestDTO
+            let response: TTSResponseDTO
+        }
+        let data = try loadFixtureData("http_tts.json")
+        let pair = try JSONDecoder().decode(Pair.self, from: data)
+        XCTAssertEqual(pair.request.targetLang, .th)
+        XCTAssertEqual(pair.request.voiceGender, .male)
+        XCTAssertEqual(pair.response.mimeType, "audio/wav")
+        XCTAssertNotNil(Data(base64Encoded: pair.response.audioBase64))
+    }
+
+    func testDecodeHttpPhoneticEnrichFixture() throws {
+        struct Pair: Decodable {
+            let request: PhoneticEnrichRequestDTO
+            let response: PhoneticEnrichResponseDTO
+        }
+        let data = try loadFixtureData("http_phonetic_enrich.json")
+        let pair = try JSONDecoder().decode(Pair.self, from: data)
+        XCTAssertEqual(pair.request.partnerLanguage, .en)
+        XCTAssertEqual(pair.response.phonetic, "sa-wat-di khrap")
+    }
+
+    func testDecodeHttpWalkieRoomFixture() throws {
+        struct Fixture: Decodable {
+            let room: WalkieRoom
+            let member: WalkieRoomMember
+            let message: WalkieMessage
+        }
+        let data = try loadFixtureData("http_walkie_room.json")
+        let f = try JSONDecoder().decode(Fixture.self, from: data)
+        XCTAssertEqual(f.room.roomCode, "KH7M4P")
+        XCTAssertEqual(f.member.slot, .creator)
+        XCTAssertEqual(f.member.status, .online)
+        XCTAssertEqual(f.message.sourceLang, .en)
+        XCTAssertEqual(f.message.targetLang, .th)
+    }
+
+    func testDecodeAllWsLiveServerFramesFixture() throws {
+        let data = try loadFixtureData("ws_live_server_frames.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rawFrames = try XCTUnwrap(root["frames"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(rawFrames.count, 13)
+
+        for raw in rawFrames {
+            let frameData = try JSONSerialization.data(withJSONObject: raw)
+            let decoded = try ServerLiveFrame.decode(from: frameData)
+            if case .unknown(let kind) = decoded {
+                XCTFail("Contract server frame decoded as .unknown(\(kind))")
+            }
+        }
+    }
+
+    func testVerifyWsLiveClientFramesFixtureMatchesSwiftEncoder() throws {
+        let data = try loadFixtureData("ws_live_client_frames.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rawFrames = try XCTUnwrap(root["frames"] as? [[String: Any]])
+        XCTAssertEqual(rawFrames.count, 16)
+
+        // Verify every fixture frame type has a matching ClientLiveFrame encoder output
+        let expectedTypes = Set(rawFrames.compactMap { $0["type"] as? String })
+        let sampleFrames: [ClientLiveFrame] = [
+            .sessionInit(
+                enSpeakerName: "Alex",
+                thSpeakerName: "May",
+                speakerMemory: SpeakerMemory(),
+                recentContext: [],
+                scenePreset: .dining,
+                sessionGlossary: "",
+                pausePacing: .normal,
+                devConfig: nil
+            ),
+            .audio(base64Pcm: "AAAA"),
+            .activityStart,
+            .activityEnd,
+            .audioStreamEnd,
+            .toneUpdate(.polite),
+            .genderUpdate(enSpeakerGender: .male, thSpeakerGender: .female),
+            .voiceOutputUpdate(muted: false),
+            .contextSeed([]),
+            .memoryUpdate(speakerMemory: nil, sessionGlossary: nil, scenePreset: .travel, pausePacing: .relaxed),
+            .ambientUpdate(ambientNoisy: true, aecActive: true),
+            .gatheringSpeakerUpdate(speakerId: "spk_1", customName: "Somchai", gender: .male),
+            .devConfigUpdate(nil),
+            .cancelPlayback(turnId: 4),
+            .playbackState(state: "started", turnId: 4, remainingMs: 1200, hardwareTailMs: 140, startsInMs: 90),
+            .ping,
+        ]
+        var encodedTypes = Set<String>()
+        for frame in sampleFrames {
+            let json = try frame.encodeJSON()
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            if let t = obj["type"] as? String {
+                encodedTypes.insert(t)
+            }
+        }
+        XCTAssertEqual(encodedTypes, expectedTypes)
+    }
+
+    func testDecodeAllWsWalkieFramesFixture() throws {
+        let data = try loadFixtureData("ws_walkie_frames.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rawEvents = try XCTUnwrap(root["events"] as? [[String: Any]])
+        XCTAssertEqual(rawEvents.count, 8)
+
+        for raw in rawEvents {
+            let eventData = try JSONSerialization.data(withJSONObject: raw)
+            let decoded = try WalkieServerEvent.decode(from: eventData)
+            if case .unknown(let kind) = decoded {
+                XCTFail("Contract Walkie event decoded as .unknown(\(kind))")
+            }
+        }
+    }
+}

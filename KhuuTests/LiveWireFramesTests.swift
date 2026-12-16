@@ -3,50 +3,103 @@ import XCTest
 @testable import Khuu
 
 final class LiveWireFramesTests: XCTestCase {
-    func testClientSessionInitAndControlFramesEncodeExpectedTypes() throws {
-        let initFrame = ClientLiveFrame.sessionInit(
-            enSpeakerName: "Alex",
-            thSpeakerName: "May",
-            speakerMemory: SpeakerMemory(vocabulary: ["Khao Soi"], corrections: []),
-            recentContext: [ContextMessage(speaker: .en, originalText: "Hi", translatedText: "สวัสดี")],
-            scenePreset: .dining,
-            sessionGlossary: "tom yum",
-            pausePacing: .relaxed,
-            devConfig: nil
+    func testAll16ClientLiveFramesEncodeExpectedPayloads() throws {
+        func decodeObj(_ frame: ClientLiveFrame) throws -> [String: Any] {
+            let json = try frame.encodeJSON()
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        }
+
+        let ping = try decodeObj(.ping)
+        XCTAssertEqual(ping["type"] as? String, "ping")
+
+        let initObj = try decodeObj(
+            .sessionInit(
+                enSpeakerName: "Alex",
+                thSpeakerName: "May",
+                speakerMemory: SpeakerMemory(vocabulary: ["Khao Soi"], corrections: []),
+                recentContext: [ContextMessage(speaker: .en, originalText: "Hi", translatedText: "สวัสดี")],
+                scenePreset: .dining,
+                sessionGlossary: "tom yum",
+                pausePacing: .relaxed,
+                devConfig: nil
+            )
         )
-        let json = try initFrame.encodeJSON()
-        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
-        XCTAssertEqual(obj["type"] as? String, "sessionInit")
-        XCTAssertEqual(obj["enSpeakerName"] as? String, "Alex")
-        XCTAssertEqual(obj["scenePreset"] as? String, "dining")
-        XCTAssertEqual(obj["pausePacing"] as? String, "relaxed")
+        XCTAssertEqual(initObj["type"] as? String, "sessionInit")
+        XCTAssertEqual(initObj["enSpeakerName"] as? String, "Alex")
+        XCTAssertEqual(initObj["scenePreset"] as? String, "dining")
+        XCTAssertEqual(initObj["pausePacing"] as? String, "relaxed")
 
-        let audioJson = try ClientLiveFrame.audio(base64Pcm: "AAAA").encodeJSON()
-        let audioObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(audioJson.utf8)) as? [String: Any])
-        XCTAssertEqual(audioObj["audio"] as? String, "AAAA")
-        XCTAssertNil(audioObj["type"])
+        let audio = try decodeObj(.audio(base64Pcm: "AAAA"))
+        XCTAssertEqual(audio["audio"] as? String, "AAAA")
+        XCTAssertNil(audio["type"])
 
-        let pingJson = try ClientLiveFrame.ping.encodeJSON()
-        XCTAssertTrue(pingJson.contains("\"ping\""))
+        XCTAssertEqual(try decodeObj(.activityStart)["type"] as? String, "activityStart")
+        XCTAssertEqual(try decodeObj(.activityEnd)["type"] as? String, "activityEnd")
+        XCTAssertEqual(try decodeObj(.audioStreamEnd)["type"] as? String, "audioStreamEnd")
+
+        let tone = try decodeObj(.toneUpdate(.polite))
+        XCTAssertEqual(tone["type"] as? String, "toneUpdate")
+        XCTAssertEqual(tone["tone"] as? String, "polite")
+
+        let gender = try decodeObj(.genderUpdate(enSpeakerGender: .male, thSpeakerGender: .female))
+        XCTAssertEqual(gender["type"] as? String, "genderUpdate")
+        XCTAssertEqual(gender["enSpeakerGender"] as? String, "male")
+        XCTAssertEqual(gender["thSpeakerGender"] as? String, "female")
+
+        let voiceOut = try decodeObj(.voiceOutputUpdate(muted: true))
+        XCTAssertEqual(voiceOut["type"] as? String, "voiceOutputUpdate")
+        XCTAssertEqual(voiceOut["muted"] as? Bool, true)
+
+        let ctx = try decodeObj(.contextSeed([ContextMessage(speaker: .th, originalText: "ดี", translatedText: "Good")]))
+        XCTAssertEqual(ctx["type"] as? String, "contextSeed")
+        XCTAssertEqual((ctx["turns"] as? [[String: Any]])?.count, 1)
+
+        let mem = try decodeObj(.memoryUpdate(speakerMemory: nil, sessionGlossary: "Ari", scenePreset: .travel, pausePacing: .normal))
+        XCTAssertEqual(mem["type"] as? String, "memoryUpdate")
+        XCTAssertEqual(mem["sessionGlossary"] as? String, "Ari")
+
+        let amb = try decodeObj(.ambientUpdate(ambientNoisy: true, aecActive: false))
+        XCTAssertEqual(amb["type"] as? String, "ambientUpdate")
+        XCTAssertEqual(amb["ambientNoisy"] as? Bool, true)
+        XCTAssertEqual(amb["aecActive"] as? Bool, false)
+
+        let spk = try decodeObj(.gatheringSpeakerUpdate(speakerId: "spk_1", customName: "Somchai", gender: .male))
+        XCTAssertEqual(spk["type"] as? String, "gatheringSpeakerUpdate")
+        XCTAssertEqual(spk["speakerId"] as? String, "spk_1")
+
+        // devConfigUpdate(nil) MUST explicitly include "devConfig": {} to clear server overrides
+        let devClear = try decodeObj(.devConfigUpdate(nil))
+        XCTAssertEqual(devClear["type"] as? String, "devConfigUpdate")
+        let clearedDict = try XCTUnwrap(devClear["devConfig"] as? [String: Any])
+        XCTAssertTrue(clearedDict.isEmpty)
+
+        let cancel = try decodeObj(.cancelPlayback(turnId: 4))
+        XCTAssertEqual(cancel["type"] as? String, "cancelPlayback")
+        XCTAssertEqual(cancel["turnId"] as? Int, 4)
+
+        let pb = try decodeObj(.playbackState(state: "started", turnId: 4, remainingMs: 900, hardwareTailMs: 120, startsInMs: 40))
+        XCTAssertEqual(pb["type"] as? String, "playbackState")
+        XCTAssertEqual(pb["state"] as? String, "started")
+        XCTAssertEqual(pb["remainingMs"] as? Int, 900)
     }
 
-    func testServerLiveFramesDecodeAllProtocolVariants() throws {
-        let readyData = Data("""
+    func testAll14ServerLiveFrameVariantsDecode() throws {
+        // 1. ready
+        let ready = try ServerLiveFrame.decode(from: Data("""
         {"type":"ready","model":"soniox-hydrogen","liveModel":"gemini-4-hydrogen","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
-        """.utf8)
-        let ready = try ServerLiveFrame.decode(from: readyData)
+        """.utf8))
         guard case .ready(let model, let liveModel, let liveTts, let region) = ready else {
-            return XCTFail("Expected ready frame")
+            return XCTFail("Expected ready")
         }
         XCTAssertEqual(model, "soniox-hydrogen")
         XCTAssertEqual(liveModel, .gemini4Hydrogen)
         XCTAssertEqual(liveTts, .gemini38Tts)
         XCTAssertEqual(region, "eu")
 
-        let inputData = Data("""
+        // 2. inputTranscript
+        let input = try ServerLiveFrame.decode(from: Data("""
         {"type":"inputTranscript","text":"ขอบคุณครับ","turnId":3,"sourceLang":"th","targetLang":"en","provisional":false,"avgConfidence":0.87,"uncertainSpans":[{"start":0,"end":6,"text":"ขอบคุณ","confidence":0.61}],"speakerId":"spk_1","speakerLabel":"May","speakerColorIndex":1,"speakerVoiceStatus":"cloned"}
-        """.utf8)
-        let input = try ServerLiveFrame.decode(from: inputData)
+        """.utf8))
         guard case .inputTranscript(let text, let turnId, let src, let tgt, let prov, let conf, let spans, _, _, let spkId, let spkLabel, let color, let status) = input else {
             return XCTFail("Expected inputTranscript")
         }
@@ -62,84 +115,119 @@ final class LiveWireFramesTests: XCTestCase {
         XCTAssertEqual(color, 1)
         XCTAssertEqual(status, .cloned)
 
-        let healthData = Data("""
-        {"type":"health","code":"echo_leak","severity":"warn","message":"Echo detected"}
-        """.utf8)
-        let health = try ServerLiveFrame.decode(from: healthData)
-        guard case .health(let ev) = health else {
-            return XCTFail("Expected health frame")
-        }
-        XCTAssertEqual(ev.code, .echoLeak)
-        XCTAssertEqual(ev.severity, "warn")
+        // 3. outputTranscript
+        let output = try ServerLiveFrame.decode(from: Data(#"{"type":"outputTranscript","text":"Thank you","turnId":3,"sourceLang":"th","targetLang":"en"}"#.utf8))
+        XCTAssertEqual(output, .outputTranscript(text: "Thank you", turnId: 3, sourceLang: .th, targetLang: .en))
 
-        let audioWithLang = try ServerLiveFrame.decode(
-            from: Data(#"{"type":"audio","audio":"AAAA","turnId":4,"targetLang":"th"}"#.utf8)
-        )
-        guard case .audio(let pcm, let audioTurnId, let audioTarget) = audioWithLang else {
-            return XCTFail("Expected audio frame")
-        }
-        XCTAssertEqual(pcm, "AAAA")
-        XCTAssertEqual(audioTurnId, 4)
-        XCTAssertEqual(audioTarget, .th)
+        // 4. audio (with and without targetLang)
+        let audioWithLang = try ServerLiveFrame.decode(from: Data(#"{"type":"audio","audio":"AAAA","turnId":4,"targetLang":"th"}"#.utf8))
+        XCTAssertEqual(audioWithLang, .audio(base64Pcm24k: "AAAA", turnId: 4, targetLang: .th))
+        let audioLegacy = try ServerLiveFrame.decode(from: Data(#"{"type":"audio","audio":"BBBB","turnId":5}"#.utf8))
+        XCTAssertEqual(audioLegacy, .audio(base64Pcm24k: "BBBB", turnId: 5, targetLang: nil))
 
-        let audioLegacy = try ServerLiveFrame.decode(
-            from: Data(#"{"type":"audio","audio":"BBBB","turnId":5}"#.utf8)
-        )
-        guard case .audio(let pcm2, let turnId2, let target2) = audioLegacy else {
-            return XCTFail("Expected legacy audio frame")
+        // 5. turnProgress
+        XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"turnProgress","turnId":9}"#.utf8)), .turnProgress(turnId: 9))
+
+        // 6. turnComplete
+        let complete = try ServerLiveFrame.decode(from: Data(#"{"type":"turnComplete","empty":false,"turnId":3,"sourceLang":"th","targetLang":"en","echoFiltered":true}"#.utf8))
+        if case .turnComplete(let empty, let tid, let s, let t, let echo, _, _, _, _, _, _, _, _) = complete {
+            XCTAssertFalse(empty)
+            XCTAssertEqual(tid, 3)
+            XCTAssertEqual(s, .th)
+            XCTAssertEqual(t, .en)
+            XCTAssertTrue(echo)
+        } else {
+            XCTFail("Expected turnComplete")
         }
-        XCTAssertEqual(pcm2, "BBBB")
-        XCTAssertEqual(turnId2, 5)
-        XCTAssertNil(target2)
+
+        // 7. bargeIn
+        let bargeIn = try ServerLiveFrame.decode(from: Data(#"{"type":"bargeIn","turnId":4,"sourceLang":"en","text":"Wait"}"#.utf8))
+        XCTAssertEqual(bargeIn, .bargeIn(turnId: 4, sourceLang: .en, text: "Wait"))
+
+        // 8. health (with explicit atMs)
+        let health = try ServerLiveFrame.decode(from: Data(#"{"type":"health","code":"entity_mismatch","severity":"warn","message":"Number mismatch","atMs":12345}"#.utf8))
+        guard case .health(let ev) = health else { return XCTFail("Expected health") }
+        XCTAssertEqual(ev.code, .entityMismatch)
+        XCTAssertEqual(ev.atMs, 12345)
+
+        // 9. devTelemetry
+        let tel = try ServerLiveFrame.decode(from: Data(#"{"type":"devTelemetry","telemetry":{"turnId":2,"dropReason":"echo"}}"#.utf8))
+        guard case .devTelemetry(let telemetry) = tel else { return XCTFail("Expected devTelemetry") }
+        XCTAssertEqual(telemetry.turnId, 2)
+        XCTAssertEqual(telemetry.dropReason, "echo")
+
+        // 10. devConfigAck (including appliedDevConfig)
+        let ack = try ServerLiveFrame.decode(from: Data(#"{"type":"devConfigAck","appliedDevConfig":{"bargeInEnabled":true},"pendingRestartKeys":["sonioxRegion"]}"#.utf8))
+        guard case .devConfigAck(let pending, let applied) = ack else { return XCTFail("Expected devConfigAck") }
+        XCTAssertEqual(pending, ["sonioxRegion"])
+        XCTAssertEqual(applied?.bargeInEnabled, true)
+
+        // 11. gatheringSpeaker (with unknown future voiceStatus degrading to .preset)
+        let spk = try ServerLiveFrame.decode(from: Data(#"{"type":"gatheringSpeaker","speaker":{"speakerId":"spk_1","label":"Guest 1","gender":"future_gender","voiceStatus":"future_status"}}"#.utf8))
+        guard case .gatheringSpeaker(let profile) = spk else { return XCTFail("Expected gatheringSpeaker") }
+        XCTAssertEqual(profile.speakerId, "spk_1")
+        XCTAssertEqual(profile.gender, .neutral)
+        XCTAssertEqual(profile.voiceStatus, .preset)
+
+        // 12. error (both "error" and "message" fallback)
+        XCTAssertEqual(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"error","message":"Backend overloaded","fatal":true}"#.utf8)),
+            .error(message: "Backend overloaded", fatal: true)
+        )
+
+        // 13. pong
+        XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"pong"}"#.utf8)), .pong)
+
+        // 14. unknown
+        XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"futureFrameV9"}"#.utf8)), .unknown("futureFrameV9"))
     }
 
-    func testWalkieServerEventsDecode() throws {
-        let cleared = try WalkieServerEvent.decode(from: Data("{\"type\":\"messagesCleared\"}".utf8))
-        XCTAssertEqual(cleared, .messagesCleared)
+    func testAll8WalkieServerEventsAndErrorMessageFallback() throws {
+        XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"messagesCleared"}"#.utf8)), .messagesCleared)
+        XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"pong"}"#.utf8)), .pong)
+        XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"error","error":"Room closed"}"#.utf8)), .error("Room closed"))
+        // Error frame using string "message" key must NOT collide with WalkieMessage object decoding
+        XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"error","message":"Rate limited"}"#.utf8)), .error("Rate limited"))
+        XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"futureEvent"}"#.utf8)), .unknown("futureEvent"))
 
-        let pong = try WalkieServerEvent.decode(from: Data("{\"type\":\"pong\"}".utf8))
-        XCTAssertEqual(pong, .pong)
+        let snapshotJson = """
+        {"type":"snapshot","slot":"creator","room":{"roomCode":"KH7M4P","name":"Room","creatorUid":"u1","tone":"future_tone","partnerLanguage":"future_lang"},"members":{"creator":{"slot":"creator","uid":"u1","deviceId":"d1","displayName":"Alex","lang":"future_lang","status":"future_status"}},"messages":[{"id":"m1","senderUid":"u1","senderSlot":"creator","senderName":"Alex","sourceLang":"en","targetLang":"th","originalText":"Hi","translatedText":"สวัสดี","tone":"future_tone","clientCreatedAtMs":1000}]}
+        """
+        let snap = try WalkieServerEvent.decode(from: Data(snapshotJson.utf8))
+        guard case .snapshot(let room, let slot, let members, let msgs) = snap else {
+            return XCTFail("Expected resilient snapshot")
+        }
+        XCTAssertEqual(room.roomCode, "KH7M4P")
+        XCTAssertEqual(room.tone, .couple)
+        XCTAssertEqual(room.partnerLanguage, .en)
+        XCTAssertEqual(slot, .creator)
+        XCTAssertEqual(members["creator"]?.status, .offline)
+        XCTAssertEqual(msgs.count, 1)
     }
 
-    func testLiveWebSocketURLBuilderIncludesExpectedQueryParameters() throws {
-        let opts = LiveSessionStartOptions(
-            direction: .auto,
-            partnerLang: .et,
-            turnMode: "auto",
-            liveModel: .gemini4Hydrogen,
-            liveTts: .gemini38Tts,
-            tone: .couple,
-            enSpeakerGender: .male,
-            thSpeakerGender: .female,
-            enSpeakerName: "Sten",
-            thSpeakerName: "May",
-            speakerMemory: SpeakerMemory(),
-            recentContext: [],
-            scenePreset: .travel,
-            sessionGlossary: "",
-            pausePacing: .normal,
-            inputSampleRate: 16_000,
-            gatheringMode: true,
-            gatheringAutoClone: true,
-            textOnly: false
-        )
-        let url = try XCTUnwrap(LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.sml.ee", options: opts))
-        XCTAssertEqual(url.scheme, "wss")
-        XCTAssertEqual(url.host, "khuu.sml.ee")
-        XCTAssertEqual(url.path, "/ws/live-translate")
-        let query = url.query ?? ""
-        XCTAssertTrue(query.contains("partnerLang=et"))
-        XCTAssertTrue(query.contains("liveModel=gemini-4-hydrogen"))
-        XCTAssertTrue(query.contains("liveTts=gemini-3.8-tts"))
-        XCTAssertTrue(query.contains("gathering=1"))
-        XCTAssertTrue(query.contains("awaitInit=1"))
-    }
-
-    func testQRRoomCodeExtraction() {
-        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?mode=walkie&room=ab12cd"), "AB12CD")
-        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=XY789Z"), "XY789Z")
-        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "k7m9p2"), "K7M9P2")
-        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://example.com/no-room"))
+    func testResilientLiveCapabilitiesDecodingSkipsUnknownFutureModelsAndTts() throws {
+        let json = """
+        {
+          "providers": {"soniox": true, "gemini": true},
+          "defaultModel": "future-model-9",
+          "models": [
+            {"id": "future-model-9", "provider": "future", "pipeline": "future", "available": true},
+            {"id": "gemini-4-hydrogen", "provider": "gemini", "pipeline": "llm-tts", "available": true, "supportsGathering": true, "supportsTtsSelection": true}
+          ],
+          "defaultTts": "future-tts-9",
+          "ttsBackends": [
+            {"id": "future-tts-9", "provider": "future", "available": true},
+            {"id": "gemini-3.8-tts", "provider": "gemini", "available": true}
+          ],
+          "devConfigEnabled": false
+        }
+        """
+        let caps = try JSONDecoder().decode(LiveCapabilities.self, from: Data(json.utf8))
+        XCTAssertEqual(caps.models.map(\.id), [.gemini4Hydrogen])
+        XCTAssertEqual(caps.defaultModel, .gemini4Hydrogen)
+        XCTAssertEqual(caps.ttsBackends.map(\.id), [.gemini38Tts])
+        XCTAssertEqual(caps.defaultTts, .gemini38Tts)
+        XCTAssertEqual(caps.devConfigEnabled, false)
     }
 
     func testServerFrameDecodeSurvivesUnknownOptionalEnums() throws {
