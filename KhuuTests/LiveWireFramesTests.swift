@@ -71,6 +71,26 @@ final class LiveWireFramesTests: XCTestCase {
         }
         XCTAssertEqual(ev.code, .echoLeak)
         XCTAssertEqual(ev.severity, "warn")
+
+        let audioWithLang = try ServerLiveFrame.decode(
+            from: Data(#"{"type":"audio","audio":"AAAA","turnId":4,"targetLang":"th"}"#.utf8)
+        )
+        guard case .audio(let pcm, let audioTurnId, let audioTarget) = audioWithLang else {
+            return XCTFail("Expected audio frame")
+        }
+        XCTAssertEqual(pcm, "AAAA")
+        XCTAssertEqual(audioTurnId, 4)
+        XCTAssertEqual(audioTarget, .th)
+
+        let audioLegacy = try ServerLiveFrame.decode(
+            from: Data(#"{"type":"audio","audio":"BBBB","turnId":5}"#.utf8)
+        )
+        guard case .audio(let pcm2, let turnId2, let target2) = audioLegacy else {
+            return XCTFail("Expected legacy audio frame")
+        }
+        XCTAssertEqual(pcm2, "BBBB")
+        XCTAssertEqual(turnId2, 5)
+        XCTAssertNil(target2)
     }
 
     func testWalkieServerEventsDecode() throws {
@@ -120,5 +140,31 @@ final class LiveWireFramesTests: XCTestCase {
         XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=XY789Z"), "XY789Z")
         XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "k7m9p2"), "K7M9P2")
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://example.com/no-room"))
+    }
+
+    func testServerFrameDecodeSurvivesUnknownOptionalEnums() throws {
+        let readyJson = #"{"type":"ready","model":"future-model-9","liveModel":"future-live-9","liveTts":"future-tts-9","sttRegion":"eu"}"#
+        let readyFrame = try ServerLiveFrame.decode(from: Data(readyJson.utf8))
+        if case .ready(let model, let liveModel, let liveTts, let sttRegion) = readyFrame {
+            XCTAssertEqual(model, "future-model-9")
+            XCTAssertNil(liveModel)
+            XCTAssertNil(liveTts)
+            XCTAssertEqual(sttRegion, "eu")
+        } else {
+            XCTFail("Expected .ready frame")
+        }
+
+        let inputJson = #"{"type":"inputTranscript","text":"Hello there","turnId":4,"sourceLang":"en","targetLang":"th","echoFiltered":true,"speakerVoiceStatus":"future_status"}"#
+        let inputFrame = try ServerLiveFrame.decode(from: Data(inputJson.utf8))
+        if case .inputTranscript(let text, let turnId, let src, let tgt, _, _, _, _, let echoFiltered, _, _, _, let voiceStatus) = inputFrame {
+            XCTAssertEqual(text, "Hello there")
+            XCTAssertEqual(turnId, 4)
+            XCTAssertEqual(src, .en)
+            XCTAssertEqual(tgt, .th)
+            XCTAssertTrue(echoFiltered)
+            XCTAssertNil(voiceStatus)
+        } else {
+            XCTFail("Expected .inputTranscript frame")
+        }
     }
 }

@@ -330,20 +330,26 @@ public enum ServerLiveFrame: Sendable, Equatable {
 
     public static func decode(from data: Data) throws -> ServerLiveFrame {
         let raw = try JSONDecoder().decode(RawServerFrame.self, from: data)
+        let parsedSourceLang = raw.sourceLang.flatMap { LanguageCode(rawValue: $0) }
+        let parsedTargetLang = raw.targetLang.flatMap { LanguageCode(rawValue: $0) }
+        let parsedLiveModel = raw.liveModel.flatMap { LiveModelId(rawValue: $0) }
+        let parsedLiveTts = raw.liveTts.flatMap { LiveTtsBackend(rawValue: $0) }
+        let parsedVoiceStatus = raw.speakerVoiceStatus.flatMap { GatheringSpeakerVoiceStatus(rawValue: $0) }
+        let parsedHealthCode = raw.code.flatMap { LiveHealthEventCode(rawValue: $0) }
         switch raw.type {
         case "ready":
             return .ready(
                 model: raw.model ?? "",
-                liveModel: raw.liveModel,
-                liveTts: raw.liveTts,
+                liveModel: parsedLiveModel,
+                liveTts: parsedLiveTts,
                 sttRegion: raw.sttRegion
             )
         case "inputTranscript":
             return .inputTranscript(
                 text: raw.text ?? "",
                 turnId: raw.turnId ?? 0,
-                sourceLang: raw.sourceLang,
-                targetLang: raw.targetLang,
+                sourceLang: parsedSourceLang,
+                targetLang: parsedTargetLang,
                 provisional: raw.provisional ?? false,
                 avgConfidence: raw.avgConfidence,
                 uncertainSpans: raw.uncertainSpans,
@@ -352,25 +358,25 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 speakerId: raw.speakerId,
                 speakerLabel: raw.speakerLabel,
                 speakerColorIndex: raw.speakerColorIndex,
-                speakerVoiceStatus: raw.speakerVoiceStatus
+                speakerVoiceStatus: parsedVoiceStatus
             )
         case "outputTranscript":
             return .outputTranscript(
                 text: raw.text ?? "",
                 turnId: raw.turnId ?? 0,
-                sourceLang: raw.sourceLang,
-                targetLang: raw.targetLang
+                sourceLang: parsedSourceLang,
+                targetLang: parsedTargetLang
             )
         case "audio":
-            return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0, targetLang: raw.targetLang)
+            return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0, targetLang: parsedTargetLang)
         case "turnProgress":
             return .turnProgress(turnId: raw.turnId ?? 0)
         case "turnComplete":
             return .turnComplete(
                 empty: raw.empty ?? false,
                 turnId: raw.turnId ?? 0,
-                sourceLang: raw.sourceLang,
-                targetLang: raw.targetLang,
+                sourceLang: parsedSourceLang,
+                targetLang: parsedTargetLang,
                 echoFiltered: raw.echoFiltered ?? false,
                 avgConfidence: raw.avgConfidence,
                 uncertainSpans: raw.uncertainSpans,
@@ -378,13 +384,13 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 speakerId: raw.speakerId,
                 speakerLabel: raw.speakerLabel,
                 speakerColorIndex: raw.speakerColorIndex,
-                speakerVoiceStatus: raw.speakerVoiceStatus,
+                speakerVoiceStatus: parsedVoiceStatus,
                 telemetry: raw.telemetry
             )
         case "bargeIn":
-            return .bargeIn(turnId: raw.turnId, sourceLang: raw.sourceLang, text: raw.text)
+            return .bargeIn(turnId: raw.turnId, sourceLang: parsedSourceLang, text: raw.text)
         case "health":
-            if let code = raw.code {
+            if let code = parsedHealthCode {
                 return .health(
                     LiveHealthEvent(
                         code: code,
@@ -420,15 +426,15 @@ public enum ServerLiveFrame: Sendable, Equatable {
     private struct RawServerFrame: Decodable {
         let type: String
         let model: String?
-        let liveModel: LiveModelId?
-        let liveTts: LiveTtsBackend?
+        let liveModel: String?
+        let liveTts: String?
         let sttRegion: String?
         let text: String?
         let audio: String?
         let turnId: Int?
         let empty: Bool?
-        let sourceLang: LanguageCode?
-        let targetLang: LanguageCode?
+        let sourceLang: String?
+        let targetLang: String?
         let provisional: Bool?
         let avgConfidence: Double?
         let uncertainSpans: [UncertainSpan]?
@@ -437,9 +443,9 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let speakerId: String?
         let speakerLabel: String?
         let speakerColorIndex: Int?
-        let speakerVoiceStatus: GatheringSpeakerVoiceStatus?
+        let speakerVoiceStatus: String?
         let telemetry: LiveTurnTelemetry?
-        let code: LiveHealthEventCode?
+        let code: String?
         let severity: String?
         let message: String?
         let detail: String?

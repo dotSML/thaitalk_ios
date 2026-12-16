@@ -88,46 +88,49 @@ public struct PartnerTurnStageView: View {
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
 
     public var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: lang == .th ? 10 : 8) {
-                    Color.clear.frame(height: 1).id("stage-top")
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: lang == .th ? 10 : 8) {
+                        Color.clear.frame(height: 1).id("stage-top")
 
-                    if let live = livePreview {
-                        liveStageContent(live)
-                    } else if isManualActiveForThisPane && isManualTranslating {
-                        VStack(spacing: 10) {
-                            ProgressView().controlSize(.regular).tint(accentFill)
-                            Text(copy.translating)
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                                .thaiText(lineSpacing: 4)
+                        if let live = livePreview {
+                            liveStageContent(live)
+                        } else if isManualActiveForThisPane && isManualTranslating {
+                            VStack(spacing: 10) {
+                                ProgressView().controlSize(.regular).tint(accentFill)
+                                Text(copy.translating)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                                    .thaiText(lineSpacing: 4)
+                            }
+                            .padding(.vertical, 24)
+                        } else if let turn = displayedTurn {
+                            turnStageContent(turn)
+                        } else {
+                            emptyStageContent
                         }
-                        .padding(.vertical, 24)
-                    } else if let turn = displayedTurn {
-                        turnStageContent(turn)
-                    } else {
-                        emptyStageContent
+                    }
+                    .frame(maxWidth: .infinity, minHeight: max(0, geo.size.height - 16), alignment: .center)
+                    .padding(.vertical, 8)
+                }
+                .clipped()
+                .onChange(of: displayedTurn?.id) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("stage-top", anchor: .top)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-            }
-            .onChange(of: displayedTurn?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("stage-top", anchor: .top)
+                .onChange(of: livePreview?.id) { _, _ in
+                    maxLiveLen = 0
                 }
-            }
-            .onChange(of: livePreview?.id) { _, _ in
-                maxLiveLen = 0
-            }
-            .onChange(of: livePreview?.output) { _, newOut in
-                let len = (newOut ?? "").count
-                if len > maxLiveLen { maxLiveLen = len }
-            }
-            .onChange(of: livePreview?.input) { _, newIn in
-                let len = (newIn ?? "").count
-                if len > maxLiveLen { maxLiveLen = len }
+                .onChange(of: livePreview?.output) { _, newOut in
+                    let len = (newOut ?? "").count
+                    if len > maxLiveLen { maxLiveLen = len }
+                }
+                .onChange(of: livePreview?.input) { _, newIn in
+                    let len = (newIn ?? "").count
+                    if len > maxLiveLen { maxLiveLen = len }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -138,8 +141,19 @@ public struct PartnerTurnStageView: View {
     @ViewBuilder
     private func liveStageContent(_ live: LiveTurnSnapshot) -> some View {
         let isIncoming = live.targetLang == lang
-        let committed = isIncoming ? live.output : live.input
-        let provisional = isIncoming ? "" : (live.provisionalInput ?? "")
+        let committedIn = live.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let provIn = (live.provisionalInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let combinedIn: String = {
+            if committedIn.isEmpty { return provIn }
+            if provIn.isEmpty { return committedIn }
+            return live.sourceLang == .th ? committedIn + provIn : committedIn + " " + provIn
+        }()
+        let liveOut = live.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committed = isIncoming ? liveOut : committedIn
+        let provisional = isIncoming ? "" : provIn
+        let primaryText = isIncoming ? liveOut : combinedIn
+        let rawSecondary = isIncoming ? combinedIn : liveOut
+        let secondaryText = rawSecondary == primaryText ? "" : rawSecondary
         let fullLen = max(maxLiveLen, committed.count + provisional.count)
         let size = displaySize(forLength: fullLen)
         let dotColor = isIncoming ? Tw.emerald500 : (lang == .th ? Tw.teal500 : Tw.blue500)
@@ -149,7 +163,7 @@ public struct PartnerTurnStageView: View {
                 UncertainTextView(
                     text: committed,
                     provisionalText: provisional,
-                    spans: isIncoming ? live.uncertainSpans : nil,
+                    spans: isIncoming ? nil : live.uncertainSpans,
                     font: KhuuFont.display(lang, size: size),
                     primaryColor: KhuuTheme.primaryText(colorScheme),
                     secondaryColor: KhuuTheme.secondaryText(colorScheme)
@@ -157,9 +171,13 @@ public struct PartnerTurnStageView: View {
                 .multilineTextAlignment(.center)
                 .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
                 .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
+                // The caption wraps inside the pane; the dot must never steal its width.
+                .layoutPriority(1)
 
                 PulsingDot(color: dotColor, size: 10)
+                    .fixedSize()
             }
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 6)
         } else {
             HStack(spacing: 8) {
@@ -172,12 +190,13 @@ public struct PartnerTurnStageView: View {
             .padding(.vertical, 20)
         }
 
-        if isIncoming && !live.input.isEmpty {
-            Text(live.input)
+        if !secondaryText.isEmpty {
+            Text(secondaryText)
                 .font(.subheadline)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
                 .thaiText(lineSpacing: 3)
+                .padding(.horizontal, 8)
         }
     }
 
@@ -185,9 +204,10 @@ public struct PartnerTurnStageView: View {
 
     @ViewBuilder
     private func turnStageContent(_ turn: ConversationTurn) -> some View {
-        let isIncoming = turn.targetLang == lang
-        let primaryText = isIncoming ? turn.translatedText : turn.originalText
-        let secondaryText = isIncoming ? turn.originalText : turn.translatedText
+        let resolved = PaneTurnText.resolve(turn: turn, lang: lang, showPhonetics: showPhonetics)
+        let isIncoming = resolved.isIncoming
+        let primaryText = resolved.primary
+        let secondaryText = resolved.secondary
         let size = displaySize(forLength: primaryText.count)
         let canFix = !isIncoming && !isSpokenPlaceholder(turn.originalText)
 
@@ -233,8 +253,9 @@ public struct PartnerTurnStageView: View {
                 .buttonStyle(.plain)
             }
 
-            if showPhonetics, lang == .th, !turn.phonetic.isEmpty {
-                Text(turn.phonetic)
+            // Web parity (`resolvePaneContent`): romanisation is a reading aid for the non-Thai pane.
+            if !resolved.phonetic.isEmpty {
+                Text(resolved.phonetic)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
                     .multilineTextAlignment(.center)
@@ -384,6 +405,43 @@ public struct PartnerTurnStageView: View {
     private func isSpokenPlaceholder(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
+    }
+}
+
+/// Pane-relative text for a committed turn. Mirrors `resolvePaneContent` in
+/// `src/utils/faceToFaceLogic.ts` so both clients show the same lines in the same pane.
+///
+/// - A pane is the *target side* when the turn was translated into it. The Thai pane matches
+///   `targetLang == .th`; the partner pane matches any non-Thai target, so older EN turns stay
+///   readable after the user flips the partner language to ET (and vice versa).
+/// - The target side shows the translation as primary and the original as the muted secondary
+///   line; the speaker side shows the original as primary and the translation as secondary.
+///   So a Thai utterance legitimately appears in both panes: primary in Thai, muted secondary in
+///   the partner pane.
+/// - Thai romanisation is only a reading aid for the non-Thai pane and is gated by the
+///   `showPhonetics` setting. It is read from the stored turn, so it survives Live → Idle and
+///   history paging, and appears as soon as background enrichment fills `turn.phonetic`.
+public struct PaneTurnText: Equatable, Sendable {
+    public let isIncoming: Bool
+    public let primary: String
+    public let secondary: String
+    public let phonetic: String
+
+    public static func isTargetSide(of turn: ConversationTurn, for lang: LanguageCode) -> Bool {
+        lang == .th ? turn.targetLang == .th : turn.targetLang != .th
+    }
+
+    public static func resolve(turn: ConversationTurn, lang: LanguageCode, showPhonetics: Bool) -> PaneTurnText {
+        let incoming = isTargetSide(of: turn, for: lang)
+        let phonetic = (showPhonetics && lang != .th)
+            ? turn.phonetic.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        return PaneTurnText(
+            isIncoming: incoming,
+            primary: incoming ? turn.translatedText : turn.originalText,
+            secondary: incoming ? turn.originalText : turn.translatedText,
+            phonetic: phonetic
+        )
     }
 }
 

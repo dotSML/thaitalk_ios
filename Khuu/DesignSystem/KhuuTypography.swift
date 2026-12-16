@@ -44,4 +44,20 @@ public extension View {
     func thaiText(lineSpacing: CGFloat = 5) -> some View {
         modifier(ThaiTextModifier(lineSpacing: lineSpacing))
     }
+
+    /// Single-line label that keeps its ideal width: it can never wrap digits one per line,
+    /// hyphenate English words mid-word, or split Thai base + combining marks across lines.
+    /// Use for chips, pills, steppers and button titles; let a parent `ViewThatFits` choose a
+    /// more compact variant when the ideal width does not fit.
+    func atomicLabel() -> some View {
+        lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    /// Single-line label that may truncate or shrink slightly instead of wrapping (long names).
+    func truncatingLabel(minimumScale: CGFloat = 0.85) -> some View {
+        lineLimit(1)
+            .minimumScaleFactor(minimumScale)
+            .truncationMode(.tail)
+    }
 }

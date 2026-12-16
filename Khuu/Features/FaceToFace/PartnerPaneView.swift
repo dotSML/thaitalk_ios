@@ -185,7 +185,7 @@ public struct PartnerPaneView: View {
     private var previousTurnSubtitle: String? {
         guard turns.count >= 2, selectedIndexFromEnd == 0 else { return nil }
         let prev = turns[turns.count - 2]
-        let txt = prev.targetLang == lang ? prev.translatedText : prev.originalText
+        let txt = PaneTurnText.isTargetSide(of: prev, for: lang) ? prev.translatedText : prev.originalText
         return txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : txt
     }
 
@@ -195,10 +195,10 @@ public struct PartnerPaneView: View {
         }
         if isAutoLiveActive {
             if let live = livePreview {
-                if live.targetLang == lang && !live.output.isEmpty {
+                if live.targetLang == lang && (!live.output.isEmpty || isPlayingLiveAudio) {
                     return .receivingOrSpeaking
                 }
-                if live.sourceLang == lang && live.output.isEmpty {
+                if live.sourceLang == lang {
                     return .autoSpeakingHere
                 }
             }
@@ -333,9 +333,9 @@ public struct PartnerPaneView: View {
                     onSwitchToPtt: onSwitchToPtt
                 )
             }
-            .padding(.horizontal, hSizeClass == .regular ? 28 : 20)
-            .padding(.top, isBottomPane ? 14 : 16)
-            .padding(.bottom, isBottomPane ? 14 : 16)
+            .padding(.horizontal, hSizeClass == .regular ? 24 : 16)
+            .padding(.top, isBottomPane ? 12 : 14)
+            .padding(.bottom, isBottomPane ? 12 : 14)
 
             if showProfileCard {
                 Color.black.opacity(0.24)

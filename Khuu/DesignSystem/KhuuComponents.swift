@@ -107,6 +107,7 @@ public struct KhuuAlertBanner: View {
                 }
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(iconColor)
+                .atomicLabel()
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -153,8 +154,9 @@ public struct KhuuPill: View {
         Text(title)
             .font(.caption2.weight(.bold))
             .foregroundStyle(foreground)
+            .atomicLabel()
             .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.vertical, 4)
             .background(background, in: Capsule())
             .overlay {
                 if let border {

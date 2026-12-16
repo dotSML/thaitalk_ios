@@ -19,6 +19,7 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         var roomCode: String?
         var memberToken: String?
         var reconnectAttempt: Int = 0
+        var reconnectSleepTask: Task<Void, Never>?
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
     }
@@ -57,6 +58,8 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
             state.reconnectAttempt = 0
             state.receiveTask?.cancel()
             state.pingTask?.cancel()
+            state.reconnectSleepTask?.cancel()
+            state.reconnectSleepTask = nil
             state.task?.cancel(with: .normalClosure, reason: nil)
             state.task = nil
             return state.generation
@@ -66,7 +69,7 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
     }
 
     public func disconnect() {
-        let (task, recv, ping, cb) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?) in
+        let (task, recv, ping, sleepTask, cb) = lock.withLock { state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?) in
             state.generation &+= 1
             state.isClosed = true
             state.roomCode = nil
@@ -74,16 +77,37 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
+            let s = state.reconnectSleepTask
             let cb = state.onStateChange
             state.task = nil
             state.receiveTask = nil
             state.pingTask = nil
-            return (t, r, p, cb)
+            state.reconnectSleepTask = nil
+            return (t, r, p, s, cb)
         }
+        sleepTask?.cancel()
         recv?.cancel()
         ping?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
         cb?(.disconnected)
+    }
+
+    public func reconnectNowIfNeeded(roomCode: String? = nil, memberToken: String? = nil) {
+        let info: (String, String, UInt64, Task<Void, Never>?, (@Sendable (WalkieWSConnectionState) -> Void)?)? = lock.withLock { state in
+            guard !state.isClosed, state.task == nil else { return nil }
+            let code = roomCode?.uppercased() ?? state.roomCode
+            let token = memberToken ?? state.memberToken
+            guard let code, let token else { return nil }
+            let sleep = state.reconnectSleepTask
+            state.reconnectSleepTask = nil
+            state.reconnectAttempt = 0
+            state.generation &+= 1
+            return (code, token, state.generation, sleep, state.onStateChange)
+        }
+        guard let (code, token, gen, sleep, cb) = info else { return }
+        sleep?.cancel()
+        openSocket(roomCode: code, memberToken: token, generation: gen)
+        cb?(.reconnecting)
     }
 
     public func sendPresence(_ status: WalkieMemberStatus) {
@@ -191,8 +215,22 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         }
         guard let (code, token, attempt) = info else { return }
         let delay = min(15.0, pow(1.6, Double(attempt)))
-        try? await Task.sleep(for: .seconds(delay))
-        let stillValid = lock.withLock { $0.generation == generation && !$0.isClosed }
+        let sleepTask = Task<Void, Never> {
+            try? await Task.sleep(for: .seconds(delay))
+        }
+        lock.withLock { state in
+            if state.generation == generation {
+                state.reconnectSleepTask = sleepTask
+            }
+        }
+        await sleepTask.value
+
+        let stillValid = lock.withLock { state -> Bool in
+            if state.generation == generation {
+                state.reconnectSleepTask = nil
+            }
+            return state.generation == generation && !state.isClosed
+        }
         if stillValid {
             openSocket(roomCode: code, memberToken: token, generation: generation)
         }

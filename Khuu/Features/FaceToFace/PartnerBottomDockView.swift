@@ -156,6 +156,8 @@ public struct PartnerBottomDockView: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Tw.amber600)
                     .thaiText(lineSpacing: 3)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
             }
             .frame(maxWidth: .infinity)
             .frame(height: barHeight)
@@ -166,6 +168,8 @@ public struct PartnerBottomDockView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "mic.slash.fill").font(.subheadline.weight(.bold))
                     Text(copy.pausedResume).font(.subheadline.weight(.bold)).thaiText(lineSpacing: 3)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                 }
                 .foregroundStyle(Tw.amber600)
                 .frame(maxWidth: .infinity)
@@ -179,6 +183,8 @@ public struct PartnerBottomDockView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.fill").font(.subheadline.weight(.bold))
                     Text(copy.replyNow).font(.subheadline.weight(.bold)).thaiText(lineSpacing: 3)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
@@ -206,6 +212,8 @@ public struct PartnerBottomDockView: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(idleText)
                         .thaiText(lineSpacing: 3)
+                        .truncatingLabel(minimumScale: 0.75)
+                        .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
@@ -267,12 +275,16 @@ public struct PartnerBottomDockView: View {
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 3)
+                            .truncatingLabel(minimumScale: 0.75)
+                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                     } else if isRecordingHere {
                         AudioBarsView(level: audioLevel, color: .white, active: true, voiceDetected: isVoiceDetected, barHeight: 16)
                         Text(holdTriggered ? copy.finishTranslate : copy.doneTranslate)
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 3)
+                            .truncatingLabel(minimumScale: 0.75)
+                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                     } else if isLiveSpeakingHere {
                         Image(systemName: "hand.raised.fill")
                             .font(.subheadline.weight(.bold))
@@ -281,6 +293,8 @@ public struct PartnerBottomDockView: View {
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 3)
+                            .truncatingLabel(minimumScale: 0.75)
+                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                     } else {
                         Image(systemName: "mic.fill")
                             .font(.body.weight(.semibold))
@@ -289,6 +303,8 @@ public struct PartnerBottomDockView: View {
                             .font(.body.weight(.bold))
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 3)
+                            .truncatingLabel(minimumScale: 0.75)
+                            .padding(.vertical, 2) // Thai stacked vowels / tone marks need headroom
                     }
                 }
                 .padding(.horizontal, 14)
@@ -306,7 +322,9 @@ public struct PartnerBottomDockView: View {
                             holdTriggered = false
                             if isLiveSpeakingHere {
                                 onInterruptLive()
-                                startedDuringThisPress = false
+                                startedDuringThisPress = true
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                onManualPressStart()
                             } else if !isManualActiveForThisPane {
                                 startedDuringThisPress = true
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()

@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import Observation
+import UIKit
 import UserNotifications
 
 /// Self-hosted 2-phone Walkie-Talkie ViewModel powered by `/api/walkie/*` and `/ws/walkie`.
@@ -34,10 +35,14 @@ public final class WalkieViewModel {
     private let audioRoute: AudioRouteController
     private let persistence: LocalPersistence
     private let keychain: KeychainStore
+    private let haptics: HapticsController?
+    private let networkMonitor: NetworkMonitor?
     private let deviceId: String
 
     private var activeMemberToken: String? = nil
     private var lastAutoPlayedMessageId: String? = nil
+    private var wavCache: [String: Data] = [:]
+    private var wavCacheOrder: [String] = []
 
     public init(
         api: KhuuAPIClient,
@@ -45,7 +50,9 @@ public final class WalkieViewModel {
         audioEngine: LiveAudioEngine,
         audioRoute: AudioRouteController,
         persistence: LocalPersistence,
-        keychain: KeychainStore
+        keychain: KeychainStore,
+        haptics: HapticsController? = nil,
+        networkMonitor: NetworkMonitor? = nil
     ) {
         self.api = api
         self.ws = ws
@@ -53,6 +60,8 @@ public final class WalkieViewModel {
         self.audioRoute = audioRoute
         self.persistence = persistence
         self.keychain = keychain
+        self.haptics = haptics
+        self.networkMonitor = networkMonitor
 
         self.myName = persistence.loadWalkieMyName()
         self.myLang = persistence.loadWalkieMyLang()
@@ -272,12 +281,16 @@ public final class WalkieViewModel {
         errorMessage = nil
         audioEngine.stopReplay()
         replayingMessageId = nil
-        audioRoute.apply(profile: audioRoute.activeProfile)
+        audioRoute.apply(profile: audioRoute.activeProfile, intent: .handheldDirectional)
 
         var cfg = AudioCaptureConfig()
         cfg.turnMode = "manual"
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
+        cfg.narrowbandMode = audioRoute.isNarrowbandHardware
         audioEngine.updateConfig(cfg)
+        audioEngine.onPlaybackStateChanged = nil
+        audioEngine.onMutedSpeechDetected = nil
+        audioEngine.onAmbientNoisyChanged = nil
         audioEngine.onCaptureFrame = { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.audioLevel = event.levelNormalized
@@ -286,6 +299,8 @@ public final class WalkieViewModel {
         }
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
+        UIApplication.shared.isIdleTimerDisabled = true
+        haptics?.play(.walkiePTTDown)
         recordingStartedAt = Date()
         isRecordingVoice = true
         ws.sendPresence(.speaking)
@@ -297,6 +312,7 @@ public final class WalkieViewModel {
         recordingStartedAt = nil
         audioLevel = 0
         isVoiceDetected = false
+        UIApplication.shared.isIdleTimerDisabled = false
         audioEngine.stopCapture()
         _ = audioEngine.exportManualCaptureWavBase64()
         ws.sendPresence(.online)
@@ -308,7 +324,9 @@ public final class WalkieViewModel {
         recordingStartedAt = nil
         audioLevel = 0
         isVoiceDetected = false
+        UIApplication.shared.isIdleTimerDisabled = false
         audioEngine.stopCapture()
+        haptics?.play(.walkiePTTUp)
 
         guard let wavBase64 = audioEngine.exportManualCaptureWavBase64() else {
             ws.sendPresence(.online)
@@ -369,7 +387,20 @@ public final class WalkieViewModel {
     public func replayMessage(_ message: WalkieMessage, slow: Bool) async {
         let text = message.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        let normKey = "\(message.targetLang.rawValue)|\(message.tone.rawValue)|norm|\(text)"
         replayingMessageId = message.id
+
+        if let cached = wavCache[normKey] {
+            audioEngine.playWavData(cached, playbackRate: slow ? 0.72 : 1.0) { [weak self] in
+                Task { @MainActor [weak self] in
+                    if self?.replayingMessageId == message.id {
+                        self?.replayingMessageId = nil
+                    }
+                }
+            }
+            return
+        }
+
         do {
             let wav = try await api.fetchTTS(
                 TTSRequestDTO(
@@ -377,11 +408,12 @@ public final class WalkieViewModel {
                     targetLang: message.targetLang,
                     tone: message.tone,
                     voiceGender: myGender,
-                    slow: slow
+                    slow: false
                 ),
                 walkieToken: activeMemberToken
             )
-            audioEngine.playWavData(wav) { [weak self] in
+            storeWavCache(key: normKey, data: wav)
+            audioEngine.playWavData(wav, playbackRate: slow ? 0.72 : 1.0) { [weak self] in
                 Task { @MainActor [weak self] in
                     if self?.replayingMessageId == message.id {
                         self?.replayingMessageId = nil
@@ -391,6 +423,22 @@ public final class WalkieViewModel {
         } catch {
             replayingMessageId = nil
             errorMessage = error.localizedDescription
+        }
+    }
+
+    public func reconnectNowIfNeeded() {
+        guard let roomCode = room?.roomCode, let token = activeMemberToken else { return }
+        ws.reconnectNowIfNeeded(roomCode: roomCode, memberToken: token)
+    }
+
+    private func storeWavCache(key: String, data: Data) {
+        if wavCache[key] == nil {
+            wavCacheOrder.append(key)
+        }
+        wavCache[key] = data
+        while wavCacheOrder.count > 16 {
+            let evicted = wavCacheOrder.removeFirst()
+            wavCache.removeValue(forKey: evicted)
         }
     }
 

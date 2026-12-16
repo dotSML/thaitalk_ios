@@ -127,6 +127,16 @@ public struct LiveDiagnosticsHudView: View {
                     Text("SHD \(diagnostics.shieldReason ?? "open")")
                 }
 
+                HStack(spacing: 10) {
+                    Text(String(format: "SPCH %.2f", diagnostics.speechConfidence))
+                    Text(String(format: "NOISE %.2f", diagnostics.rejectedNoiseConfidence))
+                    Text("AMB \(diagnostics.isAmbientNoisy ? "NOISY" : "QUIET")")
+                    if diagnostics.clippingRatio > 0.005 {
+                        Text(String(format: "CLIP %.1f%%", diagnostics.clippingRatio * 100))
+                            .foregroundStyle(Tw.rose300)
+                    }
+                }
+
                 if let t = diagnostics.latestTurnTelemetry {
                     HStack(spacing: 10) {
                         Text("STT \(t.sttLagMs.map { "\(Int($0))" } ?? "—")")
@@ -137,7 +147,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                Text("ROUTE \(audioRoute.effectiveProfile.rawValue) · \(diagnostics.sampleRateHz / 1000)kHz · UND \(diagnostics.playbackUnderrunCount)")
+                Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(diagnostics.sampleRateHz / 1000)kHz · UND \(diagnostics.playbackUnderrunCount)")
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
                     Text("Restart pending: \(diagnostics.pendingServerRestartKeys.joined(separator: ", "))")

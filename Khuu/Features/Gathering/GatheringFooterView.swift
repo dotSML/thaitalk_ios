@@ -204,7 +204,7 @@ public struct GatheringFooterView: View {
                 if isRecording {
                     vm.finishManualTurn()
                 } else {
-                    Task { await vm.startManualTurn(for: lang) }
+                    vm.beginManualTurn(for: lang)
                 }
             } label: {
                 HStack(spacing: 6) {

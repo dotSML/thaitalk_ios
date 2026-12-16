@@ -110,10 +110,7 @@ public enum PCMCodec {
         )
     }
 
-    public static func decodeInt16Base64ToFloat32(_ base64: String) -> [Float] {
-        guard let data = Data(base64Encoded: base64.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            return []
-        }
+    public static func decodeInt16DataToFloat32(_ data: Data) -> [Float] {
         let sampleCount = data.count / 2
         guard sampleCount > 0 else { return [] }
         var out = [Float](repeating: 0, count: sampleCount)
@@ -125,6 +122,61 @@ public enum PCMCodec {
             }
         }
         return out
+    }
+
+    public static func decodeInt16Base64ToFloat32(_ base64: String) -> [Float] {
+        guard let data = Data(base64Encoded: base64.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return []
+        }
+        return decodeInt16DataToFloat32(data)
+    }
+
+    public static func decodeWavToFloat32PCM(
+        _ wavData: Data
+    ) -> (samples: [Float], sampleRate: Double, channels: Int)? {
+        guard wavData.count >= 44,
+              wavData[0] == 0x52, wavData[1] == 0x49, wavData[2] == 0x46, wavData[3] == 0x46, // "RIFF"
+              wavData[8] == 0x57, wavData[9] == 0x41, wavData[10] == 0x56, wavData[11] == 0x45 // "WAVE"
+        else { return nil }
+
+        func readUInt16LE(_ offset: Int) -> UInt16 {
+            UInt16(wavData[offset]) | (UInt16(wavData[offset + 1]) << 8)
+        }
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            UInt32(wavData[offset])
+                | (UInt32(wavData[offset + 1]) << 8)
+                | (UInt32(wavData[offset + 2]) << 16)
+                | (UInt32(wavData[offset + 3]) << 24)
+        }
+
+        var channels = 1
+        var sampleRate = 24_000.0
+        var bitsPerSample = 16
+        var offset = 12
+        var pcmSlice: Data?
+
+        while offset + 8 <= wavData.count {
+            let id0 = wavData[offset], id1 = wavData[offset + 1], id2 = wavData[offset + 2], id3 = wavData[offset + 3]
+            let chunkSize = Int(readUInt32LE(offset + 4))
+            let bodyStart = offset + 8
+            let bodyEnd = min(wavData.count, bodyStart + chunkSize)
+            if id0 == 0x66 && id1 == 0x6D && id2 == 0x74 && id3 == 0x20 && bodyStart + 16 <= bodyEnd {
+                // "fmt "
+                channels = max(1, Int(readUInt16LE(bodyStart + 2)))
+                sampleRate = max(8_000.0, Double(readUInt32LE(bodyStart + 4)))
+                bitsPerSample = Int(readUInt16LE(bodyStart + 14))
+            } else if id0 == 0x64 && id1 == 0x61 && id2 == 0x74 && id3 == 0x61 {
+                // "data"
+                pcmSlice = wavData.subdata(in: bodyStart..<bodyEnd)
+                break
+            }
+            offset = bodyStart + chunkSize + (chunkSize % 2)
+        }
+
+        guard let pcm = pcmSlice, bitsPerSample == 16 else { return nil }
+        let samples = decodeInt16DataToFloat32(pcm)
+        guard !samples.isEmpty else { return nil }
+        return (samples: samples, sampleRate: sampleRate, channels: channels)
     }
 
     public static func silenceBase64(sampleCount: Int) -> String {

@@ -294,6 +294,16 @@ public struct LiveSettingsSheet: View {
                         .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 }
 
+                // iOS Native Features
+                Section("iOS Native Experience") {
+                    Toggle("Haptic Voice Cues", isOn: $vm.settings.hapticsEnabled)
+                        .onChange(of: vm.settings.hapticsEnabled) { _, _ in vm.persistSettings() }
+                    Toggle("Lock Screen & AirPods Controls", isOn: $vm.settings.nowPlayingEnabled)
+                        .onChange(of: vm.settings.nowPlayingEnabled) { _, _ in vm.persistSettings() }
+                    Toggle("Offline EN ↔ TH Fallback", isOn: $vm.settings.offlineFallbackEnabled)
+                        .onChange(of: vm.settings.offlineFallbackEnabled) { _, _ in vm.persistSettings() }
+                }
+
                 // Developer Diagnostics
                 Section {
                     Toggle(ls.developerModeLabel, isOn: $vm.devSettings.enabled)
