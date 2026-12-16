@@ -230,6 +230,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
 
 @MainActor
 final class ConversationViewModelTests: XCTestCase {
+    @MainActor
     private struct Env {
         let vm: ConversationViewModel
         let api: FakeKhuuAPI

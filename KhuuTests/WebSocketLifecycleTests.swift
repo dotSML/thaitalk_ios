@@ -98,7 +98,7 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertEqual(states.withLock { $0 }, [.connecting, .disconnected])
         let receivedEvents = events.withLock { $0 }
         XCTAssertEqual(receivedEvents.count, 1)
-        if case .error(let msg) = receivedEvents.first {
+        if case .error(let msg)? = receivedEvents.first {
             XCTAssertTrue(msg.lowercased().contains("url"))
         } else {
             XCTFail("Expected .error event on invalid WS URL")

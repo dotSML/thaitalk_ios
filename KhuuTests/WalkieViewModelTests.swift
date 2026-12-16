@@ -239,6 +239,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
 
 @MainActor
 final class WalkieViewModelTests: XCTestCase {
+    @MainActor
     private struct Env {
         let vm: WalkieViewModel
         let api: FakeWalkieAPI
