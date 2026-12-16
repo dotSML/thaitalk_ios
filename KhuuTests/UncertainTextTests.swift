@@ -56,9 +56,10 @@ final class UncertainTextTests: XCTestCase {
         let high = UncertainSpan(start: 0, end: 5, text: "Hello", confidence: 0.9)
         let low = UncertainSpan(start: 6, end: 11, text: "world", confidence: 0.6)
         let defaultSegments = UncertainTextSegmenter.segment(text: text, spans: [high, low])
-        XCTAssertEqual(defaultSegments.count, 3)
+        XCTAssertEqual(defaultSegments.count, 2)
         XCTAssertNil(defaultSegments[0].span)
-        XCTAssertEqual(defaultSegments[1].text, " world")
+        XCTAssertEqual(defaultSegments[0].text, "Hello ")
+        XCTAssertEqual(defaultSegments[1].text, "world")
         XCTAssertNotNil(defaultSegments[1].span)
         XCTAssertEqual(defaultSegments[1].span?.confidence, 0.6)
 

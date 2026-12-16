@@ -60,9 +60,14 @@ final class LiveSpeechGateTests: XCTestCase {
         )
         XCTAssertTrue(onset2.gateOpen)
         XCTAssertTrue(onset2.hasSpeechInTurn)
-        XCTAssertEqual(onset2.framesToSend.count, 1)
-        let flushedBytes = Data(base64Encoded: onset2.framesToSend[0])?.count ?? 0
+        XCTAssertEqual(onset2.framesToSend.count, 2)
+        let flushedBytes = onset2.framesToSend.reduce(0) { total, chunk in
+            total + (Data(base64Encoded: chunk)?.count ?? 0)
+        }
         XCTAssertGreaterThan(flushedBytes, 640)
+        XCTAssertTrue(onset2.framesToSend.allSatisfy { chunk in
+            (Data(base64Encoded: chunk)?.count ?? Int.max) <= LiveSpeechGate.coalesceSingleMaxBytes
+        })
         XCTAssertEqual(LiveSpeechGate.preRollMs, 250)
         XCTAssertEqual(LiveSpeechGate.softOnsetMs, 300)
     }
