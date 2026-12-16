@@ -606,8 +606,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         engine?.inputNode.removeTap(onBus: 0)
         // iOS 18+ AURemoteIO teardown requires disabling VPIO before engine.stop().
-        if engine?.inputNode.isVoiceProcessingEnabled == true {
-            engine?.inputNode.setVoiceProcessingEnabled(false)
+        if let input = engine?.inputNode, input.isVoiceProcessingEnabled {
+            try? input.setVoiceProcessingEnabled(false)
         }
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
@@ -1242,7 +1242,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func processQueuedCaptureFramesOnDspQueue(generation: UInt64) {
         while true {
             let extracted: (
-                [Float], Int, AudioCaptureConfig, Double, Bool, Double, Int, Int, Bool, Double, Double, Double
+                [Float], Int, AudioCaptureConfig, Double, Bool, Double, Int, Int, Bool, Double, Double, Double, Double
             )? = stateLock.withLockUnchecked { state in
                 guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else { return nil }
                 let frameSize = max(160, (state.captureSampleRate * 20) / 1000)
