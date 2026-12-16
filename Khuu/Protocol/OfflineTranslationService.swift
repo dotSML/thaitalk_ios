@@ -100,13 +100,18 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     }
 
     /// Invoked by `RootContentView`'s `.translationTask(offlineService.translationConfiguration)`.
-    public func handleTranslationTaskSession(_ session: TranslationSession) async {
-        if let downloadCont = pendingDownloadContinuation {
-            pendingDownloadContinuation = nil
+    nonisolated public func handleTranslationTaskSession(_ session: TranslationSession) async {
+        let downloadCont: CheckedContinuation<Bool, Never>? = await MainActor.run {
+            let cont = self.pendingDownloadContinuation
+            self.pendingDownloadContinuation = nil
+            return cont
+        }
+        if let downloadCont {
             do {
                 try await session.prepareTranslation()
                 await refreshPackStatus()
-                downloadCont.resume(returning: packStatus == .installed)
+                let installed = await MainActor.run { self.packStatus == .installed }
+                downloadCont.resume(returning: installed)
             } catch {
                 await refreshPackStatus()
                 downloadCont.resume(returning: false)
@@ -114,9 +119,14 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             return
         }
 
-        if let text = pendingTranslationText, let cont = pendingTranslationContinuation {
-            pendingTranslationText = nil
-            pendingTranslationContinuation = nil
+        let pending: (String, CheckedContinuation<String, Error>)? = await MainActor.run {
+            guard let text = self.pendingTranslationText,
+                  let cont = self.pendingTranslationContinuation else { return nil }
+            self.pendingTranslationText = nil
+            self.pendingTranslationContinuation = nil
+            return (text, cont)
+        }
+        if let (text, cont) = pending {
             do {
                 let response = try await session.translate(text)
                 await refreshPackStatus()
