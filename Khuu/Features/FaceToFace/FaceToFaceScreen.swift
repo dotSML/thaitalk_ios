@@ -166,7 +166,7 @@ public struct FaceToFaceScreen: View {
                 }
             },
             onManualPressStart: {
-                Task { await vm.startManualTurn(for: lang) }
+                vm.beginManualTurn(for: lang)
             },
             onManualPressEnd: {
                 vm.finishManualTurn()

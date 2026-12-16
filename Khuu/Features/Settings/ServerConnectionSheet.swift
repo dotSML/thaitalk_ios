@@ -129,9 +129,14 @@ public struct ServerConnectionSheet: View {
 
                     MicModePickerButton(
                         modeLabel: vm.audioRoute.microphoneModeLabel,
-                        isVoiceIsolation: vm.audioRoute.activeMicrophoneMode == .voiceIsolation
+                        isVoiceIsolation: vm.audioRoute.effectiveMicrophoneMode == .voiceIsolation,
+                        isPreparing: vm.audioRoute.isPreparingMicrophoneMode
                     ) {
-                        vm.audioRoute.presentSystemMicrophoneModes()
+                        Task {
+                            await vm.audioRoute.presentSystemMicrophoneModes(
+                                isCaptureAlreadyActive: vm.isAutoLiveActive || vm.liveMode == "manual"
+                            )
+                        }
                     }
 
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
@@ -207,6 +212,10 @@ public struct ServerConnectionSheet: View {
             .onAppear {
                 baseURLDraft = vm.api.currentBaseURLString()
                 tokenDraft = vm.api.currentAPIToken()
+                vm.audioRoute.refreshRouteSnapshot()
+            }
+            .onDisappear {
+                vm.audioRoute.stopMicrophoneModeProbe()
             }
         }
     }

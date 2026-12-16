@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import Observation
 import os
+import UIKit
 
 private final class RouteObserverTokenBag: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(uncheckedState: [NSObjectProtocol]())
@@ -118,12 +119,19 @@ public final class AudioRouteController {
     public private(set) var isNarrowbandHardware: Bool = false
     public private(set) var actualInputSampleRateHz: Int = 48_000
     public private(set) var activeMicrophoneMode: AVCaptureDevice.MicrophoneMode = .standard
+    public private(set) var preferredMicrophoneMode: AVCaptureDevice.MicrophoneMode = .standard
+    public private(set) var isPreparingMicrophoneMode: Bool = false
     public private(set) var outputLatencyMs: Int = 120
     public private(set) var fallbackNotice: String?
     public private(set) var lastError: String?
 
+    /// Best representation of the user's selected iOS Microphone Mode even while capture is idle.
+    public var effectiveMicrophoneMode: AVCaptureDevice.MicrophoneMode {
+        activeMicrophoneMode != .standard ? activeMicrophoneMode : preferredMicrophoneMode
+    }
+
     public var microphoneModeLabel: String {
-        switch activeMicrophoneMode {
+        switch effectiveMicrophoneMode {
         case .voiceIsolation: return "Voice Isolation"
         case .wideSpectrum: return "Wide Spectrum"
         case .standard: return "Standard"
@@ -137,14 +145,32 @@ public final class AudioRouteController {
     public var onMediaServicesReset: (@MainActor () -> Void)?
 
     private let tokenBag = RouteObserverTokenBag()
+    private var isSessionConfiguredForEffectiveProfile = false
+    private var micModeProbeEngine: AVAudioEngine?
+    private var micModeProbeCleanupTask: Task<Void, Never>?
+    private var didResignActiveDuringMicModeProbe = false
 
     public init() {
         refreshRouteSnapshot()
         installNotificationObservers()
     }
 
+    /// Ensures the requested audio profile is active without redundantly reconfiguring
+    /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
+    public func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+        if isSessionConfiguredForEffectiveProfile,
+           activeProfile == profile,
+           effectiveProfile == profile,
+           micModeProbeEngine == nil {
+            return
+        }
+        apply(profile: profile, intent: intent)
+    }
+
     public func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
         _ = intent
+        stopMicrophoneModeProbe()
+        isSessionConfiguredForEffectiveProfile = false
         activeProfile = profile
         fallbackNotice = nil
         lastError = nil
@@ -197,6 +223,7 @@ public final class AudioRouteController {
                     isDualRouteActive = false
                 }
             }
+            isSessionConfiguredForEffectiveProfile = true
         } catch {
             lastError = "Audio session error: \(error.localizedDescription)"
         }
@@ -206,6 +233,8 @@ public final class AudioRouteController {
     }
 
     public func deactivate() {
+        stopMicrophoneModeProbe()
+        isSessionConfiguredForEffectiveProfile = false
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
@@ -215,8 +244,98 @@ public final class AudioRouteController {
         }
     }
 
-    public func presentSystemMicrophoneModes() {
-        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    /// Presents the iOS system Microphone Mode picker (Voice Isolation / Standard / Wide Spectrum).
+    ///
+    /// iOS silently ignores `AVCaptureDevice.showSystemUserInterface(.microphoneModes)` unless
+    /// microphone permission is granted and an active VPIO audio capture engine is running.
+    /// When no live session is active, this spins up a lightweight temporary `AVAudioEngine`
+    /// with voice processing enabled and tears it down once the system sheet closes.
+    public func presentSystemMicrophoneModes(isCaptureAlreadyActive: Bool = false) async {
+        guard !isPreparingMicrophoneMode else { return }
+        fallbackNotice = nil
+        lastError = nil
+
+        if isCaptureAlreadyActive {
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            return
+        }
+
+        isPreparingMicrophoneMode = true
+        defer { isPreparingMicrophoneMode = false }
+
+        switch AVAudioApplication.shared.recordPermission {
+        case .denied:
+            fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
+            return
+        case .undetermined:
+            let granted = await AVAudioApplication.requestRecordPermission()
+            guard granted else {
+                fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
+                return
+            }
+        case .granted:
+            break
+        @unknown default:
+            break
+        }
+
+        do {
+            try startMicrophoneModeProbe()
+            // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard micModeProbeEngine != nil else { return }
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+        } catch {
+            stopMicrophoneModeProbe()
+            lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
+        }
+    }
+
+    /// Stops any temporary microphone-mode probe engine started from Settings.
+    public func stopMicrophoneModeProbe() {
+        micModeProbeCleanupTask?.cancel()
+        micModeProbeCleanupTask = nil
+        didResignActiveDuringMicModeProbe = false
+        if let probe = micModeProbeEngine {
+            probe.inputNode.removeTap(onBus: 0)
+            probe.stop()
+            micModeProbeEngine = nil
+        }
+    }
+
+    private func startMicrophoneModeProbe() throws {
+        stopMicrophoneModeProbe()
+        isSessionConfiguredForEffectiveProfile = false
+
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playAndRecord && session.category != .multiRoute {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
+            )
+        }
+        try session.setActive(true, options: [])
+
+        let probe = AVAudioEngine()
+        let inputNode = probe.inputNode
+        try? inputNode.setVoiceProcessingEnabled(true)
+        let format = inputNode.outputFormat(forBus: 0)
+        if format.sampleRate > 0 && format.channelCount > 0 {
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
+        }
+        probe.prepare()
+        try probe.start()
+        micModeProbeEngine = probe
+        didResignActiveDuringMicModeProbe = false
+
+        // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
+        micModeProbeCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(45))
+            guard !Task.isCancelled else { return }
+            self?.refreshRouteSnapshot()
+            self?.stopMicrophoneModeProbe()
+        }
     }
 
     private func configureTabletopSpeakerphone(session: AVAudioSession) throws {
@@ -275,6 +394,7 @@ public final class AudioRouteController {
         actualInputSampleRateHz = rate > 0 ? rate : 48_000
         isNarrowbandHardware = isBluetoothRoute && actualInputSampleRateHz <= 16_000
         activeMicrophoneMode = AVCaptureDevice.activeMicrophoneMode
+        preferredMicrophoneMode = AVCaptureDevice.preferredMicrophoneMode
 
         let reported = Int(round((session.ioBufferDuration + session.outputLatency) * 1000.0))
         let floorMs = isBluetoothRoute ? 260 : 120
@@ -312,12 +432,34 @@ public final class AudioRouteController {
                 }
             }
         )
+
+        tokenBag.add(
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.micModeProbeEngine != nil else { return }
+                    self.didResignActiveDuringMicModeProbe = true
+                }
+            }
+        )
+
+        tokenBag.add(
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshRouteSnapshot()
+                    if self.micModeProbeEngine != nil && self.didResignActiveDuringMicModeProbe {
+                        self.stopMicrophoneModeProbe()
+                    }
+                }
+            }
+        )
     }
 
     private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
         guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
         switch type {
         case .began:
+            isSessionConfiguredForEffectiveProfile = false
             onInterruptionChanged?(true, false)
         case .ended:
             let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)

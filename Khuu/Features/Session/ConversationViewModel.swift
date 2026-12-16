@@ -377,7 +377,7 @@ public final class ConversationViewModel {
         liveState = .connecting
         activeManualSpeaker = nil
         handshakeBuffer.reset(mode: "auto")
-        audioRoute.apply(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
         audioRoute.setHardwareInputMuted(false)
         syncAudioConfig()
 
@@ -390,8 +390,27 @@ public final class ConversationViewModel {
         activateNowPlaying()
     }
 
+    /// Starts a turn-by-turn manual turn synchronously when mic permission is already granted,
+    /// avoiding async Task hops and redundant AVAudioSession reconfiguration delays.
+    public func beginManualTurn(for speaker: LanguageCode) {
+        if activeManualSpeaker == speaker && liveMode == "manual" && liveState == .speaking {
+            finishManualTurn()
+            return
+        }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            startManualTurnWithGrantedPermission(for: speaker)
+        case .denied:
+            errorMessage = "Microphone access is required to record voice."
+        case .undetermined:
+            Task { await startManualTurn(for: speaker) }
+        @unknown default:
+            errorMessage = "Microphone access is required to record voice."
+        }
+    }
+
     public func startManualTurn(for speaker: LanguageCode) async {
-        if activeManualSpeaker == speaker && liveMode == "manual" {
+        if activeManualSpeaker == speaker && liveMode == "manual" && liveState == .speaking {
             finishManualTurn()
             return
         }
@@ -399,12 +418,18 @@ public final class ConversationViewModel {
             errorMessage = "Microphone access is required to record voice."
             return
         }
+        startManualTurnWithGrantedPermission(for: speaker)
+    }
 
-        stopLiveSession()
+    private func startManualTurnWithGrantedPermission(for speaker: LanguageCode) {
+        if liveMode != nil || liveState != .idle {
+            stopLiveSession()
+        }
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
         audioEngine.flushLivePlayback()
+        isPlayingLiveAudio = false
         audioEngine.stopReplay()
         replayingTurnId = nil
 
@@ -415,7 +440,7 @@ public final class ConversationViewModel {
         isMicMuted = false
         wasGateOpenLastFrame = false
         handshakeBuffer.reset(mode: "manual")
-        audioRoute.apply(profile: audioRoute.activeProfile, intent: .handheldDirectional)
+        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .handheldDirectional)
         syncAudioConfig()
 
         if networkMonitor?.isOnline == false && settings.offlineFallbackEnabled {

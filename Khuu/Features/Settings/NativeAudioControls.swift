@@ -33,11 +33,18 @@ public struct MicModePickerButton: View {
     @Environment(\.colorScheme) private var colorScheme
     public let modeLabel: String
     public let isVoiceIsolation: Bool
+    public let isPreparing: Bool
     public let action: () -> Void
 
-    public init(modeLabel: String, isVoiceIsolation: Bool, action: @escaping () -> Void) {
+    public init(
+        modeLabel: String,
+        isVoiceIsolation: Bool,
+        isPreparing: Bool = false,
+        action: @escaping () -> Void
+    ) {
         self.modeLabel = modeLabel
         self.isVoiceIsolation = isVoiceIsolation
+        self.isPreparing = isPreparing
         self.action = action
     }
 
@@ -56,11 +63,18 @@ public struct MicModePickerButton: View {
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 }
                 Spacer()
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                if isPreparing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isPreparing)
     }
 }

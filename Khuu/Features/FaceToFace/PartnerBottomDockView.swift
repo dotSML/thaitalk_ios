@@ -322,7 +322,9 @@ public struct PartnerBottomDockView: View {
                             holdTriggered = false
                             if isLiveSpeakingHere {
                                 onInterruptLive()
-                                startedDuringThisPress = false
+                                startedDuringThisPress = true
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                onManualPressStart()
                             } else if !isManualActiveForThisPane {
                                 startedDuringThisPress = true
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
