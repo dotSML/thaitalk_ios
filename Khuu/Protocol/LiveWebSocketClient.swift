@@ -256,11 +256,13 @@ public final class LiveWebSocketClient: @unchecked Sendable {
             )
         )
 
-        let receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop(task: wsTask, generation: generation)
+        let receiveTask = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runReceiveLoop(task: wsTask, generation: generation)
         }
-        let pingTask = Task { [weak self] in
-            await self?.runPingLoop(generation: generation)
+        let pingTask = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runPingLoop(generation: generation)
         }
         lock.withLock { state in
             guard state.activeGeneration == generation else {

@@ -100,11 +100,13 @@ public final class WalkieWebSocketClient: @unchecked Sendable {
         }
         wsTask.resume()
 
-        let recv = Task { [weak self] in
-            await self?.runReceiveLoop(task: wsTask, generation: generation)
+        let recv = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runReceiveLoop(task: wsTask, generation: generation)
         }
-        let ping = Task { [weak self] in
-            await self?.runPingLoop(generation: generation)
+        let ping = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runPingLoop(generation: generation)
         }
         lock.withLock { state in
             guard state.generation == generation else {
