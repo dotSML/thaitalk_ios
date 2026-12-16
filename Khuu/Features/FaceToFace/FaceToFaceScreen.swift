@@ -6,6 +6,7 @@ public struct FaceToFaceScreen: View {
     @Environment(\.horizontalSizeClass) private var hSizeClass
 
     @Bindable public var vm: ConversationViewModel
+    public let walkieRoomPaired: Bool
     public let onOpenWalkie: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
@@ -13,12 +14,14 @@ public struct FaceToFaceScreen: View {
 
     public init(
         vm: ConversationViewModel,
+        walkieRoomPaired: Bool = false,
         onOpenWalkie: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
         onOpenServerSettings: @escaping () -> Void,
         onOpenProfiles: @escaping () -> Void
     ) {
         self.vm = vm
+        self.walkieRoomPaired = walkieRoomPaired
         self.onOpenWalkie = onOpenWalkie
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
@@ -41,60 +44,73 @@ public struct FaceToFaceScreen: View {
                 if useHorizontalSplit {
                     VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            paneView(for: topLang)
+                            paneView(for: topLang, isBottomPane: false)
                             Rectangle()
                                 .fill(KhuuTheme.subtleBorder(colorScheme))
                                 .frame(width: 1)
-                            paneView(for: bottomLang)
+                            paneView(for: bottomLang, isBottomPane: true)
                         }
                         centerSpine
                     }
                 } else {
                     VStack(spacing: 0) {
-                        paneView(for: topLang)
+                        paneView(for: topLang, isBottomPane: false)
                             .rotationEffect(vm.sideBySide ? .zero : .degrees(180))
 
                         centerSpine
 
-                        paneView(for: bottomLang)
+                        paneView(for: bottomLang, isBottomPane: true)
                     }
                 }
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
+            // Floating Toast / Health Banner / Diagnostics HUD
             VStack(spacing: 6) {
                 if let error = vm.errorMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.circle.fill")
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
                             .foregroundStyle(KhuuTheme.dangerRed)
                         Text(error)
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .lineLimit(2)
-                        Spacer()
-                        Button("Dismiss") { vm.dismissError() }
-                            .font(.caption.bold())
+                        Spacer(minLength: 4)
+                        Button {
+                            vm.dismissError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(KhuuTheme.dangerRed.opacity(0.4), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(KhuuTheme.dangerRed.opacity(0.35), lineWidth: 1)
                     )
-                    .padding(.horizontal, 12)
+                    .shadow(color: .black.opacity(0.12), radius: 10, x: 0, y: 4)
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 if let banner = vm.activeHealthBanner {
                     HealthBannerView(event: banner, onDismiss: { vm.dismissHealthBanner() })
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                 }
 
                 if vm.devSettings.enabled && vm.devSettings.showHud {
                     LiveDiagnosticsHudView(diagnostics: vm.diagnostics, audioRoute: vm.audioRoute)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 14)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: vm.errorMessage)
         }
     }
 
@@ -106,8 +122,10 @@ public struct FaceToFaceScreen: View {
             liveState: vm.liveState,
             isAutoLiveActive: vm.isAutoLiveActive,
             isMicMuted: vm.isMicMuted,
+            audioLevel: vm.audioLevel,
             sideBySide: vm.sideBySide,
             gatheringMode: vm.settings.gatheringMode,
+            walkieRoomPaired: walkieRoomPaired,
             hasTurns: !vm.turns.isEmpty,
             onCycleTone: { vm.cycleTone() },
             onToggleVoiceOutput: { vm.toggleVoiceOutput() },
@@ -123,27 +141,40 @@ public struct FaceToFaceScreen: View {
         )
     }
 
-    private func paneView(for lang: LanguageCode) -> some View {
+    private func paneView(for lang: LanguageCode, isBottomPane: Bool) -> some View {
         let isThai = lang == .th
         let name = isThai ? vm.settings.thSpeakerName : vm.settings.enSpeakerName
+        let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
         let gender = isThai ? vm.settings.thSpeakerGender : vm.settings.enSpeakerGender
         let preview = pickLivePreview(for: lang)
+        let isManualHere = vm.liveMode == "manual" && vm.activeManualSpeaker == lang
+        let isManualTranslatingHere = isManualHere && vm.liveState == .translating
 
         return PartnerPaneView(
             lang: lang,
+            partnerLanguage: vm.settings.partnerLanguage,
             speakerName: name,
+            partnerName: partner,
             speakerGender: gender,
+            isBottomPane: isBottomPane,
             turns: vm.turns,
             livePreview: preview,
             showPhonetics: vm.settings.showPhonetics,
             isAutoLiveActive: vm.isAutoLiveActive,
-            isManualActiveForThisPane: vm.liveMode == "manual" && vm.activeManualSpeaker == lang,
+            liveState: vm.liveState,
+            isPlayingLiveAudio: vm.isPlayingLiveAudio,
+            isManualActiveForThisPane: isManualHere,
             isManualBusyElsewhere: vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang,
+            isManualTranslating: isManualTranslatingHere,
+            isYourTurn: vm.isYourTurn(for: lang),
+            recordingElapsedSeconds: vm.recordingElapsedSeconds,
             isMicMuted: vm.isMicMuted,
             isSendingText: vm.isSendingText,
             audioLevel: vm.audioLevel,
             replayingTurnId: vm.replayingTurnId,
             onOpenProfile: onOpenProfiles,
+            onChangePartnerLanguage: { vm.setPartnerLanguage($0) },
+            onSwapSides: { vm.togglePanesSwapped() },
             onManualTap: {
                 if vm.liveMode == "manual" && vm.activeManualSpeaker == lang {
                     vm.finishManualTurn()
@@ -155,11 +186,26 @@ public struct FaceToFaceScreen: View {
             onManualPressEnd: {
                 vm.finishManualTurn()
             },
+            onCancelManual: {
+                vm.cancelManualTurn()
+            },
+            onToggleLiveMute: {
+                vm.toggleMute()
+            },
+            onInterruptLive: {
+                vm.interruptLivePlayback()
+            },
+            onCommitLiveTurn: {
+                vm.commitLiveTurn()
+            },
             onSendText: { text in
                 Task { await vm.sendTextTurn(text: text, speaker: lang) }
             },
             onReplay: { turn, slow in
                 Task { await vm.replayTurn(turn, slow: slow) }
+            },
+            onSpeakAlternative: { alt, targetLang in
+                Task { await vm.speakAlternativeText(alt, targetLang: targetLang) }
             },
             onCorrectTurn: { id, clean in
                 Task { await vm.correctTurn(turnId: id, correctedOriginal: clean) }

@@ -176,6 +176,7 @@ public enum LiveTtsBackend: String, CaseIterable, Codable, Sendable, Identifiabl
 
 public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable {
     case fast
+    case haiku
     case regular
     case pro
 
@@ -184,14 +185,25 @@ public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable 
     public var label: String {
         switch self {
         case .fast: return "Fast"
+        case .haiku: return "Haiku 5.5"
         case .regular: return "Regular"
         case .pro: return "Pro"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .fast: return "Lowest latency"
+        case .haiku: return "Ultra-fast AI"
+        case .regular: return "Native live voice"
+        case .pro: return "Deep nuance"
         }
     }
 
     public var liveModel: LiveModelId {
         switch self {
         case .fast: return .sonioxDirect
+        case .haiku: return .claudeHaiku55
         case .regular: return .gemini4Live
         case .pro: return .gemini4Hydrogen
         }
@@ -200,6 +212,7 @@ public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable 
     public var liveTts: LiveTtsBackend? {
         switch self {
         case .fast: return .sonioxTtsRtV2
+        case .haiku: return .gemini38Tts
         case .regular: return nil
         case .pro: return .gemini38Tts
         }
@@ -504,7 +517,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var autoPlayAudio: Bool = true
     public var showPhonetics: Bool = true
     public var darkMode: Bool = false
-    public var liveModel: LiveModelId = .gemini4Hydrogen
+    public var liveModel: LiveModelId = .claudeHaiku55
     public var liveTts: LiveTtsBackend = .gemini38Tts
     public var scenePreset: LiveScenePreset = .everyday
     public var sessionGlossary: String = ""

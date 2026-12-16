@@ -29,6 +29,7 @@ private struct RootContentView: View {
             case .faceToFace:
                 FaceToFaceScreen(
                     vm: container.conversationVM,
+                    walkieRoomPaired: container.walkieVM.room != nil || container.walkieVM.savedRoomCode != nil,
                     onOpenWalkie: { container.openWalkieMode() },
                     onOpenLiveSettings: { container.showLiveSettingsSheet = true },
                     onOpenServerSettings: { container.showServerSetupSheet = true },

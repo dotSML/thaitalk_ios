@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Live 2-phone Walkie-Talkie room view with partner presence, voice/text messaging, replay, and corrections.
+/// Polished live 2-Phone Walkie-Talkie room view with presence, crisp chat bubbles, audio replay, and voice bar.
 public struct WalkieRoomView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var walkieVM: WalkieViewModel
@@ -66,8 +66,10 @@ public struct WalkieRoomView: View {
         HStack(spacing: 10) {
             Button(action: onBack) {
                 Image(systemName: "chevron.left")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.teal)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(KhuuTheme.deepTeal)
+                    .frame(width: 34, height: 34)
+                    .background(KhuuTheme.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
 
@@ -79,9 +81,10 @@ public struct WalkieRoomView: View {
                     if let code = walkieVM.room?.roomCode {
                         Text(code)
                             .font(.caption2.monospaced().bold())
-                            .padding(.horizontal, 6)
+                            .foregroundStyle(KhuuTheme.deepSapphire)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+                            .background(KhuuTheme.sapphire.opacity(0.12), in: Capsule())
                     }
                 }
                 partnerPresenceRow
@@ -90,13 +93,17 @@ public struct WalkieRoomView: View {
             Spacer()
 
             Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 Task { await walkieVM.toggleVoiceAutoPlay() }
             } label: {
-                Image(systemName: walkieVM.voiceAutoPlay ? "speaker.wave.2.fill" : "speaker.slash")
-                    .font(.body)
-                    .foregroundStyle(walkieVM.voiceAutoPlay ? KhuuTheme.teal : .secondary)
-                    .frame(width: 34, height: 34)
-                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
+                Image(systemName: walkieVM.voiceAutoPlay ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(walkieVM.voiceAutoPlay ? KhuuTheme.deepTeal : KhuuTheme.amber)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        walkieVM.voiceAutoPlay ? KhuuTheme.teal.opacity(0.12) : KhuuTheme.amber.opacity(0.15),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
             }
             .buttonStyle(.plain)
 
@@ -104,10 +111,10 @@ public struct WalkieRoomView: View {
                 showShareSheet = true
             } label: {
                 Image(systemName: "qrcode")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.sapphire)
-                    .frame(width: 34, height: 34)
-                    .background(KhuuTheme.sapphire.opacity(0.14), in: Circle())
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(KhuuTheme.deepSapphire)
+                    .frame(width: 36, height: 36)
+                    .background(KhuuTheme.sapphire.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
         }
@@ -127,12 +134,12 @@ public struct WalkieRoomView: View {
                 .frame(width: 7, height: 7)
             if let partner = walkieVM.partnerMember {
                 Text("\(partner.displayName) · \(status.rawValue)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
             } else {
                 Text("Waiting for partner to join…")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
             }
         }
     }
@@ -140,27 +147,31 @@ public struct WalkieRoomView: View {
     private var messagesFeed: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 10) {
+                LazyVStack(spacing: 12) {
                     if let error = walkieVM.errorMessage {
                         HStack {
-                            Text(error).font(.caption).foregroundStyle(KhuuTheme.dangerRed)
+                            Text(error).font(.caption.weight(.semibold)).foregroundStyle(KhuuTheme.dangerRed)
                             Spacer()
                             Button("Dismiss") { walkieVM.dismissError() }.font(.caption.bold())
                         }
                         .padding(10)
-                        .background(KhuuTheme.dangerRed.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                        .background(KhuuTheme.dangerRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                     }
 
                     if walkieVM.messages.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.largeTitle)
-                                .foregroundStyle(KhuuTheme.teal.opacity(0.6))
-                            Text("Share QR or room code with your partner")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
+                        VStack(spacing: 10) {
+                            Image(systemName: "iphone.radiowaves.left.and.right")
+                                .font(.system(size: 38))
+                                .foregroundStyle(KhuuTheme.teal.opacity(0.7))
+                            Text("Share QR or code with your partner")
+                                .font(.headline.weight(.bold))
+                            Text("Hold or tap the voice bar below to send translated messages in real time.")
+                                .font(.caption)
+                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                                .multilineTextAlignment(.center)
                         }
-                        .padding(.top, 48)
+                        .padding(.top, 56)
+                        .padding(.horizontal, 24)
                     }
 
                     ForEach(walkieVM.messages) { msg in
@@ -170,6 +181,7 @@ public struct WalkieRoomView: View {
                 }
                 .padding(14)
             }
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: walkieVM.messages.count) { _, _ in
                 if let last = walkieVM.messages.last?.id {
                     withAnimation { proxy.scrollTo(last, anchor: .bottom) }
@@ -181,10 +193,11 @@ public struct WalkieRoomView: View {
 
     private func messageBubble(_ msg: WalkieMessage) -> some View {
         let isMine = msg.senderSlot == walkieVM.mySlot
-        let accent = isMine ? KhuuTheme.sapphire : KhuuTheme.teal
+        let accent = isMine ? KhuuTheme.deepSapphire : KhuuTheme.deepTeal
+        let isPlaying = walkieVM.replayingMessageId == msg.id
 
         return HStack {
-            if isMine { Spacer(minLength: 36) }
+            if isMine { Spacer(minLength: 38) }
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -192,115 +205,140 @@ public struct WalkieRoomView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(accent)
                     Text("\(msg.sourceLang.shortLabel) → \(msg.targetLang.shortLabel)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Text(isMine ? msg.originalText : msg.translatedText)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-
-                if showPhonetics && !msg.phonetic.isEmpty {
-                    Text(msg.phonetic)
-                        .font(.caption)
-                        .foregroundStyle(accent)
-                }
-
-                Text(isMine ? msg.translatedText : msg.originalText)
-                    .font(.footnote)
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-
-                HStack(spacing: 10) {
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    Spacer(minLength: 8)
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         Task { await walkieVM.replayMessage(msg, slow: false) }
                     } label: {
-                        Label(
-                            walkieVM.replayingMessageId == msg.id ? "Playing" : "Play",
-                            systemImage: "speaker.wave.2"
-                        )
-                        .font(.caption2.weight(.semibold))
+                        Image(systemName: isPlaying ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isPlaying ? .white : accent)
+                            .frame(width: 28, height: 24)
+                            .background(isPlaying ? accent : accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(accent)
+                    .buttonStyle(.plain)
 
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         Task { await walkieVM.replayMessage(msg, slow: true) }
                     } label: {
-                        Image(systemName: "tortoise")
+                        Image(systemName: "tortoise.fill")
                             .font(.caption2)
+                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                            .frame(width: 26, height: 24)
+                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.secondary)
+                    .buttonStyle(.plain)
 
                     if isMine {
                         Button {
                             editDraft = msg.originalText
                             editingMessage = msg
                         } label: {
-                            Label("Fix", systemImage: "pencil")
+                            Image(systemName: "pencil")
                                 .font(.caption2.weight(.semibold))
+                                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                                .frame(width: 26, height: 24)
+                                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.bordered)
-                        .tint(.secondary)
+                        .buttonStyle(.plain)
                     }
                 }
+
+                Text(isMine ? msg.originalText : msg.translatedText)
+                    .font(.body.weight(.bold))
+                    .lineSpacing(3)
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+
+                if showPhonetics && !msg.phonetic.isEmpty {
+                    Text(msg.phonetic)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KhuuTheme.teal)
+                }
+
+                Text(isMine ? msg.translatedText : msg.originalText)
+                    .font(.footnote)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
             }
-            .padding(12)
-            .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(13)
+            .background(
+                isMine
+                    ? KhuuTheme.sapphire.opacity(colorScheme == .dark ? 0.16 : 0.08)
+                    : KhuuTheme.surfaceBackground(colorScheme),
+                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(accent.opacity(0.25), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(accent.opacity(isMine ? 0.30 : 0.22), lineWidth: 1)
             )
 
-            if !isMine { Spacer(minLength: 36) }
+            if !isMine { Spacer(minLength: 38) }
         }
     }
 
     private var composerDock: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             HStack(spacing: 8) {
                 TextField(
                     walkieVM.myLang == .th ? "พิมพ์ข้อความ..." : "Type a message...",
                     text: $draftText
                 )
-                .textFieldStyle(.roundedBorder)
+                .font(.body)
+                .padding(.horizontal, 14)
+                .frame(height: 46)
+                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .submitLabel(.send)
                 .onSubmit(submitText)
 
                 Button(action: submitText) {
-                    if walkieVM.isSending && !walkieVM.isRecordingVoice {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(KhuuTheme.sapphire)
+                    Group {
+                        if walkieVM.isSending && !walkieVM.isRecordingVoice {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "paperplane.fill")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
                     }
+                    .frame(width: 46, height: 46)
+                    .background(KhuuTheme.deepSapphire, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
+                .buttonStyle(.plain)
                 .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || walkieVM.isSending)
+                .opacity(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
             }
 
             Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 if walkieVM.isRecordingVoice {
                     Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
                 } else {
                     Task { await walkieVM.startVoiceRecording() }
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     if walkieVM.isRecordingVoice {
                         AudioBarsView(level: walkieVM.audioLevel, color: .white, active: true)
+                        Image(systemName: "stop.fill")
+                            .font(.caption.weight(.bold))
                         Text("Tap to Send Voice")
-                            .font(.headline)
+                            .font(.body.weight(.bold))
                     } else {
                         Image(systemName: "mic.fill")
+                            .font(.body.weight(.semibold))
                         Text(walkieVM.myLang == .th ? "แตะเพื่อพูดส่งข้อความ" : "Tap to Record Voice")
-                            .font(.headline)
+                            .font(.body.weight(.bold))
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .background(walkieVM.isRecordingVoice ? KhuuTheme.dangerRed : KhuuTheme.teal, in: Capsule())
+                .frame(height: 54)
+                .background(
+                    walkieVM.isRecordingVoice ? KhuuTheme.coupleRose : KhuuTheme.deepTeal,
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
             }
             .buttonStyle(.plain)
             .disabled(walkieVM.isSending && !walkieVM.isRecordingVoice)

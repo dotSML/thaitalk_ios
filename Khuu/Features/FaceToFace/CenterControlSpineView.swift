@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Central divider control spine separating the two partner panes in Face-to-Face mode.
+/// Refined 3-zone center toolbar spine matching Khuu web's CenterControlSpine layout.
 public struct CenterControlSpineView: View {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -10,8 +10,10 @@ public struct CenterControlSpineView: View {
     public let liveState: LiveStreamState
     public let isAutoLiveActive: Bool
     public let isMicMuted: Bool
+    public let audioLevel: Double
     public let sideBySide: Bool
     public let gatheringMode: Bool
+    public let walkieRoomPaired: Bool
     public let hasTurns: Bool
 
     public let onCycleTone: () -> Void
@@ -33,8 +35,10 @@ public struct CenterControlSpineView: View {
         liveState: LiveStreamState,
         isAutoLiveActive: Bool,
         isMicMuted: Bool,
+        audioLevel: Double,
         sideBySide: Bool,
         gatheringMode: Bool,
+        walkieRoomPaired: Bool,
         hasTurns: Bool,
         onCycleTone: @escaping () -> Void,
         onToggleVoiceOutput: @escaping () -> Void,
@@ -54,8 +58,10 @@ public struct CenterControlSpineView: View {
         self.liveState = liveState
         self.isAutoLiveActive = isAutoLiveActive
         self.isMicMuted = isMicMuted
+        self.audioLevel = audioLevel
         self.sideBySide = sideBySide
         self.gatheringMode = gatheringMode
+        self.walkieRoomPaired = walkieRoomPaired
         self.hasTurns = hasTurns
         self.onCycleTone = onCycleTone
         self.onToggleVoiceOutput = onToggleVoiceOutput
@@ -71,143 +77,221 @@ public struct CenterControlSpineView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            // Left cluster: Tone + Voice Output + Engine Picker
-            Button(action: onCycleTone) {
-                Text(tone.label(for: .en))
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(KhuuTheme.toneColor(tone))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(KhuuTheme.toneColor(tone).opacity(0.14), in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Button(action: onToggleVoiceOutput) {
-                Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(autoPlayAudio ? KhuuTheme.teal : .secondary)
-                    .frame(width: 32, height: 32)
-                    .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(autoPlayAudio ? "Mute spoken translations" : "Unmute spoken translations")
-
-            Spacer(minLength: 2)
-
-            // Center hero: Auto Live toggle + Mute button when active
-            HStack(spacing: 6) {
-                Button(action: onToggleAutoLive) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(liveDotColor)
-                            .frame(width: 8, height: 8)
-                        Text(liveButtonLabel)
-                            .font(.subheadline.weight(.bold))
+        ZStack {
+            HStack(spacing: 0) {
+                // Left Utility Cluster: Tone + Speaker + Engine Settings
+                HStack(spacing: 6) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onCycleTone()
+                    } label: {
+                        Image(systemName: KhuuTheme.toneIconName(tone))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.toneColor(tone))
+                            .frame(width: 36, height: 38)
+                            .background(
+                                KhuuTheme.toneColor(tone).opacity(colorScheme == .dark ? 0.22 : 0.11),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(KhuuTheme.toneColor(tone).opacity(0.30), lineWidth: 1)
+                            )
                     }
-                    .foregroundStyle(isAutoLiveActive ? .white : KhuuTheme.primaryText(colorScheme))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tone: \(tone.label(for: .en))")
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onToggleVoiceOutput()
+                    } label: {
+                        Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.amber)
+                            .frame(width: 36, height: 38)
+                            .background(
+                                autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.amber.opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(autoPlayAudio ? KhuuTheme.subtleBorder(colorScheme) : KhuuTheme.amber.opacity(0.4), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(autoPlayAudio ? "Mute spoken translations" : "Enable spoken translations")
+
+                    Button(action: onOpenLiveSettings) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.primaryText(colorScheme))
+                            .frame(width: 36, height: 38)
+                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Live settings: \(engineSummary)")
+                }
+
+                Spacer(minLength: 4)
+
+                // Right Utility Cluster: Walkie + Gathering + Overflow Menu
+                HStack(spacing: 6) {
+                    Button(action: onOpenWalkie) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "iphone.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(walkieRoomPaired ? KhuuTheme.deepTeal : KhuuTheme.primaryText(colorScheme))
+                                .frame(width: 36, height: 38)
+                                .background(
+                                    walkieRoomPaired ? KhuuTheme.teal.opacity(0.14) : KhuuTheme.elevatedSurface(colorScheme),
+                                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .stroke(walkieRoomPaired ? KhuuTheme.teal.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                                )
+                            if walkieRoomPaired {
+                                Circle()
+                                    .fill(KhuuTheme.emerald)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: -5, y: 5)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("2-Phone Walkie-Talkie")
+
+                    Button(action: onToggleGathering) {
+                        Image(systemName: "person.3.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(gatheringMode ? .white : KhuuTheme.proViolet)
+                            .frame(width: 36, height: 38)
+                            .background(
+                                gatheringMode ? KhuuTheme.proViolet : KhuuTheme.proViolet.opacity(colorScheme == .dark ? 0.22 : 0.11),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(KhuuTheme.proViolet.opacity(0.35), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Gathering Multi-Speaker Mode")
+
+                    Menu {
+                        Section(engineSummary) {
+                            Button(action: onOpenLiveSettings) {
+                                Label("Live Engine & Presets", systemImage: "cpu")
+                            }
+                            Button(action: onOpenServerSettings) {
+                                Label("Server & Audio Route", systemImage: "server.rack")
+                            }
+                        }
+                        Section("Layout") {
+                            Button(action: onSwapSides) {
+                                Label("Swap Sides", systemImage: "arrow.up.arrow.down")
+                            }
+                            Button(action: onToggleLayout) {
+                                Label(
+                                    sideBySide ? "Across-the-Table (180°)" : "Side-by-Side Layout",
+                                    systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
+                                )
+                            }
+                        }
+                        if hasTurns {
+                            Divider()
+                            Button(role: .destructive, action: onClearTurns) {
+                                Label("Clear Conversation", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                            .frame(width: 34, height: 38)
+                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                            )
+                    }
+                    .accessibilityLabel("More controls")
+                }
+            }
+
+            // Dead-Center Hero: Auto Live Button + Inline Mute Toggle
+            HStack(spacing: 6) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onToggleAutoLive()
+                } label: {
+                    HStack(spacing: 7) {
+                        if isAutoLiveActive {
+                            if liveState == .connecting || liveState == .reconnecting {
+                                ProgressView().controlSize(.mini).tint(.white)
+                                Text("Live...")
+                                    .font(.subheadline.weight(.bold))
+                            } else {
+                                AudioBarsView(level: audioLevel, color: .white, active: !isMicMuted, barHeight: 14)
+                                Text("Stop")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                        } else {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.bold))
+                            Text("Live")
+                                .font(.subheadline.weight(.bold))
+                        }
+                    }
+                    .foregroundStyle(isAutoLiveActive ? .white : (colorScheme == .dark ? KhuuTheme.inkSlate : .white))
+                    .padding(.horizontal, 16)
+                    .frame(height: 40)
                     .background(
-                        isAutoLiveActive ? KhuuTheme.teal : KhuuTheme.elevatedSurface(colorScheme),
-                        in: Capsule()
+                        isAutoLiveActive ? KhuuTheme.coupleRose : (colorScheme == .dark ? Color.white : KhuuTheme.inkSlate),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(isAutoLiveActive ? KhuuTheme.coupleRose.opacity(0.35) : Color.clear, lineWidth: 3)
                     )
                 }
                 .buttonStyle(.plain)
 
-                if isAutoLiveActive {
-                    Button(action: onToggleMute) {
+                if isAutoLiveActive && liveState != .connecting && liveState != .reconnecting {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onToggleMute()
+                    } label: {
                         Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isMicMuted ? .white : KhuuTheme.teal)
-                            .frame(width: 34, height: 34)
+                            .foregroundStyle(isMicMuted ? KhuuTheme.amber : KhuuTheme.primaryText(colorScheme))
+                            .frame(width: 36, height: 38)
                             .background(
-                                isMicMuted ? KhuuTheme.dangerRed : KhuuTheme.teal.opacity(0.16),
-                                in: Circle()
+                                isMicMuted ? KhuuTheme.amber.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
+                                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .stroke(isMicMuted ? KhuuTheme.amber.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isMicMuted ? "Unmute mic" : "Mute mic")
                 }
             }
-
-            Spacer(minLength: 2)
-
-            // Right cluster: Walkie + Overflow Menu
-            Button(action: onOpenWalkie) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.sapphire)
-                    .frame(width: 32, height: 32)
-                    .background(KhuuTheme.sapphire.opacity(0.14), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Walkie-Talkie mode")
-
-            Menu {
-                Button(action: onOpenLiveSettings) {
-                    Label("Engine: \(engineSummary)", systemImage: "cpu")
-                }
-                Button(action: onToggleGathering) {
-                    Label(
-                        gatheringMode ? "Exit Gathering Mode" : "Gathering Mode (Multi-Speaker)",
-                        systemImage: "person.3.fill"
-                    )
-                }
-                Button(action: onSwapSides) {
-                    Label("Swap Sides", systemImage: "arrow.up.arrow.down")
-                }
-                Button(action: onToggleLayout) {
-                    Label(
-                        sideBySide ? "Across-the-Table (180°)" : "Side-by-Side Layout",
-                        systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
-                    )
-                }
-                Divider()
-                Button(action: onOpenServerSettings) {
-                    Label("Server & Audio Route", systemImage: "server.rack")
-                }
-                if hasTurns {
-                    Button(role: .destructive, action: onClearTurns) {
-                        Label("Clear Conversation", systemImage: "trash")
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .frame(width: 32, height: 32)
-            }
-            .accessibilityLabel("More controls")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(KhuuTheme.canvasBackground(colorScheme))
+        .background(KhuuTheme.surfaceBackground(colorScheme))
         .overlay(alignment: .top) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
         }
         .overlay(alignment: .bottom) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
-        }
-    }
-
-    private var liveButtonLabel: String {
-        switch liveState {
-        case .idle: return "Live"
-        case .connecting: return "Connecting"
-        case .reconnecting: return "Reconnecting"
-        case .muted: return "Muted"
-        case .speaking: return "Listening"
-        case .translating: return "Translating"
-        case .listening: return "Live On"
-        }
-    }
-
-    private var liveDotColor: Color {
-        switch liveState {
-        case .idle: return KhuuTheme.teal
-        case .connecting, .reconnecting: return KhuuTheme.amber
-        case .muted: return .white.opacity(0.6)
-        case .listening, .speaking, .translating: return .white
         }
     }
 }

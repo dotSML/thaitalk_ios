@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Live translation engine selector (Fast / Regular / Pro presets, models, TTS, scene, pacing, glossary, Gathering & Dev).
+/// Polished live engine selector with 2×2 tactile presets (Fast, Haiku 5.5, Regular, Pro), TTS, scene, pacing & Dev.
 public struct LiveSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var vm: ConversationViewModel
 
     @State private var showDevSettings: Bool = false
@@ -11,37 +12,67 @@ public struct LiveSettingsSheet: View {
         self.vm = vm
     }
 
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 10),
+        GridItem(.flexible(), spacing: 10),
+    ]
+
     public var body: some View {
         NavigationStack {
             Form {
-                Section("Quick Presets") {
-                    HStack(spacing: 8) {
+                Section("Quick Engine Presets") {
+                    LazyVGrid(columns: gridColumns, spacing: 10) {
                         ForEach(LivePresetId.allCases) { preset in
                             let selected = vm.settings.liveModel == preset.liveModel
+                            let available = isModelAvailable(preset.liveModel)
                             Button {
+                                guard available else { return }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 applyPreset(preset)
                             } label: {
-                                VStack(spacing: 3) {
-                                    Text(preset.label)
-                                        .font(.subheadline.weight(.bold))
-                                    Text(preset.liveModel.shortLabel)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(preset.label)
+                                            .font(.subheadline.weight(.bold))
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption)
+                                        }
+                                    }
+                                    Text(preset.subtitle)
                                         .font(.caption2)
-                                        .opacity(0.8)
+                                        .opacity(selected ? 0.9 : 0.7)
+                                    Text(preset.liveModel.shortLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            selected ? Color.white.opacity(0.22) : KhuuTheme.elevatedSurface(colorScheme),
+                                            in: Capsule()
+                                        )
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .foregroundStyle(selected ? .white : .primary)
+                                .padding(11)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .foregroundStyle(selected ? .white : KhuuTheme.primaryText(colorScheme))
                                 .background(
-                                    selected ? KhuuTheme.teal : Color.secondary.opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    selected ? KhuuTheme.deepTeal : KhuuTheme.elevatedSurface(colorScheme).opacity(0.65),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(selected ? KhuuTheme.teal : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                                )
+                                .opacity(available ? 1.0 : 0.45)
                             }
                             .buttonStyle(.plain)
+                            .disabled(!available)
                         }
                     }
+                    .padding(.vertical, 4)
                 }
 
-                Section("Translation Model & Voice") {
+                Section("Model & Speech Voice") {
                     Picker("Live Model", selection: $vm.settings.liveModel) {
                         ForEach(LiveModelId.allCases) { model in
                             let available = isModelAvailable(model)
@@ -124,11 +155,12 @@ public struct LiveSettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle("Live Engine Settings")
+            .navigationTitle("Live Engine")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
             .sheet(isPresented: $showDevSettings) {

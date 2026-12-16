@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Server URL, Keychain Bearer API token, iOS 26.2 audio route profile, and live connection check.
+/// Server URL, Keychain Bearer API token, iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var vm: ConversationViewModel
@@ -18,6 +18,17 @@ public struct ServerConnectionSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
+                if let caps = vm.capabilities {
+                    Section("Connected Providers") {
+                        HStack(spacing: 8) {
+                            providerBadge("Soniox", ready: caps.providers.soniox)
+                            providerBadge("Gemini", ready: caps.providers.gemini)
+                            providerBadge("Anthropic", ready: caps.providers.anthropic)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
                 Section("Khuu Backend Server") {
                     TextField("https://khuu.sml.ee", text: $baseURLDraft)
                         .keyboardType(.URL)
@@ -29,19 +40,23 @@ public struct ServerConnectionSheet: View {
                         .autocorrectionDisabled()
 
                     Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         Task { await saveAndTestConnection() }
                     } label: {
                         HStack {
+                            Spacer()
                             if isTesting {
                                 ProgressView().controlSize(.small)
                                 Text("Testing Connection…")
+                                    .fontWeight(.semibold)
                             } else {
                                 Label("Save & Test Connection", systemImage: "checkmark.shield.fill")
-                                    .fontWeight(.semibold)
+                                    .fontWeight(.bold)
                             }
+                            Spacer()
                         }
                     }
-                    .tint(KhuuTheme.teal)
+                    .tint(KhuuTheme.deepTeal)
                     .disabled(isTesting)
 
                     if let statusMessage {
@@ -49,7 +64,7 @@ public struct ServerConnectionSheet: View {
                             Image(systemName: statusSuccess ? "checkmark.circle.fill" : "xmark.octagon.fill")
                                 .foregroundStyle(statusSuccess ? KhuuTheme.emerald : KhuuTheme.dangerRed)
                             Text(statusMessage)
-                                .font(.footnote)
+                                .font(.footnote.weight(.medium))
                         }
                     }
                 }
@@ -66,7 +81,7 @@ public struct ServerConnectionSheet: View {
 
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
                     LabeledContent("Output", value: vm.audioRoute.currentOutputPortSummary)
-                    LabeledContent("Est. Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
+                    LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
 
                     if let notice = vm.audioRoute.fallbackNotice {
                         Text(notice)
@@ -79,14 +94,6 @@ public struct ServerConnectionSheet: View {
                             .foregroundStyle(KhuuTheme.dangerRed)
                     }
                 }
-
-                if let caps = vm.capabilities {
-                    Section("Server Providers") {
-                        LabeledContent("Soniox", value: caps.providers.soniox ? "Ready" : "Unavailable")
-                        LabeledContent("Gemini", value: caps.providers.gemini ? "Ready" : "Unavailable")
-                        LabeledContent("Anthropic", value: caps.providers.anthropic ? "Ready" : "Unavailable")
-                    }
-                }
             }
             .navigationTitle("Server & Audio")
             .navigationBarTitleDisplayMode(.inline)
@@ -96,6 +103,7 @@ public struct ServerConnectionSheet: View {
                         saveFieldsOnly()
                         dismiss()
                     }
+                    .fontWeight(.semibold)
                 }
             }
             .onAppear {
@@ -103,6 +111,24 @@ public struct ServerConnectionSheet: View {
                 tokenDraft = vm.api.currentAPIToken()
             }
         }
+    }
+
+    private func providerBadge(_ name: String, ready: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(ready ? KhuuTheme.emerald : Color.secondary.opacity(0.4))
+                .frame(width: 7, height: 7)
+            Text(name)
+                .font(.caption.weight(.bold))
+        }
+        .foregroundStyle(ready ? KhuuTheme.emerald : .secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(
+            (ready ? KhuuTheme.emerald : Color.secondary).opacity(0.12),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
     private func saveFieldsOnly() {
@@ -141,7 +167,7 @@ public struct ServerConnectionSheet: View {
             await vm.refreshCapabilities()
             let activeCount = caps.models.filter(\.available).count
             statusSuccess = true
-            statusMessage = "Connected! \(activeCount) live models ready (default: \(caps.defaultModel.fullLabel))."
+            statusMessage = "Connected! \(activeCount) live models ready."
         } catch {
             statusSuccess = false
             statusMessage = error.localizedDescription

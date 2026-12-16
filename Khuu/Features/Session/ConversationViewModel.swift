@@ -1,7 +1,53 @@
 import AVFAudio
 import Foundation
 import Observation
+import os
 import UIKit
+
+/// Thread-safe bridge coordinating manual turn audio buffering before WebSocket `ready`.
+private final class ManualHandshakeBuffer: @unchecked Sendable {
+    private struct State {
+        var mode: String? = nil
+        var isReady: Bool = false
+        var bufferedFrames: [String] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func reset(mode: String?) {
+        lock.withLock { state in
+            state.mode = mode
+            state.isReady = false
+            state.bufferedFrames.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func markReadyAndDrain() -> [String] {
+        lock.withLock { state in
+            state.isReady = true
+            let frames = state.bufferedFrames
+            state.bufferedFrames.removeAll(keepingCapacity: false)
+            return frames
+        }
+    }
+
+    func isReady() -> Bool {
+        lock.withLock { $0.isReady }
+    }
+
+    /// Returns frames that should be sent immediately over WS (empty when buffered pre-ready).
+    func acceptCapturedFrames(_ frames: [String]) -> [String] {
+        lock.withLock { state in
+            guard state.mode == "manual", !state.isReady else {
+                return frames
+            }
+            for frame in frames where state.bufferedFrames.count < 250 {
+                state.bufferedFrames.append(frame)
+            }
+            return []
+        }
+    }
+}
 
 /// Main @Observable coordinator for Face-to-Face and Gathering live translation sessions.
 @MainActor
@@ -18,6 +64,7 @@ public final class ConversationViewModel {
     public private(set) var liveState: LiveStreamState = .idle
     public private(set) var liveMode: String? = nil // "auto" or "manual"
     public private(set) var activeManualSpeaker: LanguageCode? = nil
+    public private(set) var recordingElapsedSeconds: Int = 0
     public private(set) var isMicMuted: Bool = false
     public private(set) var isPlayingLiveAudio: Bool = false
     public private(set) var replayingTurnId: String? = nil
@@ -36,11 +83,13 @@ public final class ConversationViewModel {
     private let audioEngine: LiveAudioEngine
     private let persistence: LocalPersistence
     private let turnBuffer = LiveTurnBuffer()
+    private let handshakeBuffer = ManualHandshakeBuffer()
 
     // 24-entry LRU WAV cache for instant replay & slow mode
     private var ttsCache: [String: Data] = [:]
     private var ttsCacheOrder: [String] = []
     private var activeManualFallbackTask: Task<Void, Never>?
+    private var recordingTimerTask: Task<Void, Never>?
     private var stalePruneTask: Task<Void, Never>?
     private var runtimeEchoLeak = false
     private var lastFrameSpeechAtMs: Double = 0
@@ -85,6 +134,17 @@ public final class ConversationViewModel {
 
     public var isAutoLiveActive: Bool {
         liveMode == "auto" && liveState != .idle
+    }
+
+    public func isYourTurn(for lang: LanguageCode) -> Bool {
+        guard liveMode == nil, !isSendingText, let latest = turns.last else { return false }
+        return latest.targetLang == lang
+    }
+
+    public func setPartnerLanguage(_ lang: PartnerLanguage) {
+        guard settings.partnerLanguage != lang else { return }
+        settings.partnerLanguage = lang
+        persistSettings()
     }
 
     public func refreshCapabilities() async {
@@ -258,6 +318,7 @@ public final class ConversationViewModel {
         liveMode = "auto"
         liveState = .connecting
         activeManualSpeaker = nil
+        handshakeBuffer.reset(mode: "auto")
         audioRoute.apply(profile: audioRoute.activeProfile)
         syncAudioConfig()
 
@@ -288,7 +349,9 @@ public final class ConversationViewModel {
         liveMode = "manual"
         activeManualSpeaker = speaker
         liveState = .speaking
+        recordingElapsedSeconds = 0
         isMicMuted = false
+        handshakeBuffer.reset(mode: "manual")
         audioRoute.apply(profile: audioRoute.activeProfile)
         syncAudioConfig()
 
@@ -305,17 +368,31 @@ public final class ConversationViewModel {
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
         setIdleTimerDisabled(true)
+        startRecordingTimer()
     }
 
     public func finishManualTurn() {
         guard liveMode == "manual", let speaker = activeManualSpeaker else { return }
+        recordingTimerTask?.cancel()
+        recordingTimerTask = nil
         liveState = .translating
         audioLevel = 0
         audioEngine.stopCapture()
+
+        let capturedWav = audioEngine.exportManualCaptureWavBase64()
+        if !handshakeBuffer.isReady() {
+            // Short utterance finished before WS handshake completed — run REST voice-turn immediately
+            ws.disconnect()
+            activeManualFallbackTask?.cancel()
+            activeManualFallbackTask = Task { [weak self] in
+                await self?.runManualVoiceTurnFallback(speaker: speaker, wavBase64: capturedWav)
+            }
+            return
+        }
+
         ws.send(.activityEnd)
         ws.send(.audioStreamEnd)
 
-        let capturedWav = audioEngine.exportManualCaptureWavBase64()
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(6))
@@ -326,12 +403,35 @@ public final class ConversationViewModel {
         }
     }
 
+    public func cancelManualTurn() {
+        guard liveMode == "manual" else { return }
+        stopLiveSession()
+    }
+
+    public func interruptLivePlayback() {
+        audioEngine.flushLivePlayback()
+        audioEngine.stopReplay()
+        replayingTurnId = nil
+        if isAutoLiveActive {
+            ws.send(.cancelPlayback(turnId: nil))
+            liveState = isMicMuted ? .muted : .listening
+        }
+    }
+
+    public func commitLiveTurn() {
+        guard isAutoLiveActive else { return }
+        ws.send(.activityEnd)
+    }
+
     public func stopLiveSession() {
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = nil
+        recordingTimerTask?.cancel()
+        recordingTimerTask = nil
         stalePruneTask?.cancel()
         stalePruneTask = nil
 
+        handshakeBuffer.reset(mode: nil)
         ws.disconnect()
         audioEngine.stopCapture()
         audioEngine.flushLivePlayback()
@@ -339,11 +439,27 @@ public final class ConversationViewModel {
         activeTurns = []
         liveMode = nil
         activeManualSpeaker = nil
+        recordingElapsedSeconds = 0
         liveState = .idle
         isMicMuted = false
         isPlayingLiveAudio = false
         audioLevel = 0
         setIdleTimerDisabled(false)
+    }
+
+    private func startRecordingTimer() {
+        recordingTimerTask?.cancel()
+        recordingTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                if self.liveMode == "manual" && self.liveState == .speaking {
+                    self.recordingElapsedSeconds += 1
+                } else {
+                    return
+                }
+            }
+        }
     }
 
     // MARK: - Text Translation, Corrections & Replay
@@ -465,6 +581,36 @@ public final class ConversationViewModel {
         }
     }
 
+    public func speakAlternativeText(_ text: String, targetLang: LanguageCode) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let cacheKey = "\(targetLang.rawValue)|\(settings.defaultTone.rawValue)|norm|\(trimmed)"
+        let tokenId = "alt-\(trimmed.hashValue)"
+        replayingTurnId = tokenId
+
+        if let cached = ttsCache[cacheKey] {
+            playReplayData(cached, turnId: tokenId)
+            return
+        }
+        do {
+            let voiceGender = targetLang == .th ? settings.enSpeakerGender : settings.thSpeakerGender
+            let wav = try await api.fetchTTS(
+                TTSRequestDTO(
+                    text: trimmed,
+                    targetLang: targetLang,
+                    tone: settings.defaultTone,
+                    voiceGender: voiceGender,
+                    slow: false
+                )
+            )
+            storeTtsCache(key: cacheKey, data: wav)
+            playReplayData(wav, turnId: tokenId)
+        } catch {
+            replayingTurnId = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
     public func stopReplay() {
         audioEngine.stopReplay()
         replayingTurnId = nil
@@ -537,7 +683,8 @@ public final class ConversationViewModel {
     }
 
     private nonisolated func handleCaptureFrameFromAudioThread(_ event: CaptureFrameEvent) {
-        for chunk in event.framesBase64 {
+        let toSend = handshakeBuffer.acceptCapturedFrames(event.framesBase64)
+        for chunk in toSend {
             ws.send(.audio(base64Pcm: chunk))
         }
         Task { @MainActor [weak self] in
@@ -573,10 +720,14 @@ public final class ConversationViewModel {
                 duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
             )
             syncAudioConfig()
+            let buffered = handshakeBuffer.markReadyAndDrain()
             if liveMode == "auto" {
                 liveState = isMicMuted ? .muted : .listening
             } else if liveMode == "manual" {
                 ws.send(.activityStart)
+                for chunk in buffered {
+                    ws.send(.audio(base64Pcm: chunk))
+                }
             }
 
         case .inputTranscript(
