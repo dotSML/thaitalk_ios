@@ -82,7 +82,7 @@ final class WebSocketLifecycleTests: XCTestCase {
 
     func testWalkieWebSocketInvalidURLEmitsConnectingThenDisconnectedAndError() {
         let svc = "ee.personal.khuu.tests.ws.\(UUID().uuidString)"
-        let keychain = KeychainStore(service: svc)
+        let keychain = KeychainStore.inMemory(service: svc)
         defer { keychain.delete(for: .serverBaseURL) }
         try? keychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
 
@@ -107,7 +107,7 @@ final class WebSocketLifecycleTests: XCTestCase {
 
     func testLiveWebSocketInvalidURLEmitsDisconnectedReason() {
         let svc = "ee.personal.khuu.tests.livews.\(UUID().uuidString)"
-        let keychain = KeychainStore(service: svc)
+        let keychain = KeychainStore.inMemory(service: svc)
         defer { keychain.delete(for: .serverBaseURL) }
         try? keychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
 

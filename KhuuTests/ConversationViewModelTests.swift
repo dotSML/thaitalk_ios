@@ -250,7 +250,7 @@ final class ConversationViewModelTests: XCTestCase {
     private func makeEnv() -> Env {
         let suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        let keychain = KeychainStore(service: suiteName)
+        let keychain = KeychainStore.inMemory(service: suiteName)
         let api = FakeKhuuAPI()
         let ws = FakeLiveWebSocket()
         let engine = FakeLiveAudioEngine()

@@ -26,7 +26,7 @@ internal struct SendableTranslationSession: @unchecked Sendable {
 @MainActor
 @Observable
 public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDelegate {
-    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "OfflineTranslationService")
+    nonisolated private static let logger = Logger(subsystem: "ee.personal.khuu", category: "OfflineTranslationService")
 
     public private(set) var packStatus: OfflinePackStatus = .unknown
     public private(set) var speechAssetsInstalled: Bool = false
@@ -425,6 +425,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         var totalFrames: AVAudioFrameCount = 0
 
         let supplied = OSAllocatedUnfairLock(initialState: false)
+        let srcBox = AudioBufferTransferBox(srcBuffer)
         while true {
             guard let chunk = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkCapacity) else {
                 throw NSError(
@@ -445,7 +446,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                     return nil
                 }
                 outStatus.pointee = .haveData
-                return srcBuffer
+                return srcBox.buffer
             }
             if let err {
                 throw err

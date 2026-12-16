@@ -237,12 +237,12 @@ public final class LiveSpeechGate: Sendable {
     }
 
     public func evaluateFrame(_ input: SpeechGateFrameInput) -> SpeechGateFrameResult {
-        func pickNonNeg(_ a: Double?, _ b: Double?) -> Double? {
+        let pickNonNeg: @Sendable (Double?, Double?) -> Double? = { a, b in
             if let a, a.isFinite, a >= 0 { return a }
             if let b, b.isFinite, b >= 0 { return b }
             return nil
         }
-        func pickPos(_ a: Double?, _ b: Double?) -> Double? {
+        let pickPos: @Sendable (Double?, Double?) -> Double? = { a, b in
             if let a, a.isFinite, a > 0 { return a }
             if let b, b.isFinite, b > 0 { return b }
             return nil

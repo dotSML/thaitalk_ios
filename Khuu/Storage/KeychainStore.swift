@@ -1,5 +1,97 @@
 import Foundation
 import Security
+import os
+
+/// Injection seam for `KeychainStore` so tests can run deterministically even when
+/// unsigned Simulator builds return `errSecMissingEntitlement` from Security.framework.
+internal protocol KeychainBacking: Sendable {
+    func readData(service: String, account: String) -> Data?
+    func saveData(_ data: Data, service: String, account: String) throws
+    func delete(service: String, account: String)
+}
+
+private struct SecurityKeychainBacking: KeychainBacking {
+    func readData(service: String, account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    /// Atomically updates an existing Keychain entry via `SecItemUpdate`, falling back to `SecItemAdd`
+    /// only on `errSecItemNotFound` so an existing secret is never deleted if writing fails.
+    func saveData(_ data: Data, service: String, account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            addQuery[kSecValueData as String] = data
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            guard addStatus == errSecSuccess else {
+                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
+            }
+            return
+        }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
+    }
+
+    func delete(service: String, account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+internal final class InMemoryKeychainBacking: KeychainBacking, @unchecked Sendable {
+    private struct State: Sendable {
+        var storage: [String: Data] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private func storageKey(service: String, account: String) -> String {
+        "\(service)\u{0}\(account)"
+    }
+
+    func readData(service: String, account: String) -> Data? {
+        let key = storageKey(service: service, account: account)
+        return lock.withLock { $0.storage[key] }
+    }
+
+    func saveData(_ data: Data, service: String, account: String) throws {
+        let key = storageKey(service: service, account: account)
+        lock.withLock { $0.storage[key] = data }
+    }
+
+    func delete(service: String, account: String) {
+        let key = storageKey(service: service, account: account)
+        lock.withLock { $0.storage.removeValue(forKey: key) }
+    }
+}
 
 /// Thread-safe Keychain wrapper for Khuu server URL, API bearer token, device ID, and per-room Walkie tokens.
 public final class KeychainStore: Sendable {
@@ -24,9 +116,21 @@ public final class KeychainStore: Sendable {
     }
 
     private let service: String
+    private let backend: any KeychainBacking
 
     public init(service: String = "ee.personal.khuu") {
         self.service = service
+        self.backend = SecurityKeychainBacking()
+    }
+
+    internal init(service: String, backend: any KeychainBacking) {
+        self.service = service
+        self.backend = backend
+    }
+
+    /// Test-only factory backed by an isolated, thread-safe in-memory store.
+    internal static func inMemory(service: String) -> KeychainStore {
+        KeychainStore(service: service, backend: InMemoryKeychainBacking())
     }
 
     public func readString(for key: SecretKey) -> String? {
@@ -40,56 +144,16 @@ public final class KeychainStore: Sendable {
     }
 
     public func readData(for key: SecretKey) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
-        }
-        return data
+        backend.readData(service: service, account: key.account)
     }
 
     /// Atomically updates an existing Keychain entry via `SecItemUpdate`, falling back to `SecItemAdd`
     /// only on `errSecItemNotFound` so an existing secret is never deleted if writing fails.
     public func saveData(_ data: Data, for key: SecretKey) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.account,
-        ]
-        let attributesToUpdate: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            addQuery[kSecValueData as String] = data
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            guard addStatus == errSecSuccess else {
-                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
-            }
-            return
-        }
-        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
+        try backend.saveData(data, service: service, account: key.account)
     }
 
     public func delete(for key: SecretKey) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: key.account
-        ]
-        SecItemDelete(query as CFDictionary)
+        backend.delete(service: service, account: key.account)
     }
 }
