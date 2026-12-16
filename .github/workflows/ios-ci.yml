@@ -10,8 +10,6 @@ on:
       - "KhuuWidgets/**"
       - "project.yml"
       - "contracts/**"
-      - "scripts/ci/**"
-      - ".github/workflows/ios-ci.yml"
   pull_request:
     paths:
       - "Khuu/**"
@@ -19,8 +17,6 @@ on:
       - "KhuuWidgets/**"
       - "project.yml"
       - "contracts/**"
-      - "scripts/ci/**"
-      - ".github/workflows/ios-ci.yml"
   workflow_dispatch:
     inputs:
       publish_release:
@@ -34,12 +30,15 @@ permissions:
 
 concurrency:
   group: ios-ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Always keep only the newest run for a ref. Rapid pushes cancel superseded
+  # queued builds instead of stacking macOS jobs that later fail on runner capacity.
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
     name: Build & Unsigned IPA (macos-26 / Xcode 26)
     runs-on: macos-26
+    timeout-minutes: 45
     permissions:
       contents: read
     outputs:
@@ -242,6 +241,7 @@ jobs:
     needs: build-and-test
     if: needs.build-and-test.outputs.should_publish == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     outputs:
@@ -330,6 +330,7 @@ jobs:
     needs: [build-and-test, publish-release]
     if: needs.build-and-test.outputs.should_publish == 'true' && needs.publish-release.outputs.pages_enabled == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write
@@ -362,6 +363,7 @@ jobs:
     name: Deploy SideStore source.json to GitHub Pages
     needs: publish-pages
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write
