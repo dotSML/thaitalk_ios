@@ -17,10 +17,10 @@ struct KhuuLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(KhuuCarPalette.accent(for: context.state))
+                            .fill(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
                             .frame(width: 8, height: 8)
                         Text(context.state.directionBadge)
-                            .font(.caption.weight(.bold))
+                            .font(KhuuWidgetType.font(for: context.state.directionBadge, size: 12, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     }
@@ -28,76 +28,88 @@ struct KhuuLiveActivityWidget: Widget {
 
                 DynamicIslandExpandedRegion(.trailing) {
                     HStack(spacing: 4) {
-                        if context.state.isCarAudio {
+                        if context.state.isCarAudio && !context.isStale {
                             Image(systemName: "car.fill")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(KhuuCarPalette.tealBright)
                         }
-                        Image(systemName: context.state.toneSystemImage)
+                        if !context.isStale {
+                            Image(systemName: context.state.toneSystemImage)
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(KhuuCarPalette.toneAccent(context.state.toneRaw))
+                        }
+                        Text(context.isStale ? "Ended" : context.state.statusLabel)
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(KhuuCarPalette.toneAccent(context.state.toneRaw))
-                        Text(context.state.statusLabel)
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(KhuuCarPalette.accent(for: context.state))
+                            .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
                             .lineLimit(1)
                     }
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .top, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(KhuuCarPalette.accent(for: context.state))
-                                .frame(width: 4)
-                                .frame(minHeight: 24)
+                        if context.isStale {
+                            KhuuStaleBannerContent(compact: true)
+                        } else {
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .fill(KhuuCarPalette.accent(for: context.state))
+                                    .frame(width: 4)
+                                    .frame(minHeight: 24)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(context.state.primaryDisplayText)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(2)
-                                if !context.state.phoneticText.isEmpty {
-                                    Text(context.state.phoneticText)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(KhuuCarPalette.tealBright)
-                                        .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    KhuuWidgetText(
+                                        context.state.primaryDisplayText,
+                                        size: 15,
+                                        weight: .bold,
+                                        color: .white,
+                                        lineLimit: 2
+                                    )
+                                    if !context.state.phoneticText.isEmpty {
+                                        Text(context.state.phoneticText)
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(KhuuCarPalette.tealBright)
+                                            .lineLimit(1)
+                                    }
+                                    if !context.state.secondaryDisplayText.isEmpty {
+                                        KhuuWidgetText(
+                                            context.state.secondaryDisplayText,
+                                            size: 11,
+                                            weight: .regular,
+                                            color: KhuuCarPalette.mutedText,
+                                            lineLimit: 1
+                                        )
+                                    }
                                 }
-                                if !context.state.secondaryDisplayText.isEmpty {
-                                    Text(context.state.secondaryDisplayText)
-                                        .font(.caption2)
-                                        .foregroundStyle(KhuuCarPalette.mutedText)
-                                        .lineLimit(1)
-                                }
+                                Spacer(minLength: 0)
                             }
-                            Spacer(minLength: 0)
                         }
-                        .fixedSize(horizontal: false, vertical: true)
 
-                        KhuuLockScreenActionBar(state: context.state, compact: true)
+                        KhuuLockScreenActionBar(state: context.state, compact: true, isStale: context.isStale)
                     }
                     .padding(.top, 2)
                 }
             } compactLeading: {
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     Circle()
-                        .fill(KhuuCarPalette.accent(for: context.state))
+                        .fill(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
                         .frame(width: 6, height: 6)
-                    Text(context.state.directionBadge)
-                        .font(.caption2.weight(.bold))
+                    Text(context.state.compactDirectionBadge)
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
             } compactTrailing: {
-                Image(systemName: KhuuCarPalette.statusIcon(for: context.state))
+                Image(systemName: context.isStale ? "pause.circle.fill" : KhuuCarPalette.statusIcon(for: context.state))
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(KhuuCarPalette.accent(for: context.state))
+                    .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
             } minimal: {
-                Image(systemName: KhuuCarPalette.statusIcon(for: context.state))
+                Image(systemName: context.isStale ? "pause.circle.fill" : KhuuCarPalette.statusIcon(for: context.state))
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(KhuuCarPalette.accent(for: context.state))
+                    .foregroundStyle(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
             }
             .widgetURL(URL(string: "khuu://live"))
-            .keylineTint(KhuuCarPalette.accent(for: context.state))
+            .keylineTint(context.isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: context.state))
         }
         .supplementalActivityFamilies([.small])
     }
@@ -105,14 +117,23 @@ struct KhuuLiveActivityWidget: Widget {
 
 private struct KhuuLiveActivityEntryView: View {
     @Environment(\.activityFamily) private var activityFamily
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     let context: ActivityViewContext<KhuuLiveActivityAttributes>
 
     var body: some View {
         switch activityFamily {
         case .small:
-            CarPlayCompactLiveActivityView(state: context.state)
+            CarPlayCompactLiveActivityView(
+                state: context.state,
+                isStale: context.isStale,
+                isLuminanceReduced: isLuminanceReduced
+            )
         default:
-            LockScreenLiveActivityView(state: context.state)
+            LockScreenLiveActivityView(
+                state: context.state,
+                isStale: context.isStale,
+                isLuminanceReduced: isLuminanceReduced
+            )
         }
     }
 }
@@ -120,9 +141,12 @@ private struct KhuuLiveActivityEntryView: View {
 /// High-contrast, zero-clutter carified Khuu card for iOS 26 CarPlay Dashboard & Apple Watch Smart Stack.
 private struct CarPlayCompactLiveActivityView: View {
     let state: KhuuLiveActivityAttributes.ContentState
+    let isStale: Bool
+    let isLuminanceReduced: Bool
 
     var body: some View {
-        let accent = KhuuCarPalette.accent(for: state)
+        let baseAccent = isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: state)
+        let accent = isLuminanceReduced ? baseAccent.opacity(0.65) : baseAccent
 
         VStack(alignment: .leading, spacing: 5) {
             // Top bar: live status dot + status + direction + car/tone badges
@@ -131,70 +155,80 @@ private struct CarPlayCompactLiveActivityView: View {
                     .fill(accent)
                     .frame(width: 7, height: 7)
 
-                Text(state.statusLabel.uppercased())
+                Text((isStale ? "SESSION ENDED" : state.statusLabel.uppercased()))
                     .font(.system(size: 10, weight: .heavy))
                     .foregroundStyle(accent)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
-                if state.isCarAudio {
-                    Image(systemName: "car.fill")
+                if !isStale {
+                    if state.isCarAudio {
+                        Image(systemName: "car.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
+                    } else if state.isGathering {
+                        Image(systemName: "person.3.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.violetBright)
+                    }
+
+                    Image(systemName: state.toneSystemImage)
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(KhuuCarPalette.tealBright)
-                } else if state.isGathering {
-                    Image(systemName: "person.3.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(KhuuCarPalette.violetBright)
+                        .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.toneAccent(state.toneRaw))
                 }
 
-                Image(systemName: state.toneSystemImage)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(KhuuCarPalette.toneAccent(state.toneRaw))
-
                 Text(state.directionBadge)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .font(KhuuWidgetType.font(for: state.directionBadge, size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.72 : 0.92))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .background(Color.white.opacity(isLuminanceReduced ? 0.06 : 0.12), in: Capsule())
                     .lineLimit(1)
             }
 
-            // Hero bilingual stage with Khuu pane color bar
-            HStack(alignment: .top, spacing: 8) {
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(accent)
-                    .frame(width: 4)
+            if isStale {
+                KhuuStaleBannerContent(compact: true)
+            } else {
+                // Hero bilingual stage with Khuu pane color bar (no `.fixedSize` so CarPlay `.small` never clips vertically)
+                HStack(alignment: .top, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(accent)
+                        .frame(width: 4)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.primaryDisplayText)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(state.isMuted ? KhuuCarPalette.amberSoft : .white)
-                        .lineLimit(state.phoneticText.isEmpty ? 3 : 2)
-                        .minimumScaleFactor(0.82)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        KhuuWidgetText(
+                            state.primaryDisplayText,
+                            size: 15,
+                            weight: .bold,
+                            color: (state.isMuted && !isLuminanceReduced) ? KhuuCarPalette.amberSoft : .white.opacity(isLuminanceReduced ? 0.85 : 1.0),
+                            lineLimit: state.phoneticText.isEmpty ? 3 : 2,
+                            minimumScaleFactor: 0.8
+                        )
 
-                    if !state.phoneticText.isEmpty {
-                        Text(state.phoneticText)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KhuuCarPalette.tealBright)
-                            .lineLimit(1)
+                        if !state.phoneticText.isEmpty {
+                            Text(state.phoneticText)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
+                                .lineLimit(1)
+                        }
+
+                        if !state.secondaryDisplayText.isEmpty {
+                            KhuuWidgetText(
+                                state.secondaryDisplayText,
+                                size: 11,
+                                weight: .regular,
+                                color: KhuuCarPalette.mutedText,
+                                lineLimit: 1
+                            )
+                        }
                     }
-
-                    if !state.secondaryDisplayText.isEmpty {
-                        Text(state.secondaryDisplayText)
-                            .font(.caption2)
-                            .foregroundStyle(KhuuCarPalette.mutedText)
-                            .lineLimit(1)
-                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
-            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -202,9 +236,12 @@ private struct CarPlayCompactLiveActivityView: View {
 /// Full Lock Screen / StandBy Live Activity view with bilingual Khuu card and in-process background controls.
 private struct LockScreenLiveActivityView: View {
     let state: KhuuLiveActivityAttributes.ContentState
+    let isStale: Bool
+    let isLuminanceReduced: Bool
 
     var body: some View {
-        let accent = KhuuCarPalette.accent(for: state)
+        let baseAccent = isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: state)
+        let accent = isLuminanceReduced ? baseAccent.opacity(0.65) : baseAccent
 
         VStack(alignment: .leading, spacing: 10) {
             // Header strip
@@ -215,71 +252,86 @@ private struct LockScreenLiveActivityView: View {
                         .frame(width: 8, height: 8)
                     Text("Khuu")
                         .font(.caption.weight(.heavy))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.8 : 1.0))
                     Text("·")
                         .foregroundStyle(KhuuCarPalette.mutedText)
-                    Text(state.statusLabel)
+                    Text(isStale ? "Session Ended" : state.statusLabel)
                         .font(.caption.weight(.bold))
                         .foregroundStyle(accent)
                 }
 
                 Spacer(minLength: 6)
 
-                if state.isCarAudio {
+                if state.isCarAudio && !isStale {
                     Label("CarPlay", systemImage: "car.fill")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(KhuuCarPalette.tealBright)
+                        .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(KhuuCarPalette.teal.opacity(0.22), in: Capsule())
+                        .background(
+                            (isLuminanceReduced ? Color.white.opacity(0.08) : KhuuCarPalette.teal.opacity(0.22)),
+                            in: Capsule()
+                        )
                 }
 
                 HStack(spacing: 4) {
-                    Image(systemName: state.toneSystemImage)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(KhuuCarPalette.toneAccent(state.toneRaw))
+                    if !isStale {
+                        Image(systemName: state.toneSystemImage)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.toneAccent(state.toneRaw))
+                    }
                     Text(state.directionBadge)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
+                        .font(KhuuWidgetType.font(for: state.directionBadge, size: 11, weight: .bold))
+                        .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.78 : 1.0))
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color.white.opacity(0.11), in: Capsule())
+                .background(Color.white.opacity(isLuminanceReduced ? 0.06 : 0.11), in: Capsule())
             }
 
-            // Bilingual translation card
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(accent)
-                    .frame(width: 5)
+            if isStale {
+                KhuuStaleBannerContent(compact: false)
+            } else {
+                // Bilingual translation card
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(accent)
+                        .frame(width: 5)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(state.primaryDisplayText)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(state.isMuted ? KhuuCarPalette.amberSoft : .white)
-                        .lineLimit(3)
-                        .minimumScaleFactor(0.85)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        KhuuWidgetText(
+                            state.primaryDisplayText,
+                            size: 17,
+                            weight: .bold,
+                            color: (state.isMuted && !isLuminanceReduced) ? KhuuCarPalette.amberSoft : .white.opacity(isLuminanceReduced ? 0.85 : 1.0),
+                            lineLimit: 3,
+                            minimumScaleFactor: 0.85
+                        )
 
-                    if !state.phoneticText.isEmpty {
-                        Text(state.phoneticText)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(KhuuCarPalette.tealBright)
-                            .lineLimit(2)
+                        if !state.phoneticText.isEmpty {
+                            Text(state.phoneticText)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
+                                .lineLimit(2)
+                        }
+
+                        if !state.secondaryDisplayText.isEmpty {
+                            KhuuWidgetText(
+                                state.secondaryDisplayText,
+                                size: 12,
+                                weight: .regular,
+                                color: KhuuCarPalette.mutedText,
+                                lineLimit: 2
+                            )
+                        }
                     }
-
-                    if !state.secondaryDisplayText.isEmpty {
-                        Text(state.secondaryDisplayText)
-                            .font(.caption)
-                            .foregroundStyle(KhuuCarPalette.mutedText)
-                            .lineLimit(2)
-                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
-            .fixedSize(horizontal: false, vertical: true)
 
-            KhuuLockScreenActionBar(state: state, compact: false)
+            if !isLuminanceReduced {
+                KhuuLockScreenActionBar(state: state, compact: false, isStale: isStale)
+            }
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 13)
@@ -287,57 +339,149 @@ private struct LockScreenLiveActivityView: View {
     }
 }
 
-/// Interactive background controls on iPhone Lock Screen & Dynamic Island (not rendered on CarPlay `.small`).
-private struct KhuuLockScreenActionBar: View {
-    let state: KhuuLiveActivityAttributes.ContentState
+private struct KhuuStaleBannerContent: View {
     let compact: Bool
 
     var body: some View {
         HStack(spacing: 8) {
-            Button(intent: ToggleKhuuLiveMuteIntent()) {
-                Label(
-                    state.isMuted ? "Resume" : "Mute",
-                    systemImage: state.isMuted ? "mic.fill" : "mic.slash.fill"
-                )
-                .font((compact ? Font.caption2 : Font.caption).weight(.bold))
-                .foregroundStyle(state.isMuted ? Color.black : .white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, compact ? 6 : 8)
-                .background(
-                    state.isMuted ? KhuuCarPalette.amber : Color.white.opacity(0.14),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
+            Image(systemName: "waveform.slash")
+                .font(compact ? .caption : .subheadline)
+                .foregroundStyle(KhuuCarPalette.mutedText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Live session inactive")
+                    .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                Text("Tap to reopen Khuu or Stop to dismiss")
+                    .font(.caption2)
+                    .foregroundStyle(KhuuCarPalette.mutedText)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            Spacer(minLength: 0)
+        }
+    }
+}
 
-            if state.hasTranslationContent {
-                Button(intent: ReplayKhuuLastTurnIntent()) {
-                    Label("Replay", systemImage: "speaker.wave.2.fill")
-                        .font((compact ? Font.caption2 : Font.caption).weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, compact ? 6 : 8)
-                        .background(
-                            KhuuCarPalette.teal.opacity(0.28),
-                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        )
+/// Interactive background controls on iPhone Lock Screen & Dynamic Island (not rendered on CarPlay `.small`).
+private struct KhuuLockScreenActionBar: View {
+    let state: KhuuLiveActivityAttributes.ContentState
+    let compact: Bool
+    let isStale: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if !isStale {
+                Button(intent: ToggleKhuuLiveMuteIntent()) {
+                    Label(
+                        state.isMuted ? "Resume" : "Mute",
+                        systemImage: state.isMuted ? "mic.fill" : "mic.slash.fill"
+                    )
+                    .font((compact ? Font.caption2 : Font.caption).weight(.bold))
+                    .foregroundStyle(state.isMuted ? Color.black : .white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, compact ? 6 : 8)
+                    .background(
+                        state.isMuted ? KhuuCarPalette.amber : Color.white.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
                 }
                 .buttonStyle(.plain)
+
+                if state.hasTranslationContent {
+                    Button(intent: ReplayKhuuLastTurnIntent()) {
+                        Label("Replay", systemImage: "speaker.wave.2.fill")
+                            .font((compact ? Font.caption2 : Font.caption).weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, compact ? 6 : 8)
+                            .background(
+                                KhuuCarPalette.teal.opacity(0.28),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             Button(intent: StopKhuuLiveSessionIntent()) {
-                Label("Stop", systemImage: "stop.fill")
+                Label(isStale ? "Dismiss" : "Stop", systemImage: isStale ? "xmark" : "stop.fill")
                     .font((compact ? Font.caption2 : Font.caption).weight(.bold))
                     .foregroundStyle(.white)
+                    .frame(maxWidth: isStale ? .infinity : nil)
                     .padding(.horizontal, compact ? 10 : 14)
                     .padding(.vertical, compact ? 6 : 8)
                     .background(
-                        KhuuCarPalette.rose.opacity(0.85),
+                        (isStale ? Color.white.opacity(0.18) : KhuuCarPalette.rose.opacity(0.85)),
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
             }
             .buttonStyle(.plain)
         }
+    }
+}
+
+/// Thai-aware text renderer for `KhuuWidgets` using bundled `NotoSansThai` + `.typesettingLanguage(.thai)`
+/// so upper vowels and tone marks never clip on CarPlay Dashboard or Lock Screen.
+private struct KhuuWidgetText: View {
+    let text: String
+    let size: CGFloat
+    let weight: Font.Weight
+    let color: Color
+    let lineLimit: Int
+    let minimumScaleFactor: CGFloat
+
+    init(
+        _ text: String,
+        size: CGFloat,
+        weight: Font.Weight,
+        color: Color,
+        lineLimit: Int,
+        minimumScaleFactor: CGFloat = 0.9
+    ) {
+        self.text = text
+        self.size = size
+        self.weight = weight
+        self.color = color
+        self.lineLimit = lineLimit
+        self.minimumScaleFactor = minimumScaleFactor
+    }
+
+    var body: some View {
+        let isThai = KhuuWidgetType.containsThai(text)
+        let base = Text(text)
+            .font(KhuuWidgetType.font(for: text, size: size, weight: weight))
+            .foregroundStyle(color)
+            .lineSpacing(isThai ? 4 : 1)
+            .lineLimit(lineLimit)
+            .minimumScaleFactor(minimumScaleFactor)
+        if isThai {
+            base.typesettingLanguage(.init(languageCode: .thai))
+        } else {
+            base
+        }
+    }
+}
+
+private enum KhuuWidgetType {
+    static func containsThai(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+    }
+
+    static func font(for text: String, size: CGFloat, weight: Font.Weight) -> Font {
+        guard containsThai(text) else {
+            return .system(size: size, weight: weight)
+        }
+        let name: String
+        switch weight {
+        case .bold, .heavy, .black:
+            name = "NotoSansThai-Bold"
+        case .semibold:
+            name = "NotoSansThai-SemiBold"
+        case .medium:
+            name = "NotoSansThai-Medium"
+        default:
+            name = "NotoSansThai-Regular"
+        }
+        return .custom(name, size: size, relativeTo: .body)
     }
 }
 

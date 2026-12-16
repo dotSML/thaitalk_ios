@@ -154,7 +154,8 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         return "Khuu · \(mode) · \(toneDisplayLabel)\(routeSuffix)"
     }
 
-    /// Builds a sanitized, bounded snapshot from current ConversationViewModel state.
+    /// Builds a sanitized, UTF-8 byte-bounded snapshot from current ConversationViewModel state
+    /// so encoded ActivityKit payloads always remain safely under Apple's 4,096-byte limit.
     public static func build(
         liveState: LiveStreamState,
         isMicMuted: Bool,
@@ -178,8 +179,8 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         let effectiveStatus: LiveStreamState = isMicMuted ? .muted : liveState
 
         if let active = resolvedActive {
-            let cleanIn = sanitize(active.input + (active.provisionalInput ?? ""), maxLength: 140)
-            let cleanOut = sanitize(active.output, maxLength: 180)
+            let cleanIn = sanitize(active.input + (active.provisionalInput ?? ""), maxLength: 140, maxUTF8Bytes: 600)
+            let cleanOut = sanitize(active.output, maxLength: 180, maxUTF8Bytes: 900)
             let src = active.sourceLang ?? partnerCode
             let tgt = active.targetLang ?? (src == .th ? partnerCode : .th)
             let speaker = resolveSpeakerName(
@@ -222,9 +223,9 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
                 targetLang: latest.targetLang,
                 partnerLang: settings.partnerLanguage,
                 speakerName: speaker,
-                originalText: sanitize(latest.originalText, maxLength: 140),
-                translatedText: sanitize(latest.translatedText, maxLength: 180),
-                phoneticText: settings.showPhonetics ? sanitize(latest.phonetic, maxLength: 140) : "",
+                originalText: sanitize(latest.originalText, maxLength: 140, maxUTF8Bytes: 600),
+                translatedText: sanitize(latest.translatedText, maxLength: 180, maxUTF8Bytes: 900),
+                phoneticText: settings.showPhonetics ? sanitize(latest.phonetic, maxLength: 140, maxUTF8Bytes: 420) : "",
                 tone: settings.defaultTone,
                 isGathering: settings.gatheringMode,
                 isCarAudio: isCarAudio,
@@ -242,7 +243,7 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
             sourceLang: partnerCode,
             targetLang: .th,
             partnerLang: settings.partnerLanguage,
-            speakerName: sanitize(settings.enSpeakerName, maxLength: 32),
+            speakerName: sanitize(settings.enSpeakerName, maxLength: 32, maxUTF8Bytes: 96),
             originalText: "",
             translatedText: "",
             phoneticText: "",
@@ -256,17 +257,46 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         )
     }
 
-    public static func sanitize(_ text: String, maxLength: Int) -> String {
+    /// Collapses whitespace and truncates cleanly on grapheme boundaries respecting both character count
+    /// and an optional UTF-8 byte budget (important for multi-byte stacked Thai combining marks).
+    public static func sanitize(_ text: String, maxLength: Int, maxUTF8Bytes: Int? = nil) -> String {
         let collapsed = text
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard collapsed.count > maxLength, maxLength > 1 else {
+
+        let byteBudget = maxUTF8Bytes ?? Int.max
+        let needsTruncation = (maxLength > 1 && collapsed.count > maxLength) || collapsed.utf8.count > byteBudget
+        guard needsTruncation else {
             return collapsed
         }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
+
+        let ellipsis = "…"
+        let ellipsisBytes = ellipsis.utf8.count // 3 bytes
+        let maxCharsBeforeEllipsis = max(0, maxLength - 1)
+        let maxBytesBeforeEllipsis = max(0, byteBudget - ellipsisBytes)
+
+        var result = ""
+        result.reserveCapacity(min(collapsed.utf8.count, byteBudget))
+        var charCount = 0
+        var byteCount = 0
+
+        for ch in collapsed {
+            let chBytes = ch.utf8.count
+            if charCount + 1 > maxCharsBeforeEllipsis || byteCount + chBytes > maxBytesBeforeEllipsis {
+                break
+            }
+            result.append(ch)
+            charCount += 1
+            byteCount += chBytes
+        }
+
+        if byteBudget >= ellipsisBytes {
+            return result + ellipsis
+        }
+        return result
     }
 
     private static func resolveSpeakerName(
@@ -275,16 +305,16 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         settings: UserSettings
     ) -> String {
         if let label = speakerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-            return sanitize(label, maxLength: 32)
+            return sanitize(label, maxLength: 32, maxUTF8Bytes: 96)
         }
         let fallback = sourceLang == .th ? settings.thSpeakerName : settings.enSpeakerName
-        return sanitize(fallback, maxLength: 32)
+        return sanitize(fallback, maxLength: 32, maxUTF8Bytes: 96)
     }
 }
 
 /// Renders a high-contrast, glanceable carified Khuu UI card as a square `UIImage` for
 /// CarPlay Now Playing artwork (works on all CarPlay head units with zero restricted entitlements).
-@MainActor
+/// Thread-safe (`nonisolated`) so artwork rendering can run off the MainActor.
 public enum NowPlayingCardRenderer {
     public static let defaultSize = CGSize(width: 600, height: 600)
 
@@ -292,14 +322,19 @@ public enum NowPlayingCardRenderer {
         for snapshot: CarPlaySurfaceSnapshot,
         size: CGSize = defaultSize
     ) -> UIImage {
+        let safeW = max(120, size.width)
+        let safeH = max(120, size.height)
+        let safeSize = CGSize(width: safeW, height: safeH)
+        let s = min(safeW, safeH) / 600.0
+
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
 
-        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let renderer = UIGraphicsImageRenderer(size: safeSize, format: format)
         return renderer.image { ctx in
             let cg = ctx.cgContext
-            let bounds = CGRect(origin: .zero, size: size)
+            let bounds = CGRect(origin: .zero, size: safeSize)
             let accent = accentUIColor(for: snapshot)
 
             // 1. Deep automotive slate vertical gradient background
@@ -315,7 +350,7 @@ public enum NowPlayingCardRenderer {
                 cg.drawLinearGradient(
                     gradient,
                     start: CGPoint(x: 0, y: 0),
-                    end: CGPoint(x: 0, y: size.height),
+                    end: CGPoint(x: 0, y: safeSize.height),
                     options: []
                 )
             } else {
@@ -336,51 +371,57 @@ public enum NowPlayingCardRenderer {
             ) {
                 cg.drawRadialGradient(
                     glow,
-                    startCenter: CGPoint(x: size.width * 0.22, y: size.height * 0.14),
-                    startRadius: 10,
-                    endCenter: CGPoint(x: size.width * 0.22, y: size.height * 0.14),
-                    endRadius: size.width * 0.65,
+                    startCenter: CGPoint(x: safeSize.width * 0.22, y: safeSize.height * 0.14),
+                    startRadius: 10 * s,
+                    endCenter: CGPoint(x: safeSize.width * 0.22, y: safeSize.height * 0.14),
+                    endRadius: safeSize.width * 0.65,
                     options: []
                 )
             }
             cg.restoreGState()
 
             // Crisp outer border reflecting Khuu pane state
-            let borderInset: CGFloat = 12
+            let borderInset: CGFloat = 12 * s
             let borderPath = UIBezierPath(
                 roundedRect: bounds.insetBy(dx: borderInset, dy: borderInset),
-                cornerRadius: 36
+                cornerRadius: 36 * s
             )
             accent.withAlphaComponent(0.65).setStroke()
-            borderPath.lineWidth = 4
+            borderPath.lineWidth = max(1.5, 4 * s)
             borderPath.stroke()
 
-            let padX: CGFloat = 40
-            let contentWidth = size.width - (padX * 2)
+            let padX: CGFloat = 40 * s
+            let contentWidth = safeSize.width - (padX * 2)
 
             // 2. Top status + direction/tone header bar
-            let headerY: CGFloat = 40
-            let pillHeight: CGFloat = 44
+            let headerY: CGFloat = 40 * s
+            let pillHeight: CGFloat = 44 * s
 
             // Status pill (left)
             let statusText = snapshot.statusBadge
-            let statusFont = UIFont.systemFont(ofSize: 20, weight: .heavy)
+            let statusFont = UIFont.systemFont(ofSize: 20 * s, weight: .heavy)
             let statusSize = (statusText as NSString).size(withAttributes: [.font: statusFont])
-            let statusPillWidth = statusSize.width + 52
+            let statusPillWidth = min(contentWidth * 0.55, statusSize.width + 52 * s)
             let statusRect = CGRect(x: padX, y: headerY, width: statusPillWidth, height: pillHeight)
             let statusBg = UIBezierPath(roundedRect: statusRect, cornerRadius: pillHeight / 2)
             accent.withAlphaComponent(0.22).setFill()
             statusBg.fill()
             accent.withAlphaComponent(0.55).setStroke()
-            statusBg.lineWidth = 2
+            statusBg.lineWidth = max(1, 2 * s)
             statusBg.stroke()
 
-            let dotRect = CGRect(x: statusRect.minX + 16, y: statusRect.midY - 6, width: 12, height: 12)
+            let dotSize: CGFloat = 12 * s
+            let dotRect = CGRect(
+                x: statusRect.minX + 16 * s,
+                y: statusRect.midY - dotSize / 2,
+                width: dotSize,
+                height: dotSize
+            )
             accent.setFill()
             UIBezierPath(ovalIn: dotRect).fill()
 
             (statusText as NSString).draw(
-                at: CGPoint(x: statusRect.minX + 36, y: statusRect.midY - statusSize.height / 2),
+                at: CGPoint(x: statusRect.minX + 36 * s, y: statusRect.midY - statusSize.height / 2),
                 withAttributes: [
                     .font: statusFont,
                     .foregroundColor: UIColor(red: 0.96, green: 0.98, blue: 1.0, alpha: 1.0),
@@ -389,11 +430,11 @@ public enum NowPlayingCardRenderer {
 
             // Direction + Tone pill (right)
             let dirText = "\(snapshot.directionBadge) · \(snapshot.toneDisplayLabel)"
-            let dirFont = cardFont(size: 20, weight: .bold, containsThai: containsThai(dirText))
+            let dirFont = cardFont(size: 20 * s, weight: .bold, containsThai: containsThai(dirText))
             let dirSize = (dirText as NSString).size(withAttributes: [.font: dirFont])
-            let dirPillWidth = min(contentWidth - statusPillWidth - 14, dirSize.width + 28)
+            let dirPillWidth = max(44 * s, min(contentWidth - statusPillWidth - 14 * s, dirSize.width + 28 * s))
             let dirRect = CGRect(
-                x: size.width - padX - dirPillWidth,
+                x: safeSize.width - padX - dirPillWidth,
                 y: headerY,
                 width: dirPillWidth,
                 height: pillHeight
@@ -407,10 +448,10 @@ public enum NowPlayingCardRenderer {
             dirParagraph.lineBreakMode = .byTruncatingTail
             (dirText as NSString).draw(
                 in: CGRect(
-                    x: dirRect.minX + 10,
+                    x: dirRect.minX + 10 * s,
                     y: dirRect.midY - dirSize.height / 2,
-                    width: dirRect.width - 20,
-                    height: dirSize.height + 4
+                    width: max(8, dirRect.width - 20 * s),
+                    height: dirSize.height + 4 * s
                 ),
                 withAttributes: [
                     .font: dirFont,
@@ -420,17 +461,19 @@ public enum NowPlayingCardRenderer {
             )
 
             // 3. Center stage: Hero translated text + phonetics
-            let stageTop: CGFloat = 114
-            let footerTop: CGFloat = 436
-            let stageHeight = footerTop - stageTop - 16
+            let stageTop: CGFloat = 112 * s
+            let footerHeight: CGFloat = 78 * s
+            let hintStripHeight: CGFloat = 34 * s
+            let footerTop: CGFloat = safeSize.height - (26 * s) - hintStripHeight - (10 * s) - footerHeight - (14 * s)
+            let stageHeight = max(60 * s, footerTop - stageTop - 16 * s)
 
             // Left accent stripe beside the hero translation
-            let stripeRect = CGRect(x: padX, y: stageTop + 6, width: 8, height: stageHeight - 12)
+            let stripeRect = CGRect(x: padX, y: stageTop + 6 * s, width: max(3, 8 * s), height: max(20 * s, stageHeight - 12 * s))
             accent.setFill()
-            UIBezierPath(roundedRect: stripeRect, cornerRadius: 4).fill()
+            UIBezierPath(roundedRect: stripeRect, cornerRadius: 4 * s).fill()
 
-            let textX = padX + 24
-            let textWidth = contentWidth - 24
+            let textX = padX + 24 * s
+            let textWidth = max(40 * s, contentWidth - 24 * s)
 
             let primaryText: String
             let primaryColor: UIColor
@@ -449,10 +492,10 @@ public enum NowPlayingCardRenderer {
             }
 
             let hasThaiPrimary = containsThai(primaryText)
-            let primaryFontSize = heroFontSize(for: primaryText)
+            let primaryFontSize = heroFontSize(for: primaryText) * s
             let primaryFont = cardFont(size: primaryFontSize, weight: .bold, containsThai: hasThaiPrimary)
             let primaryStyle = NSMutableParagraphStyle()
-            primaryStyle.lineSpacing = hasThaiPrimary ? 8 : 4
+            primaryStyle.lineSpacing = (hasThaiPrimary ? 8 : 4) * s
             primaryStyle.lineBreakMode = .byTruncatingTail
 
             let primaryAttrs: [NSAttributedString.Key: Any] = [
@@ -461,8 +504,8 @@ public enum NowPlayingCardRenderer {
                 .paragraphStyle: primaryStyle,
             ]
 
-            let phoneticSpace: CGFloat = snapshot.phoneticText.isEmpty ? 0 : 72
-            let maxPrimaryHeight = stageHeight - phoneticSpace
+            let phoneticSpace: CGFloat = snapshot.phoneticText.isEmpty ? 0 : 72 * s
+            let maxPrimaryHeight = max(36 * s, stageHeight - phoneticSpace)
             let primaryBounds = (primaryText as NSString).boundingRect(
                 with: CGSize(width: textWidth, height: maxPrimaryHeight),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -472,7 +515,7 @@ public enum NowPlayingCardRenderer {
             let drawnPrimaryHeight = min(ceil(primaryBounds.height), maxPrimaryHeight)
             let primaryDrawRect = CGRect(
                 x: textX,
-                y: stageTop + 4,
+                y: stageTop + 4 * s,
                 width: textWidth,
                 height: drawnPrimaryHeight
             )
@@ -485,15 +528,15 @@ public enum NowPlayingCardRenderer {
 
             // Phonetics or idle subtitle right underneath the hero line
             if !snapshot.phoneticText.isEmpty {
-                let phonFont = UIFont.systemFont(ofSize: 24, weight: .semibold)
+                let phonFont = UIFont.systemFont(ofSize: 24 * s, weight: .semibold)
                 let phonStyle = NSMutableParagraphStyle()
-                phonStyle.lineSpacing = 3
+                phonStyle.lineSpacing = 3 * s
                 phonStyle.lineBreakMode = .byTruncatingTail
                 let phonRect = CGRect(
                     x: textX,
-                    y: primaryDrawRect.maxY + 12,
+                    y: primaryDrawRect.maxY + 12 * s,
                     width: textWidth,
-                    height: max(30, footerTop - primaryDrawRect.maxY - 22)
+                    height: max(24 * s, footerTop - primaryDrawRect.maxY - 20 * s)
                 )
                 (snapshot.phoneticText as NSString).draw(
                     with: phonRect,
@@ -509,14 +552,14 @@ public enum NowPlayingCardRenderer {
                 let sub = snapshot.isMuted
                     ? "Press Play on steering wheel or CarPlay to resume"
                     : "Translating \(snapshot.partnerLang.fullLabel) ↔ Thai hands-free"
-                let subFont = UIFont.systemFont(ofSize: 24, weight: .medium)
+                let subFont = UIFont.systemFont(ofSize: 24 * s, weight: .medium)
                 let subStyle = NSMutableParagraphStyle()
-                subStyle.lineSpacing = 4
+                subStyle.lineSpacing = 4 * s
                 let subRect = CGRect(
                     x: textX,
-                    y: primaryDrawRect.maxY + 14,
+                    y: primaryDrawRect.maxY + 14 * s,
                     width: textWidth,
-                    height: 84
+                    height: max(36 * s, footerTop - primaryDrawRect.maxY - 22 * s)
                 )
                 (sub as NSString).draw(
                     with: subRect,
@@ -530,8 +573,8 @@ public enum NowPlayingCardRenderer {
                 )
             }
 
-            // 4. Divider + Original text + Car control legend footer
-            let dividerRect = CGRect(x: padX, y: footerTop, width: contentWidth, height: 2)
+            // 4. Divider + Original text (78pt scaled Thai-safe footer) + monochrome SF Symbol legend
+            let dividerRect = CGRect(x: padX, y: footerTop, width: contentWidth, height: max(1, 2 * s))
             UIColor.white.withAlphaComponent(0.12).setFill()
             cg.fill(dividerRect)
 
@@ -546,12 +589,12 @@ public enum NowPlayingCardRenderer {
             }
 
             let hasThaiFooter = containsThai(footerText)
-            let footerFont = cardFont(size: 21, weight: .medium, containsThai: hasThaiFooter)
+            let footerFont = cardFont(size: 21 * s, weight: .medium, containsThai: hasThaiFooter)
             let footerStyle = NSMutableParagraphStyle()
-            footerStyle.lineSpacing = hasThaiFooter ? 4 : 2
+            footerStyle.lineSpacing = (hasThaiFooter ? 5 : 2) * s
             footerStyle.lineBreakMode = .byTruncatingTail
 
-            let footerRect = CGRect(x: padX, y: footerTop + 14, width: contentWidth, height: 64)
+            let footerRect = CGRect(x: padX, y: footerTop + 12 * s, width: contentWidth, height: footerHeight)
             (footerText as NSString).draw(
                 with: footerRect,
                 options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
@@ -563,21 +606,56 @@ public enum NowPlayingCardRenderer {
                 context: nil
             )
 
-            // Bottom button hint strip for steering wheel / CarPlay Now Playing controls
-            let hintText = "⏯ Mute   ·   ⏮ Replay   ·   ⏭ Next   ·   ★ Tone"
-            let hintFont = UIFont.systemFont(ofSize: 16, weight: .bold)
-            let hintStyle = NSMutableParagraphStyle()
-            hintStyle.alignment = .center
-            let hintRect = CGRect(x: padX, y: size.height - 54, width: contentWidth, height: 26)
-            (hintText as NSString).draw(
-                in: hintRect,
-                withAttributes: [
-                    .font: hintFont,
-                    .foregroundColor: UIColor(red: 0.455, green: 0.525, blue: 0.620, alpha: 1.0),
-                    .paragraphStyle: hintStyle,
-                ]
+            // Bottom button hint strip with crisp monochrome SF Symbols (never colorful emoji glyphs)
+            let legendColor = UIColor(red: 0.54, green: 0.62, blue: 0.72, alpha: 1.0)
+            let legendAttr = makeMonochromeLegendString(scale: s, color: legendColor)
+            let hintRect = CGRect(
+                x: padX,
+                y: safeSize.height - (26 * s) - hintStripHeight,
+                width: contentWidth,
+                height: hintStripHeight
             )
+            legendAttr.draw(with: hintRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
         }
+    }
+
+    private static func makeMonochromeLegendString(scale s: CGFloat, color: UIColor) -> NSAttributedString {
+        let font = UIFont.systemFont(ofSize: 15.5 * s, weight: .bold)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style,
+        ]
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 14.5 * s, weight: .bold)
+        let items: [(symbol: String, fallback: String, label: String)] = [
+            ("playpause.fill", "\u{23EF}\u{FE0E}", " Mute"),
+            ("backward.end.fill", "\u{23EE}\u{FE0E}", " Replay"),
+            ("forward.end.fill", "\u{23ED}\u{FE0E}", " Next"),
+            ("star.fill", "\u{2605}\u{FE0E}", " Tone"),
+        ]
+
+        let result = NSMutableAttributedString()
+        for (idx, item) in items.enumerated() {
+            if idx > 0 {
+                result.append(NSAttributedString(string: "   ·   ", attributes: textAttrs))
+            }
+            if let img = UIImage(systemName: item.symbol, withConfiguration: symbolConfig)?
+                .withTintColor(color, renderingMode: .alwaysOriginal) {
+                let attachment = NSTextAttachment()
+                attachment.image = img
+                let imgH = font.capHeight * 1.15
+                let aspect = img.size.height > 0 ? (img.size.width / img.size.height) : 1.0
+                attachment.bounds = CGRect(x: 0, y: (font.capHeight - imgH) / 2.0, width: imgH * aspect, height: imgH)
+                result.append(NSAttributedString(attachment: attachment))
+            } else {
+                result.append(NSAttributedString(string: item.fallback, attributes: textAttrs))
+            }
+            result.append(NSAttributedString(string: item.label, attributes: textAttrs))
+        }
+        result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: result.length))
+        return result
     }
 
     private static func accentUIColor(for snapshot: CarPlaySurfaceSnapshot) -> UIColor {

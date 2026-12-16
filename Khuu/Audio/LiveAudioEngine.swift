@@ -110,10 +110,64 @@ private struct SendableAudioBox<T>: @unchecked Sendable {
     let value: T
 }
 
+/// Protocol seam allowing deterministic unit testing of ViewModels without booting CoreAudio.
+public protocol LiveAudioEngineProviding: AnyObject, Sendable {
+    var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? { get set }
+    var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)? { get set }
+    var onEngineError: (@Sendable (String) -> Void)? { get set }
+    var onMutedSpeechDetected: (@Sendable () -> Void)? { get set }
+    var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? { get set }
+    var isVoiceProcessingActive: Bool { get }
+    var isDualRouteChannelMapApplied: Bool { get }
+
+    func updateConfig(_ config: AudioCaptureConfig)
+    func setMuted(_ muted: Bool)
+    func setModelResponding(_ responding: Bool)
+    func setForcedHold(ms: Double)
+    func notifyTurnCompleted()
+    func hasRecentSpeechActivity(windowMs: Double) -> Bool
+    func clearManualCaptureBuffer()
+    func exportManualCaptureWavBase64() -> String?
+    func stopCaptureAndExportManualWavBase64() async -> String?
+    func takeCapturedTurnPCM24k(turnId: Int) -> Data?
+    func startCapture(clearManualBuffer: Bool)
+    func stopCapture()
+    func stopAll()
+    func startMicModeProbe() async throws
+    func stopMicModeProbe()
+    func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus)
+    func flushLivePlayback()
+    func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?)
+    func stopReplay()
+}
+
+public extension LiveAudioEngineProviding {
+    func hasRecentSpeechActivity(windowMs: Double = 5000) -> Bool {
+        hasRecentSpeechActivity(windowMs: windowMs)
+    }
+
+    func startCapture(clearManualBuffer: Bool = true) {
+        startCapture(clearManualBuffer: clearManualBuffer)
+    }
+
+    func enqueueLivePCM24k(base64: String, turnId: Int = 0, bus: AudioOutputBus = .defaultBus) {
+        enqueueLivePCM24k(base64: base64, turnId: turnId, bus: bus)
+    }
+
+    func playWavData(
+        _ wavData: Data,
+        playbackRate: Float = 1.0,
+        bus: AudioOutputBus = .defaultBus,
+        onComplete: (@Sendable () -> Void)? = nil
+    ) {
+        playWavData(wavData, playbackRate: playbackRate, bus: bus, onComplete: onComplete)
+    }
+}
+
 /// Single shared `AVAudioEngine` combining VPIO hardware AEC/AGC/ducking capture,
 /// DSP preprocessing, SoundAnalysis neural VAD, DualRoute bus splitting,
 /// and `AVAudioUnitTimePitch` zero-disk replay.
-public final class LiveAudioEngine: @unchecked Sendable {
+public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveAudioEngine")
     private static let maxDspInFlight = 12
     private static let uiMeterMinIntervalMs: Double = 50.0 // ~20 Hz

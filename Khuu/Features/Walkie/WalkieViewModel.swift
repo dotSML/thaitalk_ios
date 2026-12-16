@@ -19,6 +19,9 @@ public final class WalkieViewModel {
     public var voiceAutoPlay: Bool
     public var savedRoomCode: String?
 
+    public var isWalkieVisible: Bool = false
+    public var onIncomingPartnerMessage: ((WalkieMessage) -> Void)?
+
     public private(set) var isLoading: Bool = false
     public private(set) var isRecordingVoice: Bool = false
     public private(set) var recordingStartedAt: Date? = nil
@@ -528,6 +531,41 @@ public final class WalkieViewModel {
 
     public func dismissError() {
         errorMessage = nil
+    }
+
+    public func stopReplay() {
+        audioEngine.stopReplay()
+        replayingMessageId = nil
+    }
+
+    public func handleAudioRouteDidChange() {
+        // Keep Walkie capture config intact during PTT; never let Face-to-Face reset turnMode to "auto".
+        if isRecordingVoice {
+            var cfg = AudioCaptureConfig()
+            cfg.turnMode = "manual"
+            cfg.hardwareTailMs = audioRoute.outputLatencyMs
+            cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+            audioEngine.updateConfig(cfg)
+        }
+    }
+
+    public func handleAudioInterruption(began: Bool, shouldResume: Bool) {
+        _ = shouldResume
+        if began {
+            cancelVoiceRecording()
+            stopReplay()
+        }
+    }
+
+    public func handleMediaServicesReset() {
+        cancelVoiceRecording()
+        stopReplay()
+    }
+
+    public func handleNetworkInterfaceChanged() {
+        if room != nil {
+            ws.forceReconnect()
+        }
     }
 
     // MARK: - Internal Helpers

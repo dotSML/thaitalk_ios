@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import UIKit
+import os
 
 public enum AppScreenMode: Sendable, Equatable {
     case faceToFace
@@ -8,7 +9,26 @@ public enum AppScreenMode: Sendable, Equatable {
     case walkie
 }
 
-/// Composition root owning shared services, ViewModels, and navigation/deep-link state.
+private final class AppLifecycleTokenBag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(uncheckedState: [NSObjectProtocol]())
+
+    func add(_ token: NSObjectProtocol) {
+        lock.withLockUnchecked { $0.append(token) }
+    }
+
+    deinit {
+        let tokens = lock.withLockUnchecked { list -> [NSObjectProtocol] in
+            let copy = list
+            list.removeAll()
+            return copy
+        }
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+/// Composition root owning shared services, ViewModels, unified audio-route ownership, and navigation/deep-link state.
 @MainActor
 @Observable
 public final class AppContainer {
@@ -27,10 +47,16 @@ public final class AppContainer {
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
-    public var screenMode: AppScreenMode = .faceToFace
+    public var screenMode: AppScreenMode = .faceToFace {
+        didSet {
+            walkieVM.isWalkieVisible = (screenMode == .walkie)
+        }
+    }
     public var showServerSetupSheet: Bool = false
     public var showLiveSettingsSheet: Bool = false
     public var showDevSettingsSheet: Bool = false
+
+    private let lifecycleTokens = AppLifecycleTokenBag()
 
     public init() {
         let keychain = KeychainStore()
@@ -74,7 +100,8 @@ public final class AppContainer {
             liveActivity: liveActivity,
             networkMonitor: networkMonitor,
             offlineService: offlineService,
-            toastCenter: toastCenter
+            toastCenter: toastCenter,
+            wireAudioRouteCallbacks: false
         )
         self.walkieVM = WalkieViewModel(
             api: api,
@@ -90,12 +117,14 @@ public final class AppContainer {
         if conversationVM.settings.gatheringMode {
             screenMode = .gathering
         }
+        walkieVM.isWalkieVisible = (screenMode == .walkie)
 
         wireSystemIntegrations()
     }
 
     public func onAppLaunch() async {
         liveActivity.cleanupOrphanedActivities()
+        audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         await offlineService.refreshPackStatus()
         await conversationVM.refreshCapabilities()
@@ -115,6 +144,7 @@ public final class AppContainer {
 
     public func returnToFaceToFace() {
         walkieVM.cancelVoiceRecording()
+        walkieVM.stopReplay()
         sharedAudioEngine.stopAll()
         conversationVM.bindAudioEngineCallbacks()
         if screenMode == .gathering {
@@ -142,8 +172,9 @@ public final class AppContainer {
     public func handleSceneDidBecomeActive() {
         haptics.restartEngineIfNeeded()
         audioRoute.refreshRouteSnapshot()
+        audioRoute.syncAutoCarAudioProfileIfNeeded()
         walkieVM.reconnectNowIfNeeded()
-        if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" {
+        if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" || walkieVM.isRecordingVoice {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         if let pending = AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
@@ -159,6 +190,44 @@ public final class AppContainer {
     }
 
     private func wireSystemIntegrations() {
+        // Unified AudioRouteController ownership: forward route/interruption/media-reset to whichever mode owns audio.
+        audioRoute.onRouteDidChange = { [weak self] in
+            guard let self else { return }
+            if self.screenMode == .walkie {
+                self.walkieVM.handleAudioRouteDidChange()
+            } else {
+                self.conversationVM.handleAudioRouteDidChange()
+            }
+        }
+        audioRoute.onAutoCarProfileChanged = { [weak self] connected, portName in
+            self?.conversationVM.handleAutoCarProfileChanged(connected: connected, portName: portName)
+        }
+        audioRoute.onHardwareMuteChanged = { [weak self] muted in
+            guard let self else { return }
+            if self.screenMode != .walkie {
+                self.conversationVM.setMicMuted(muted)
+            }
+        }
+        audioRoute.onInterruptionChanged = { [weak self] began, shouldResume in
+            guard let self else { return }
+            if self.screenMode == .walkie {
+                self.walkieVM.handleAudioInterruption(began: began, shouldResume: shouldResume)
+            } else {
+                self.conversationVM.handleAudioInterruption(began: began, shouldResume: shouldResume)
+            }
+        }
+        audioRoute.onMediaServicesReset = { [weak self] in
+            guard let self else { return }
+            self.sharedAudioEngine.stopAll()
+            self.haptics.restartEngineIfNeeded()
+            if self.screenMode == .walkie {
+                self.walkieVM.handleMediaServicesReset()
+            } else {
+                self.conversationVM.handleMediaServicesReset()
+            }
+        }
+
+        // Network recovery & interface transition wiring
         networkMonitor.onBecameOnline = { [weak self] in
             guard let self else { return }
             self.conversationVM.handleNetworkBecameOnline()
@@ -167,9 +236,25 @@ public final class AppContainer {
         }
         networkMonitor.onInterfaceChanged = { [weak self] _ in
             guard let self else { return }
-            self.conversationVM.handleNetworkBecameOnline()
-            self.walkieVM.reconnectNowIfNeeded()
+            self.conversationVM.handleNetworkInterfaceChanged()
+            self.walkieVM.handleNetworkInterfaceChanged()
         }
+
+        // Only toast genuinely new incoming Walkie messages while outside Walkie screen (never on snapshot loads).
+        walkieVM.onIncomingPartnerMessage = { [weak self] msg in
+            guard let self, self.screenMode != .walkie else { return }
+            let copy = WalkieCopy.make(locale: self.walkieVM.myLang)
+            let sender = msg.senderName.isEmpty ? copy.partnerFallback : msg.senderName
+            self.toastCenter.show(.init(
+                id: "walkie-incoming-\(msg.id)",
+                message: "\(sender): \(msg.translatedText)",
+                tone: .info,
+                placement: .top,
+                actionTitle: copy.notifIncomingOpen,
+                onAction: { [weak self] in self?.openWalkieMode() }
+            ))
+        }
+
         AppIntentLaunchCoordinator.shared.onAction = { [weak self] action in
             self?.handleAppIntentAction(action)
         }
@@ -184,11 +269,27 @@ public final class AppContainer {
                 self.conversationVM.stopLiveSession()
             }
         }
+
+        lifecycleTokens.add(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.liveActivity.end()
+                    self?.nowPlaying.deactivate()
+                }
+            }
+        )
     }
 
     private func handleAppIntentAction(_ action: AppIntentLaunchCoordinator.PendingAction) {
         switch action {
         case .startLive:
+            if screenMode == .walkie {
+                returnToFaceToFace()
+            }
             if conversationVM.settings.gatheringMode {
                 conversationVM.setGatheringMode(false)
             }
@@ -197,6 +298,9 @@ public final class AppContainer {
                 Task { await conversationVM.startAutoLive() }
             }
         case .startGathering:
+            if screenMode == .walkie {
+                returnToFaceToFace()
+            }
             if !conversationVM.settings.gatheringMode {
                 conversationVM.setGatheringMode(true)
             }
