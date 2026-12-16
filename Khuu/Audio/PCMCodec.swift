@@ -2,9 +2,24 @@ import Foundation
 
 public struct PCM16EncodeMetrics: Sendable, Equatable {
     public let base64: String
+    public let pcm16Data: Data
     public let peak: Float
     public let clippedSamples: Int
     public let rms: Float
+
+    public init(
+        base64: String,
+        pcm16Data: Data = Data(),
+        peak: Float,
+        clippedSamples: Int,
+        rms: Float
+    ) {
+        self.base64 = base64
+        self.pcm16Data = pcm16Data
+        self.peak = peak
+        self.clippedSamples = clippedSamples
+        self.rms = rms
+    }
 }
 
 /// 2nd-order Butterworth high-pass biquad filter (default 65 Hz) matching Khuu's web DSP chain.
@@ -26,14 +41,14 @@ public struct ButterworthHighPassFilter: Sendable {
     }
 
     public mutating func configure(cutoffHz: Double, sampleRate: Double) {
-        self.cutoffHz = cutoffHz
-        self.sampleRate = max(1_000.0, sampleRate)
-        if cutoffHz <= 0 {
+        self.cutoffHz = cutoffHz.isFinite ? cutoffHz : 0
+        self.sampleRate = sampleRate.isFinite ? max(1_000.0, sampleRate) : 16_000.0
+        if self.cutoffHz <= 0 {
             b0 = 1; b1 = 0; b2 = 0; a1 = 0; a2 = 0
             return
         }
         let nyquist = self.sampleRate * 0.48
-        let freq = max(1.0, min(nyquist, cutoffHz))
+        let freq = max(1.0, min(nyquist, self.cutoffHz))
         let w0 = (2.0 * Double.pi * freq) / self.sampleRate
         let cosW0 = cos(w0)
         let sinW0 = sin(w0)
@@ -56,13 +71,27 @@ public struct ButterworthHighPassFilter: Sendable {
     }
 
     public mutating func processInPlace(_ samples: inout [Float]) {
-        guard cutoffHz > 0 else { return }
+        guard cutoffHz > 0 else {
+            for i in samples.indices where !samples[i].isFinite {
+                samples[i] = 0
+            }
+            return
+        }
         for i in samples.indices {
-            let x = Double(samples[i])
+            let raw = samples[i]
+            let x = raw.isFinite ? Double(raw) : 0.0
             let y = b0 * x + z1
-            z1 = b1 * x - a1 * y + z2
-            z2 = b2 * x - a2 * y
-            samples[i] = Float(y)
+            let nextZ1 = b1 * x - a1 * y + z2
+            let nextZ2 = b2 * x - a2 * y
+            if y.isFinite && nextZ1.isFinite && nextZ2.isFinite {
+                z1 = nextZ1
+                z2 = nextZ2
+                samples[i] = Float(y)
+            } else {
+                z1 = 0
+                z2 = 0
+                samples[i] = 0
+            }
         }
     }
 }
@@ -73,7 +102,7 @@ public enum PCMCodec {
         guard !samples.isEmpty else { return 0 }
         var sumSq: Double = 0
         for s in samples {
-            let d = Double(s)
+            let d = s.isFinite ? Double(s) : 0.0
             sumSq += d * d
         }
         return Float(sqrt(sumSq / Double(samples.count)))
@@ -86,7 +115,6 @@ public enum PCMCodec {
         var sumSq: Double = 0
 
         bytes.withUnsafeMutableBytes { rawBuf in
-            let int16Ptr = rawBuf.bindMemory(to: Int16.self)
             for i in 0..<samples.count {
                 let raw = samples[i].isFinite ? samples[i] : 0
                 let absVal = abs(raw)
@@ -97,13 +125,14 @@ public enum PCMCodec {
                 let scaled: Int16 = clamped < 0
                     ? Int16(max(-32768.0, min(32767.0, round(clamped * 32768.0))))
                     : Int16(max(-32768.0, min(32767.0, round(clamped * 32767.0))))
-                int16Ptr[i] = scaled.littleEndian
+                rawBuf.storeBytes(of: scaled.littleEndian, toByteOffset: i * 2, as: Int16.self)
             }
         }
 
         let rms = samples.isEmpty ? 0 : Float(sqrt(sumSq / Double(samples.count)))
         return PCM16EncodeMetrics(
             base64: bytes.base64EncodedString(),
+            pcm16Data: bytes,
             peak: peak,
             clippedSamples: clipped,
             rms: rms
@@ -115,10 +144,10 @@ public enum PCMCodec {
         guard sampleCount > 0 else { return [] }
         var out = [Float](repeating: 0, count: sampleCount)
         data.withUnsafeBytes { rawBuf in
-            let int16Ptr = rawBuf.bindMemory(to: Int16.self)
             let inv: Float = 1.0 / 32768.0
             for i in 0..<sampleCount {
-                out[i] = Float(Int16(littleEndian: int16Ptr[i])) * inv
+                let rawSample = rawBuf.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                out[i] = Float(Int16(littleEndian: rawSample)) * inv
             }
         }
         return out
@@ -134,49 +163,82 @@ public enum PCMCodec {
     public static func decodeWavToFloat32PCM(
         _ wavData: Data
     ) -> (samples: [Float], sampleRate: Double, channels: Int)? {
-        guard wavData.count >= 44,
-              wavData[0] == 0x52, wavData[1] == 0x49, wavData[2] == 0x46, wavData[3] == 0x46, // "RIFF"
-              wavData[8] == 0x57, wavData[9] == 0x41, wavData[10] == 0x56, wavData[11] == 0x45 // "WAVE"
-        else { return nil }
+        wavData.withUnsafeBytes { rawBuf -> (samples: [Float], sampleRate: Double, channels: Int)? in
+            guard rawBuf.count >= 44, let base = rawBuf.baseAddress else { return nil }
+            guard rawBuf[0] == 0x52, rawBuf[1] == 0x49, rawBuf[2] == 0x46, rawBuf[3] == 0x46, // "RIFF"
+                  rawBuf[8] == 0x57, rawBuf[9] == 0x41, rawBuf[10] == 0x56, rawBuf[11] == 0x45 // "WAVE"
+            else { return nil }
 
-        func readUInt16LE(_ offset: Int) -> UInt16 {
-            UInt16(wavData[offset]) | (UInt16(wavData[offset + 1]) << 8)
-        }
-        func readUInt32LE(_ offset: Int) -> UInt32 {
-            UInt32(wavData[offset])
-                | (UInt32(wavData[offset + 1]) << 8)
-                | (UInt32(wavData[offset + 2]) << 16)
-                | (UInt32(wavData[offset + 3]) << 24)
-        }
-
-        var channels = 1
-        var sampleRate = 24_000.0
-        var bitsPerSample = 16
-        var offset = 12
-        var pcmSlice: Data?
-
-        while offset + 8 <= wavData.count {
-            let id0 = wavData[offset], id1 = wavData[offset + 1], id2 = wavData[offset + 2], id3 = wavData[offset + 3]
-            let chunkSize = Int(readUInt32LE(offset + 4))
-            let bodyStart = offset + 8
-            let bodyEnd = min(wavData.count, bodyStart + chunkSize)
-            if id0 == 0x66 && id1 == 0x6D && id2 == 0x74 && id3 == 0x20 && bodyStart + 16 <= bodyEnd {
-                // "fmt "
-                channels = max(1, Int(readUInt16LE(bodyStart + 2)))
-                sampleRate = max(8_000.0, Double(readUInt32LE(bodyStart + 4)))
-                bitsPerSample = Int(readUInt16LE(bodyStart + 14))
-            } else if id0 == 0x64 && id1 == 0x61 && id2 == 0x74 && id3 == 0x61 {
-                // "data"
-                pcmSlice = wavData.subdata(in: bodyStart..<bodyEnd)
-                break
+            func readUInt16LE(_ offset: Int) -> UInt16 {
+                UInt16(littleEndian: rawBuf.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
             }
-            offset = bodyStart + chunkSize + (chunkSize % 2)
-        }
+            func readUInt32LE(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: rawBuf.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
 
-        guard let pcm = pcmSlice, bitsPerSample == 16 else { return nil }
-        let samples = decodeInt16DataToFloat32(pcm)
-        guard !samples.isEmpty else { return nil }
-        return (samples: samples, sampleRate: sampleRate, channels: channels)
+            var formatTag: UInt16 = 0
+            var channels = 0
+            var sampleRate = 0.0
+            var bitsPerSample = 0
+            var seenFmt = false
+            var seenData = false
+            var pcmData: Data?
+            var offset = 12
+
+            while offset + 8 <= rawBuf.count {
+                let id0 = rawBuf[offset]
+                let id1 = rawBuf[offset + 1]
+                let id2 = rawBuf[offset + 2]
+                let id3 = rawBuf[offset + 3]
+                let chunkSizeU32 = readUInt32LE(offset + 4)
+                let bodyStart = offset + 8
+                let remaining = rawBuf.count - bodyStart
+                let chunkSize = Int(min(UInt64(chunkSizeU32), UInt64(remaining)))
+                let bodyEnd = bodyStart + chunkSize
+
+                if id0 == 0x66 && id1 == 0x6D && id2 == 0x74 && id3 == 0x20 {
+                    // "fmt "
+                    guard bodyStart + 16 <= bodyEnd else { return nil }
+                    formatTag = readUInt16LE(bodyStart)
+                    channels = Int(readUInt16LE(bodyStart + 2))
+                    let rawRate = readUInt32LE(bodyStart + 4)
+                    sampleRate = rawRate > 0 ? max(8_000.0, Double(rawRate)) : 0
+                    bitsPerSample = Int(readUInt16LE(bodyStart + 14))
+                    seenFmt = true
+                } else if id0 == 0x64 && id1 == 0x61 && id2 == 0x74 && id3 == 0x61 {
+                    // "data"
+                    if bodyEnd > bodyStart {
+                        pcmData = Data(bytes: base.advanced(by: bodyStart), count: bodyEnd - bodyStart)
+                    } else {
+                        pcmData = Data()
+                    }
+                    seenData = true
+                }
+
+                if seenFmt && seenData {
+                    break
+                }
+
+                let paddedRaw = UInt64(chunkSizeU32) + UInt64(chunkSizeU32 & 1)
+                if paddedRaw > UInt64(remaining) {
+                    break
+                }
+                offset = bodyStart + Int(paddedRaw)
+            }
+
+            guard seenFmt,
+                  seenData,
+                  formatTag == 1,
+                  (1...8).contains(channels),
+                  sampleRate > 0,
+                  bitsPerSample == 16,
+                  let pcm = pcmData else {
+                return nil
+            }
+            let samples = decodeInt16DataToFloat32(pcm)
+            guard samples.count >= channels else { return nil }
+            return (samples: samples, sampleRate: sampleRate, channels: channels)
+        }
     }
 
     public static func silenceBase64(sampleCount: Int) -> String {
@@ -195,13 +257,14 @@ public enum PCMCodec {
         let fadeSamples = max(1, min(sampleCount, Int(round((fadeMs / 1000.0) * sampleRate))))
         let startIdx = sampleCount - fadeSamples
         data.withUnsafeMutableBytes { rawBuf in
-            let ptr = rawBuf.bindMemory(to: Int16.self)
             for k in 0..<fadeSamples {
                 let idx = startIdx + k
-                let sample = Double(Int16(littleEndian: ptr[idx]))
+                let byteOffset = idx * 2
+                let rawSample = rawBuf.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
+                let sample = Double(Int16(littleEndian: rawSample))
                 let gain = 0.5 * (1.0 + cos((Double.pi * Double(k + 1)) / Double(fadeSamples)))
                 let faded = Int16(max(-32768.0, min(32767.0, round(sample * gain))))
-                ptr[idx] = faded.littleEndian
+                rawBuf.storeBytes(of: faded.littleEndian, toByteOffset: byteOffset, as: Int16.self)
             }
         }
         return data.base64EncodedString()
