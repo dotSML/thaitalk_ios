@@ -27,7 +27,7 @@ class GenerateSourceJsonTests(unittest.TestCase):
                 ipa_path=ipa,
                 version="1.9.4",
                 build_version="12",
-                download_url="https://github.com/dotSML/thaitalk/releases/download/v1.9.4-build.12/Khuu.ipa",
+                download_url="https://github.com/dotSML/thaitalk_ios/releases/download/v1.9.4-build.12/Khuu.ipa",
                 release_date_iso="2026-12-16T10:00:00Z",
             )
 

@@ -15,10 +15,10 @@ mkdir -p "${OUT_DIR}"
 
 if [[ -n "${TAG}" ]]; then
   echo "==> Downloading Khuu.ipa from release tag '${TAG}'..."
-  gh release download "${TAG}" -R dotSML/thaitalk --pattern "Khuu.ipa" --dir "${OUT_DIR}" --clobber
+  gh release download "${TAG}" -R dotSML/thaitalk_ios --pattern "Khuu.ipa" --dir "${OUT_DIR}" --clobber
 else
   echo "==> Downloading latest Khuu.ipa release..."
-  gh release download -R dotSML/thaitalk --pattern "Khuu.ipa" --dir "${OUT_DIR}" --clobber
+  gh release download -R dotSML/thaitalk_ios --pattern "Khuu.ipa" --dir "${OUT_DIR}" --clobber
 fi
 
 IPA_PATH="${OUT_DIR}/Khuu.ipa"

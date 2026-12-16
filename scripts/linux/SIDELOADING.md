@@ -41,7 +41,7 @@ bash scripts/linux/check_ios_host.sh
   - **Bookmark** → Slow Replay last translation
 - **Automatic CarPlay Audio Routing:** When CarPlay connects, Khuu automatically switches to the **CarPlay / Car Audio** profile (preferring the vehicle's cabin mic with automotive AEC and tuning echo-shield tail latency for car speakers) and restores your previous profile when disconnected. You can toggle this in **Server & Audio** or **Live Settings**.
 
-Every push to `main` touching `ios/**` or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26 Simulator, builds an unsigned `Khuu.ipa`, and uploads it to GitHub Releases. Re-run `bash scripts/linux/install_local_ipa.sh` and install `dist/Khuu.ipa` in **iloader** whenever you want to update or refresh over USB.
+Every push to `main` touching `Khuu/**`, `KhuuTests/**`, `KhuuWidgets/**`, `project.yml`, or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26 Simulator, builds an unsigned `Khuu.ipa`, and uploads it to GitHub Releases. Re-run `bash scripts/linux/install_local_ipa.sh` and install `dist/Khuu.ipa` in **iloader** whenever you want to update or refresh over USB.
 
 ## 4. Optional Wireless SideStore Alternative
 

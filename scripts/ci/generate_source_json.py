@@ -14,8 +14,8 @@ BUNDLE_ID = "ee.personal.khuu"
 SOURCE_ID = "ee.personal.khuu.source"
 DEFAULT_MIN_OS_VERSION = "26.2"
 DEFAULT_ICON_URL = (
-    "https://raw.githubusercontent.com/dotSML/thaitalk/main/"
-    "ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+    "https://raw.githubusercontent.com/dotSML/thaitalk_ios/main/"
+    "Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 )
 MAX_VERSIONS = 20
 

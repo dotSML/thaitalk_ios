@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-boundary contract validator for Khuu TypeScript backend <-> Swift iOS app."""
+"""Contract & packaging validator for the Khuu iOS Swift app."""
 
 from __future__ import annotations
 
@@ -85,41 +85,27 @@ def validate_repo(repo_root: Path) -> list[str]:
     if errors:
         return errors
 
-    # 2. Load TS backend + Swift protocol sources
+    # 2. Load Swift protocol sources
     try:
-        ts_sources = "\n".join(
-            _read_text(repo_root / rel)
-            for rel in (
-                "server.ts",
-                "server/apiRoutes.ts",
-                "server/liveBridge.ts",
-                "server/walkieBridge.ts",
-                "server/walkieStore.ts",
-            )
-        )
         swift_sources = "\n".join(
             _read_text(repo_root / rel)
             for rel in (
-                "ios/Khuu/Protocol/KhuuModels.swift",
-                "ios/Khuu/Protocol/LiveWireFrames.swift",
-                "ios/Khuu/Protocol/KhuuAPIClient.swift",
-                "ios/Khuu/Protocol/LiveWebSocketClient.swift",
-                "ios/Khuu/Protocol/WalkieWebSocketClient.swift",
+                "Khuu/Protocol/KhuuModels.swift",
+                "Khuu/Protocol/LiveWireFrames.swift",
+                "Khuu/Protocol/KhuuAPIClient.swift",
+                "Khuu/Protocol/LiveWebSocketClient.swift",
+                "Khuu/Protocol/WalkieWebSocketClient.swift",
             )
         )
     except FileNotFoundError as exc:
         return [str(exc)]
 
-    # 3. Verify HTTP + WS route parity across backend and Swift client
+    # 3. Verify HTTP + WS routes exist in Swift client
     for endpoint in REQUIRED_HTTP_PATHS:
-        if endpoint not in ts_sources:
-            errors.append(f"Backend missing HTTP route: {endpoint}")
         if endpoint != "/api/ready" and endpoint not in swift_sources:
             errors.append(f"iOS Swift client missing HTTP route: {endpoint}")
 
     for ws_path in REQUIRED_WS_PATHS:
-        if ws_path not in ts_sources:
-            errors.append(f"Backend missing WS path: {ws_path}")
         if ws_path not in swift_sources:
             errors.append(f"iOS Swift client missing WS path: {ws_path}")
 
@@ -162,7 +148,7 @@ def validate_repo(repo_root: Path) -> list[str]:
                 errors.append(f"Swift KhuuModels missing Walkie {section} key: {key}")
 
     # 7. Verify iOS packaging invariants for Free Apple ID / SideStore
-    entitlements_path = repo_root / "ios" / "Khuu" / "App" / "Khuu.entitlements"
+    entitlements_path = repo_root / "Khuu" / "App" / "Khuu.entitlements"
     if not entitlements_path.is_file():
         errors.append(f"Missing entitlements file: {entitlements_path}")
     else:
@@ -170,7 +156,7 @@ def validate_repo(repo_root: Path) -> list[str]:
         if not isinstance(ent, dict) or len(ent) != 0:
             errors.append("Khuu.entitlements must be an empty <dict/> for Free Apple ID / SideStore")
 
-    info_plist_path = repo_root / "ios" / "Khuu" / "App" / "Info.plist"
+    info_plist_path = repo_root / "Khuu" / "App" / "Info.plist"
     if not info_plist_path.is_file():
         errors.append(f"Missing Info.plist: {info_plist_path}")
     else:
@@ -191,7 +177,7 @@ def validate_repo(repo_root: Path) -> list[str]:
         if info.get("NSSupportsLiveActivitiesFrequentUpdates") is not True:
             errors.append("Info.plist must set NSSupportsLiveActivitiesFrequentUpdates=true for real-time updates")
 
-    widget_ent_path = repo_root / "ios" / "KhuuWidgets" / "KhuuWidgets.entitlements"
+    widget_ent_path = repo_root / "KhuuWidgets" / "KhuuWidgets.entitlements"
     if not widget_ent_path.is_file():
         errors.append(f"Missing widget entitlements file: {widget_ent_path}")
     else:
@@ -199,7 +185,7 @@ def validate_repo(repo_root: Path) -> list[str]:
         if not isinstance(w_ent, dict) or len(w_ent) != 0:
             errors.append("KhuuWidgets.entitlements must be an empty <dict/> for Free Apple ID / SideStore")
 
-    widget_info_path = repo_root / "ios" / "KhuuWidgets" / "Info.plist"
+    widget_info_path = repo_root / "KhuuWidgets" / "Info.plist"
     if not widget_info_path.is_file():
         errors.append(f"Missing widget Info.plist: {widget_info_path}")
     else:
@@ -212,7 +198,6 @@ def validate_repo(repo_root: Path) -> list[str]:
 
     icon_path = (
         repo_root
-        / "ios"
         / "Khuu"
         / "Resources"
         / "Assets.xcassets"
@@ -232,7 +217,7 @@ def main() -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print(f"Contract validation PASSED ({len(REQUIRED_FIXTURES)} fixtures + TS/Swift/iOS packaging checks).")
+    print(f"Contract validation PASSED ({len(REQUIRED_FIXTURES)} fixtures + Swift/iOS packaging checks).")
     return 0
 
 

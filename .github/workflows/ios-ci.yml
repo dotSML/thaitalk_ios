@@ -5,13 +5,19 @@ on:
     branches: ["main"]
     tags: ["v*"]
     paths:
-      - "ios/**"
+      - "Khuu/**"
+      - "KhuuTests/**"
+      - "KhuuWidgets/**"
+      - "project.yml"
       - "contracts/**"
       - "scripts/ci/**"
       - ".github/workflows/ios-ci.yml"
   pull_request:
     paths:
-      - "ios/**"
+      - "Khuu/**"
+      - "KhuuTests/**"
+      - "KhuuWidgets/**"
+      - "project.yml"
       - "contracts/**"
       - "scripts/ci/**"
       - ".github/workflows/ios-ci.yml"
@@ -66,8 +72,8 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Generate Xcode project from ios/project.yml
-        run: xcodegen generate --spec ios/project.yml
+      - name: Generate Xcode project from project.yml
+        run: xcodegen generate --spec project.yml
 
       - name: Compute version metadata
         id: meta
@@ -109,7 +115,7 @@ jobs:
           ')"
           echo "Selected Simulator UDID: ${SIM_UDID}"
           xcodebuild test \
-            -project ios/Khuu.xcodeproj \
+            -project Khuu.xcodeproj \
             -scheme Khuu \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             CODE_SIGNING_ALLOWED=NO \
@@ -124,7 +130,7 @@ jobs:
           mkdir -p dist
 
           xcodebuild archive \
-            -project ios/Khuu.xcodeproj \
+            -project Khuu.xcodeproj \
             -scheme Khuu \
             -configuration Release \
             -destination "generic/platform=iOS" \
@@ -165,7 +171,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p pages
-          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
+          cp Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
           BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
           ICON_URL="${BASE_URL}/icon.png"
           curl -fsSL "${BASE_URL}/source.json" -o /tmp/existing-source.json 2>/dev/null || rm -f /tmp/existing-source.json
@@ -208,7 +214,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p pages
-          cp ios/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
+          cp Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
           gh release download "${{ needs.build-and-test.outputs.tag }}" --pattern "source.json" --dir pages --clobber
 
       - name: Upload Pages artifact

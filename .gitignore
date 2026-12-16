@@ -1,0 +1,12 @@
+Khuu.xcodeproj/
+DerivedData/
+dist/
+pages/
+.DS_Store
+*.log
+__pycache__/
+*.pyc
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate

@@ -1,0 +1,51 @@
+name: CI — Contracts, Scripts & Manifests
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  contracts-and-scripts:
+    name: Protocol Contracts, SideStore Script & Manifests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML for manifest validation
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Validate iOS Swift protocol contracts & packaging
+        run: python3 scripts/ci/check_contracts.py
+
+      - name: Run Python CI script unit tests
+        run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
+
+      - name: Check Linux sideloading shell syntax
+        run: bash -n scripts/linux/*.sh
+
+      - name: Validate YAML files (XcodeGen & Workflows)
+        run: |
+          python3 -c '
+          import glob, yaml
+          files = ["project.yml"] + sorted(glob.glob(".github/workflows/*.yml"))
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  list(yaml.safe_load_all(fh))
+              print(f"[OK] {path}")
+          '

@@ -53,6 +53,6 @@ cat <<'EOF'
 3. Install "LocalDevVPN" from the App Store, open it, and tap Connect.
 4. Open SideStore, sign in with the same Apple Account, and refresh SideStore once.
 5. In SideStore -> Sources -> "+", add your GitHub Pages source URL:
-     https://dotSML.github.io/thaitalk/source.json
+     https://dotSML.github.io/thaitalk_ios/source.json
 6. Install "Khuu". Future updates and 7-day refreshes happen wirelessly over Wi-Fi!
 EOF
