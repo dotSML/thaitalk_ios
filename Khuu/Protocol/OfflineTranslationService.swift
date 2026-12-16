@@ -40,7 +40,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         synthesizer.delegate = self
     }
 
-    public static func supportsPair(source: LanguageCode, target: LanguageCode) -> Bool {
+    nonisolated public static func supportsPair(source: LanguageCode, target: LanguageCode) -> Bool {
         (source == .en && target == .th) || (source == .th && target == .en)
     }
 

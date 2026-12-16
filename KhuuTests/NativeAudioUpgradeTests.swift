@@ -103,7 +103,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
         chunked.append(Data([1, 2, 3, 4]))
         chunked.append(wav.dropFirst(36)) // data chunk
         // Update RIFF size
-        let totalPayload = UInt32(chunked.count - 8).littleEndian
+        var totalPayload = UInt32(chunked.count - 8).littleEndian
         withUnsafeBytes(of: &totalPayload) { chunked.replaceSubrange(4..<8, with: $0) }
 
         let decodedChunked = try XCTUnwrap(PCMCodec.decodeWavToFloat32PCM(chunked))
