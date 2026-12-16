@@ -32,7 +32,7 @@ public struct KhuuApp: App {
                     }
                 }
                 .translationTask(offlineService.translationConfiguration) { session in
-                    await offlineService.handleTranslationTaskSession(session)
+                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
                 }
         }
     }

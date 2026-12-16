@@ -11,6 +11,15 @@ public enum OfflinePackStatus: String, Sendable, Equatable {
     case unsupported
 }
 
+/// Transfers Apple's non-Sendable `TranslationSession` from `.translationTask` cleanly across
+/// Swift 6 isolation boundaries while `.translationTask` awaits completion.
+public struct SendableTranslationSession: @unchecked Sendable {
+    public let session: TranslationSession
+    public init(_ session: TranslationSession) {
+        self.session = session
+    }
+}
+
 /// On-device EN <-> TH fallback using Apple `Translation` (`TranslationSession`),
 /// iOS 26 `SpeechAnalyzer` (`SpeechTranscriber`), and `AVSpeechSynthesizer`.
 @MainActor
@@ -100,7 +109,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     }
 
     /// Invoked by `RootContentView`'s `.translationTask(offlineService.translationConfiguration)`.
-    nonisolated public func handleTranslationTaskSession(_ session: TranslationSession) async {
+    nonisolated public func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
+        let session = box.session
         let downloadCont: CheckedContinuation<Bool, Never>? = await MainActor.run {
             let cont = self.pendingDownloadContinuation
             self.pendingDownloadContinuation = nil
