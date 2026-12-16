@@ -69,7 +69,9 @@ public final class ConversationViewModel {
     public private(set) var isMicMuted: Bool = false
     public private(set) var isPlayingLiveAudio: Bool = false
     public private(set) var replayingTurnId: String? = nil
+    public private(set) var replayingSlow: Bool = false
     public private(set) var audioLevel: Double = 0
+    public private(set) var isVoiceDetected: Bool = false
     public private(set) var isSendingText: Bool = false
     public private(set) var errorMessage: String? = nil
     public private(set) var activeTurns: [LiveTurnSnapshot] = []
@@ -302,6 +304,7 @@ public final class ConversationViewModel {
         if isMicMuted {
             liveState = .muted
             audioLevel = 0
+            isVoiceDetected = false
         } else {
             liveState = .listening
         }
@@ -381,6 +384,7 @@ public final class ConversationViewModel {
         recordingTimerTask = nil
         liveState = .translating
         audioLevel = 0
+        isVoiceDetected = false
         audioEngine.stopCapture()
 
         let capturedWav = audioEngine.exportManualCaptureWavBase64()
@@ -448,7 +452,13 @@ public final class ConversationViewModel {
         isMicMuted = false
         isPlayingLiveAudio = false
         audioLevel = 0
+        isVoiceDetected = false
         setIdleTimerDisabled(false)
+    }
+
+    public func switchToPushToTalk() {
+        stopLiveSession()
+        activeHealthBanner = nil
     }
 
     private func startRecordingTimer() {
@@ -518,13 +528,14 @@ public final class ConversationViewModel {
         }
     }
 
-    public func correctTurn(turnId: String, correctedOriginal: String) async {
+    @discardableResult
+    public func correctTurn(turnId: String, correctedOriginal: String) async -> Bool {
         let clean = correctedOriginal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
-              let idx = turns.firstIndex(where: { $0.id == turnId }) else { return }
+              let idx = turns.firstIndex(where: { $0.id == turnId }) else { return false }
 
         let oldTurn = turns[idx]
-        if oldTurn.originalText.trimmingCharacters(in: .whitespacesAndNewlines) == clean { return }
+        if oldTurn.originalText.trimmingCharacters(in: .whitespacesAndNewlines) == clean { return true }
 
         do {
             let gender = oldTurn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
@@ -549,8 +560,10 @@ public final class ConversationViewModel {
             persistence.saveTurns(turns)
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -560,6 +573,7 @@ public final class ConversationViewModel {
 
         let cacheKey = "\(turn.targetLang.rawValue)|\(turn.tone.rawValue)|\(slow ? "slow" : "norm")|\(text)"
         replayingTurnId = turn.id
+        replayingSlow = slow
 
         if let cached = ttsCache[cacheKey] {
             playReplayData(cached, turnId: turn.id)
@@ -694,6 +708,7 @@ public final class ConversationViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.audioLevel = event.levelNormalized
+            self.isVoiceDetected = event.gateOpen && !event.shielded
             self.diagnostics.frameRms = event.frameRms
             self.diagnostics.noiseFloor = event.noiseFloor
             self.diagnostics.gateOpen = event.gateOpen

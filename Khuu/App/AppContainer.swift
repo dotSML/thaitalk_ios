@@ -22,7 +22,6 @@ public final class AppContainer {
     public var screenMode: AppScreenMode = .faceToFace
     public var showServerSetupSheet: Bool = false
     public var showLiveSettingsSheet: Bool = false
-    public var showProfilesSheet: Bool = false
 
     public init() {
         let keychain = KeychainStore()

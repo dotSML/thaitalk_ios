@@ -10,22 +10,19 @@ public struct FaceToFaceScreen: View {
     public let onOpenWalkie: () -> Void
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
-    public let onOpenProfiles: () -> Void
 
     public init(
         vm: ConversationViewModel,
         walkieRoomPaired: Bool = false,
         onOpenWalkie: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
-        onOpenServerSettings: @escaping () -> Void,
-        onOpenProfiles: @escaping () -> Void
+        onOpenServerSettings: @escaping () -> Void
     ) {
         self.vm = vm
         self.walkieRoomPaired = walkieRoomPaired
         self.onOpenWalkie = onOpenWalkie
         self.onOpenLiveSettings = onOpenLiveSettings
         self.onOpenServerSettings = onOpenServerSettings
-        self.onOpenProfiles = onOpenProfiles
     }
 
     private var topLang: LanguageCode {
@@ -36,61 +33,58 @@ public struct FaceToFaceScreen: View {
         vm.panesSwapped ? .th : vm.partnerLangCode
     }
 
+    private var isManualBusy: Bool {
+        vm.liveMode == "manual" && vm.activeManualSpeaker != nil
+    }
+
     public var body: some View {
         ZStack(alignment: .top) {
             GeometryReader { geo in
                 let useHorizontalSplit = vm.sideBySide && (geo.size.width > geo.size.height || hSizeClass == .regular)
 
                 if useHorizontalSplit {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 0) {
-                            paneView(for: topLang, isBottomPane: false)
-                            Rectangle()
-                                .fill(KhuuTheme.subtleBorder(colorScheme))
-                                .frame(width: 1)
-                            paneView(for: bottomLang, isBottomPane: true)
-                        }
-                        centerSpine
+                    HStack(spacing: 0) {
+                        paneView(for: topLang, isBottomPane: false, containerHeight: geo.size.height)
+                        centerSpine(isVertical: true)
+                        paneView(for: bottomLang, isBottomPane: true, containerHeight: geo.size.height)
                     }
                 } else {
                     VStack(spacing: 0) {
-                        paneView(for: topLang, isBottomPane: false)
+                        paneView(for: topLang, isBottomPane: false, containerHeight: geo.size.height)
                             .rotationEffect(.degrees(180))
 
-                        centerSpine
+                        centerSpine(isVertical: false)
 
-                        paneView(for: bottomLang, isBottomPane: true)
+                        paneView(for: bottomLang, isBottomPane: true, containerHeight: geo.size.height)
                     }
                 }
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
-            // Floating Health Banner / Diagnostics HUD (Errors handled by global ToastCenter)
-            VStack(spacing: 6) {
-                if let banner = vm.activeHealthBanner {
-                    HealthBannerView(event: banner, onDismiss: { vm.dismissHealthBanner() })
-                        .padding(.horizontal, 14)
-                }
-
-                if vm.devSettings.enabled && vm.devSettings.showHud {
-                    LiveDiagnosticsHudView(diagnostics: vm.diagnostics, audioRoute: vm.audioRoute)
-                        .padding(.horizontal, 14)
-                }
+            if vm.devSettings.enabled && vm.devSettings.showHud {
+                LiveDiagnosticsHudView(diagnostics: vm.diagnostics, audioRoute: vm.audioRoute)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
             }
-            .padding(.top, 8)
         }
+        .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening)
     }
 
-    private var centerSpine: some View {
+    private func centerSpine(isVertical: Bool) -> some View {
         CenterControlSpineView(
+            mainLang: bottomLang,
+            partnerLang: vm.settings.partnerLanguage,
             tone: vm.settings.defaultTone,
             autoPlayAudio: vm.settings.autoPlayAudio,
             engineSummary: vm.settings.engineSummary(),
             liveState: vm.liveState,
             isAutoLiveActive: vm.isAutoLiveActive,
+            isManualBusy: isManualBusy,
             isMicMuted: vm.isMicMuted,
             audioLevel: vm.audioLevel,
+            isVoiceDetected: vm.isVoiceDetected,
             sideBySide: vm.sideBySide,
+            isVertical: isVertical,
             gatheringMode: vm.settings.gatheringMode,
             walkieRoomPaired: walkieRoomPaired,
             hasTurns: !vm.turns.isEmpty,
@@ -108,7 +102,7 @@ public struct FaceToFaceScreen: View {
         )
     }
 
-    private func paneView(for lang: LanguageCode, isBottomPane: Bool) -> some View {
+    private func paneView(for lang: LanguageCode, isBottomPane: Bool, containerHeight: CGFloat) -> some View {
         let isThai = lang == .th
         let name = isThai ? vm.settings.thSpeakerName : vm.settings.enSpeakerName
         let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
@@ -124,6 +118,9 @@ public struct FaceToFaceScreen: View {
             partnerName: partner,
             speakerGender: gender,
             isBottomPane: isBottomPane,
+            sideBySide: vm.sideBySide,
+            panesSwapped: vm.panesSwapped,
+            containerHeight: containerHeight,
             turns: vm.turns,
             selectedIndexFromEnd: $vm.viewingTurnIndexFromEnd,
             livePreview: preview,
@@ -137,12 +134,25 @@ public struct FaceToFaceScreen: View {
             isYourTurn: vm.isYourTurn(for: lang),
             recordingElapsedSeconds: vm.recordingElapsedSeconds,
             isMicMuted: vm.isMicMuted,
+            isVoiceDetected: vm.isVoiceDetected,
             isSendingText: vm.isSendingText,
             audioLevel: vm.audioLevel,
             replayingTurnId: vm.replayingTurnId,
-            onOpenProfile: onOpenProfiles,
+            replayingSlow: vm.replayingSlow,
+            activeHealthBanner: isBottomPane ? vm.activeHealthBanner : nil,
+            settings: $vm.settings,
+            speakerMemory: $vm.speakerMemory,
             onChangePartnerLanguage: { vm.setPartnerLanguage($0) },
             onSwapSides: { vm.togglePanesSwapped() },
+            onSwapGenders: {
+                let prevEn = vm.settings.enSpeakerGender
+                vm.settings.enSpeakerGender = vm.settings.thSpeakerGender
+                vm.settings.thSpeakerGender = prevEn
+                vm.persistSettings()
+            },
+            onOpenLiveSettings: onOpenLiveSettings,
+            onPersistSettings: { vm.persistSettings() },
+            onPersistMemory: { vm.persistSpeakerMemory() },
             onManualTap: {
                 if vm.liveMode == "manual" && vm.activeManualSpeaker == lang {
                     vm.finishManualTurn()
@@ -176,7 +186,13 @@ public struct FaceToFaceScreen: View {
                 Task { await vm.speakAlternativeText(alt, targetLang: targetLang) }
             },
             onCorrectTurn: { id, clean in
-                Task { await vm.correctTurn(turnId: id, correctedOriginal: clean) }
+                await vm.correctTurn(turnId: id, correctedOriginal: clean)
+            },
+            onDismissHealth: {
+                vm.dismissHealthBanner()
+            },
+            onSwitchToPtt: {
+                vm.switchToPushToTalk()
             }
         )
     }

@@ -42,8 +42,7 @@ private struct RootContentView: View {
                     walkieRoomPaired: container.walkieVM.room != nil || container.walkieVM.savedRoomCode != nil,
                     onOpenWalkie: { container.openWalkieMode() },
                     onOpenLiveSettings: { container.showLiveSettingsSheet = true },
-                    onOpenServerSettings: { container.showServerSetupSheet = true },
-                    onOpenProfiles: { container.showProfilesSheet = true }
+                    onOpenServerSettings: { container.showServerSetupSheet = true }
                 )
             case .gathering:
                 GatheringScreen(
@@ -95,9 +94,6 @@ private struct RootContentView: View {
         }
         .sheet(isPresented: $container.showLiveSettingsSheet) {
             LiveSettingsSheet(vm: container.conversationVM)
-        }
-        .sheet(isPresented: $container.showProfilesSheet) {
-            PartnerProfileSheet(vm: container.conversationVM)
         }
     }
 }

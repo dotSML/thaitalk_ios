@@ -298,10 +298,8 @@ public final class WalkieViewModel {
                 inputMode: "voice"
             )
             upsertMessage(created)
-            return true
         } catch {
             errorMessage = error.localizedDescription
-            return false
         }
     }
 
