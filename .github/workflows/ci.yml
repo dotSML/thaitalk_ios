@@ -36,8 +36,10 @@ jobs:
       - name: Run Python CI script unit tests
         run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
 
-      - name: Check Linux sideloading shell syntax
-        run: bash -n scripts/linux/*.sh
+      - name: Check Linux sideloading shell syntax & ShellCheck
+        run: |
+          bash -n scripts/linux/*.sh
+          shellcheck -S warning scripts/linux/*.sh
 
       - name: Validate YAML files (XcodeGen & Workflows)
         run: |

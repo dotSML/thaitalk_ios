@@ -26,13 +26,11 @@ on:
       publish_release:
         description: "Publish GitHub Release + SideStore source.json to GitHub Pages"
         required: false
-        default: "true"
-        type: string
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: ios-ci-${{ github.ref }}
@@ -42,30 +40,39 @@ jobs:
   build-and-test:
     name: Build & Unsigned IPA (macos-26 / Xcode 26)
     runs-on: macos-26
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       build_number: ${{ steps.meta.outputs.build_number }}
       tag: ${{ steps.meta.outputs.tag }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
-      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 26.2+
+      - name: Select newest Xcode 26.2+
         run: |
-          for candidate in \
-            /Applications/Xcode_26.4.1.app \
-            /Applications/Xcode_26.4.app \
-            /Applications/Xcode_26.3.app \
-            /Applications/Xcode_26.2.app \
-            /Applications/Xcode.app; do
-            if [ -d "$candidate" ]; then
-              sudo xcode-select -s "$candidate/Contents/Developer"
-              break
-            fi
-          done
+          set -euo pipefail
+          SELECTED_XCODE="$(python3 -c '
+          import glob, os, re
+          def key(p):
+              m = re.search(r"Xcode_(\d+(?:\.\d+)*)\.app$", p)
+              return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
+          candidates = sorted(glob.glob("/Applications/Xcode_26*.app"), key=key, reverse=True)
+          candidates.append("/Applications/Xcode.app")
+          for c in candidates:
+              if os.path.isdir(c):
+                  print(c)
+                  break
+          ')"
+          if [[ -z "${SELECTED_XCODE}" ]]; then
+            echo "ERROR: No Xcode installation found in /Applications." >&2
+            exit 1
+          fi
+          echo "Selecting ${SELECTED_XCODE}"
+          sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
           xcodebuild -version
           swift --version
 
@@ -77,53 +84,96 @@ jobs:
 
       - name: Compute version metadata
         id: meta
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
+          set -euo pipefail
+          BASE_VERSION="$(python3 -c '
+          import re
+          text = open("project.yml", encoding="utf-8").read()
+          m = re.search(r"^\s*MARKETING_VERSION:\s*\"?([0-9]+(?:\.[0-9]+){0,2})\"?", text, re.M)
+          if not m:
+              raise SystemExit("Could not parse MARKETING_VERSION from project.yml")
+          print(m.group(1))
+          ')"
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+            # Strip prerelease/build suffix so CFBundleShortVersionString stays strictly numeric.
+            VERSION="${RAW_VER%%-*}"
             TAG="${GITHUB_REF#refs/tags/}"
             SHOULD_PUBLISH="true"
           else
-            VERSION="1.9.4"
-            TAG="v1.9.4-build.${GITHUB_RUN_NUMBER}"
-            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]] || [[ "${{ inputs.publish_release }}" == "true" ]]; then
+            VERSION="${BASE_VERSION}"
+            TAG="v${BASE_VERSION}-build.${GITHUB_RUN_NUMBER}"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+              SHOULD_PUBLISH="true"
+            elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
               SHOULD_PUBLISH="true"
             else
               SHOULD_PUBLISH="false"
             fi
           fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "ERROR: Invalid CFBundleShortVersionString '${VERSION}' derived from ref '${GITHUB_REF}'." >&2
+            exit 1
+          fi
+
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
 
-      - name: Run KhuuTests on iOS 26 Simulator
+      - name: Run KhuuTests on iOS 26.2+ Simulator
         run: |
+          set -euo pipefail
           SIM_UDID="$(xcrun simctl list devices available iPhone --json | python3 -c '
-          import json, sys
+          import json, re, sys
           data = json.load(sys.stdin)["devices"]
-          for runtime in sorted(data.keys(), reverse=True):
-              if "iOS-26" in runtime:
-                  for dev in data[runtime]:
+          candidates = []
+          for runtime, devices in data.items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              ver = (int(m.group(1)), int(m.group(2)))
+              if ver >= (26, 2):
+                  for dev in devices:
                       if dev.get("isAvailable"):
-                          print(dev["udid"])
-                          sys.exit(0)
-          for runtime in sorted(data.keys(), reverse=True):
-              for dev in data[runtime]:
-                  if dev.get("isAvailable"):
-                      print(dev["udid"])
-                      sys.exit(0)
+                          candidates.append((ver, dev.get("name", ""), dev["udid"]))
+          if not candidates:
+              sys.stderr.write("ERROR: No available iOS 26.2+ iPhone Simulator runtime found.\n")
+              sys.exit(1)
+          candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+          print(candidates[0][2])
           ')"
           echo "Selected Simulator UDID: ${SIM_UDID}"
+          rm -rf "${RUNNER_TEMP}/KhuuTests.xcresult"
           xcodebuild test \
             -project Khuu.xcodeproj \
             -scheme Khuu \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -enableCodeCoverage YES \
+            -resultBundlePath "${RUNNER_TEMP}/KhuuTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
+      - name: Upload KhuuTests xcresult on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: KhuuTests-xcresult
+          path: ${{ runner.temp }}/KhuuTests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Build unsigned Release archive & package Khuu.ipa
+        env:
+          META_VERSION: ${{ steps.meta.outputs.version }}
+          META_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
+          set -euo pipefail
           ARCHIVE_PATH="${RUNNER_TEMP}/Khuu.xcarchive"
           PAYLOAD_DIR="${RUNNER_TEMP}/Payload"
           rm -rf "${ARCHIVE_PATH}" "${PAYLOAD_DIR}" dist
@@ -135,8 +185,8 @@ jobs:
             -configuration Release \
             -destination "generic/platform=iOS" \
             -archivePath "${ARCHIVE_PATH}" \
-            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
+            MARKETING_VERSION="${META_VERSION}" \
+            CURRENT_PROJECT_VERSION="${META_BUILD_NUMBER}" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -144,62 +194,146 @@ jobs:
 
           mkdir -p "${PAYLOAD_DIR}"
           cp -R "${ARCHIVE_PATH}/Products/Applications/Khuu.app" "${PAYLOAD_DIR}/"
-          test -f "${PAYLOAD_DIR}/Khuu.app/Assets.car"
-          test -d "${PAYLOAD_DIR}/Khuu.app/PlugIns/KhuuWidgets.appex"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "${PAYLOAD_DIR}/Khuu.app/Info.plist"
-          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "${PAYLOAD_DIR}/Khuu.app/PlugIns/KhuuWidgets.appex/Info.plist"
+          APP_DIR="${PAYLOAD_DIR}/Khuu.app"
+          WIDGET_DIR="${APP_DIR}/PlugIns/KhuuWidgets.appex"
+
+          test -f "${APP_DIR}/Assets.car"
+          test -d "${WIDGET_DIR}"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "${APP_DIR}/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "${WIDGET_DIR}/Info.plist"
+
+          # Verify all 4 NotoSansThai font files are bundled into both Khuu.app and KhuuWidgets.appex
+          for font in \
+            NotoSansThai-Regular.ttf \
+            NotoSansThai-Medium.ttf \
+            NotoSansThai-SemiBold.ttf \
+            NotoSansThai-Bold.ttf; do
+            test -f "${APP_DIR}/${font}"
+            test -f "${WIDGET_DIR}/${font}"
+          done
+
+          # Verify app and widget bundle version parity
+          APP_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_DIR}/Info.plist")"
+          WIDGET_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${WIDGET_DIR}/Info.plist")"
+          APP_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${APP_DIR}/Info.plist")"
+          WIDGET_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${WIDGET_DIR}/Info.plist")"
+          if [[ "${APP_VER}" != "${META_VERSION}" || "${WIDGET_VER}" != "${META_VERSION}" ]]; then
+            echo "ERROR: Version mismatch app=${APP_VER} widget=${WIDGET_VER} expected=${META_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "${APP_BUILD}" != "${META_BUILD_NUMBER}" || "${WIDGET_BUILD}" != "${META_BUILD_NUMBER}" ]]; then
+            echo "ERROR: Build number mismatch app=${APP_BUILD} widget=${WIDGET_BUILD} expected=${META_BUILD_NUMBER}" >&2
+            exit 1
+          fi
+
           (cd "${RUNNER_TEMP}" && zip -qry "${GITHUB_WORKSPACE}/dist/Khuu.ipa" Payload)
           ls -lh dist/Khuu.ipa
           shasum -a 256 dist/Khuu.ipa
 
+      - name: Upload unsigned Khuu.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Khuu-ipa
+          path: dist/Khuu.ipa
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release & SideStore source.json
+    needs: build-and-test
+    if: needs.build-and-test.outputs.should_publish == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Khuu.ipa artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Khuu-ipa
+          path: dist
+
       - name: Check whether GitHub Pages is enabled
         id: check_pages
-        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::GitHub Pages is not enabled on this repository. Khuu.ipa and source.json will be published to the GitHub Release; enable Pages (or make repo public) to auto-deploy SideStore OTA."
+            echo "::notice::GitHub Pages is not enabled on this repository. Khuu.ipa and source.json will be published to the GitHub Release."
           fi
 
       - name: Generate AltSource v2 source.json & publish GitHub Release
-        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_TAG: ${{ needs.build-and-test.outputs.tag }}
+          META_VERSION: ${{ needs.build-and-test.outputs.version }}
+          META_BUILD_NUMBER: ${{ needs.build-and-test.outputs.build_number }}
+          PAGES_ENABLED: ${{ steps.check_pages.outputs.enabled }}
         run: |
+          set -euo pipefail
           mkdir -p pages
           cp Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
-          BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
-          ICON_URL="${BASE_URL}/icon.png"
-          curl -fsSL "${BASE_URL}/source.json" -o /tmp/existing-source.json 2>/dev/null || rm -f /tmp/existing-source.json
-          TAG="${{ steps.meta.outputs.tag }}"
-          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Khuu.ipa"
-          python3 scripts/ci/generate_source_json.py \
-            --ipa dist/Khuu.ipa \
-            --version "${{ steps.meta.outputs.version }}" \
-            --build-version "${{ steps.meta.outputs.build_number }}" \
-            --download-url "${DOWNLOAD_URL}" \
-            --icon-url "${ICON_URL}" \
-            --existing /tmp/existing-source.json \
-            --output pages/source.json \
-            --release-notes "Automated macos-26 build (${TAG})."
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/Khuu.ipa pages/source.json --clobber
+          EXISTING_SOURCE="${RUNNER_TEMP}/existing-source.json"
+          rm -f "${EXISTING_SOURCE}"
+
+          if [[ "${PAGES_ENABLED}" == "true" ]]; then
+            BASE_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+            ICON_URL="${BASE_URL}/icon.png"
+            curl -fsSL "${BASE_URL}/source.json" -o "${EXISTING_SOURCE}" 2>/dev/null || rm -f "${EXISTING_SOURCE}"
           else
-            gh release create "${TAG}" dist/Khuu.ipa pages/source.json \
-              --title "Khuu ${TAG}" \
+            ICON_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+          fi
+
+          # Fallback to latest GitHub Release source.json when Pages is disabled or not yet seeded
+          if [[ ! -s "${EXISTING_SOURCE}" ]]; then
+            gh release download --pattern "source.json" --dir "${RUNNER_TEMP}" --clobber 2>/dev/null || true
+            if [[ -s "${RUNNER_TEMP}/source.json" ]]; then
+              mv "${RUNNER_TEMP}/source.json" "${EXISTING_SOURCE}"
+            fi
+          fi
+
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${META_TAG}/Khuu.ipa"
+          GEN_ARGS=(
+            --ipa dist/Khuu.ipa
+            --version "${META_VERSION}"
+            --build-version "${META_BUILD_NUMBER}"
+            --download-url "${DOWNLOAD_URL}"
+            --icon-url "${ICON_URL}"
+            --output pages/source.json
+            --release-notes "Automated macos-26 build (${META_TAG})."
+          )
+          if [[ -s "${EXISTING_SOURCE}" ]]; then
+            GEN_ARGS+=(--existing "${EXISTING_SOURCE}")
+          fi
+
+          python3 scripts/ci/generate_source_json.py "${GEN_ARGS[@]}"
+
+          if gh release view "${META_TAG}" >/dev/null 2>&1; then
+            gh release upload "${META_TAG}" dist/Khuu.ipa pages/source.json --clobber
+          else
+            gh release create "${META_TAG}" dist/Khuu.ipa pages/source.json \
+              --title "Khuu ${META_TAG}" \
               --notes "Automated unsigned iOS 26.2+ build for SideStore sideloading."
           fi
 
   publish-pages:
     name: Stage SideStore source.json for GitHub Pages
-    needs: build-and-test
-    if: needs.build-and-test.outputs.should_publish == 'true' && needs.build-and-test.outputs.pages_enabled == 'true'
+    needs: [build-and-test, publish-release]
+    if: needs.build-and-test.outputs.should_publish == 'true' && needs.publish-release.outputs.pages_enabled == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -212,10 +346,12 @@ jobs:
       - name: Download release assets & stage Pages directory
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          META_TAG: ${{ needs.build-and-test.outputs.tag }}
         run: |
+          set -euo pipefail
           mkdir -p pages
           cp Khuu/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png pages/icon.png
-          gh release download "${{ needs.build-and-test.outputs.tag }}" --pattern "source.json" --dir pages --clobber
+          gh release download "${META_TAG}" --pattern "source.json" --dir pages --clobber
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
@@ -226,6 +362,9 @@ jobs:
     name: Deploy SideStore source.json to GitHub Pages
     needs: publish-pages
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

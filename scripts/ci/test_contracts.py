@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import plistlib
 import shutil
 import tempfile
 import unittest
@@ -13,6 +14,13 @@ from check_contracts import validate_repo
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _copy_minimal_repo(tmp: str) -> Path:
+    copy_root = Path(tmp) / "repo"
+    for rel in ("contracts", "Khuu", "KhuuWidgets"):
+        shutil.copytree(REPO_ROOT / rel, copy_root / rel)
+    return copy_root
+
+
 class CheckContractsTests(unittest.TestCase):
     def test_repo_contracts_pass(self) -> None:
         errors = validate_repo(REPO_ROOT)
@@ -20,22 +28,14 @@ class CheckContractsTests(unittest.TestCase):
 
     def test_detects_missing_fixture(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            copy_root = Path(tmp) / "repo"
-            for rel in ("contracts", "Khuu", "KhuuWidgets"):
-                src = REPO_ROOT / rel
-                dst = copy_root / rel
-                shutil.copytree(src, dst)
+            copy_root = _copy_minimal_repo(tmp)
             (copy_root / "contracts" / "fixtures" / "v1" / "http_tts.json").unlink()
             errors = validate_repo(copy_root)
             self.assertTrue(any("http_tts.json" in err for err in errors))
 
     def test_detects_non_empty_entitlements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            copy_root = Path(tmp) / "repo"
-            for rel in ("contracts", "Khuu", "KhuuWidgets"):
-                src = REPO_ROOT / rel
-                dst = copy_root / rel
-                shutil.copytree(src, dst)
+            copy_root = _copy_minimal_repo(tmp)
             ent_file = copy_root / "Khuu" / "App" / "Khuu.entitlements"
             ent_file.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -47,11 +47,7 @@ class CheckContractsTests(unittest.TestCase):
 
     def test_detects_non_empty_widget_entitlements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            copy_root = Path(tmp) / "repo"
-            for rel in ("contracts", "Khuu", "KhuuWidgets"):
-                src = REPO_ROOT / rel
-                dst = copy_root / rel
-                shutil.copytree(src, dst)
+            copy_root = _copy_minimal_repo(tmp)
             ent_file = copy_root / "KhuuWidgets" / "KhuuWidgets.entitlements"
             ent_file.write_text(
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -60,6 +56,52 @@ class CheckContractsTests(unittest.TestCase):
             )
             errors = validate_repo(copy_root)
             self.assertTrue(any("KhuuWidgets.entitlements" in err for err in errors))
+
+    def test_detects_missing_udp_bonjour_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            plist_path = copy_root / "Khuu" / "App" / "Info.plist"
+            info = plistlib.loads(plist_path.read_bytes())
+            info["NSBonjourServices"] = ["_khuu-walkie._tcp"]
+            plist_path.write_bytes(plistlib.dumps(info))
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("_khuu-walkie._udp" in err for err in errors))
+
+    def test_detects_missing_speech_recognition_privacy_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            plist_path = copy_root / "Khuu" / "App" / "Info.plist"
+            info = plistlib.loads(plist_path.read_bytes())
+            del info["NSSpeechRecognitionUsageDescription"]
+            plist_path.write_bytes(plistlib.dumps(info))
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("NSSpeechRecognitionUsageDescription" in err for err in errors))
+
+    def test_detects_missing_url_scheme_and_font_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            plist_path = copy_root / "Khuu" / "App" / "Info.plist"
+            info = plistlib.loads(plist_path.read_bytes())
+            info["CFBundleURLTypes"] = []
+            plist_path.write_bytes(plistlib.dumps(info))
+            (copy_root / "Khuu" / "Resources" / "Fonts" / "NotoSansThai-Bold.ttf").unlink()
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("khuu" in err and "scheme" in err for err in errors))
+            self.assertTrue(any("NotoSansThai-Bold.ttf" in err for err in errors))
+
+    def test_detects_missing_colorset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            (
+                copy_root
+                / "Khuu"
+                / "Resources"
+                / "Assets.xcassets"
+                / "LaunchBackground.colorset"
+                / "Contents.json"
+            ).unlink()
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("LaunchBackground.colorset" in err for err in errors))
 
 
 if __name__ == "__main__":

@@ -20,10 +20,20 @@ check_cmd() {
 
 echo ""
 echo "--- Toolchain ---"
-check_cmd usbmuxd || echo "       Install on Fedora: sudo dnf install usbmuxd libimobiledevice-utils"
-check_cmd pymobiledevice3 || echo "       Install: uv tool install pymobiledevice3 (or pipx install pymobiledevice3)"
-check_cmd gh || echo "       Install: sudo dnf install gh"
-check_cmd iloader || echo "       Optional GUI/CLI bootstrapper: https://github.com/nab138/iloader/releases"
+if ! check_cmd usbmuxd; then
+  echo "       Fedora:        sudo dnf install usbmuxd libimobiledevice-utils"
+  echo "       Debian/Ubuntu: sudo apt install usbmuxd libimobiledevice-utils"
+fi
+if ! check_cmd pymobiledevice3; then
+  echo "       Install:       uv tool install pymobiledevice3 (or pipx install pymobiledevice3)"
+fi
+if ! check_cmd gh; then
+  echo "       Fedora:        sudo dnf install gh"
+  echo "       Debian/Ubuntu: sudo apt install gh"
+fi
+if ! check_cmd iloader; then
+  echo "       Download:      https://github.com/nab138/iloader/releases"
+fi
 
 echo ""
 echo "--- usbmuxd service ---"
@@ -45,10 +55,16 @@ if command -v pymobiledevice3 >/dev/null 2>&1; then
   pymobiledevice3 usbmux list || true
   echo ""
   echo "--- Lockdown Version Check ---"
-  if LOCKDOWN_OUT="$(pymobiledevice3 lockdown info 2>/dev/null)"; then
+  LOCKDOWN_ERR="$(mktemp)"
+  trap 'rm -f "${LOCKDOWN_ERR}"' EXIT
+  if LOCKDOWN_OUT="$(pymobiledevice3 lockdown info 2>"${LOCKDOWN_ERR}")"; then
     echo "${LOCKDOWN_OUT}" | grep -E 'DeviceName|ProductType|ProductVersion|UniqueDeviceID' || true
   else
     echo "[INFO] No trusted/unlocked iPhone/iPad detected over USB right now."
+    if [[ -s "${LOCKDOWN_ERR}" ]]; then
+      echo "       lockdown stderr:"
+      sed 's/^/         /' "${LOCKDOWN_ERR}"
+    fi
     echo "       Plug in iPhone/iPad via USB, unlock it, and tap 'Trust This Computer'."
   fi
 else
