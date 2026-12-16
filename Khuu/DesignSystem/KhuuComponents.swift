@@ -13,9 +13,9 @@ public struct KhuuAlertBanner: View {
     public struct Action: Identifiable {
         public let id = UUID()
         public let title: String
-        public let handler: @MainActor () -> Void
+        public let handler: () -> Void
 
-        public init(_ title: String, handler: @escaping @MainActor () -> Void) {
+        public init(_ title: String, handler: @escaping () -> Void) {
             self.title = title
             self.handler = handler
         }
