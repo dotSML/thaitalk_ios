@@ -20,6 +20,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: "1.9.4"
+    CURRENT_PROJECT_VERSION: "1"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -43,8 +45,6 @@ targets:
       base:
         PRODUCT_NAME: Khuu
         PRODUCT_BUNDLE_IDENTIFIER: ee.personal.khuu
-        MARKETING_VERSION: "1.9.4"
-        CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Khuu/App/Info.plist
         CODE_SIGN_ENTITLEMENTS: Khuu/App/Khuu.entitlements
@@ -63,12 +63,12 @@ targets:
           - Info.plist
           - KhuuWidgets.entitlements
       - path: Khuu/Shared/KhuuLiveActivityAttributes.swift
+      - path: Khuu/Resources/Fonts
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: KhuuWidgets
         PRODUCT_BUNDLE_IDENTIFIER: ee.personal.khuu.widgets
-        MARKETING_VERSION: "1.9.4"
-        CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: KhuuWidgets/Info.plist
         CODE_SIGN_ENTITLEMENTS: KhuuWidgets/KhuuWidgets.entitlements
@@ -83,6 +83,9 @@ targets:
     deploymentTarget: "26.2"
     sources:
       - path: KhuuTests
+      - path: contracts/fixtures/v1
+        buildPhase: resources
+        type: folder
     dependencies:
       - target: Khuu
     settings:
@@ -91,9 +94,6 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Khuu.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Khuu"
         BUNDLE_LOADER: "$(TEST_HOST)"
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        CODE_SIGN_IDENTITY: ""
 
 schemes:
   Khuu:
@@ -105,7 +105,7 @@ schemes:
       config: Debug
     test:
       config: Debug
-      gatherCoverageData: false
+      gatherCoverageData: true
       targets:
         - KhuuTests
     profile:

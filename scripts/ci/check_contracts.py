@@ -24,7 +24,6 @@ REQUIRED_FIXTURES = (
 
 REQUIRED_HTTP_PATHS = (
     "/api/health",
-    "/api/ready",
     "/api/live-capabilities",
     "/api/translate",
     "/api/voice-turn",
@@ -33,9 +32,24 @@ REQUIRED_HTTP_PATHS = (
     "/api/walkie/rooms",
 )
 
-REQUIRED_WS_PATHS = (
-    "/ws/live-translate",
-    "/ws/walkie",
+REQUIRED_PRIVACY_KEYS = (
+    "NSMicrophoneUsageDescription",
+    "NSCameraUsageDescription",
+    "NSLocalNetworkUsageDescription",
+    "NSBluetoothAlwaysUsageDescription",
+    "NSSpeechRecognitionUsageDescription",
+)
+
+REQUIRED_BONJOUR_SERVICES = (
+    "_khuu-walkie._tcp",
+    "_khuu-walkie._udp",
+)
+
+REQUIRED_FONT_FILES = (
+    "NotoSansThai-Regular.ttf",
+    "NotoSansThai-Medium.ttf",
+    "NotoSansThai-SemiBold.ttf",
+    "NotoSansThai-Bold.ttf",
 )
 
 
@@ -66,6 +80,23 @@ def _validate_png_icon(icon_path: Path) -> list[str]:
     return errors
 
 
+def _validate_ui_app_fonts(plist_data: dict[str, Any], plist_label: str, fonts_dir: Path) -> list[str]:
+    errors: list[str] = []
+    ui_fonts = plist_data.get("UIAppFonts")
+    if not isinstance(ui_fonts, list):
+        return [f"{plist_label} missing UIAppFonts array"]
+    for font_name in REQUIRED_FONT_FILES:
+        if font_name not in ui_fonts:
+            errors.append(f"{plist_label} UIAppFonts missing {font_name}")
+    for entry in ui_fonts:
+        if not isinstance(entry, str) or not entry.strip():
+            errors.append(f"{plist_label} UIAppFonts contains invalid entry: {entry!r}")
+            continue
+        if not (fonts_dir / entry).is_file():
+            errors.append(f"{plist_label} references missing font file on disk: {fonts_dir / entry}")
+    return errors
+
+
 def validate_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
@@ -85,69 +116,67 @@ def validate_repo(repo_root: Path) -> list[str]:
     if errors:
         return errors
 
-    # 2. Load Swift protocol sources
+    # 2. Load Swift protocol sources individually for per-file validation
     try:
-        swift_sources = "\n".join(
-            _read_text(repo_root / rel)
-            for rel in (
-                "Khuu/Protocol/KhuuModels.swift",
-                "Khuu/Protocol/LiveWireFrames.swift",
-                "Khuu/Protocol/KhuuAPIClient.swift",
-                "Khuu/Protocol/LiveWebSocketClient.swift",
-                "Khuu/Protocol/WalkieWebSocketClient.swift",
-            )
-        )
+        models_src = _read_text(repo_root / "Khuu/Protocol/KhuuModels.swift")
+        frames_src = _read_text(repo_root / "Khuu/Protocol/LiveWireFrames.swift")
+        api_src = _read_text(repo_root / "Khuu/Protocol/KhuuAPIClient.swift")
+        live_ws_src = _read_text(repo_root / "Khuu/Protocol/LiveWebSocketClient.swift")
+        walkie_ws_src = _read_text(repo_root / "Khuu/Protocol/WalkieWebSocketClient.swift")
     except FileNotFoundError as exc:
         return [str(exc)]
 
-    # 3. Verify HTTP + WS routes exist in Swift client
+    # 3. Verify HTTP + WS routes exist in their dedicated Swift clients
     for endpoint in REQUIRED_HTTP_PATHS:
-        if endpoint != "/api/ready" and endpoint not in swift_sources:
-            errors.append(f"iOS Swift client missing HTTP route: {endpoint}")
+        if endpoint not in api_src:
+            errors.append(f"KhuuAPIClient.swift missing HTTP route: {endpoint}")
 
-    for ws_path in REQUIRED_WS_PATHS:
-        if ws_path not in swift_sources:
-            errors.append(f"iOS Swift client missing WS path: {ws_path}")
+    if "/ws/live-translate" not in live_ws_src:
+        errors.append("LiveWebSocketClient.swift missing WS path: /ws/live-translate")
+    if "/ws/walkie" not in walkie_ws_src:
+        errors.append("WalkieWebSocketClient.swift missing WS path: /ws/walkie")
 
-    # 4. Verify live client & server frame types exist in Swift codec
+    # 4. Verify live client & server frame types exist in LiveWireFrames.swift
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])
     for frame in client_frames:
         ftype = frame.get("type")
-        if isinstance(ftype, str) and f'"{ftype}"' not in swift_sources:
-            errors.append(f"Swift LiveWireFrames missing client frame type: {ftype}")
+        if isinstance(ftype, str) and f'"{ftype}"' not in frames_src:
+            errors.append(f"LiveWireFrames.swift missing client frame type: {ftype}")
 
     server_frames = loaded["ws_live_server_frames.json"].get("frames", [])
     for frame in server_frames:
         ftype = frame.get("type")
-        if isinstance(ftype, str) and f'"{ftype}"' not in swift_sources:
-            errors.append(f"Swift LiveWireFrames missing server frame type: {ftype}")
+        if isinstance(ftype, str) and f'"{ftype}"' not in frames_src:
+            errors.append(f"LiveWireFrames.swift missing server frame type: {ftype}")
 
     walkie_events = loaded["ws_walkie_frames.json"].get("events", [])
     for ev in walkie_events:
         etype = ev.get("type")
-        if isinstance(etype, str) and f'"{etype}"' not in swift_sources:
-            errors.append(f"Swift WalkieServerEvent missing event type: {etype}")
+        if isinstance(etype, str) and f'"{etype}"' not in frames_src:
+            errors.append(f"LiveWireFrames.swift missing WalkieServerEvent type: {etype}")
 
-    # 5. Verify live model & TTS IDs from capabilities fixture exist in Swift enums
+    # 5. Verify live model & TTS IDs from capabilities fixture exist in KhuuModels.swift
     caps = loaded["http_live_capabilities.json"]
     for model in caps.get("models", []):
         mid = model.get("id")
-        if isinstance(mid, str) and f'"{mid}"' not in swift_sources:
-            errors.append(f"Swift LiveModelId missing model id: {mid}")
+        if isinstance(mid, str) and f'"{mid}"' not in models_src:
+            errors.append(f"KhuuModels.swift missing LiveModelId: {mid}")
     for tts in caps.get("ttsBackends", []):
         tid = tts.get("id")
-        if isinstance(tid, str) and f'"{tid}"' not in swift_sources:
-            errors.append(f"Swift LiveTtsBackend missing backend id: {tid}")
+        if isinstance(tid, str) and f'"{tid}"' not in models_src:
+            errors.append(f"KhuuModels.swift missing LiveTtsBackend: {tid}")
 
-    # 6. Verify Walkie DTO keys exist in Swift KhuuModels.swift
+    # 6. Verify Walkie DTO keys exist in KhuuModels.swift
     walkie_fixture = loaded["http_walkie_room.json"]
     for section in ("room", "member", "message"):
         obj = walkie_fixture.get(section, {})
         for key in obj.keys():
-            if key not in swift_sources:
-                errors.append(f"Swift KhuuModels missing Walkie {section} key: {key}")
+            if key not in models_src:
+                errors.append(f"KhuuModels.swift missing Walkie {section} key: {key}")
 
     # 7. Verify iOS packaging invariants for Free Apple ID / SideStore
+    fonts_dir = repo_root / "Khuu" / "Resources" / "Fonts"
+
     entitlements_path = repo_root / "Khuu" / "App" / "Khuu.entitlements"
     if not entitlements_path.is_file():
         errors.append(f"Missing entitlements file: {entitlements_path}")
@@ -161,14 +190,29 @@ def validate_repo(repo_root: Path) -> list[str]:
         errors.append(f"Missing Info.plist: {info_plist_path}")
     else:
         info = plistlib.loads(info_plist_path.read_bytes())
-        for key in (
-            "NSMicrophoneUsageDescription",
-            "NSCameraUsageDescription",
-            "NSLocalNetworkUsageDescription",
-            "NSBluetoothAlwaysUsageDescription",
-        ):
+        for key in REQUIRED_PRIVACY_KEYS:
             if not isinstance(info.get(key), str) or not info[key].strip():
                 errors.append(f"Info.plist missing privacy key: {key}")
+
+        bonjour = info.get("NSBonjourServices", [])
+        if not isinstance(bonjour, list):
+            errors.append("Info.plist NSBonjourServices must be an array")
+        else:
+            for svc in REQUIRED_BONJOUR_SERVICES:
+                if svc not in bonjour:
+                    errors.append(f"Info.plist NSBonjourServices missing required service: {svc}")
+
+        url_types = info.get("CFBundleURLTypes", [])
+        schemes: set[str] = set()
+        if isinstance(url_types, list):
+            for entry in url_types:
+                if isinstance(entry, dict) and isinstance(entry.get("CFBundleURLSchemes"), list):
+                    schemes.update(s for s in entry["CFBundleURLSchemes"] if isinstance(s, str))
+        if "khuu" not in schemes:
+            errors.append("Info.plist CFBundleURLTypes must register URL scheme 'khuu'")
+
+        errors.extend(_validate_ui_app_fonts(info, "Khuu/App/Info.plist", fonts_dir))
+
         bg_modes = info.get("UIBackgroundModes", [])
         if "audio" not in bg_modes:
             errors.append("Info.plist UIBackgroundModes must include 'audio'")
@@ -195,15 +239,21 @@ def validate_repo(repo_root: Path) -> list[str]:
             errors.append("KhuuWidgets/Info.plist NSExtensionPointIdentifier must be com.apple.widgetkit-extension")
         if w_info.get("NSSupportsLiveActivities") is not True:
             errors.append("KhuuWidgets/Info.plist must set NSSupportsLiveActivities=true")
+        errors.extend(_validate_ui_app_fonts(w_info, "KhuuWidgets/Info.plist", fonts_dir))
 
-    icon_path = (
-        repo_root
-        / "Khuu"
-        / "Resources"
-        / "Assets.xcassets"
-        / "AppIcon.appiconset"
-        / "AppIcon-1024.png"
-    )
+    # 8. Verify required asset catalog entries
+    assets_root = repo_root / "Khuu" / "Resources" / "Assets.xcassets"
+    for colorset in ("LaunchBackground.colorset", "AccentColor.colorset"):
+        contents_path = assets_root / colorset / "Contents.json"
+        if not contents_path.is_file():
+            errors.append(f"Missing required colorset Contents.json: {contents_path}")
+        else:
+            try:
+                json.loads(contents_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Invalid JSON in {contents_path}: {exc}")
+
+    icon_path = assets_root / "AppIcon.appiconset" / "AppIcon-1024.png"
     errors.extend(_validate_png_icon(icon_path))
 
     return errors

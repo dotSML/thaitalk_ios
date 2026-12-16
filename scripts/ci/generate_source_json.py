@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import plistlib
+import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +27,8 @@ DEFAULT_PRIVACY: dict[str, str] = {
         "Khuu captures live speech in English, Estonian, and Thai for real-time translation."
     ),
     "NSLocalNetworkUsageDescription": (
-        "Khuu connects to your self-hosted translation server over local and private networks."
+        "Khuu connects to your self-hosted translation server over local and private networks "
+        "and discovers nearby Walkie rooms."
     ),
     "NSCameraUsageDescription": (
         "Khuu uses the camera to scan 2-Phone Walkie-Talkie room QR codes when pairing devices."
@@ -32,11 +36,47 @@ DEFAULT_PRIVACY: dict[str, str] = {
     "NSBluetoothAlwaysUsageDescription": (
         "Khuu uses Bluetooth headsets and earbuds for low-latency live translation and whispered dual-route audio."
     ),
+    "NSSpeechRecognitionUsageDescription": (
+        "Khuu uses on-device speech recognition for offline English and Thai fallback translation."
+    ),
 }
 
 
+def load_privacy_descriptions(info_plist_path: Path | None = None) -> dict[str, str]:
+    """Read NS*UsageDescription keys directly from Khuu/App/Info.plist, falling back to DEFAULT_PRIVACY."""
+    candidate = info_plist_path or (Path(__file__).resolve().parents[2] / "Khuu" / "App" / "Info.plist")
+    if candidate.is_file():
+        try:
+            plist = plistlib.loads(candidate.read_bytes())
+            if isinstance(plist, dict):
+                extracted = {
+                    k: v.strip()
+                    for k, v in plist.items()
+                    if isinstance(k, str)
+                    and k.startswith("NS")
+                    and k.endswith("UsageDescription")
+                    and isinstance(v, str)
+                    and v.strip()
+                }
+                if extracted:
+                    return dict(sorted(extracted.items()))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] Could not read privacy descriptions from {candidate}: {exc}", file=sys.stderr)
+    return dict(sorted(DEFAULT_PRIVACY.items()))
+
+
+def _validate_https_url(url: str, label: str) -> None:
+    if not isinstance(url, str) or not url.startswith("https://") or len(url) <= len("https://"):
+        raise ValueError(f"{label} must be a valid https:// URL, got: {url!r}")
+
+
 def compute_sha256_and_size(ipa_path: Path) -> tuple[str, int]:
-    """Compute hex SHA-256 digest and exact byte size of an IPA archive."""
+    """Compute hex SHA-256 digest and exact byte size of a verified IPA ZIP archive."""
+    if not ipa_path.is_file():
+        raise FileNotFoundError(f"IPA file not found: {ipa_path}")
+    if not zipfile.is_zipfile(ipa_path):
+        raise ValueError(f"IPA file is not a valid ZIP archive: {ipa_path}")
+
     hasher = hashlib.sha256()
     total_bytes = 0
     with ipa_path.open("rb") as fh:
@@ -58,8 +98,14 @@ def build_source_document(
     icon_url: str = DEFAULT_ICON_URL,
     existing: dict[str, Any] | None = None,
     release_date_iso: str | None = None,
+    info_plist_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build or update an AltSource v2 JSON document with the newest IPA at versions[0]."""
+    _validate_https_url(download_url, "download_url")
+    _validate_https_url(icon_url, "icon_url")
+    if existing is not None and not isinstance(existing, dict):
+        raise ValueError("existing source document must be a JSON object (dict)")
+
     sha256_hex, size_bytes = compute_sha256_and_size(ipa_path)
     timestamp = release_date_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -75,23 +121,28 @@ def build_source_document(
     }
 
     prior_versions: list[dict[str, Any]] = []
-    if existing and isinstance(existing.get("apps"), list):
-        for app in existing["apps"]:
-            if isinstance(app, dict) and app.get("bundleIdentifier") == BUNDLE_ID:
-                existing_versions = app.get("versions", [])
-                if isinstance(existing_versions, list):
-                    prior_versions = [
-                        v
-                        for v in existing_versions
-                        if isinstance(v, dict)
-                        and not (
-                            v.get("version") == version
-                            and str(v.get("buildVersion", "")) == str(build_version)
-                        )
-                    ]
-                break
+    preserved_news: list[Any] = []
+    if existing:
+        if isinstance(existing.get("news"), list):
+            preserved_news = list(existing["news"])
+        if isinstance(existing.get("apps"), list):
+            for app in existing["apps"]:
+                if isinstance(app, dict) and app.get("bundleIdentifier") == BUNDLE_ID:
+                    existing_versions = app.get("versions", [])
+                    if isinstance(existing_versions, list):
+                        prior_versions = [
+                            v
+                            for v in existing_versions
+                            if isinstance(v, dict)
+                            and not (
+                                v.get("version") == version
+                                and str(v.get("buildVersion", "")) == str(build_version)
+                            )
+                        ]
+                    break
 
     merged_versions = [new_version_entry, *prior_versions][:MAX_VERSIONS]
+    privacy = load_privacy_descriptions(info_plist_path)
 
     app_entry: dict[str, Any] = {
         "name": "Khuu",
@@ -108,7 +159,7 @@ def build_source_document(
         "versions": merged_versions,
         "appPermissions": {
             "entitlements": [],
-            "privacy": DEFAULT_PRIVACY,
+            "privacy": privacy,
         },
     }
 
@@ -120,11 +171,11 @@ def build_source_document(
         "iconURL": icon_url,
         "tintColor": "#0D9488",
         "apps": [app_entry],
-        "news": [],
+        "news": preserved_news,
     }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate SideStore AltSource v2 source.json for Khuu")
     parser.add_argument("--ipa", required=True, type=Path, help="Path to unsigned Khuu.ipa")
     parser.add_argument("--version", required=True, help="CFBundleShortVersionString (e.g. 1.9.4)")
@@ -132,37 +183,55 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--download-url", required=True, help="Direct HTTPS URL to Khuu.ipa")
     parser.add_argument("--output", required=True, type=Path, help="Output path for source.json")
     parser.add_argument("--existing", type=Path, default=None, help="Optional existing source.json to merge")
+    parser.add_argument("--info-plist", type=Path, default=None, help="Optional Info.plist path for privacy keys")
     parser.add_argument("--min-os-version", default=DEFAULT_MIN_OS_VERSION, help="Minimum iOS version (default 26.2)")
     parser.add_argument("--release-notes", default="Automated unsigned iOS 26.2+ build for SideStore.")
     parser.add_argument("--developer-name", default="ThaiTalk Khuu Personal Build")
     parser.add_argument("--icon-url", default=DEFAULT_ICON_URL, help="Direct HTTPS URL to 1024x1024 PNG app icon")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     if not args.ipa.is_file():
-        raise FileNotFoundError(f"IPA file not found: {args.ipa}")
+        print(f"ERROR: IPA file not found: {args.ipa}", file=sys.stderr)
+        return 1
 
     existing_doc: dict[str, Any] | None = None
+    explicit_existing = args.existing is not None
     existing_path = args.existing or (args.output if args.output.is_file() else None)
     if existing_path and existing_path.is_file():
         try:
-            existing_doc = json.loads(existing_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            existing_doc = None
+            parsed = json.loads(existing_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: Corrupt JSON in existing source file {existing_path}: {exc}", file=sys.stderr)
+            if explicit_existing:
+                return 1
+            parsed = None
+        if parsed is not None:
+            if not isinstance(parsed, dict):
+                print(f"ERROR: Existing source file {existing_path} must contain a JSON object.", file=sys.stderr)
+                if explicit_existing:
+                    return 1
+            else:
+                existing_doc = parsed
 
-    doc = build_source_document(
-        ipa_path=args.ipa,
-        version=args.version,
-        build_version=args.build_version,
-        download_url=args.download_url,
-        min_os_version=args.min_os_version,
-        release_notes=args.release_notes,
-        developer_name=args.developer_name,
-        icon_url=args.icon_url,
-        existing=existing_doc,
-    )
+    try:
+        doc = build_source_document(
+            ipa_path=args.ipa,
+            version=args.version,
+            build_version=args.build_version,
+            download_url=args.download_url,
+            min_os_version=args.min_os_version,
+            release_notes=args.release_notes,
+            developer_name=args.developer_name,
+            icon_url=args.icon_url,
+            existing=existing_doc,
+            info_plist_path=args.info_plist,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
