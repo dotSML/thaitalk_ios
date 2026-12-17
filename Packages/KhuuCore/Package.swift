@@ -3,6 +3,10 @@ import PackageDescription
 
 let package = Package(
     name: "KhuuCore",
+    platforms: [
+        .iOS("18.0"),
+        .macOS("14.0"),
+    ],
     products: [
         .library(name: "KhuuCore", targets: ["KhuuCore"]),
     ],
