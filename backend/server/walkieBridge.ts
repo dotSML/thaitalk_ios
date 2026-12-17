@@ -540,6 +540,10 @@ export function createWalkieHub(store: WalkieStore): WalkieHub {
   wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
     let authed: ConnectedWalkieSocket | null = null;
     let missedPongs = 0;
+    const reqUrl = safeParseUrl(req);
+    const expectedRoomCode = normalizeRoomCode(
+      String(reqUrl.searchParams.get('room') ?? '')
+    );
 
     const completeAuth = (ctx: WalkieMemberAuthContext): boolean => {
       if (authed) return true;
@@ -586,8 +590,15 @@ export function createWalkieHub(store: WalkieStore): WalkieHub {
     const headerToken = extractWalkieMemberToken(req);
     if (headerToken) {
       const verified = store.verifyMemberToken(headerToken);
-      if (verified) {
+      if (verified && verified.roomCode === expectedRoomCode) {
         completeAuth(verified);
+      } else if (verified) {
+        safeWsSend(
+          ws,
+          JSON.stringify({ type: 'error', error: 'Room code does not match member token.' })
+        );
+        ws.close(1008, 'Room mismatch');
+        return;
       }
     }
 
@@ -641,7 +652,7 @@ export function createWalkieHub(store: WalkieStore): WalkieHub {
         const token =
           typeof msg.memberToken === 'string' ? msg.memberToken.trim() : '';
         const verified = store.verifyMemberToken(token);
-        if (!verified) {
+        if (!verified || verified.roomCode !== expectedRoomCode) {
           safeWsSend(
             ws,
             JSON.stringify({ type: 'error', error: 'Invalid Walkie member token.' })
@@ -705,6 +716,18 @@ export function createWalkieHub(store: WalkieStore): WalkieHub {
     const url = safeParseUrl(request);
     if (url.pathname !== '/ws/walkie') {
       return false;
+    }
+    const roomParam = normalizeRoomCode(
+      String(url.searchParams.get('room') ?? '')
+    );
+    if (!isValidRoomCode(roomParam)) {
+      try {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      } catch {
+        // Ignore socket destroy race
+      }
+      return true;
     }
     if (socket.destroyed) return true;
 

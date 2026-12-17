@@ -507,6 +507,11 @@ const LIVE_MODEL_QUERY_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['neon', 'gemini-4-neon'],
   ['haiku', 'claude-haiku-5-5'],
   ['claude', 'claude-haiku-5-5'],
+  ['luna', 'gpt-6-luna-fast'],
+  ['luna-fast', 'gpt-6-luna-fast'],
+  ['gpt-6-luna', 'gpt-6-luna-fast'],
+  ['gpt-6-luna-fast', 'gpt-6-luna-fast'],
+  ['openrouter', 'gpt-6-luna-fast'],
 ]);
 
 function parseLiveModelQueryOverride(

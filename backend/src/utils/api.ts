@@ -42,7 +42,7 @@ export interface LiveCapabilitiesTtsBackend {
 
 export interface LiveCapabilitiesProModel {
   id: LiveModelId;
-  provider: 'gemini' | 'anthropic';
+  provider: 'gemini' | 'anthropic' | 'openrouter';
   available: boolean;
 }
 
@@ -51,6 +51,7 @@ export interface LiveCapabilities {
     soniox: boolean;
     gemini: boolean;
     anthropic: boolean;
+    openrouter: boolean;
     apple: boolean;
   };
   defaultModel: LiveModelId;
@@ -325,12 +326,17 @@ function isLiveModelProvider(value: unknown): value is LiveModelProvider {
     value === 'soniox' ||
     value === 'gemini' ||
     value === 'anthropic' ||
+    value === 'openrouter' ||
     value === 'apple'
   );
 }
 
-function isLiveLlmProvider(value: unknown): value is 'gemini' | 'anthropic' {
-  return value === 'gemini' || value === 'anthropic';
+function isLiveLlmProvider(
+  value: unknown
+): value is 'gemini' | 'anthropic' | 'openrouter' {
+  return (
+    value === 'gemini' || value === 'anthropic' || value === 'openrouter'
+  );
 }
 
 function isLiveTtsProvider(value: unknown): value is 'gemini' | 'soniox' {
@@ -381,12 +387,13 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
   if (!isPlainRecord(raw)) return null;
   if (!isPlainRecord(raw.providers)) return null;
 
-  const { soniox, gemini, anthropic } = raw.providers;
+  const { soniox, gemini, anthropic, openrouter } = raw.providers;
   const apple = raw.providers.apple;
   if (
     typeof soniox !== 'boolean' ||
     typeof gemini !== 'boolean' ||
     typeof anthropic !== 'boolean' ||
+    (openrouter !== undefined && typeof openrouter !== 'boolean') ||
     (apple !== undefined && typeof apple !== 'boolean')
   ) {
     return null;
@@ -395,6 +402,7 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
     soniox,
     gemini,
     anthropic,
+    openrouter: typeof openrouter === 'boolean' ? openrouter : false,
     apple: typeof apple === 'boolean' ? apple : false,
   };
 

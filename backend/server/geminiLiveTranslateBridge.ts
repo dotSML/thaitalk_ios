@@ -1,5 +1,5 @@
 import { GoogleGenAI, Modality, type LiveConnectConfig } from '@google/genai';
-import type { LanguageCode } from '../src/types/translator.ts';
+import type { LanguageCode, ToneRegister } from '../src/types/translator.ts';
 import {
   DEFAULT_GEMINI_LIVE_TRANSLATE_MODEL,
   GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC,
@@ -51,7 +51,7 @@ export interface GeminiLiveTranslateBridgeOptions
 }
 
 interface TranslateSlot {
-  targetLang: 'en' | 'th';
+  targetLang: LanguageCode;
   sourceLang: LanguageCode;
   session: GeminiLiveTranslateSessionLike | null;
   openPending: boolean;
@@ -184,6 +184,7 @@ export async function connectGeminiLiveTranslateBridge(
   let closed = false;
   let lastAudioAt = Date.now();
   let nextTurnId = 1;
+  let outputAudioMuted = Boolean(params.textOnly);
   const openSession =
     options.openLiveTranslateSession ?? defaultOpenLiveTranslateSession;
   const apiKey =
@@ -197,16 +198,20 @@ export async function connectGeminiLiveTranslateBridge(
           process.env.KHUU_GEMINI_LIVE_TRANSLATE_MODEL
         );
 
-  const resolveTargets = (): Array<{ target: 'en' | 'th'; source: LanguageCode }> => {
-    if (params.direction === 'en-to-th' || params.direction === 'et-to-th') {
-      return [{ target: 'th', source: params.partnerLang }];
+  const resolveTargets = (): Array<{ target: LanguageCode; source: LanguageCode }> => {
+    const nonThai: LanguageCode = params.partnerLang === 'et' ? 'et' : 'en';
+    if (params.direction === 'en-to-th') {
+      return [{ target: 'th', source: 'en' }];
+    }
+    if (params.direction === 'et-to-th') {
+      return [{ target: 'th', source: 'et' }];
     }
     if (params.direction === 'th-to-en' || params.direction === 'th-to-et') {
-      return [{ target: 'en', source: 'th' }];
+      return [{ target: nonThai, source: 'th' }];
     }
     return [
-      { target: 'th', source: params.partnerLang },
-      { target: 'en', source: 'th' },
+      { target: 'th', source: nonThai },
+      { target: nonThai, source: 'th' },
     ];
   };
 
@@ -358,7 +363,7 @@ export async function connectGeminiLiveTranslateBridge(
       }
     }
 
-    if (!slot.guardrailRejected) {
+    if (!slot.guardrailRejected && !outputAudioMuted) {
       const parts = content.modelTurn?.parts ?? [];
       for (const part of parts) {
         const data = part?.inlineData?.data;
@@ -603,9 +608,18 @@ export async function connectGeminiLiveTranslateBridge(
         }
       }
     },
-    onToneUpdate: () => {},
+    onToneUpdate: (nextTone: ToneRegister) => {
+      if (closed || isAborted() || params.tone === nextTone) return;
+      params.tone = nextTone;
+      for (const slot of slots) {
+        void rebindSlot(slot, 'rotate');
+      }
+    },
     onGenderUpdate: () => {},
-    onVoiceOutputUpdate: () => {},
+    onVoiceOutputUpdate: (muted: boolean) => {
+      if (closed || isAborted()) return;
+      outputAudioMuted = muted;
+    },
     onContextSeed: () => {},
     onCancelPlayback: (turnId?: number) => {
       if (closed || isAborted()) return;
@@ -649,7 +663,9 @@ export async function connectGeminiLiveTranslateBridge(
     updatePartnerProfile: (profile) => {
       if (closed || isAborted()) return;
       // Setup-only systemInstruction: rotate sessions cleanly to apply changes.
-      if (JSON.stringify(profile) === JSON.stringify(params.partnerProfile)) return;
+      const nextProfile = profile ?? undefined;
+      if (JSON.stringify(nextProfile) === JSON.stringify(params.partnerProfile)) return;
+      params.partnerProfile = nextProfile;
       for (const slot of slots) {
         void rebindSlot(slot, 'rotate');
       }

@@ -19,6 +19,7 @@ import type {
   LanguageCode,
   LiveLlmProvider,
   LiveThinkingLevel,
+  OpenRouterServiceTier,
   PartnerLanguage,
   SpeakerGender,
   SpeakerMemory,
@@ -40,6 +41,7 @@ import {
 } from '../src/utils/requestResilience.ts';
 import { openAnthropicTextStream } from './anthropicClient.ts';
 import { getGeminiBetaClient, getGeminiClient } from './geminiClient.ts';
+import { openOpenRouterTextStream } from './openrouterClient.ts';
 
 export class TranslationGuardrailError extends Error {
   readonly reason: TranslationGuardrailReason;
@@ -440,6 +442,7 @@ export interface StreamLiveTextTranslationParams {
   primaryThinkingLevel?: ThinkingLevel | LiveThinkingLevel;
   fallbackThinkingLevel?: ThinkingLevel | LiveThinkingLevel;
   anthropicThinkingMode?: AnthropicThinkingMode;
+  openrouterServiceTier?: OpenRouterServiceTier;
   temperature?: number;
   shedLoad?: boolean;
   maxOutputTokens?: number;
@@ -462,6 +465,8 @@ export interface StreamLiveTextTranslationParams {
   };
   /** Optional Anthropic stream opener override for deterministic unit testing. */
   anthropicStreamOpener?: typeof openAnthropicTextStream;
+  /** Optional OpenRouter stream opener override for deterministic unit testing. */
+  openrouterStreamOpener?: typeof openOpenRouterTextStream;
 }
 
 export interface StreamLiveTextTranslationResult {
@@ -496,6 +501,8 @@ export async function streamLiveTextTranslation(
   };
   const anthropicOpener =
     params.anthropicStreamOpener ?? openAnthropicTextStream;
+  const openrouterOpener =
+    params.openrouterStreamOpener ?? openOpenRouterTextStream;
 
   let primaryProvider: LiveLlmProvider = params.primaryProvider ?? 'gemini';
   let primaryModel = params.primaryModel ?? 'gemini-4-hydrogen';
@@ -521,7 +528,11 @@ export async function streamLiveTextTranslation(
   if (params.shedLoad) {
     if (isLiveLlmModelId(primaryModel)) {
       const shed = resolveLoadShedLiveConfig(getLiveModelSpec(primaryModel));
-      if (shed.provider === 'gemini' || shed.provider === 'anthropic') {
+      if (
+        shed.provider === 'gemini' ||
+        shed.provider === 'anthropic' ||
+        shed.provider === 'openrouter'
+      ) {
         primaryProvider = shed.provider;
       }
       primaryModel = shed.modelId;
@@ -545,7 +556,8 @@ export async function streamLiveTextTranslation(
         const steppedSpec = getLiveModelSpec(primaryModel);
         fallbackProvider =
           steppedSpec.fallbackProvider === 'gemini' ||
-          steppedSpec.fallbackProvider === 'anthropic'
+          steppedSpec.fallbackProvider === 'anthropic' ||
+          steppedSpec.fallbackProvider === 'openrouter'
             ? steppedSpec.fallbackProvider
             : null;
         fallbackModel = steppedSpec.fallbackModelId;
@@ -658,6 +670,18 @@ export async function streamLiveTextTranslation(
                   userPrompt: effectiveTurnPrompt,
                   maxTokens: params.maxOutputTokens,
                   thinkingMode: effectiveAnthropicThinkingMode,
+                  signal: streamController.signal,
+                })
+              : attempt.provider === 'openrouter'
+              ? openrouterOpener({
+                  model: attempt.model,
+                  systemInstruction: cacheStableSystemInstruction,
+                  userPrompt: effectiveTurnPrompt,
+                  maxTokens: params.maxOutputTokens,
+                  serviceTier: params.openrouterServiceTier,
+                  ...(geminiTemperature !== undefined
+                    ? { temperature: geminiTemperature }
+                    : {}),
                   signal: streamController.signal,
                 })
               : ensureGeminiClient()
@@ -819,7 +843,8 @@ export async function streamLiveTextTranslation(
         };
       } catch (fallbackErr) {
         if (
-          primaryProvider === 'anthropic' &&
+          (primaryProvider === 'anthropic' ||
+            primaryProvider === 'openrouter') &&
           fallbackProvider === 'gemini' &&
           fallbackErr instanceof Error &&
           !/gemini/i.test(fallbackErr.message)

@@ -90,4 +90,38 @@ final class TranslationGuardrailTests: XCTestCase {
         XCTAssertEqual(TranslationGuardrail.constrainedLanguage(of: "สวัสดีครับ"), .th)
         XCTAssertEqual(TranslationGuardrail.constrainedLanguage(of: "Hello there"), .en)
     }
+
+    func testWordBoundedMetaPatternsAllowNaturalThailandCarriesCulturalAndPoliteQuestions() {
+        let legitimate: [(String, String, LanguageCode)] = [
+            ("ฉันอาศัยอยู่ในประเทศไทย", "I live in Thailand.", .en),
+            ("เขาถือกระเป๋าใบใหญ่", "He carries a big bag.", .en),
+            ("เจอกันที่ศูนย์วัฒนธรรมแห่งประเทศไทย", "Meet at the Thailand Cultural Centre.", .en),
+            ("สถานีอยู่ที่ไหน", "สถานีอยู่ที่ไหนครับ", .th),
+            ("คุณกินข้าวหรือยัง", "คุณกินข้าวหรือยังคะ", .th),
+            ("What is the nuance of kreng jai?", "ความหมายแฝงของเกรงใจคืออะไรครับ", .th),
+        ]
+        for (source, output, target) in legitimate {
+            let result = TranslationGuardrail.evaluate(sourceText: source, outputText: output, targetLang: target)
+            XCTAssertTrue(result.ok, "Expected pass for \(output): \(result)")
+        }
+    }
+
+    func testEstonianTargetRejectsThaiScriptLeakAndLongThaiPassesCompressionCeiling() {
+        let leak = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Tere สวัสดี",
+            targetLang: .et
+        )
+        XCTAssertFalse(leak.ok)
+        XCTAssertEqual(leak.reason, .scriptPurity)
+
+        let longSource = "Today I woke up very early because I had to take a friend to the airport. After that I stopped to buy coffee at my usual shop before work. At noon I will have lunch with my colleagues at the Thai restaurant across the street. Then in the evening we have plans to see a movie together at the mall near home."
+        let naturalThai = "วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้า หลังจากนั้นฉันแวะซื้อกาแฟที่ร้านประจำก่อนไปทำงาน ตอนเที่ยงฉันจะไปกินข้าวกับเพื่อนร่วมงานที่ร้านอาหารไทยใกล้ๆบึก แล้วตอนเย็นเรามีนัดไปดูหนังด้วยกันที่ห้างใกล้บ้าน แต่ถ้าฝนตกหนักเราก็คงต้องเปลี่ยนแผนไปกินข้าวที่บ้านแทน"
+        let pass = TranslationGuardrail.evaluate(
+            sourceText: longSource,
+            outputText: naturalThai,
+            targetLang: .th
+        )
+        XCTAssertTrue(pass.ok, "Natural 4-sentence Thai must pass calibrated zlib ceiling: \(pass)")
+    }
 }

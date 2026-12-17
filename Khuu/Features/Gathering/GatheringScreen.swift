@@ -54,10 +54,19 @@ public struct GatheringScreen: View {
         VStack(spacing: 0) {
             topHeader
 
+            if vm.isStreamStalled || vm.liveState == .reconnecting {
+                Text(PaneCopy.make(pane: uiLang, partner: vm.settings.partnerLanguage).reconnecting)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Tw.amber600.opacity(0.92), in: Capsule())
+                    .padding(.top, 8)
+            }
+
             if vm.devSettings.enabled && vm.devSettings.showHud {
                 LiveDiagnosticsHudView(
-                    diagnostics: vm.diagnostics,
-                    audioRoute: vm.audioRoute,
+                    vm: vm,
                     onOpenDevSettings: onOpenDevSettings
                 )
                 .frame(maxWidth: 720)
@@ -223,7 +232,7 @@ public struct GatheringScreen: View {
         NavigationStack {
             Form {
                 Section(copy.gathering.renameSpeaker) {
-                    TextField(speaker.label, text: $draftSpeakerName)
+                    TextField(copy.gathering.renamePlaceholder, text: $draftSpeakerName)
                         .focused($isSpeakerNameFocused)
                         .onAppear { isSpeakerNameFocused = true }
                         .onChange(of: draftSpeakerName) { _, newValue in

@@ -157,10 +157,20 @@ public final class AdaptiveEchoShield: Sendable {
 
     public func evaluate(_ input: EchoShieldInput) -> EchoShieldDecision {
         lock.withLock { state in
-            let safeFrameDurationMs = (input.frameDurationMs.isFinite && input.frameDurationMs > 0) ? input.frameDurationMs : 20.0
+            let nowMs = input.nowMs.isFinite ? input.nowMs : 0
+            let frameRms = input.frameRms.isFinite ? input.frameRms : 0
+            let noiseFloor = (input.noiseFloor.isFinite && input.noiseFloor >= 0) ? input.noiseFloor : 0.005
+            let forcedHoldUntilMs = input.forcedHoldUntilMs.isFinite ? input.forcedHoldUntilMs : 0
+            let modelRespondingAtMs = input.modelRespondingAtMs.isFinite ? input.modelRespondingAtMs : 0
             let playbackEndedAt = input.fullDuplex
-                ? input.externalPlaybackEndedAtMs
-                : max(input.playbackEndedAtMs, input.externalPlaybackEndedAtMs)
+                ? (input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0)
+                : max(
+                    input.playbackEndedAtMs.isFinite ? input.playbackEndedAtMs : 0,
+                    input.externalPlaybackEndedAtMs.isFinite ? input.externalPlaybackEndedAtMs : 0
+                )
+            let safeFrameDurationMs = (input.frameDurationMs.isFinite && input.frameDurationMs > 0) ? input.frameDurationMs : 20.0
+            let decayMinMs = state.decayMinMs.isFinite ? max(0, state.decayMinMs) : Self.decayMinDefaultMs
+            let decayMaxMs = state.decayMaxMs.isFinite ? max(decayMinMs, state.decayMaxMs) : Self.decayMaxDefaultMs
             if playbackEndedAt.isFinite && playbackEndedAt > 0 {
                 state.lastPlaybackEndedAtMs = playbackEndedAt
             }
@@ -175,7 +185,7 @@ public final class AdaptiveEchoShield: Sendable {
                 !input.fullDuplex &&
                 !input.voiceOutputMuted &&
                 input.modelResponding &&
-                (input.nowMs - input.modelRespondingAtMs) < 4000.0
+                (nowMs - modelRespondingAtMs) < 4000.0
 
             let hasActivePlayback =
                 modelRespondingStillActive ||
@@ -188,23 +198,23 @@ public final class AdaptiveEchoShield: Sendable {
                 return EchoShieldDecision(shielded: true, reason: .activePlayback, justReopened: false)
             }
 
-            if input.nowMs < input.forcedHoldUntilMs {
+            if nowMs < forcedHoldUntilMs {
                 state.quietMsAfterPlayback = 0
                 state.wasShielded = true
                 return EchoShieldDecision(shielded: true, reason: .decayTail, justReopened: false)
             }
 
             if playbackEndedAt > 0 && playbackEndedAt != state.clearedPlaybackEndedAtMs {
-                let elapsed = input.nowMs - playbackEndedAt
-                if elapsed < state.decayMinMs {
+                let elapsed = nowMs - playbackEndedAt
+                if elapsed < decayMinMs {
                     state.quietMsAfterPlayback = 0
                     state.wasShielded = true
                     return EchoShieldDecision(shielded: true, reason: .decayTail, justReopened: false)
                 }
 
-                if elapsed < state.decayMaxMs {
-                    let settledThreshold = max(input.noiseFloor * 1.65, 0.01)
-                    if input.frameRms <= settledThreshold {
+                if elapsed < decayMaxMs {
+                    let settledThreshold = max(noiseFloor * 1.65, 0.01)
+                    if frameRms <= settledThreshold {
                         state.quietMsAfterPlayback += safeFrameDurationMs
                     } else {
                         state.quietMsAfterPlayback = 0

@@ -133,7 +133,9 @@ public struct DevSettingsSheet: View {
                 if hasMatchingGateRows {
                     DisclosureGroup("Speech Gate", isExpanded: $expandGate) {
                         stepperRow("Idle RMS Min", unit: "", decimals: 4, value: $draftClient.speechGateIdleRmsMin,
-                                   defaultVal: defaultClient.speechGateIdleRmsMin, range: 0.0002...0.01, step: 0.0003)
+                                   defaultVal: defaultClient.speechGateIdleRmsMin,
+                                   range: DevSettingCatalog.speechGateIdleRmsRange,
+                                   step: DevSettingCatalog.speechGateIdleRmsStep)
                         stepperRow("Idle Floor Mult", unit: "×", decimals: 2, value: $draftClient.speechGateIdleFloorMult,
                                    defaultVal: defaultClient.speechGateIdleFloorMult, range: 1.0...3.0, step: 0.05)
                         stepperRow("Playback RMS Min", unit: "", decimals: 4, value: $draftClient.speechGatePlaybackRmsMin,
@@ -184,8 +186,8 @@ public struct DevSettingsSheet: View {
                                 }
                             ),
                             defaultVal: defaultClient.echoDecayMaxMs,
-                            range: 400...1400,
-                            step: 40
+                            range: DevSettingCatalog.echoDecayMaxRange,
+                            step: DevSettingCatalog.echoDecayMaxStep
                         )
                         stepperRow("Post-Playback Echo Gate", unit: "ms", value: $draftClient.echoPostPlaybackGateMs,
                                    defaultVal: defaultClient.echoPostPlaybackGateMs, range: 0...800, step: 25)
@@ -203,7 +205,7 @@ public struct DevSettingsSheet: View {
                                 get: { draftServer.sonioxRegion ?? "auto" },
                                 set: { draftServer.sonioxRegion = ($0 == "auto" ? nil : $0) }
                             ),
-                            options: [("auto", "Auto"), ("eu", "EU"), ("us", "US"), ("jp", "JP")]
+                            options: [("auto", "Auto"), ("eu", "EU"), ("global", "Global")]
                         ) { draftServer.sonioxRegion = nil }
 
                         pickerRow(
@@ -233,23 +235,23 @@ public struct DevSettingsSheet: View {
                             "Max Endpoint Delay",
                             unit: "ms",
                             value: Binding(
-                                get: { Double(draftServer.maxEndpointDelayMs ?? 1200) },
+                                get: { Double(draftServer.maxEndpointDelayMs ?? ServerDevConfig.defaultMaxEndpointDelayMs) },
                                 set: { val in
                                     let intVal = Int(val.rounded())
-                                    draftServer.maxEndpointDelayMs = (intVal == 1200) ? nil : intVal
+                                    draftServer.maxEndpointDelayMs = (intVal == ServerDevConfig.defaultMaxEndpointDelayMs) ? nil : intVal
                                 }
                             ),
-                            defaultVal: 1200,
-                            range: 400...3000,
-                            step: 100,
+                            defaultVal: Double(ServerDevConfig.defaultMaxEndpointDelayMs),
+                            range: 500...3000,
+                            step: 50,
                             explicitModified: draftServer.maxEndpointDelayMs != nil,
                             onReset: { draftServer.maxEndpointDelayMs = nil }
                         )
 
                         toggleRow("Emit Turn Telemetry", isModified: draftServer.emitTurnTelemetry != nil,
                                   isOn: Binding(
-                                    get: { draftServer.emitTurnTelemetry ?? true },
-                                    set: { val in draftServer.emitTurnTelemetry = (val == true) ? nil : false }
+                                    get: { draftServer.emitTurnTelemetry ?? ServerDevConfig.defaultEmitTurnTelemetry },
+                                    set: { val in draftServer.emitTurnTelemetry = val ? true : nil }
                                   )) { draftServer.emitTurnTelemetry = nil }
 
                         toggleRow("Server Echo Guard", isModified: draftServer.echoGuardEnabled != nil,
@@ -311,6 +313,13 @@ public struct DevSettingsSheet: View {
                     draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
                 }
                 draftServer = vm.devSettings.server
+                if draftServer.sonioxRegion != nil,
+                   !ServerDevConfig.supportedSonioxRegions.contains(draftServer.sonioxRegion ?? "") {
+                    draftServer.sonioxRegion = nil
+                }
+                if draftServer.emitTurnTelemetry == false {
+                    draftServer.emitTurnTelemetry = nil
+                }
             }
         }
     }
@@ -425,6 +434,11 @@ public struct DevSettingsSheet: View {
 
 public enum DevSettingCatalog {
     public static let floatEpsilon: Double = 1e-6
+    /// Ranges are aligned so the contract defaults (0.0015 RMS, 920 ms) lie exactly on the step grid.
+    public static let speechGateIdleRmsRange: ClosedRange<Double> = 0.0003...0.0099
+    public static let speechGateIdleRmsStep: Double = 0.0003
+    public static let echoDecayMaxRange: ClosedRange<Double> = 400...1400
+    public static let echoDecayMaxStep: Double = 40
 
     public static func approxEqual(_ a: Double, _ b: Double) -> Bool {
         abs(a - b) <= floatEpsilon

@@ -83,7 +83,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         try await fetchTTSAudio(request, walkieToken: walkieToken).data
     }
 
-    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String { "" }
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage, walkieToken: String?) async -> String { "" }
 
     func createWalkieRoom(deviceId: String, displayName: String, roomName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender, tone: ToneRegister, partnerLanguage: PartnerLanguage) async throws -> WalkieRoomResponseDTO {
         WalkieRoomResponseDTO(room: WalkieRoom(roomCode: "KH7M4P", name: "Room", creatorUid: deviceId), slot: .creator)
@@ -171,6 +171,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var manualWavBase64: String? = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
         var playedWavCount: Int = 0
         var stopAllCount: Int = 0
+        var startCaptureCount: Int = 0
         var isMuted: Bool = false
     }
 
@@ -201,6 +202,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
 
     var playedWavCount: Int { lock.withLockUnchecked { $0.playedWavCount } }
     var stopAllCount: Int { lock.withLockUnchecked { $0.stopAllCount } }
+    var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
 
     func updateConfig(_ config: AudioCaptureConfig) {}
     func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
@@ -212,7 +214,9 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     func exportManualCaptureWavBase64() -> String? { lock.withLockUnchecked { $0.manualWavBase64 } }
     func stopCaptureAndExportManualWavBase64() async -> String? { lock.withLockUnchecked { $0.manualWavBase64 } }
     func takeCapturedTurnPCM24k(turnId: Int) -> Data? { nil }
-    func startCapture(clearManualBuffer: Bool) {}
+    func startCapture(clearManualBuffer: Bool) {
+        lock.withLockUnchecked { $0.startCaptureCount += 1 }
+    }
     func stopCapture() {}
     func stopAll() { lock.withLockUnchecked { $0.stopAllCount += 1 } }
     func startMicModeProbe() async throws {}
@@ -240,16 +244,23 @@ final class ConversationViewModelTests: XCTestCase {
         let keychain: KeychainStore
         let defaults: UserDefaults
         let suiteName: String
+        let storageDirectory: URL
 
         func cleanup() {
             vm.stopLiveSession()
             defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: storageDirectory)
         }
     }
 
-    private func makeEnv() -> Env {
+    private func makeEnv(
+        manualFallbackDelayMs: UInt64 = 12_000,
+        micPermissionProvider: (@Sendable () async -> Bool)? = nil
+    ) -> Env {
         let suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
+        let storageDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khuu-tests-\(suiteName)", isDirectory: true)
         let keychain = KeychainStore.inMemory(service: suiteName)
         let api = FakeKhuuAPI()
         let ws = FakeLiveWebSocket()
@@ -261,13 +272,14 @@ final class ConversationViewModelTests: XCTestCase {
             ws: ws,
             audioEngine: engine,
             audioRoute: route,
-            persistence: LocalPersistence(defaults: defaults),
+            persistence: LocalPersistence(defaults: defaults, storageDirectory: storageDirectory),
             keychain: keychain,
             wireAudioRouteCallbacks: false,
-            micPermissionProvider: { true }
+            manualFallbackDelayMs: manualFallbackDelayMs,
+            micPermissionProvider: micPermissionProvider ?? { true }
         )
         vm.settings.autoPlayAudio = false
-        return Env(vm: vm, api: api, ws: ws, engine: engine, route: route, keychain: keychain, defaults: defaults, suiteName: suiteName)
+        return Env(vm: vm, api: api, ws: ws, engine: engine, route: route, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
     func testCorrectTurnReLooksUpIndexAfterAwaitAndDoesNotCrashWhenCleared() async {
@@ -456,7 +468,8 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .sonioxTtsRtV2,
             sttRegion: "eu",
             engine: "gemini_live_translate",
-            engineSubMode: "expressive_s2s"
+            engineSubMode: "expressive_s2s",
+            appliedDevConfig: nil
         ))
         try? await Task.sleep(for: .milliseconds(30))
         env.ws.onFrame?(.inputTranscript(
@@ -591,7 +604,8 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .sonioxTtsRtV2,
             sttRegion: "eu",
             engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s"
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
         ))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.liveState, .listening)
@@ -624,11 +638,287 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(vm.isStreamStalled)
         XCTAssertTrue(vm.diagnostics.isStreamStalled)
 
-        // Receiving a server frame (including pong or turnProgress) clears the stall flag immediately.
+        // Pong only proves socket liveness; it must NOT mask an upstream translation stall.
         env.ws.onFrame?(.pong)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.isStreamStalled)
+        XCTAssertTrue(vm.diagnostics.isStreamStalled)
+
+        // A genuine server progress frame clears the stall flag immediately.
+        env.ws.onFrame?(.turnProgress(turnId: 1))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(vm.isStreamStalled)
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
+    }
+
+    private func makeCaptureEvent(frames: [String]) -> CaptureFrameEvent {
+        CaptureFrameEvent(
+            framesBase64: frames,
+            sampleRate: 16_000,
+            frameRms: 0.1,
+            noiseFloor: 0.003,
+            gateOpen: true,
+            shielded: false,
+            shieldReason: .open,
+            peak: 0.3,
+            clippedSamples: 0,
+            clippingRatio: 0,
+            levelNormalized: 0.4,
+            speechConfidence: 0.9,
+            rejectedNoiseConfidence: 0.05,
+            isAmbientNoisy: false,
+            shouldUpdateUI: false
+        )
+    }
+
+    func testPreReadyManualSpeechDrainsCoalescedFramesAfterActivityStart() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+
+        // 250 x 20ms = 5s of pre-ready speech (160,000 bytes) exceeds the client's 8-frame window.
+        let frameData = Data(repeating: 0x11, count: 640)
+        let frameBase64 = frameData.base64EncodedString()
+        for _ in 0..<250 {
+            env.engine.onCaptureFrame?(makeCaptureEvent(frames: [frameBase64]))
+        }
+        XCTAssertFalse(env.ws.sentFrames.contains { frame in
+            if case .audio = frame { return true }
+            return false
+        }, "Pre-ready speech must be buffered until .ready")
+
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let frames = env.ws.sentFrames
+        guard case .activityStart? = frames.first else {
+            return XCTFail("Expected activityStart before drained pre-ready audio")
+        }
+        var audioChunkCount = 0
+        var totalBytes = 0
+        for frame in frames.dropFirst() {
+            if case .audio(let b64) = frame {
+                let data = Data(base64Encoded: b64) ?? Data()
+                XCTAssertLessThanOrEqual(data.count, 6400)
+                XCTAssertEqual(data.count % 2, 0)
+                totalBytes += data.count
+                audioChunkCount += 1
+            }
+        }
+        XCTAssertEqual(totalBytes, 250 * 640)
+        XCTAssertGreaterThan(audioChunkCount, 0)
+        XCTAssertLessThanOrEqual(audioChunkCount, 25)
+    }
+
+    func testManualTurnCompleteKeepsBufferedLivePlaybackAliveUntilFinished() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
+            liveModel: .gemini4Hydrogen,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish",
+            engineSubMode: "register_polished",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.engine.stopAllCount, 0, "Queued live TTS must not be torn down on turnComplete")
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 0
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.stopAllCount, 1)
+    }
+
+    func testCancelledMicPermissionAwaitNeverStartsCovertCapture() async {
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                gate.withLock { $0 = continuation }
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let startTask = Task { @MainActor in
+            await vm.startManualTurn(for: .en)
+        }
+        while gate.withLock({ $0 == nil }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.stopLiveSession()
+        gate.withLock { continuation in
+            continuation?.resume(returning: true)
+            continuation = nil
+        }
+        await startTask.value
+        try? await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+    }
+
+    func testManualFallbackCancellationPreservesLiveSessionAndBufferedTTS() async {
+        let env = makeEnv(manualFallbackDelayMs: 20)
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        env.api.setVoiceTurnHandler { _ in
+            try await Task.sleep(for: .milliseconds(200))
+            return VoiceTurnResponseDTO(
+                transcript: "Hello",
+                translation: "สวัสดี",
+                phonetic: "",
+                alternatives: [],
+                detectedSourceLang: .en,
+                targetLang: .th
+            )
+        }
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
+            liveModel: .gemini4Hydrogen,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish",
+            engineSubMode: "register_polished",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertEqual(vm.liveMode, "manual")
+
+        // A late WS output frame cancels the REST fallback; its CancellationError must
+        // not tear down the live session or its buffered TTS.
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(env.engine.stopAllCount, 0)
+
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
+    }
+
+    func testStreamingVolatileCaptionsFlushPeriodicallyBeforeTurnComplete() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "gemini-live-translate",
+            liveModel: .geminiLiveTranslate,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "gemini_live_translate",
+            engineSubMode: "expressive_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        for token in ["Hel", "lo ", "wor", "ld"] {
+            env.ws.onFrame?(.outputTranscript(
+                text: token,
+                turnId: 1,
+                sourceLang: .en,
+                targetLang: .th,
+                turnSeq: 1,
+                segmentId: "seg-1"
+            ))
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(vm.activeTurns.first?.volatileTailText, "Hello world")
+        XCTAssertEqual(vm.turns.count, 0)
+    }
+
+    func testCrossModeReturnToFaceToFaceRestoresGatheringScreen() {
+        let container = AppContainer()
+        container.conversationVM.settings.gatheringMode = true
+        container.openWalkieMode()
+        XCTAssertEqual(container.screenMode, .walkie)
+        container.returnToFaceToFace()
+        XCTAssertEqual(container.screenMode, .gathering)
+        XCTAssertTrue(container.conversationVM.settings.gatheringMode)
     }
 
     func testApplyCapabilitiesFallsBackWhenSelectedModelMissingFromOlderServer() {

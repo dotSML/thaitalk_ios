@@ -1,17 +1,20 @@
 import SwiftUI
+import Translation
 
 /// Live engine, preset, TTS, scene context, glossary, Gathering, and Developer settings sheet.
 public struct LiveSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var vm: ConversationViewModel
+    public var offlineService: OfflineTranslationService?
 
     @State private var showDevSettings: Bool = false
     @State private var glossaryPersistTask: Task<Void, Never>?
     @State private var hasPendingGlossarySave: Bool = false
 
-    public init(vm: ConversationViewModel) {
+    public init(vm: ConversationViewModel, offlineService: OfflineTranslationService? = nil) {
         self.vm = vm
+        self.offlineService = offlineService
     }
 
     private var copy: PaneCopy {
@@ -39,6 +42,17 @@ public struct LiveSettingsSheet: View {
     ]
 
     public var body: some View {
+        if let offlineService {
+            sheetContent
+                .translationTask(offlineService.translationConfiguration) { session in
+                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
+                }
+        } else {
+            sheetContent
+        }
+    }
+
+    private var sheetContent: some View {
         NavigationStack {
             Form {
                 Section {
@@ -92,7 +106,9 @@ public struct LiveSettingsSheet: View {
                         ForEach(LivePresetId.allCases) { preset in
                             let selected = matchingPreset == preset
                             let available = isModelAvailable(preset.liveModel)
-                                && (preset.liveTts.map { isTtsAvailable($0) } ?? true)
+                                && (preset.liveTts.map {
+                                    isTtsAvailable($0) || isTtsAvailable(vm.capabilities?.defaultTts ?? .sonioxTtsRtV2)
+                                } ?? true)
                             Button {
                                 guard available && !isLiveLocked else { return }
                                 applyPreset(preset)
@@ -250,7 +266,7 @@ public struct LiveSettingsSheet: View {
                         }
                         .padding(.vertical, 2)
                     } else {
-                        LabeledContent(ls.voiceLabel, value: ls.voiceBuiltInLabel)
+                        LabeledContent(ls.voiceLabel, value: builtInVoiceLabel)
                     }
                 } header: {
                     Text(ls.voiceLabel)
@@ -260,7 +276,7 @@ public struct LiveSettingsSheet: View {
                             Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
                         }
                     } else {
-                        Text(ls.voiceBuiltInHint).thaiTextIfNeeded(ls.voiceBuiltInHint, lineSpacing: 3)
+                        Text(builtInVoiceHint).thaiTextIfNeeded(builtInVoiceHint, lineSpacing: 3)
                     }
                 }
 
@@ -322,23 +338,31 @@ public struct LiveSettingsSheet: View {
 
                 // iOS Native & CarPlay Experience
                 Section {
-                    Toggle("Haptic Voice Cues", isOn: $vm.settings.hapticsEnabled)
+                    Picker(copy.appearanceLabel, selection: $vm.settings.appearance) {
+                        ForEach(AppearancePref.allCases) { pref in
+                            Text(appearanceLabel(pref)).tag(pref)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: vm.settings.appearance) { _, _ in vm.persistSettings() }
+
+                    Toggle(ls.hapticCuesLabel, isOn: $vm.settings.hapticsEnabled)
                         .onChange(of: vm.settings.hapticsEnabled) { _, _ in vm.persistSettings() }
-                    Toggle("CarPlay & Lock Screen Now Playing", isOn: $vm.settings.nowPlayingEnabled)
+                    Toggle(ls.nowPlayingLabel, isOn: $vm.settings.nowPlayingEnabled)
                         .onChange(of: vm.settings.nowPlayingEnabled) { _, _ in vm.persistSettings() }
-                    Toggle("CarPlay & Lock Screen Live Activity", isOn: $vm.settings.carPlayLiveActivityEnabled)
+                    Toggle(ls.liveActivityLabel, isOn: $vm.settings.carPlayLiveActivityEnabled)
                         .onChange(of: vm.settings.carPlayLiveActivityEnabled) { _, _ in vm.persistSettings() }
-                    Toggle("Auto-Switch to CarPlay Audio", isOn: $vm.settings.autoCarAudioProfile)
+                    Toggle(ls.autoCarProfileLabel, isOn: $vm.settings.autoCarAudioProfile)
                         .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
                             vm.persistSettings()
                             vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
                         }
-                    Toggle("Offline EN ↔ TH Fallback", isOn: $vm.settings.offlineFallbackEnabled)
+                    Toggle(ls.offlineFallbackLabel, isOn: $vm.settings.offlineFallbackEnabled)
                         .onChange(of: vm.settings.offlineFallbackEnabled) { _, _ in vm.persistSettings() }
                 } header: {
-                    Text("iOS & CarPlay Experience")
+                    Text(ls.iosSectionLabel)
                 } footer: {
-                    Text("In CarPlay, Khuu mirrors live translations onto the Dashboard Live Activity and Now Playing card. Steering wheel & Now Playing buttons: Play/Pause = Mute, Prev = Replay, Next = Commit/Interrupt, ★ = Tone.")
+                    Text(ls.iosSectionFooter).thaiTextIfNeeded(ls.iosSectionFooter, lineSpacing: 3)
                 }
 
                 // Developer Diagnostics
@@ -416,16 +440,53 @@ public struct LiveSettingsSheet: View {
 
     private func applyPreset(_ preset: LivePresetId) {
         vm.settings.liveModel = preset.liveModel
-        if let tts = preset.liveTts, isTtsAvailable(tts) {
-            vm.settings.liveTts = tts
+        if let tts = preset.liveTts {
+            if isTtsAvailable(tts) {
+                vm.settings.liveTts = tts
+            } else {
+                let fallback = vm.capabilities?.defaultTts ?? .sonioxTtsRtV2
+                if isTtsAvailable(fallback) {
+                    vm.settings.liveTts = fallback
+                }
+            }
         }
         vm.persistSettings()
     }
 
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
-        if model == .appleOffline { return true }
+        if model == .appleOffline { return vm.settings.partnerLanguage != .et }
         guard let caps = vm.capabilities, !caps.models.isEmpty else { return true }
         return caps.models.first(where: { $0.id == model })?.available ?? false
+    }
+
+    private var builtInVoiceLabel: String {
+        switch vm.settings.liveModel {
+        case .appleOffline:
+            return ls.voiceAppleOfflineLabel
+        case .geminiLiveTranslate:
+            return ls.voiceGeminiLiveTranslateLabel
+        default:
+            return ls.voiceBuiltInLabel
+        }
+    }
+
+    private var builtInVoiceHint: String {
+        switch vm.settings.liveModel {
+        case .appleOffline:
+            return ls.voiceAppleOfflineHint
+        case .geminiLiveTranslate:
+            return ls.voiceGeminiLiveTranslateHint
+        default:
+            return ls.voiceBuiltInHint
+        }
+    }
+
+    private func appearanceLabel(_ pref: AppearancePref) -> String {
+        switch pref {
+        case .system: return copy.appearanceSystem
+        case .light: return copy.light
+        case .dark: return copy.dark
+        }
     }
 
     private func isTtsAvailable(_ tts: LiveTtsBackend) -> Bool {
@@ -439,6 +500,7 @@ public struct LiveSettingsSheet: View {
         case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
         case .appleOffline: return "Apple On-Device"
         case .claudeHaiku55: return "Anthropic"
+        case .gpt6LunaFast: return "OpenRouter"
         }
     }
 }

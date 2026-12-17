@@ -11,6 +11,8 @@ internal protocol KeychainBacking: Sendable {
 }
 
 private struct SecurityKeychainBacking: KeychainBacking {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "KeychainStore")
+
     func readData(service: String, account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -21,6 +23,9 @@ private struct SecurityKeychainBacking: KeychainBacking {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            Self.logger.error("Keychain read failed (OSStatus \(status)) for account \(account, privacy: .public)")
+        }
         guard status == errSecSuccess, let data = result as? Data else {
             return nil
         }
@@ -47,12 +52,23 @@ private struct SecurityKeychainBacking: KeychainBacking {
             var addQuery = query
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             addQuery[kSecValueData as String] = data
-            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            var addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            if addStatus == errSecDuplicateItem {
+                // A concurrent writer inserted the item after our SecItemUpdate probe.
+                let deleteStatus = SecItemDelete(query as CFDictionary)
+                if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+                    Self.logger.error("Keychain duplicate recovery delete failed (OSStatus \(deleteStatus)) for account \(account, privacy: .public)")
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(deleteStatus))
+                }
+                addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            }
             guard addStatus == errSecSuccess else {
+                Self.logger.error("Keychain add failed (OSStatus \(addStatus)) for account \(account, privacy: .public)")
                 throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
             }
             return
         }
+        Self.logger.error("Keychain update failed (OSStatus \(updateStatus)) for account \(account, privacy: .public)")
         throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
     }
 
@@ -62,7 +78,10 @@ private struct SecurityKeychainBacking: KeychainBacking {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            Self.logger.error("Keychain delete failed (OSStatus \(status)) for account \(account, privacy: .public)")
+        }
     }
 }
 

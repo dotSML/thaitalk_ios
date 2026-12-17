@@ -3,7 +3,7 @@ import UIKit
 
 /// Expandable developer diagnostics HUD matching the PWA's LiveDiagnosticsHud.
 public struct LiveDiagnosticsHudView: View {
-    public let diagnostics: LiveDiagnosticsState
+    @Bindable public var vm: ConversationViewModel
     public let audioRoute: AudioRouteController
     public var onOpenDevSettings: (() -> Void)?
 
@@ -11,14 +11,15 @@ public struct LiveDiagnosticsHudView: View {
     @State private var copiedSnapshot: Bool = false
 
     public init(
-        diagnostics: LiveDiagnosticsState,
-        audioRoute: AudioRouteController,
+        vm: ConversationViewModel,
         onOpenDevSettings: (() -> Void)? = nil
     ) {
-        self.diagnostics = diagnostics
-        self.audioRoute = audioRoute
+        self.vm = vm
+        self.audioRoute = vm.audioRoute
         self.onOpenDevSettings = onOpenDevSettings
     }
+
+    private var diagnostics: LiveDiagnosticsState { vm.diagnostics }
 
     private var stateDotColor: Color {
         if diagnostics.gateOpen { return Tw.emerald400 }
@@ -118,21 +119,21 @@ public struct LiveDiagnosticsHudView: View {
             if expanded {
                 Divider().overlay(Color.white.opacity(0.15))
 
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10, alignment: .leading) {
                     Text("REG \(diagnostics.sttRegion ?? "—")")
                     Text("RECONN \(diagnostics.reconnectAttempts)")
                     Text("RTT \(diagnostics.wsRttMs.map { "\(Int($0))ms" } ?? "—")")
                     Text("AEC \(diagnostics.aecActive ? "ON" : "OFF")")
                 }
 
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10, alignment: .leading) {
                     Text(String(format: "RMS %.4f", diagnostics.frameRms))
                     Text(String(format: "FLR %.4f", diagnostics.noiseFloor))
                     Text("GATE \(diagnostics.gateOpen ? "OPEN" : "IDLE")")
                     Text("SHD \(diagnostics.shieldReason ?? "open")")
                 }
 
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10, alignment: .leading) {
                     Text(String(format: "SPCH %.2f", diagnostics.speechConfidence))
                     Text(String(format: "NOISE %.2f", diagnostics.rejectedNoiseConfidence))
                     Text("AMB \(diagnostics.isAmbientNoisy ? "NOISY" : "QUIET")")
@@ -143,7 +144,7 @@ public struct LiveDiagnosticsHudView: View {
                 }
 
                 if let t = diagnostics.latestTurnTelemetry {
-                    HStack(spacing: 10) {
+                    FlowLayout(spacing: 10, alignment: .leading) {
                         Text("STT \(t.sttLagMs.map { "\(Int($0))" } ?? "—")")
                         Text("MT \(t.mtTtftMs.map { "\(Int($0))" } ?? "—")")
                         Text("TTS \(t.ttsFirstAudioMs.map { "\(Int($0))" } ?? "—")")
@@ -152,7 +153,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10, alignment: .leading) {
                     Text("ENG \(diagnostics.activeEngine ?? "—")")
                     Text("MODE \(diagnostics.engineSubMode ?? "—")")
                     Text("GRD \(diagnostics.guardrailRejectCount)")
@@ -161,7 +162,7 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                HStack(spacing: 10) {
+                FlowLayout(spacing: 10, alignment: .leading) {
                     Text(String(format: "GATE_SUPP %.0fms", diagnostics.echoGateSuppressedMs))
                     Text("AGENT \(diagnostics.agentTextActive ? "ON" : "OFF")")
                     Text("TFA \(diagnostics.firstAudioLatencyMs.map { "\(Int($0))ms" } ?? "—")")
@@ -173,6 +174,7 @@ public struct LiveDiagnosticsHudView: View {
                 }
 
                 Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(ServerConnectionSheet.formatSampleRate(diagnostics.sampleRateHz)) · UND \(diagnostics.playbackUnderrunCount)")
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
                     Text("Restart pending: \(diagnostics.pendingServerRestartKeys.joined(separator: ", "))")

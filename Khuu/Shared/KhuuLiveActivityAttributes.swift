@@ -188,15 +188,21 @@ public enum KhuuLiveActivityAction: String, Sendable, Equatable {
 @MainActor
 public final class KhuuLiveActivityActionBus {
     public static let shared = KhuuLiveActivityActionBus()
-    public var onAction: ((KhuuLiveActivityAction) -> Void)?
+    /// Returns `true` only when an active in-process live session actually handled the action.
+    public var onAction: ((KhuuLiveActivityAction) -> Bool)?
 
     private init() {}
 
     @discardableResult
     public func dispatch(_ action: KhuuLiveActivityAction) -> Bool {
         guard let onAction else { return false }
-        onAction(action)
-        return true
+        return onAction(action)
+    }
+
+    public static func endAllOrphanedActivities() async {
+        for activity in Activity<KhuuLiveActivityAttributes>.activities {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
     }
 }
 
@@ -208,7 +214,10 @@ public struct ToggleKhuuLiveMuteIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        _ = KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
+        let handled = KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
+        if !handled {
+            await KhuuLiveActivityActionBus.endAllOrphanedActivities()
+        }
         return .result()
     }
 }
@@ -221,7 +230,10 @@ public struct ReplayKhuuLastTurnIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        _ = KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
+        let handled = KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
+        if !handled {
+            await KhuuLiveActivityActionBus.endAllOrphanedActivities()
+        }
         return .result()
     }
 }
@@ -234,17 +246,9 @@ public struct StopKhuuLiveSessionIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        let handledInProcess = KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
-        if !handledInProcess {
-            // Cold-launch / orphaned Lock Screen Live Activity fallback: end all activities directly.
-            await Self.endAllOrphanedActivities()
-        }
+        _ = KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
+        // Always dismiss any remaining/orphaned Lock Screen activities regardless of in-process handling.
+        await KhuuLiveActivityActionBus.endAllOrphanedActivities()
         return .result()
-    }
-
-    private nonisolated static func endAllOrphanedActivities() async {
-        for activity in Activity<KhuuLiveActivityAttributes>.activities {
-            await activity.end(nil, dismissalPolicy: .immediate)
-        }
     }
 }

@@ -99,6 +99,7 @@ public struct AudioCaptureConfig: Sendable {
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
     public var echoPostPlaybackGateMs: Double = AdaptiveEchoShield.postPlaybackGateDefaultMs
+    public var bargeInFadeOutMs: Double = 25.0
     public var narrowbandMode: Bool = false
     public var hardwareTailMs: Int = 120
     public var dualRouteSplitActive: Bool = false
@@ -120,6 +121,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? { get set }
     var isVoiceProcessingActive: Bool { get }
     var isDualRouteChannelMapApplied: Bool { get }
+    var hasPendingLivePlayback: Bool { get }
 
     func updateConfig(_ config: AudioCaptureConfig)
     func setMuted(_ muted: Bool)
@@ -143,6 +145,8 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
 }
 
 public extension LiveAudioEngineProviding {
+    var hasPendingLivePlayback: Bool { false }
+
     func hasRecentSpeechActivity(windowMs: Double = 5000) -> Bool {
         hasRecentSpeechActivity(windowMs: windowMs)
     }
@@ -226,8 +230,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var playbackEndedAtMs: Double = 0
         var externalPlaybackEndedAtMs: Double = 0
         var forcedHoldUntilMs: Double = 0
-        /// CFAbsoluteTime deadline guarded by `stateLock` (same lock as playback lanes).
-        var postPlaybackGateUntilCFAbsoluteTime: CFAbsoluteTime = 0
+        /// Monotonic deadline guarded by `stateLock` (same lock as playback lanes).
+        var postPlaybackGateUntilMs: Double = 0
         var captureSampleRate: Int = 16_000
         var pendingCaptureSamples: [Float] = []
         var manualCapturePCM = Data()
@@ -265,6 +269,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var bothFlushWorkItem: DispatchWorkItem?
     private var configChangeToken: NSObjectProtocol?
     private var configReconfigureWorkItem: DispatchWorkItem?
+    private var configuredAecIntent: Bool?
+
+    private let tapBufferPoolLock = NSLock()
+    private var tapBufferPool: [AVAudioPCMBuffer] = []
 
     // Owned exclusively by dspQueue
     private var captureConverter: AVAudioConverter?
@@ -311,6 +319,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateLock.withLockUnchecked { $0.dualRouteChannelMapApplied }
     }
 
+    /// True when any playback lane still has active or queued buffers, including un-flushed
+    /// live TTS waiting behind the first-burst cushion before `isPlaying` flips true.
+    public var hasPendingLivePlayback: Bool {
+        stateLock.withLockUnchecked { state in
+            state.speakerLane.isActive
+                || state.earbudLane.isActive
+                || state.bothLane.isActive
+                || state.isExternalPlaying
+        }
+    }
+
     public init() {
         ambientAnalyzer.onAmbientNoisyChanged = { [weak self] isNoisy in
             self?.emitAmbientNoisyChanged(isNoisy)
@@ -318,8 +337,31 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     deinit {
-        if let token = configChangeToken {
-            NotificationCenter.default.removeObserver(token)
+        // Synchronously remove the tap / disable VPIO / stop the engine before deallocation.
+        audioQueue.sync {
+            configReconfigureWorkItem?.cancel()
+            configReconfigureWorkItem = nil
+            speakerFlushWorkItem?.cancel()
+            speakerFlushWorkItem = nil
+            earbudFlushWorkItem?.cancel()
+            earbudFlushWorkItem = nil
+            bothFlushWorkItem?.cancel()
+            bothFlushWorkItem = nil
+            if let token = configChangeToken {
+                NotificationCenter.default.removeObserver(token)
+                configChangeToken = nil
+            }
+            engine?.inputNode.removeTap(onBus: 0)
+            if let input = engine?.inputNode, input.isVoiceProcessingEnabled {
+                try? input.setVoiceProcessingEnabled(false)
+            }
+            speakerPlayerNode?.stop()
+            earbudPlayerNode?.stop()
+            bothPlayerNode?.stop()
+            replayPlayerNode?.stop()
+            engine?.stop()
+            engine = nil
+            configuredAecIntent = nil
         }
     }
 
@@ -408,7 +450,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         audioQueue.async { [weak self] in
             guard let self, let engine = self.engine else { return }
             engine.mainMixerNode.outputVolume = Float(max(0.2, min(1.5, config.outputBusGain)))
-            if aecChanged && engine.inputNode.isVoiceProcessingEnabled != config.aecConfirmedOn {
+            if aecChanged && self.configuredAecIntent != config.aecConfirmedOn {
                 self.rebuildEnginePreservingStateOnQueue()
                 return
             }
@@ -422,7 +464,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     public func setMuted(_ muted: Bool) {
-        stateLock.withLockUnchecked { $0.isMuted = muted }
+        stateLock.withLockUnchecked { state in
+            state.isMuted = muted
+            if muted {
+                state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+                state.highPassFilter.reset()
+            }
+        }
+        if muted {
+            speechGate.onShielded()
+            ambientAnalyzer.reset()
+        }
         audioQueue.async { [weak self] in
             guard let self, let engine = self.engine else { return }
             if engine.inputNode.isVoiceProcessingEnabled {
@@ -475,25 +527,36 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 }
                 self.engine?.inputNode.removeTap(onBus: 0)
                 self.ambientAnalyzer.reset()
+                self.clearTapBufferPool()
+                let drainingGen = self.stateLock.withLockUnchecked { $0.captureGeneration }
                 self.dspQueue.async { [weak self] in
                     guard let self else {
                         continuation.resume(returning: nil)
                         return
                     }
-                    self.captureConverter = nil
-                    self.captureTargetFormat = nil
-                    let (pcm, rate) = self.stateLock.withLockUnchecked { state -> (Data, Int) in
+                    let snapshot: (pcm: Data, rate: Int)? = self.stateLock.withLockUnchecked { state in
+                        guard state.captureGeneration == drainingGen else { return nil }
                         state.isCapturing = false
                         state.isMicModeProbeActive = false
                         state.captureGeneration &+= 1
                         state.pendingCaptureSamples.removeAll(keepingCapacity: false)
                         return (state.manualCapturePCM, state.captureSampleRate)
                     }
-                    guard pcm.count >= 640 else {
+                    guard let snapshot else {
+                        // A concurrent startCapture() advanced the generation; never clobber it.
                         continuation.resume(returning: nil)
                         return
                     }
-                    let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: rate).base64EncodedString()
+                    self.captureConverter = nil
+                    self.captureTargetFormat = nil
+                    guard snapshot.pcm.count >= 640 else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let wav = PCMCodec.wrapRawPCM16AsWavData(
+                        pcm: snapshot.pcm,
+                        sampleRate: snapshot.rate
+                    ).base64EncodedString()
                     continuation.resume(returning: wav)
                 }
             }
@@ -590,19 +653,54 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     // MARK: - Internal Queue Implementation
 
-    private func teardownEngineGraphOnQueue(preserveTurnAudio: Bool) {
-        configReconfigureWorkItem?.cancel()
-        configReconfigureWorkItem = nil
+    private func cancelPendingFlushWorkItemsOnQueue() {
         speakerFlushWorkItem?.cancel()
         speakerFlushWorkItem = nil
         earbudFlushWorkItem?.cancel()
         earbudFlushWorkItem = nil
         bothFlushWorkItem?.cancel()
         bothFlushWorkItem = nil
+    }
+
+    private func prepareTapBufferPool(format: AVAudioFormat, frameCapacity: AVAudioFrameCount) {
+        let buffers = (0..<Self.maxDspInFlight).compactMap { _ in
+            AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCapacity)
+        }
+        tapBufferPoolLock.lock()
+        tapBufferPool = buffers
+        tapBufferPoolLock.unlock()
+    }
+
+    private func acquireTapBuffer() -> AVAudioPCMBuffer? {
+        tapBufferPoolLock.lock()
+        defer { tapBufferPoolLock.unlock() }
+        return tapBufferPool.popLast()
+    }
+
+    private func recycleTapBuffer(_ buffer: AVAudioPCMBuffer) {
+        tapBufferPoolLock.lock()
+        if tapBufferPool.count < Self.maxDspInFlight {
+            tapBufferPool.append(buffer)
+        }
+        tapBufferPoolLock.unlock()
+    }
+
+    private func clearTapBufferPool() {
+        tapBufferPoolLock.lock()
+        tapBufferPool.removeAll(keepingCapacity: false)
+        tapBufferPoolLock.unlock()
+    }
+
+    private func teardownEngineGraphOnQueue(preserveTurnAudio: Bool) {
+        configReconfigureWorkItem?.cancel()
+        configReconfigureWorkItem = nil
+        cancelPendingFlushWorkItemsOnQueue()
+        clearTapBufferPool()
         if let token = configChangeToken {
             NotificationCenter.default.removeObserver(token)
             configChangeToken = nil
         }
+        configuredAecIntent = nil
 
         engine?.inputNode.removeTap(onBus: 0)
         // iOS 18+ AURemoteIO teardown requires disabling VPIO before engine.stop().
@@ -635,7 +733,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
-            state.postPlaybackGateUntilCFAbsoluteTime = 0
+            state.postPlaybackGateUntilMs = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
             if !preserveTurnAudio {
@@ -679,12 +777,24 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
 
         if let existing = engine {
-            if existing.inputNode.isVoiceProcessingEnabled != desiredAec {
-                // Rebuild engine so VPIO matches requested AEC state (e.g. if replay ran before capture or AEC toggled).
-                teardownEngineGraphOnQueue(preserveTurnAudio: true)
+            if configuredAecIntent != desiredAec {
+                // Rebuild only when the requested AEC intent differs from what this graph was
+                // built with. A hardware/multiRoute route that silently declines VPIO must not
+                // trigger an infinite teardown loop on every enqueued playback chunk.
+                rebuildEnginePreservingStateOnQueue()
+                if let rebuilt = engine {
+                    return rebuilt
+                }
             } else {
                 if !existing.isRunning {
                     try existing.start()
+                    if configChangeToken == nil {
+                        installConfigChangeObserver(for: existing)
+                    }
+                    stateLock.withLockUnchecked { state in
+                        state.isRunning = true
+                        state.isVoiceProcessingActive = existing.inputNode.isVoiceProcessingEnabled
+                    }
                     applyRoutingAndChannelMapOnQueue()
                 }
                 return existing
@@ -761,6 +871,18 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
         }
 
+        newEngine.prepare()
+        do {
+            try newEngine.start()
+        } catch {
+            newEngine.inputNode.removeTap(onBus: 0)
+            if newEngine.inputNode.isVoiceProcessingEnabled {
+                try? newEngine.inputNode.setVoiceProcessingEnabled(false)
+            }
+            newEngine.stop()
+            throw error
+        }
+
         engine = newEngine
         stereoSplitMixer = splitMixer
         speakerPlayerNode = spkNode
@@ -769,9 +891,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         replayPlayerNode = repNode
         replayTimePitchNode = pitchNode
         livePlaybackFormat = liveMono24k
-
-        newEngine.prepare()
-        try newEngine.start()
+        configuredAecIntent = desiredAec
 
         // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
         applyRoutingAndChannelMapOnQueue()
@@ -779,7 +899,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         installConfigChangeObserver(for: newEngine)
         stateLock.withLockUnchecked { state in
             state.isRunning = true
-            state.isVoiceProcessingActive = vpioActive
+            state.isVoiceProcessingActive = newEngine.inputNode.isVoiceProcessingEnabled
         }
         return newEngine
     }
@@ -804,18 +924,32 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 var channelMap = DualRouteChannelTopology.buildSplitChannelMap(for: topology)
                 if !channelMap.isEmpty {
                     let mapSize = UInt32(channelMap.count * MemoryLayout<Int32>.size)
-                    let status = AudioUnitSetProperty(
+                    var propertySize: UInt32 = 0
+                    var writable: DarwinBoolean = false
+                    let infoStatus = AudioUnitGetPropertyInfo(
                         audioUnit,
                         kAudioOutputUnitProperty_ChannelMap,
                         kAudioUnitScope_Output,
                         0,
-                        &channelMap,
-                        mapSize
+                        &propertySize,
+                        &writable
                     )
-                    if status == noErr {
-                        mapApplied = true
+                    if infoStatus == noErr, propertySize >= mapSize {
+                        let status = AudioUnitSetProperty(
+                            audioUnit,
+                            kAudioOutputUnitProperty_ChannelMap,
+                            kAudioUnitScope_Output,
+                            0,
+                            &channelMap,
+                            mapSize
+                        )
+                        if status == noErr {
+                            mapApplied = true
+                        } else {
+                            Self.logger.warning("DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(status))")
+                        }
                     } else {
-                        Self.logger.warning("DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(status))")
+                        Self.logger.warning("DualRoute ChannelMap property unavailable (OSStatus=\(infoStatus), size=\(propertySize))")
                     }
                 }
             }
@@ -836,19 +970,32 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 return prev
             }
             if wasApplied, let audioUnit = eng.outputNode.audioUnit {
-                let hwChannels = max(1, Int(eng.outputNode.outputFormat(forBus: 0).channelCount))
-                var identity = (0..<hwChannels).map { Int32($0 < 2 ? $0 : -1) }
-                let mapSize = UInt32(identity.count * MemoryLayout<Int32>.size)
-                let status = AudioUnitSetProperty(
+                // Reset to the hardware's default identity channel map (nil/0 bytes); a hand-built
+                // map with -1 for channels >= 2 permanently muted multichannel outputs.
+                var propertySize: UInt32 = 0
+                var writable: DarwinBoolean = false
+                let infoStatus = AudioUnitGetPropertyInfo(
                     audioUnit,
                     kAudioOutputUnitProperty_ChannelMap,
                     kAudioUnitScope_Output,
                     0,
-                    &identity,
-                    mapSize
+                    &propertySize,
+                    &writable
                 )
-                if status != noErr {
-                    Self.logger.debug("Identity ChannelMap restore returned OSStatus=\(status)")
+                if infoStatus == noErr {
+                    let status = AudioUnitSetProperty(
+                        audioUnit,
+                        kAudioOutputUnitProperty_ChannelMap,
+                        kAudioUnitScope_Output,
+                        0,
+                        nil,
+                        0
+                    )
+                    if status != noErr {
+                        Self.logger.debug("ChannelMap restore returned OSStatus=\(status)")
+                    }
+                } else {
+                    Self.logger.debug("ChannelMap property unavailable on restore (OSStatus=\(infoStatus))")
                 }
             }
         }
@@ -872,6 +1019,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.configReconfigureWorkItem?.cancel()
+            // Cancel pending flush work items immediately so none can fire during the 80 ms debounce
+            // after CoreAudio stops the engine on route change/interruption.
+            self.cancelPendingFlushWorkItemsOnQueue()
             let item = DispatchWorkItem { [weak self] in
                 self?.recoverAfterConfigurationChangeOnQueue()
             }
@@ -885,12 +1035,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
         // Remove any stale tap BEFORE starting the engine after a hardware format change.
         eng.inputNode.removeTap(onBus: 0)
-        speakerFlushWorkItem?.cancel()
-        speakerFlushWorkItem = nil
-        earbudFlushWorkItem?.cancel()
-        earbudFlushWorkItem = nil
-        bothFlushWorkItem?.cancel()
-        bothFlushWorkItem = nil
+        cancelPendingFlushWorkItemsOnQueue()
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
         bothPlayerNode?.stop()
@@ -904,7 +1049,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.bothLane.resetForFlush()
             state.replayGeneration &+= 1
             state.isExternalPlaying = false
-            state.postPlaybackGateUntilCFAbsoluteTime = 0
+            state.postPlaybackGateUntilMs = 0
             let displaced = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil
             return (
@@ -932,6 +1077,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         do {
             if !eng.isRunning {
                 try eng.start()
+            }
+            if configChangeToken == nil {
+                installConfigChangeObserver(for: eng)
+            }
+            if configuredAecIntent == nil {
+                configuredAecIntent = stateLock.withLockUnchecked { $0.config.aecConfirmedOn }
+            }
+            stateLock.withLockUnchecked { state in
+                state.isRunning = eng.isRunning
+                state.isVoiceProcessingActive = eng.inputNode.isVoiceProcessingEnabled
             }
             applyRoutingAndChannelMapOnQueue()
             if wasCapturing {
@@ -1011,7 +1166,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
 
             let tapFrames = AVAudioFrameCount(max(256, min(4096, Int(hwFormat.sampleRate * 0.02))))
-            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
+            prepareTapBufferPool(format: hwFormat, frameCapacity: tapFrames)
+            // Install with format: nil so a mid-call Bluetooth SCO sample-rate change never trips
+            // AVAudioEngine's explicit-hwFormat tap assertion; the DSP queue rebuilds the converter lazily.
+            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: nil) { [weak self] buffer, _ in
                 self?.handleInputTapBuffer(buffer, generation: nextGeneration)
             }
         } catch {
@@ -1036,7 +1194,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             )
         }
         // Installed from non-MainActor LiveAudioEngine so Swift 6 does not assert MainActor on CoreAudio's IO thread.
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { _, _ in }
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in }
         stateLock.withLockUnchecked { $0.isMicModeProbeActive = true }
     }
 
@@ -1060,6 +1218,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func stopCaptureOnQueue() {
         engine?.inputNode.removeTap(onBus: 0)
         ambientAnalyzer.reset()
+        clearTapBufferPool()
         let nextGen = stateLock.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
@@ -1076,6 +1235,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func stopAllOnQueue() {
         ambientAnalyzer.reset()
+        clearTapBufferPool()
         let nextGen = stateLock.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
@@ -1111,7 +1271,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         guard accepted else { return }
 
-        guard let copy = AVAudioPCMBuffer(pcmFormat: inputBuffer.format, frameCapacity: inputBuffer.frameLength) else {
+        guard let copy = acquireTapBuffer() else {
+            stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+            return
+        }
+        guard copy.frameCapacity >= inputBuffer.frameLength,
+              copy.format.sampleRate == inputBuffer.format.sampleRate,
+              copy.format.channelCount == inputBuffer.format.channelCount else {
+            recycleTapBuffer(copy)
             stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
             return
         }
@@ -1119,6 +1286,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputBuffer.audioBufferList))
         let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
         guard srcList.count == dstList.count else {
+            recycleTapBuffer(copy)
             stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
             return
         }
@@ -1136,6 +1304,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             guard let self else { return }
             defer {
                 self.stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+                self.recycleTapBuffer(box.value)
             }
             self.processCopiedInputBufferOnDspQueue(box.value, generation: generation)
         }
@@ -1185,9 +1354,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
         guard generation == activeDspGeneration,
-              let converter = captureConverter,
-              let targetFormat = captureTargetFormat,
-              formatsMatch(inputBuffer.format, converter.inputFormat) else {
+              let targetFormat = captureTargetFormat else {
+            return
+        }
+        let converter: AVAudioConverter
+        if let existing = captureConverter, formatsMatch(inputBuffer.format, existing.inputFormat) {
+            converter = existing
+        } else if let rebuilt = AVAudioConverter(from: inputBuffer.format, to: targetFormat) {
+            // Rebuild lazily when Bluetooth SCO / route changes alter the hardware rate mid-call.
+            captureConverter = rebuilt
+            converter = rebuilt
+        } else {
             return
         }
 
@@ -1263,7 +1440,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     state.playbackEndedAtMs,
                     state.externalPlaybackEndedAtMs,
                     state.forcedHoldUntilMs,
-                    state.postPlaybackGateUntilCFAbsoluteTime
+                    state.postPlaybackGateUntilMs
                 )
             }
 
@@ -1280,14 +1457,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 playbackEndedAtMs,
                 externalPlaybackEndedAtMs,
                 forcedHoldUntilMs,
-                postPlaybackGateUntilCFAbsoluteTime
+                postPlaybackGateUntilMs
             ) = extracted else {
                 break
             }
 
             let nowMs = Self.monotonicNowMs()
             let postPlaybackHoldRemainingMs = !config.fullDuplex
-                ? max(0, (postPlaybackGateUntilCFAbsoluteTime - CFAbsoluteTimeGetCurrent()) * 1000.0)
+                ? max(0, postPlaybackGateUntilMs - nowMs)
                 : 0
             let effectiveForcedHoldUntilMs = max(
                 forcedHoldUntilMs,
@@ -1523,10 +1700,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
         // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
         // under the same lock that guards the playback ring/lane buffers.
-        stateLock.withLockUnchecked { state in
-            state.postPlaybackGateUntilCFAbsoluteTime = 0
+        let playbackEndedAtMs = stateLock.withLockUnchecked { state -> Double in
+            let ended = state.playbackEndedAtMs
+            state.postPlaybackGateUntilMs = 0
+            return ended
         }
-        echoShield.disarmPostPlaybackGate()
+        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
         do {
             _ = try ensureEnginePreparedOnQueue()
         } catch {
@@ -1552,7 +1731,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let samplesAdded = rawPCM16.count / 2
         let (shouldFlushNow, cushionMs) = stateLock.withLockUnchecked { state -> (Bool, Double) in
             // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
-            if turnId > 0 {
+            if turnId >= 0 {
                 let currentLen = state.capturedTurnPCM24k[turnId]?.count ?? 0
                 if currentLen + rawPCM16.count <= 2_400_000 {
                     state.capturedTurnPCM24k[turnId, default: Data()].append(rawPCM16)
@@ -1594,6 +1773,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
+        do {
+            let eng = try ensureEnginePreparedOnQueue()
+            guard eng.isRunning else { return }
+        } catch {
+            emitEngineError("Playback engine error: \(error.localizedDescription)")
+            return
+        }
         guard let player = playerNode(for: kind),
               let format = livePlaybackFormat else { return }
 
@@ -1690,6 +1876,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
         }
 
+        guard let runningEngine = engine, runningEngine.isRunning else { return }
         let committed = stateLock.withLockUnchecked { state -> Bool in
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == burst.expectedGeneration else { return false }
@@ -1712,7 +1899,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             )
         }
 
-        if !player.isPlaying {
+        if !player.isPlaying, let liveEngine = engine, liveEngine.isRunning {
             player.play()
         }
 
@@ -1731,20 +1918,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     }
                     lane.turnActive = false
                     lane.rampSamplesApplied = 0
-                    lane.oddByteRemainder = nil
+                    if !state.modelResponding {
+                        lane.oddByteRemainder = nil
+                    }
                     if kind != .earbud {
+                        // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
+                        // protection; arming a second postPlaybackGate on top double-stacked
+                        // hardwareTailMs + gate + decayMax.
                         state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                        // In full-duplex mode, hardware VPIO AEC + server echo guard handle
-                        // speaker bleed without deafening the partner for 600ms after every reply.
-                        // Also never arm the post-playback gate on a mid-stream underrun while the
-                        // model is still actively streaming chunks.
-                        if !state.config.fullDuplex && !state.modelResponding {
-                            let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
-                            if gateMs > 0 {
-                                state.postPlaybackGateUntilCFAbsoluteTime =
-                                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
-                            }
-                        }
                     }
                 }
                 self.setLaneState(lane, in: &state, for: kind)
@@ -1778,15 +1959,29 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func flushLivePlaybackOnQueue() {
-        speakerFlushWorkItem?.cancel()
-        speakerFlushWorkItem = nil
-        earbudFlushWorkItem?.cancel()
-        earbudFlushWorkItem = nil
-        bothFlushWorkItem?.cancel()
-        bothFlushWorkItem = nil
+        let (anyLaneActive, bargeFadeMs) = stateLock.withLockUnchecked { state -> (Bool, Double) in
+            let active = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
+            let raw = state.config.bargeInFadeOutMs
+            return (active, raw.isFinite ? max(0, min(300, raw)) : 25.0)
+        }
+        let mixer = engine?.mainMixerNode
+        let originalMixerVolume = mixer?.outputVolume ?? 1.0
+        if anyLaneActive, bargeFadeMs >= 5, let mixer {
+            let steps = max(1, Int(ceil(bargeFadeMs / 5.0)))
+            let stepDuration = (bargeFadeMs / 1000.0) / Double(steps)
+            for step in 1...steps {
+                let remaining = Float(steps - step) / Float(steps)
+                mixer.outputVolume = originalMixerVolume * remaining
+                Thread.sleep(forTimeInterval: stepDuration)
+            }
+        }
+        cancelPendingFlushWorkItemsOnQueue()
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
         bothPlayerNode?.stop()
+        if let mixer {
+            mixer.outputVolume = originalMixerVolume
+        }
 
         let nowMs = Self.monotonicNowMs()
         let (wasPlaying, tailMs, underruns) = stateLock.withLockUnchecked { state -> (Bool, Int, Int) in
@@ -1802,8 +1997,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 if !state.config.fullDuplex {
                     let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
                     if gateMs > 0 {
-                        state.postPlaybackGateUntilCFAbsoluteTime =
-                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                        state.postPlaybackGateUntilMs = nowMs + gateMs
                     }
                 }
             }
@@ -2009,15 +2203,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 let nowMs = Self.monotonicNowMs()
                 let completion = self.stateLock.withLockUnchecked { state -> (@Sendable () -> Void)? in
                     guard state.replayGeneration == expectedGen else { return nil }
+                    // externalPlaybackEndedAtMs already drives AdaptiveEchoShield decay.
                     state.isExternalPlaying = false
                     state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                    if !state.config.fullDuplex {
-                        let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
-                        if gateMs > 0 {
-                            state.postPlaybackGateUntilCFAbsoluteTime =
-                                CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
-                        }
-                    }
                     let cb = state.pendingReplayCompletion
                     state.pendingReplayCompletion = nil
                     return cb
@@ -2047,8 +2235,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 if !state.config.fullDuplex {
                     let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
                     if gateMs > 0 {
-                        state.postPlaybackGateUntilCFAbsoluteTime =
-                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                        state.postPlaybackGateUntilMs = nowMs + gateMs
                     }
                 }
             }

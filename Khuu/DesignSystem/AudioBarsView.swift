@@ -38,7 +38,12 @@ public struct AudioBarsView: View {
                     .fill(color.opacity(active ? (voiceDetected ? 0.95 : 0.65) : 0.38))
                     .frame(width: 2, height: barHeight)
                     .scaleEffect(x: 1.0, y: raw, anchor: .center)
-                    .animation(reduceMotion ? nil : .spring(response: 0.14, dampingFraction: 0.75), value: raw)
+                    .animation(
+                        (active && voiceDetected && !reduceMotion)
+                            ? .spring(response: 0.14, dampingFraction: 0.75)
+                            : nil,
+                        value: raw
+                    )
             }
         }
         .frame(height: barHeight)

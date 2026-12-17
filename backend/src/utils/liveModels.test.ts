@@ -42,11 +42,12 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
       'gemini-4-hydrogen',
       'gemini-4-neon',
       'claude-haiku-5-5',
+      'gpt-6-luna-fast',
     ]
   );
   assert.deepEqual(
     LIVE_LLM_MODELS.map((m) => m.id),
-    ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-haiku-5-5']
+    ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-haiku-5-5', 'gpt-6-luna-fast']
   );
   assert.equal(LIVE_MODEL_MAP.size, LIVE_MODELS.length);
 
@@ -179,6 +180,31 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(haiku.fallbackThinkingLevel, 'low');
   assert.equal(haiku.fallbackOpenTimeoutMs, 9500);
   assert.equal(haiku.fallbackFirstChunkTimeoutMs, 10000);
+
+  const luna = getLiveModelSpec('gpt-6-luna-fast');
+  assert.equal(luna.apiModelId, 'openai/gpt-6-luna');
+  assert.equal(luna.provider, 'openrouter');
+  assert.equal(luna.providerLabel, 'OpenRouter');
+  assert.equal(luna.shortLabel, 'Luna Fast');
+  assert.equal(luna.fullLabel, 'GPT 6 Luna Fast');
+  assert.equal(luna.tier, 'fast');
+  assert.equal(luna.pipeline, 'llm-tts');
+  assert.equal(luna.supportsTtsSelection, true);
+  assert.equal(luna.supportsGathering, true);
+  assert.equal(luna.supportsToneAndMemory, true);
+  assert.deepEqual(luna.requiredProviders, ['soniox', 'openrouter']);
+  assert.equal(luna.geminiThinkingLevel, undefined);
+  assert.equal(luna.anthropicThinkingMode, undefined);
+  assert.equal(luna.openrouterServiceTier, 'priority');
+  assert.equal(luna.maxOutputTokens, 1024);
+  assert.equal(luna.openTimeoutMs, 9500);
+  assert.equal(luna.firstChunkTimeoutMs, 10000);
+  assert.equal(luna.chunkStallTimeoutMs, 7500);
+  assert.equal(luna.fallbackModelId, 'gemini-4-hydrogen');
+  assert.equal(luna.fallbackProvider, 'gemini');
+  assert.equal(luna.fallbackThinkingLevel, 'low');
+  assert.equal(luna.fallbackOpenTimeoutMs, 9500);
+  assert.equal(luna.fallbackFirstChunkTimeoutMs, 10000);
 });
 
 test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs', () => {
@@ -191,12 +217,14 @@ test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs',
   assert.equal(isLiveModelId('gemini-4-hydrogen'), true);
   assert.equal(isLiveModelId('gemini-4-neon'), true);
   assert.equal(isLiveModelId('claude-haiku-5-5'), true);
+  assert.equal(isLiveModelId('gpt-6-luna-fast'), true);
 
   assert.equal(isLiveLlmModelId('soniox-direct'), false);
   assert.equal(isLiveLlmModelId('gemini-4-live'), false);
   assert.equal(isLiveLlmModelId('gemini-4-hydrogen'), true);
   assert.equal(isLiveLlmModelId('gemini-4-neon'), true);
   assert.equal(isLiveLlmModelId('claude-haiku-5-5'), true);
+  assert.equal(isLiveLlmModelId('gpt-6-luna-fast'), true);
 
   // Case/whitespace variants and friendly aliases are not raw canonical IDs
   for (const invalid of [
@@ -209,6 +237,9 @@ test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs',
     'neon',
     'haiku',
     'claude',
+    'luna',
+    'luna-fast',
+    'openrouter',
     'gemini-4-carbon',
     'gemini-4-argon',
     'gemini-3.5-flash-lite',
@@ -234,6 +265,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
   assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
   assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');
+  assert.equal(parseLiveModel('gpt-6-luna-fast'), 'gpt-6-luna-fast');
 
   // Case/whitespace normalization
   assert.equal(parseLiveModel('  SONIOX-DIRECT  '), 'soniox-direct');
@@ -241,6 +273,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('  GEMINI-4-HYDROGEN  '), 'gemini-4-hydrogen');
   assert.equal(parseLiveModel('\tGemini-4-Neon\n'), 'gemini-4-neon');
   assert.equal(parseLiveModel(' Claude-Haiku-5-5 '), 'claude-haiku-5-5');
+  assert.equal(parseLiveModel(' GPT-6-Luna-Fast '), 'gpt-6-luna-fast');
 
   // Aliases
   assert.equal(parseLiveModel('default'), 'soniox_gemini_polish');
@@ -258,6 +291,11 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('haiku'), 'claude-haiku-5-5');
   assert.equal(parseLiveModel('claude'), 'claude-haiku-5-5');
   assert.equal(parseLiveModel('  CLAUDE '), 'claude-haiku-5-5');
+  assert.equal(parseLiveModel('luna'), 'gpt-6-luna-fast');
+  assert.equal(parseLiveModel('luna-fast'), 'gpt-6-luna-fast');
+  assert.equal(parseLiveModel('gpt-6-luna'), 'gpt-6-luna-fast');
+  assert.equal(parseLiveModel('openrouter'), 'gpt-6-luna-fast');
+  assert.equal(parseLiveModel('openai/gpt-6-luna'), 'gpt-6-luna-fast');
 
   // Excluded/retired/unknown/non-string inputs fall back to DEFAULT_LIVE_MODEL
   for (const invalid of [
@@ -284,7 +322,7 @@ test('getLiveModelSpec returns matching spec and safely defaults on unknown runt
   assert.equal(getLiveModelSpec(unknownId).id, DEFAULT_LIVE_MODEL);
 });
 
-test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant across all 5 models in voice and textOnly modes', () => {
+test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant across all live models in voice and textOnly modes', () => {
   // soniox-direct
   assert.equal(
     buildLiveSessionModelName('soniox-direct', true),
@@ -372,6 +410,18 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
   assert.equal(
     buildLiveSessionModelName('claude-haiku-5-5', true, 'soniox-tts-rt-v2'),
     'soniox-stt-rt-v6+claude-haiku-5-5-text'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gpt-6-luna-fast', false),
+    'soniox-stt-rt-v6+gpt-6-luna-fast+soniox-tts-rt-v2'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gpt-6-luna-fast', false, 'gemini-3.8-tts'),
+    'soniox-stt-rt-v6+gpt-6-luna-fast+gemini-3.8-tts'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gpt-6-luna-fast', true),
+    'soniox-stt-rt-v6+gpt-6-luna-fast-text'
   );
 
   for (const spec of LIVE_MODELS) {
@@ -529,6 +579,14 @@ test('resolveLoadShedLiveConfig steps Neon -> Hydrogen minimal, Hydrogen low -> 
       modelId: 'claude-haiku-5-5',
       provider: 'anthropic',
       anthropicThinkingMode: 'disabled',
+      isShed: false,
+    }
+  );
+  assert.deepEqual(
+    resolveLoadShedLiveConfig(getLiveModelSpec('gpt-6-luna-fast')),
+    {
+      modelId: 'openai/gpt-6-luna',
+      provider: 'openrouter',
       isShed: false,
     }
   );

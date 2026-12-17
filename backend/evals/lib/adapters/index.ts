@@ -58,13 +58,19 @@ export function parseLiveVariant(rawId: string): {
     if (
       provider === 'gemini' ||
       provider === 'soniox' ||
-      provider === 'anthropic'
+      provider === 'anthropic' ||
+      provider === 'openrouter'
     ) {
       if (!requiresKeys.includes(provider)) requiresKeys.push(provider);
     }
   }
   if (requiresKeys.length === 0 && spec.provider !== 'apple') {
-    if (spec.provider === 'gemini' || spec.provider === 'soniox' || spec.provider === 'anthropic') {
+    if (
+      spec.provider === 'gemini' ||
+      spec.provider === 'soniox' ||
+      spec.provider === 'anthropic' ||
+      spec.provider === 'openrouter'
+    ) {
       requiresKeys.push(spec.provider);
     }
   }

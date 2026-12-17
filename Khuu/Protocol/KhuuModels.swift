@@ -111,6 +111,7 @@ public enum LiveModelProvider: String, Codable, Sendable {
     case soniox
     case gemini
     case anthropic
+    case openrouter
     case apple
 }
 
@@ -133,6 +134,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     case gemini4Hydrogen = "gemini-4-hydrogen"
     case gemini4Neon = "gemini-4-neon"
     case claudeHaiku55 = "claude-haiku-5-5"
+    case gpt6LunaFast = "gpt-6-luna-fast"
 
     public var id: String { rawValue }
 
@@ -147,6 +149,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .gemini4Hydrogen: return "Hydrogen"
         case .gemini4Neon: return "Neon"
         case .claudeHaiku55: return "Haiku 5.5"
+        case .gpt6LunaFast: return "Luna Fast"
         }
     }
 
@@ -161,12 +164,13 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
         case .gemini4Neon: return "Gemini 4 Neon"
         case .claudeHaiku55: return "Claude Haiku 5.5"
+        case .gpt6LunaFast: return "GPT 6 Luna Fast"
         }
     }
 
     public var supportsGathering: Bool {
         switch self {
-        case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: return true
+        case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: return true
         case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .gemini4Live: return false
         }
     }
@@ -809,7 +813,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         if !liveModel.supportsTtsSelection {
             return liveModel.fullLabel
         }
-        if liveModel == .sonioxDirect && liveTts == .sonioxTtsRtV2 {
+        if (liveModel == .sonioxDirect || liveModel == .sonioxStsV6),
+           liveTts == .sonioxTtsRtV2 {
             return liveModel.fullLabel
         }
         return "\(liveModel.shortLabel) · \(liveTts.label)"
@@ -895,6 +900,10 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
 }
 
 public struct ServerDevConfig: Codable, Sendable, Equatable {
+    public static let defaultMaxEndpointDelayMs = 1700
+    public static let defaultEmitTurnTelemetry = false
+    public static let supportedSonioxRegions: Set<String> = ["auto", "eu", "global"]
+
     public var maxEndpointDelayMs: Int?
     public var sonioxRegion: String?
     public var geminiThinkingLevel: String?
@@ -931,17 +940,25 @@ public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
     public let soniox: Bool
     public let gemini: Bool
     public let anthropic: Bool
+    public let openrouter: Bool
     public let apple: Bool
 
-    public init(soniox: Bool = false, gemini: Bool = false, anthropic: Bool = false, apple: Bool = false) {
+    public init(
+        soniox: Bool = false,
+        gemini: Bool = false,
+        anthropic: Bool = false,
+        openrouter: Bool = false,
+        apple: Bool = false
+    ) {
         self.soniox = soniox
         self.gemini = gemini
         self.anthropic = anthropic
+        self.openrouter = openrouter
         self.apple = apple
     }
 
     private enum CodingKeys: String, CodingKey {
-        case soniox, gemini, anthropic, apple
+        case soniox, gemini, anthropic, openrouter, apple
     }
 
     public init(from decoder: Decoder) throws {
@@ -949,6 +966,7 @@ public struct LiveCapabilitiesProviders: Codable, Sendable, Equatable {
         soniox = try c.decodeIfPresent(Bool.self, forKey: .soniox) ?? false
         gemini = try c.decodeIfPresent(Bool.self, forKey: .gemini) ?? false
         anthropic = try c.decodeIfPresent(Bool.self, forKey: .anthropic) ?? false
+        openrouter = try c.decodeIfPresent(Bool.self, forKey: .openrouter) ?? false
         apple = try c.decodeIfPresent(Bool.self, forKey: .apple) ?? false
     }
 }
@@ -1073,6 +1091,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 switch modelId {
                 case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
                 case .claudeHaiku55: provider = .anthropic
+                case .gpt6LunaFast: provider = .openrouter
                 case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
                 case .appleOffline: provider = .apple
                 }
@@ -1087,7 +1106,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .geminiLiveTranslate: pipeline = .geminiLiveTranslate
                 case .appleOffline: pipeline = .appleOffline
                 case .gemini4Live: pipeline = .geminiLiveNative
-                case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55: pipeline = .llmTts
+                case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: pipeline = .llmTts
                 }
             }
             parsedModels.append(

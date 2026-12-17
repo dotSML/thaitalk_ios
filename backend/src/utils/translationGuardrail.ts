@@ -23,21 +23,27 @@ export interface EvaluateTranslationGuardrailParams {
 }
 
 const THAI_SCALAR_RE = /[\u0E00-\u0E7F]/gu;
-const LATIN_LETTER_RE = /[A-Za-z]/g;
-const LATIN_SCRIPT_LETTER_RE = /\p{Script=Latin}/gu;
+const LATIN_LETTER_RE = /\p{Script=Latin}/gu;
+const LATIN_SCRIPT_WORD_RE = /\p{Script=Latin}+/gu;
 
-const EN_META_PHRASES: ReadonlyArray<string> = [
-  'nuance',
-  'in thai',
-  'literally means',
-  'polite particle',
-  'carries a',
-  'cultural',
-  'as an ai',
-  'here is the translation',
-  'this phrase means',
-  'would you like me to',
-  'note:',
+const EN_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+  { label: 'nuance', regex: /\bnuance\b/i },
+  { label: 'in thai', regex: /\bin thai\b/i },
+  { label: 'literally means', regex: /\bliterally means\b/i },
+  { label: 'polite particle', regex: /\bpolite particle\b/i },
+  {
+    label: 'carries a nuance',
+    regex: /\bcarries a (?:[A-Za-z]+[ ,]+){0,4}(?:nuance|connotation|tone)\b/i,
+  },
+  {
+    label: 'cultural note',
+    regex: /\bcultural (?:note|nuance|context|explanation|meaning)\b/i,
+  },
+  { label: 'as an ai', regex: /\bas an ai\b/i },
+  { label: 'here is the translation', regex: /\bhere(?:'s| is) the translation\b/i },
+  { label: 'this phrase means', regex: /\bthis phrase (?:means|carries)\b/i },
+  { label: 'would you like me to', regex: /\bwould you like me to\b/i },
+  { label: 'note:', regex: /\bnote\s*:/i },
 ];
 
 const TH_META_PHRASES: ReadonlyArray<string> = [
@@ -73,7 +79,13 @@ function stripSourceVerbatimLatinTokens(
   source: string
 ): string {
   if (!source) return output;
-  const tokens = output.match(/[A-Za-z]+/g);
+  const sourceTokens = new Set(
+    (source.match(LATIN_SCRIPT_WORD_RE) ?? []).map((token) =>
+      token.toLowerCase()
+    )
+  );
+  if (sourceTokens.size === 0) return output;
+  const tokens = output.match(LATIN_SCRIPT_WORD_RE);
   if (!tokens || tokens.length === 0) return output;
   let stripped = output;
   const seen = new Set<string>();
@@ -81,9 +93,12 @@ function stripSourceVerbatimLatinTokens(
     const key = token.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    if (source.toLowerCase().includes(key)) {
+    if (sourceTokens.has(key)) {
       stripped = stripped.replace(
-        new RegExp(`(?<![A-Za-z])${escapeRegExp(token)}(?![A-Za-z])`, 'gi'),
+        new RegExp(
+          `(?<!\\p{Script=Latin})${escapeRegExp(token)}(?!\\p{Script=Latin})`,
+          'giu'
+        ),
         ' '
       );
     }
@@ -99,6 +114,23 @@ function hasMetaPhraseAbsentFromSource(
   if (!outputLower.includes(phrase)) return false;
   if (sourceLower.includes(phrase)) return false;
   return true;
+}
+
+function findEnglishMetaLabel(
+  output: string,
+  outputLower: string,
+  sourceLower: string
+): string | null {
+  for (const { label, regex } of EN_META_PATTERNS) {
+    const match = regex.exec(output);
+    if (!match) continue;
+    const matchedLower = match[0].toLowerCase();
+    if (sourceLower.includes(matchedLower)) continue;
+    // Keep the lowercase quick-reject path for non-matching ASCII.
+    if (!outputLower.length) continue;
+    return label;
+  }
+  return null;
 }
 
 function sourceAsksAboutLanguage(sourceLower: string): boolean {
@@ -212,9 +244,9 @@ export function evaluateTranslationGuardrail(
         };
       }
     }
-  } else if (target === 'en') {
+  } else if (target === 'en' || target === 'et') {
     const thaiCount = countMatches(output, THAI_SCALAR_RE);
-    const latinCount = countMatches(output, LATIN_SCRIPT_LETTER_RE);
+    const latinCount = countMatches(output, LATIN_LETTER_RE);
     const alphaTotal = thaiCount + latinCount;
     if (alphaTotal > 0 && thaiCount / alphaTotal > 0.2) {
       return {
@@ -228,14 +260,13 @@ export function evaluateTranslationGuardrail(
   // 3. Bilingual meta-commentary blacklist (absent from source).
   const outputLower = output.toLowerCase();
   const sourceLower = source.toLowerCase();
-  for (const phrase of EN_META_PHRASES) {
-    if (hasMetaPhraseAbsentFromSource(outputLower, sourceLower, phrase)) {
-      return {
-        ok: false,
-        reason: 'meta_commentary',
-        detail: `meta phrase: ${phrase}`,
-      };
-    }
+  const metaLabel = findEnglishMetaLabel(output, outputLower, sourceLower);
+  if (metaLabel) {
+    return {
+      ok: false,
+      reason: 'meta_commentary',
+      detail: `meta phrase: ${metaLabel}`,
+    };
   }
   const matchedThaiMeta = TH_META_PHRASES.filter((phrase) =>
     hasMetaPhraseAbsentFromSource(outputLower, sourceLower, phrase)
@@ -245,9 +276,10 @@ export function evaluateTranslationGuardrail(
     // contain "ความหมายแฝง" etc. ("What's the nuance of kreng jai?" ->
     // "ความหมายแฝงของเกรงใจคืออะไร"). Only allow that narrow case when the
     // output remains short/question-shaped and contains no assistant preface.
-    const isQuestionLike = /(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*$/u.test(
-      output
-    );
+    const isQuestionLike =
+      /(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*(?:นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ้ะ)?\s*$/u.test(
+        output
+      );
     const shortEnough = outLen <= Math.max(srcLen * 1.8, 60);
     const allowedLiteralQuestion =
       target === 'th' &&
@@ -293,15 +325,18 @@ export function evaluateTranslationGuardrail(
   }
 
   // 4. Decoder-loop guard: compression ratio + repeated >=4-token spans.
+  // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
+  // higher gzip ratios than Latin; keep the ceiling calibrated per target.
   const utf8Bytes = Buffer.byteLength(output, 'utf8');
+  const maxCompressionRatio = target === 'th' ? 3.3 : 2.4;
   if (utf8Bytes > 80) {
     try {
       const compressedBytes = gzipSync(Buffer.from(output, 'utf8')).length;
-      if (compressedBytes > 0 && utf8Bytes / compressedBytes > 2.4) {
+      if (compressedBytes > 0 && utf8Bytes / compressedBytes > maxCompressionRatio) {
         return {
           ok: false,
           reason: 'repetition_loop',
-          detail: `compression ratio ${(utf8Bytes / compressedBytes).toFixed(2)}>2.4`,
+          detail: `compression ratio ${(utf8Bytes / compressedBytes).toFixed(2)}>${maxCompressionRatio}`,
         };
       }
     } catch {

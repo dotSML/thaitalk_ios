@@ -102,13 +102,14 @@ final class LiveWireFramesTests: XCTestCase {
         let ready = try ServerLiveFrame.decode(from: Data("""
         {"type":"ready","model":"soniox-hydrogen","liveModel":"gemini-4-hydrogen","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
         """.utf8))
-        guard case .ready(let model, let liveModel, let liveTts, let region, _, _) = ready else {
+        guard case .ready(let model, let liveModel, let liveTts, let region, _, _, let appliedDevConfig) = ready else {
             return XCTFail("Expected ready")
         }
         XCTAssertEqual(model, "soniox-hydrogen")
         XCTAssertEqual(liveModel, .gemini4Hydrogen)
         XCTAssertEqual(liveTts, .gemini38Tts)
         XCTAssertEqual(region, "eu")
+        XCTAssertNil(appliedDevConfig)
 
         // 2. inputTranscript
         let input = try ServerLiveFrame.decode(from: Data("""
@@ -260,7 +261,7 @@ final class LiveWireFramesTests: XCTestCase {
     func testServerFrameDecodeSurvivesUnknownOptionalEnums() throws {
         let readyJson = #"{"type":"ready","model":"future-model-9","liveModel":"future-live-9","liveTts":"future-tts-9","sttRegion":"eu"}"#
         let readyFrame = try ServerLiveFrame.decode(from: Data(readyJson.utf8))
-        if case .ready(let model, let liveModel, let liveTts, let sttRegion, _, _) = readyFrame {
+        if case .ready(let model, let liveModel, let liveTts, let sttRegion, _, _, _) = readyFrame {
             XCTAssertEqual(model, "future-model-9")
             XCTAssertNil(liveModel)
             XCTAssertNil(liveTts)

@@ -360,13 +360,74 @@ final class CarPlaySupportTests: XCTestCase {
 
         bus.onAction = { action in
             received.append(action)
+            return true
         }
         XCTAssertTrue(bus.dispatch(.toggleMute))
         XCTAssertTrue(bus.dispatch(.replayLast))
         XCTAssertTrue(bus.dispatch(.stopLive))
         XCTAssertEqual(received, [.toggleMute, .replayLast, .stopLive])
 
+        // Idle/cold in-process session declines the action so intents can clear orphaned activities.
+        bus.onAction = { _ in false }
+        XCTAssertFalse(bus.dispatch(.toggleMute))
+        XCTAssertFalse(bus.dispatch(.replayLast))
+        XCTAssertFalse(bus.dispatch(.stopLive))
+
         bus.onAction = nil
         XCTAssertFalse(bus.dispatch(.stopLive))
+    }
+
+    @MainActor
+    func testNowPlayingArtworkSingleFlightThrottlesRapidPartialTokenBursts() async {
+        let controller = NowPlayingSessionController()
+        controller.isEnabled = true
+        defer { controller.deactivate() }
+
+        let snapshot = CarPlaySurfaceSnapshot(
+            status: .translating,
+            isMuted: false,
+            isPlayingAudio: false,
+            sourceLang: .en,
+            targetLang: .th,
+            partnerLang: .en,
+            speakerName: "Sten",
+            originalText: "Hello",
+            translatedText: "กำลังแปล",
+            phoneticText: "",
+            tone: .couple,
+            isGathering: false,
+            isCarAudio: true,
+            carPortName: "CarPlay",
+            isVoiceOutputEnabled: true,
+            isStreamingPartial: true,
+            turnSequence: 1
+        )
+        controller.activate(snapshot: snapshot)
+
+        for idx in 0..<20 {
+            let next = CarPlaySurfaceSnapshot(
+                status: .translating,
+                isMuted: false,
+                isPlayingAudio: false,
+                sourceLang: .en,
+                targetLang: .th,
+                partnerLang: .en,
+                speakerName: "Sten",
+                originalText: "Hello",
+                translatedText: "กำลังแปล \(idx)",
+                phoneticText: "",
+                tone: .couple,
+                isGathering: false,
+                isCarAudio: true,
+                carPortName: "CarPlay",
+                isVoiceOutputEnabled: true,
+                isStreamingPartial: true,
+                turnSequence: idx + 2
+            )
+            controller.update(snapshot: next)
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertLessThanOrEqual(controller.artworkRenderLaunchCount, 3)
     }
 }

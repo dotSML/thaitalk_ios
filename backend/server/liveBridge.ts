@@ -44,6 +44,7 @@ import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
 import { parseSpeakerMemoryFromQuery } from '../src/utils/speakerMemoryLogic.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import { isGeminiConfigured } from './geminiClient.ts';
+import { isOpenRouterConfigured } from './openrouterClient.ts';
 import {
   getTrustedClientIpFromRequest,
   isServerProduction,
@@ -81,6 +82,11 @@ const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'neon',
   'haiku',
   'claude',
+  'luna',
+  'luna-fast',
+  'gpt-6-luna',
+  'gpt-6-luna-fast',
+  'openrouter',
   'default',
   'polish',
   'soniox-gemini-polish',
@@ -152,6 +158,7 @@ export interface AttachLiveTranslateOptions {
   getSonioxApiKey?: () => string | undefined;
   getGeminiApiKey?: () => string | undefined;
   getAnthropicApiKey?: () => string | undefined;
+  getOpenRouterApiKey?: () => string | undefined;
   connectUnified?: typeof connectUnifiedLiveBridge;
   /** Optional auth verifier for WebSocket upgrades (returns false -> HTTP 401). */
   verifyAuth?: (req: http.IncomingMessage) => boolean;
@@ -166,6 +173,7 @@ interface ProviderKeyReaders {
   readSonioxKey: () => string | undefined;
   readGeminiKey: () => string | undefined;
   readAnthropicKey: () => string | undefined;
+  readOpenRouterKey: () => string | undefined;
 }
 
 function validateEngineProviderKeys(
@@ -185,6 +193,9 @@ function validateEngineProviderKeys(
   const geminiRaw = readers.readGeminiKey();
   const geminiAvailable = isGeminiConfigured(geminiRaw);
   const anthropicAvailable = isAnthropicConfigured(readers.readAnthropicKey());
+  const openrouterAvailable = isOpenRouterConfigured(
+    readers.readOpenRouterKey()
+  );
 
   let effectiveLiveModel: LiveModelId = params.liveModel;
   let spec = getLiveModelSpec(effectiveLiveModel);
@@ -230,6 +241,8 @@ function validateEngineProviderKeys(
       ? 'gemini-4-hydrogen'
       : anthropicAvailable
       ? 'claude-haiku-5-5'
+      : openrouterAvailable
+      ? 'gpt-6-luna-fast'
       : 'gemini-4-hydrogen';
     spec = getLiveModelSpec(effectiveLiveModel);
   }
@@ -251,6 +264,14 @@ function validateEngineProviderKeys(
         closeReason: 'ANTHROPIC_API_KEY not configured',
       };
     }
+    if (requiredProvider === 'openrouter' && !openrouterAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Translation service is not configured on this server (missing OPENROUTER_API_KEY).',
+        closeReason: 'OPENROUTER_API_KEY not configured',
+      };
+    }
   }
 
   let effectiveLiveTts: LiveTtsBackend = params.liveTts;
@@ -258,6 +279,7 @@ function validateEngineProviderKeys(
     effectiveLiveTts === 'gemini-3.8-tts' &&
     !geminiAvailable &&
     (effectiveLiveModel === 'claude-haiku-5-5' ||
+      effectiveLiveModel === 'gpt-6-luna-fast' ||
       effectiveLiveModel === 'soniox-direct' ||
       effectiveLiveModel === 'soniox_sts_v6' ||
       effectiveLiveModel === 'soniox_gemini_polish')
@@ -416,6 +438,40 @@ function mapSonioxBridgeError(err: unknown): {
       fatal: true,
     };
   }
+  if (/OPENROUTER_API_KEY/i.test(raw)) {
+    return {
+      message:
+        /(?:authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|bearer|token|credentials)|user not found)/i.test(
+          raw
+        )
+          ? 'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.'
+          : 'Translation service is not configured on this server (missing OPENROUTER_API_KEY).',
+      fatal: true,
+    };
+  }
+  if (
+    /OpenRouter.*(?:credit balance|insufficient.?credits|spend limit|\b402\b)|insufficient.?credits/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'OpenRouter API credit balance or spend limit reached. Please check your OpenRouter billing settings.',
+      fatal: true,
+    };
+  }
+  if (
+    !/invalid_request_error/i.test(raw) &&
+    /OpenRouter.*(?:authentication|permission|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|bearer|token|credentials)|user not found)|OpenRouter API \((?:401|403)\b/i.test(
+      raw
+    )
+  ) {
+    return {
+      message:
+        'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.',
+      fatal: true,
+    };
+  }
   if (/ANTHROPIC_API_KEY/i.test(raw)) {
     return {
       message:
@@ -522,7 +578,8 @@ function mapSonioxBridgeError(err: unknown): {
 /**
  * Attaches the `/ws/live-translate` WebSocket gateway backed by the single
  * unified Always-Soniox live bridge (`soniox-direct`, `gemini-4-live`,
- * `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`).
+ * `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`,
+ * `gpt-6-luna-fast`).
  */
 export function attachLiveTranslateWebSocket(
   server: http.Server,
@@ -545,6 +602,8 @@ export function attachLiveTranslateWebSocket(
     options?.getGeminiApiKey ?? (() => process.env.GEMINI_API_KEY);
   const readAnthropicKey =
     options?.getAnthropicApiKey ?? (() => process.env.ANTHROPIC_API_KEY);
+  const readOpenRouterKey =
+    options?.getOpenRouterApiKey ?? (() => process.env.OPENROUTER_API_KEY);
 
   server.on('upgrade', (request, socket, head) => {
     const rejectUpgrade = (statusLine: string) => {
@@ -630,7 +689,7 @@ export function attachLiveTranslateWebSocket(
     void handleClientConnection(
       clientWs,
       req,
-      { readSonioxKey, readGeminiKey, readAnthropicKey },
+      { readSonioxKey, readGeminiKey, readAnthropicKey, readOpenRouterKey },
       options?.connectUnified ?? connectUnifiedLiveBridge,
       {
         maxClientAudioBufferedBytes:
@@ -689,6 +748,19 @@ async function handleClientConnection(
     SanitizedGatheringSpeakerUpdate
   >();
   let pendingPreReadyDevConfigUpdate: Partial<ServerDevConfig> | null = null;
+  const pendingPreReadyControlFrames: ClientLiveFrame[] = [];
+  const PRE_READY_CONTROL_TYPES = new Set<string>([
+    'toneUpdate',
+    'genderUpdate',
+    'voiceOutputUpdate',
+    'contextSeed',
+    'memoryUpdate',
+    'ambientUpdate',
+    'partner_profile',
+    'cancelPlayback',
+    'playbackState',
+    'playback_progress',
+  ]);
 
   const sessionStartedAt = Date.now();
   let lastActivityAt = sessionStartedAt;
@@ -826,6 +898,7 @@ async function handleClientConnection(
     resolveSessionInit = null;
     pendingGatheringSpeakerUpdates.clear();
     pendingPreReadyDevConfigUpdate = null;
+    pendingPreReadyControlFrames.length = 0;
     clearInterval(keepaliveInterval);
     closeBridge();
   };
@@ -921,6 +994,18 @@ async function handleClientConnection(
                 : {}),
             });
           }
+        }
+        return;
+      }
+
+      if (
+        !protocolGuard.isSetupComplete() &&
+        'type' in msg &&
+        PRE_READY_CONTROL_TYPES.has(msg.type)
+      ) {
+        // Buffer control frames sent between sessionInit and ready instead of blackholing them.
+        if (pendingPreReadyControlFrames.length < 64) {
+          pendingPreReadyControlFrames.push(msg);
         }
         return;
       }
@@ -1365,6 +1450,20 @@ async function handleClientConnection(
           ? { appliedDevConfig }
           : {}),
       });
+    }
+    if (
+      !clientClosed &&
+      clientWs.readyState === WebSocket.OPEN &&
+      pendingPreReadyControlFrames.length > 0
+    ) {
+      const queuedControls = pendingPreReadyControlFrames.splice(0);
+      for (const queued of queuedControls) {
+        try {
+          clientWs.emit('message', Buffer.from(JSON.stringify(queued)));
+        } catch {
+          // Ignore malformed buffered control frame
+        }
+      }
     }
     if (
       !clientClosed &&

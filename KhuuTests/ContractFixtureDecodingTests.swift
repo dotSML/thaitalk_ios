@@ -25,18 +25,35 @@ final class ContractFixtureDecodingTests: XCTestCase {
         XCTAssertTrue(caps.providers.soniox)
         XCTAssertTrue(caps.providers.gemini)
         XCTAssertFalse(caps.providers.anthropic)
+        XCTAssertFalse(caps.providers.openrouter)
         XCTAssertTrue(caps.providers.apple)
         XCTAssertEqual(caps.defaultModel, .sonioxGeminiPolish)
-        XCTAssertEqual(caps.models.count, 9)
+        XCTAssertEqual(caps.models.count, 10)
         XCTAssertTrue(caps.models.contains { $0.id == .sonioxStsV6 && $0.pipeline == .sonioxDirect })
         XCTAssertTrue(caps.models.contains { $0.id == .sonioxGeminiPolish && $0.pipeline == .sonioxGeminiPolish })
         XCTAssertTrue(caps.models.contains { $0.id == .geminiLiveTranslate && $0.pipeline == .geminiLiveTranslate })
         XCTAssertTrue(caps.models.contains { $0.id == .appleOffline && $0.pipeline == .appleOffline })
+        XCTAssertTrue(caps.models.contains {
+            $0.id == .gpt6LunaFast &&
+            $0.provider == .openrouter &&
+            $0.pipeline == .llmTts &&
+            $0.available == false &&
+            $0.supportsGathering == true
+        })
         XCTAssertEqual(caps.defaultTts, .sonioxTtsRtV2)
         XCTAssertEqual(caps.ttsBackends.count, 2)
         XCTAssertEqual(caps.defaultProModel, .sonioxGeminiPolish)
-        XCTAssertEqual(caps.proModels?.count, 3)
+        XCTAssertEqual(caps.proModels?.count, 4)
+        XCTAssertTrue(caps.proModels?.contains { $0.id == .gpt6LunaFast && $0.provider == "openrouter" } == true)
         XCTAssertEqual(caps.devConfigEnabled, true)
+
+        // Older server payloads without the OpenRouter flags still decode cleanly.
+        let legacyProviders = try JSONDecoder().decode(
+            LiveCapabilitiesProviders.self,
+            from: Data(#"{"soniox":true,"gemini":false,"anthropic":true,"apple":true}"#.utf8)
+        )
+        XCTAssertFalse(legacyProviders.openrouter)
+        XCTAssertTrue(legacyProviders.anthropic)
     }
 
     func testDecodeHttpTranslateFixture() throws {

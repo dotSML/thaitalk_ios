@@ -59,6 +59,11 @@ test('parseTextVariant canonicalizes ids and rejects audio-only/unknown models',
   assert.equal(claude.variant?.info.id, 'llm-tts:claude-haiku-5-5');
   assert.deepEqual(claude.variant?.info.requiresKeys, ['anthropic']);
 
+  const luna = parseTextVariant('llm-tts:gpt-6-luna-fast');
+  assert.equal(luna.variant?.info.id, 'llm-tts:gpt-6-luna-fast');
+  assert.deepEqual(luna.variant?.info.requiresKeys, ['openrouter']);
+  assert.equal(luna.variant?.apiModelId, 'openai/gpt-6-luna');
+
   const audioOnly = parseTextVariant('llm-tts:soniox_sts_v6');
   assert.match(audioOnly.error ?? '', /--tier live/);
   const streamOnly = parseTextVariant('soniox_gemini_polish');
@@ -81,6 +86,7 @@ test('resolveVariantSelection expands default/all, deduplicates, and reports inv
   const ids = textAll.variants.map((v) => v.info.id);
   assert.ok(ids.includes('llm-tts:gemini-4-neon'));
   assert.ok(ids.includes('llm-tts:claude-haiku-5-5'));
+  assert.ok(ids.includes('llm-tts:gpt-6-luna-fast'));
   assert.equal(new Set(ids).size, ids.length);
 
   const liveDefault = resolveVariantSelection('live', ['default']);

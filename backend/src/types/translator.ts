@@ -4,9 +4,21 @@ export type LanguageCode = PartnerLanguage | 'th';
 
 export type ToneRegister = 'couple' | 'casual' | 'polite';
 
-export type LiveModelProvider = 'soniox' | 'gemini' | 'anthropic' | 'apple';
+export type LiveModelProvider =
+  | 'soniox'
+  | 'gemini'
+  | 'anthropic'
+  | 'openrouter'
+  | 'apple';
 
 export type LiveLlmProvider = Exclude<LiveModelProvider, 'soniox' | 'apple'>;
+
+export type OpenRouterServiceTier =
+  | 'default'
+  | 'flex'
+  | 'priority'
+  | 'fast'
+  | 'ultrafast';
 
 export type LiveModelId =
   | 'soniox_sts_v6'
@@ -17,12 +29,14 @@ export type LiveModelId =
   | 'gemini-4-live'
   | 'gemini-4-hydrogen'
   | 'gemini-4-neon'
-  | 'claude-haiku-5-5';
+  | 'claude-haiku-5-5'
+  | 'gpt-6-luna-fast';
 
 export type LiveLlmModelId =
   | 'gemini-4-hydrogen'
   | 'gemini-4-neon'
-  | 'claude-haiku-5-5';
+  | 'claude-haiku-5-5'
+  | 'gpt-6-luna-fast';
 
 export type LiveTtsBackend = 'gemini-3.8-tts' | 'soniox-tts-rt-v2';
 

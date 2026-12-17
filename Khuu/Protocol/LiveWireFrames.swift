@@ -471,7 +471,8 @@ public enum ServerLiveFrame: Sendable, Equatable {
         liveTts: LiveTtsBackend?,
         sttRegion: String?,
         engine: String? = nil,
-        engineSubMode: String? = nil
+        engineSubMode: String? = nil,
+        appliedDevConfig: ServerDevConfig? = nil
     )
     case inputTranscript(
         text: String,
@@ -544,132 +545,154 @@ public enum ServerLiveFrame: Sendable, Equatable {
     }
 
     public static func decode(from data: Data) throws -> ServerLiveFrame {
-        let raw = try JSONDecoder().decode(RawServerFrame.self, from: data)
-        let parsedSourceLang = raw.sourceLang.flatMap { LanguageCode(rawValue: $0) }
-        let parsedTargetLang = raw.targetLang.flatMap { LanguageCode(rawValue: $0) }
-        let parsedLiveModel = raw.liveModel.flatMap { LiveModelId(rawValue: $0) }
-        let parsedLiveTts = raw.liveTts.flatMap { LiveTtsBackend(rawValue: $0) }
-        let parsedVoiceStatus = raw.speakerVoiceStatus.flatMap { GatheringSpeakerVoiceStatus(rawValue: $0) }
-        let parsedHealthCode = raw.code.flatMap { LiveHealthEventCode(rawValue: $0) }
-        switch raw.type {
+        let envelope = try JSONDecoder().decode(TypeEnvelope.self, from: data)
+        let decoder = JSONDecoder()
+        switch envelope.type {
         case "ready":
+            let p = try decoder.decode(ReadyPayload.self, from: data)
             return .ready(
-                model: raw.model ?? "",
-                liveModel: parsedLiveModel,
-                liveTts: parsedLiveTts,
-                sttRegion: raw.sttRegion,
-                engine: raw.engine,
-                engineSubMode: raw.engineSubMode
+                model: p.model ?? "",
+                liveModel: p.liveModel.flatMap(LiveModelId.init(rawValue:)),
+                liveTts: p.liveTts.flatMap(LiveTtsBackend.init(rawValue:)),
+                sttRegion: p.sttRegion,
+                engine: p.engine,
+                engineSubMode: p.engineSubMode,
+                appliedDevConfig: p.appliedDevConfig
             )
         case "inputTranscript":
+            let p = try decoder.decode(InputTranscriptPayload.self, from: data)
             return .inputTranscript(
-                text: raw.text ?? "",
-                turnId: raw.turnId ?? 0,
-                sourceLang: parsedSourceLang,
-                targetLang: parsedTargetLang,
-                provisional: raw.provisional ?? false,
-                avgConfidence: raw.avgConfidence,
-                uncertainSpans: raw.uncertainSpans,
-                speakingRateWpm: raw.speakingRateWpm,
-                echoFiltered: raw.echoFiltered ?? false,
-                speakerId: raw.speakerId,
-                speakerLabel: raw.speakerLabel,
-                speakerColorIndex: raw.speakerColorIndex,
-                speakerVoiceStatus: parsedVoiceStatus,
-                turnSeq: raw.turnSeq,
-                segmentId: raw.segmentId
+                text: p.text ?? "",
+                turnId: p.turnId ?? 0,
+                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+                provisional: p.provisional ?? false,
+                avgConfidence: p.avgConfidence,
+                uncertainSpans: p.uncertainSpans,
+                speakingRateWpm: p.speakingRateWpm,
+                echoFiltered: p.echoFiltered ?? false,
+                speakerId: p.speakerId,
+                speakerLabel: p.speakerLabel,
+                speakerColorIndex: p.speakerColorIndex,
+                speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
+                turnSeq: p.turnSeq,
+                segmentId: p.segmentId
             )
         case "outputTranscript":
+            let p = try decoder.decode(OutputTranscriptPayload.self, from: data)
             return .outputTranscript(
-                text: raw.text ?? "",
-                turnId: raw.turnId ?? 0,
-                sourceLang: parsedSourceLang,
-                targetLang: parsedTargetLang,
-                turnSeq: raw.turnSeq,
-                segmentId: raw.segmentId
+                text: p.text ?? "",
+                turnId: p.turnId ?? 0,
+                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+                turnSeq: p.turnSeq,
+                segmentId: p.segmentId
             )
         case "audio":
-            return .audio(base64Pcm24k: raw.audio ?? "", turnId: raw.turnId ?? 0, targetLang: parsedTargetLang)
+            let p = try decoder.decode(AudioPayload.self, from: data)
+            return .audio(
+                base64Pcm24k: p.audio ?? "",
+                turnId: p.turnId ?? 0,
+                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:))
+            )
         case "turnProgress":
-            return .turnProgress(turnId: raw.turnId ?? 0)
+            let p = try decoder.decode(TurnProgressPayload.self, from: data)
+            return .turnProgress(turnId: p.turnId ?? 0)
         case "turnComplete":
+            let p = try decoder.decode(TurnCompletePayload.self, from: data)
             return .turnComplete(
-                empty: raw.empty ?? false,
-                turnId: raw.turnId ?? 0,
-                sourceLang: parsedSourceLang,
-                targetLang: parsedTargetLang,
-                echoFiltered: raw.echoFiltered ?? false,
-                avgConfidence: raw.avgConfidence,
-                uncertainSpans: raw.uncertainSpans,
-                speakingRateWpm: raw.speakingRateWpm,
-                speakerId: raw.speakerId,
-                speakerLabel: raw.speakerLabel,
-                speakerColorIndex: raw.speakerColorIndex,
-                speakerVoiceStatus: parsedVoiceStatus,
-                telemetry: raw.telemetry,
-                turnSeq: raw.turnSeq,
-                segmentId: raw.segmentId
+                empty: p.empty ?? false,
+                turnId: p.turnId ?? 0,
+                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+                echoFiltered: p.echoFiltered ?? false,
+                avgConfidence: p.avgConfidence,
+                uncertainSpans: p.uncertainSpans,
+                speakingRateWpm: p.speakingRateWpm,
+                speakerId: p.speakerId,
+                speakerLabel: p.speakerLabel,
+                speakerColorIndex: p.speakerColorIndex,
+                speakerVoiceStatus: p.speakerVoiceStatus.flatMap(GatheringSpeakerVoiceStatus.init(rawValue:)),
+                telemetry: p.telemetry,
+                turnSeq: p.turnSeq,
+                segmentId: p.segmentId
             )
         case "guardrail_event":
+            let p = try decoder.decode(GuardrailEventPayload.self, from: data)
             return .guardrailEvent(
-                turnId: raw.turnId,
-                reason: raw.reason ?? "meta_commentary",
-                detail: raw.detail,
-                action: raw.action ?? "rejected",
-                targetLang: parsedTargetLang,
-                atMs: raw.atMs
+                turnId: p.turnId,
+                reason: p.reason ?? "meta_commentary",
+                detail: p.detail,
+                action: p.action ?? "rejected",
+                targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
+                atMs: p.atMs
             )
         case "bargeIn":
-            return .bargeIn(turnId: raw.turnId, sourceLang: parsedSourceLang, text: raw.text)
+            let p = try decoder.decode(BargeInPayload.self, from: data)
+            return .bargeIn(
+                turnId: p.turnId,
+                sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
+                text: p.text
+            )
         case "health":
-            if let code = parsedHealthCode {
+            let p = try decoder.decode(HealthPayload.self, from: data)
+            if let code = p.code.flatMap(LiveHealthEventCode.init(rawValue:)) {
                 return .health(
                     LiveHealthEvent(
                         code: code,
-                        severity: raw.severity ?? "info",
-                        message: raw.message,
-                        detail: raw.detail,
-                        atMs: raw.atMs ?? (Date().timeIntervalSince1970 * 1000)
+                        severity: p.severity ?? "info",
+                        message: p.message,
+                        detail: p.detail,
+                        atMs: p.atMs ?? (Date().timeIntervalSince1970 * 1000)
                     )
                 )
             }
             return .unknown("health")
         case "devTelemetry":
-            return .devTelemetry(raw.telemetry ?? LiveTurnTelemetry())
+            let p = try decoder.decode(DevTelemetryPayload.self, from: data)
+            return .devTelemetry(p.telemetry ?? LiveTurnTelemetry())
         case "devConfigAck":
+            let p = try decoder.decode(DevConfigAckPayload.self, from: data)
             return .devConfigAck(
-                pendingRestartKeys: raw.pendingRestartKeys ?? [],
-                appliedDevConfig: raw.appliedDevConfig
+                pendingRestartKeys: p.pendingRestartKeys ?? [],
+                appliedDevConfig: p.appliedDevConfig
             )
         case "gatheringSpeaker":
-            if let speaker = raw.speaker {
+            let p = try decoder.decode(GatheringSpeakerPayload.self, from: data)
+            if let speaker = p.speaker {
                 return .gatheringSpeaker(speaker)
             }
             return .unknown("gatheringSpeaker")
         case "error":
+            let p = try decoder.decode(ErrorPayload.self, from: data)
             return .error(
-                message: firstNonEmpty(raw.error, raw.message) ?? "Live voice connection interrupted.",
-                fatal: raw.fatal ?? false
+                message: firstNonEmpty(p.error, p.message) ?? "Live voice connection interrupted.",
+                fatal: p.fatal ?? false
             )
         case "pong":
             return .pong
         default:
-            return .unknown(raw.type)
+            return .unknown(envelope.type)
         }
     }
 
-    private struct RawServerFrame: Decodable {
+    private struct TypeEnvelope: Decodable {
         let type: String
+    }
+
+    private struct ReadyPayload: Decodable {
         let model: String?
         let engine: String?
         let engineSubMode: String?
         let liveModel: String?
         let liveTts: String?
         let sttRegion: String?
+        let appliedDevConfig: ServerDevConfig?
+    }
+
+    private struct InputTranscriptPayload: Decodable {
         let text: String?
-        let audio: String?
         let turnId: Int?
-        let empty: Bool?
         let sourceLang: String?
         let targetLang: String?
         let provisional: Bool?
@@ -681,74 +704,109 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let speakerLabel: String?
         let speakerColorIndex: Int?
         let speakerVoiceStatus: String?
+        let turnSeq: Int?
+        let segmentId: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case text, turnId, sourceLang, targetLang, provisional, avgConfidence
+            case uncertainSpans, speakingRateWpm, echoFiltered, speakerId, speakerLabel
+            case speakerColorIndex, speakerVoiceStatus
+            case turnSeq = "turn_seq"
+            case segmentId = "segment_id"
+        }
+    }
+
+    private struct OutputTranscriptPayload: Decodable {
+        let text: String?
+        let turnId: Int?
+        let sourceLang: String?
+        let targetLang: String?
+        let turnSeq: Int?
+        let segmentId: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case text, turnId, sourceLang, targetLang
+            case turnSeq = "turn_seq"
+            case segmentId = "segment_id"
+        }
+    }
+
+    private struct AudioPayload: Decodable {
+        let audio: String?
+        let turnId: Int?
+        let targetLang: String?
+    }
+
+    private struct TurnProgressPayload: Decodable {
+        let turnId: Int?
+    }
+
+    private struct TurnCompletePayload: Decodable {
+        let empty: Bool?
+        let turnId: Int?
+        let sourceLang: String?
+        let targetLang: String?
+        let echoFiltered: Bool?
+        let avgConfidence: Double?
+        let uncertainSpans: [UncertainSpan]?
+        let speakingRateWpm: Double?
+        let speakerId: String?
+        let speakerLabel: String?
+        let speakerColorIndex: Int?
+        let speakerVoiceStatus: String?
         let telemetry: LiveTurnTelemetry?
+        let turnSeq: Int?
+        let segmentId: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case empty, turnId, sourceLang, targetLang, echoFiltered, avgConfidence
+            case uncertainSpans, speakingRateWpm, speakerId, speakerLabel
+            case speakerColorIndex, speakerVoiceStatus, telemetry
+            case turnSeq = "turn_seq"
+            case segmentId = "segment_id"
+        }
+    }
+
+    private struct GuardrailEventPayload: Decodable {
+        let turnId: Int?
+        let reason: String?
+        let detail: String?
+        let action: String?
+        let targetLang: String?
+        let atMs: Double?
+    }
+
+    private struct BargeInPayload: Decodable {
+        let turnId: Int?
+        let sourceLang: String?
+        let text: String?
+    }
+
+    private struct HealthPayload: Decodable {
         let code: String?
         let severity: String?
         let message: String?
         let detail: String?
         let atMs: Double?
+    }
+
+    private struct DevTelemetryPayload: Decodable {
+        let telemetry: LiveTurnTelemetry?
+    }
+
+    private struct DevConfigAckPayload: Decodable {
         let appliedDevConfig: ServerDevConfig?
         let pendingRestartKeys: [String]?
+    }
+
+    private struct GatheringSpeakerPayload: Decodable {
         let speaker: GatheringSpeakerProfile?
+    }
+
+    private struct ErrorPayload: Decodable {
         let error: String?
+        let message: String?
         let fatal: Bool?
-        let turnSeq: Int?
-        let segmentId: String?
-        let reason: String?
-        let action: String?
-
-        private enum CodingKeys: String, CodingKey {
-            case type, model, engine, engineSubMode, liveModel, liveTts, sttRegion
-            case text, audio, turnId, empty, sourceLang, targetLang, provisional
-            case avgConfidence, uncertainSpans, speakingRateWpm, echoFiltered
-            case speakerId, speakerLabel, speakerColorIndex, speakerVoiceStatus
-            case telemetry, code, severity, message, detail, atMs
-            case appliedDevConfig, pendingRestartKeys, speaker, error, fatal
-            case turnSeq = "turn_seq"
-            case segmentId = "segment_id"
-            case reason, action
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            type = try c.decode(String.self, forKey: .type)
-            model = try c.decodeIfPresent(String.self, forKey: .model)
-            engine = try c.decodeIfPresent(String.self, forKey: .engine)
-            engineSubMode = try c.decodeIfPresent(String.self, forKey: .engineSubMode)
-            liveModel = try c.decodeIfPresent(String.self, forKey: .liveModel)
-            liveTts = try c.decodeIfPresent(String.self, forKey: .liveTts)
-            sttRegion = try c.decodeIfPresent(String.self, forKey: .sttRegion)
-            text = try c.decodeIfPresent(String.self, forKey: .text)
-            audio = try c.decodeIfPresent(String.self, forKey: .audio)
-            turnId = try c.decodeIfPresent(Int.self, forKey: .turnId)
-            empty = try c.decodeIfPresent(Bool.self, forKey: .empty)
-            sourceLang = try c.decodeIfPresent(String.self, forKey: .sourceLang)
-            targetLang = try c.decodeIfPresent(String.self, forKey: .targetLang)
-            provisional = try c.decodeIfPresent(Bool.self, forKey: .provisional)
-            avgConfidence = try c.decodeIfPresent(Double.self, forKey: .avgConfidence)
-            uncertainSpans = try c.decodeIfPresent([UncertainSpan].self, forKey: .uncertainSpans)
-            speakingRateWpm = try c.decodeIfPresent(Double.self, forKey: .speakingRateWpm)
-            echoFiltered = try c.decodeIfPresent(Bool.self, forKey: .echoFiltered)
-            speakerId = try c.decodeIfPresent(String.self, forKey: .speakerId)
-            speakerLabel = try c.decodeIfPresent(String.self, forKey: .speakerLabel)
-            speakerColorIndex = try c.decodeIfPresent(Int.self, forKey: .speakerColorIndex)
-            speakerVoiceStatus = try c.decodeIfPresent(String.self, forKey: .speakerVoiceStatus)
-            telemetry = try c.decodeIfPresent(LiveTurnTelemetry.self, forKey: .telemetry)
-            code = try c.decodeIfPresent(String.self, forKey: .code)
-            severity = try c.decodeIfPresent(String.self, forKey: .severity)
-            message = try c.decodeIfPresent(String.self, forKey: .message)
-            detail = try c.decodeIfPresent(String.self, forKey: .detail)
-            atMs = try c.decodeIfPresent(Double.self, forKey: .atMs)
-            appliedDevConfig = try c.decodeIfPresent(ServerDevConfig.self, forKey: .appliedDevConfig)
-            pendingRestartKeys = try c.decodeIfPresent([String].self, forKey: .pendingRestartKeys)
-            speaker = try c.decodeIfPresent(GatheringSpeakerProfile.self, forKey: .speaker)
-            error = try c.decodeIfPresent(String.self, forKey: .error)
-            fatal = try c.decodeIfPresent(Bool.self, forKey: .fatal)
-            turnSeq = try c.decodeIfPresent(Int.self, forKey: .turnSeq)
-            segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
-            reason = try c.decodeIfPresent(String.self, forKey: .reason)
-            action = try c.decodeIfPresent(String.self, forKey: .action)
-        }
     }
 }
 

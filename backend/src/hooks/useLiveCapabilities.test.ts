@@ -19,6 +19,7 @@ function makeCapabilities(
     soniox: boolean;
     gemini: boolean;
     anthropic: boolean;
+    openrouter?: boolean;
     apple?: boolean;
   },
   overrides?: {
@@ -28,6 +29,7 @@ function makeCapabilities(
 ): LiveCapabilities {
   const resolvedProviders = {
     ...providers,
+    openrouter: providers.openrouter ?? false,
     apple: providers.apple ?? true,
   };
   return {
@@ -110,7 +112,12 @@ test('resolveEffectiveLiveModel handles null capabilities for normal and gatheri
 });
 
 test('resolveEffectiveLiveModel keeps savedModel when available across all models', () => {
-  const caps = makeCapabilities({ soniox: true, gemini: true, anthropic: true });
+  const caps = makeCapabilities({
+    soniox: true,
+    gemini: true,
+    anthropic: true,
+    openrouter: true,
+  });
 
   for (const spec of LIVE_MODELS) {
     const res = resolveEffectiveLiveModel(spec.id, caps);
@@ -174,12 +181,28 @@ test('resolveEffectiveLiveModel follows exact fallback order when saved model pr
     'gemini-4-hydrogen',
     'gemini-4-neon',
     'claude-haiku-5-5',
+    'gpt-6-luna-fast',
   ] as const) {
     const res = resolveEffectiveLiveModel(unavailableModel, sonioxOnly);
     assert.equal(res.effectiveModel, DEFAULT_LIVE_MODEL);
     assert.equal(res.isSavedModelUnavailable, true);
     assert.equal(res.isGatheringFallback, false);
   }
+
+  // OpenRouter available but Gemini unavailable -> gpt-6-luna-fast remains available
+  const openrouterOnlyLlm = makeCapabilities({
+    soniox: true,
+    gemini: false,
+    anthropic: false,
+    openrouter: true,
+  });
+  const resLuna = resolveEffectiveLiveModel(
+    'gpt-6-luna-fast',
+    openrouterOnlyLlm
+  );
+  assert.equal(resLuna.effectiveModel, 'gpt-6-luna-fast');
+  assert.equal(resLuna.isSavedModelUnavailable, false);
+  assert.equal(resLuna.availableMap?.get('gpt-6-luna-fast'), true);
 
   // Only gemini-4-live available (hypothetically) -> picked before soniox-direct
   const onlyGeminiLive: LiveCapabilities = {
@@ -247,6 +270,7 @@ test('resolveEffectiveLiveModel enforces Gathering LLM pool without clobbering s
     soniox: true,
     gemini: false,
     anthropic: false,
+    openrouter: false,
   });
   const resDirectGathering = resolveEffectiveLiveModel(
     'soniox-direct',
@@ -256,6 +280,22 @@ test('resolveEffectiveLiveModel enforces Gathering LLM pool without clobbering s
   assert.equal(resDirectGathering.effectiveModel, DEFAULT_LIVE_MODEL);
   assert.equal(resDirectGathering.isGatheringFallback, true);
   assert.equal(resDirectGathering.isSavedModelUnavailable, true);
+
+  // OpenRouter available but Gemini/Anthropic unavailable -> Gathering upgrades to gpt-6-luna-fast
+  const openrouterGathering = makeCapabilities({
+    soniox: true,
+    gemini: false,
+    anthropic: false,
+    openrouter: true,
+  });
+  const resOpenRouterGathering = resolveEffectiveLiveModel(
+    'soniox-direct',
+    openrouterGathering,
+    { gatheringMode: true }
+  );
+  assert.equal(resOpenRouterGathering.effectiveModel, 'gpt-6-luna-fast');
+  assert.equal(resOpenRouterGathering.isGatheringFallback, true);
+  assert.equal(resOpenRouterGathering.isSavedModelUnavailable, false);
 
   // Saved LLM when no LLM available does NOT fall back to soniox-direct in Gathering mode
   const resNeonGathering = resolveEffectiveLiveModel(

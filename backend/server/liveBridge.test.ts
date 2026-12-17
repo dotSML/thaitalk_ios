@@ -1826,3 +1826,217 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
     await closeServer(server);
   }
 });
+
+
+test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate, contextSeed) and applies them after ready', async () => {
+  const server = http.createServer();
+  let bridgeEvents: string[] = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      const mock = createMockController('gemini-4-hydrogen');
+      bridgeEvents = mock.events;
+      return mock.controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const frames = await new Promise<Array<Record<string, unknown>>>(
+      (resolve, reject) => {
+        const collected: Array<Record<string, unknown>> = [];
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&awaitInit=1`
+        );
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));
+          // Sent while handshake is still pending (before ready) -> must be buffered, not blackholed.
+          ws.send(JSON.stringify({ type: 'toneUpdate', tone: 'polite' }));
+          ws.send(JSON.stringify({ type: 'voiceOutputUpdate', muted: true }));
+          ws.send(JSON.stringify({ type: 'contextSeed', turns: [{ speaker: 'en', originalText: 'Hi', translatedText: 'สวัสดี' }] }));
+        });
+        ws.on('message', (raw) => {
+          const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          collected.push(parsed);
+          if (parsed.type === 'ready') {
+            setTimeout(() => ws.close(1000), 30);
+          }
+        });
+        ws.on('close', () => resolve(collected));
+        ws.on('error', reject);
+      }
+    );
+
+    assert.ok(frames.some((f) => f.type === 'ready'));
+    assert.ok(bridgeEvents.includes('tone:polite'), `Expected buffered toneUpdate applied, got ${bridgeEvents.join(',')}`);
+    assert.ok(bridgeEvents.includes('muted:true'), `Expected buffered voiceOutputUpdate applied, got ${bridgeEvents.join(',')}`);
+    assert.ok(bridgeEvents.some((e) => e.startsWith('seed:')), `Expected buffered contextSeed applied, got ${bridgeEvents.join(',')}`);
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge supports OpenRouter GPT 6 Luna Fast with pre-flight key gate, TTS downgrade, gathering upgrade, and error attribution', async () => {
+  // Part A: OpenRouter missing -> GPT 6 Luna Fast fails fast with 1008 + OPENROUTER_API_KEY
+  {
+    const server = http.createServer();
+    let unifiedCalled = false;
+    const cleanup = attachLiveTranslateWebSocket(server, {
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => '',
+      getAnthropicApiKey: () => '',
+      getOpenRouterApiKey: () => 'unused',
+      connectUnified: async () => {
+        unifiedCalled = true;
+        return createMockController('unexpected').controller;
+      },
+    });
+    const port = await listenEphemeral(server);
+    try {
+      const res = await openForClose(port, 'liveModel=gpt-6-luna-fast');
+      assert.equal(res.code, 1008);
+      assert.equal(res.messages[0]?.fatal, true);
+      const err = errorText(res.messages[0]?.error);
+      assert.match(err, /OPENROUTER_API_KEY/);
+      assert.doesNotMatch(err, /SONIOX_API_KEY|GEMINI_API_KEY|ANTHROPIC_API_KEY/);
+      assert.equal(unifiedCalled, false);
+    } finally {
+      cleanup();
+      await closeServer(server);
+    }
+  }
+
+  // Part B: OpenRouter-only LLM server connects, downgrades Gemini TTS, and upgrades Gathering
+  {
+    const server = http.createServer();
+    const connected: Array<{ liveModel: string; liveTts: string }> = [];
+    const cleanup = attachLiveTranslateWebSocket(server, {
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => '',
+      getAnthropicApiKey: () => '',
+      getOpenRouterApiKey: () => 'sk-or-valid',
+      connectUnified: async (opts) => {
+        connected.push({
+          liveModel: opts.params.liveModel,
+          liveTts: opts.params.liveTts,
+        });
+        return createMockController(
+          buildLiveSessionModelName(
+            opts.params.liveModel,
+            Boolean(opts.params.textOnly),
+            opts.params.liveTts
+          )
+        ).controller;
+      },
+    });
+    const port = await listenEphemeral(server);
+    try {
+      const ready = await openForReady(
+        port,
+        'liveModel=gpt-6-luna-fast&liveTts=gemini-3.8-tts'
+      );
+      assert.equal(ready.liveModel, 'gpt-6-luna-fast');
+      assert.equal(ready.liveTts, 'soniox-tts-rt-v2');
+      assert.equal(
+        ready.model,
+        'soniox-stt-rt-v6+gpt-6-luna-fast+soniox-tts-rt-v2'
+      );
+
+      const aliasReady = await openForReady(port, 'proModel=luna-fast');
+      assert.equal(aliasReady.liveModel, 'gpt-6-luna-fast');
+      assert.equal(aliasReady.liveTts, 'soniox-tts-rt-v2');
+
+      const gatheringReady = await openForReady(
+        port,
+        'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&gathering=1'
+      );
+      assert.equal(gatheringReady.liveModel, 'gpt-6-luna-fast');
+      assert.equal(gatheringReady.liveTts, 'soniox-tts-rt-v2');
+
+      assert.deepEqual(connected, [
+        { liveModel: 'gpt-6-luna-fast', liveTts: 'soniox-tts-rt-v2' },
+        { liveModel: 'gpt-6-luna-fast', liveTts: 'soniox-tts-rt-v2' },
+        { liveModel: 'gpt-6-luna-fast', liveTts: 'soniox-tts-rt-v2' },
+      ]);
+    } finally {
+      cleanup();
+      await closeServer(server);
+    }
+  }
+
+  // Part C: OpenRouter runtime errors map to truthful OpenRouter messages
+  {
+    const server = http.createServer();
+    let emitRuntimeErr: ((msg: string) => void) | null = null;
+    const mock = createMockController(
+      'soniox-stt-rt-v6+gpt-6-luna-fast+soniox-tts-rt-v2'
+    );
+    const origConsoleError = console.error;
+    console.error = () => {};
+    const cleanup = attachLiveTranslateWebSocket(server, {
+      getSonioxApiKey: () => 'sk_test_valid',
+      getGeminiApiKey: () => '',
+      getAnthropicApiKey: () => '',
+      getOpenRouterApiKey: () => 'sk-or-valid',
+      connectUnified: async (opts) => {
+        emitRuntimeErr = opts.onRuntimeError;
+        return mock.controller;
+      },
+    });
+    const port = await listenEphemeral(server);
+    try {
+      const frames = await new Promise<Array<Record<string, unknown>>>(
+        (resolve, reject) => {
+          const collected: Array<Record<string, unknown>> = [];
+          const ws = new WebSocket(
+            `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gpt-6-luna-fast&direction=auto&turnMode=auto`
+          );
+          ws.on('message', (raw) => {
+            const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+              string,
+              unknown
+            >;
+            collected.push(parsed);
+            if (parsed.type === 'ready') {
+              emitRuntimeErr?.(
+                'Translation service is not configured on this server (missing OPENROUTER_API_KEY).'
+              );
+              emitRuntimeErr?.(
+                'OpenRouter API credit balance or spend limit reached. Please check your OpenRouter billing settings.'
+              );
+              emitRuntimeErr?.(
+                'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.'
+              );
+              emitRuntimeErr?.('OpenRouter API (429): Rate limit exceeded');
+            }
+            if (collected.filter((f) => f.type === 'error').length === 4) {
+              ws.close(1000);
+            }
+          });
+          ws.on('close', () => resolve(collected));
+          ws.on('error', reject);
+        }
+      );
+
+      const errors = frames.filter((f) => f.type === 'error');
+      assert.equal(errors.length, 4);
+      assert.equal(errors[0]?.fatal, true);
+      assert.match(errorText(errors[0]?.error), /missing OPENROUTER_API_KEY/);
+      assert.doesNotMatch(errorText(errors[0]?.error), /SONIOX_API_KEY/);
+      assert.equal(errors[1]?.fatal, true);
+      assert.match(errorText(errors[1]?.error), /OpenRouter.*billing/i);
+      assert.equal(errors[2]?.fatal, true);
+      assert.match(errorText(errors[2]?.error), /OPENROUTER_API_KEY/);
+      assert.doesNotMatch(errorText(errors[2]?.error), /SONIOX_API_KEY/);
+      assert.equal(errors[3]?.fatal, undefined);
+      assert.match(errorText(errors[3]?.error), /rate limit/i);
+    } finally {
+      console.error = origConsoleError;
+      cleanup();
+      await closeServer(server);
+    }
+  }
+});

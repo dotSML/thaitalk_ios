@@ -31,6 +31,10 @@ public struct WalkiePairingView: View {
         WalkieCopy.make(locale: walkieVM.myLang, partnerNonThai: partnerLanguage)
     }
 
+    private var expectedServerHost: String? {
+        URL(string: walkieVM.shareURLString)?.host?.lowercased()
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             header
@@ -96,7 +100,8 @@ public struct WalkiePairingView: View {
                         )
                     }
 
-                    if let savedCode = walkieVM.savedRoomCode {
+                    if let savedCode = walkieVM.savedRoomCode,
+                       NearbyWalkieDiscovery.isValidRoomCode(savedCode) {
                         Button {
                             Task { await walkieVM.joinRoom(code: savedCode) }
                         } label: {
@@ -129,6 +134,7 @@ public struct WalkiePairingView: View {
             nearbyDiscovery?.startBrowsing()
         }
         .onDisappear {
+            walkieVM.savePreferences()
             nearbyDiscovery?.stopBrowsing()
         }
         .sheet(isPresented: $showQRScanner) {
@@ -140,7 +146,9 @@ public struct WalkiePairingView: View {
                 permissionTitle: copy.cameraPermissionTitle,
                 permissionBody: copy.cameraPermissionBody,
                 openSettingsTitle: copy.openSettingsBtn,
-                unavailableTitle: copy.cameraUnavailable
+                unavailableTitle: copy.cameraUnavailable,
+                expectedServerHost: expectedServerHost,
+                hostMismatchWarning: copy.crossServerQrWarning
             ) { code in
                 roomCodeInput = code
                 showQRScanner = false
@@ -151,7 +159,10 @@ public struct WalkiePairingView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Button(action: onBack) {
+            Button {
+                walkieVM.savePreferences()
+                onBack()
+            } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.left")
                         .font(.subheadline.weight(.bold))
@@ -246,6 +257,11 @@ public struct WalkiePairingView: View {
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 TextField(copy.yourNamePlaceholder, text: $walkieVM.myName)
                     .font(.body)
+                    .onChange(of: walkieVM.myName) { _, newValue in
+                        if newValue.count > 40 {
+                            walkieVM.myName = String(newValue.prefix(40))
+                        }
+                    }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -290,6 +306,11 @@ public struct WalkiePairingView: View {
 
             TextField(copy.defaultRoomName, text: $roomNameInput)
                 .font(.body)
+                .onChange(of: roomNameInput) { _, newValue in
+                    if newValue.count > 40 {
+                        roomNameInput = String(newValue.prefix(40))
+                    }
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))

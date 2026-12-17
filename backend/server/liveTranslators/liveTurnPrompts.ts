@@ -53,7 +53,7 @@ export interface LiveLlmTurnPromptParams {
 /**
  * Single source of truth for the cache-stable `systemInstruction` and per-turn
  * `turnPrompt` used by LLM live-turn translators (`gemini-4-hydrogen`,
- * `gemini-4-neon`, `claude-haiku-5-5`). Shared by the production translator
+ * `gemini-4-neon`, `claude-haiku-5-5`, `gpt-6-luna-fast`). Shared by the production translator
  * and the offline evaluation harness so prompt changes stay in lockstep.
  */
 export function buildLiveLlmTurnPrompts(params: LiveLlmTurnPromptParams): {

@@ -79,7 +79,7 @@ public final class NearbyWalkieDiscovery: NSObject {
     private var browser: MCNearbyServiceBrowser?
     private var advertiserGeneration: UInt64 = 0
     private var browserGeneration: UInt64 = 0
-    private var roomsByPeer: [MCPeerID: DiscoveredWalkieRoom] = [:]
+    private var roomsByPeer: [String: DiscoveredWalkieRoom] = [:]
 
     // Remember active discovery intent so scenePhase == .active resumes cleanly after background pause.
     private var desiredAdvertising: (roomCode: String, roomName: String, hostName: String)?
@@ -124,6 +124,23 @@ public final class NearbyWalkieDiscovery: NSObject {
         return out
     }
 
+    /// Sanitizes untrusted Bonjour TXT fields (control chars, newlines, oversized payloads).
+    nonisolated private static func sanitizeTXTField(_ raw: String, maxBytes: Int) -> String {
+        var cleaned = ""
+        cleaned.reserveCapacity(min(raw.count, maxBytes))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let isControl = v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+            if isControl {
+                cleaned.append(" ")
+            } else {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+        let collapsed = cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return truncateUTF8(collapsed, maxBytes: maxBytes)
+    }
+
     public func startAdvertising(roomCode: String, roomName: String, hostName: String) {
         let cleanCode = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard Self.isValidRoomCode(cleanCode) else { return }
@@ -134,8 +151,8 @@ public final class NearbyWalkieDiscovery: NSObject {
         stopAdvertisingInternal(clearDesired: false)
 
         var info: [String: String] = ["code": cleanCode]
-        let cleanRoom = Self.truncateUTF8(roomName, maxBytes: 96)
-        let cleanHost = Self.truncateUTF8(hostName, maxBytes: 64)
+        let cleanRoom = Self.sanitizeTXTField(roomName, maxBytes: 96)
+        let cleanHost = Self.sanitizeTXTField(hostName, maxBytes: 64)
         if !cleanRoom.isEmpty { info["name"] = cleanRoom }
         if !cleanHost.isEmpty { info["host"] = cleanHost }
 
@@ -266,17 +283,21 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
               Self.isValidRoomCode(rawCode) else {
             return
         }
-        let roomName = info?["name"] ?? ""
-        let hostName = info?["host"] ?? peerID.displayName
-        let peerName = peerID.displayName
+        let roomName = Self.sanitizeTXTField(info?["name"] ?? "", maxBytes: 96)
+        let cleanPeerDisplayName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
+        let cleanPeerFallback = cleanPeerDisplayName.isEmpty ? "peer" : cleanPeerDisplayName
+        let hostName = Self.sanitizeTXTField(info?["host"] ?? cleanPeerFallback, maxBytes: 64)
+        let peerName = cleanPeerFallback
         let peerBox = SendablePeerIDBox(peerID: peerID)
         let browserId = ObjectIdentifier(browser)
 
         Task { @MainActor [weak self] in
             guard let self, let current = self.browser, ObjectIdentifier(current) == browserId else { return }
-            let peer = peerBox.peerID
-            let key = "\(peer.displayName)-\(ObjectIdentifier(peer).hashValue)"
-            self.roomsByPeer[peer] = DiscoveredWalkieRoom(
+            let key = "\(rawCode)|\(peerName)"
+            if self.roomsByPeer[key] == nil && self.roomsByPeer.count >= 16 {
+                return
+            }
+            self.roomsByPeer[key] = DiscoveredWalkieRoom(
                 roomCode: rawCode,
                 roomName: roomName,
                 hostName: hostName,
@@ -294,11 +315,23 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
         _ browser: MCNearbyServiceBrowser,
         lostPeer peerID: MCPeerID
     ) {
-        let peerBox = SendablePeerIDBox(peerID: peerID)
+        let peerName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
         let browserId = ObjectIdentifier(browser)
         Task { @MainActor [weak self] in
             guard let self, let current = self.browser, ObjectIdentifier(current) == browserId else { return }
-            self.roomsByPeer.removeValue(forKey: peerBox.peerID)
+            let matchingKeys = self.roomsByPeer.compactMap { key, value -> String? in
+                value.peerDisplayName == peerName ? key : nil
+            }
+            if peerName.isEmpty {
+                // Fall back to a single matching entry when hostile display names sanitize empty.
+                if let onlyKey = self.roomsByPeer.keys.first {
+                    self.roomsByPeer.removeValue(forKey: onlyKey)
+                }
+            } else {
+                for key in matchingKeys {
+                    self.roomsByPeer.removeValue(forKey: key)
+                }
+            }
             self.discoveredRooms = Array(self.roomsByPeer.values).sorted {
                 if $0.roomCode != $1.roomCode { return $0.roomCode < $1.roomCode }
                 return $0.peerKey < $1.peerKey

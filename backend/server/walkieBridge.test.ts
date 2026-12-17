@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import test from 'node:test';
 import express from 'express';
 import { WebSocket } from 'ws';
@@ -79,6 +80,40 @@ test('Walkie REST + /ws/walkie supports host auth, partner QR join without globa
         memberToken: string;
       };
       assert.equal(created.slot, 'creator');
+
+      // Connecting without a valid ?room= query is rejected at upgrade time.
+      const parsedBase = new URL(baseUrl);
+      const rawUpgradeResponse = await new Promise<string>((resolve, reject) => {
+        const socket = net.connect(Number(parsedBase.port), parsedBase.hostname, () => {
+          socket.write(
+            `GET /ws/walkie HTTP/1.1\r\nHost: ${parsedBase.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nX-Walkie-Token: ${created.memberToken}\r\n\r\n`
+          );
+        });
+        let data = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => {
+          data += chunk;
+        });
+        socket.on('close', () => resolve(data));
+        socket.on('error', reject);
+      });
+      assert.match(rawUpgradeResponse, /^HTTP\/1\.1 400/);
+
+      const wrongRoom = await new Promise<{ code: number; messages: Array<Record<string, unknown>> }>((resolve, reject) => {
+        const messages: Array<Record<string, unknown>> = [];
+        const wsWrong = new WebSocket(`${wsUrl}/ws/walkie?room=ZZZZZZ`, {
+          headers: { 'X-Walkie-Token': created.memberToken },
+        });
+        wsWrong.on('message', (raw) => {
+          messages.push(JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>);
+        });
+        wsWrong.on('close', (code) => resolve({ code, messages }));
+        wsWrong.on('error', reject);
+      });
+      assert.equal(wrongRoom.code, 1008);
+      const wrongRoomError = wrongRoom.messages[0]?.error;
+      assert.equal(typeof wrongRoomError, 'string');
+      assert.match(wrongRoomError as string, /Room code does not match/);
 
       // Connect creator over /ws/walkie with header token
       const receivedEvents: Array<Record<string, unknown>> = [];

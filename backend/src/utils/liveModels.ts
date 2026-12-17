@@ -7,6 +7,7 @@ import type {
   LivePresetId,
   LiveThinkingLevel,
   LiveTtsBackend,
+  OpenRouterServiceTier,
 } from '../types/translator.ts';
 
 export type {
@@ -18,6 +19,7 @@ export type {
   LivePresetId,
   LiveThinkingLevel,
   LiveTtsBackend,
+  OpenRouterServiceTier,
 };
 
 export interface LiveModelSpec {
@@ -35,6 +37,7 @@ export interface LiveModelSpec {
   requiredProviders: readonly LiveModelProvider[];
   geminiThinkingLevel?: LiveThinkingLevel;
   anthropicThinkingMode?: AnthropicThinkingMode;
+  openrouterServiceTier?: OpenRouterServiceTier;
   maxOutputTokens?: number;
   openTimeoutMs: number;
   firstChunkTimeoutMs: number;
@@ -48,7 +51,7 @@ export interface LiveModelSpec {
 
 export interface LiveLlmModelSpec extends LiveModelSpec {
   id: LiveLlmModelId;
-  provider: 'gemini' | 'anthropic';
+  provider: 'gemini' | 'anthropic' | 'openrouter';
   pipeline: 'llm-tts';
   supportsTtsSelection: true;
   supportsGathering: true;
@@ -256,6 +259,33 @@ const CLAUDE_HAIKU_5_5_SPEC: LiveLlmModelSpec = Object.freeze({
   fallbackFirstChunkTimeoutMs: 10000,
 });
 
+const GPT_6_LUNA_FAST_SPEC: LiveLlmModelSpec = Object.freeze({
+  id: 'gpt-6-luna-fast',
+  // OpenRouter serves GPT-6 Luna under the regular `openai/gpt-6-luna` slug;
+  // the "Fast" tier is selected with top-level `service_tier: "priority"`.
+  apiModelId: 'openai/gpt-6-luna',
+  provider: 'openrouter',
+  providerLabel: 'OpenRouter',
+  shortLabel: 'Luna Fast',
+  fullLabel: 'GPT 6 Luna Fast',
+  tier: 'fast',
+  pipeline: 'llm-tts',
+  supportsTtsSelection: true,
+  supportsGathering: true,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['soniox', 'openrouter'] as const),
+  openrouterServiceTier: 'priority',
+  maxOutputTokens: 1024,
+  openTimeoutMs: 9500,
+  firstChunkTimeoutMs: 10000,
+  chunkStallTimeoutMs: 7500,
+  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackProvider: 'gemini',
+  fallbackThinkingLevel: 'low',
+  fallbackOpenTimeoutMs: 9500,
+  fallbackFirstChunkTimeoutMs: 10000,
+});
+
 export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
   SONIOX_STS_V6_SPEC,
   SONIOX_GEMINI_POLISH_SPEC,
@@ -266,12 +296,14 @@ export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
   GEMINI_4_HYDROGEN_SPEC,
   GEMINI_4_NEON_SPEC,
   CLAUDE_HAIKU_5_5_SPEC,
+  GPT_6_LUNA_FAST_SPEC,
 ]);
 
 export const LIVE_LLM_MODELS: readonly LiveLlmModelSpec[] = Object.freeze([
   GEMINI_4_HYDROGEN_SPEC,
   GEMINI_4_NEON_SPEC,
   CLAUDE_HAIKU_5_5_SPEC,
+  GPT_6_LUNA_FAST_SPEC,
 ]);
 
 export const LIVE_MODEL_MAP: ReadonlyMap<LiveModelId, LiveModelSpec> = new Map(
@@ -307,6 +339,12 @@ const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['neon', 'gemini-4-neon'],
   ['haiku', 'claude-haiku-5-5'],
   ['claude', 'claude-haiku-5-5'],
+  ['luna', 'gpt-6-luna-fast'],
+  ['luna-fast', 'gpt-6-luna-fast'],
+  ['gpt-6-luna', 'gpt-6-luna-fast'],
+  ['gpt-6-luna-fast', 'gpt-6-luna-fast'],
+  ['openai/gpt-6-luna', 'gpt-6-luna-fast'],
+  ['openrouter', 'gpt-6-luna-fast'],
 ]);
 
 export function isLiveModelId(value: unknown): value is LiveModelId {
@@ -342,6 +380,7 @@ export interface LiveLoadShedConfig {
  * - `gemini-4-neon` -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
  * - `gemini-4-hydrogen` (`low`) -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
  * - `claude-haiku-5-5` -> stays on `claude-haiku-5-5` (already fast / thinking disabled)
+ * - `gpt-6-luna-fast` -> stays on `openai/gpt-6-luna` priority tier
  * - Non-LLM models -> pass through unchanged with `isShed: false`
  */
 export function resolveLoadShedLiveConfig(

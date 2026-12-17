@@ -221,8 +221,6 @@ public struct PulsingDot: View {
     public let size: CGFloat
     public let active: Bool
 
-    @State private var pulse = false
-
     public init(color: Color, size: CGFloat = 8, active: Bool = true) {
         self.color = color
         self.size = size
@@ -230,37 +228,26 @@ public struct PulsingDot: View {
     }
 
     public var body: some View {
+        Group {
+            if active && !reduceMotion {
+                PhaseAnimator([false, true]) { content, phase in
+                    content
+                        .scaleEffect(phase ? 1.25 : 1.0)
+                        .opacity(phase ? 0.55 : 1.0)
+                } animation: { _ in
+                    .easeInOut(duration: 0.75)
+                }
+            } else {
+                dot.scaleEffect(1.0).opacity(1.0)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var dot: some View {
         Circle()
             .fill(color)
             .frame(width: size, height: size)
-            .scaleEffect(active && !reduceMotion && pulse ? 1.25 : 1.0)
-            .opacity(active && !reduceMotion && pulse ? 0.55 : 1.0)
-            .accessibilityHidden(true)
-            .onAppear {
-                updatePulseAnimation()
-            }
-            .onDisappear {
-                pulse = false
-            }
-            .onChange(of: active) { _, _ in
-                updatePulseAnimation()
-            }
-            .onChange(of: reduceMotion) { _, _ in
-                updatePulseAnimation()
-            }
-    }
-
-    private func updatePulseAnimation() {
-        if active && !reduceMotion {
-            pulse = false
-            withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        } else {
-            withAnimation(nil) {
-                pulse = false
-            }
-        }
     }
 }
 

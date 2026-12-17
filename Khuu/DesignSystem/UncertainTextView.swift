@@ -169,16 +169,44 @@ public enum UncertainTextSegmenter {
         return nil
     }
 
+    private static func snappedUTF16Range(in text: String, start: Int, end: Int) -> (Int, Int)? {
+        guard start >= 0, end > start, end <= text.utf16.count else { return nil }
+        var cursor = 0
+        var snappedStart: Int? = nil
+        var snappedEnd: Int? = nil
+        for character in text {
+            let length = character.utf16.count
+            let next = cursor + length
+            if snappedStart == nil, start < next {
+                snappedStart = cursor
+            }
+            if snappedEnd == nil, end <= next {
+                snappedEnd = next
+            }
+            cursor = next
+            if snappedStart != nil && snappedEnd != nil { break }
+        }
+        let s = snappedStart ?? 0
+        let e = snappedEnd ?? cursor
+        guard e > s else { return nil }
+        return (s, e)
+    }
+
     private static func utf16RangeToStringRange(
         in text: String,
         utf16: String.UTF16View,
         start: Int,
         end: Int
     ) -> Range<String.Index>? {
-        guard start >= 0, end > start, end <= utf16.count else { return nil }
-        let uStart = utf16.index(utf16.startIndex, offsetBy: start)
-        let uEnd = utf16.index(utf16.startIndex, offsetBy: end)
-        let sStart = uStart.samePosition(in: text) ?? text.rangeOfComposedCharacterSequence(at: uStart).lowerBound
+        // Always snap outward to grapheme boundaries so Thai combining vowels/tone marks
+        // (U+0E31...U+0E4E) are never detached from their base consonant into separate runs.
+        guard let (snappedStart, snappedEnd) = snappedUTF16Range(in: text, start: start, end: end) else {
+            return nil
+        }
+        let uStart = utf16.index(utf16.startIndex, offsetBy: snappedStart)
+        let uEnd = utf16.index(utf16.startIndex, offsetBy: snappedEnd)
+        let sStart = uStart.samePosition(in: text)
+            ?? text.rangeOfComposedCharacterSequence(at: uStart).lowerBound
         let sEnd: String.Index
         if let exactEnd = uEnd.samePosition(in: text) {
             sEnd = exactEnd

@@ -56,7 +56,7 @@ public struct SpeechGateFrameInput: Sendable {
         isProcessorSpeech: Bool = false,
         isRejectedNoise: Bool = false,
         playbackActive: Bool = false,
-        nowMs: Double = Date().timeIntervalSince1970 * 1000,
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
         frameDurationMs: Double? = nil,
         sampleRate: Double = 16_000,
         whisperSafe: Bool = false,
@@ -189,10 +189,11 @@ public final class LiveSpeechGate: Sendable {
         lock.withLock { $0.hasSpeechInTurn }
     }
 
-    public func hasRecentSpeechActivity(nowMs: Double = Date().timeIntervalSince1970 * 1000, windowMs: Double = 5000) -> Bool {
+    public func hasRecentSpeechActivity(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000, windowMs: Double = 5000) -> Bool {
         lock.withLock { state in
-            if state.hasSpeechInTurn || state.gateOpen { return true }
-            return state.lastGateOpenAtMs > 0 && (nowMs - state.lastGateOpenAtMs) <= windowMs
+            if state.gateOpen { return true }
+            guard nowMs.isFinite, windowMs.isFinite, state.lastGateOpenAtMs > 0 else { return false }
+            return (nowMs - state.lastGateOpenAtMs) <= windowMs
         }
     }
 
@@ -262,6 +263,8 @@ public final class LiveSpeechGate: Sendable {
             let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, state.config.preRollMs) ?? Self.preRollMs
             let effectiveMinOnsetMs = pickNonNeg(input.config?.minOnsetMs, state.config.minOnsetMs) ?? Self.softOnsetMs
 
+            let safeNowMs = input.nowMs.isFinite ? input.nowMs : ProcessInfo.processInfo.systemUptime * 1000.0
+            let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
             let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
             let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
             let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
@@ -298,7 +301,7 @@ public final class LiveSpeechGate: Sendable {
                     state.preRollSamples = max(0, state.preRollSamples - removed.samples)
                 }
                 if state.gateOpen {
-                    let isLoudBargeIn = !input.isRejectedNoise && input.frameRms >= activeThreshold
+                    let isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold
                     if isLoudBargeIn {
                         state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
                     } else {
@@ -311,7 +314,9 @@ public final class LiveSpeechGate: Sendable {
 
             if input.isRejectedNoise {
                 state.consecutiveSoftMs = 0
-            } else if input.frameRms >= activeThreshold || input.isProcessorSpeech {
+            } else if frameRms >= activeThreshold || (!input.playbackActive && input.isProcessorSpeech) {
+                // Neural VAD classifies quiet speaker bleed during TTS playback as
+                // speech; never let it satisfy onset while playback is active.
                 state.consecutiveSoftMs = min(1000.0, state.consecutiveSoftMs + onsetStepMs)
             } else {
                 state.consecutiveSoftMs = 0
@@ -320,7 +325,7 @@ public final class LiveSpeechGate: Sendable {
             let activeSpeechDetected: Bool
             if input.playbackActive {
                 activeSpeechDetected = state.gateOpen
-                    ? (!input.isRejectedNoise && input.frameRms >= activeThreshold)
+                    ? (!input.isRejectedNoise && frameRms >= activeThreshold)
                     : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
             } else {
                 activeSpeechDetected = (!input.isRejectedNoise && input.isProcessorSpeech)
@@ -332,7 +337,7 @@ public final class LiveSpeechGate: Sendable {
                 state.gateOpen = true
                 state.hasSpeechInTurn = true
                 state.lastFrameActiveSpeech = true
-                state.lastGateOpenAtMs = input.nowMs
+                state.lastGateOpenAtMs = safeNowMs
                 state.hangoverRemainingMs = input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
 
                 if wasClosed && !state.preRoll.isEmpty {
@@ -367,7 +372,7 @@ public final class LiveSpeechGate: Sendable {
                 state.hangoverRemainingMs = max(0, state.hangoverRemainingMs - hangoverStepMs)
                 if state.hangoverRemainingMs > 0 {
                     state.gateOpen = true
-                    state.lastGateOpenAtMs = input.nowMs
+                    state.lastGateOpenAtMs = safeNowMs
                     return .direct(
                         SpeechGateFrameResult(
                             framesToSend: [input.pcmBase64],
@@ -376,6 +381,9 @@ public final class LiveSpeechGate: Sendable {
                         )
                     )
                 }
+                // Hangover just closed: clear onset accumulator so the next frame
+                // cannot re-open immediately on a single 20 ms frame.
+                state.consecutiveSoftMs = 0
             }
 
             let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples

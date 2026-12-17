@@ -52,7 +52,7 @@ REQUIRED_FONT_FILES = (
     "NotoSansThai-Bold.ttf",
 )
 
-REQUIRED_LIVE_PROVIDERS = ("soniox", "gemini", "anthropic", "apple")
+REQUIRED_LIVE_PROVIDERS = ("soniox", "gemini", "anthropic", "openrouter", "apple")
 REQUIRED_LIVE_MODEL_IDS = (
     "soniox_sts_v6",
     "soniox_gemini_polish",
@@ -63,6 +63,7 @@ REQUIRED_LIVE_MODEL_IDS = (
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "claude-haiku-5-5",
+    "gpt-6-luna-fast",
 )
 REQUIRED_LIVE_PIPELINES = (
     "soniox-direct",

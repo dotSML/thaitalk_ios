@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Persists non-secret Khuu user settings, speaker memory, dev settings, and recent conversation turns.
 public final class LocalPersistence: @unchecked Sendable {
@@ -6,6 +7,7 @@ public final class LocalPersistence: @unchecked Sendable {
         static let settings = "khuu_user_settings_v1"
         static let memory = "khuu_speaker_memory_v1"
         static let turns = "khuu_conversation_turns_v1"
+        static let deviceId = "khuu_device_id_v1"
         static let devSettings = "khuu_dev_settings_v1"
         static let savedWalkieRoom = "khuu_walkie_saved_room_v1"
         static let walkieMyLang = "khuu_walkie_my_lang_v1"
@@ -15,18 +17,31 @@ public final class LocalPersistence: @unchecked Sendable {
         static let audioProfile = "khuu_audio_profile_v1"
         static let panesSwapped = "khuu_panes_swapped_v1"
         static let sideBySide = "khuu_side_by_side_v1"
-        static let partnerProfile = "khuu_partner_profile_v1"
-        static let politeParticle = "khuu_polite_particle_v1"
-        static let speechRegister = "khuu_register_v1"
-        static let customGlossary = "khuu_custom_glossary_v1"
+    }
+
+    private enum FileNames {
+        static let turns = "conversation-turns.json"
+        static let speakerMemory = "speaker-memory.json"
+    }
+
+    private struct Cache {
+        var turns: [ConversationTurn]?
+        var speakerMemory: SpeakerMemory?
     }
 
     public static let defaultServerURL = "https://khuu.sml.ee"
 
-    private let defaults: UserDefaults
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LocalPersistence")
+    private static let deviceIdLock = OSAllocatedUnfairLock<Void>(initialState: ())
 
-    public init(defaults: UserDefaults = .standard) {
+    private let defaults: UserDefaults
+    private let storageDirectoryOverride: URL?
+    private let cacheLock = OSAllocatedUnfairLock(initialState: Cache())
+    private let storageQueue = DispatchQueue(label: "ee.personal.khuu.local-persistence.storage", qos: .utility)
+
+    public init(defaults: UserDefaults = .standard, storageDirectory: URL? = nil) {
         self.defaults = defaults
+        self.storageDirectoryOverride = storageDirectory
     }
 
     public func loadSettings() -> UserSettings {
@@ -37,43 +52,63 @@ public final class LocalPersistence: @unchecked Sendable {
         writeCodable(settings, forKey: Keys.settings)
     }
 
-    /// Structured Thai partner profile persisted with explicit politeParticle,
-    /// register, and customGlossary fields.
-    public func loadPartnerProfile() -> PartnerProfile {
-        if let data = defaults.data(forKey: Keys.partnerProfile),
-           let profile = try? JSONDecoder().decode(PartnerProfile.self, from: data) {
-            return profile
-        }
-        let particle = defaults.string(forKey: Keys.politeParticle)
-            .flatMap(ThaiPoliteParticle.init(rawValue:)) ?? .none
-        let register = defaults.string(forKey: Keys.speechRegister)
-            .flatMap(ThaiSpeechRegister.init(rawValue:)) ?? .casual
-        let glossary = defaults.dictionary(forKey: Keys.customGlossary) as? [String: String] ?? [:]
-        return PartnerProfile(politeParticle: particle, register: register, customGlossary: glossary)
-    }
-
-    public func savePartnerProfile(_ profile: PartnerProfile) {
-        writeCodable(profile, forKey: Keys.partnerProfile)
-        defaults.set(profile.politeParticle.rawValue, forKey: Keys.politeParticle)
-        defaults.set(profile.register.rawValue, forKey: Keys.speechRegister)
-        defaults.set(profile.customGlossary, forKey: Keys.customGlossary)
-    }
-
     public func loadSpeakerMemory() -> SpeakerMemory {
-        readCodable(SpeakerMemory.self, forKey: Keys.memory) ?? SpeakerMemory()
+        if let cached = cacheLock.withLock({ $0.speakerMemory }) {
+            return cached
+        }
+        if let disk = readProtectedCodable(SpeakerMemory.self, fileName: FileNames.speakerMemory) {
+            let bounded = Self.boundedSpeakerMemory(disk)
+            cacheLock.withLock { $0.speakerMemory = bounded }
+            defaults.removeObject(forKey: Keys.memory)
+            return bounded
+        }
+        if let legacyData = defaults.data(forKey: Keys.memory),
+           let legacy = try? JSONDecoder().decode(SpeakerMemory.self, from: legacyData) {
+            let bounded = Self.boundedSpeakerMemory(legacy)
+            if persistCodableSync(bounded, fileName: FileNames.speakerMemory) {
+                defaults.removeObject(forKey: Keys.memory)
+            }
+            cacheLock.withLock { $0.speakerMemory = bounded }
+            return bounded
+        }
+        let empty = SpeakerMemory()
+        cacheLock.withLock { $0.speakerMemory = empty }
+        return empty
     }
 
     public func saveSpeakerMemory(_ memory: SpeakerMemory) {
-        writeCodable(memory, forKey: Keys.memory)
+        let bounded = Self.boundedSpeakerMemory(memory)
+        cacheLock.withLock { $0.speakerMemory = bounded }
+        persistCodableAsync(bounded, fileName: FileNames.speakerMemory)
     }
 
     public func loadTurns() -> [ConversationTurn] {
-        readCodable([ConversationTurn].self, forKey: Keys.turns) ?? []
+        if let cached = cacheLock.withLock({ $0.turns }) {
+            return cached
+        }
+        if let disk = readProtectedCodable([ConversationTurn].self, fileName: FileNames.turns) {
+            let bounded = Array(disk.suffix(50))
+            cacheLock.withLock { $0.turns = bounded }
+            defaults.removeObject(forKey: Keys.turns)
+            return bounded
+        }
+        if let legacyData = defaults.data(forKey: Keys.turns),
+           let legacy = try? JSONDecoder().decode([ConversationTurn].self, from: legacyData) {
+            let bounded = Array(legacy.suffix(50))
+            if persistCodableSync(bounded, fileName: FileNames.turns) {
+                defaults.removeObject(forKey: Keys.turns)
+            }
+            cacheLock.withLock { $0.turns = bounded }
+            return bounded
+        }
+        cacheLock.withLock { $0.turns = [] }
+        return []
     }
 
     public func saveTurns(_ turns: [ConversationTurn]) {
         let bounded = Array(turns.suffix(50))
-        writeCodable(bounded, forKey: Keys.turns)
+        cacheLock.withLock { $0.turns = bounded }
+        persistCodableAsync(bounded, fileName: FileNames.turns)
     }
 
     public func loadDevSettings() -> DevSettingsState {
@@ -161,20 +196,116 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     public func loadOrCreateDeviceId(keychain: KeychainStore) -> String {
-        if let existing = keychain.readString(for: .deviceId),
-           existing.hasPrefix("dev_"),
-           existing.count == 14 {
-            return existing
+        Self.deviceIdLock.withLock {
+            let isValid = { (id: String?) -> Bool in
+                guard let id else { return false }
+                return id.hasPrefix("dev_") && id.count == 14
+            }
+            if isValid(keychain.readString(for: .deviceId)),
+               let existing = keychain.readString(for: .deviceId) {
+                defaults.set(existing, forKey: Keys.deviceId)
+                return existing
+            }
+            if let fallback = defaults.string(forKey: Keys.deviceId), isValid(fallback) {
+                do {
+                    try keychain.saveString(fallback, for: .deviceId)
+                } catch {
+                    Self.logger.error("Failed to mirror deviceId into Keychain: \(error.localizedDescription, privacy: .public)")
+                }
+                return fallback
+            }
+            let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
+            var suffix = ""
+            for _ in 0..<10 {
+                let idx = Int.random(in: 0..<alphabet.count)
+                suffix.append(alphabet[idx])
+            }
+            let generated = "dev_\(suffix)"
+            do {
+                try keychain.saveString(generated, for: .deviceId)
+            } catch {
+                Self.logger.error("Failed to save deviceId in Keychain: \(error.localizedDescription, privacy: .public)")
+            }
+            defaults.set(generated, forKey: Keys.deviceId)
+            return generated
         }
-        let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
-        var suffix = ""
-        for _ in 0..<10 {
-            let idx = Int.random(in: 0..<alphabet.count)
-            suffix.append(alphabet[idx])
+    }
+
+    private static func boundedSpeakerMemory(_ memory: SpeakerMemory) -> SpeakerMemory {
+        guard memory.vocabulary.count > 200 else { return memory }
+        var bounded = memory
+        bounded.vocabulary = Array(memory.vocabulary.suffix(200))
+        return bounded
+    }
+
+    // MARK: - Protected Application Support storage
+
+    private var storageDirectory: URL? {
+        if let storageDirectoryOverride {
+            return storageDirectoryOverride
         }
-        let generated = "dev_\(suffix)"
-        try? keychain.saveString(generated, for: .deviceId)
-        return generated
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return base.appendingPathComponent("Khuu", isDirectory: true)
+    }
+
+    private func readProtectedCodable<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
+        guard let directory = storageDirectory else { return nil }
+        let url = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    private func persistCodableSync<T: Encodable>(_ value: T, fileName: String) -> Bool {
+        guard let directory = storageDirectory,
+              let data = try? JSONEncoder().encode(value) else {
+            return false
+        }
+        let url = directory.appendingPathComponent(fileName)
+        return Self.writeProtectedAtomically(data, to: url, directory: directory)
+    }
+
+    private func persistCodableAsync<T: Encodable>(_ value: T, fileName: String) {
+        guard let directory = storageDirectory,
+              let data = try? JSONEncoder().encode(value) else {
+            return
+        }
+        let url = directory.appendingPathComponent(fileName)
+        storageQueue.async {
+            _ = Self.writeProtectedAtomically(data, to: url, directory: directory)
+        }
+    }
+
+    @discardableResult
+    private static func writeProtectedAtomically(_ data: Data, to url: URL, directory: URL) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
+            try data.write(to: url, options: [.atomic])
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: directory.path
+            )
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var directoryURL = directory
+            try? directoryURL.setResourceValues(values)
+            var fileURL = url
+            try? fileURL.setResourceValues(values)
+            return true
+        } catch {
+            logger.error("Failed to persist \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     private func readCodable<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {

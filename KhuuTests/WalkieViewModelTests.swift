@@ -51,7 +51,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         try await fetchTTSAudio(request, walkieToken: walkieToken).data
     }
 
-    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String { "" }
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage, walkieToken: String?) async -> String { "" }
 
     func createWalkieRoom(
         deviceId: String,
@@ -209,6 +209,15 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
 }
 
 private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
+    private struct State {
+        var startCaptureCount: Int = 0
+        var autoCompletePlayback: Bool = true
+        var playCalls: Int = 0
+        var lastPlaybackRate: Float? = nil
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
     var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
     var onPlaybackStateChanged: (@Sendable (PlaybackStateEvent) -> Void)?
     var onEngineError: (@Sendable (String) -> Void)?
@@ -216,6 +225,13 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
     var isVoiceProcessingActive: Bool { true }
     var isDualRouteChannelMapApplied: Bool { false }
+    var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
+    var lastPlaybackRate: Float? { lock.withLockUnchecked { $0.lastPlaybackRate } }
+
+    func setAutoCompletePlayback(_ enabled: Bool) {
+        lock.withLockUnchecked { $0.autoCompletePlayback = enabled }
+    }
+
     func updateConfig(_ config: AudioCaptureConfig) {}
     func setMuted(_ muted: Bool) {}
     func setModelResponding(_ responding: Bool) {}
@@ -226,14 +242,25 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     func exportManualCaptureWavBase64() -> String? { nil }
     func stopCaptureAndExportManualWavBase64() async -> String? { nil }
     func takeCapturedTurnPCM24k(turnId: Int) -> Data? { nil }
-    func startCapture(clearManualBuffer: Bool) {}
+    func startCapture(clearManualBuffer: Bool) {
+        lock.withLockUnchecked { $0.startCaptureCount += 1 }
+    }
     func stopCapture() {}
     func stopAll() {}
     func startMicModeProbe() async throws {}
     func stopMicModeProbe() {}
     func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {}
     func flushLivePlayback() {}
-    func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) { onComplete?() }
+    func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
+        let shouldComplete = lock.withLockUnchecked { state -> Bool in
+            state.playCalls += 1
+            state.lastPlaybackRate = playbackRate
+            return state.autoCompletePlayback
+        }
+        if shouldComplete {
+            onComplete?()
+        }
+    }
     func stopReplay() {}
 }
 
@@ -244,24 +271,31 @@ final class WalkieViewModelTests: XCTestCase {
         let vm: WalkieViewModel
         let api: FakeWalkieAPI
         let ws: FakeWalkieWS
+        let engine: StubWalkieAudioEngine
         let persistence: LocalPersistence
         let keychain: KeychainStore
         let defaults: UserDefaults
         let suiteName: String
+        let storageDirectory: URL
 
         func cleanup() {
             vm.leaveRoom(forgetSaved: true)
             defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: storageDirectory)
             keychain.delete(for: .deviceId)
             keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P"))
         }
     }
 
-    private func makeEnv() -> Env {
+    private func makeEnv(
+        micPermissionProvider: (@Sendable () async -> Bool)? = nil
+    ) -> Env {
         let suiteName = "ee.personal.khuu.tests.walkie.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
+        let storageDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khuu-tests-\(suiteName)", isDirectory: true)
         let keychain = KeychainStore.inMemory(service: suiteName)
-        let persistence = LocalPersistence(defaults: defaults)
+        let persistence = LocalPersistence(defaults: defaults, storageDirectory: storageDirectory)
         let api = FakeWalkieAPI()
         let ws = FakeWalkieWS()
         let engine = StubWalkieAudioEngine()
@@ -274,9 +308,9 @@ final class WalkieViewModelTests: XCTestCase {
             audioRoute: route,
             persistence: persistence,
             keychain: keychain,
-            micPermissionProvider: { true }
+            micPermissionProvider: micPermissionProvider ?? { true }
         )
-        return Env(vm: vm, api: api, ws: ws, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName)
+        return Env(vm: vm, api: api, ws: ws, engine: engine, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
     func testRoomSessionIdPreventsStaleWSEventsAndSlowRESTFromResurrectingLeftRoom() async {
@@ -471,5 +505,92 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertEqual(keychain.readString(for: .backendAPIToken), "updated-secret")
         keychain.delete(for: .backendAPIToken)
         XCTAssertNil(keychain.readString(for: .backendAPIToken))
+    }
+
+    func testLocalPersistenceMigratesLegacyMemoryToProtectedFileAndCapsVocabulary() throws {
+        let suiteName = "ee.personal.khuu.tests.persistence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let storage = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khuu-tests-\(suiteName)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: storage)
+        }
+
+        let legacy = SpeakerMemory(vocabulary: (0..<240).map { "word-\($0)" }, corrections: [])
+        let legacyData = try JSONEncoder().encode(legacy)
+        defaults.set(legacyData, forKey: "khuu_speaker_memory_v1")
+
+        let persistence = LocalPersistence(defaults: defaults, storageDirectory: storage)
+        let migrated = persistence.loadSpeakerMemory()
+        XCTAssertEqual(migrated.vocabulary.count, 200)
+        XCTAssertEqual(migrated.vocabulary.first, "word-40")
+        XCTAssertNil(defaults.data(forKey: "khuu_speaker_memory_v1"))
+
+        let fileURL = storage.appendingPathComponent("speaker-memory.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        let diskData = try Data(contentsOf: fileURL)
+        let decoded = try JSONDecoder().decode(SpeakerMemory.self, from: diskData)
+        XCTAssertEqual(decoded.vocabulary, migrated.vocabulary)
+    }
+
+    func testCancelledMicPermissionAwaitNeverStartsCaptureOrSends() async {
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                gate.withLock { $0 = continuation }
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        let startTask = Task { @MainActor in
+            await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        }
+        while gate.withLock({ $0 == nil }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.cancelVoiceRecording()
+        gate.withLock { continuation in
+            continuation?.resume(returning: true)
+            continuation = nil
+        }
+        await startTask.value
+        try? await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+        XCTAssertTrue(env.ws.presences.isEmpty)
+    }
+
+    func testReplaySlowStateAndStopReplayReset() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        env.engine.setAutoCompletePlayback(false)
+        let msg = WalkieMessage(
+            id: "m-slow",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi",
+            translatedText: "สวัสดี",
+            clientCreatedAtMs: 1000
+        )
+        await vm.replayMessage(msg, slow: true)
+        XCTAssertEqual(vm.replayingMessageId, msg.id)
+        XCTAssertTrue(vm.replayingSlow)
+        XCTAssertEqual(env.engine.lastPlaybackRate ?? 0, 0.72, accuracy: 0.001)
+
+        vm.stopReplay()
+        XCTAssertNil(vm.replayingMessageId)
+        XCTAssertFalse(vm.replayingSlow)
     }
 }

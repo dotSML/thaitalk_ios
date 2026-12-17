@@ -13,6 +13,7 @@ public struct PartnerPaneView: View {
     public let speakerGender: SpeakerGender
     public let isBottomPane: Bool
     public let isHorizontalSplit: Bool
+    public let isTopPaneRotated: Bool
     public let panesSwapped: Bool
     public let containerHeight: CGFloat
 
@@ -23,6 +24,7 @@ public struct PartnerPaneView: View {
     public let isAutoLiveActive: Bool
     public let liveState: LiveStreamState
     public let isPlayingLiveAudio: Bool
+    public let activePlaybackTargetLang: LanguageCode?
     public let isManualActiveForThisPane: Bool
     public let isManualBusyElsewhere: Bool
     public let isManualTranslating: Bool
@@ -37,11 +39,13 @@ public struct PartnerPaneView: View {
     public let replayingSlow: Bool
     public let activeHealthBanner: LiveHealthEvent?
     public let uncertainConfidenceThreshold: Double
-    public let isCheckingMeaning: Bool
+    public let checkingMeaningTurnId: String?
     public let onCheckMeaning: ((ConversationTurn) -> Void)?
 
     @Binding public var settings: UserSettings
     @Binding public var speakerMemory: SpeakerMemory
+    @Binding public var draftText: String
+    public let onNeedsUprightEditing: () -> Void
 
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
     public let onSwapSides: () -> Void
@@ -65,7 +69,6 @@ public struct PartnerPaneView: View {
 
     @State private var showProfileCard: Bool = false
     @State private var showComposer: Bool = false
-    @State private var draftText: String = ""
     @State private var editingTurnId: String? = nil
     @State private var editDraft: String = ""
     @State private var isSavingFix: Bool = false
@@ -82,6 +85,7 @@ public struct PartnerPaneView: View {
         speakerGender: SpeakerGender,
         isBottomPane: Bool,
         isHorizontalSplit: Bool,
+        isTopPaneRotated: Bool = false,
         panesSwapped: Bool,
         containerHeight: CGFloat,
         turns: [ConversationTurn],
@@ -91,6 +95,7 @@ public struct PartnerPaneView: View {
         isAutoLiveActive: Bool,
         liveState: LiveStreamState,
         isPlayingLiveAudio: Bool,
+        activePlaybackTargetLang: LanguageCode? = nil,
         isManualActiveForThisPane: Bool,
         isManualBusyElsewhere: Bool,
         isManualTranslating: Bool,
@@ -106,6 +111,8 @@ public struct PartnerPaneView: View {
         activeHealthBanner: LiveHealthEvent?,
         settings: Binding<UserSettings>,
         speakerMemory: Binding<SpeakerMemory>,
+        draftText: Binding<String>,
+        onNeedsUprightEditing: @escaping () -> Void = {},
         onChangePartnerLanguage: @escaping (PartnerLanguage) -> Void,
         onSwapSides: @escaping () -> Void,
         onSwapGenders: @escaping () -> Void,
@@ -126,7 +133,7 @@ public struct PartnerPaneView: View {
         onDismissHealth: @escaping () -> Void,
         onSwitchToPtt: @escaping () -> Void,
         uncertainConfidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
-        isCheckingMeaning: Bool = false,
+        checkingMeaningTurnId: String? = nil,
         onCheckMeaning: ((ConversationTurn) -> Void)? = nil
     ) {
         self.lang = lang
@@ -136,6 +143,7 @@ public struct PartnerPaneView: View {
         self.speakerGender = speakerGender
         self.isBottomPane = isBottomPane
         self.isHorizontalSplit = isHorizontalSplit
+        self.isTopPaneRotated = isTopPaneRotated
         self.panesSwapped = panesSwapped
         self.containerHeight = containerHeight
         self.turns = turns
@@ -145,6 +153,7 @@ public struct PartnerPaneView: View {
         self.isAutoLiveActive = isAutoLiveActive
         self.liveState = liveState
         self.isPlayingLiveAudio = isPlayingLiveAudio
+        self.activePlaybackTargetLang = activePlaybackTargetLang
         self.isManualActiveForThisPane = isManualActiveForThisPane
         self.isManualBusyElsewhere = isManualBusyElsewhere
         self.isManualTranslating = isManualTranslating
@@ -159,10 +168,12 @@ public struct PartnerPaneView: View {
         self.replayingSlow = replayingSlow
         self.activeHealthBanner = activeHealthBanner
         self.uncertainConfidenceThreshold = uncertainConfidenceThreshold
-        self.isCheckingMeaning = isCheckingMeaning
+        self.checkingMeaningTurnId = checkingMeaningTurnId
         self.onCheckMeaning = onCheckMeaning
         self._settings = settings
         self._speakerMemory = speakerMemory
+        self._draftText = draftText
+        self.onNeedsUprightEditing = onNeedsUprightEditing
         self.onChangePartnerLanguage = onChangePartnerLanguage
         self.onSwapSides = onSwapSides
         self.onSwapGenders = onSwapGenders
@@ -275,8 +286,9 @@ public struct PartnerPaneView: View {
                     replayingSlow: replayingSlow,
                     editingTurnId: editingTurnId,
                     backTranslationText: displayedTurn?.backTranslation,
-                    isCheckingMeaning: isCheckingMeaning,
+                    isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
                     onOpenProfile: {
+                        onNeedsUprightEditing()
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
                             showProfileCard.toggle()
                         }
@@ -294,6 +306,7 @@ public struct PartnerPaneView: View {
                     copy: copy,
                     isBottomPane: isBottomPane,
                     isHorizontalSplit: isHorizontalSplit,
+                    isRotated: isTopPaneRotated,
                     panesSwapped: panesSwapped,
                     containerHeight: containerHeight,
                     displayedTurn: displayedTurn,
@@ -324,6 +337,7 @@ public struct PartnerPaneView: View {
                     isAutoLiveActive: isAutoLiveActive,
                     liveState: liveState,
                     isPlayingLiveAudio: isPlayingLiveAudio,
+                    activePlaybackTargetLang: activePlaybackTargetLang,
                     isManualActiveForThisPane: isManualActiveForThisPane,
                     isManualBusyElsewhere: isManualBusyElsewhere,
                     isManualTranslating: isManualTranslating,
@@ -338,6 +352,7 @@ public struct PartnerPaneView: View {
                     showComposer: $showComposer,
                     draftText: $draftText,
                     isComposerFocused: $isComposerFocused,
+                    onNeedsUprightEditing: onNeedsUprightEditing,
                     onManualTap: onManualTap,
                     onManualPressStart: onManualPressStart,
                     onManualPressEnd: onManualPressEnd,
@@ -410,6 +425,16 @@ public struct PartnerPaneView: View {
                 cancelFix()
             }
         }
+        .onChange(of: turns.first?.id) { _, _ in
+            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
+                cancelFix()
+            }
+        }
+        .onChange(of: turns.last?.id) { _, _ in
+            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
+                cancelFix()
+            }
+        }
         .onDisappear {
             if editingTurnId != nil || autoPausedForFix {
                 cancelFix()
@@ -420,6 +445,7 @@ public struct PartnerPaneView: View {
     // MARK: - Fix Flow
 
     private func beginFix(_ turn: ConversationTurn) {
+        onNeedsUprightEditing()
         if isAutoLiveActive && !isMicMuted {
             onToggleLiveMute()
             autoPausedForFix = true

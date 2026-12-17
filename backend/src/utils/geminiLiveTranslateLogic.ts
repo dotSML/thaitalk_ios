@@ -43,12 +43,16 @@ export function geminiLiveTranslateBackoffMs(attempt: number): number {
 
 export function targetLanguageForTranslateSession(
   targetLanguageCode: LanguageCode
-): 'en' | 'th' {
-  return targetLanguageCode === 'th' ? 'th' : 'en';
+): LanguageCode {
+  return targetLanguageCode === 'th'
+    ? 'th'
+    : targetLanguageCode === 'et'
+    ? 'et'
+    : 'en';
 }
 
 export interface GeminiLiveTranslateConfigParams {
-  targetLanguageCode: 'en' | 'th';
+  targetLanguageCode: LanguageCode;
   voiceName?: string;
   systemInstruction?: string;
   model?: string;
@@ -100,14 +104,18 @@ export function buildGeminiLiveTranslateConfig(
 }
 
 export function buildGeminiLiveTranslateInstruction(params: {
-  targetLanguageCode: 'en' | 'th';
+  targetLanguageCode: LanguageCode;
   tone: 'couple' | 'casual' | 'polite';
   politeParticle?: 'khrap' | 'kha' | 'none';
   register?: 'polite' | 'casual' | 'formal';
   glossary?: Record<string, string>;
 }): string {
   const target =
-    params.targetLanguageCode === 'th' ? 'Thai' : 'English';
+    params.targetLanguageCode === 'th'
+      ? 'Thai'
+      : params.targetLanguageCode === 'et'
+      ? 'Estonian'
+      : 'English';
   const register = params.register ?? params.tone;
   const particle =
     params.politeParticle ??

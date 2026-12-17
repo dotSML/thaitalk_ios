@@ -26,6 +26,7 @@ import {
   streamLiveTextTranslation,
 } from '../../../server/translationService.ts';
 import type { OpenAnthropicTextStreamParams } from '../../../server/anthropicClient.ts';
+import type { OpenRouterTextStreamParams } from '../../../server/openrouterClient.ts';
 
 export const DEFAULT_TEXT_MODEL = 'gemini-3.5-flash-lite';
 
@@ -40,6 +41,9 @@ export interface TextAdapterDeps {
   };
   anthropicStreamOpener?: (
     params: OpenAnthropicTextStreamParams
+  ) => Promise<AsyncIterable<string>>;
+  openrouterStreamOpener?: (
+    params: OpenRouterTextStreamParams
   ) => Promise<AsyncIterable<string>>;
 }
 
@@ -118,7 +122,11 @@ export function parseTextVariant(rawId: string): {
             label: `LLM stream ${spec.fullLabel}`,
             stages: 'mt-live-llm',
             requiresKeys:
-              spec.provider === 'anthropic' ? ['anthropic'] : ['gemini'],
+              spec.provider === 'anthropic'
+                ? ['anthropic']
+                : spec.provider === 'openrouter'
+                ? ['openrouter']
+                : ['gemini'],
             apiModelId: spec.apiModelId,
             liveModelId: spec.id,
           },
@@ -281,10 +289,16 @@ export async function runTextVariant(params: {
       maxContextTurns: 3,
     });
     const primaryProvider =
-      spec.provider === 'anthropic' ? ('anthropic' as const) : ('gemini' as const);
-    const fallbackProvider: 'gemini' | 'anthropic' | null =
+      spec.provider === 'anthropic'
+        ? ('anthropic' as const)
+        : spec.provider === 'openrouter'
+        ? ('openrouter' as const)
+        : ('gemini' as const);
+    const fallbackProvider: 'gemini' | 'anthropic' | 'openrouter' | null =
       spec.fallbackProvider === 'anthropic'
         ? 'anthropic'
+        : spec.fallbackProvider === 'openrouter'
+        ? 'openrouter'
         : spec.fallbackProvider === 'gemini'
         ? 'gemini'
         : null;
@@ -300,6 +314,7 @@ export async function runTextVariant(params: {
         ? toGeminiThinkingLevel(spec.geminiThinkingLevel)
         : undefined,
       anthropicThinkingMode: spec.anthropicThinkingMode,
+      openrouterServiceTier: spec.openrouterServiceTier,
       maxOutputTokens: spec.maxOutputTokens,
       fallbackProvider,
       fallbackModel: spec.fallbackModelId,
@@ -318,6 +333,7 @@ export async function runTextVariant(params: {
         typeof streamLiveTextTranslation
       >[0]['aiClient'],
       anthropicStreamOpener: deps?.anthropicStreamOpener,
+      openrouterStreamOpener: deps?.openrouterStreamOpener,
     });
     return {
       outputText: result.fullText.trim(),

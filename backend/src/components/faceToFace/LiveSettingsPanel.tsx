@@ -74,6 +74,7 @@ function getModelActiveClasses(modelId: LiveModelId): string {
     case 'gemini-4-hydrogen':
     case 'gemini-4-neon':
     case 'claude-haiku-5-5':
+    case 'gpt-6-luna-fast':
     default:
       return 'bg-violet-600 text-white border-violet-600 dark:bg-violet-500 dark:text-white dark:border-violet-500 shadow-xs';
   }

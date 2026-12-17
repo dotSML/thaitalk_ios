@@ -179,6 +179,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'เข้าใจสำนวนและน้ำเสียงละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย',
           'claude-haiku-5-5':
             'โมเดล Anthropic ตอบสนองไว — ถ้อยคำกระชับเป็นธรรมชาติ',
+          'gpt-6-luna-fast':
+            'OpenRouter GPT-6 Luna โหมดเร็ว — ตอบไวและแปลเป็นธรรมชาติ',
         } satisfies Record<LiveModelId, string>,
         noKey: 'ไม่มีคีย์',
         noKeyAria: (label: string) =>
@@ -399,6 +401,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'Sügavam nüanss ja väljendid — veidi rahulikum vastus',
           'claude-haiku-5-5':
             'Väga kiire Anthropic mudel — selge ja loomulik sõnastus',
+          'gpt-6-luna-fast':
+            'OpenRouter GPT-6 Luna kiirrežiim — kiire ja loomulik tõlge',
         } satisfies Record<LiveModelId, string>,
         noKey: 'Võti puudub',
         noKeyAria: (label: string) =>
@@ -616,6 +620,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           'Richer nuance, idioms & tone — slightly slower response',
         'claude-haiku-5-5':
           'Snappy Anthropic model — quick, crisp phrasing',
+        'gpt-6-luna-fast':
+          'OpenRouter GPT-6 Luna Fast — low-latency, natural phrasing',
       } satisfies Record<LiveModelId, string>,
       noKey: 'No key',
       noKeyAria: (label: string) =>

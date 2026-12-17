@@ -56,7 +56,7 @@ export function shouldFallbackTranslationError(err: unknown): boolean {
   }
   const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
   if (
-    /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|authentication_error|permission_error|invalid.*api.?key|invalid.*bearer|invalid_request_error|credit balance|spend limit|ANTHROPIC_API_KEY is not configured|GEMINI_API_KEY is not configured/i.test(
+    /API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b|authentication_error|permission_error|invalid.*api.?key|invalid.*bearer|invalid_request_error|credit balance|insufficient.?credits|spend limit|ANTHROPIC_API_KEY is not configured|OPENROUTER_API_KEY is not configured|GEMINI_API_KEY is not configured/i.test(
       msg
     )
   ) {

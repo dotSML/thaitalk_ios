@@ -1400,6 +1400,143 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
   }
 });
 
+test('Pro Live GPT 6 Luna Fast dispatches OpenRouter priority tier, Gemini fallback metadata, and truthful OpenRouter runtime errors', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (!req.url?.includes('tts')) {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    let turnCall = 0;
+    const streamCalls: StreamLiveTextTranslationParams[] = [];
+    const outputs: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const runtimeErrors: string[] = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test',
+      params: makeBaseParams({
+        liveModel: 'gpt-6-luna-fast',
+        liveTts: 'soniox-tts-rt-v2',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text) => outputs.push(text),
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: (msg) => runtimeErrors.push(msg),
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (p) => {
+        streamCalls.push(p);
+        turnCall += 1;
+        if (turnCall === 1) {
+          p.onTextDelta('สวัสดี');
+          return { producedOutput: true, fullText: 'สวัสดี' };
+        }
+        if (turnCall === 2) {
+          throw new Error('OpenRouter API (401): Invalid API key');
+        }
+        if (turnCall === 3) {
+          throw new Error('OpenRouter API (402): Insufficient credits');
+        }
+        if (turnCall === 4) {
+          throw new Error('OpenRouter API (429): Rate limit exceeded');
+        }
+        throw new Error('OPENROUTER_API_KEY is not configured.');
+      },
+    });
+
+    assert.equal(
+      controller.model,
+      'soniox-stt-rt-v6+gpt-6-luna-fast-text'
+    );
+
+    const sendPhrase = (text: string) => {
+      requireWs(sttWs, 'STT').send(
+        JSON.stringify({
+          tokens: [
+            { text, is_final: true, language: 'en' },
+            { text: '<end>', is_final: true },
+          ],
+        })
+      );
+    };
+
+    sendPhrase('Hello there');
+    await waitForCondition(() => completes.length === 1, 2_000, 'Luna turn 1');
+    assert.equal(completes[0]?.empty, false);
+    assert.equal(outputs.join(''), 'สวัสดี');
+    assert.equal(runtimeErrors.length, 0);
+    assert.equal(streamCalls[0]?.primaryProvider, 'openrouter');
+    assert.equal(streamCalls[0]?.primaryModel, 'openai/gpt-6-luna');
+    assert.equal(streamCalls[0]?.openrouterServiceTier, 'priority');
+    assert.equal(streamCalls[0]?.maxOutputTokens, 1024);
+    assert.equal(streamCalls[0]?.fallbackProvider, 'gemini');
+    assert.equal(streamCalls[0]?.fallbackModel, 'gemini-4-hydrogen');
+
+    sendPhrase('One more thing');
+    await waitForCondition(
+      () => runtimeErrors.length === 1,
+      2_000,
+      'Luna auth error'
+    );
+    assert.match(runtimeErrors[0]!, /OPENROUTER_API_KEY/);
+    assert.doesNotMatch(runtimeErrors[0]!, /GEMINI_API_KEY|ANTHROPIC_API_KEY/);
+
+    sendPhrase('And again');
+    await waitForCondition(
+      () => runtimeErrors.length === 2,
+      2_000,
+      'Luna billing error'
+    );
+    assert.match(runtimeErrors[1]!, /OpenRouter.*billing/i);
+
+    sendPhrase('One more');
+    await waitForCondition(
+      () => completes.length === 4,
+      2_000,
+      'Luna transient 429 completes'
+    );
+    assert.equal(runtimeErrors.length, 2);
+
+    sendPhrase('Last one');
+    await waitForCondition(
+      () => runtimeErrors.length === 3,
+      2_000,
+      'Luna missing key error'
+    );
+    assert.match(
+      runtimeErrors[2]!,
+      /missing OPENROUTER_API_KEY|not configured/
+    );
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
 test('Pro Live skips Soniox fallback after partial Gemini TTS audio, releases audioSequencer for subsequent turns, and cancels active lazy fallbackTtsClient cleanly', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();

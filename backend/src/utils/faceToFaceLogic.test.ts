@@ -686,7 +686,19 @@ test('getSpineLabels localizes Estonian secondary tone & Gathering labels, and r
   assert.equal(viewed.activeIndex, 0);
 });
 
-test('formatLiveSettingsSummary and formatLiveSettingsFull produce concise summaries for all 5 models and TTS pairings', () => {
+test('formatLiveSettingsSummary and formatLiveSettingsFull produce concise summaries for all live models and TTS pairings', () => {
+  assert.equal(
+    formatLiveSettingsSummary('gpt-6-luna-fast', 'soniox-tts-rt-v2'),
+    'Luna Fast · Soniox'
+  );
+  assert.equal(
+    formatLiveSettingsSummary('gpt-6-luna-fast', 'gemini-3.8-tts'),
+    'Luna Fast · Gemini 3.8'
+  );
+  assert.equal(
+    formatLiveSettingsFull('gpt-6-luna-fast', 'soniox-tts-rt-v2'),
+    'GPT 6 Luna Fast · Soniox'
+  );
   assert.equal(
     formatLiveSettingsSummary('gemini-4-hydrogen', 'gemini-3.8-tts'),
     'Hydrogen · Gemini 3.8'

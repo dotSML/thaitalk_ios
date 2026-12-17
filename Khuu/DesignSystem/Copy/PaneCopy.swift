@@ -32,6 +32,17 @@ public struct PaneCopy: Sendable {
         public let liveDiagnosticsHud: String
         public let modifiedCount: @Sendable (Int) -> String
         public let serverDevConfigDisabledNote: String
+        public let iosSectionLabel: String
+        public let hapticCuesLabel: String
+        public let nowPlayingLabel: String
+        public let liveActivityLabel: String
+        public let autoCarProfileLabel: String
+        public let offlineFallbackLabel: String
+        public let iosSectionFooter: String
+        public let voiceAppleOfflineLabel: String
+        public let voiceAppleOfflineHint: String
+        public let voiceGeminiLiveTranslateLabel: String
+        public let voiceGeminiLiveTranslateHint: String
     }
 
     public struct GatheringCopy: Sendable {
@@ -154,15 +165,38 @@ public struct PaneCopy: Sendable {
     public let cancelTitle: String
     public let openKeyboardAria: String
     public let gathering: GatheringCopy
+    public let thaiSpeechProfileTitle: String
+    public let registerLabel: String
+    public let registerPolite: String
+    public let registerCasual: String
+    public let registerFormal: String
+    public let politeParticleLabel: String
+    public let politeParticleNone: String
+    public let customGlossaryPlaceholder: String
+    public let saveProfile: String
+    public let checkMeaningLabel: String
+    public let checkMeaningAria: String
+    public let backTranslationCheckAria: String
+    public let copyTurnLabel: String
+    public let copyTurnAria: String
+    public let appearanceLabel: String
+    public let appearanceSystem: String
+
+    private static let thEnCopy = makeThai(partnerLang: .en)
+    private static let thEtCopy = makeThai(partnerLang: .et)
+    private static let etEnCopy = makeEstonian(partnerLang: .en)
+    private static let etEtCopy = makeEstonian(partnerLang: .et)
+    private static let enEnCopy = makeEnglish(partnerLang: .en)
+    private static let enEtCopy = makeEnglish(partnerLang: .et)
 
     public static func make(pane paneLang: LanguageCode, partner partnerLang: PartnerLanguage) -> PaneCopy {
-        switch paneLang {
-        case .th:
-            return makeThai(partnerLang: partnerLang)
-        case .et:
-            return makeEstonian(partnerLang: partnerLang)
-        case .en:
-            return makeEnglish(partnerLang: partnerLang)
+        switch (paneLang, partnerLang) {
+        case (.th, .en): return thEnCopy
+        case (.th, .et): return thEtCopy
+        case (.et, .en): return etEnCopy
+        case (.et, .et): return etEtCopy
+        case (.en, .en): return enEnCopy
+        case (.en, .et): return enEtCopy
         }
     }
 
@@ -264,7 +298,7 @@ public struct PaneCopy: Sendable {
                 customBadge: "กำหนดเอง",
                 translatorLabel: "ระบบแปล",
                 modelHints: [
-                    .sonioxStsV6: "Soniox stt-rt-v6 + tts-rt-v2 — แปลตรงแบบเรียลไทม์ ไม่มีการเติมคำอธิบาย",
+                    .sonioxStsV6: "Soniox stt-rt-v6 — แปลตรงแบบเรียลไทม์ ไม่มีการเติมคำอธิบาย",
                     .sonioxGeminiPolish: "Soniox ตรง + Gemini 3.5 Flash-Lite ปรับโทนแบบตรวจ Guardrail (ค่าเริ่มต้น)",
                     .geminiLiveTranslate: "Gemini Live Translate เฉพาะงานแปลเสียงเป็นเสียง (ออปชัน)",
                     .appleOffline: "แปลและถอดเสียงออฟไลน์บนอุปกรณ์ด้วย Apple frameworks",
@@ -273,6 +307,7 @@ public struct PaneCopy: Sendable {
                     .gemini4Hydrogen: "Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน",
                     .gemini4Neon: "เข้าใจบริบทและสำนวนละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย",
                     .claudeHaiku55: "โมเดล Anthropic ตอบสนองไว — ถ้อยคำกระชับเป็นธรรมชาติ",
+                    .gpt6LunaFast: "OpenRouter GPT-6 Luna โหมดเร็ว — ตอบไวและแปลเป็นธรรมชาติ",
                 ],
                 noKey: "ไม่มีคีย์",
                 noKeyAria: { label in "\(label) ไม่พร้อมใช้งาน — ยังไม่ได้ตั้งค่า API คีย์" },
@@ -297,7 +332,18 @@ public struct PaneCopy: Sendable {
                 openDeveloperSettings: "เปิดการตั้งค่านักพัฒนา",
                 liveDiagnosticsHud: "แถบวิเคราะห์สด (HUD)",
                 modifiedCount: { count in "แก้ไขแล้ว (\(count))" },
-                serverDevConfigDisabledNote: "เซิร์ฟเวอร์ปิดการปรับค่าฝั่งเซิร์ฟเวอร์ไว้ (DISABLE_CLIENT_DEV_CONFIG=1) — ค่าฝั่งอุปกรณ์ยังใช้งานได้"
+                serverDevConfigDisabledNote: "เซิร์ฟเวอร์ปิดการปรับค่าฝั่งเซิร์ฟเวอร์ไว้ (DISABLE_CLIENT_DEV_CONFIG=1) — ค่าฝั่งอุปกรณ์ยังใช้งานได้",
+                iosSectionLabel: "ประสบการณ์ iOS และ CarPlay",
+                hapticCuesLabel: "เสียงสัมผัสสำหรับเสียงพูด",
+                nowPlayingLabel: "CarPlay และหน้าจอล็อก (กำลังเล่น)",
+                liveActivityLabel: "CarPlay และหน้าจอล็อก (Live Activity)",
+                autoCarProfileLabel: "สลับโปรไฟล์ CarPlay อัตโนมัติ",
+                offlineFallbackLabel: "สำรองออฟไลน์ EN ↔ TH",
+                iosSectionFooter: "ใน CarPlay Khuu จะแสดงคำแปลสดบน Dashboard Live Activity และการ์ดกำลังเล่น ปุ่มบนพวงมาลัยและการ์ดกำลังเล่น: เล่น/หยุด = ปิดไมค์, ก่อนหน้า = เล่นซ้ำ, ถัดไป = ยืนยัน/พูดแทรก, ★ = เปลี่ยนโทน",
+                voiceAppleOfflineLabel: "เสียงออฟไลน์ในเครื่อง Apple (ในตัว)",
+                voiceAppleOfflineHint: "ใช้เสียงและคำแปลออฟไลน์บนอุปกรณ์โดยไม่ส่งเสียงหรือข้อความออกไปยังคลาวด์",
+                voiceGeminiLiveTranslateLabel: "Gemini Live Translate (เสียงในตัว)",
+                voiceGeminiLiveTranslateHint: "ใช้เสียงพูดสองทิศทางในตัวของ Gemini Live Translate โดยไม่ต้องเลือกเสียง TTS แยก"
             ),
             moveToBottom: "ย้ายมาด้านล่าง",
             swapSides: "สลับฝั่ง",
@@ -362,7 +408,23 @@ public struct PaneCopy: Sendable {
                 scrollToLatestLabel: "เลื่อนไปล่าสุด",
                 onLabel: "เปิด",
                 offLabel: "ปิด"
-            )
+            ),
+            thaiSpeechProfileTitle: "โปรไฟล์การพูดภาษาไทย",
+            registerLabel: "ระดับความสุภาพ",
+            registerPolite: "สุภาพ",
+            registerCasual: "กันเอง",
+            registerFormal: "ทางการ",
+            politeParticleLabel: "คำลงท้ายสุภาพ",
+            politeParticleNone: "ไม่มี",
+            customGlossaryPlaceholder: "คำศัพท์เฉพาะ (ต้นฉบับ=คำแปล, ...)",
+            saveProfile: "บันทึกโปรไฟล์",
+            checkMeaningLabel: "ตรวจความหมาย",
+            checkMeaningAria: "ตรวจความหมาย: แปลย้อนกลับเทิร์นนี้",
+            backTranslationCheckAria: "ผลตรวจการแปลย้อนกลับ",
+            copyTurnLabel: "คัดลอก",
+            copyTurnAria: "คัดลอกข้อความเทิร์นนี้",
+            appearanceLabel: "ธีม",
+            appearanceSystem: "ตามระบบ"
         )
     }
 
@@ -415,7 +477,7 @@ public struct PaneCopy: Sendable {
                 "model_fallback": "Lülituti varutõlkemudelile",
                 "tts_fallback": "Lülituti varuhäälele",
                 "entity_mismatch": "Nimi või number võib erineda — kontrolli ja puuduta parandamiseks",
-                "guardrail_reject": "Säilitasin tõlke, mis võis sisaldada lisaselgitusi — kasutan otsetõlget",
+                "guardrail_reject": "Peatasin tõlke, mis võis sisaldada lisaselgitusi — kasutan otsetõlget",
             ],
             listeningTimer: "Räägid…",
             voiceLocked: "Hääl tuvastatud",
@@ -464,7 +526,7 @@ public struct PaneCopy: Sendable {
                 customBadge: "Kohandatud",
                 translatorLabel: "Tõlkemudel",
                 modelHints: [
-                    .sonioxStsV6: "Soniox stt-rt-v6 + tts-rt-v2 — otsene reaalaja tõlge ilma lisaselgitusteta",
+                    .sonioxStsV6: "Soniox stt-rt-v6 — otsene reaalaja tõlge ilma lisaselgitusteta",
                     .sonioxGeminiPolish: "Soniox otsevool + Gemini 3.5 Flash-Lite registrikorrektsioon Guardrailiga (vaikimisi)",
                     .geminiLiveTranslate: "Gemini Live Translate spetsiaalne kõnest kõneks tõlge (valikuline)",
                     .appleOffline: "Apple seadmesisene võrguühenduseta tõlge ja kõnetuvastus",
@@ -473,6 +535,7 @@ public struct PaneCopy: Sendable {
                     .gemini4Hydrogen: "Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga",
                     .gemini4Neon: "Sügavam kontekst ja väljendid — veidi rahulikum vastus",
                     .claudeHaiku55: "Väga kiire Anthropic mudel — selge ja loomulik sõnastus",
+                    .gpt6LunaFast: "OpenRouter GPT-6 Luna kiirrežiim — kiire ja loomulik tõlge",
                 ],
                 noKey: "Võti puudub",
                 noKeyAria: { label in "\(label) pole saadaval — teenuse API võti puudub" },
@@ -497,7 +560,18 @@ public struct PaneCopy: Sendable {
                 openDeveloperSettings: "Ava arendaja seaded",
                 liveDiagnosticsHud: "Reaalaja diagnostika HUD",
                 modifiedCount: { count in "Muudetud (\(count))" },
-                serverDevConfigDisabledNote: "Serveri muudatused on keelatud (DISABLE_CLIENT_DEV_CONFIG=1) — kliendi seaded kehtivad endiselt"
+                serverDevConfigDisabledNote: "Serveri muudatused on keelatud (DISABLE_CLIENT_DEV_CONFIG=1) — kliendi seaded kehtivad endiselt",
+                iosSectionLabel: "iOS ja CarPlay kogemus",
+                hapticCuesLabel: "Haptilised kõnevihjed",
+                nowPlayingLabel: "CarPlay ja lukustuskuva (Now Playing)",
+                liveActivityLabel: "CarPlay ja lukustuskuva (Live Activity)",
+                autoCarProfileLabel: "Automaatne CarPlay heliprofiil",
+                offlineFallbackLabel: "Võrguühenduseta varuvariant EN ↔ TH",
+                iosSectionFooter: "CarPlay’s peegeldab Khuu tõlked armatuurlaual Live Activity ja Now Playing kaardil. Roolinupud ja Now Playing: mängi/peata = vaigista, eelmine = korda, järgmine = kinnita/katkesta, ★ = toon.",
+                voiceAppleOfflineLabel: "Apple seadmesisene hääl (sisseehitatud)",
+                voiceAppleOfflineHint: "Kasutab seadmesisest häält ja tõlget ilma heli ega teksti pilve saatmata.",
+                voiceGeminiLiveTranslateLabel: "Gemini Live Translate (sisseehitatud hääl)",
+                voiceGeminiLiveTranslateHint: "Kasutab Gemini Live Translate’i sisseehitatud kahesuunalist häält ilma eraldi TTS-hääle valimiseta."
             ),
             moveToBottom: "Tõsta alla",
             swapSides: "Vaheta pooled",
@@ -560,7 +634,23 @@ public struct PaneCopy: Sendable {
                 scrollToLatestLabel: "Keri viimase juurde",
                 onLabel: "Sees",
                 offLabel: "Väljas"
-            )
+            ),
+            thaiSpeechProfileTitle: "Tai kõneprofiil",
+            registerLabel: "Registritase",
+            registerPolite: "Viisakas",
+            registerCasual: "Vaba",
+            registerFormal: "Formaalne",
+            politeParticleLabel: "Viisakuslõpp",
+            politeParticleNone: "Puudub",
+            customGlossaryPlaceholder: "Kohandatud sõnastik (allikas=siht, ...)",
+            saveProfile: "Salvesta profiil",
+            checkMeaningLabel: "Kontrolli tähendust",
+            checkMeaningAria: "Kontrolli tähendust: tõlgi see lause tagasi",
+            backTranslationCheckAria: "Tagasitõlke kontroll",
+            copyTurnLabel: "Kopeeri",
+            copyTurnAria: "Kopeeri selle lause tekst",
+            appearanceLabel: "Teema",
+            appearanceSystem: "Süsteem"
         )
     }
 
@@ -662,7 +752,7 @@ public struct PaneCopy: Sendable {
                 customBadge: "Custom",
                 translatorLabel: "Translator",
                 modelHints: [
-                    .sonioxStsV6: "Soniox stt-rt-v6 + tts-rt-v2 — zero-drift direct streaming with no added commentary",
+                    .sonioxStsV6: "Soniox stt-rt-v6 — zero-drift direct streaming with no added commentary",
                     .sonioxGeminiPolish: "Soniox direct captions + schema-locked Gemini 3.5 Flash-Lite register polish guarded deterministically (default)",
                     .geminiLiveTranslate: "Dedicated Gemini Live Translate expressive S2S (opt-in)",
                     .appleOffline: "Apple on-device TranslationSession + Speech fallback",
@@ -671,6 +761,7 @@ public struct PaneCopy: Sendable {
                     .gemini4Hydrogen: "Fast & accurate Gemini 4 — full tone & memory",
                     .gemini4Neon: "Richer context, idioms & tone — slightly slower response",
                     .claudeHaiku55: "Snappy Anthropic model — quick, crisp phrasing",
+                    .gpt6LunaFast: "OpenRouter GPT-6 Luna Fast — low-latency, natural phrasing",
                 ],
                 noKey: "No key",
                 noKeyAria: { label in "\(label) unavailable — provider API key not configured" },
@@ -695,7 +786,18 @@ public struct PaneCopy: Sendable {
                 openDeveloperSettings: "Open Developer Settings",
                 liveDiagnosticsHud: "Live Diagnostics HUD",
                 modifiedCount: { count in "Modified (\(count))" },
-                serverDevConfigDisabledNote: "Server overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1) — client overrides still apply."
+                serverDevConfigDisabledNote: "Server overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1) — client overrides still apply.",
+                iosSectionLabel: "iOS & CarPlay Experience",
+                hapticCuesLabel: "Haptic Voice Cues",
+                nowPlayingLabel: "CarPlay & Lock Screen Now Playing",
+                liveActivityLabel: "CarPlay & Lock Screen Live Activity",
+                autoCarProfileLabel: "Auto-Switch to CarPlay Audio",
+                offlineFallbackLabel: "Offline EN ↔ TH Fallback",
+                iosSectionFooter: "In CarPlay, Khuu mirrors live translations onto the Dashboard Live Activity and Now Playing card. Steering wheel & Now Playing buttons: Play/Pause = Mute, Prev = Replay, Next = Commit/Interrupt, ★ = Tone.",
+                voiceAppleOfflineLabel: "Apple On-Device voice (built-in)",
+                voiceAppleOfflineHint: "Uses Apple on-device speech and translation with zero cloud audio or text upload.",
+                voiceGeminiLiveTranslateLabel: "Gemini Live Translate (built-in voice)",
+                voiceGeminiLiveTranslateHint: "Uses Gemini Live Translate's built-in two-way voice without a separate TTS selection."
             ),
             moveToBottom: "Move to bottom",
             swapSides: "Swap sides",
@@ -758,7 +860,23 @@ public struct PaneCopy: Sendable {
                 scrollToLatestLabel: "Scroll to latest",
                 onLabel: "On",
                 offLabel: "Off"
-            )
+            ),
+            thaiSpeechProfileTitle: "Thai Speech Profile",
+            registerLabel: "Register",
+            registerPolite: "Polite",
+            registerCasual: "Casual",
+            registerFormal: "Formal",
+            politeParticleLabel: "Polite Particle",
+            politeParticleNone: "None",
+            customGlossaryPlaceholder: "Custom glossary (source=target, ...)",
+            saveProfile: "Save Profile",
+            checkMeaningLabel: "Check Meaning",
+            checkMeaningAria: "Check Meaning: back-translate this turn",
+            backTranslationCheckAria: "Back-translation check",
+            copyTurnLabel: "Copy",
+            copyTurnAria: "Copy this turn's text",
+            appearanceLabel: "Appearance",
+            appearanceSystem: "System"
         )
     }
 }

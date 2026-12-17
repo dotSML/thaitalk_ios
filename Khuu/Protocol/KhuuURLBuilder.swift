@@ -57,6 +57,9 @@ public enum KhuuURLBuilder {
         guard let host = comps.host, !host.isEmpty else { return nil }
         guard host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
 
+        // Never allow embedded credentials to survive normalization or be echoed into logs.
+        comps.user = nil
+        comps.password = nil
         comps.query = nil
         comps.fragment = nil
         comps.percentEncodedPath = stripTrailingSlashes(comps.percentEncodedPath)
@@ -96,14 +99,14 @@ public enum KhuuURLBuilder {
         path: String,
         queryItems: [URLQueryItem] = []
     ) -> URL? {
-        let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              var comps = URLComponents(string: trimmed),
+        guard let normalized = normalizeBaseURLString(baseURLString, allowBareHost: true),
+              var comps = URLComponents(string: normalized),
               let rawScheme = comps.scheme?.lowercased(),
               let host = comps.host, !host.isEmpty else {
             return nil
         }
+        comps.user = nil
+        comps.password = nil
 
         switch rawScheme {
         case "http", "ws":

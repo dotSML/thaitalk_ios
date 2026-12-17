@@ -293,7 +293,7 @@ interface RecentSpokenOutput {
  * - Pluggable translator executors:
  *   - `soniox-direct` -> `SonioxDirectTurnTranslator`
  *   - `gemini-4-live` -> `GeminiLiveSlotTranslator`
- *   - `gemini-4-hydrogen` | `gemini-4-neon` | `claude-haiku-5-5` -> `LlmTurnTranslator`
+ *   - `gemini-4-hydrogen` | `gemini-4-neon` | `claude-haiku-5-5` | `gpt-6-luna-fast` -> `LlmTurnTranslator`
  */
 export async function connectUnifiedLiveBridge(
   options: ConnectUnifiedLiveBridgeOptions
@@ -570,11 +570,40 @@ export async function connectUnifiedLiveBridge(
   // 429/529, which would trigger Auto Live's socket reconnect loop).
   const reportProviderAuthOrConfigError = (
     err: unknown,
-    provider: 'gemini' | 'anthropic'
+    provider: 'gemini' | 'anthropic' | 'openrouter'
   ) => {
     if (closed || isAborted()) return;
     const errMsg =
       err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+    if (provider === 'openrouter') {
+      if (/GEMINI_API_KEY|\bGemini\b/i.test(errMsg)) {
+        return;
+      }
+      if (/OPENROUTER_API_KEY is not configured/i.test(errMsg)) {
+        options.onRuntimeError(
+          'Translation service is not configured on this server (missing OPENROUTER_API_KEY).'
+        );
+      } else if (
+        /OpenRouter.*(?:credit balance|insufficient.?credits|spend limit|\b402\b)|insufficient.?credits/i.test(
+          errMsg
+        )
+      ) {
+        options.onRuntimeError(
+          'OpenRouter API credit balance or spend limit reached. Please check your OpenRouter billing settings.'
+        );
+      } else if (/invalid_request_error/i.test(errMsg)) {
+        return;
+      } else if (
+        /OpenRouter.*(?:authentication|permission|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|bearer|token|credentials)|user not found)|OpenRouter API \((?:401|403)\b/i.test(
+          errMsg
+        )
+      ) {
+        options.onRuntimeError(
+          'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.'
+        );
+      }
+      return;
+    }
     if (provider === 'anthropic') {
       if (/GEMINI_API_KEY|\bGemini\b/i.test(errMsg)) {
         return;

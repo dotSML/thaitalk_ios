@@ -86,7 +86,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     assert.equal('proLiveModel' in loaded, false);
     assert.equal('proLiveTts' in loaded, false);
 
-    // Round-trip valid unified settings across all 9 models and both TTS engines
+    // Round-trip valid unified settings across all 10 models and both TTS engines
     saveUserSettings({
       ...DEFAULT_SETTINGS,
       partnerLanguage: 'et',
@@ -109,6 +109,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
       'gemini-4-hydrogen',
       'gemini-4-neon',
       'claude-haiku-5-5',
+      'gpt-6-luna-fast',
     ] as const) {
       saveUserSettings({
         ...DEFAULT_SETTINGS,
@@ -142,6 +143,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
     assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
     assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');
+    assert.equal(parseLiveModel('gpt-6-luna-fast'), 'gpt-6-luna-fast');
     assert.equal(parseLiveModel('  GEMINI-4-NEON '), 'gemini-4-neon');
     assert.equal(parseLiveModel('fast'), 'soniox_sts_v6');
     assert.equal(parseLiveModel('regular'), 'gemini_live_translate');

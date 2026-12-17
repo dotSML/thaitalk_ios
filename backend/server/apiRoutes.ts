@@ -27,6 +27,7 @@ import {
   isGeminiConfigured,
   mapGeminiError,
 } from './geminiClient.ts';
+import { isOpenRouterConfigured } from './openrouterClient.ts';
 import {
   asyncRoute,
   clearSessionCookieHeader,
@@ -190,6 +191,7 @@ export function registerApiRoutes(
       soniox: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
       gemini: isGeminiConfigured(process.env.GEMINI_API_KEY),
       anthropic: isAnthropicConfigured(process.env.ANTHROPIC_API_KEY),
+      openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
       apple: true,
     };
     const walkieDb = options.walkieStore ? options.walkieStore.ping() : true;
@@ -243,6 +245,7 @@ export function registerApiRoutes(
       soniox: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
       gemini: isGeminiConfigured(process.env.GEMINI_API_KEY),
       anthropic: isAnthropicConfigured(process.env.ANTHROPIC_API_KEY),
+      openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
       apple: true,
     };
     res.json({

@@ -11,7 +11,7 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 | `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) and `.vapid-keys.json` |
 | `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000` |
 | `04-ingress.yaml` | `khuu` | Traefik (`kubernetesIngressNGINX`, `ingressClassName: nginx`) + `cert-manager` TLS (`khuu-sml-tls`) with 3600s WebSocket timeouts & 20 MiB upload cap |
-| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY` & VAPID keys) |
+| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` & VAPID keys) |
 
 ## Apply Order (`stenmladm@10.73.20.20`)
 
@@ -36,8 +36,19 @@ ssh stenmladm@10.73.20.20 '
     --from-literal=SONIOX_API_KEY="<YOUR_SONIOX_KEY>" \
     --from-literal=GEMINI_API_KEY="<YOUR_GEMINI_KEY>" \
     --from-literal=ANTHROPIC_API_KEY="" \
+    --from-literal=OPENROUTER_API_KEY="" \
     --from-literal=VAPID_SUBJECT="mailto:notifications@sml.ee" \
     --dry-run=client -o yaml | kubectl apply -f -
+  kubectl -n khuu rollout restart deploy/khuu
+'
+```
+
+To add or rotate just the OpenRouter key on an existing deployment without touching other secrets:
+
+```bash
+ssh stenmladm@10.73.20.20 '
+  kubectl -n khuu patch secret khuu-secrets --type merge \
+    -p "{\"stringData\":{\"OPENROUTER_API_KEY\":\"<YOUR_OPENROUTER_API_KEY>\"}}"
   kubectl -n khuu rollout restart deploy/khuu
 '
 ```

@@ -127,7 +127,12 @@ public struct GatheringFeedView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: vm.turns.count) { _, _ in
+        .onChange(of: vm.turns.first?.id) { _, _ in
+            if let id = editingTurnId, !vm.turns.contains(where: { $0.id == id }) {
+                cancelFix()
+            }
+        }
+        .onChange(of: vm.turns.last?.id) { _, _ in
             if let id = editingTurnId, !vm.turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
@@ -180,6 +185,15 @@ public struct GatheringFeedView: View {
     }
 
     // MARK: - Committed Turn Card
+
+    private func isSpokenPlaceholder(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
+    }
+
+    private var uncertaintyThreshold: Double {
+        vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : UncertainTextSegmenter.defaultConfidenceThreshold
+    }
 
     @ViewBuilder
     private func turnCard(_ turn: ConversationTurn, speakerMap: [String: GatheringSpeakerProfile]) -> some View {
@@ -254,7 +268,8 @@ public struct GatheringFeedView: View {
                         font: .subheadline,
                         primaryColor: KhuuTheme.secondaryText(colorScheme),
                         secondaryColor: KhuuTheme.secondaryText(colorScheme),
-                        onTapUncertain: { beginFix(turn) }
+                        confidenceThreshold: uncertaintyThreshold,
+                        onTapUncertain: isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
                     )
                     .textSelection(.enabled)
                 }
@@ -312,7 +327,8 @@ public struct GatheringFeedView: View {
                         font: KhuuFont.body(.th, size: 15, weight: .medium),
                         primaryColor: KhuuTheme.accentText(for: .th, colorScheme),
                         secondaryColor: KhuuTheme.secondaryText(colorScheme),
-                        onTapUncertain: { beginFix(turn) }
+                        confidenceThreshold: uncertaintyThreshold,
+                        onTapUncertain: isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
                     )
                     .thaiText(lineSpacing: 5)
                     .textSelection(.enabled)
@@ -437,7 +453,8 @@ public struct GatheringFeedView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(copy.slowAria) (\(turn.targetLang.fullLabel))")
 
-            if !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !isSpokenPlaceholder(turn.originalText) {
                 Button {
                     beginFix(turn)
                 } label: {
@@ -497,6 +514,7 @@ public struct GatheringFeedView: View {
     }
 
     private func beginFix(_ turn: ConversationTurn) {
+        guard !isSpokenPlaceholder(turn.originalText) else { return }
         if vm.isAutoLiveActive && !vm.isMicMuted {
             vm.toggleMute()
             autoPausedForFix = true

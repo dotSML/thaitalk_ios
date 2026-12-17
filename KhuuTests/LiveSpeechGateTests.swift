@@ -307,4 +307,76 @@ final class LiveSpeechGateTests: XCTestCase {
         }
         XCTAssertEqual(totalBytes, 20_480)
     }
+
+    func testPlaybackProcessorSpeechQuietBleedNeverOpensOrOscillatesGate() {
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(minOnsetMs: 20, playbackHangoverMs: 700))
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let speech = makeToneBase64(amplitude: 0.25)
+        let quietBleed = makeToneBase64(amplitude: 0.01, phaseOffset: 0.7)
+
+        // Open the gate with genuine idle speech, then switch to playback.
+        let opened = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: speech,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.004,
+                isProcessorSpeech: true,
+                nowMs: 0
+            )
+        )
+        XCTAssertTrue(opened.gateOpen)
+
+        let quietStart = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: quietBleed,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.001,
+                noiseFloor: 0.004,
+                isProcessorSpeech: true,
+                playbackActive: true,
+                nowMs: 20,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertFalse(quietStart.gateOpen)
+
+        // Speaker bleed below playbackRmsMin (0.022) must never open the gate even when
+        // the neural SoundAnalysis VAD labels it speech, and must reset soft-onset accumulation.
+        for i in 1...80 {
+            let res = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: quietBleed,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.001,
+                    noiseFloor: 0.004,
+                    isProcessorSpeech: true,
+                    playbackActive: true,
+                    nowMs: 20 + Double(i * 20),
+                    applyBoundaryFade: false
+                )
+            )
+            XCTAssertFalse(res.gateOpen, "Playback bleed opened gate at frame \(i)")
+        }
+
+        // Real loud barge-in still opens after the 80 ms playback onset window.
+        var barge = quietStart
+        for i in 0..<4 {
+            barge = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: speech,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.12,
+                    noiseFloor: 0.004,
+                    playbackActive: true,
+                    nowMs: 1_700 + Double(i * 20)
+                )
+            )
+        }
+        XCTAssertTrue(barge.gateOpen)
+    }
 }

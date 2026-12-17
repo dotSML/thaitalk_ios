@@ -25,10 +25,12 @@ public struct PartnerProfileCardView: View {
     public let onClose: () -> Void
 
     @State private var newWordDraft: String = ""
+    @State private var customGlossaryDraft: String = ""
     @State private var confirmResetMemory: Bool = false
     @State private var namePersistTask: Task<Void, Never>?
     @State private var resetConfirmTask: Task<Void, Never>?
     @State private var hasUnpersistedNameChange: Bool = false
+    @FocusState private var isGlossaryFocused: Bool
 
     public init(
         lang: LanguageCode,
@@ -91,6 +93,7 @@ public struct PartnerProfileCardView: View {
                     Spacer()
                     Button {
                         flushPendingNamePersist()
+                        commitGlossaryDraft(forcePersist: true)
                         onClose()
                     } label: {
                         Text(copy.done)
@@ -145,53 +148,35 @@ public struct PartnerProfileCardView: View {
                 // Structured Thai register/particle profile (persisted in LocalPersistence)
                 if lang == .th {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Thai Speech Profile")
+                        Text(copy.thaiSpeechProfileTitle)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        Picker("Register", selection: $partnerProfile.register) {
-                            Text("Polite").tag(ThaiSpeechRegister.polite)
-                            Text("Casual").tag(ThaiSpeechRegister.casual)
-                            Text("Formal").tag(ThaiSpeechRegister.formal)
+                            .thaiText(for: lang, lineSpacing: 2)
+                        Picker(copy.registerLabel, selection: $partnerProfile.register) {
+                            Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
+                            Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
+                            Text(copy.registerFormal).tag(ThaiSpeechRegister.formal)
                         }
                         .pickerStyle(.segmented)
                         .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
 
-                        Picker("Polite Particle", selection: $partnerProfile.politeParticle) {
+                        Picker(copy.politeParticleLabel, selection: $partnerProfile.politeParticle) {
                             Text("ครับ").tag(ThaiPoliteParticle.khrap)
                             Text("ค่ะ").tag(ThaiPoliteParticle.kha)
-                            Text("None").tag(ThaiPoliteParticle.none)
+                            Text(copy.politeParticleNone).tag(ThaiPoliteParticle.none)
                         }
                         .pickerStyle(.segmented)
                         .onChange(of: partnerProfile.politeParticle) { _, _ in onPersistSettings() }
 
-                        TextField(
-                            "Custom glossary (source=target, ...)",
-                            text: Binding(
-                                get: {
-                                    partnerProfile.customGlossary
-                                        .map { "\($0.key)=\($0.value)" }
-                                        .sorted()
-                                        .joined(separator: ", ")
-                                },
-                                set: { raw in
-                                    var parsed: [String: String] = [:]
-                                    for pair in raw.split(separator: ",") {
-                                        let parts = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                                        if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
-                                            parsed[parts[0]] = parts[1]
-                                        }
-                                    }
-                                    partnerProfile.customGlossary = parsed
-                                }
-                            )
-                        )
-                        .font(.caption)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .onSubmit { onPersistSettings() }
+                        TextField(copy.customGlossaryPlaceholder, text: $customGlossaryDraft)
+                            .font(.caption)
+                            .focused($isGlossaryFocused)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onSubmit { commitGlossaryDraft(forcePersist: true) }
                     }
                 }
 
@@ -263,6 +248,7 @@ public struct PartnerProfileCardView: View {
 
                     Button {
                         flushPendingNamePersist()
+                        commitGlossaryDraft(forcePersist: true)
                         onClose()
                         onOpenLiveSettings()
                     } label: {
@@ -284,7 +270,10 @@ public struct PartnerProfileCardView: View {
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .thaiText(for: lang, lineSpacing: 2)
                         Spacer()
-                        Button("Save Profile") { onPersistSettings() }
+                        Button(copy.saveProfile) {
+                            flushPendingNamePersist()
+                            commitGlossaryDraft(forcePersist: true)
+                        }
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(accentText)
                             .buttonStyle(.plain)
@@ -405,11 +394,52 @@ public struct PartnerProfileCardView: View {
         )
         .shadow(color: .black.opacity(0.14), radius: 14, x: 0, y: 6)
         .accessibilityAddTraits(.isModal)
+        .onAppear {
+            customGlossaryDraft = formatGlossary(partnerProfile.customGlossary)
+        }
+        .onChange(of: partnerProfile.customGlossary) { _, newValue in
+            if !isGlossaryFocused {
+                customGlossaryDraft = formatGlossary(newValue)
+            }
+        }
         .onDisappear {
             resetConfirmTask?.cancel()
             resetConfirmTask = nil
             flushPendingNamePersist()
+            commitGlossaryDraft(forcePersist: false)
         }
+    }
+
+    private func formatGlossary(_ glossary: [String: String]) -> String {
+        glossary
+            .map { "\($0.key)=\($0.value)" }
+            .sorted()
+            .joined(separator: ", ")
+    }
+
+    private func parseGlossary(_ raw: String) -> [String: String] {
+        var parsed: [String: String] = [:]
+        for pair in raw.split(separator: ",") {
+            let parts = pair.split(separator: "=", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
+                parsed[parts[0]] = parts[1]
+            }
+        }
+        return parsed
+    }
+
+    private func commitGlossaryDraft(forcePersist: Bool) {
+        let parsed = parseGlossary(customGlossaryDraft)
+        let changed = parsed != partnerProfile.customGlossary
+        if changed {
+            partnerProfile.customGlossary = parsed
+        }
+        if changed || forcePersist {
+            onPersistSettings()
+        }
+        customGlossaryDraft = formatGlossary(parsed)
     }
 
     private func scheduleDebouncedNamePersist() {

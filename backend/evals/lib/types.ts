@@ -13,7 +13,7 @@ import type { PartnerProfile } from '../../src/utils/translationPrompts.ts';
 
 export type EvalLang = 'en' | 'th' | 'et';
 export type EvalTier = 'text' | 'live';
-export type ProviderKeyName = 'gemini' | 'soniox' | 'anthropic';
+export type ProviderKeyName = 'gemini' | 'soniox' | 'anthropic' | 'openrouter';
 export type ExpectedStatus =
   | 'translated'
   | 'noop_noise'

@@ -57,6 +57,7 @@ interface LiveServerKeyOptions {
   sonioxApiKey?: string;
   geminiApiKey?: string;
   anthropicApiKey?: string;
+  openrouterApiKey?: string;
 }
 
 export async function startLiveEvalServer(
@@ -71,6 +72,8 @@ export async function startLiveEvalServer(
     getGeminiApiKey: () => options?.geminiApiKey ?? process.env.GEMINI_API_KEY,
     getAnthropicApiKey: () =>
       options?.anthropicApiKey ?? process.env.ANTHROPIC_API_KEY,
+    getOpenRouterApiKey: () =>
+      options?.openrouterApiKey ?? process.env.OPENROUTER_API_KEY,
     ...(options?.connectUnified
       ? { connectUnified: options.connectUnified }
       : {}),

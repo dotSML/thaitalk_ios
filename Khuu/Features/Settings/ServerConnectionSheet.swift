@@ -1,4 +1,5 @@
 import SwiftUI
+import Translation
 
 /// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
@@ -14,6 +15,8 @@ public struct ServerConnectionSheet: View {
     @State private var statusMessage: String? = nil
     @State private var statusSuccess: Bool = false
     @State private var testTask: Task<Void, Never>?
+    @State private var showUnsavedConfirm: Bool = false
+    @State private var dismissAfterSave: Bool = false
 
     public init(vm: ConversationViewModel, offlineService: OfflineTranslationService? = nil) {
         self.vm = vm
@@ -28,7 +31,36 @@ public struct ServerConnectionSheet: View {
         return String(format: "%.1f kHz", Double(hz) / 1000.0)
     }
 
+    private var isCleartextTokenTransmission: Bool {
+        let token = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty,
+              let normalized = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true),
+              let scheme = URLComponents(string: normalized)?.scheme?.lowercased() else {
+            return false
+        }
+        return scheme == "http"
+    }
+
+    private var hasUnsavedCredentialDrafts: Bool {
+        let savedURL = vm.api.currentBaseURLString()
+        let savedToken = vm.api.currentAPIToken().trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftURL = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true) ?? baseURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftToken = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draftURL != savedURL || draftToken != savedToken
+    }
+
     public var body: some View {
+        if let offlineService {
+            sheetContent
+                .translationTask(offlineService.translationConfiguration) { session in
+                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
+                }
+        } else {
+            sheetContent
+        }
+    }
+
+    private var sheetContent: some View {
         NavigationStack {
             Form {
                 Section {
@@ -42,16 +74,30 @@ public struct ServerConnectionSheet: View {
 
                 if let caps = vm.capabilities {
                     Section("Connected Providers") {
-                        HStack(spacing: 8) {
+                        LazyVGrid(
+                            columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                            spacing: 8
+                        ) {
                             providerBadge("Soniox", ready: caps.providers.soniox)
                             providerBadge("Gemini", ready: caps.providers.gemini)
                             providerBadge("Anthropic", ready: caps.providers.anthropic)
+                            providerBadge("OpenRouter", ready: caps.providers.openrouter)
                         }
                         .padding(.vertical, 4)
                     }
                 }
 
                 Section("Khuu Backend Server") {
+                    if isCleartextTokenTransmission {
+                        KhuuAlertBanner(
+                            tone: .warning,
+                            icon: "lock.open.fill",
+                            message: "Bearer token will be sent over cleartext HTTP. Use HTTPS unless this is a trusted local network."
+                        )
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                    }
+
                     TextField("https://khuu.sml.ee", text: $baseURLDraft)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -272,10 +318,27 @@ public struct ServerConnectionSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(vm.capabilities != nil ? "Done" : "Close") {
-                        dismiss()
+                        if hasUnsavedCredentialDrafts {
+                            showUnsavedConfirm = true
+                        } else {
+                            dismiss()
+                        }
                     }
                     .fontWeight(.semibold)
                 }
+            }
+            .confirmationDialog("Unsaved server changes", isPresented: $showUnsavedConfirm, titleVisibility: .visible) {
+                Button("Save & Test") {
+                    dismissAfterSave = true
+                    testTask?.cancel()
+                    testTask = Task { await testAndSaveConnection() }
+                }
+                Button("Discard Changes", role: .destructive) {
+                    dismiss()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Save and verify the new server URL and token before closing?")
             }
             .onAppear {
                 baseURLDraft = vm.api.currentBaseURLString()
@@ -338,15 +401,35 @@ public struct ServerConnectionSheet: View {
 
             let prevURL = vm.api.currentBaseURLString()
             let prevToken = vm.api.currentAPIToken()
+            let prevRawSavedURL = vm.keychain.readString(for: .serverBaseURL)
+            let prevRawSavedToken = vm.keychain.readString(for: .backendAPIToken)
 
-            // Persist verified credentials only after health + capabilities succeed.
-            try? vm.keychain.saveString(normalizedURL, for: .serverBaseURL)
-            if tokenToCheck.isEmpty {
-                vm.keychain.delete(for: .backendAPIToken)
-            } else {
-                try? vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
+            // Persist verified credentials only after health + capabilities succeed; surface Keychain errors.
+            do {
+                try vm.keychain.saveString(normalizedURL, for: .serverBaseURL)
+                if tokenToCheck.isEmpty {
+                    vm.keychain.delete(for: .backendAPIToken)
+                } else {
+                    try vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
+                }
+            } catch {
+                if let prevRawSavedURL {
+                    try? vm.keychain.saveString(prevRawSavedURL, for: .serverBaseURL)
+                } else {
+                    vm.keychain.delete(for: .serverBaseURL)
+                }
+                if let prevRawSavedToken {
+                    try? vm.keychain.saveString(prevRawSavedToken, for: .backendAPIToken)
+                } else {
+                    vm.keychain.delete(for: .backendAPIToken)
+                }
+                dismissAfterSave = false
+                statusSuccess = false
+                statusMessage = "Could not save credentials securely: \(error.localizedDescription)"
+                return
             }
             baseURLDraft = normalizedURL
+            tokenDraft = tokenToCheck
 
             // Reuse fetched capabilities directly (no duplicate network round-trip).
             vm.applyCapabilities(caps)
@@ -357,6 +440,10 @@ public struct ServerConnectionSheet: View {
             let activeCount = caps.models.filter(\.available).count
             statusSuccess = true
             statusMessage = "Connected! \(activeCount) live models ready."
+            if dismissAfterSave {
+                dismissAfterSave = false
+                dismiss()
+            }
         } catch is CancellationError {
             return
         } catch {

@@ -55,6 +55,8 @@ public final class LiveActivityController {
     private var startGeneration: Int = 0
     private var pendingStartSnapshot: CarPlaySurfaceSnapshot?
     private var lastSubmittedState: KhuuLiveActivityAttributes.ContentState?
+    private var lastSubmittedAtMs: Double = 0
+    private let minPlayingAudioToggleIntervalMs: Double = 180
     private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 450)
     private var pendingTrailingState: KhuuLiveActivityAttributes.ContentState?
     private var trailingTask: Task<Void, Never>?
@@ -64,6 +66,31 @@ public final class LiveActivityController {
     private var suppressedAutoRestartForSession: Bool = false
 
     public init() {}
+
+    nonisolated private static func sanitizeActivityText(_ raw: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        var cleaned = ""
+        cleaned.reserveCapacity(min(raw.count, maxBytes))
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                if !cleaned.hasSuffix(" ") { cleaned.append(" ") }
+            } else {
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+        let collapsed = cleaned.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard collapsed.utf8.count > maxBytes else { return collapsed }
+        var out = ""
+        var used = 0
+        for ch in collapsed {
+            let len = ch.utf8.count
+            if used + len > maxBytes { break }
+            out.append(ch)
+            used += len
+        }
+        return out
+    }
 
     nonisolated public static func makeContentState(from snapshot: CarPlaySurfaceSnapshot) -> KhuuLiveActivityAttributes.ContentState {
         let mappedStatus: KhuuActivityLiveStatus
@@ -85,11 +112,11 @@ public final class LiveActivityController {
             sourceLangRaw: snapshot.sourceLang.rawValue,
             targetLangRaw: snapshot.targetLang.rawValue,
             partnerLangRaw: snapshot.partnerLang.rawValue,
-            speakerName: snapshot.speakerName,
-            originalText: snapshot.originalText,
-            translatedText: snapshot.translatedText,
-            phoneticText: snapshot.phoneticText,
-            toneLabel: snapshot.toneDisplayLabel,
+            speakerName: Self.sanitizeActivityText(snapshot.speakerName, maxBytes: 64),
+            originalText: Self.sanitizeActivityText(snapshot.originalText, maxBytes: 600),
+            translatedText: Self.sanitizeActivityText(snapshot.translatedText, maxBytes: 900),
+            phoneticText: Self.sanitizeActivityText(snapshot.phoneticText, maxBytes: 420),
+            toneLabel: Self.sanitizeActivityText(snapshot.toneDisplayLabel, maxBytes: 32),
             toneRaw: snapshot.tone.rawValue,
             isGathering: snapshot.isGathering,
             isCarAudio: snapshot.isCarAudio,
@@ -98,6 +125,48 @@ public final class LiveActivityController {
             isStreamingPartial: snapshot.isStreamingPartial,
             turnSequence: snapshot.turnSequence
         )
+    }
+
+    private static func differsOnlyInPlayingAudio(
+        _ lhs: KhuuLiveActivityAttributes.ContentState,
+        _ rhs: KhuuLiveActivityAttributes.ContentState
+    ) -> Bool {
+        guard lhs.isPlayingAudio != rhs.isPlayingAudio else { return false }
+        var neutral = lhs
+        neutral.isPlayingAudio = rhs.isPlayingAudio
+        return neutral == rhs
+    }
+
+    private func sendStateNow(
+        _ state: KhuuLiveActivityAttributes.ContentState,
+        activityId: String,
+        nowMs: Double
+    ) {
+        lastSubmittedState = state
+        lastSubmittedAtMs = nowMs
+        let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+        enqueueActivityCommand {
+            await Self.updateActivityById(activityId, state: state, staleDate: staleDate)
+        }
+    }
+
+    private func scheduleTrailingStateFlush(
+        state: KhuuLiveActivityAttributes.ContentState,
+        activityId: String,
+        delayMs: Double
+    ) {
+        pendingTrailingState = state
+        guard trailingTask == nil else { return }
+        trailingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delayMs)))
+            guard !Task.isCancelled, let self else { return }
+            self.trailingTask = nil
+            guard let flushed = self.pendingTrailingState, self.activeActivityId == activityId else { return }
+            self.pendingTrailingState = nil
+            let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
+            _ = self.updateGate.evaluate(state: flushed, immediate: true, nowMs: flushNow)
+            self.sendStateNow(flushed, activityId: activityId, nowMs: flushNow)
+        }
     }
 
     private func enqueueActivityCommand(_ operation: @escaping @Sendable () async -> Void) {
@@ -110,6 +179,29 @@ public final class LiveActivityController {
 
     public func cleanupOrphanedActivities() {
         enqueueActivityCommand {
+            await Self.endAllActivitiesOnBackground(finalState: nil)
+        }
+    }
+
+    /// Best-effort synchronous-state cleanup for `UIApplication.willTerminateNotification`:
+    /// clears local state immediately and launches a direct ActivityKit teardown without
+    /// waiting behind prior queued commands.
+    public func endForAppTermination() {
+        startGeneration += 1
+        isStarting = false
+        pendingStartSnapshot = nil
+        lastSubmittedState = nil
+        lastSubmittedAtMs = 0
+        trailingTask?.cancel()
+        trailingTask = nil
+        pendingTrailingState = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        stateObserverTask?.cancel()
+        stateObserverTask = nil
+        updateGate.reset()
+        activeActivityId = nil
+        Task {
             await Self.endAllActivitiesOnBackground(finalState: nil)
         }
     }
@@ -135,6 +227,7 @@ public final class LiveActivityController {
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
         lastSubmittedState = initialState
+        lastSubmittedAtMs = nowMs
 
         if let existingId = activeActivityId {
             let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
@@ -222,6 +315,20 @@ public final class LiveActivityController {
         }
 
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        // Coalesce rapid non-partial `isPlayingAudio` flips (e.g. 20 Hz playback start/end)
+        // behind a 180 ms floor instead of flooding the ActivityKit update budget.
+        if let previous = lastSubmittedState,
+           Self.differsOnlyInPlayingAudio(previous, nextState) {
+            let elapsed = nowMs - lastSubmittedAtMs
+            if elapsed < minPlayingAudioToggleIntervalMs {
+                scheduleTrailingStateFlush(
+                    state: nextState,
+                    activityId: activityId,
+                    delayMs: max(40, minPlayingAudioToggleIntervalMs - elapsed)
+                )
+                return
+            }
+        }
         switch updateGate.evaluate(state: nextState, immediate: immediate, nowMs: nowMs) {
         case .skipDuplicate:
             return
@@ -229,28 +336,9 @@ public final class LiveActivityController {
             trailingTask?.cancel()
             trailingTask = nil
             pendingTrailingState = nil
-            lastSubmittedState = nextState
-            let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
-            enqueueActivityCommand {
-                await Self.updateActivityById(activityId, state: nextState, staleDate: staleDate)
-            }
+            sendStateNow(nextState, activityId: activityId, nowMs: nowMs)
         case .deferTrailing(let delayMs):
-            pendingTrailingState = nextState
-            guard trailingTask == nil else { return }
-            trailingTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(Int(delayMs)))
-                guard !Task.isCancelled, let self else { return }
-                self.trailingTask = nil
-                guard let flushed = self.pendingTrailingState, let id = self.activeActivityId else { return }
-                self.pendingTrailingState = nil
-                let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
-                _ = self.updateGate.evaluate(state: flushed, immediate: true, nowMs: flushNow)
-                self.lastSubmittedState = flushed
-                let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
-                self.enqueueActivityCommand {
-                    await Self.updateActivityById(id, state: flushed, staleDate: staleDate)
-                }
-            }
+            scheduleTrailingStateFlush(state: nextState, activityId: activityId, delayMs: delayMs)
         }
     }
 
@@ -260,6 +348,7 @@ public final class LiveActivityController {
         suppressedAutoRestartForSession = false
         pendingStartSnapshot = nil
         lastSubmittedState = nil
+        lastSubmittedAtMs = 0
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil

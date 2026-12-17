@@ -17,6 +17,7 @@ public struct WalkieShareSheet: View {
     @State private var isSavingName: Bool = false
     @State private var isCyclingTone: Bool = false
     @State private var isClearingMessages: Bool = false
+    @State private var broadcastNearby: Bool = false
 
     public init(walkieVM: WalkieViewModel, nearbyDiscovery: NearbyWalkieDiscovery? = nil) {
         self.walkieVM = walkieVM
@@ -57,6 +58,25 @@ public struct WalkieShareSheet: View {
                             Text(room.roomCode)
                                 .font(.title2.monospaced().bold())
                                 .tracking(4)
+
+                            if let nearbyDiscovery {
+                                Toggle(copy.nearbyBroadcasting, isOn: Binding(
+                                    get: { broadcastNearby },
+                                    set: { enabled in
+                                        broadcastNearby = enabled
+                                        if enabled {
+                                            nearbyDiscovery.startAdvertising(
+                                                roomCode: room.roomCode,
+                                                roomName: room.name,
+                                                hostName: walkieVM.myName
+                                            )
+                                        } else {
+                                            nearbyDiscovery.stopAdvertising()
+                                        }
+                                    }
+                                ))
+                                .font(.caption2.weight(.semibold))
+                            }
 
                             if nearbyDiscovery?.isAdvertising == true {
                                 Label(copy.nearbyBroadcasting, systemImage: "wave.3.right")
@@ -114,7 +134,7 @@ public struct WalkieShareSheet: View {
                                 Task {
                                     let saved = await walkieVM.renameRoom(roomNameDraft)
                                     isSavingName = false
-                                    if saved, let updatedRoom = walkieVM.room {
+                                    if saved, let updatedRoom = walkieVM.room, broadcastNearby {
                                         nearbyDiscovery?.startAdvertising(
                                             roomCode: updatedRoom.roomCode,
                                             roomName: updatedRoom.name,
@@ -212,18 +232,13 @@ public struct WalkieShareSheet: View {
             .onAppear {
                 roomNameDraft = walkieVM.room?.name ?? ""
                 refreshCachedQR(for: walkieVM.shareURLString)
-                if let room = walkieVM.room {
-                    nearbyDiscovery?.startAdvertising(
-                        roomCode: room.roomCode,
-                        roomName: room.name,
-                        hostName: walkieVM.myName
-                    )
-                }
+                broadcastNearby = false
             }
             .onChange(of: walkieVM.shareURLString) { _, newURL in
                 refreshCachedQR(for: newURL)
             }
             .onDisappear {
+                broadcastNearby = false
                 nearbyDiscovery?.stopAdvertising()
             }
         }

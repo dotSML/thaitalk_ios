@@ -357,8 +357,8 @@ public struct PartnerStatusActionsView: View {
                             active: false,
                             prominent: false,
                             showsLabel: tier.showsListenLabel,
-                            label: "Check Meaning",
-                            ariaLabel: "Check Meaning: back-translate this turn",
+                            label: copy.checkMeaningLabel,
+                            ariaLabel: copy.checkMeaningAria,
                             symbol: "arrow.left.arrow.right",
                             isBusy: isCheckingMeaning
                         ) {
@@ -374,7 +374,7 @@ public struct PartnerStatusActionsView: View {
                         border: Tw.emerald500.opacity(0.28)
                     )
                     .lineLimit(1)
-                    .accessibilityLabel("Back-translation check: \(back)")
+                    .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
                 }
             }
         }
@@ -480,7 +480,7 @@ public struct PartnerStatusActionsView: View {
                 active ? accentText : (prominent ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
             )
             .padding(.horizontal, showsLabel ? 10 : 0)
-            .frame(minWidth: showsLabel ? 44 : 42, minHeight: 42)
+            .frame(minWidth: showsLabel ? 44 : 44, minHeight: 44)
             .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -502,7 +502,7 @@ public struct PartnerStatusActionsView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.bold))
-                    .frame(width: tier.stepperButtonWidth, height: 42)
+                    .frame(width: tier.stepperButtonWidth, height: 44)
                     .contentShape(Rectangle())
                     .opacity(prevDisabled ? 0.35 : 1.0)
             }
@@ -521,7 +521,7 @@ public struct PartnerStatusActionsView: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
-                    .frame(width: tier.stepperButtonWidth, height: 42)
+                    .frame(width: tier.stepperButtonWidth, height: 44)
                     .contentShape(Rectangle())
                     .opacity(nextDisabled ? 0.35 : 1.0)
             }

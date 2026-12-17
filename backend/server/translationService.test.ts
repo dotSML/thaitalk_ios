@@ -7,6 +7,7 @@ import {
   mapGeminiError,
 } from './geminiClient.ts';
 import type { OpenAnthropicTextStreamParams } from './anthropicClient.ts';
+import type { OpenRouterTextStreamParams } from './openrouterClient.ts';
 import { pcmChunksToWavBase64 } from '../src/utils/audioCodec.ts';
 import {
   TranslationGuardrailError,
@@ -330,6 +331,105 @@ test('streamLiveTextTranslation runs Anthropic-only cleanly without GEMINI_API_K
     } else {
       process.env.GEMINI_API_KEY = prevGeminiKey;
     }
+  }
+});
+
+test('streamLiveTextTranslation streams OpenRouter GPT 6 Luna Fast with priority tier, cross-provider fallback, and blocks auth/billing fallback', async () => {
+  const openrouterCalls: OpenRouterTextStreamParams[] = [];
+  const deltas: string[] = [];
+
+  const lunaResult = await streamLiveTextTranslation({
+    systemInstruction: 'SYS_LUNA',
+    turnPrompt: '[Translate English -> Thai]\nGood morning',
+    recentContext: [
+      { speaker: 'en', originalText: 'Hi', translatedText: 'หวัดดี' },
+    ],
+    primaryProvider: 'openrouter',
+    primaryModel: 'openai/gpt-6-luna',
+    openrouterServiceTier: 'priority',
+    maxOutputTokens: 1024,
+    fallbackProvider: null,
+    fallbackModel: null,
+    temperature: 0.3,
+    onTextDelta: (d) => deltas.push(d),
+    openrouterStreamOpener: async (req) => {
+      openrouterCalls.push(req);
+      return (async function* () {
+        yield 'อรุณสวัสดิ์';
+        yield 'นะ';
+      })();
+    },
+  });
+
+  assert.equal(lunaResult.producedOutput, true);
+  assert.equal(lunaResult.fullText, 'อรุณสวัสดิ์นะ');
+  assert.equal(lunaResult.model, 'openai/gpt-6-luna');
+  assert.equal(lunaResult.usedFallback, false);
+  assert.deepEqual(deltas, ['อรุณสวัสดิ์', 'นะ']);
+  assert.equal(openrouterCalls.length, 1);
+  assert.equal(openrouterCalls[0]?.model, 'openai/gpt-6-luna');
+  assert.equal(openrouterCalls[0]?.serviceTier, 'priority');
+  assert.equal(openrouterCalls[0]?.maxTokens, 1024);
+  assert.equal(openrouterCalls[0]?.temperature, 0.3);
+  assert.equal(openrouterCalls[0]?.systemInstruction, 'SYS_LUNA');
+  assert.match(openrouterCalls[0]?.userPrompt ?? '', /<readonly_context>/);
+  assert.match(openrouterCalls[0]?.userPrompt ?? '', /หวัดดี/);
+
+  // Transient OpenRouter failure before first delta -> Gemini fallback
+  let fallbackCalls = 0;
+  const fallbackResult = await streamLiveTextTranslation({
+    systemInstruction: 'SYS_LUNA',
+    turnPrompt: 'Good night',
+    primaryProvider: 'openrouter',
+    primaryModel: 'openai/gpt-6-luna',
+    openrouterServiceTier: 'priority',
+    fallbackProvider: 'gemini',
+    fallbackModel: 'gemini-4-hydrogen',
+    fallbackThinkingLevel: 'low',
+    onTextDelta: () => {},
+    openrouterStreamOpener: async () => {
+      throw new Error('OpenRouter API (529): Provider overloaded');
+    },
+    aiClient: makeMockAiClient(async (req) => {
+      fallbackCalls += 1;
+      assert.equal(req.model, 'gemini-4-hydrogen');
+      return createFakeStream(['ฝันดีนะ']);
+    }),
+  });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(fallbackResult.producedOutput, true);
+  assert.equal(fallbackResult.fullText, 'ฝันดีนะ');
+  assert.equal(fallbackResult.model, 'gemini-4-hydrogen');
+  assert.equal(fallbackResult.usedFallback, true);
+
+  // Billing/auth/request errors never fall back
+  for (const errText of [
+    'OpenRouter API (402): Insufficient credits',
+    'OpenRouter API (401): Invalid API key',
+    'OpenRouter API (400 invalid_request_error): bad request',
+  ]) {
+    let unexpectedFallback = 0;
+    await assert.rejects(
+      () =>
+        streamLiveTextTranslation({
+          systemInstruction: 'SYS_LUNA',
+          turnPrompt: 'Hi',
+          primaryProvider: 'openrouter',
+          primaryModel: 'openai/gpt-6-luna',
+          fallbackProvider: 'gemini',
+          fallbackModel: 'gemini-4-hydrogen',
+          onTextDelta: () => {},
+          openrouterStreamOpener: async () => {
+            throw new Error(errText);
+          },
+          aiClient: makeMockAiClient(async () => {
+            unexpectedFallback += 1;
+            return createFakeStream(['never']);
+          }),
+        }),
+      new RegExp(errText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    );
+    assert.equal(unexpectedFallback, 0);
   }
 });
 

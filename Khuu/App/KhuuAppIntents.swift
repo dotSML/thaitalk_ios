@@ -115,6 +115,7 @@ public struct QuickTranslateTextIntent: AppIntent {
         return hasThai ? settings.thSpeakerGender : settings.enSpeakerGender
     }
 
+    @MainActor
     public func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let clean = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
@@ -151,36 +152,98 @@ public struct QuickTranslateTextIntent: AppIntent {
             settings: settings
         )
 
-        let res = try await api.translateText(
-            TranslateRequestDTO(
-                text: clean,
-                sourceLang: sourceLang,
-                targetLang: targetLang,
-                partnerLanguage: settings.partnerLanguage,
-                tone: settings.defaultTone,
-                speakerGender: speakerGender,
-                contextHistory: [],
-                speakerMemory: memory,
-                proMode: true
-            )
-        )
-        let fallbackSource = res.detectedSourceLang ?? sourceLang
-        let resolvedTarget: LanguageCode
-        if let explicitTarget = res.targetLang ?? targetLang {
-            resolvedTarget = explicitTarget
-        } else if fallbackSource == .th {
-            resolvedTarget = settings.partnerLanguage == .et ? .et : .en
+        var offlineSource = sourceLang
+        var offlineTarget = targetLang
+        if offlineSource == nil || offlineTarget == nil {
+            let detected = TranslationGuardrail.constrainedLanguage(of: clean)
+            if offlineSource == nil {
+                offlineSource = detected ?? (clean.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F } ? .th : (settings.partnerLanguage == .et ? .et : .en))
+            }
+            if offlineTarget == nil {
+                if offlineSource == .th {
+                    offlineTarget = settings.partnerLanguage == .et ? .et : .en
+                } else {
+                    offlineTarget = .th
+                }
+            }
+        }
+
+        let resolvedOfflineSource = offlineSource
+        let resolvedOfflineTarget = offlineTarget
+
+        func translateOffline() async -> String? {
+            guard let source = resolvedOfflineSource, let target = resolvedOfflineTarget,
+                  OfflineTranslationService.supportsPair(source: source, target: target) else {
+                return nil
+            }
+            let service = OfflineTranslationService()
+            await service.refreshPackStatus()
+            guard service.packStatus == .installed else { return nil }
+            guard let translated = try? await service.translateText(clean, sourceLang: source, targetLang: target),
+                  !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            return translated
+        }
+
+        var translation = ""
+        var phonetic = ""
+        var resolvedSource: LanguageCode? = sourceLang
+        var resolvedTarget: LanguageCode? = targetLang
+
+        if settings.liveModel == .appleOffline {
+            guard let offline = await translateOffline() else {
+                return .result(value: "Offline translation unavailable.")
+            }
+            translation = offline
+            resolvedSource = resolvedOfflineSource
+            resolvedTarget = resolvedOfflineTarget
         } else {
-            resolvedTarget = .th
+            do {
+                let res = try await api.translateText(
+                    TranslateRequestDTO(
+                        text: clean,
+                        sourceLang: sourceLang,
+                        targetLang: targetLang,
+                        partnerLanguage: settings.partnerLanguage,
+                        tone: settings.defaultTone,
+                        speakerGender: speakerGender,
+                        contextHistory: [],
+                        speakerMemory: memory,
+                        proMode: true,
+                        partnerProfile: settings.partnerProfile
+                    )
+                )
+                translation = res.translation
+                phonetic = res.phonetic
+                resolvedSource = res.detectedSourceLang ?? sourceLang
+                resolvedTarget = res.targetLang ?? targetLang
+            } catch {
+                guard settings.offlineFallbackEnabled,
+                      let offline = await translateOffline() else { throw error }
+                translation = offline
+                resolvedSource = resolvedOfflineSource
+                resolvedTarget = resolvedOfflineTarget
+            }
+        }
+
+        let fallbackSource = resolvedSource
+        let effectiveTarget: LanguageCode
+        if let resolvedTarget {
+            effectiveTarget = resolvedTarget
+        } else if fallbackSource == .th {
+            effectiveTarget = settings.partnerLanguage == .et ? .et : .en
+        } else {
+            effectiveTarget = .th
         }
         guard TranslationGuardrail.evaluate(
             sourceText: clean,
-            outputText: res.translation,
-            targetLang: resolvedTarget
+            outputText: translation,
+            targetLang: effectiveTarget
         ).ok else {
             return .result(value: "Translation withheld: safety validation failed.")
         }
-        let spoken = res.phonetic.isEmpty ? res.translation : "\(res.translation) (\(res.phonetic))"
+        let spoken = phonetic.isEmpty ? translation : "\(translation) (\(phonetic))"
         return .result(value: spoken)
     }
 }

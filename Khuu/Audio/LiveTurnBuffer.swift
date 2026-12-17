@@ -140,10 +140,8 @@ public final class LiveTurnBuffer: Sendable {
                 entry.input += text
                 entry.provisionalInput = nil
             }
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            if let sourceLang { entry.sourceLang = sourceLang }
+            if let targetLang { entry.targetLang = targetLang }
             state.turns[turnId] = entry
             return entry
         }
@@ -160,10 +158,8 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
             entry.provisionalInput = text.isEmpty ? nil : text
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            if let sourceLang { entry.sourceLang = sourceLang }
+            if let targetLang { entry.targetLang = targetLang }
             state.turns[turnId] = entry
             return entry
         }
@@ -205,17 +201,16 @@ public final class LiveTurnBuffer: Sendable {
         lock.withLock { state in
             var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
             if isFinal {
-                // Lock finalized tokens permanently into the committed prefix; any
-                // in-flight speculative tail stays after it until its own final token.
-                entry.committedText += text
+                // Lock finalized tokens permanently into the committed prefix; commit any
+                // in-flight speculative tail before appending so mixed isFinal deltas never
+                // drop already-rendered text.
+                entry.committedText += entry.volatileTailText + text
                 entry.volatileTailText = ""
             } else {
                 entry.volatileTailText += text
             }
-            if let sourceLang, let targetLang {
-                entry.sourceLang = sourceLang
-                entry.targetLang = targetLang
-            }
+            if let sourceLang { entry.sourceLang = sourceLang }
+            if let targetLang { entry.targetLang = targetLang }
             state.turns[turnId] = entry
             return entry
         }

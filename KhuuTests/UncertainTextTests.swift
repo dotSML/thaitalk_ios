@@ -82,4 +82,22 @@ final class UncertainTextTests: XCTestCase {
         )
         XCTAssertEqual(englishJoin.separator, " ")
     }
+
+    func testSegmentedRunsNeverBeginWithDetachedCombiningMarks() {
+        let text = "กื้ขื้คื้"
+        let spans = [
+            UncertainSpan(start: 1, end: 2, text: "ื", confidence: 0.4),
+            UncertainSpan(start: 3, end: 5, text: "ขื้", confidence: 0.5),
+        ]
+        let segments = UncertainTextSegmenter.segment(text: text, spans: spans)
+        XCTAssertEqual(segments.map(\.text).joined(), text)
+        for segment in segments {
+            guard let first = segment.text.unicodeScalars.first else { continue }
+            XCTAssertNotEqual(first.properties.generalCategory, .nonspacingMark, "Segment \(segment.text) starts with a detached mark")
+            XCTAssertFalse(
+                (0x0E31...0x0E4E).contains(first.value),
+                "Segment \(segment.text) starts with a Thai combining mark"
+            )
+        }
+    }
 }

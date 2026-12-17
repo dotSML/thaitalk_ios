@@ -29,10 +29,18 @@ public struct TranslationGuardrailResult: Sendable, Equatable {
 /// Runs before rendering captions or calling TTS for every LLM-generated
 /// translation; calibrated for EN<->TH expansion and Thai script purity.
 public enum TranslationGuardrail {
-    private static let englishMetaPhrases: [String] = [
-        "nuance", "in thai", "literally means", "polite particle", "carries a",
-        "cultural", "as an ai", "here is the translation", "this phrase means",
-        "would you like me to", "note:",
+    private static let englishMetaPatterns: [(label: String, regex: NSRegularExpression)] = [
+        ("nuance", try! NSRegularExpression(pattern: #"\bnuance\b"#, options: [.caseInsensitive])),
+        ("in thai", try! NSRegularExpression(pattern: #"\bin thai\b"#, options: [.caseInsensitive])),
+        ("literally means", try! NSRegularExpression(pattern: #"\bliterally means\b"#, options: [.caseInsensitive])),
+        ("polite particle", try! NSRegularExpression(pattern: #"\bpolite particle\b"#, options: [.caseInsensitive])),
+        ("carries a nuance", try! NSRegularExpression(pattern: #"\bcarries a (?:[A-Za-z]+[ ,]+){0,4}(?:nuance|connotation|tone)\b"#, options: [.caseInsensitive])),
+        ("cultural note", try! NSRegularExpression(pattern: #"\bcultural (?:note|nuance|context|explanation|meaning)\b"#, options: [.caseInsensitive])),
+        ("as an ai", try! NSRegularExpression(pattern: #"\bas an ai\b"#, options: [.caseInsensitive])),
+        ("here is the translation", try! NSRegularExpression(pattern: #"\bhere(?:'s| is) the translation\b"#, options: [.caseInsensitive])),
+        ("this phrase means", try! NSRegularExpression(pattern: #"\bthis phrase (?:means|carries)\b"#, options: [.caseInsensitive])),
+        ("would you like me to", try! NSRegularExpression(pattern: #"\bwould you like me to\b"#, options: [.caseInsensitive])),
+        ("note:", try! NSRegularExpression(pattern: #"\bnote\s*:"#, options: [.caseInsensitive])),
     ]
 
     private static let thaiMetaPhrases: [String] = [
@@ -90,15 +98,15 @@ public enum TranslationGuardrail {
             if outLen > 25 {
                 let stripped = stripSourceVerbatimLatinTokens(output: output, source: source)
                 let thaiCount = stripped.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-                let latinCount = stripped.unicodeScalars.filter { isASCIILatinLetter($0) }.count
+                let latinCount = stripped.unicodeScalars.filter { isLatinLetter($0) }.count
                 let total = thaiCount + latinCount
                 if total > 0, Double(latinCount) / Double(total) > 0.35 {
                     return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "latin share %.2f>0.35", Double(latinCount) / Double(total)))
                 }
             }
-        } else if target == "en" {
+        } else if target == "en" || target == "et" {
             let thaiCount = output.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-            let latinCount = output.unicodeScalars.filter { $0.properties.isAlphabetic && !($0.value >= 0x0E00 && $0.value <= 0x0E7F) }.count
+            let latinCount = output.unicodeScalars.filter { isLatinLetter($0) }.count
             let total = thaiCount + latinCount
             if total > 0, Double(thaiCount) / Double(total) > 0.20 {
                 return TranslationGuardrailResult(ok: false, reason: .scriptPurity, detail: String(format: "thai share %.2f>0.20", Double(thaiCount) / Double(total)))
@@ -108,8 +116,15 @@ public enum TranslationGuardrail {
         // 3. Bilingual meta-commentary blacklist (absent from source).
         let outputLower = output.lowercased()
         let sourceLower = source.lowercased()
-        for phrase in englishMetaPhrases where outputLower.contains(phrase) && !sourceLower.contains(phrase) {
-            return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(phrase)")
+        for (label, regex) in englishMetaPatterns {
+            let nsOutput = output as NSString
+            guard let match = regex.firstMatch(
+                in: output,
+                range: NSRange(location: 0, length: nsOutput.length)
+            ) else { continue }
+            let matched = nsOutput.substring(with: match.range).lowercased()
+            guard !sourceLower.contains(matched) else { continue }
+            return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(label)")
         }
         let matchedThaiMeta = thaiMetaPhrases.filter {
             outputLower.contains($0) && !sourceLower.contains($0)
@@ -117,7 +132,7 @@ public enum TranslationGuardrail {
         if !matchedThaiMeta.isEmpty {
             let sourceAsksAboutLanguage = sourceAsksAboutLanguage(sourceLower)
             let isQuestionLike = output.range(
-                of: #"(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*$"#,
+                of: #"(?:อะไร|ไหม|มั้ย|หรือเปล่า|อย่างไร|ยังไง|\?)\s*(?:นะครับ|นะคะ|ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ้ะ)?\s*$"#,
                 options: [.regularExpression]
             ) != nil
             let shortEnough = outLen <= max(Int(Double(srcLen) * 1.8), 60)
@@ -148,10 +163,13 @@ public enum TranslationGuardrail {
         }
 
         // 4. Decoder-loop guard: zlib/gzip ratio and repeated token spans.
+        // Thai UTF-8 uses 3-byte scalars over a narrow range, so natural Thai has
+        // higher zlib ratios than Latin; keep the ceiling calibrated per target.
         let utf8Bytes = output.utf8.count
+        let maxCompressionRatio = target == "th" ? 3.3 : 2.4
         if utf8Bytes > 80, let compressed = zlibCompressedByteCount(Data(output.utf8)),
-           compressed > 0, Double(utf8Bytes) / Double(compressed) > 2.4 {
-            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: String(format: "compression ratio %.2f>2.4", Double(utf8Bytes) / Double(compressed)))
+           compressed > 0, Double(utf8Bytes) / Double(compressed) > maxCompressionRatio {
+            return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: String(format: "compression ratio %.2f>%.1f", Double(utf8Bytes) / Double(compressed), maxCompressionRatio))
         }
         if hasRepeatingLoop(output) {
             return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: "repeated token span")
@@ -193,13 +211,23 @@ public enum TranslationGuardrail {
         case .english?: return .en
         default:
             let thai = text.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-            let latin = text.unicodeScalars.filter { isASCIILatinLetter($0) }.count
-            return thai > latin ? .th : .en
+            let latin = text.unicodeScalars.filter { isLatinLetter($0) }.count
+            if thai == 0 && latin == 0 { return nil }
+            return thai >= latin ? .th : .en
         }
     }
 
-    private static func isASCIILatinLetter(_ scalar: UnicodeScalar) -> Bool {
-        (scalar.value >= 65 && scalar.value <= 90) || (scalar.value >= 97 && scalar.value <= 122)
+    private static func isLatinLetter(_ scalar: Unicode.Scalar) -> Bool {
+        guard scalar.properties.isAlphabetic else { return false }
+        let v = scalar.value
+        if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) { return true }
+        return (0x00C0...0x024F).contains(v)
+            || (0x1D00...0x1D7F).contains(v)
+            || (0x1E00...0x1EFF).contains(v)
+            || (0x2C60...0x2C7F).contains(v)
+            || (0xA720...0xA7FF).contains(v)
+            || (0xAB30...0xAB6F).contains(v)
+            || (0xFB00...0xFB06).contains(v)
     }
 
     private static func sourceAsksAboutLanguage(_ sourceLower: String) -> Bool {
@@ -210,11 +238,18 @@ public enum TranslationGuardrail {
     }
 
     private static func stripSourceVerbatimLatinTokens(output: String, source: String) -> String {
-        guard !source.isEmpty, let regex = try? NSRegularExpression(pattern: "[A-Za-z]+") else {
+        guard !source.isEmpty,
+              let regex = try? NSRegularExpression(pattern: #"\p{Script=Latin}+"#),
+              let sourceRegex = try? NSRegularExpression(pattern: #"\p{Script=Latin}+"#) else {
             return output
         }
+        let sourceNS = source as NSString
+        let sourceTokens = Set(
+            sourceRegex.matches(in: source, range: NSRange(location: 0, length: sourceNS.length))
+                .map { sourceNS.substring(with: $0.range).lowercased() }
+        )
+        guard !sourceTokens.isEmpty else { return output }
         let ns = output as NSString
-        let sourceLower = source.lowercased()
         let matches = regex.matches(in: output, range: NSRange(location: 0, length: ns.length))
         var result = output
         var seen = Set<String>()
@@ -223,9 +258,9 @@ public enum TranslationGuardrail {
             let key = token.lowercased()
             guard !seen.contains(key) else { continue }
             seen.insert(key)
-            guard sourceLower.contains(key) else { continue }
+            guard sourceTokens.contains(key) else { continue }
             result = result.replacingOccurrences(
-                of: "(?<![A-Za-z])\(NSRegularExpression.escapedPattern(for: token))(?![A-Za-z])",
+                of: #"(?<!\p{Script=Latin})\#(NSRegularExpression.escapedPattern(for: token))(?!\p{Script=Latin})"#,
                 with: " ",
                 options: [.regularExpression, .caseInsensitive]
             )

@@ -1,6 +1,8 @@
+import AVFAudio
 import CoreHaptics
 import Foundation
 import UIKit
+import os
 
 public enum KhuuHapticCue: Sendable {
     case speechGateOpened
@@ -19,7 +21,11 @@ public enum KhuuHapticCue: Sendable {
 public final class HapticsController {
     public var isEnabled: Bool = true
     private var engine: CHHapticEngine?
-    private var isEngineRunning: Bool = false
+    private let engineRunningLock = OSAllocatedUnfairLock(initialState: false)
+    private var isEngineRunning: Bool {
+        get { engineRunningLock.withLock { $0 } }
+        set { engineRunningLock.withLock { $0 = newValue } }
+    }
     private let supportsHaptics: Bool
 
     public init() {
@@ -75,24 +81,27 @@ public final class HapticsController {
     private func createEngineIfNeeded() {
         guard supportsHaptics else { return }
         do {
-            let eng = try CHHapticEngine()
+            let eng = try CHHapticEngine(audioSession: AVAudioSession.sharedInstance())
             let engId = ObjectIdentifier(eng)
+            let runningFlag = engineRunningLock
             eng.playsHapticsOnly = true
             eng.isAutoShutdownEnabled = true
+            // Update the running flag synchronously on the CoreHaptics callback queue so a
+            // synchronous PTT-down haptic never observes a stale `true` before the MainActor hops.
             eng.stoppedHandler = { [weak self] reason in
+                runningFlag.withLock { $0 = false }
                 Task { @MainActor [weak self] in
                     guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
-                    self.isEngineRunning = false
                     if reason != .idleTimeout {
                         self.engine = nil
                     }
                 }
             }
             eng.resetHandler = { [weak self] in
+                runningFlag.withLock { $0 = false }
                 Task { @MainActor [weak self] in
                     guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
                     self.engine = nil
-                    self.isEngineRunning = false
                 }
             }
             self.engine = eng

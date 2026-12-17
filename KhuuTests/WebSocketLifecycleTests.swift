@@ -118,4 +118,38 @@ final class WebSocketLifecycleTests: XCTestCase {
         client.connect(options: makeLiveOptions())
         XCTAssertEqual(reasonBox.withLock { $0 }, "Invalid server URL.")
     }
+
+    func testWalkieWebSocketRetryExhaustionDoesNotMarkExplicitlyClosed() {
+        let beforeLimit = WalkieWebSocketClient.autoReconnectPolicy(attempt: 7, maxAttempts: 8)
+        XCTAssertTrue(beforeLimit.shouldRetry)
+        XCTAssertFalse(beforeLimit.exhausted)
+        XCTAssertFalse(beforeLimit.closesPermanently)
+
+        let atLimit = WalkieWebSocketClient.autoReconnectPolicy(attempt: 8, maxAttempts: 8)
+        XCTAssertFalse(atLimit.shouldRetry)
+        XCTAssertTrue(atLimit.exhausted)
+        XCTAssertFalse(atLimit.closesPermanently)
+    }
+
+    func testWebSocketURLBuilderNormalizesBareHostAndStripsCredentials() throws {
+        let liveURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "khuu.sml.ee/proxy/",
+                options: makeLiveOptions()
+            )
+        )
+        XCTAssertEqual(liveURL.scheme, "wss")
+        XCTAssertEqual(liveURL.host, "khuu.sml.ee")
+        XCTAssertEqual(liveURL.path, "/proxy/ws/live-translate")
+
+        let credsURL = try XCTUnwrap(
+            WalkieWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://user:pass@khuu.sml.ee/",
+                roomCode: "kh7m4p"
+            )
+        )
+        XCTAssertNil(credsURL.user)
+        XCTAssertNil(credsURL.password)
+        XCTAssertEqual(credsURL.host, "khuu.sml.ee")
+    }
 }

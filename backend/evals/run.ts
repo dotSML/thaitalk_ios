@@ -34,6 +34,7 @@ import type {
 } from './lib/types.ts';
 import { isGeminiConfigured } from '../server/geminiClient.ts';
 import { isAnthropicConfigured } from '../server/anthropicClient.ts';
+import { isOpenRouterConfigured } from '../server/openrouterClient.ts';
 import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
 import { getLiveModelSpec } from '../src/utils/liveModels.ts';
 import { JUDGE_PROMPT_VERSION } from './lib/judge.ts';
@@ -112,6 +113,7 @@ Audio cases must be 16 kHz mono 16-bit PCM WAV. Convert with:
 function keyPresent(name: ProviderKeyName): boolean {
   if (name === 'gemini') return isGeminiConfigured();
   if (name === 'anthropic') return isAnthropicConfigured();
+  if (name === 'openrouter') return isOpenRouterConfigured();
   return isSonioxLiveEnabled(process.env.SONIOX_API_KEY);
 }
 
@@ -120,6 +122,8 @@ function keyEnvName(name: ProviderKeyName): string {
     ? 'GEMINI_API_KEY'
     : name === 'anthropic'
     ? 'ANTHROPIC_API_KEY'
+    : name === 'openrouter'
+    ? 'OPENROUTER_API_KEY'
     : 'SONIOX_API_KEY';
 }
 
@@ -506,6 +510,7 @@ async function main(): Promise<void> {
       gemini: keyPresent('gemini'),
       soniox: keyPresent('soniox'),
       anthropic: keyPresent('anthropic'),
+      openrouter: keyPresent('openrouter'),
     },
   };
 

@@ -14,6 +14,7 @@ public struct PartnerBottomDockView: View {
     public let isAutoLiveActive: Bool
     public let liveState: LiveStreamState
     public let isPlayingLiveAudio: Bool
+    public let activePlaybackTargetLang: LanguageCode?
     public let isManualActiveForThisPane: Bool
     public let isManualBusyElsewhere: Bool
     public let isManualTranslating: Bool
@@ -29,6 +30,7 @@ public struct PartnerBottomDockView: View {
     @Binding public var showComposer: Bool
     @Binding public var draftText: String
     @FocusState.Binding public var isComposerFocused: Bool
+    public let onNeedsUprightEditing: () -> Void
 
     public let onManualTap: () -> Void
     public let onManualPressStart: () -> Void
@@ -56,6 +58,7 @@ public struct PartnerBottomDockView: View {
         isAutoLiveActive: Bool,
         liveState: LiveStreamState,
         isPlayingLiveAudio: Bool,
+        activePlaybackTargetLang: LanguageCode? = nil,
         isManualActiveForThisPane: Bool,
         isManualBusyElsewhere: Bool,
         isManualTranslating: Bool,
@@ -70,6 +73,7 @@ public struct PartnerBottomDockView: View {
         showComposer: Binding<Bool>,
         draftText: Binding<String>,
         isComposerFocused: FocusState<Bool>.Binding,
+        onNeedsUprightEditing: @escaping () -> Void = {},
         onManualTap: @escaping () -> Void,
         onManualPressStart: @escaping () -> Void,
         onManualPressEnd: @escaping () -> Void,
@@ -88,6 +92,7 @@ public struct PartnerBottomDockView: View {
         self.isAutoLiveActive = isAutoLiveActive
         self.liveState = liveState
         self.isPlayingLiveAudio = isPlayingLiveAudio
+        self.activePlaybackTargetLang = activePlaybackTargetLang
         self.isManualActiveForThisPane = isManualActiveForThisPane
         self.isManualBusyElsewhere = isManualBusyElsewhere
         self.isManualTranslating = isManualTranslating
@@ -102,6 +107,7 @@ public struct PartnerBottomDockView: View {
         self._showComposer = showComposer
         self._draftText = draftText
         self._isComposerFocused = isComposerFocused
+        self.onNeedsUprightEditing = onNeedsUprightEditing
         self.onManualTap = onManualTap
         self.onManualPressStart = onManualPressStart
         self.onManualPressEnd = onManualPressEnd
@@ -116,8 +122,14 @@ public struct PartnerBottomDockView: View {
 
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
     private var barHeight: CGFloat {
-        if containerHeight >= 920 || hSizeClass == .regular { return 64 }
+        if containerHeight >= 820 || hSizeClass == .regular { return 64 }
         return 52
+    }
+
+    private var isActivePlaybackInThisPane: Bool {
+        guard isPlayingLiveAudio else { return false }
+        guard let activePlaybackTargetLang else { return true }
+        return activePlaybackTargetLang == lang
     }
 
     @ViewBuilder
@@ -218,7 +230,7 @@ public struct PartnerBottomDockView: View {
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
             }
             .buttonStyle(.plain)
-        } else if isPlayingLiveAudio {
+        } else if isActivePlaybackInThisPane {
             Button(action: onInterruptLive) {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.fill").font(.subheadline.weight(.bold))
@@ -269,7 +281,7 @@ public struct PartnerBottomDockView: View {
     private var manualMicRow: some View {
         let isRecordingHere = isManualActiveForThisPane && liveState == .speaking
         let isConnectingHere = isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting)
-        let isLiveSpeakingHere = isPlayingLiveAudio && !isRecordingHere && !isManualBusyElsewhere
+        let isLiveSpeakingHere = isActivePlaybackInThisPane && !isRecordingHere && !isManualBusyElsewhere
         let micDisabled = isManualBusyElsewhere || isManualTranslating
 
         return HStack(spacing: 10) {
@@ -394,6 +406,7 @@ public struct PartnerBottomDockView: View {
 
             if !isRecordingHere && !isConnectingHere {
                 Button {
+                    onNeedsUprightEditing()
                     showComposer = true
                 } label: {
                     Image(systemName: "keyboard")

@@ -254,7 +254,9 @@ public enum PCMCodec {
         guard var data = Data(base64Encoded: base64) else { return base64 }
         let sampleCount = data.count / 2
         guard sampleCount > 0 else { return base64 }
-        let fadeSamples = max(1, min(sampleCount, Int(round((fadeMs / 1000.0) * sampleRate))))
+        let safeFadeMs = fadeMs.isFinite ? max(0, fadeMs) : 15.0
+        let safeSampleRate = (sampleRate.isFinite && sampleRate > 0) ? sampleRate : 16_000.0
+        let fadeSamples = max(1, min(sampleCount, Int(round((safeFadeMs / 1000.0) * safeSampleRate))))
         let startIdx = sampleCount - fadeSamples
         data.withUnsafeMutableBytes { rawBuf in
             for k in 0..<fadeSamples {
@@ -285,11 +287,12 @@ public enum PCMCodec {
 
     public static func wrapRawPCM16AsWavData(pcm: Data, sampleRate: Int = 16_000) -> Data {
         let safeRate = UInt32(max(8000, sampleRate))
-        let dataSize = UInt32(pcm.count)
+        let evenPCM = pcm.count % 2 == 0 ? pcm : pcm.prefix(pcm.count - 1)
+        let dataSize = UInt32(evenPCM.count)
         let riffSize = UInt32(36) + dataSize
         let byteRate = safeRate * 2
 
-        var wav = Data(capacity: 44 + pcm.count)
+        var wav = Data(capacity: 44 + evenPCM.count)
         wav.append(contentsOf: "RIFF".utf8)
         appendUInt32LE(&wav, riffSize)
         wav.append(contentsOf: "WAVE".utf8)
@@ -303,7 +306,7 @@ public enum PCMCodec {
         appendUInt16LE(&wav, 16) // Bits per sample
         wav.append(contentsOf: "data".utf8)
         appendUInt32LE(&wav, dataSize)
-        wav.append(pcm)
+        wav.append(evenPCM)
         return wav
     }
 

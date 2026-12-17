@@ -43,7 +43,7 @@ const BASE_PARAMS: LiveStartParams = {
   thSpeakerGender: 'female',
 };
 
-test('resolveLiveModelParam resolves all 9 models, defaults cleanly when omitted, and honors new + legacy URL overrides', () => {
+test('resolveLiveModelParam resolves all 10 models, defaults cleanly when omitted, and honors new + legacy URL overrides', () => {
   // Saved models resolve cleanly (omitted defaults to zero-drift Soniox Gemini Polish)
   assert.equal(resolveLiveModelParam({}), 'soniox_gemini_polish');
   assert.equal(resolveLiveModelParam({ liveModel: 'soniox_sts_v6' }), 'soniox_sts_v6');
@@ -69,6 +69,10 @@ test('resolveLiveModelParam resolves all 9 models, defaults cleanly when omitted
   assert.equal(
     resolveLiveModelParam({ liveModel: 'claude-haiku-5-5' }),
     'claude-haiku-5-5'
+  );
+  assert.equal(
+    resolveLiveModelParam({ liveModel: 'gpt-6-luna-fast' }),
+    'gpt-6-luna-fast'
   );
 
   // Explicit ?liveModel= canonical IDs and aliases take highest precedence
@@ -114,6 +118,13 @@ test('resolveLiveModelParam resolves all 9 models, defaults cleanly when omitted
     ),
     'apple_offline'
   );
+  assert.equal(
+    resolveLiveModelParam(
+      { liveModel: 'gemini-4-hydrogen' },
+      '?liveModel=luna-fast'
+    ),
+    'gpt-6-luna-fast'
+  );
 
   // Legacy ?liveEngine=fast|regular|pro maps cleanly
   assert.equal(
@@ -150,6 +161,13 @@ test('resolveLiveModelParam resolves all 9 models, defaults cleanly when omitted
       '?liveEngine=pro&proModel=gemini-4-neon'
     ),
     'gemini-4-neon'
+  );
+  assert.equal(
+    resolveLiveModelParam(
+      { liveModel: 'soniox-direct' },
+      '?liveEngine=pro&proModel=luna-fast'
+    ),
+    'gpt-6-luna-fast'
   );
   // ?liveEngine=regular ignores legacy ?proModel=
   assert.equal(
@@ -293,6 +311,7 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
     'gemini-4-hydrogen',
     'gemini-4-neon',
     'claude-haiku-5-5',
+    'gpt-6-luna-fast',
   ] as const;
   const allBackends = ['gemini-3.8-tts', 'soniox-tts-rt-v2'] as const;
 

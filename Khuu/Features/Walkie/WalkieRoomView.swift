@@ -16,6 +16,7 @@ public struct WalkieRoomView: View {
     @State private var editingMessage: WalkieMessage? = nil
     @State private var editDraft: String = ""
     @State private var isSavingEdit: Bool = false
+    @State private var editSaveTask: Task<Void, Never>?
     @State private var notifStatus: UNAuthorizationStatus = .notDetermined
 
     public init(
@@ -44,7 +45,8 @@ public struct WalkieRoomView: View {
                 KhuuAlertBanner(
                     tone: .warning,
                     icon: "wifi.exclamationmark",
-                    message: walkieVM.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle
+                    message: walkieVM.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle,
+                    actions: [.init("reconnect-walkie", copy.reconnectBtn) { walkieVM.reconnectNowIfNeeded() }]
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -107,8 +109,10 @@ public struct WalkieRoomView: View {
                         Button {
                             guard !isSavingEdit else { return }
                             isSavingEdit = true
-                            Task {
+                            editSaveTask?.cancel()
+                            editSaveTask = Task { @MainActor in
                                 let ok = await walkieVM.correctMessage(msg, correctedOriginal: editDraft, speakerMemory: speakerMemory)
+                                guard !Task.isCancelled else { return }
                                 isSavingEdit = false
                                 if ok {
                                     editingMessage = nil
@@ -130,6 +134,11 @@ public struct WalkieRoomView: View {
                 }
             }
             .presentationDetents([.medium])
+            .onDisappear {
+                editSaveTask?.cancel()
+                editSaveTask = nil
+                isSavingEdit = false
+            }
         }
     }
 

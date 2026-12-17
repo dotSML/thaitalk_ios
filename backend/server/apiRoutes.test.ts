@@ -146,15 +146,17 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
   const prevSoniox = process.env.SONIOX_API_KEY;
   const prevGemini = process.env.GEMINI_API_KEY;
   const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  const prevOpenRouter = process.env.OPENROUTER_API_KEY;
   const prevDisableDevConfig = process.env.DISABLE_CLIENT_DEV_CONFIG;
 
   try {
     await withTestServer(async (baseUrl) => {
-      // Case 1: Gemini configured, Soniox absent, Anthropic "unused" -> Gemini models available (NOT gated by soniox)
+      // Case 1: Gemini configured, Soniox absent, Anthropic/OpenRouter "unused" -> Gemini models available (NOT gated by soniox)
       delete process.env.SONIOX_API_KEY;
       delete process.env.DISABLE_CLIENT_DEV_CONFIG;
       process.env.GEMINI_API_KEY = 'gm_secret_value_do_not_leak';
       process.env.ANTHROPIC_API_KEY = 'unused';
+      process.env.OPENROUTER_API_KEY = 'unused';
 
       const res1 = await fetch(`${baseUrl}/api/live-capabilities`);
       assert.equal(res1.status, 200);
@@ -162,7 +164,13 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       const raw1 = await res1.text();
       assert.doesNotMatch(raw1, /gm_secret_value_do_not_leak/);
       const body1 = JSON.parse(raw1) as {
-        providers: { soniox: boolean; gemini: boolean; anthropic: boolean; apple: boolean };
+        providers: {
+          soniox: boolean;
+          gemini: boolean;
+          anthropic: boolean;
+          openrouter: boolean;
+          apple: boolean;
+        };
         defaultModel: string;
         models: Array<{
           id: string;
@@ -182,6 +190,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         soniox: boolean;
         gemini: boolean;
         anthropic: boolean;
+        openrouter: boolean;
         apple: boolean;
       }) => [
         {
@@ -256,11 +265,20 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           supportsGathering: true,
           supportsTtsSelection: true,
         },
+        {
+          id: 'gpt-6-luna-fast',
+          provider: 'openrouter',
+          pipeline: 'llm-tts',
+          available: p.openrouter,
+          supportsGathering: true,
+          supportsTtsSelection: true,
+        },
       ];
       assert.deepEqual(body1.providers, {
         soniox: false,
         gemini: true,
         anthropic: false,
+        openrouter: false,
         apple: true,
       });
       assert.equal(body1.defaultModel, 'soniox_gemini_polish');
@@ -275,13 +293,15 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         { id: 'gemini-4-hydrogen', provider: 'gemini', available: true },
         { id: 'gemini-4-neon', provider: 'gemini', available: true },
         { id: 'claude-haiku-5-5', provider: 'anthropic', available: false },
+        { id: 'gpt-6-luna-fast', provider: 'openrouter', available: false },
       ]);
       assert.equal(body1.devConfigEnabled, true);
 
-      // Case 2: Dynamic env flip -> Soniox + Anthropic configured, Gemini "unused", DISABLE_CLIENT_DEV_CONFIG=1
+      // Case 2: Dynamic env flip -> Soniox + Anthropic + OpenRouter configured, Gemini "unused", DISABLE_CLIENT_DEV_CONFIG=1
       process.env.SONIOX_API_KEY = 'sk_soniox_secret_do_not_leak';
       process.env.GEMINI_API_KEY = 'unused';
       process.env.ANTHROPIC_API_KEY = 'sk_ant_secret_do_not_leak';
+      process.env.OPENROUTER_API_KEY = 'sk_or_secret_do_not_leak';
       process.env.DISABLE_CLIENT_DEV_CONFIG = '1';
 
       const res2 = await fetch(`${baseUrl}/api/live-capabilities`);
@@ -290,11 +310,13 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       const raw2 = await res2.text();
       assert.doesNotMatch(raw2, /sk_soniox_secret_do_not_leak/);
       assert.doesNotMatch(raw2, /sk_ant_secret_do_not_leak/);
+      assert.doesNotMatch(raw2, /sk_or_secret_do_not_leak/);
       const body2 = JSON.parse(raw2) as typeof body1;
       assert.deepEqual(body2.providers, {
         soniox: true,
         gemini: false,
         anthropic: true,
+        openrouter: true,
         apple: true,
       });
       assert.equal(body2.defaultModel, 'soniox_gemini_polish');
@@ -309,6 +331,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         { id: 'gemini-4-hydrogen', provider: 'gemini', available: false },
         { id: 'gemini-4-neon', provider: 'gemini', available: false },
         { id: 'claude-haiku-5-5', provider: 'anthropic', available: true },
+        { id: 'gpt-6-luna-fast', provider: 'openrouter', available: true },
       ]);
       assert.equal(body2.devConfigEnabled, false);
     });
@@ -319,6 +342,8 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
     else process.env.GEMINI_API_KEY = prevGemini;
     if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
     else process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouter;
     if (prevDisableDevConfig === undefined) {
       delete process.env.DISABLE_CLIENT_DEV_CONFIG;
     } else {

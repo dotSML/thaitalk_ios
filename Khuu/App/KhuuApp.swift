@@ -105,6 +105,7 @@ private struct RootContentView: View {
         .onChange(of: container.conversationVM.settings.gatheringMode) { _, enabled in
             if container.screenMode != .walkie {
                 container.screenMode = enabled ? .gathering : .faceToFace
+                container.conversationVM.syncAudioConfig()
             }
         }
         .onChange(of: container.conversationVM.authUnauthorized) { _, unauthorized in
@@ -115,8 +116,14 @@ private struct RootContentView: View {
         .onChange(of: container.networkMonitor.isConnected) { _, connected in
             let copy = WalkieCopy.make(locale: container.walkieVM.myLang)
             if !connected {
+                let onDeviceNotice: String
+                switch container.walkieVM.myLang {
+                case .th: onDeviceNotice = "แปลออฟไลน์ในเครื่อง EN↔TH พร้อมใช้งาน"
+                case .et: onDeviceNotice = "Seadmesisene EN↔TH tõlge aktiivne"
+                case .en: onDeviceNotice = "On-device EN↔TH active"
+                }
                 let offlineMsg = container.conversationVM.settings.offlineFallbackEnabled
-                    ? "\(copy.offlineTitle) — On-device EN↔TH active"
+                    ? "\(copy.offlineTitle) — \(onDeviceNotice)"
                     : "\(copy.offlineTitle) — \(copy.offlineBody)"
                 container.toastCenter.show(.init(
                     id: "offline",
@@ -171,7 +178,10 @@ private struct RootContentView: View {
             )
         }
         .sheet(isPresented: $container.showLiveSettingsSheet) {
-            LiveSettingsSheet(vm: container.conversationVM)
+            LiveSettingsSheet(
+                vm: container.conversationVM,
+                offlineService: container.offlineService
+            )
         }
         .sheet(isPresented: $container.showDevSettingsSheet) {
             DevSettingsSheet(vm: container.conversationVM)

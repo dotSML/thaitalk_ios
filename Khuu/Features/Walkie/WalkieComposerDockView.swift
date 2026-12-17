@@ -173,13 +173,7 @@ public struct WalkieComposerDockView: View {
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 2)
                     } else {
-                        AudioBarsView(
-                            level: walkieVM.audioLevel,
-                            color: .white,
-                            active: true,
-                            voiceDetected: walkieVM.isVoiceDetected,
-                            barHeight: 16
-                        )
+                        WalkieLiveAudioBarsView(walkieVM: walkieVM, barHeight: 16)
                         Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
@@ -283,5 +277,22 @@ public struct WalkieComposerDockView: View {
                 draftText = ""
             }
         }
+    }
+}
+
+/// Leaf view isolating 20 Hz `WalkieViewModel.audioLevel` / `isVoiceDetected` observation
+/// so PTT meter updates never re-render the entire Walkie composer dock.
+private struct WalkieLiveAudioBarsView: View {
+    @Bindable var walkieVM: WalkieViewModel
+    let barHeight: CGFloat
+
+    var body: some View {
+        AudioBarsView(
+            level: walkieVM.audioLevel,
+            color: .white,
+            active: true,
+            voiceDetected: walkieVM.isVoiceDetected,
+            barHeight: barHeight
+        )
     }
 }

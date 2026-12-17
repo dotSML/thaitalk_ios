@@ -241,3 +241,95 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
 
   controller.close();
 });
+
+
+test('Gemini Live Translate routes Estonian target sessions and applies mid-session tone, voice-output, and partnerProfile updates', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const sessionCloses: number[] = [];
+  const { options, events } = createBaseOptions(
+    makeParams({
+      direction: 'th-to-et',
+      partnerLang: 'et',
+      partnerProfile: {
+        politeParticle: 'khrap',
+        register: 'formal',
+        customGlossary: { Siam: 'สยาม' },
+      },
+    }),
+    {
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        const idx = opens.length;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => sessionCloses.push(idx),
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(opens.length, 1);
+  const firstConfig = opens[0]?.config as {
+    generationConfig?: { translationConfig?: { targetLanguageCode?: string } };
+    systemInstruction?: string;
+  };
+  assert.equal(firstConfig.generationConfig?.translationConfig?.targetLanguageCode, 'et');
+  assert.match(firstConfig.systemInstruction ?? '', /Estonian/);
+  assert.match(firstConfig.systemInstruction ?? '', /Register: formal/);
+
+  let callbacks = opens[0]?.callbacks;
+  callbacks?.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'สวัสดีครับ' },
+      outputTranscription: { text: 'Tere' },
+      modelTurn: { parts: [{ inlineData: { data: 'ET_AUDIO' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.at(-1)?.text, 'Tere');
+  assert.equal(events.audio.at(-1)?.targetLang, 'et');
+  assert.equal(events.completes.at(-1)?.empty, false);
+
+  // toneUpdate rotates the setup-only systemInstruction session cleanly.
+  controller.onToneUpdate('polite');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(opens.length, 2);
+  const polConfig = opens[1]?.config as {
+    generationConfig?: { translationConfig?: { targetLanguageCode?: string } };
+    systemInstruction?: string;
+  };
+  assert.equal(polConfig.generationConfig?.translationConfig?.targetLanguageCode, 'et');
+  assert.match(polConfig.systemInstruction ?? '', /Estonian/);
+  assert.equal(sessionCloses.length, 1);
+
+  // partnerProfile update also rotates to apply the new glossary/register.
+  controller.updatePartnerProfile?.({
+    politeParticle: 'kha',
+    register: 'polite',
+    customGlossary: { Siam: 'สยาม', Pad: 'ผัด' },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(opens.length, 3);
+  const thirdConfig = opens[2]?.config as
+    | { systemInstruction?: string }
+    | undefined;
+  const rotatedInstruction = thirdConfig?.systemInstruction ?? '';
+  assert.match(rotatedInstruction, /Register: polite/);
+  assert.match(rotatedInstruction, /"Pad" -> "ผัด"/);
+
+  // Voice output mute suppresses audio for subsequent turns while captions still emit.
+  controller.onVoiceOutputUpdate(true);
+  callbacks = opens[2]?.callbacks;
+  callbacks?.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'Head aega' },
+      modelTurn: { parts: [{ inlineData: { data: 'MUTED_AUDIO' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.at(-1)?.text, 'Head aega');
+  assert.notEqual(events.audio.at(-1)?.data, 'MUTED_AUDIO');
+
+  controller.close();
+});

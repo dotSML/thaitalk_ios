@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import Speech
 import Translation
+import UIKit
 import os
 
 public enum OfflinePackStatus: String, Sendable, Equatable {
@@ -47,7 +48,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
     public override init() {
         super.init()
-        synthesizer.usesApplicationAudioSession = false
+        synthesizer.usesApplicationAudioSession = true
         synthesizer.delegate = self
     }
 
@@ -116,6 +117,11 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     nonisolated private static func areOfflineSpeechAssetsInstalled() async -> Bool {
         let modules = await buildOfflineTranscriberModules()
         guard !modules.isEmpty else { return false }
+        let recognizerSupportsOnDevice = await MainActor.run {
+            SFSpeechRecognizer(locale: Locale(identifier: "th-TH"))?.supportsOnDeviceRecognition == true
+                || SFSpeechRecognizer(locale: Locale(identifier: "en-US"))?.supportsOnDeviceRecognition == true
+        }
+        guard recognizerSupportsOnDevice else { return false }
         do {
             let req = try await AssetInventory.assetInstallationRequest(supporting: modules)
             return req == nil
@@ -236,6 +242,18 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             let session = TranslationSession(installedSource: src, target: dst)
             let response = try await session.translate(clean)
             return response.targetText
+        }
+
+        // `.translationTask` cannot present downloads or progress reliably while backgrounded;
+        // fail fast instead of hanging for the full 25 s timeout.
+        if UIApplication.shared.applicationState != .active, packStatus != .installed {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 17,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Offline translation pack is not installed. Return to Khuu to download it while online."
+                ]
+            )
         }
 
         // Fallback via SwiftUI `.translationTask` host with bounded timeout & cancellation safety
@@ -451,6 +469,57 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     /// On-device `SFSpeechRecognizer` fallback used whenever `SpeechTranscriber`
     /// does not advertise Thai at runtime. `requiresOnDeviceRecognition = true`
     /// keeps offline mode strictly zero-network.
+    private final class SpeechRecognitionCompletionGate: @unchecked Sendable {
+        private struct State {
+            var settled = false
+            var continuation: CheckedContinuation<String, Error>?
+            var task: SFSpeechRecognitionTask?
+            var pendingResult: Result<String, Error>?
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: State())
+
+        func prepare(_ continuation: CheckedContinuation<String, Error>) {
+            let immediate: Result<String, Error>? = lock.withLock { state in
+                state.continuation = continuation
+                return state.settled ? state.pendingResult : nil
+            }
+            if let immediate {
+                continuation.resume(with: immediate)
+            }
+        }
+
+        func attach(_ task: SFSpeechRecognitionTask) {
+            let shouldCancel = lock.withLock { state -> Bool in
+                if state.settled { return true }
+                state.task = task
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        func finish(_ result: Result<String, Error>) {
+            let (continuation, taskToCancel): (CheckedContinuation<String, Error>?, SFSpeechRecognitionTask?) =
+                lock.withLock { state in
+                    guard !state.settled else { return (nil, nil) }
+                    state.settled = true
+                    state.pendingResult = result
+                    let pending = state.continuation
+                    state.continuation = nil
+                    let task = state.task
+                    state.task = nil
+                    if case .failure = result {
+                        return (pending, task)
+                    }
+                    return (pending, nil)
+                }
+            taskToCancel?.cancel()
+            continuation?.resume(with: result)
+        }
+    }
+
     @MainActor
     private static func transcribeWithSFSpeechRecognizerOnDevice(
         floats: [Float],
@@ -478,34 +547,56 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 userInfo: [NSLocalizedDescriptionKey: "On-device speech model unavailable for \(language.fullLabel)."]
             )
         }
+        guard recognizer.supportsOnDeviceRecognition else {
+            throw NSError(
+                domain: "KhuuOffline",
+                code: 12,
+                userInfo: [NSLocalizedDescriptionKey: "On-device speech recognition is not supported for \(language.fullLabel) on this device."]
+            )
+        }
 
-        let pcm = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(floats).pcm16Data
-        guard !pcm.isEmpty else { return "" }
-        let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: Int(round(sampleRate)))
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("khuu-offline-speech-\(UUID().uuidString).wav")
-        try wav.write(to: tempURL, options: [.atomic])
+        // WAV encoding and disk write can involve seconds of PCM; keep them off the MainActor.
+        let tempURL: URL? = try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let pcm = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(floats).pcm16Data
+            guard !pcm.isEmpty else { return nil }
+            let safeRate = sampleRate.isFinite && sampleRate > 0 ? Int(round(sampleRate)) : 16_000
+            let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: safeRate)
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("khuu-offline-speech-\(UUID().uuidString).wav")
+            try wav.write(to: url, options: [.atomic])
+            return url
+        }.value
+        guard let tempURL else { return "" }
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let request = SFSpeechURLRecognitionRequest(url: tempURL)
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
 
-        let settled = OSAllocatedUnfairLock(initialState: false)
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            _ = recognizer.recognitionTask(with: request) { result, error in
-                guard !settled.withLock({ $0 }) else { return }
-                if let error {
-                    settled.withLock { $0 = true }
-                    continuation.resume(throwing: error)
-                    return
+        let gate = SpeechRecognitionCompletionGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                gate.prepare(continuation)
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let error {
+                        gate.finish(.failure(error))
+                        return
+                    }
+                    guard let result else {
+                        // Terminal (nil, nil) callback must still resume exactly once.
+                        gate.finish(.success(""))
+                        return
+                    }
+                    guard result.isFinal else { return }
+                    let text = result.bestTranscription.formattedString
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    gate.finish(.success(text))
                 }
-                guard let result, result.isFinal else { return }
-                settled.withLock { $0 = true }
-                let text = result.bestTranscription.formattedString
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: text)
+                gate.attach(task)
             }
+        } onCancel: {
+            gate.finish(.failure(CancellationError()))
         }
     }
 

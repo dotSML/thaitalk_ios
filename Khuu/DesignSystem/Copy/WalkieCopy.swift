@@ -95,6 +95,8 @@ public struct WalkieCopy: Sendable {
     public let openSettingsBtn: String
     public let cameraUnavailable: String
     public let partnerFallback: String
+    public let reconnectBtn: String
+    public let crossServerQrWarning: @Sendable (String) -> String
 
     public static func make(locale: LanguageCode, partnerNonThai: PartnerLanguage = .en) -> WalkieCopy {
         switch locale {
@@ -193,7 +195,9 @@ public struct WalkieCopy: Sendable {
                 cameraPermissionBody: "อนุญาตการใช้กล้องในการตั้งค่าเพื่อสแกน QR โค้ดห้อง Khuu ของแฟน",
                 openSettingsBtn: "เปิดการตั้งค่า",
                 cameraUnavailable: "อุปกรณ์นี้ไม่รองรับกล้อง",
-                partnerFallback: "แฟน"
+                partnerFallback: "แฟน",
+                reconnectBtn: "เชื่อมต่อใหม่",
+                crossServerQrWarning: { host in "QR นี้มาจากเซิร์ฟเวอร์ Khuu อื่น (\(host)) — เปลี่ยน Server URL ในการตั้งค่าก่อน" }
             )
         case .et:
             return WalkieCopy(
@@ -290,7 +294,9 @@ public struct WalkieCopy: Sendable {
                 cameraPermissionBody: "Luba kaamera ligipääs seadetes, et skannida partneri Khuu QR-koodi.",
                 openSettingsBtn: "Ava seaded",
                 cameraUnavailable: "Kaamera pole selles seadmes saadaval",
-                partnerFallback: "Partner"
+                partnerFallback: "Partner",
+                reconnectBtn: "Ühenda uuesti",
+                crossServerQrWarning: { host in "See QR on teisest Khuu serverist (\(host)) — muuda enne seadetes Server URL-i." }
             )
         case .en:
             return WalkieCopy(
@@ -387,7 +393,9 @@ public struct WalkieCopy: Sendable {
                 cameraPermissionBody: "Allow Camera access in Settings to scan your partner's Khuu QR code.",
                 openSettingsBtn: "Open Settings",
                 cameraUnavailable: "Camera unavailable on this device",
-                partnerFallback: "Partner"
+                partnerFallback: "Partner",
+                reconnectBtn: "Reconnect",
+                crossServerQrWarning: { host in "This QR belongs to a different Khuu server (\(host)) — switch Server URL in Settings first." }
             )
         }
     }

@@ -26,12 +26,30 @@ final class UIPolishTests: XCTestCase {
                     XCTAssertNotNil(copy.liveSettings.presets[preset], "Missing preset \(preset) for \(lang)")
                     XCTAssertNotNil(copy.liveSettings.presetSubtitles[preset], "Missing preset subtitle \(preset) for \(lang)")
                 }
+                for model in LiveModelId.allCases {
+                    XCTAssertFalse(copy.liveSettings.modelHints[model, default: ""].isEmpty, "Missing model hint \(model) for \(lang)")
+                    XCTAssertFalse(model.shortLabel.isEmpty)
+                    XCTAssertFalse(model.fullLabel.isEmpty)
+                }
                 for code in allHealthCodes {
                     let banner = copy.healthBanners[code.rawValue]
                     XCTAssertFalse((banner ?? "").isEmpty, "Missing health banner \(code.rawValue) for \(lang)")
                 }
+                XCTAssertFalse(copy.thaiSpeechProfileTitle.isEmpty)
+                XCTAssertFalse(copy.checkMeaningLabel.isEmpty)
+                XCTAssertFalse(copy.copyTurnLabel.isEmpty)
+                XCTAssertFalse(copy.liveSettings.iosSectionLabel.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceAppleOfflineLabel.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceGeminiLiveTranslateLabel.isEmpty)
+                XCTAssertEqual(copy.appearanceSystem.isEmpty, false)
+                XCTAssertFalse((copy.healthBanners["guardrail_reject"] ?? "").isEmpty)
             }
         }
+
+        let etCopy = PaneCopy.make(pane: .et, partner: .en)
+        let etGuardrail = etCopy.healthBanners["guardrail_reject"] ?? ""
+        XCTAssertTrue(etGuardrail.contains("Peatasin tõlke"), "Estonian guardrail copy must say withheld, not preserved: \(etGuardrail)")
+        XCTAssertFalse(etGuardrail.contains("Säilitasin"))
     }
 
     func testWalkieAndSpineCopyAllLanguagesIncludingOrientationAwareSwapAria() {
@@ -303,5 +321,34 @@ final class UIPolishTests: XCTestCase {
         )
         XCTAssertEqual(normPartner.source, .en)
         XCTAssertEqual(normPartner.target, .th)
+    }
+
+    func testDevSettingsStepperBoundsAreCongruentWithContractDefaults() {
+        let d = ClientDevConfig()
+        XCTAssertTrue(DevSettingCatalog.speechGateIdleRmsRange.contains(d.speechGateIdleRmsMin))
+        XCTAssertTrue(DevSettingCatalog.echoDecayMaxRange.contains(d.echoDecayMaxMs))
+
+        let idleSteps = (d.speechGateIdleRmsMin - DevSettingCatalog.speechGateIdleRmsRange.lowerBound) / DevSettingCatalog.speechGateIdleRmsStep
+        XCTAssertEqual(idleSteps.rounded(), idleSteps, accuracy: 1e-6)
+        let maxSteps = (d.echoDecayMaxMs - DevSettingCatalog.echoDecayMaxRange.lowerBound) / DevSettingCatalog.echoDecayMaxStep
+        XCTAssertEqual(maxSteps.rounded(), maxSteps, accuracy: 1e-6)
+
+        XCTAssertEqual(ServerDevConfig.defaultMaxEndpointDelayMs, 1700)
+        XCTAssertFalse(ServerDevConfig.defaultEmitTurnTelemetry)
+        XCTAssertTrue(ServerDevConfig.supportedSonioxRegions.contains("eu"))
+        XCTAssertTrue(ServerDevConfig.supportedSonioxRegions.contains("global"))
+        XCTAssertFalse(ServerDevConfig.supportedSonioxRegions.contains("us"))
+        XCTAssertFalse(ServerDevConfig.supportedSonioxRegions.contains("jp"))
+    }
+
+    func testQRScannerServerHostExtractionAndHostMismatchCopy() {
+        XCTAssertEqual(
+            QRScannerSheet.extractServerHost(from: "https://khuu.sml.ee/?mode=walkie&room=AB12CD"),
+            "khuu.sml.ee"
+        )
+        XCTAssertNil(QRScannerSheet.extractServerHost(from: "khuu://walkie?room=AB12CD"))
+        XCTAssertNil(QRScannerSheet.extractServerHost(from: "AB12CD"))
+        let warning = WalkieCopy.make(locale: .en).crossServerQrWarning("other.example")
+        XCTAssertTrue(warning.contains("other.example"))
     }
 }

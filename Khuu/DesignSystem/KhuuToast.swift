@@ -140,12 +140,18 @@ private struct KhuuToastHostModifier: ViewModifier {
         let bottomItems = center.items.filter { $0.placement == .bottom }
 
         content
-            // Persistent status banners (e.g. Offline mode) occupy a non-occluding top safe-area inset
-            // so they never block the bottom Tap-to-Speak dock or top pane actions.
+            // Persistent status banners and transient top toasts share one unified top safe-area
+            // inset container so multi-line persistent banners never overlap transient toasts/docks.
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !persistentTop.isEmpty {
+                if !persistentTop.isEmpty || !transientTop.isEmpty {
                     VStack(spacing: 6) {
                         ForEach(persistentTop) { item in
+                            toastCard(item)
+                                .transition(
+                                    reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
+                                )
+                        }
+                        ForEach(transientTop) { item in
                             toastCard(item)
                                 .transition(
                                     reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
@@ -157,13 +163,9 @@ private struct KhuuToastHostModifier: ViewModifier {
                     .padding(.bottom, 4)
                     .animation(
                         reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
-                        value: persistentTop
+                        value: persistentTop + transientTop
                     )
                 }
-            }
-            .overlay(alignment: .top) {
-                toastStack(items: transientTop, placement: .top)
-                    .padding(.top, persistentTop.isEmpty ? 8 : 54)
             }
             .overlay(alignment: .bottom) {
                 toastStack(items: bottomItems, placement: .bottom)
@@ -217,7 +219,7 @@ private struct KhuuToastHostModifier: ViewModifier {
             Text(item.message)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .thaiText(lineSpacing: 3)
+                .thaiTextIfNeeded(item.message, lineSpacing: 3)
                 .lineLimit(3)
 
             Spacer(minLength: 4)

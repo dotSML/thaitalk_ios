@@ -128,3 +128,38 @@ test('TranslationGuardrail permits source brand names, numbers, and short replie
   // Blacklist phrases absent from source only; Thai phrase legitimately translates source.
   assert.equal(metaInSource.ok, true);
 });
+
+
+test('TranslationGuardrail allows Thailand, carries a bag, cultural centre, polite Thai questions, and Estonian purity', () => {
+  const allowed = [
+    ['ฉันอาศัยอยู่ในประเทศไทย', 'I live in Thailand.', 'en'],
+    ['เขาถือกระเป๋าใบใหญ่', 'He carries a big bag.', 'en'],
+    ['เจอกันที่ศูนย์วัฒนธรรมแห่งประเทศไทย', 'Meet at the Thailand Cultural Centre.', 'en'],
+    ['สถานีอยู่ที่ไหน', 'สถานีอยู่ที่ไหนครับ', 'th'],
+    ['คุณกินข้าวหรือยัง', 'คุณกินข้าวหรือยังคะ', 'th'],
+    ['What is the nuance of kreng jai?', 'ความหมายแฝงของเกรงใจคืออะไรครับ', 'th'],
+  ] as const;
+  for (const [sourceText, outputText, targetLang] of allowed) {
+    const result = evaluateTranslationGuardrail({ sourceText, outputText, targetLang });
+    assert.equal(result.ok, true, `Expected pass for ${outputText}: ${JSON.stringify(result)}`);
+  }
+
+  const estonianThaiLeak = evaluateTranslationGuardrail({
+    sourceText: 'Hello',
+    outputText: 'Tere สวัสดี',
+    targetLang: 'et',
+  });
+  assert.equal(estonianThaiLeak.ok, false);
+  assert.equal(estonianThaiLeak.reason, 'script_purity');
+
+  const longSource =
+    'Today I woke up very early because I had to take a friend to the airport. After that I stopped to buy coffee at my usual shop before work. At noon I will have lunch with my colleagues at the Thai restaurant across the street. Then in the evening we have plans to see a movie together at the mall near home.';
+  const naturalThai =
+    'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้า หลังจากนั้นฉันแวะซื้อกาแฟที่ร้านประจำก่อนไปทำงาน ตอนเที่ยงฉันจะไปกินข้าวกับเพื่อนร่วมงานที่ร้านอาหารไทยใกล้ๆบึก แล้วตอนเย็นเรามีนัดไปดูหนังด้วยกันที่ห้างใกล้บ้าน แต่ถ้าฝนตกหนักเราก็คงต้องเปลี่ยนแผนไปกินข้าวที่บ้านแทน';
+  const natural = evaluateTranslationGuardrail({
+    sourceText: longSource,
+    outputText: naturalThai,
+    targetLang: 'th',
+  });
+  assert.equal(natural.ok, true, `Natural 4-sentence Thai must pass: ${JSON.stringify(natural)}`);
+});

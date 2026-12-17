@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Center turn stage displaying live streaming captions, committed translations, phonetics, uncertain spans, and inline Fix editor.
 public struct PartnerTurnStageView: View {
@@ -10,6 +11,7 @@ public struct PartnerTurnStageView: View {
     public let copy: PaneCopy
     public let isBottomPane: Bool
     public let isHorizontalSplit: Bool
+    public let isRotated: Bool
     public let panesSwapped: Bool
     public let containerHeight: CGFloat
 
@@ -41,6 +43,7 @@ public struct PartnerTurnStageView: View {
         copy: PaneCopy,
         isBottomPane: Bool,
         isHorizontalSplit: Bool,
+        isRotated: Bool = false,
         panesSwapped: Bool,
         containerHeight: CGFloat,
         displayedTurn: ConversationTurn?,
@@ -66,6 +69,7 @@ public struct PartnerTurnStageView: View {
         self.copy = copy
         self.isBottomPane = isBottomPane
         self.isHorizontalSplit = isHorizontalSplit
+        self.isRotated = isRotated
         self.panesSwapped = panesSwapped
         self.containerHeight = containerHeight
         self.displayedTurn = displayedTurn
@@ -236,7 +240,7 @@ public struct PartnerTurnStageView: View {
 
         if let prev = previousTurnSubtitle,
            !isSpokenPlaceholder(prev),
-           (containerHeight >= 920 || isHorizontalSplit) {
+           (containerHeight >= 820 || isHorizontalSplit) {
             Text(prev)
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
@@ -259,8 +263,23 @@ public struct PartnerTurnStageView: View {
             .multilineTextAlignment(.center)
             .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
             .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
-            .textSelection(.enabled)
+            .selectableText(!isRotated)
             .padding(.horizontal, 4)
+
+            if isRotated, !primaryText.isEmpty {
+                Button {
+                    UIPasteboard.general.string = primaryText
+                } label: {
+                    Label(copy.copyTurnLabel, systemImage: "doc.on.doc")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accentText)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copy.copyTurnAria)
+            }
 
             if canFix, let spans = turn.uncertainSpans, !spans.isEmpty {
                 Button {
@@ -282,7 +301,7 @@ public struct PartnerTurnStageView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
                     .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
+                    .selectableText(!isRotated)
             }
 
             if !secondaryText.isEmpty, !isSpokenPlaceholder(secondaryText) {
@@ -291,7 +310,7 @@ public struct PartnerTurnStageView: View {
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                     .multilineTextAlignment(.center)
                     .thaiTextIfNeeded(secondaryText, lineSpacing: 3)
-                    .textSelection(.enabled)
+                    .selectableText(!isRotated)
             }
 
             if isIncoming, !turn.alternatives.isEmpty {
@@ -398,7 +417,7 @@ public struct PartnerTurnStageView: View {
                 .padding(.horizontal, 16)
                 .thaiText(for: lang, lineSpacing: 3)
 
-            if isBottomPane && !isHorizontalSplit && containerHeight >= 820 && !isAutoLiveActive {
+            if isBottomPane && !isHorizontalSplit && containerHeight >= 720 && !isAutoLiveActive {
                 Button(action: onSwapSides) {
                     Text(copy.seatHelper)
                         .font(.caption2.weight(.semibold))
@@ -465,6 +484,15 @@ private extension View {
     func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
         if condition {
             transform(self)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func selectableText(_ enabled: Bool) -> some View {
+        if enabled {
+            textSelection(.enabled)
         } else {
             self
         }

@@ -39,8 +39,8 @@ npm run eval -- --tier live --variants soniox_gemini_polish,gemini_live_translat
 
 | Tier | What it evaluates | Input | API keys |
 |---|---|---|---|
-| **text** (default) | MT stage with known transcript: native schema-locked translation, register polish, and LLM streaming turn translation (production prompt builder) | `sourceText` + context/profile/memory | Gemini (and Anthropic for `claude-haiku-5-5`) |
-| **live** | End-to-end ASR → VAD/endpointing → MT (+ optional TTS latency) through the real `/ws/live-translate` server | 16 kHz mono PCM16 WAV streamed in real time | Soniox / Gemini / Anthropic depending on variant |
+| **text** (default) | MT stage with known transcript: native schema-locked translation, register polish, and LLM streaming turn translation (production prompt builder) | `sourceText` + context/profile/memory | Gemini (Anthropic for `claude-haiku-5-5`, OpenRouter for `gpt-6-luna-fast`) |
+| **live** | End-to-end ASR → VAD/endpointing → MT (+ optional TTS latency) through the real `/ws/live-translate` server | 16 kHz mono PCM16 WAV streamed in real time | Soniox / Gemini / Anthropic / OpenRouter depending on variant |
 
 Notes:
 

@@ -4,6 +4,7 @@ import SwiftUI
 public struct FaceToFaceScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     @Bindable public var vm: ConversationViewModel
     public let walkieRoomPaired: Bool
@@ -11,6 +12,8 @@ public struct FaceToFaceScreen: View {
     public let onOpenLiveSettings: () -> Void
     public let onOpenServerSettings: () -> Void
     public let onOpenDevSettings: () -> Void
+
+    @State private var composerDrafts: [LanguageCode: String] = [:]
 
     public init(
         vm: ConversationViewModel,
@@ -44,52 +47,61 @@ public struct FaceToFaceScreen: View {
         ZStack(alignment: .bottom) {
             GeometryReader { geo in
                 let useHorizontalSplit = vm.sideBySide && (geo.size.width > geo.size.height || hSizeClass == .regular)
+                let topShouldRotate = !useHorizontalSplit && !vm.sideBySide && !voiceOverEnabled
+                let layout: AnyLayout = useHorizontalSplit
+                    ? AnyLayout(HStackLayout(spacing: 0))
+                    : AnyLayout(VStackLayout(spacing: 0))
 
-                if useHorizontalSplit {
-                    HStack(spacing: 0) {
-                        paneView(for: topLang, isBottomPane: false, isHorizontalSplit: true, containerHeight: geo.size.height)
-                            .id(topLang)
-                        centerSpine(isVertical: true)
-                        paneView(for: bottomLang, isBottomPane: true, isHorizontalSplit: true, containerHeight: geo.size.height)
-                            .id(bottomLang)
+                layout {
+                    // Same child structure/identity regardless of layout so device rotation and
+                    // Side-by-Side toggling preserve pane @State (drafts, profile card, fix editor).
+                    paneView(
+                        for: topLang,
+                        isBottomPane: false,
+                        isHorizontalSplit: useHorizontalSplit,
+                        containerHeight: geo.size.height,
+                        isTopPaneRotated: topShouldRotate
+                    )
+                    .id(topLang)
+                    .rotationEffect(.degrees(topShouldRotate ? 180 : 0))
+                    .background {
+                        if !useHorizontalSplit {
+                            KhuuTheme.paneBackground(for: topLang, colorScheme)
+                                .ignoresSafeArea(edges: .top)
+                        }
                     }
-                } else {
-                    VStack(spacing: 0) {
-                        // Top pane background fills physical top bezel OUTSIDE 180° rotation so it never bleeds over the center spine.
-                        paneView(for: topLang, isBottomPane: false, isHorizontalSplit: false, containerHeight: geo.size.height)
-                            .id(topLang)
-                            .rotationEffect(.degrees(180))
-                            .background {
-                                KhuuTheme.paneBackground(for: topLang, colorScheme)
-                                    .ignoresSafeArea(edges: .top)
-                            }
 
-                        centerSpine(isVertical: false)
+                    centerSpine(isVertical: useHorizontalSplit)
 
-                        paneView(for: bottomLang, isBottomPane: true, isHorizontalSplit: false, containerHeight: geo.size.height)
-                            .id(bottomLang)
+                    paneView(
+                        for: bottomLang,
+                        isBottomPane: true,
+                        isHorizontalSplit: useHorizontalSplit,
+                        containerHeight: geo.size.height,
+                        isTopPaneRotated: false
+                    )
+                    .id(bottomLang)
+                }
+                .overlay(alignment: .center) {
+                    if vm.isStreamStalled || vm.liveState == .reconnecting {
+                        let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting
+                        Text(reconnectText)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Tw.amber600.opacity(0.92), in: Capsule())
+                            .accessibilityLabel(reconnectText)
+                            .allowsHitTesting(false)
                     }
                 }
             }
             .background(KhuuTheme.canvasBackground(colorScheme))
 
-            if vm.isStreamStalled || vm.liveState == .reconnecting {
-                Text("Reconnecting…")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Tw.amber600.opacity(0.92), in: Capsule())
-                    .padding(.top, 10)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .accessibilityLabel("Reconnecting live translation")
-            }
-
             // Position Diagnostics HUD cleanly near bottom-center above the bottom dock so it never blocks the rotated top dock.
             if vm.devSettings.enabled && vm.devSettings.showHud {
                 LiveDiagnosticsHudView(
-                    diagnostics: vm.diagnostics,
-                    audioRoute: vm.audioRoute,
+                    vm: vm,
                     onOpenDevSettings: onOpenDevSettings
                 )
                 .padding(.horizontal, 14)
@@ -134,7 +146,13 @@ public struct FaceToFaceScreen: View {
         )
     }
 
-    private func paneView(for lang: LanguageCode, isBottomPane: Bool, isHorizontalSplit: Bool, containerHeight: CGFloat) -> some View {
+    private func paneView(
+        for lang: LanguageCode,
+        isBottomPane: Bool,
+        isHorizontalSplit: Bool,
+        containerHeight: CGFloat,
+        isTopPaneRotated: Bool
+    ) -> some View {
         let isThai = lang == .th
         let name = isThai ? vm.settings.thSpeakerName : vm.settings.enSpeakerName
         let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
@@ -151,6 +169,7 @@ public struct FaceToFaceScreen: View {
             speakerGender: gender,
             isBottomPane: isBottomPane,
             isHorizontalSplit: isHorizontalSplit,
+            isTopPaneRotated: isTopPaneRotated,
             panesSwapped: vm.panesSwapped,
             containerHeight: containerHeight,
             turns: vm.turns,
@@ -160,13 +179,14 @@ public struct FaceToFaceScreen: View {
             isAutoLiveActive: vm.isAutoLiveActive,
             liveState: vm.liveState,
             isPlayingLiveAudio: vm.isPlayingLiveAudio,
+            activePlaybackTargetLang: vm.activePlaybackTargetLang,
             isManualActiveForThisPane: isManualHere,
             isManualBusyElsewhere: vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang,
             isManualTranslating: isManualTranslatingHere,
             isYourTurn: vm.isYourTurn(for: lang),
             recordingElapsedSeconds: vm.recordingElapsedSeconds,
             isMicMuted: vm.isMicMuted,
-            isVoiceDetected: vm.isVoiceDetected,
+            isVoiceDetected: false,
             isSendingText: vm.isSendingText,
             audioMeterVM: vm,
             replayingTurnId: vm.replayingTurnId,
@@ -174,6 +194,15 @@ public struct FaceToFaceScreen: View {
             activeHealthBanner: isBottomPane ? vm.activeHealthBanner : nil,
             settings: $vm.settings,
             speakerMemory: $vm.speakerMemory,
+            draftText: Binding(
+                get: { composerDrafts[lang] ?? "" },
+                set: { composerDrafts[lang] = $0 }
+            ),
+            onNeedsUprightEditing: {
+                if isTopPaneRotated {
+                    vm.togglePanesSwapped()
+                }
+            },
             onChangePartnerLanguage: { vm.setPartnerLanguage($0) },
             onSwapSides: { vm.togglePanesSwapped() },
             onSwapGenders: {
@@ -227,7 +256,7 @@ public struct FaceToFaceScreen: View {
                 vm.switchToPushToTalk()
             },
             uncertainConfidenceThreshold: vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : 0.75,
-            isCheckingMeaning: vm.checkingMeaningTurnId != nil,
+            checkingMeaningTurnId: vm.checkingMeaningTurnId,
             onCheckMeaning: { turn in
                 Task { @MainActor in
                     _ = await vm.backTranslateTurn(turn)
@@ -237,7 +266,7 @@ public struct FaceToFaceScreen: View {
     }
 
     private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
-        if vm.isHoldingFinalizedTurn { return nil }
+        if vm.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
         let resolved = vm.activeTurns.map {
             LiveTurnLanguageResolver.resolve(
                 $0,
@@ -245,7 +274,11 @@ public struct FaceToFaceScreen: View {
                 activeManualSpeaker: vm.liveMode == "manual" ? vm.activeManualSpeaker : nil
             )
         }
-        if let incoming = resolved.first(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
+        if let activeTarget = vm.activePlaybackTargetLang, activeTarget == lang,
+           let playing = resolved.last(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
+            return playing
+        }
+        if let incoming = resolved.last(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
             return incoming
         }
         if let speaking = resolved.last(where: { $0.sourceLang == lang }) {

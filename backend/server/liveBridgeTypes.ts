@@ -380,7 +380,7 @@ export interface LiveTranslatorHost {
   readonly emitRuntimeError: (message: string) => void;
   readonly reportProviderAuthOrConfigError: (
     err: unknown,
-    provider: 'gemini' | 'anthropic'
+    provider: 'gemini' | 'anthropic' | 'openrouter'
   ) => void;
   readonly isTurnAudioCancelled: (turnId: number) => boolean;
   readonly markTurnAudioCancelled: (turnId: number) => void;
@@ -397,7 +397,7 @@ export interface LiveTranslatorHost {
 
 /**
  * Shared pluggable executor contract implemented by:
- * - `LlmTurnTranslator` (`gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`)
+ * - `LlmTurnTranslator` (`gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`, `gpt-6-luna-fast`)
  * - `SonioxDirectTurnTranslator` (`soniox-direct`)
  * - `GeminiLiveSlotTranslator` (`gemini-4-live`)
  */

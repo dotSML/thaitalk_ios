@@ -44,7 +44,12 @@ function makeReport(results: RunReport['results'], skipped: RunReport['skipped']
     },
     live: null,
     flags: {},
-    keyPresence: { gemini: true, soniox: false, anthropic: false },
+    keyPresence: {
+      gemini: true,
+      soniox: false,
+      anthropic: false,
+      openrouter: false,
+    },
   };
   return {
     metadata,

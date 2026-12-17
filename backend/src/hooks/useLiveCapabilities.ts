@@ -37,7 +37,7 @@ export interface EffectiveLiveTtsResolution {
  *   if `gatheringMode` is enabled and `savedModel` does not support Gathering, falls back
  *   to `DEFAULT_LIVE_MODEL` with `isGatheringFallback: true`; otherwise keeps `savedModel`.
  * - When `capabilities` is present:
- *   builds an availability map across all 5 canonical models.
+ *   builds an availability map across all canonical models.
  *   In Gathering mode, restricts candidates to `LIVE_LLM_MODELS` (`supportsGathering: true`).
  *   If `savedModel` lacks a configured provider key, falls back in order:
  *   `capabilities.defaultModel` (if eligible & available), then `LIVE_LLM_MODELS`,

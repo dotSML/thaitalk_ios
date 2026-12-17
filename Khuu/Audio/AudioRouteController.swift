@@ -291,6 +291,7 @@ public final class AudioRouteController {
 
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
+    private var isSessionDesiredActive = false
     private var isMicModeProbeActive = false
     private var micModeProbeGeneration: UInt64 = 0
     private var stopMicModeProbeHandler: (@MainActor () -> Void)?
@@ -342,6 +343,7 @@ public final class AudioRouteController {
             }
         }
         isSessionConfiguredForEffectiveProfile = false
+        isSessionDesiredActive = true
         activeProfile = profile
         activeCaptureIntent = intent
         fallbackNotice = nil
@@ -360,7 +362,7 @@ public final class AudioRouteController {
                 try session.setCategory(
                     .playAndRecord,
                     mode: .voiceChat,
-                    options: [.allowBluetoothHFP, .allowBluetoothA2DP]
+                    options: [.allowBluetoothHFP]
                 )
                 try? session.setPreferredInput(nil)
                 try session.setPreferredSampleRate(48_000)
@@ -415,6 +417,7 @@ public final class AudioRouteController {
 
     public func deactivate() {
         stopMicrophoneModeProbe()
+        isSessionDesiredActive = false
         isSessionConfiguredForEffectiveProfile = false
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
@@ -539,7 +542,7 @@ public final class AudioRouteController {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
+            options: [.allowBluetoothHFP, .defaultToSpeaker]
         )
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
@@ -577,8 +580,8 @@ public final class AudioRouteController {
     }
 
     private func hasEligibleSecondaryDevice(session: AVAudioSession) -> Bool {
-        let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE]
-        let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
+        let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE, .usbAudio]
+        let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio]
         let hasInput = session.availableInputs?.contains(where: { inputPorts.contains($0.portType) }) ?? false
         let hasOutput = session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
         return hasInput || hasOutput
@@ -723,7 +726,11 @@ public final class AudioRouteController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isSessionConfiguredForEffectiveProfile = false
-                    self.apply(profile: self.activeProfile, intent: self.activeCaptureIntent)
+                    if self.isSessionDesiredActive {
+                        self.apply(profile: self.activeProfile, intent: self.activeCaptureIntent)
+                    } else {
+                        self.refreshRouteSnapshot()
+                    }
                     self.onMediaServicesReset?()
                 }
             }
@@ -743,7 +750,16 @@ public final class AudioRouteController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.refreshRouteSnapshot()
-                    self.syncAutoCarAudioProfileIfNeeded()
+                    if self.isSessionDesiredActive {
+                        self.syncAutoCarAudioProfileIfNeeded()
+                    }
+                    if self.isSessionDesiredActive,
+                       self.activeProfile == .dualRouteWhisper {
+                        let eligible = self.hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
+                        if eligible != self.isDualRouteActive {
+                            self.apply(profile: .dualRouteWhisper, intent: self.activeCaptureIntent)
+                        }
+                    }
                     if self.isMicModeProbeActive && self.didResignActiveDuringMicModeProbe {
                         self.stopMicrophoneModeProbe()
                     }
@@ -768,6 +784,7 @@ public final class AudioRouteController {
 
         // Re-evaluate DualRoute Whisper when secondary earbuds connect or disconnect
         if activeProfile == .dualRouteWhisper,
+           isSessionDesiredActive,
            let reason,
            (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) {
             let eligible = hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
@@ -777,7 +794,7 @@ public final class AudioRouteController {
             }
         }
 
-        let didAutoSwitch = syncAutoCarAudioProfileIfNeeded()
+        let didAutoSwitch = isSessionDesiredActive ? syncAutoCarAudioProfileIfNeeded() : false
         if !didAutoSwitch {
             onRouteDidChange?()
         }
@@ -803,7 +820,7 @@ public final class AudioRouteController {
         case .ended:
             let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             let shouldResume = opts.contains(.shouldResume)
-            if shouldResume {
+            if shouldResume && isSessionDesiredActive {
                 apply(profile: activeProfile, intent: activeCaptureIntent)
             }
             onInterruptionChanged?(false, shouldResume)

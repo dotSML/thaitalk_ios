@@ -4,8 +4,6 @@ import Foundation
 ///
 /// Mirrors `resolveLiveTurnLanguages` / `detectPrimaryLanguage` in `src/utils/liveTranscriptLogic.ts`.
 public enum LiveTurnLanguageResolver {
-    private static let estonianDiacritics = Set<UnicodeScalar>("ÄÖÜÕäöüõŠŽšž".unicodeScalars)
-
     /// Order of precedence: manual speaker → server hint (full or single-sided) → script detection of
     /// input → script detection of output → partner speaks to Thai.
     public static func resolve(
@@ -78,7 +76,10 @@ public enum LiveTurnLanguageResolver {
         }
         if thai == 0 { return safePartner }
         if latin == 0 { return .th }
-        return thai > latin ? .th : safePartner
+        // Weight Thai script presence so a Thai sentence with an embedded English place/brand
+        // name (e.g. "Starbucks Siam Paragon") still resolves as Thai, while a lone Thai word
+        // inside a longer Estonian/English sentence still resolves to the partner language.
+        return (thai * 2) > latin ? .th : safePartner
     }
 
     private static func isThaiLetterScalar(_ scalar: UnicodeScalar) -> Bool {
@@ -89,11 +90,18 @@ public enum LiveTurnLanguageResolver {
     }
 
     private static func isLatinOrEstonianLetterScalar(_ scalar: UnicodeScalar) -> Bool {
+        guard scalar.properties.isAlphabetic else { return false }
         let v = scalar.value
-        if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+        if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
             return true
         }
-        return estonianDiacritics.contains(scalar)
+        return (0x00C0...0x024F).contains(v)
+            || (0x1D00...0x1D7F).contains(v)
+            || (0x1E00...0x1EFF).contains(v)
+            || (0x2C60...0x2C7F).contains(v)
+            || (0xA720...0xA7FF).contains(v)
+            || (0xAB30...0xAB6F).contains(v)
+            || (0xFB00...0xFB06).contains(v)
     }
 
     private static func hasLetters(_ text: String) -> Bool {

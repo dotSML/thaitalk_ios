@@ -48,6 +48,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
         var awaitingPongSinceUptime: TimeInterval? = nil
+        var lastFrameReceivedUptime: TimeInterval = 0
+        var exhaustedAutoRetries: Bool = false
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
     }
@@ -84,7 +86,11 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             cfg.waitsForConnectivity = false
             cfg.urlCache = nil
             cfg.httpCookieStorage = nil
-            self.session = URLSession(configuration: cfg)
+            self.session = URLSession(
+                configuration: cfg,
+                delegate: AuthStrippingRedirectDelegate(),
+                delegateQueue: nil
+            )
             self.ownsSession = true
         }
     }
@@ -127,6 +133,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             ) in
             state.generation &+= 1
             state.isClosed = false
+            state.exhaustedAutoRetries = false
+            state.lastFrameReceivedUptime = 0
             state.roomCode = cleanCode
             state.memberToken = cleanToken
             state.reconnectAttempt = 0
@@ -168,9 +176,11 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             ) in
             state.generation &+= 1
             state.isClosed = true
+            state.exhaustedAutoRetries = false
             state.roomCode = nil
             state.memberToken = nil
             state.awaitingPongSinceUptime = nil
+            state.lastFrameReceivedUptime = 0
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
@@ -206,7 +216,9 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             let sleep = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
+            state.exhaustedAutoRetries = false
             state.awaitingPongSinceUptime = nil
+            state.lastFrameReceivedUptime = 0
             state.generation &+= 1
             return (code, token, state.generation, sleep, state.onStateChange)
         }
@@ -240,7 +252,9 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.pingTask = nil
             state.reconnectSleepTask = nil
             state.awaitingPongSinceUptime = nil
+            state.lastFrameReceivedUptime = 0
             state.reconnectAttempt = 0
+            state.exhaustedAutoRetries = false
             state.generation &+= 1
             return (code, token, state.generation, oldTask, oldRecv, oldPing, oldSleep, state.onStateChange)
         }
@@ -336,6 +350,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         }
 
         let wsTask = session.webSocketTask(with: req)
+        wsTask.maximumMessageSize = 4 * 1024 * 1024
         let (isCurrent, displacedTask) = lock.withLock { state -> (Bool, URLSessionWebSocketTask?) in
             guard state.generation == generation, !state.isClosed else {
                 return (false, nil)
@@ -397,6 +412,11 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                 case .data(let d): data = d
                 @unknown default: continue
                 }
+                let receivedAt = ProcessInfo.processInfo.systemUptime
+                lock.withLock { state in
+                    guard state.generation == generation, !state.isClosed else { return }
+                    state.lastFrameReceivedUptime = receivedAt
+                }
                 guard let event = try? WalkieServerEvent.decode(from: data) else { continue }
 
                 if case .pong = event {
@@ -422,7 +442,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                 stateCb?(.connected)
                 eventCb?(event)
             } catch {
-                await scheduleReconnect(task: task, generation: generation)
+                await scheduleReconnect(task: task, error: error, generation: generation)
                 return
             }
         }
@@ -459,6 +479,9 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                       let waitingSince = state.awaitingPongSinceUptime else {
                     return false
                 }
+                // Any inbound frame proves the link is alive even if the pong is queued behind
+                // active downstream frames (e.g. large room snapshots / messages).
+                guard state.lastFrameReceivedUptime < sentAt else { return false }
                 return waitingSince == sentAt
             }
             if timedOut {
@@ -469,15 +492,44 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         }
     }
 
-    private static func nonRetryableReason(for task: URLSessionWebSocketTask) -> String? {
+    internal struct AutoReconnectPolicy: Sendable, Equatable {
+        let shouldRetry: Bool
+        let exhausted: Bool
+        let closesPermanently: Bool
+    }
+
+    /// Auto-retry budget policy. Exhaustion pauses auto-retries without marking the client
+    /// explicitly closed so `reconnectNowIfNeeded` / `forceReconnect` can revive it.
+    internal static func autoReconnectPolicy(
+        attempt: Int,
+        maxAttempts: Int
+    ) -> AutoReconnectPolicy {
+        let clampedAttempt = max(0, attempt)
+        let canRetry = clampedAttempt < maxAttempts
+        return AutoReconnectPolicy(
+            shouldRetry: canRetry,
+            exhausted: !canRetry,
+            closesPermanently: false
+        )
+    }
+
+    private static func nonRetryableReason(for task: URLSessionWebSocketTask, error: Error) -> String? {
+        if let urlError = error as? URLError, urlError.code == .dataLengthExceedsMaximum {
+            return "Walkie message exceeded maximum size."
+        }
         if let http = task.response as? HTTPURLResponse {
-            switch http.statusCode {
+            let status = http.statusCode
+            switch status {
             case 401:
                 return "Server access token rejected (401)."
             case 403:
                 return "Room access denied (403)."
             case 404:
                 return "Walkie room not found (404)."
+            case 400, 405, 426:
+                return "Walkie WebSocket upgrade rejected (HTTP \(status))."
+            case 200...399 where status != 101:
+                return "Walkie WebSocket upgrade rejected (HTTP \(status))."
             default:
                 break
             }
@@ -492,8 +544,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         }
     }
 
-    private func scheduleReconnect(task: URLSessionWebSocketTask, generation: UInt64) async {
-        let fatalMessage = Self.nonRetryableReason(for: task)
+    private func scheduleReconnect(task: URLSessionWebSocketTask, error: Error, generation: UInt64) async {
+        let fatalMessage = Self.nonRetryableReason(for: task, error: error)
 
         struct ReconnectDecision {
             let shouldRetry: Bool
@@ -539,10 +591,13 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                 )
             }
 
+            let retryPolicy = Self.autoReconnectPolicy(attempt: state.reconnectAttempt, maxAttempts: Self.maxReconnectAttempts)
             guard let code = state.roomCode, !code.isEmpty,
                   let token = state.memberToken, !token.isEmpty,
-                  state.reconnectAttempt < Self.maxReconnectAttempts else {
-                state.isClosed = true
+                  retryPolicy.shouldRetry else {
+                // Exhausting auto-retries must NOT count as an explicit close: Wi-Fi/cellular
+                // return or foreground re-entry calls reconnectNowIfNeeded/forceReconnect.
+                state.exhaustedAutoRetries = retryPolicy.exhausted
                 return ReconnectDecision(
                     shouldRetry: false,
                     code: nil,

@@ -27,11 +27,25 @@ public enum KhuuFont {
         text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
     }
 
+    private static func scaledTextStyle(for size: CGFloat) -> Font.TextStyle {
+        switch size {
+        case ..<11.5: return .caption2
+        case ..<12.5: return .caption
+        case ..<13.5: return .footnote
+        case ..<15.5: return .subheadline
+        case ..<18: return .body
+        case ..<21: return .title3
+        case ..<24: return .title2
+        case ..<30: return .title
+        default: return .largeTitle
+        }
+    }
+
     public static func display(_ lang: LanguageCode, size: CGFloat, relativeTo textStyle: Font.TextStyle = .title2) -> Font {
         if lang == .th {
             return .custom("NotoSansThai-Bold", size: size, relativeTo: textStyle)
         }
-        return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: .bold)
+        return .system(scaledTextStyle(for: size), design: .default, weight: .bold)
     }
 
     public static func body(_ lang: LanguageCode, size: CGFloat = 15, weight: Font.Weight = .regular, relativeTo textStyle: Font.TextStyle = .body) -> Font {
@@ -45,7 +59,7 @@ public enum KhuuFont {
             }
             return .custom(name, size: size, relativeTo: textStyle)
         }
-        return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: weight)
+        return .system(scaledTextStyle(for: size), design: .default, weight: weight)
     }
 
     /// Dynamic-Type-scaled line spacing so Thai tone marks never clip at large accessibility sizes.

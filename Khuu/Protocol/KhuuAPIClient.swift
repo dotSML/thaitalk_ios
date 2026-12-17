@@ -37,7 +37,11 @@ public protocol KhuuAPIProviding: Sendable {
     func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO
     func fetchTTS(_ request: TTSRequestDTO, walkieToken: String?) async throws -> Data
     func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?)
-    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String
+    func enrichThaiPhonetics(
+        thaiText: String,
+        partnerLanguage: PartnerLanguage,
+        walkieToken: String?
+    ) async -> String
     func createWalkieRoom(
         deviceId: String,
         displayName: String,
@@ -125,6 +129,10 @@ public extension KhuuAPIProviding {
         try await fetchTTSAudio(request, walkieToken: walkieToken)
     }
 
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String {
+        await enrichThaiPhonetics(thaiText: thaiText, partnerLanguage: partnerLanguage, walkieToken: nil)
+    }
+
     func updateWalkieRoom(
         roomCode: String,
         memberToken: String,
@@ -165,7 +173,7 @@ public extension KhuuAPIProviding {
 }
 
 /// Strips sensitive auth headers on cross-origin or HTTPS->HTTP downgrade redirects.
-private final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+internal final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -285,13 +293,15 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
 
     public func enrichThaiPhonetics(
         thaiText: String,
-        partnerLanguage: PartnerLanguage
+        partnerLanguage: PartnerLanguage,
+        walkieToken: String? = nil
     ) async -> String {
         do {
             let res: PhoneticEnrichResponseDTO = try await post(
                 path: "/api/phonetic-enrich",
                 body: PhoneticEnrichRequestDTO(thaiText: thaiText, partnerLanguage: partnerLanguage),
-                timeout: 9
+                timeout: 9,
+                walkieToken: walkieToken
             )
             return res.phonetic
         } catch {
@@ -650,7 +660,9 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
             throw KhuuAPIError.decodingFailed
         }
 
-        let serverMessage = (try? JSONDecoder().decode(ErrorPayload.self, from: data))?.bestMessage
+        let serverMessage: String? = (200...299).contains(http.statusCode)
+            ? nil
+            : (try? JSONDecoder().decode(ErrorPayload.self, from: data))?.bestMessage
 
         if http.statusCode == 401 {
             throw KhuuAPIError.unauthorized(serverMessage)

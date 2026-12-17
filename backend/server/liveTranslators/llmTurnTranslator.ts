@@ -81,8 +81,8 @@ interface RtfSample {
 }
 
 /**
- * Streaming LLM turn translator for `gemini-4-hydrogen`, `gemini-4-neon`, and
- * `claude-haiku-5-5`:
+ * Streaming LLM turn translator for `gemini-4-hydrogen`, `gemini-4-neon`,
+ * `claude-haiku-5-5`, and `gpt-6-luna-fast`:
  * - Cache-stable `systemInstruction` + 3-turn user-prompt `<context>`.
  * - Per-lane MT queues with reverse queue shedding (`MAX_PENDING_TURNS_PER_LANE = 3`).
  * - Rolling median `RTF <= 1` load shedding (`resolveLoadShedLiveConfig` + `shedLoad`).
@@ -97,11 +97,17 @@ export function createLlmTurnTranslator(
   options: ConnectUnifiedLiveBridgeOptions
 ): LiveTurnTranslator {
   const modelSpec = getLiveModelSpec(parseLiveModel(host.params.liveModel));
-  const llmProvider: 'gemini' | 'anthropic' =
-    modelSpec.provider === 'anthropic' ? 'anthropic' : 'gemini';
-  const fallbackProvider: 'gemini' | 'anthropic' | null =
+  const llmProvider: 'gemini' | 'anthropic' | 'openrouter' =
+    modelSpec.provider === 'anthropic'
+      ? 'anthropic'
+      : modelSpec.provider === 'openrouter'
+      ? 'openrouter'
+      : 'gemini';
+  const fallbackProvider: 'gemini' | 'anthropic' | 'openrouter' | null =
     modelSpec.fallbackProvider === 'anthropic'
       ? 'anthropic'
+      : modelSpec.fallbackProvider === 'openrouter'
+      ? 'openrouter'
       : modelSpec.fallbackProvider === 'gemini'
       ? 'gemini'
       : null;
@@ -481,7 +487,7 @@ export function createLlmTurnTranslator(
               : '[UnifiedLiveBridge] Streaming Gemini TTS failed:',
             ttsErr instanceof Error ? ttsErr.message : ttsErr
           );
-          // Never escalate a secondary Gemini TTS auth error on Anthropic sessions
+          // Never escalate a secondary Gemini TTS auth error on non-Gemini LLM sessions
           if (llmProvider === 'gemini') {
             host.reportProviderAuthOrConfigError(ttsErr, 'gemini');
           }
@@ -553,6 +559,7 @@ export function createLlmTurnTranslator(
           primaryModel: modelSpec.apiModelId,
           primaryThinkingLevel: resolvedPrimaryThinkingLevel,
           anthropicThinkingMode: resolvedAnthropicThinkingMode,
+          openrouterServiceTier: modelSpec.openrouterServiceTier,
           ...(resolvedGeminiTemperature !== undefined
             ? { temperature: resolvedGeminiTemperature }
             : {}),

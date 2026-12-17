@@ -54,12 +54,19 @@ public final class NowPlayingSessionController {
     private var lastPublishedSnapshot: CarPlaySurfaceSnapshot?
     private var lastRenderedSnapshot: CarPlaySurfaceSnapshot?
     private var cachedArtwork: MPMediaItemArtwork?
-    private var lastArtworkRenderedAtMs: Double = 0
+    private var lastArtworkRenderStartedAtMs: Double = 0
+    internal private(set) var artworkRenderLaunchCount: Int = 0
     private let minPartialArtworkIntervalMs: Double = 400
+    private let minPartialMetadataIntervalMs: Double = 250
+    private var lastNowPlayingInfoWriteAtMs: Double = 0
     private var artworkRenderGeneration: UInt64 = 0
     private var artworkRenderTask: Task<Void, Never>?
     private var trailingArtworkTask: Task<Void, Never>?
     private var pendingTrailingSnapshot: CarPlaySurfaceSnapshot?
+    private var isRenderingArtwork: Bool = false
+    private var queuedArtworkSnapshot: CarPlaySurfaceSnapshot?
+    private var lastFeedbackToneRaw: String?
+    private var lastFeedbackHasContent: Bool?
     private let targetBag = RemoteCommandTargetBag()
 
     public init() {}
@@ -82,6 +89,7 @@ public final class NowPlayingSessionController {
         if snapshot == lastPublishedSnapshot {
             return
         }
+        let previous = lastPublishedSnapshot
         lastPublishedSnapshot = snapshot
 
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -90,22 +98,37 @@ public final class NowPlayingSessionController {
             needsArtworkRedraw = true
         } else if snapshot == lastRenderedSnapshot {
             needsArtworkRedraw = false
-        } else if snapshot.isStreamingPartial && (nowMs - lastArtworkRenderedAtMs) < minPartialArtworkIntervalMs {
+        } else if snapshot.isStreamingPartial && (nowMs - lastArtworkRenderStartedAtMs) < minPartialArtworkIntervalMs {
             needsArtworkRedraw = false
-            scheduleTrailingArtworkRedraw(for: snapshot, delayMs: max(40, minPartialArtworkIntervalMs - (nowMs - lastArtworkRenderedAtMs)))
+            scheduleTrailingArtworkRedraw(
+                for: snapshot,
+                delayMs: max(40, minPartialArtworkIntervalMs - (nowMs - lastArtworkRenderStartedAtMs))
+            )
         } else {
             needsArtworkRedraw = true
         }
 
-        // Publish metadata immediately (reusing cached MPMediaItemArtwork while a fresh card renders off-MainActor).
-        publishNowPlayingInfo(for: snapshot, artwork: cachedArtwork)
+        // Publish metadata immediately (reusing cached MPMediaItemArtwork while a fresh card renders off-MainActor),
+        // but throttle non-stop partial streaming writes to the assistant bus (~4 Hz max).
+        let shouldPublishMetadata: Bool
+        if !snapshot.isStreamingPartial {
+            shouldPublishMetadata = true
+        } else if previous == nil || previous?.status != snapshot.status || previous?.isMuted != snapshot.isMuted {
+            shouldPublishMetadata = true
+        } else {
+            shouldPublishMetadata = (nowMs - lastNowPlayingInfoWriteAtMs) >= minPartialMetadataIntervalMs
+        }
+        if shouldPublishMetadata {
+            lastNowPlayingInfoWriteAtMs = nowMs
+            publishNowPlayingInfo(for: snapshot, artwork: cachedArtwork)
+        }
         updateFeedbackCommandLabels(for: snapshot)
 
         if needsArtworkRedraw {
             trailingArtworkTask?.cancel()
             trailingArtworkTask = nil
             pendingTrailingSnapshot = nil
-            renderArtworkAsync(for: snapshot)
+            requestArtworkRender(for: snapshot)
         }
     }
 
@@ -118,10 +141,15 @@ public final class NowPlayingSessionController {
         trailingArtworkTask?.cancel()
         trailingArtworkTask = nil
         pendingTrailingSnapshot = nil
+        queuedArtworkSnapshot = nil
+        isRenderingArtwork = false
         lastPublishedSnapshot = nil
         lastRenderedSnapshot = nil
         cachedArtwork = nil
-        lastArtworkRenderedAtMs = 0
+        lastArtworkRenderStartedAtMs = 0
+        lastNowPlayingInfoWriteAtMs = 0
+        lastFeedbackToneRaw = nil
+        lastFeedbackHasContent = nil
         targetBag.removeAllAndDisable()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -137,32 +165,56 @@ public final class NowPlayingSessionController {
             guard let pending = self.pendingTrailingSnapshot else { return }
             self.pendingTrailingSnapshot = nil
             if pending != self.lastRenderedSnapshot {
-                self.renderArtworkAsync(for: pending)
+                self.requestArtworkRender(for: pending)
             }
         }
     }
 
-    private func renderArtworkAsync(for snapshot: CarPlaySurfaceSnapshot) {
+    private func requestArtworkRender(for snapshot: CarPlaySurfaceSnapshot) {
+        if isRenderingArtwork {
+            queuedArtworkSnapshot = snapshot
+            return
+        }
+        isRenderingArtwork = true
+        artworkRenderLaunchCount += 1
         artworkRenderGeneration &+= 1
         let expectedGen = artworkRenderGeneration
-        artworkRenderTask?.cancel()
+        // Stamp launch time immediately so rapid 20-40 ms token streams render at a
+        // smooth 2.5 Hz cadence without spawning parallel 600x600 CoreGraphics bitmap storms.
+        lastArtworkRenderStartedAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
         artworkRenderTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }
             let image = NowPlayingCardRenderer.renderCardImage(for: snapshot)
             let box = SendableImageBox(image: image)
             await MainActor.run { [weak self] in
-                guard let self,
-                      self.isActive,
+                guard let self else { return }
+                self.isRenderingArtwork = false
+                guard self.isActive,
                       self.isEnabled,
                       self.artworkRenderGeneration == expectedGen else {
+                    self.queuedArtworkSnapshot = nil
                     return
                 }
                 let artwork = Self.makeArtwork(image: box.image)
+                let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 self.cachedArtwork = artwork
                 self.lastRenderedSnapshot = snapshot
-                self.lastArtworkRenderedAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if let current = self.lastPublishedSnapshot {
+                    self.lastNowPlayingInfoWriteAtMs = nowMs
                     self.publishNowPlayingInfo(for: current, artwork: artwork)
+                }
+                if let queued = self.queuedArtworkSnapshot {
+                    self.queuedArtworkSnapshot = nil
+                    guard queued != self.lastRenderedSnapshot else { return }
+                    let elapsed = nowMs - self.lastArtworkRenderStartedAtMs
+                    if queued.isStreamingPartial && elapsed < self.minPartialArtworkIntervalMs {
+                        self.scheduleTrailingArtworkRedraw(
+                            for: queued,
+                            delayMs: max(40, self.minPartialArtworkIntervalMs - elapsed)
+                        )
+                    } else {
+                        self.requestArtworkRender(for: queued)
+                    }
                 }
             }
         }
@@ -184,13 +236,18 @@ public final class NowPlayingSessionController {
     }
 
     private func updateFeedbackCommandLabels(for snapshot: CarPlaySurfaceSnapshot) {
+        let hasContent = snapshot.hasTranslationContent
+        let toneRaw = snapshot.tone.rawValue
+        guard toneRaw != lastFeedbackToneRaw || hasContent != lastFeedbackHasContent else { return }
+        lastFeedbackToneRaw = toneRaw
+        lastFeedbackHasContent = hasContent
         let center = MPRemoteCommandCenter.shared()
         let toneName = snapshot.toneDisplayLabel
         center.likeCommand.localizedTitle = "Tone: \(toneName) (Tap to Cycle)"
         center.likeCommand.localizedShortTitle = "Tone: \(toneName)"
         center.likeCommand.isActive = (snapshot.tone == .couple)
-        center.previousTrackCommand.isEnabled = snapshot.hasTranslationContent
-        center.bookmarkCommand.isEnabled = snapshot.hasTranslationContent
+        center.previousTrackCommand.isEnabled = hasContent
+        center.bookmarkCommand.isEnabled = hasContent
     }
 
     /// Builds `MPMediaItemArtwork` in a `nonisolated` context so Swift 6 does NOT wrap the Obj-C

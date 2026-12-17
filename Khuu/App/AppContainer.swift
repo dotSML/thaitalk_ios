@@ -57,6 +57,8 @@ public final class AppContainer {
     public var showDevSettingsSheet: Bool = false
 
     private let lifecycleTokens = AppLifecycleTokenBag()
+    private var isAppLaunched = false
+    private var pendingIntentAction: AppIntentLaunchCoordinator.PendingAction?
 
     public init() {
         let keychain = KeychainStore()
@@ -119,6 +121,9 @@ public final class AppContainer {
             screenMode = .gathering
         }
         walkieVM.isWalkieVisible = (screenMode == .walkie)
+        conversationVM.onServerSettingsChanged = { [weak self] in
+            self?.walkieVM.handleServerSettingsChanged()
+        }
 
         wireSystemIntegrations()
     }
@@ -132,38 +137,65 @@ public final class AppContainer {
         if (conversationVM.authUnauthorized || (api.currentAPIToken().isEmpty && conversationVM.capabilities == nil)) && networkMonitor.isConnected {
             showServerSetupSheet = true
         }
-        if let pending = AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
+        isAppLaunched = true
+        let pending = pendingIntentAction ?? AppIntentLaunchCoordinator.shared.consumeQueuedAction()
+        pendingIntentAction = nil
+        if let pending {
             handleAppIntentAction(pending)
         }
     }
 
     public func openWalkieMode() {
+        conversationVM.cancelPendingTextWork()
         conversationVM.stopLiveSession()
         sharedAudioEngine.stopAll()
         screenMode = .walkie
     }
 
     public func returnToFaceToFace() {
+        let comingFromGathering = (screenMode == .gathering)
         walkieVM.cancelVoiceRecording()
         walkieVM.stopReplay()
         sharedAudioEngine.stopAll()
         conversationVM.bindAudioEngineCallbacks()
-        if screenMode == .gathering {
-            conversationVM.setGatheringMode(false)
+        if comingFromGathering {
+            if conversationVM.settings.gatheringMode {
+                conversationVM.setGatheringMode(false)
+            }
+            screenMode = .faceToFace
+        } else if conversationVM.settings.gatheringMode {
+            screenMode = .gathering
+        } else {
+            screenMode = .faceToFace
         }
-        screenMode = .faceToFace
+        conversationVM.syncAudioConfig()
     }
 
     public func handleDeepLink(_ url: URL) {
-        if url.scheme?.lowercased() == "khuu", url.host?.lowercased() == "live" {
-            if screenMode == .walkie {
-                returnToFaceToFace()
+        let scheme = url.scheme?.lowercased()
+        let host = url.host?.lowercased()
+        if scheme == "khuu" {
+            guard host == "live" || host == "walkie" else { return }
+            if host == "live" {
+                if screenMode == .walkie {
+                    returnToFaceToFace()
+                }
+                if conversationVM.settings.gatheringMode {
+                    screenMode = .gathering
+                }
+                return
             }
-            if conversationVM.settings.gatheringMode {
-                screenMode = .gathering
+            if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
+                openWalkieMode()
+                Task { await walkieVM.joinRoom(code: code) }
             }
             return
         }
+        // Cross-server https invite links are only honored when their host matches the
+        // currently configured Khuu server to avoid silently switching rooms/servers.
+        guard let currentHost = URL(string: api.currentBaseURLString())?.host?.lowercased(),
+              let linkHost = host,
+              currentHost == linkHost else { return }
         if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
             openWalkieMode()
             Task { await walkieVM.joinRoom(code: code) }
@@ -175,18 +207,23 @@ public final class AppContainer {
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         nearbyDiscovery.resumeIfNeeded()
+        walkieVM.isWalkieVisible = (screenMode == .walkie)
         walkieVM.reconnectNowIfNeeded()
         if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" || walkieVM.isRecordingVoice {
             UIApplication.shared.isIdleTimerDisabled = true
         }
-        if let pending = AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
-            handleAppIntentAction(pending)
+        if isAppLaunched {
+            if let pending = pendingIntentAction ?? AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
+                pendingIntentAction = nil
+                handleAppIntentAction(pending)
+            }
         }
     }
 
     public func handleSceneDidEnterBackground() {
         // Keep active background audio running, but allow display sleep while screen is off/backgrounded
         UIApplication.shared.isIdleTimerDisabled = false
+        walkieVM.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
     }
 
@@ -257,18 +294,27 @@ public final class AppContainer {
         }
 
         AppIntentLaunchCoordinator.shared.onAction = { [weak self] action in
-            self?.handleAppIntentAction(action)
+            guard let self else { return }
+            guard self.isAppLaunched else {
+                self.pendingIntentAction = action
+                return
+            }
+            self.handleAppIntentAction(action)
         }
         KhuuLiveActivityActionBus.shared.onAction = { [weak self] action in
-            guard let self else { return }
+            guard let self, self.screenMode != .walkie, self.conversationVM.liveMode != nil else {
+                return false
+            }
             switch action {
             case .toggleMute:
+                guard self.conversationVM.isAutoLiveActive else { return false }
                 self.conversationVM.toggleMute()
             case .replayLast:
                 self.conversationVM.replayLastIncomingTurn()
             case .stopLive:
                 self.conversationVM.stopLiveSession()
             }
+            return true
         }
 
         lifecycleTokens.add(
@@ -277,8 +323,8 @@ public final class AppContainer {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.liveActivity.end()
+                MainActor.assumeIsolated {
+                    self?.liveActivity.endForAppTermination()
                     self?.nowPlaying.deactivate()
                 }
             }

@@ -14,6 +14,8 @@ public struct QRScannerSheet: View {
     public let permissionBody: String
     public let openSettingsTitle: String
     public let unavailableTitle: String
+    public let expectedServerHost: String?
+    public let hostMismatchWarning: ((String) -> String)?
 
     @State private var authStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isCameraRunning: Bool = false
@@ -30,6 +32,8 @@ public struct QRScannerSheet: View {
         permissionBody: String = "Allow Camera access in Settings to scan your partner's Khuu QR code.",
         openSettingsTitle: String = "Open Settings",
         unavailableTitle: String = "Camera unavailable on this device",
+        expectedServerHost: String? = nil,
+        hostMismatchWarning: ((String) -> String)? = nil,
         onCodeScanned: @escaping (String) -> Void
     ) {
         self.title = title
@@ -40,6 +44,8 @@ public struct QRScannerSheet: View {
         self.permissionBody = permissionBody
         self.openSettingsTitle = openSettingsTitle
         self.unavailableTitle = unavailableTitle
+        self.expectedServerHost = expectedServerHost?.lowercased()
+        self.hostMismatchWarning = hostMismatchWarning
         self.onCodeScanned = onCodeScanned
     }
 
@@ -52,12 +58,17 @@ public struct QRScannerSheet: View {
                 case .authorized:
                     QRScannerRepresentable(
                         unavailableMessage: unavailableTitle,
+                        expectedServerHost: expectedServerHost,
+                        hostMismatchWarning: hostMismatchWarning,
                         onDetected: { code in
                             UINotificationFeedbackGenerator().notificationOccurred(.success)
                             onCodeScanned(code)
                         },
                         onInvalidCode: {
-                            showInvalidCodeBanner()
+                            showBanner(invalidMessage)
+                        },
+                        onHostMismatch: { host in
+                            showBanner(hostMismatchWarning?(host) ?? "This QR belongs to a different Khuu server (\(host)). Switch Server URL in Settings first.")
                         },
                         onCameraStateChange: { running, unavailable in
                             isCameraRunning = running
@@ -151,14 +162,26 @@ public struct QRScannerSheet: View {
         }
     }
 
-    private func showInvalidCodeBanner() {
+    private func showBanner(_ message: String) {
         invalidBannerTask?.cancel()
-        invalidCodeMessage = invalidMessage
+        invalidCodeMessage = message
         invalidBannerTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(2.4))
             guard !Task.isCancelled else { return }
             invalidCodeMessage = nil
         }
+    }
+
+    /// Extracts the server origin host from an http(s) QR URL (nil for bare codes / khuu:// links).
+    nonisolated public static func extractServerHost(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("://"),
+              let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return comps.host?.lowercased()
     }
 
     /// Extracts and validates a 6-character ASCII `A-Z0-9` Walkie room code from either:
@@ -175,6 +198,7 @@ public struct QRScannerSheet: View {
                 return nil
             }
             let isKhuuScheme = (scheme == "khuu")
+                && (comps.host?.lowercased() == "walkie")
             let isHttpWalkie = (scheme == "http" || scheme == "https")
                 && (comps.queryItems?.contains(where: {
                     $0.name.lowercased() == "mode" && $0.value?.lowercased() == "walkie"
@@ -195,23 +219,32 @@ public struct QRScannerSheet: View {
 
 private struct QRScannerRepresentable: UIViewControllerRepresentable {
     let unavailableMessage: String
+    let expectedServerHost: String?
+    let hostMismatchWarning: ((String) -> String)?
     let onDetected: (String) -> Void
     let onInvalidCode: () -> Void
+    let onHostMismatch: (String) -> Void
     let onCameraStateChange: (_ running: Bool, _ unavailable: Bool) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
         vc.unavailableMessage = unavailableMessage
+        vc.expectedServerHost = expectedServerHost
+        vc.hostMismatchWarning = hostMismatchWarning
         vc.onDetected = onDetected
         vc.onInvalidCode = onInvalidCode
+        vc.onHostMismatch = onHostMismatch
         vc.onCameraStateChange = onCameraStateChange
         return vc
     }
 
     func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
         uiViewController.unavailableMessage = unavailableMessage
+        uiViewController.expectedServerHost = expectedServerHost
+        uiViewController.hostMismatchWarning = hostMismatchWarning
         uiViewController.onDetected = onDetected
         uiViewController.onInvalidCode = onInvalidCode
+        uiViewController.onHostMismatch = onHostMismatch
         uiViewController.onCameraStateChange = onCameraStateChange
     }
 }
@@ -252,8 +285,11 @@ private final class WeakScannerControllerBox: @unchecked Sendable {
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var unavailableMessage: String = "Camera unavailable on this device"
+    var expectedServerHost: String?
+    var hostMismatchWarning: ((String) -> String)?
     var onDetected: ((String) -> Void)?
     var onInvalidCode: (() -> Void)?
+    var onHostMismatch: ((String) -> Void)?
     var onCameraStateChange: ((_ running: Bool, _ unavailable: Bool) -> Void)?
 
     private let holder = CaptureSessionHolder()
@@ -368,8 +404,9 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         let candidates = metadataObjects
             .compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
         guard !candidates.isEmpty else { return }
-        Task { @MainActor [weak self] in
-            self?.handleDetectedCodes(candidates)
+        // Delegate queue is `.main`; run directly without spawning redundant MainActor Task hops.
+        MainActor.assumeIsolated {
+            self.handleDetectedCodes(candidates)
         }
     }
 
@@ -377,6 +414,15 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         guard !didEmit else { return }
         for str in candidates {
             if let parsed = QRScannerSheet.extractRoomCode(from: str) {
+                if let expectedHost = expectedServerHost,
+                   let scannedHost = QRScannerSheet.extractServerHost(from: str),
+                   scannedHost != expectedHost {
+                    if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
+                        lastInvalidAt = Date()
+                        onHostMismatch?(scannedHost)
+                    }
+                    return
+                }
                 didEmit = true
                 holder.stopImmediately()
                 onCameraStateChange?(false, false)

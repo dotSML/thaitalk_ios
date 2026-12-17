@@ -107,7 +107,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var pingLoopTask: Task<Void, Never>?
         var lastPingSentUptime: TimeInterval = 0
         var awaitingPongSinceUptime: TimeInterval? = nil
+        var lastFrameReceivedUptime: TimeInterval = 0
         var isExplicitlyClosed: Bool = false
+        var exhaustedAutoRetries: Bool = false
         var didEmitFatalError: Bool = false
         var activeGeneration: UInt64 = 0
         var lastOptions: LiveSessionStartOptions?
@@ -115,6 +117,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
         var inFlightAudioSends: Int = 0
+        var pendingAudioTexts: [String] = []
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
@@ -162,7 +165,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             config.waitsForConnectivity = false
             config.urlCache = nil
             config.httpCookieStorage = nil
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(
+                configuration: config,
+                delegate: AuthStrippingRedirectDelegate(),
+                delegateQueue: nil
+            )
             self.ownsSession = true
         }
     }
@@ -187,12 +194,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state -> (UInt64, URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = false
+            state.exhaustedAutoRetries = false
             state.didEmitFatalError = false
+            state.lastFrameReceivedUptime = 0
             state.lastOptions = options
             state.reconnectAttempt = 0
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
@@ -223,6 +233,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
@@ -253,6 +264,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let sleepTask = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
+            state.exhaustedAutoRetries = false
+            state.lastFrameReceivedUptime = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             state.activeGeneration &+= 1
             return (opts, state.activeGeneration, sleepTask)
         }
@@ -288,8 +302,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.pingLoopTask = nil
             state.reconnectSleepTask = nil
             state.awaitingPongSinceUptime = nil
+            state.lastFrameReceivedUptime = 0
             state.inFlightAudioSends = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             state.reconnectAttempt = 1
+            state.exhaustedAutoRetries = false
             state.activeGeneration &+= 1
             return (opts, state.activeGeneration, oldTask, oldRecv, oldPing, oldSleep, state.onReconnecting)
         }
@@ -317,28 +334,50 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             isAudio = false
         }
 
-        let target: (TaskBox, UInt64)? = lock.withLock { state in
+        let target: (TaskBox, UInt64, String)? = lock.withLock { state in
             guard !state.isExplicitlyClosed, let task = state.task else { return nil }
             if isAudio {
-                guard state.inFlightAudioSends < Self.maxInFlightAudioSends else {
+                if state.inFlightAudioSends >= Self.maxInFlightAudioSends {
+                    // Preserve FIFO ordering instead of silently dropping pre-ready/manual
+                    // speech bursts beyond the 8-frame in-flight window.
+                    if state.pendingAudioTexts.count < 512 {
+                        state.pendingAudioTexts.append(text)
+                    }
                     return nil
                 }
                 state.inFlightAudioSends += 1
             }
-            return (TaskBox(task), state.activeGeneration)
+            return (TaskBox(task), state.activeGeneration, text)
         }
-        guard let (box, gen) = target else { return }
+        guard let (box, gen, payload) = target else { return }
+        transmit(payload, box: box, generation: gen, isAudio: isAudio)
+    }
+
+    private func transmit(_ text: String, box: TaskBox, generation: UInt64, isAudio: Bool) {
         box.task.send(.string(text)) { [weak self] err in
             guard let self else { return }
-            if isAudio {
-                self.lock.withLock { state in
-                    if state.activeGeneration == gen {
-                        state.inFlightAudioSends = max(0, state.inFlightAudioSends - 1)
-                    }
-                }
-            }
             if let err {
-                self.handleSendError(err, task: box.task, generation: gen)
+                self.handleSendError(err, task: box.task, generation: generation)
+                return
+            }
+            guard isAudio else { return }
+            let next: (TaskBox, UInt64, String)? = self.lock.withLock { state in
+                if state.activeGeneration == generation {
+                    state.inFlightAudioSends = max(0, state.inFlightAudioSends - 1)
+                }
+                guard state.activeGeneration == generation,
+                      !state.isExplicitlyClosed,
+                      let task = state.task,
+                      state.inFlightAudioSends < Self.maxInFlightAudioSends,
+                      !state.pendingAudioTexts.isEmpty else {
+                    return nil
+                }
+                let nextText = state.pendingAudioTexts.removeFirst()
+                state.inFlightAudioSends += 1
+                return (TaskBox(task), generation, nextText)
+            }
+            if let next {
+                self.transmit(next.2, box: next.0, generation: next.1, isAudio: true)
             }
         }
     }
@@ -423,6 +462,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             return (true, prev)
         }
         displacedTask?.cancel(with: .goingAway, reason: nil)
@@ -500,6 +540,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 @unknown default:
                     continue
                 }
+                let receivedAt = ProcessInfo.processInfo.systemUptime
+                lock.withLock { state in
+                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return }
+                    state.lastFrameReceivedUptime = receivedAt
+                }
                 guard let frame = try? ServerLiveFrame.decode(from: data) else { continue }
 
                 if case .pong = frame {
@@ -522,18 +567,26 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     continue
                 }
 
-                let callback: (@Sendable (ServerLiveFrame) -> Void)? = lock.withLock { state in
-                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
+                let (callback, shouldTearDown) = lock.withLock {
+                    state -> ((@Sendable (ServerLiveFrame) -> Void)?, Bool) in
+                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return (nil, true) }
                     if case .ready = frame {
                         state.reconnectAttempt = 0
                     }
                     if case .error(_, let fatal) = frame, fatal {
                         state.isExplicitlyClosed = true
                         state.didEmitFatalError = true
+                        state.pingLoopTask?.cancel()
+                        state.pingLoopTask = nil
+                        return (state.onFrame, true)
                     }
-                    return state.onFrame
+                    return (state.onFrame, false)
                 }
                 callback?(frame)
+                if shouldTearDown {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    return
+                }
             } catch {
                 await handleSocketFailure(task: task, error: error, generation: generation)
                 return
@@ -578,6 +631,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                       let waitingSince = state.awaitingPongSinceUptime else {
                     return false
                 }
+                // Any inbound frame (including queued TTS audio) proves the link is alive even if
+                // the application-layer pong is stuck behind downstream playback backpressure.
+                guard state.lastFrameReceivedUptime < sentAt else { return false }
                 return waitingSince == sentAt
             }
             if timedOut {
@@ -588,15 +644,23 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
     }
 
-    private static func isNonRetryableFailure(task: URLSessionWebSocketTask) -> String? {
+    private static func isNonRetryableFailure(task: URLSessionWebSocketTask, error: Error) -> String? {
+        if let urlError = error as? URLError, urlError.code == .dataLengthExceedsMaximum {
+            return "Live message exceeded maximum size."
+        }
         if let http = task.response as? HTTPURLResponse {
-            switch http.statusCode {
+            let status = http.statusCode
+            switch status {
             case 401:
                 return "Server access token rejected (401). Update your API token in Settings."
             case 403:
                 return "Live translation access forbidden (403)."
             case 404:
                 return "Live translation endpoint not found (404). Check Server URL."
+            case 400, 405, 426:
+                return "Live WebSocket upgrade rejected (HTTP \(status))."
+            case 200...399 where status != 101:
+                return "Live WebSocket upgrade rejected (HTTP \(status))."
             default:
                 break
             }
@@ -612,7 +676,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error, generation: UInt64) async {
-        let nonRetryableMessage = Self.isNonRetryableFailure(task: task)
+        let nonRetryableMessage = Self.isNonRetryableFailure(task: task, error: error)
 
         struct FailureDecision {
             let shouldReconnect: Bool
@@ -640,6 +704,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.pingLoopTask = nil
             state.awaitingPongSinceUptime = nil
             state.inFlightAudioSends = 0
+            state.pendingAudioTexts.removeAll(keepingCapacity: false)
             let prevTask = state.task
             state.task = nil
 
@@ -672,6 +737,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             guard let fallbackOpts = state.lastOptions,
                   fallbackOpts.turnMode == "auto",
                   state.reconnectAttempt < Self.maxReconnectAttempts else {
+                state.exhaustedAutoRetries = true
                 return FailureDecision(
                     shouldReconnect: false,
                     attempt: state.reconnectAttempt,

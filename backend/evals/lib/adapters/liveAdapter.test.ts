@@ -389,6 +389,7 @@ test('startLiveEvalServer binds an ephemeral local WebSocket endpoint and closes
     sonioxApiKey: 'unused',
     geminiApiKey: 'unused',
     anthropicApiKey: 'unused',
+    openrouterApiKey: 'unused',
   });
   try {
     assert.match(runtime.baseWsUrl, /^ws:\/\/127\.0\.0\.1:\d+$/);

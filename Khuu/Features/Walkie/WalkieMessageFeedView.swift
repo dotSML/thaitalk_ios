@@ -61,11 +61,13 @@ public struct WalkieMessageFeedView: View {
                             )
                     }
 
-                    if walkieVM.partnerMember != nil,
-                       walkieVM.partnerPresence() == .speaking || walkieVM.partnerPresence() == .translating,
-                       let partner = walkieVM.partnerMember {
-                        partnerActivityPill(partner)
-                            .id("partner-activity")
+                    TimelineView(.periodic(from: .now, by: 5)) { ctx in
+                        if let partner = walkieVM.partnerMember,
+                           walkieVM.partnerPresence(at: ctx.date) == .speaking ||
+                           walkieVM.partnerPresence(at: ctx.date) == .translating {
+                            partnerActivityPill(partner)
+                                .id("partner-activity")
+                        }
                     }
                 }
                 .frame(maxWidth: 720)
@@ -164,6 +166,7 @@ public struct WalkieMessageFeedView: View {
         let primaryColor: Color = isMine ? .white : KhuuTheme.primaryText(colorScheme)
         let secondaryColor: Color = isMine ? .white.opacity(0.82) : KhuuTheme.secondaryText(colorScheme)
         let isPlaying = walkieVM.replayingMessageId == msg.id
+        let isSlowPlaying = isPlaying && walkieVM.replayingSlow
 
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 22,
@@ -211,9 +214,16 @@ public struct WalkieMessageFeedView: View {
                     Spacer()
 
                     Button {
-                        Task { await walkieVM.replayMessage(msg, slow: false) }
+                        if isPlaying && !isSlowPlaying {
+                            walkieVM.stopReplay()
+                        } else {
+                            Task { await walkieVM.replayMessage(msg, slow: false) }
+                        }
                     } label: {
-                        Label(copy.listenBtn, systemImage: isPlaying ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
+                        Label(
+                            copy.listenBtn,
+                            systemImage: isPlaying && !isSlowPlaying ? "stop.fill" : "speaker.wave.2.fill"
+                        )
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(isMine ? .white : KhuuTheme.primaryText(colorScheme))
                             .padding(.horizontal, 10)
@@ -227,15 +237,19 @@ public struct WalkieMessageFeedView: View {
                     .accessibilityLabel(copy.listenBtn)
 
                     Button {
-                        Task { await walkieVM.replayMessage(msg, slow: true) }
+                        if isSlowPlaying {
+                            walkieVM.stopReplay()
+                        } else {
+                            Task { await walkieVM.replayMessage(msg, slow: true) }
+                        }
                     } label: {
-                        Image(systemName: "tortoise.fill")
+                        Image(systemName: isSlowPlaying ? "stop.fill" : "tortoise.fill")
                             .font(.caption2)
-                            .foregroundStyle(isMine ? .white.opacity(0.9) : KhuuTheme.secondaryText(colorScheme))
+                            .foregroundStyle(isSlowPlaying ? Tw.violet500 : (isMine ? .white.opacity(0.9) : KhuuTheme.secondaryText(colorScheme)))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(
-                                isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
+                                (isSlowPlaying ? Tw.violet500.opacity(0.18) : (isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme))),
                                 in: Capsule()
                             )
                     }

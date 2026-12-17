@@ -122,17 +122,19 @@ public struct AmbientSoundTracker: Sendable {
 /// Weak observer proxy preventing `SNAudioStreamAnalyzer` from creating a retain cycle with `AmbientSoundAnalyzer`.
 private final class WeakSoundAnalysisObserver: NSObject, SNResultsObserving, @unchecked Sendable {
     weak var owner: AmbientSoundAnalyzer?
+    let generation: UInt64
 
-    init(owner: AmbientSoundAnalyzer) {
+    init(owner: AmbientSoundAnalyzer, generation: UInt64) {
         self.owner = owner
+        self.generation = generation
     }
 
     func request(_ request: SNRequest, didProduce result: SNResult) {
-        owner?.handleClassificationResult(result)
+        owner?.handleClassificationResult(result, generation: generation)
     }
 
     func request(_ request: SNRequest, didFailWithError error: Error) {
-        owner?.handleClassificationFailure(error)
+        owner?.handleClassificationFailure(error, generation: generation)
     }
 }
 
@@ -150,6 +152,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
 
     private struct State {
         var enabled: Bool = true
+        var generation: UInt64 = 0
         var tracker = AmbientSoundTracker()
         var latest: AmbientSoundSnapshot = .neutral
         var latestNoiseFloor: Double = 0.005
@@ -186,6 +189,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.enabled = enabled
             if !enabled {
+                state.generation &+= 1
                 let wasNoisy = state.latest.isAmbientNoisy
                 state.tracker.reset()
                 state.latest = .neutral
@@ -220,6 +224,10 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
 
     public func configure(format: AVAudioFormat) {
         let box = SendableAudioFormatBox(format: format)
+        let generation = lock.withLockUnchecked { state -> UInt64 in
+            state.generation &+= 1
+            return state.generation
+        }
         queue.async { [weak self] in
             guard let self else { return }
             self.streamAnalyzer?.removeAllRequests()
@@ -228,7 +236,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             self.configuredFormat = box.format
             self.analysisFramePosition = 0
             let analyzer = SNAudioStreamAnalyzer(format: box.format)
-            let proxy = WeakSoundAnalysisObserver(owner: self)
+            let proxy = WeakSoundAnalysisObserver(owner: self, generation: generation)
             do {
                 let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
                 request.windowDuration = CMTime(seconds: 0.75, preferredTimescale: 1_000)
@@ -245,6 +253,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
 
     public func reset() {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
+            state.generation &+= 1
             let wasNoisy = state.latest.isAmbientNoisy
             state.tracker.reset()
             state.latest = .neutral
@@ -299,7 +308,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
 
     // MARK: - Internal Classification Callbacks
 
-    fileprivate func handleClassificationResult(_ result: SNResult) {
+    fileprivate func handleClassificationResult(_ result: SNResult, generation: UInt64) {
         guard let classificationResult = result as? SNClassificationResult else { return }
 
         var maxSpeech: Double = 0
@@ -316,8 +325,8 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let finalSpeech = maxSpeech
         let finalNoise = maxNoise
         let nowMs = Self.monotonicNowMs()
-        let (changed, isNoisy, callback) = lock.withLockUnchecked { state -> (Bool, Bool, (@Sendable (Bool) -> Void)?) in
-            guard state.enabled else { return (false, false, nil) }
+        let (isCurrent, changed, isNoisy, callback) = lock.withLockUnchecked { state -> (Bool, Bool, Bool, (@Sendable (Bool) -> Void)?) in
+            guard state.enabled, state.generation == generation else { return (false, false, false, nil) }
             let prev = state.latest.isAmbientNoisy
             let snap = state.tracker.ingest(
                 speechConfidence: finalSpeech,
@@ -327,16 +336,18 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             )
             state.latest = snap
             state.lastResultAtMs = nowMs
-            return (prev != snap.isAmbientNoisy, snap.isAmbientNoisy, state.onAmbientNoisyChanged)
+            return (true, prev != snap.isAmbientNoisy, snap.isAmbientNoisy, state.onAmbientNoisyChanged)
         }
+        guard isCurrent else { return }
 
         if changed {
             callback?(isNoisy)
         }
     }
 
-    fileprivate func handleClassificationFailure(_ error: Error) {
+    fileprivate func handleClassificationFailure(_ error: Error, generation: UInt64) {
         // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator.
         _ = error
+        _ = generation
     }
 }

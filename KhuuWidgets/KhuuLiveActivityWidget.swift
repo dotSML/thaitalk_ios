@@ -82,6 +82,7 @@ struct KhuuLiveActivityWidget: Widget {
                                 }
                                 Spacer(minLength: 0)
                             }
+                            .fixedSize(horizontal: false, vertical: true)
                         }
 
                         KhuuLockScreenActionBar(state: context.state, compact: true, isStale: context.isStale)
@@ -424,6 +425,7 @@ private struct LockScreenLiveActivityView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             if !isLuminanceReduced {
@@ -593,7 +595,7 @@ private enum KhuuWidgetType {
         default:
             name = "NotoSansThai-Regular"
         }
-        return .custom(name, size: size, relativeTo: .body)
+        return .custom(name, fixedSize: size)
     }
 }
 

@@ -35,6 +35,7 @@ function formatShortModel(raw: string | null | undefined): string {
     .replace('gemini-4-neon', 'g4-N')
     .replace('gemini-4-live', 'g4-live')
     .replace('claude-haiku-5-5', 'haiku5.5')
+    .replace('gpt-6-luna-fast', 'luna-fast')
     .replace('soniox-direct-text', 'direct-txt');
 }
 

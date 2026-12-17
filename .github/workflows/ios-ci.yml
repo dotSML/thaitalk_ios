@@ -10,6 +10,8 @@ on:
       - "KhuuWidgets/**"
       - "project.yml"
       - "contracts/**"
+      - ".github/workflows/ios-ci.yml"
+      - "scripts/ci/**"
   pull_request:
     paths:
       - "Khuu/**"
@@ -17,6 +19,8 @@ on:
       - "KhuuWidgets/**"
       - "project.yml"
       - "contracts/**"
+      - ".github/workflows/ios-ci.yml"
+      - "scripts/ci/**"
   workflow_dispatch:
     inputs:
       publish_release:

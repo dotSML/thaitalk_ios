@@ -168,7 +168,13 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
   let seenInit: RequestInit | undefined;
 
   const unifiedPayload = {
-    providers: { soniox: true, gemini: true, anthropic: false, apple: true },
+    providers: {
+      soniox: true,
+      gemini: true,
+      anthropic: false,
+      openrouter: true,
+      apple: true,
+    },
     defaultModel: 'soniox_gemini_polish',
     models: [
       {
@@ -211,6 +217,14 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         supportsGathering: true,
         supportsTtsSelection: true,
       },
+      {
+        id: 'gpt-6-luna-fast',
+        provider: 'openrouter',
+        pipeline: 'llm-tts',
+        available: true,
+        supportsGathering: true,
+        supportsTtsSelection: true,
+      },
     ],
     defaultTts: 'soniox-tts-rt-v2',
     ttsBackends: [
@@ -222,6 +236,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
       { id: 'gemini-4-hydrogen', provider: 'gemini', available: true },
       { id: 'gemini-4-neon', provider: 'gemini', available: true },
       { id: 'claude-haiku-5-5', provider: 'anthropic', available: false },
+      { id: 'gpt-6-luna-fast', provider: 'openrouter', available: true },
     ],
     devConfigEnabled: true,
   };
@@ -249,7 +264,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
     }
   );
 
-  // Legacy older-server payload synthesizes all 5 models and 2 TTS backends from providers
+  // Legacy older-server payload synthesizes all models and 2 TTS backends from providers
   const legacyPayload = {
     providers: { soniox: true, gemini: false, anthropic: true },
     defaultProModel: 'gemini-4-hydrogen',
@@ -262,7 +277,13 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
 
   const parsedLegacy = parseLiveCapabilities(legacyPayload);
   assert.deepEqual(parsedLegacy, {
-    providers: { soniox: true, gemini: false, anthropic: true, apple: false },
+    providers: {
+      soniox: true,
+      gemini: false,
+      anthropic: true,
+      openrouter: false,
+      apple: false,
+    },
     defaultModel: 'gemini-4-hydrogen',
     models: [
       {
@@ -337,6 +358,14 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         supportsGathering: true,
         supportsTtsSelection: true,
       },
+      {
+        id: 'gpt-6-luna-fast',
+        provider: 'openrouter',
+        pipeline: 'llm-tts',
+        available: false,
+        supportsGathering: true,
+        supportsTtsSelection: true,
+      },
     ],
     defaultTts: 'soniox-tts-rt-v2',
     ttsBackends: [
@@ -374,6 +403,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
   assert.equal(parsedMinimal?.defaultProModel, undefined);
   assert.equal(parsedMinimal?.proModels, undefined);
   assert.equal(parsedMinimal?.devConfigEnabled, true);
+  assert.equal(parsedMinimal?.providers.openrouter, false);
 
   const parsedDevDisabled = parseLiveCapabilities({
     ...minimalUnified,
@@ -427,6 +457,18 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
       providers: { soniox: true, gemini: 'yes', anthropic: false },
       defaultProModel: 'gemini-4-hydrogen',
       proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: true }],
+    },
+    {
+      providers: { soniox: true, gemini: true, anthropic: false, openrouter: 'yes' },
+      defaultProModel: 'gemini-4-hydrogen',
+      proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: true }],
+    },
+    {
+      providers: { soniox: true, gemini: true, anthropic: false },
+      defaultProModel: 'gemini-4-hydrogen',
+      proModels: [
+        { id: 'gpt-6-luna-fast', provider: 'openrouter', available: 'true' },
+      ],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
