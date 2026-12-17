@@ -73,7 +73,7 @@ private final class ManualHandshakeBuffer: @unchecked Sendable {
         deliverControl: () -> Void,
         sendAudio: ([String]) -> Void
     ) {
-        lock.withLock { state in
+        lock.withLockUnchecked { state in
             guard !state.isReady else { return }
             deliverControl()
             let chunks = Self.coalesceFrames(state.bufferedFrames)

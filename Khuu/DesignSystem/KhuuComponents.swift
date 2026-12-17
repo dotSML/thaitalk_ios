@@ -230,8 +230,8 @@ public struct PulsingDot: View {
     public var body: some View {
         Group {
             if active && !reduceMotion {
-                PhaseAnimator([false, true]) { content, phase in
-                    content
+                PhaseAnimator([false, true]) { phase in
+                    dot
                         .scaleEffect(phase ? 1.25 : 1.0)
                         .opacity(phase ? 0.55 : 1.0)
                 } animation: { _ in
