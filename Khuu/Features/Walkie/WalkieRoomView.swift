@@ -46,7 +46,7 @@ public struct WalkieRoomView: View {
                     tone: .warning,
                     icon: "wifi.exclamationmark",
                     message: walkieVM.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle,
-                    actions: [.init("reconnect-walkie", copy.reconnectBtn) { walkieVM.reconnectNowIfNeeded() }]
+                    actions: [.init(id: "reconnect-walkie", copy.reconnectBtn) { walkieVM.reconnectNowIfNeeded() }]
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
