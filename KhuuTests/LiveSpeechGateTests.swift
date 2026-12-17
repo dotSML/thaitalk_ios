@@ -309,7 +309,7 @@ final class LiveSpeechGateTests: XCTestCase {
     }
 
     func testPlaybackProcessorSpeechQuietBleedNeverOpensOrOscillatesGate() {
-        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(minOnsetMs: 20, playbackHangoverMs: 700))
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(playbackHangoverMs: 700, minOnsetMs: 20))
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let speech = makeToneBase64(amplitude: 0.25)
         let quietBleed = makeToneBase64(amplitude: 0.01, phaseOffset: 0.7)
