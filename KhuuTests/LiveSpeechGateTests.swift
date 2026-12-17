@@ -31,22 +31,20 @@ final class LiveSpeechGateTests: XCTestCase {
             XCTAssertEqual(res.framesToSend, [silence])
         }
 
-        // 300ms sustained speech onset is required: first 14 frames (280ms) stay closed.
-        for idx in 0..<14 {
-            let onset = gate.evaluateFrame(
-                SpeechGateFrameInput(
-                    pcmBase64: frame,
-                    silenceBase64: silence,
-                    samplesLength: 320,
-                    frameRms: 0.08,
-                    noiseFloor: 0.002,
-                    nowMs: 100 + Double(idx * 20)
-                )
+        // 40ms sustained speech onset is required: first loud frame (20ms) stays closed.
+        let onset1 = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.002,
+                nowMs: 100
             )
-            XCTAssertFalse(onset.gateOpen, "Gate opened early at frame \(idx)")
-        }
+        )
+        XCTAssertFalse(onset1.gateOpen, "Gate opened early on first 20ms frame")
 
-        // 15th loud frame (300ms) opens gate and flushes coalesced pre-roll (250ms window).
+        // 2nd loud frame (40ms) opens gate and flushes coalesced pre-roll (400ms window).
         let onset2 = gate.evaluateFrame(
             SpeechGateFrameInput(
                 pcmBase64: frame,
@@ -54,22 +52,59 @@ final class LiveSpeechGateTests: XCTestCase {
                 samplesLength: 320,
                 frameRms: 0.08,
                 noiseFloor: 0.002,
-                nowMs: 380,
+                nowMs: 120,
                 coalescePreRoll: true
             )
         )
         XCTAssertTrue(onset2.gateOpen)
         XCTAssertTrue(onset2.hasSpeechInTurn)
-        XCTAssertEqual(onset2.framesToSend.count, 2)
+        XCTAssertEqual(onset2.framesToSend.count, 1)
         let flushedBytes = onset2.framesToSend.reduce(0) { total, chunk in
             total + (Data(base64Encoded: chunk)?.count ?? 0)
         }
-        XCTAssertGreaterThan(flushedBytes, 640)
+        XCTAssertEqual(flushedBytes, 6 * 640)
         XCTAssertTrue(onset2.framesToSend.allSatisfy { chunk in
             (Data(base64Encoded: chunk)?.count ?? Int.max) <= LiveSpeechGate.coalesceSingleMaxBytes
         })
-        XCTAssertEqual(LiveSpeechGate.preRollMs, 250)
-        XCTAssertEqual(LiveSpeechGate.softOnsetMs, 300)
+        XCTAssertEqual(LiveSpeechGate.preRollMs, 400)
+        XCTAssertEqual(LiveSpeechGate.softOnsetMs, 40)
+    }
+
+    func testShortThaiUtteranceAndProcessorSpeechOpenPromptly() {
+        let gate = LiveSpeechGate()
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = makeToneBase64(amplitude: 0.12)
+
+        // Neural VAD speech hint opens immediately on idle when not rejected noise
+        let vadOpen = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.001,
+                noiseFloor: 0.002,
+                isProcessorSpeech: true,
+                isRejectedNoise: false,
+                nowMs: 0
+            )
+        )
+        XCTAssertTrue(vadOpen.gateOpen)
+
+        // Rejected noise suppresses even when isProcessorSpeech is true
+        gate.reset()
+        let rejected = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.1,
+                noiseFloor: 0.002,
+                isProcessorSpeech: true,
+                isRejectedNoise: true,
+                nowMs: 20
+            )
+        )
+        XCTAssertFalse(rejected.gateOpen)
     }
 
     func testHangoverClosesWithCosineFadeOutAndDoesNotDuplicateOnQuickResume() {

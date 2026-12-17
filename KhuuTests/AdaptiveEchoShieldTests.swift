@@ -66,7 +66,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         for step in 0..<2 {
             let settling = shield.evaluate(
                 EchoShieldInput(
-                    nowMs: endedAt + 620 + Double(step * 20),
+                    nowMs: endedAt + 380 + Double(step * 20),
                     turnMode: "auto",
                     voiceOutputMuted: false,
                     modelResponding: false,
@@ -85,7 +85,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
         let reopened = shield.evaluate(
             EchoShieldInput(
-                nowMs: endedAt + 660,
+                nowMs: endedAt + 420,
                 turnMode: "auto",
                 voiceOutputMuted: false,
                 modelResponding: false,
@@ -104,13 +104,13 @@ final class AdaptiveEchoShieldTests: XCTestCase {
         XCTAssertEqual(reopened.reason, .open)
     }
 
-    func testDefaultPostPlaybackEchoGateIs600msAndDisarmIsSafe() {
-        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 600)
-        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 600)
+    func testDefaultPostPlaybackEchoGateIs360msAndDisarmIsSafe() {
+        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 360)
+        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 360)
         let shield = AdaptiveEchoShield()
-        let earlyAfter600 = shield.evaluate(
+        let earlyAfter360 = shield.evaluate(
             EchoShieldInput(
-                nowMs: 1600,
+                nowMs: 1360,
                 turnMode: "auto",
                 voiceOutputMuted: false,
                 modelResponding: false,
@@ -124,12 +124,12 @@ final class AdaptiveEchoShieldTests: XCTestCase {
                 frameDurationMs: 20
             )
         )
-        XCTAssertTrue(earlyAfter600.shielded)
-        XCTAssertEqual(earlyAfter600.reason, .decayTail)
+        XCTAssertTrue(earlyAfter360.shielded)
+        XCTAssertEqual(earlyAfter360.reason, .decayTail)
         shield.disarmPostPlaybackGate()
         let afterDisarm = shield.evaluate(
             EchoShieldInput(
-                nowMs: 1620,
+                nowMs: 1380,
                 turnMode: "auto",
                 voiceOutputMuted: false,
                 modelResponding: false,
@@ -310,6 +310,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
 
     func testFullDuplexSessionPolicy() {
         XCTAssertTrue(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-hydrogen"))
+        XCTAssertTrue(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox_sts_v6"))
         XCTAssertFalse(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "gemini-4-live"))
         XCTAssertFalse(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-direct", runtimeEchoLeak: true))
         XCTAssertFalse(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-direct", duplexMode: "half-duplex"))

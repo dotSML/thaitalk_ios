@@ -15,8 +15,8 @@ data:
   DISABLE_CLIENT_DEV_CONFIG: "0"
   APP_URL: "https://khuu.sml.ee"
   SONIOX_WS_URL: "wss://stt-rt.soniox.com/transcribe-websocket"
-  KHUU_TRANSLATION_MODEL: "gemini-3.1-flash-lite"
-  KHUU_TRANSCRIBE_FALLBACK_MODEL: "gemini-3.1-flash-lite"
+  KHUU_TRANSLATION_MODEL: "gemini-3.5-flash-lite"
+  KHUU_TRANSCRIBE_FALLBACK_MODEL: "gemini-3.5-flash-lite"
 ---
 apiVersion: apps/v1
 kind: Deployment

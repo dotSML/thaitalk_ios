@@ -168,7 +168,7 @@ public struct LiveDiagnosticsHudView: View {
                     Text(String(format: "FLICK %.1f%%", diagnostics.captionFlickerRate * 100))
                     Text("WSRECON \(diagnostics.wsReconnectCount)")
                     if diagnostics.isStreamStalled {
-                        Text("STALLED 3s+").foregroundStyle(Tw.rose300)
+                        Text("STALLED").foregroundStyle(Tw.rose300)
                     }
                 }
 

@@ -141,7 +141,7 @@ public struct DevSettingsSheet: View {
                         stepperRow("Pre-Roll", unit: "ms", value: $draftClient.speechGatePreRollMs,
                                    defaultVal: defaultClient.speechGatePreRollMs, range: 0...800, step: 50)
                         stepperRow("Min Speech Onset", unit: "ms", value: $draftClient.speechGateMinOnsetMs,
-                                   defaultVal: defaultClient.speechGateMinOnsetMs, range: 100...600, step: 50)
+                                   defaultVal: defaultClient.speechGateMinOnsetMs, range: 20...600, step: 20)
                         stepperRow("Hangover", unit: "ms", value: $draftClient.speechGateHangoverMs,
                                    defaultVal: defaultClient.speechGateHangoverMs, range: 400...3000, step: 100)
                         stepperRow("Playback Hangover", unit: "ms", value: $draftClient.speechGatePlaybackHangoverMs,
@@ -188,7 +188,7 @@ public struct DevSettingsSheet: View {
                             step: 40
                         )
                         stepperRow("Post-Playback Echo Gate", unit: "ms", value: $draftClient.echoPostPlaybackGateMs,
-                                   defaultVal: defaultClient.echoPostPlaybackGateMs, range: 500...800, step: 25)
+                                   defaultVal: defaultClient.echoPostPlaybackGateMs, range: 0...800, step: 25)
                         stepperRow("First-Burst Cushion", unit: "ms", value: $draftClient.playbackFirstBurstCushionMs,
                                    defaultVal: defaultClient.playbackFirstBurstCushionMs, range: 40...260, step: 10)
                     }
@@ -318,9 +318,9 @@ public struct DevSettingsSheet: View {
     private func commitDraftAndPersist() {
         var cleanClient = draftClient
         cleanClient.outputBusGain = max(0.5, min(1.5, cleanClient.outputBusGain))
-        cleanClient.echoPostPlaybackGateMs = max(500, min(800, cleanClient.echoPostPlaybackGateMs))
+        cleanClient.echoPostPlaybackGateMs = max(0, min(800, cleanClient.echoPostPlaybackGateMs))
         cleanClient.speechGatePreRollMs = max(0, min(800, cleanClient.speechGatePreRollMs))
-        cleanClient.speechGateMinOnsetMs = max(100, min(600, cleanClient.speechGateMinOnsetMs))
+        cleanClient.speechGateMinOnsetMs = max(20, min(600, cleanClient.speechGateMinOnsetMs))
         cleanClient.uncertainConfidenceThreshold = max(0.5, min(0.95, cleanClient.uncertainConfidenceThreshold))
         if cleanClient.echoDecayMaxMs < cleanClient.echoDecayMinMs {
             cleanClient.echoDecayMaxMs = cleanClient.echoDecayMinMs

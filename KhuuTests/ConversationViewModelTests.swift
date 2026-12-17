@@ -578,4 +578,96 @@ final class ConversationViewModelTests: XCTestCase {
             .female
         )
     }
+
+    func testIdleListeningDoesNotTriggerStreamStallWhileActiveTranslatingStallClearsOnFrame() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        // Even 20 seconds into quiet idle listening, the stream must NEVER be marked stalled.
+        vm.evaluateStreamWatchdog(nowMs: nowMs + 20_000)
+        XCTAssertFalse(vm.isStreamStalled)
+        XCTAssertFalse(vm.diagnostics.isStreamStalled)
+
+        // When a turn begins translating, stall clock starts at that moment (not from 20s ago).
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .translating)
+
+        let turnStartMs = Date().timeIntervalSince1970 * 1000
+        vm.evaluateStreamWatchdog(nowMs: turnStartMs)
+        vm.evaluateStreamWatchdog(nowMs: turnStartMs + 3_500)
+        XCTAssertFalse(vm.isStreamStalled)
+
+        // Genuine mid-turn stall beyond threshold flips isStreamStalled = true.
+        vm.evaluateStreamWatchdog(nowMs: turnStartMs + ConversationViewModel.streamStallThresholdMs + 500)
+        XCTAssertTrue(vm.isStreamStalled)
+        XCTAssertTrue(vm.diagnostics.isStreamStalled)
+
+        // Receiving a server frame (including pong or turnProgress) clears the stall flag immediately.
+        env.ws.onFrame?(.pong)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(vm.isStreamStalled)
+        XCTAssertFalse(vm.diagnostics.isStreamStalled)
+    }
+
+    func testApplyCapabilitiesFallsBackWhenSelectedModelMissingFromOlderServer() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.liveTts = .sonioxTtsRtV2
+
+        let olderServerCaps = LiveCapabilities(
+            providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false),
+            defaultModel: .sonioxDirect,
+            models: [
+                LiveCapabilitiesModel(
+                    id: .sonioxDirect,
+                    provider: .soniox,
+                    pipeline: .sonioxDirect,
+                    available: true,
+                    supportsGathering: false,
+                    supportsTtsSelection: true
+                ),
+                LiveCapabilitiesModel(
+                    id: .gemini4Hydrogen,
+                    provider: .gemini,
+                    pipeline: .llmTts,
+                    available: true,
+                    supportsGathering: true,
+                    supportsTtsSelection: true
+                ),
+            ],
+            defaultTts: .sonioxTtsRtV2,
+            ttsBackends: [
+                LiveCapabilitiesTtsBackend(id: .sonioxTtsRtV2, provider: "soniox", available: true),
+            ]
+        )
+
+        vm.applyCapabilities(olderServerCaps)
+        XCTAssertEqual(vm.settings.liveModel, .sonioxDirect)
+        XCTAssertEqual(vm.settings.liveTts, .sonioxTtsRtV2)
+    }
 }

@@ -74,11 +74,11 @@ public struct EchoShieldDecision: Sendable, Equatable {
 
 /// Adaptive post-playback acoustic echo shield matching `src/utils/echoShieldLogic.ts`.
 public final class AdaptiveEchoShield: Sendable {
-    public static let decayMinDefaultMs: Double = 600
+    public static let decayMinDefaultMs: Double = 360
     public static let decayMaxDefaultMs: Double = 920
     public static let decayQuietMs: Double = 60
-    /// Post-drain residual VPIO echo gate window (configurable 500–800ms in DevSettings).
-    public static let postPlaybackGateDefaultMs: Double = 600
+    /// Post-drain residual echo gate window for half-duplex / external-replay playback.
+    public static let postPlaybackGateDefaultMs: Double = 360
 
     private struct State: Sendable {
         var quietMsAfterPlayback: Double = 0
@@ -107,7 +107,7 @@ public final class AdaptiveEchoShield: Sendable {
         if duplexMode == "half-duplex" { return false }
         if duplexMode == "full-duplex" { return turnMode == "auto" }
         if !aecActive || runtimeEchoLeak { return false }
-        return turnMode == "auto" && sessionModel.hasPrefix("soniox-")
+        return turnMode == "auto" && (sessionModel.hasPrefix("soniox-") || sessionModel.hasPrefix("soniox_"))
     }
 
     public func updateConfig(_ config: AdaptiveEchoShieldConfig?) {

@@ -98,7 +98,7 @@ public struct AudioCaptureConfig: Sendable {
     public var playbackFirstBurstCushionMs: Double = 110.0
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
-    public var echoPostPlaybackGateMs: Double = 600
+    public var echoPostPlaybackGateMs: Double = AdaptiveEchoShield.postPlaybackGateDefaultMs
     public var narrowbandMode: Bool = false
     public var hardwareTailMs: Int = 120
     public var dualRouteSplitActive: Bool = false
@@ -1286,10 +1286,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
 
             let nowMs = Self.monotonicNowMs()
-            let postPlaybackHoldRemainingMs = max(
-                0,
-                (postPlaybackGateUntilCFAbsoluteTime - CFAbsoluteTimeGetCurrent()) * 1000.0
-            )
+            let postPlaybackHoldRemainingMs = !config.fullDuplex
+                ? max(0, (postPlaybackGateUntilCFAbsoluteTime - CFAbsoluteTimeGetCurrent()) * 1000.0)
+                : 0
             let effectiveForcedHoldUntilMs = max(
                 forcedHoldUntilMs,
                 postPlaybackHoldRemainingMs > 0 ? nowMs + postPlaybackHoldRemainingMs : 0
@@ -1735,9 +1734,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     lane.oddByteRemainder = nil
                     if kind != .earbud {
                         state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                        let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
-                        state.postPlaybackGateUntilCFAbsoluteTime =
-                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                        // In full-duplex mode, hardware VPIO AEC + server echo guard handle
+                        // speaker bleed without deafening the partner for 600ms after every reply.
+                        // Also never arm the post-playback gate on a mid-stream underrun while the
+                        // model is still actively streaming chunks.
+                        if !state.config.fullDuplex && !state.modelResponding {
+                            let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                            if gateMs > 0 {
+                                state.postPlaybackGateUntilCFAbsoluteTime =
+                                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                            }
+                        }
                     }
                 }
                 self.setLaneState(lane, in: &state, for: kind)
@@ -1792,9 +1799,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.modelResponding = false
             if speakerWasActive {
                 state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
-                state.postPlaybackGateUntilCFAbsoluteTime =
-                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                if !state.config.fullDuplex {
+                    let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                    if gateMs > 0 {
+                        state.postPlaybackGateUntilCFAbsoluteTime =
+                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                    }
+                }
             }
             return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
         }
@@ -2000,9 +2011,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     guard state.replayGeneration == expectedGen else { return nil }
                     state.isExternalPlaying = false
                     state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                    let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
-                    state.postPlaybackGateUntilCFAbsoluteTime =
-                        CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                    if !state.config.fullDuplex {
+                        let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                        if gateMs > 0 {
+                            state.postPlaybackGateUntilCFAbsoluteTime =
+                                CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                        }
+                    }
                     let cb = state.pendingReplayCompletion
                     state.pendingReplayCompletion = nil
                     return cb
@@ -2029,9 +2044,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if state.isExternalPlaying {
                 state.isExternalPlaying = false
                 state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                let gateMs = max(500, min(800, state.config.echoPostPlaybackGateMs))
-                state.postPlaybackGateUntilCFAbsoluteTime =
-                    CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                if !state.config.fullDuplex {
+                    let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                    if gateMs > 0 {
+                        state.postPlaybackGateUntilCFAbsoluteTime =
+                            CFAbsoluteTimeGetCurrent() + (gateMs / 1000.0)
+                    }
+                }
             }
             let cb = state.pendingReplayCompletion
             state.pendingReplayCompletion = nil

@@ -177,17 +177,17 @@ final class NativeAudioUpgradeTests: XCTestCase {
 
     func testNewClientAudioAndCaptionDefaultsMatchZeroDriftContract() throws {
         let cfg = ClientDevConfig()
-        XCTAssertEqual(cfg.speechGatePreRollMs, 250)
-        XCTAssertEqual(cfg.speechGateMinOnsetMs, 300)
-        XCTAssertEqual(cfg.echoDecayMinMs, 600)
-        XCTAssertEqual(cfg.echoPostPlaybackGateMs, 600)
+        XCTAssertEqual(cfg.speechGatePreRollMs, 400)
+        XCTAssertEqual(cfg.speechGateMinOnsetMs, 40)
+        XCTAssertEqual(cfg.echoDecayMinMs, 360)
+        XCTAssertEqual(cfg.echoPostPlaybackGateMs, 360)
         XCTAssertEqual(cfg.uncertainConfidenceThreshold, 0.75)
 
         let capture = AudioCaptureConfig()
-        XCTAssertEqual(capture.echoPostPlaybackGateMs, 600)
+        XCTAssertEqual(capture.echoPostPlaybackGateMs, 360)
         let score = AdaptiveEchoShield()
-        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 600)
-        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 600)
+        XCTAssertEqual(AdaptiveEchoShield.decayMinDefaultMs, 360)
+        XCTAssertEqual(AdaptiveEchoShield.postPlaybackGateDefaultMs, 360)
         XCTAssertFalse(score.evaluate(EchoShieldInput(
             nowMs: 1000,
             turnMode: "manual",

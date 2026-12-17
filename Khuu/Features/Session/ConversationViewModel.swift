@@ -122,6 +122,8 @@ public final class ConversationViewModel {
     private var volatileDebounceTask: Task<Void, Never>?
     private var playbackProgressTask: Task<Void, Never>?
     private var lastServerFrameAtMs: Double = 0
+    private var awaitingServerSinceMs: Double? = nil
+    internal static let streamStallThresholdMs: Double = 6_000
     private var seenTurnSignatures: [Int: String] = [:]
     private var livePlaybackTurnId: Int? = nil
     private var livePlaybackStartedAtMs: Double? = nil
@@ -212,13 +214,19 @@ public final class ConversationViewModel {
         authUnauthorized = false
         errorMessage = nil
         var settingsChanged = false
-        if let current = caps.models.first(where: { $0.id == settings.liveModel }), !current.available {
-            settings.liveModel = caps.defaultModel
-            settingsChanged = true
+        if !caps.models.isEmpty {
+            let current = caps.models.first(where: { $0.id == settings.liveModel })
+            if settings.liveModel != .appleOffline && (current == nil || current?.available == false) {
+                settings.liveModel = caps.defaultModel
+                settingsChanged = true
+            }
         }
-        if let currentTts = caps.ttsBackends.first(where: { $0.id == settings.liveTts }), !currentTts.available {
-            settings.liveTts = caps.defaultTts
-            settingsChanged = true
+        if !caps.ttsBackends.isEmpty {
+            let currentTts = caps.ttsBackends.first(where: { $0.id == settings.liveTts })
+            if currentTts == nil || currentTts?.available == false {
+                settings.liveTts = caps.defaultTts
+                settingsChanged = true
+            }
         }
         if settingsChanged {
             persistSettings()
@@ -596,6 +604,7 @@ public final class ConversationViewModel {
         pendingDeactivateAfterPlayback = false
         seenTurnSignatures.removeAll()
         lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        awaitingServerSinceMs = nil
         isStreamStalled = false
         isHoldingFinalizedTurn = false
         checkingMeaningTurnId = nil
@@ -664,6 +673,7 @@ public final class ConversationViewModel {
 
         seenTurnSignatures.removeAll()
         lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        awaitingServerSinceMs = nil
         isStreamStalled = false
         isHoldingFinalizedTurn = false
         checkingMeaningTurnId = nil
@@ -796,6 +806,7 @@ public final class ConversationViewModel {
         livePlaybackStartedAtMs = nil
         livePlaybackDurationMs = 0
         isHoldingFinalizedTurn = false
+        awaitingServerSinceMs = nil
         isStreamStalled = false
         checkingMeaningTurnId = nil
 
@@ -1376,6 +1387,9 @@ public final class ConversationViewModel {
             Task { @MainActor [weak self] in
                 guard let self, self.isAutoLiveActive else { return }
                 self.liveState = .reconnecting
+                self.awaitingServerSinceMs = nil
+                self.isStreamStalled = false
+                self.diagnostics.isStreamStalled = false
                 self.diagnostics.reconnectAttempts = attempt
                 self.diagnostics.wsReconnectCount += 1
                 self.turnBuffer.clear()
@@ -1749,30 +1763,66 @@ public final class ConversationViewModel {
         }
     }
 
-    private func noteServerFrameReceived() {
-        lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+    private func noteServerFrameReceived(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        lastServerFrameAtMs = nowMs
+        if awaitingServerSinceMs != nil {
+            awaitingServerSinceMs = nowMs
+        }
         if isStreamStalled {
             isStreamStalled = false
             diagnostics.isStreamStalled = false
         }
     }
 
+    internal func evaluateStreamWatchdog(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        guard liveMode != nil,
+              liveState != .idle,
+              liveState != .connecting,
+              liveState != .reconnecting else {
+            awaitingServerSinceMs = nil
+            if isStreamStalled {
+                isStreamStalled = false
+                diagnostics.isStreamStalled = false
+            }
+            return
+        }
+
+        // Only expect server JSON frames while actively translating, holding an in-flight
+        // turn, or streaming live Auto speech — never during quiet idle listening.
+        let expectingServerResponse =
+            liveState == .translating ||
+            !activeTurns.isEmpty ||
+            (liveMode == "auto" && liveState == .speaking && isVoiceDetected)
+
+        guard expectingServerResponse else {
+            awaitingServerSinceMs = nil
+            if isStreamStalled {
+                isStreamStalled = false
+                diagnostics.isStreamStalled = false
+            }
+            return
+        }
+
+        if awaitingServerSinceMs == nil {
+            awaitingServerSinceMs = nowMs
+        }
+        let baselineMs = max(lastServerFrameAtMs, awaitingServerSinceMs ?? nowMs)
+        let stalled = (nowMs - baselineMs) > Self.streamStallThresholdMs
+        if stalled != isStreamStalled {
+            isStreamStalled = stalled
+            diagnostics.isStreamStalled = stalled
+        }
+    }
+
     private func startStreamWatchdog() {
         streamWatchdogTask?.cancel()
         lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        awaitingServerSinceMs = nil
         streamWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { return }
-                guard self.liveMode != nil, self.liveState != .idle, self.liveState != .connecting && self.liveState != .reconnecting else {
-                    continue
-                }
-                let nowMs = Date().timeIntervalSince1970 * 1000
-                let stalled = self.lastServerFrameAtMs > 0 && nowMs - self.lastServerFrameAtMs > 3000
-                if stalled != self.isStreamStalled {
-                    self.isStreamStalled = stalled
-                    self.diagnostics.isStreamStalled = stalled
-                }
+                self.evaluateStreamWatchdog()
             }
         }
     }
@@ -2153,10 +2203,10 @@ public final class ConversationViewModel {
                 preRollMs: c.speechGatePreRollMs,
                 minOnsetMs: c.speechGateMinOnsetMs
             )
-            cfg.echoPostPlaybackGateMs = max(500, min(800, c.echoPostPlaybackGateMs))
+            cfg.echoPostPlaybackGateMs = max(0, min(800, c.echoPostPlaybackGateMs))
             let widen = audioRoute.requiresEchoWidening
             cfg.echoShieldConfig = AdaptiveEchoShieldConfig(
-                decayMinMs: widen ? max(c.echoDecayMinMs, 750) : c.echoDecayMinMs,
+                decayMinMs: widen ? max(c.echoDecayMinMs, 540) : c.echoDecayMinMs,
                 decayMaxMs: widen ? max(c.echoDecayMaxMs, 1180) : c.echoDecayMaxMs
             )
         } else {
@@ -2166,14 +2216,14 @@ public final class ConversationViewModel {
             cfg.ambientSoundAnalysisEnabled = true
             cfg.whisperSafe = true
             cfg.speechGateConfig = LiveSpeechGateConfig(
-                preRollMs: 250,
-                minOnsetMs: 300
+                preRollMs: LiveSpeechGate.preRollMs,
+                minOnsetMs: LiveSpeechGate.softOnsetMs
             )
-            cfg.echoPostPlaybackGateMs = 600
+            cfg.echoPostPlaybackGateMs = AdaptiveEchoShield.postPlaybackGateDefaultMs
             let widen = audioRoute.requiresEchoWidening
             cfg.echoShieldConfig = AdaptiveEchoShieldConfig(
-                decayMinMs: widen ? 800 : 600,
-                decayMaxMs: widen ? 1180 : 920
+                decayMinMs: widen ? 540 : AdaptiveEchoShield.decayMinDefaultMs,
+                decayMaxMs: widen ? 1180 : AdaptiveEchoShield.decayMaxDefaultMs
             )
         }
 

@@ -503,19 +503,22 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 guard let frame = try? ServerLiveFrame.decode(from: data) else { continue }
 
                 if case .pong = frame {
-                    let (rtt, cb) = lock.withLock { state -> (Double?, (@Sendable (Double) -> Void)?) in
+                    let (rtt, rttCb, frameCb) = lock.withLock {
+                        state -> (Double?, (@Sendable (Double) -> Void)?, (@Sendable (ServerLiveFrame) -> Void)?) in
                         guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
-                            return (nil, nil)
+                            return (nil, nil, nil)
                         }
                         state.awaitingPongSinceUptime = nil
-                        guard state.lastPingSentUptime > 0 else { return (nil, nil) }
+                        let onFrame = state.onFrame
+                        guard state.lastPingSentUptime > 0 else { return (nil, nil, onFrame) }
                         let ms = (ProcessInfo.processInfo.systemUptime - state.lastPingSentUptime) * 1000.0
                         state.lastPingSentUptime = 0
-                        return (ms, state.onRttMeasured)
+                        return (ms, state.onRttMeasured, onFrame)
                     }
                     if let rtt {
-                        cb?(rtt)
+                        rttCb?(rtt)
                     }
+                    frameCb?(frame)
                     continue
                 }
 

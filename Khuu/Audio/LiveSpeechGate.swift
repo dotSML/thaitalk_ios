@@ -92,11 +92,11 @@ public struct SpeechGateFrameResult: Sendable, Equatable {
 
 /// Lossless pre-roll speech gate for hands-free Auto Live, matching `src/utils/liveSpeechGate.ts`.
 public final class LiveSpeechGate: Sendable {
-    public static let preRollMs: Double = 250
+    public static let preRollMs: Double = 400
     public static let playbackPreRollMs: Double = 100
     public static let hangoverMs: Double = 1900
     public static let playbackHangoverMs: Double = 700
-    public static let softOnsetMs: Double = 300
+    public static let softOnsetMs: Double = 40
     public static let playbackOnsetMs: Double = 80
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
@@ -323,7 +323,8 @@ public final class LiveSpeechGate: Sendable {
                     ? (!input.isRejectedNoise && input.frameRms >= activeThreshold)
                     : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
             } else {
-                activeSpeechDetected = state.consecutiveSoftMs >= effectiveMinOnsetMs
+                activeSpeechDetected = (!input.isRejectedNoise && input.isProcessorSpeech)
+                    || state.consecutiveSoftMs >= effectiveMinOnsetMs
             }
 
             if activeSpeechDetected {

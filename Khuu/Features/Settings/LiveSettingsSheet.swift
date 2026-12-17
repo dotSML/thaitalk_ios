@@ -423,13 +423,14 @@ public struct LiveSettingsSheet: View {
     }
 
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
-        guard let caps = vm.capabilities else { return true }
-        return caps.models.first(where: { $0.id == model })?.available ?? true
+        if model == .appleOffline { return true }
+        guard let caps = vm.capabilities, !caps.models.isEmpty else { return true }
+        return caps.models.first(where: { $0.id == model })?.available ?? false
     }
 
     private func isTtsAvailable(_ tts: LiveTtsBackend) -> Bool {
-        guard let caps = vm.capabilities else { return true }
-        return caps.ttsBackends.first(where: { $0.id == tts })?.available ?? true
+        guard let caps = vm.capabilities, !caps.ttsBackends.isEmpty else { return true }
+        return caps.ttsBackends.first(where: { $0.id == tts })?.available ?? false
     }
 
     private func providerLabel(for model: LiveModelId) -> String {
