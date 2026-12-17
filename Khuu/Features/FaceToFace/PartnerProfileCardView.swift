@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// In-pane localized speaker configuration overlay matching the PWA's PartnerProfileCard (rotates with its pane).

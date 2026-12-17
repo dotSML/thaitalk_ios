@@ -8,6 +8,10 @@ options:
   createIntermediateGroups: true
   defaultConfig: Release
 
+packages:
+  KhuuCore:
+    path: Packages/KhuuCore
+
 configs:
   Debug: debug
   Release: release
@@ -38,6 +42,7 @@ targets:
           - App/Info.plist
           - App/Khuu.entitlements
     dependencies:
+      - package: KhuuCore
       - target: KhuuWidgets
         embed: true
         codeSign: false
@@ -87,6 +92,7 @@ targets:
         buildPhase: resources
         type: folder
     dependencies:
+      - package: KhuuCore
       - target: Khuu
     settings:
       base:

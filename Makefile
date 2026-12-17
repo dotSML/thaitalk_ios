@@ -9,7 +9,7 @@ contract-check:
 
 swift-parse:
 	@if command -v swiftc >/dev/null 2>&1; then \
-		find Khuu KhuuTests KhuuWidgets -name '*.swift' -print0 | xargs -0 swiftc -parse; \
+		find Khuu KhuuTests KhuuWidgets Packages/KhuuCore/Sources Packages/KhuuCore/Tests -name '*.swift' -print0 | xargs -0 swiftc -parse; \
 		echo "Swift parse check PASSED."; \
 	else \
 		echo "[INFO] swiftc not installed locally; iOS CI will compile and test Swift."; \

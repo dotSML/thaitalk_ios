@@ -1,3 +1,4 @@
+import KhuuCore
 import AVFAudio
 import AudioToolbox
 import Foundation
@@ -217,7 +218,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var isMuted = false
         var captureGeneration: UInt64 = 0
         var dspInFlight: Int = 0
-        var noiseFloor: Double = 0.005
+        var audioMeter = LiveAudioMeterState(noiseFloor: 0.005)
         var modelResponding = false
         var modelRespondingAtMs: Double = 0
         var speakerLane = PlaybackLaneState()
@@ -237,8 +238,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var manualCapturePCM = Data()
         var capturedTurnPCM24k: [Int: Data] = [:]
         var capturedTurnOrder: [Int] = []
-        var totalSamplesWindow: Int = 0
-        var clippedSamplesWindow: Int = 0
         var highPassFilter = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
 
         var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? = nil
@@ -279,11 +278,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var captureTargetFormat: AVAudioFormat?
     private var activeDspGeneration: UInt64 = 0
     private var silenceBase64Cache: [Int: String] = [:]
-    private var lastMeterEmitAtMs: Double = 0
-    private var lastEmittedGateOpen: Bool = false
-    private var lastEmittedShielded: Bool = false
-    private var lastEmittedShieldReason: EchoShieldReason = .open
-    private var lastEmittedAmbientNoisy: Bool = false
+    private var meterThrottle = LiveAudioMeterThrottle(minIntervalMs: LiveAudioEngine.uiMeterMinIntervalMs)
 
     public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? {
         get { stateLock.withLockUnchecked { $0.onCaptureFrame } }
@@ -1139,8 +1134,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.isMicModeProbeActive = false
                 state.captureSampleRate = Int(targetRate)
                 state.pendingCaptureSamples.removeAll(keepingCapacity: true)
-                state.totalSamplesWindow = 0
-                state.clippedSamplesWindow = 0
+                state.audioMeter.totalSamplesWindow = 0
+                state.audioMeter.clippedSamplesWindow = 0
                 state.playbackUnderrunCount = 0
                 if clearManualBuffer {
                     state.manualCapturePCM.removeAll(keepingCapacity: false)
@@ -1158,11 +1153,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 self.activeDspGeneration = nextGeneration
                 self.captureConverter = converterBox.value
                 self.captureTargetFormat = targetFormatBox.value
-                self.lastMeterEmitAtMs = 0
-                self.lastEmittedGateOpen = false
-                self.lastEmittedShielded = false
-                self.lastEmittedShieldReason = .open
-                self.lastEmittedAmbientNoisy = false
+                self.meterThrottle = LiveAudioMeterThrottle(minIntervalMs: LiveAudioEngine.uiMeterMinIntervalMs)
             }
 
             let tapFrames = AVAudioFrameCount(max(256, min(4096, Int(hwFormat.sampleRate * 0.02))))
@@ -1336,20 +1327,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         shieldReason: EchoShieldReason,
         isAmbientNoisy: Bool
     ) -> Bool {
-        let stateChanged = gateOpen != lastEmittedGateOpen
-            || shielded != lastEmittedShielded
-            || shieldReason != lastEmittedShieldReason
-            || isAmbientNoisy != lastEmittedAmbientNoisy
-        let intervalElapsed = (nowMs - lastMeterEmitAtMs) >= Self.uiMeterMinIntervalMs
-        if stateChanged || intervalElapsed {
-            lastMeterEmitAtMs = nowMs
-            lastEmittedGateOpen = gateOpen
-            lastEmittedShielded = shielded
-            lastEmittedShieldReason = shieldReason
-            lastEmittedAmbientNoisy = isAmbientNoisy
-            return true
-        }
-        return false
+        meterThrottle.shouldEmit(
+            nowMs: nowMs,
+            gateOpen: gateOpen,
+            shielded: shielded,
+            shieldReason: shieldReason,
+            isAmbientNoisy: isAmbientNoisy
+        )
     }
 
     private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
@@ -1431,7 +1415,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     slice,
                     state.captureSampleRate,
                     state.config,
-                    state.noiseFloor,
+                    state.audioMeter.noiseFloor,
                     state.modelResponding,
                     state.modelRespondingAtMs,
                     speakerAudibleBuffers,
@@ -1473,28 +1457,23 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let encoded = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(frame)
             let frameRms = Double(encoded.rms)
             let silence = cachedSilenceBase64OnDspQueue(sampleCount: frame.count)
-            let levelNorm = min(1.0, max(0.0, frameRms * 12.0))
+            let levelNorm = LiveAudioLevel.normalizedLevel(rms: frameRms)
             let speakerAudioPlaying = activeSpeakerAudibleBuffers > 0
             let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
 
             if config.turnMode == "manual" {
                 let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
-                    if !playbackActiveNow {
-                        if frameRms < state.noiseFloor * 1.8 {
-                            state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.96 + frameRms * 0.04))
-                        } else {
-                            state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.996 + frameRms * 0.004))
-                        }
-                    }
-                    state.totalSamplesWindow = max(1, (state.totalSamplesWindow * 95) / 100 + frame.count)
-                    state.clippedSamplesWindow = max(0, (state.clippedSamplesWindow * 95) / 100 + encoded.clippedSamples)
-                    let ratio = min(1.0, Double(state.clippedSamplesWindow) / Double(state.totalSamplesWindow))
-
+                    let meter = state.audioMeter.update(
+                        frameRms: frameRms,
+                        sampleCount: frame.count,
+                        clippedSamples: encoded.clippedSamples,
+                        freezeNoiseFloor: playbackActiveNow
+                    )
                     let maxBytes = sampleRate * 2 * 60
                     if state.manualCapturePCM.count + encoded.pcm16Data.count <= maxBytes {
                         state.manualCapturePCM.append(encoded.pcm16Data)
                     }
-                    return (state.noiseFloor, ratio)
+                    return meter
                 }
 
                 ambientAnalyzer.updateNoiseFloor(updatedFloor)
@@ -1555,17 +1534,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             let freezeNoiseFloor = shieldDecision.shielded || playbackActiveNow
             let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
-                if !freezeNoiseFloor {
-                    if frameRms < state.noiseFloor * 1.8 {
-                        state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.96 + frameRms * 0.04))
-                    } else {
-                        state.noiseFloor = max(0.0004, min(0.06, state.noiseFloor * 0.996 + frameRms * 0.004))
-                    }
-                }
-                state.totalSamplesWindow = max(1, (state.totalSamplesWindow * 95) / 100 + frame.count)
-                state.clippedSamplesWindow = max(0, (state.clippedSamplesWindow * 95) / 100 + encoded.clippedSamples)
-                let ratio = min(1.0, Double(state.clippedSamplesWindow) / Double(state.totalSamplesWindow))
-                return (state.noiseFloor, ratio)
+                state.audioMeter.update(
+                    frameRms: frameRms,
+                    sampleCount: frame.count,
+                    clippedSamples: encoded.clippedSamples,
+                    freezeNoiseFloor: freezeNoiseFloor
+                )
             }
 
             ambientAnalyzer.updateNoiseFloor(updatedFloor)
@@ -1645,7 +1619,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     peak: encoded.peak,
                     clippedSamples: encoded.clippedSamples,
                     clippingRatio: clippingRatio,
-                    levelNormalized: gateResult.gateOpen ? levelNorm : levelNorm * 0.25,
+                    levelNormalized: LiveAudioLevel.gateLevel(rms: frameRms, gateOpen: gateResult.gateOpen),
                     speechConfidence: ambientSnap.speechConfidence,
                     rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
                     isAmbientNoisy: ambientSnap.isAmbientNoisy,

@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Compact inline health/warning banner matching Khuu's live pipeline health alerts.

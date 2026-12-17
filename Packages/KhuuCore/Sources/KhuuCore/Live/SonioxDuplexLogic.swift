@@ -1,0 +1,835 @@
+import Foundation
+
+public enum SpeechLaneId: String, Sendable, Equatable {
+    case th
+    case partner
+}
+
+public enum SonioxLaneId: String, Sendable, Equatable {
+    case th
+    case partner
+    case all
+}
+
+/// Mirrors `calibrateTokenConfidence` in `backend/src/utils/confidenceCalibration.ts`.
+public enum ConfidenceCalibration {
+    public static let defaultLangTemperatures: [LanguageCode: Double] = [
+        .th: 1.3,
+        .en: 1.25,
+        .et: 1.35,
+    ]
+
+    public static func calibrateTokenConfidence(
+        rawProb: Double,
+        lang: LanguageCode,
+        temperature: Double? = nil
+    ) -> Double {
+        guard rawProb.isFinite else { return 0.5 }
+        let clamped = max(1e-4, min(1 - 1e-4, rawProb))
+        let temp: Double = {
+            if let temperature, temperature.isFinite, temperature > 0 { return temperature }
+            return defaultLangTemperatures[lang] ?? 1.3
+        }()
+        let logit = log(clamped / (1 - clamped))
+        return 1 / (1 + exp(-logit / temp))
+    }
+}
+
+public enum SonioxDuplexText {
+    private static func regex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern, options: options)
+    }
+
+    static let thaiCharRegex = regex("[\\u0E00-\\u0E7F]")
+    static let latinLetterRegex = regex("[A-Za-zÄÖÜÕäöüõŠŽšž]")
+    static let stripNonWord = regex("[^\\p{L}\\p{M}\\p{N}]")
+    static let boundaryThaiLatin = regex("([\\u0E00-\\u0E7F])([a-z0-9])")
+    static let boundaryLatinThai = regex("([a-z0-9])([\\u0E00-\\u0E7F])")
+    static let smartQuotes = regex("[\\u2018\\u2019\\u201B]")
+    static let nonWordKeepSpace = regex("[^\\p{L}\\p{M}\\p{N}\\s']")
+    static let strayQuote = regex("(^|\\s)'+|'+(\\s|$)")
+    static let whitespaceRun = regex("\\s+")
+    static let questionEnding = regex("(?:[?？]|(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\\s*)*[.!?？]*)$")
+    static let thaiQuestionParticleEnd = regex("(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\\s*)*[.!?？]*$")
+    static let shortQuickReply = regex("^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\\s+hea)[.!?？]*$", options: [.caseInsensitive])
+    static let questionMarkEnd = regex("[?？]$")
+
+    static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    static func replaceAll(_ regex: NSRegularExpression, _ text: String, _ template: String) -> String {
+        regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(location: 0, length: (text as NSString).length),
+            withTemplate: template
+        )
+    }
+
+    static func utf16Count(_ text: String) -> Int { text.utf16.count }
+}
+
+public func normalizeForEchoCompare(_ text: String) -> String {
+    var out = text.lowercased()
+    for (from, to) in [("เค้า", "เขา"), ("มั้ย", "ไหม"), ("คับ", "ครับ"), ("อ่ะ", "อะ"), ("ป่าว", "เปล่า"), ("รึ", "หรือ")] {
+        out = out.replacingOccurrences(of: from, with: to)
+    }
+    return SonioxDuplexText.replaceAll(SonioxDuplexText.stripNonWord, out, "")
+}
+
+func extractNormalizedWords(_ text: String) -> [String] {
+    var out = text.lowercased()
+    out = SonioxDuplexText.replaceAll(SonioxDuplexText.smartQuotes, out, "'")
+    out = SonioxDuplexText.replaceAll(SonioxDuplexText.boundaryThaiLatin, out, "$1 $2")
+    out = SonioxDuplexText.replaceAll(SonioxDuplexText.boundaryLatinThai, out, "$1 $2")
+    out = SonioxDuplexText.replaceAll(SonioxDuplexText.nonWordKeepSpace, out, " ")
+    out = SonioxDuplexText.replaceAll(SonioxDuplexText.strayQuote, out, " ")
+    let collapsed = SonioxDuplexText.replaceAll(SonioxDuplexText.whitespaceRun, out, " ")
+    return collapsed.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+}
+
+public func computeEchoContainment(input: String, reference: String) -> Double {
+    let a = normalizeForEchoCompare(input)
+    let b = normalizeForEchoCompare(reference)
+    if a.isEmpty || b.isEmpty { return 0 }
+    let aUnits = Array(a.utf16)
+    let bUnits = Array(b.utf16)
+
+    if !SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, input) {
+        let inWords = extractNormalizedWords(input)
+        if aUnits.count < 3 || (inWords.count == 1 && aUnits.count <= 5) {
+            if inWords.isEmpty { return 0 }
+            let refWordSet = Set(extractNormalizedWords(reference))
+            let matched = inWords.filter { refWordSet.contains($0) }.count
+            return Double(matched) / Double(inWords.count)
+        }
+    }
+    if aUnits.count < 3 {
+        return b == a || b.hasSuffix(a) ? 1 : 0
+    }
+    var refGrams = Set<String>()
+    if bUnits.count >= 3 {
+        for i in 0...(bUnits.count - 3) {
+            refGrams.insert(String(decoding: bUnits[i..<(i + 3)], as: UTF16.self))
+        }
+    }
+    var hits = 0
+    var total = 0
+    if aUnits.count >= 3 {
+        for i in 0...(aUnits.count - 3) {
+            total += 1
+            if refGrams.contains(String(decoding: aUnits[i..<(i + 3)], as: UTF16.self)) {
+                hits += 1
+            }
+        }
+    }
+    return total > 0 ? Double(hits) / Double(total) : 0
+}
+
+/// Mirrors `isStrayThirdLanguageNoiseToken`.
+public func isStrayThirdLanguageNoiseToken(
+    _ tok: SonioxStreamToken,
+    partnerLang: PartnerLanguage
+) -> Bool {
+    let text = tok.text
+    if text.isEmpty || text == "<end>" || text == "<fin>" { return false }
+    if tok.translationStatus == "translation" { return false }
+    if SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, text) { return false }
+    let rawLang = tok.language ?? tok.sourceLanguage ?? ""
+    let lang = String(rawLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
+    if lang.isEmpty || lang == "th" || lang == partnerLang.rawValue { return false }
+    guard let confidence = tok.confidence, confidence.isFinite else { return false }
+    let calibrated = ConfidenceCalibration.calibrateTokenConfidence(
+        rawProb: confidence,
+        lang: partnerLang == .et ? .et : .en
+    )
+    return calibrated < 0.65
+}
+
+private func sonioxDetectEchoOscillation(
+    prevOutputText: String,
+    nextInputText: String,
+    elapsedMs: Double
+) -> Bool {
+    if !elapsedMs.isFinite || elapsedMs < 0 || elapsedMs > 8000 { return false }
+    let trimmedNext = nextInputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedPrev = prevOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmedNext.isEmpty || trimmedPrev.isEmpty { return false }
+    if SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedNext) { return false }
+    let compactNext = normalizeForEchoCompare(trimmedNext)
+    let compactPrev = normalizeForEchoCompare(trimmedPrev)
+    if compactNext.utf16.count < 4 || compactPrev.utf16.count < 4 { return false }
+    let forward = computeEchoContainment(input: trimmedNext, reference: trimmedPrev)
+    if forward >= 0.65 { return true }
+    if compactPrev.utf16.count >= 6 {
+        let reverse = computeEchoContainment(input: trimmedPrev, reference: trimmedNext)
+        if reverse >= 0.7 { return true }
+    }
+    return false
+}
+
+/// Mirrors `detectEchoOscillation`.
+public func detectEchoOscillation(
+    prevOutputText: String,
+    nextInputText: String,
+    elapsedMs: Double
+) -> Bool {
+    sonioxDetectEchoOscillation(prevOutputText: prevOutputText, nextInputText: nextInputText, elapsedMs: elapsedMs)
+}
+
+public func resolveOutputLane(targetLang: LanguageCode) -> SpeechLaneId {
+    targetLang == .th ? .th : .partner
+}
+
+public func shouldUseLanguageLanes(direction: LiveDirection, turnMode: String) -> Bool {
+    direction == .auto && turnMode == "auto"
+}
+
+public func classifySonioxTokenLane(
+    _ tok: SonioxStreamToken,
+    partnerLang: PartnerLanguage
+) -> SpeechLaneId? {
+    let text = tok.text
+    let rawLang = tok.language ?? tok.sourceLanguage ?? ""
+    let lang = String(rawLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
+    let hasThai = SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, text)
+    let hasLatin = SonioxDuplexText.matches(SonioxDuplexText.latinLetterRegex, text)
+    let tagLane: SpeechLaneId? =
+        lang == "th" ? .th :
+        (lang == "en" || lang == "et" || lang == partnerLang.rawValue) ? .partner : nil
+    if !hasThai && !hasLatin {
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tagLane
+    }
+    if hasThai && !hasLatin { return .th }
+    if let tagLane { return tagLane }
+    if hasThai { return .th }
+    return .partner
+}
+
+public struct SpokenOutputEchoTrackerOptions {
+    public var now: () -> Double
+    public var partnerLang: PartnerLanguage
+    public var networkLeadMs: Double
+    public var tailMs: Double
+    public var dropMinScore: Double
+    public var confirmedProvisionalTailMs: Double
+    public var confirmedFinalTailMs: Double
+    public var cancelledTailMs: Double
+    public var retentionMs: Double
+
+    public init(
+        now: @escaping () -> Double = { Date().timeIntervalSince1970 * 1000 },
+        partnerLang: PartnerLanguage = .en,
+        networkLeadMs: Double = 250,
+        tailMs: Double = 1800,
+        dropMinScore: Double = 0.55,
+        confirmedProvisionalTailMs: Double = 1100,
+        confirmedFinalTailMs: Double = 1550,
+        cancelledTailMs: Double = 350,
+        retentionMs: Double = 20_000
+    ) {
+        self.now = now
+        self.partnerLang = partnerLang
+        self.networkLeadMs = networkLeadMs
+        self.tailMs = tailMs
+        self.dropMinScore = dropMinScore
+        self.confirmedProvisionalTailMs = confirmedProvisionalTailMs
+        self.confirmedFinalTailMs = confirmedFinalTailMs
+        self.cancelledTailMs = cancelledTailMs
+        self.retentionMs = retentionMs
+    }
+}
+
+private struct SpokenOutputEntry {
+    var turnId: Int
+    var lane: SpeechLaneId
+    var text: String = ""
+    var hasAudio: Bool = false
+    var emitOrder: Int = 0
+    var durationMs: Double = 0
+    var firstAudioAt: Double = 0
+    var playbackEndAt: Double = 0
+    var clientEndedConfirmed: Bool = false
+    var cancelled: Bool = false
+}
+
+/// Mirrors `SpokenOutputEchoTracker` in `backend/src/utils/sonioxDuplexLogic.ts`.
+public final class SpokenOutputEchoTracker {
+    private let now: () -> Double
+    private let partnerLang: PartnerLanguage
+    private let networkLeadMs: Double
+    private var tailMs: Double
+    private var dropMinScore: Double
+    private let confirmedProvisionalTailMs: Double
+    private let confirmedFinalTailMs: Double
+    private let cancelledTailMs: Double
+    private let retentionMs: Double
+    private var entries: [Int: SpokenOutputEntry] = [:]
+    private var order: [Int] = []
+    private var audioEmitSeq = 0
+    private var playbackCursor: Double = 0
+    private var clientHardwareTailMs: Double = 200
+
+    public init(options: SpokenOutputEchoTrackerOptions = SpokenOutputEchoTrackerOptions()) {
+        self.now = options.now
+        self.partnerLang = options.partnerLang
+        self.networkLeadMs = options.networkLeadMs
+        self.tailMs = options.tailMs
+        self.dropMinScore = options.dropMinScore
+        self.confirmedProvisionalTailMs = options.confirmedProvisionalTailMs
+        self.confirmedFinalTailMs = options.confirmedFinalTailMs
+        self.cancelledTailMs = options.cancelledTailMs
+        self.retentionMs = options.retentionMs
+    }
+
+    public func updateTuning(tailMs: Double? = nil, dropMinScore: Double? = nil) {
+        if let tailMs, tailMs.isFinite, tailMs >= 0 {
+            self.tailMs = tailMs.rounded()
+        }
+        if let dropMinScore, dropMinScore.isFinite, dropMinScore >= 0 {
+            self.dropMinScore = max(0.05, min(1, dropMinScore))
+        }
+    }
+
+    public func detectEchoOscillation(
+        prevOutputText: String,
+        nextInputText: String,
+        elapsedMs: Double
+    ) -> Bool {
+        sonioxDetectEchoOscillation(prevOutputText: prevOutputText, nextInputText: nextInputText, elapsedMs: elapsedMs)
+    }
+
+    private func getOrCreate(turnId: Int, lane: SpeechLaneId) -> SpokenOutputEntry {
+        if var existing = entries[turnId] {
+            existing.lane = lane
+            entries[turnId] = existing
+            return existing
+        }
+        let entry = SpokenOutputEntry(turnId: turnId, lane: lane)
+        entries[turnId] = entry
+        order.append(turnId)
+        return entry
+    }
+
+    private func mutate(_ turnId: Int, _ body: (inout SpokenOutputEntry) -> Void) {
+        guard var entry = entries[turnId] else { return }
+        body(&entry)
+        entries[turnId] = entry
+    }
+
+    private func effectiveTailMs(_ entry: SpokenOutputEntry, hadProvisionalActivity: Bool = false) -> Double {
+        if entry.cancelled {
+            return min(tailMs, cancelledTailMs)
+        }
+        if entry.clientEndedConfirmed {
+            let baseConfirmed = hadProvisionalActivity ? confirmedProvisionalTailMs : confirmedFinalTailMs
+            if tailMs > 1800 {
+                return min(tailMs, (baseConfirmed * (tailMs / 1800)).rounded())
+            }
+            return min(tailMs, baseConfirmed)
+        }
+        return tailMs
+    }
+
+    public func noteOutputText(turnId: Int, lane: SpeechLaneId, text: String) {
+        if text.isEmpty { return }
+        prune(now())
+        _ = getOrCreate(turnId: turnId, lane: lane)
+        mutate(turnId) { $0.text += text }
+    }
+
+    public func noteAudioEmitted(turnId: Int, lane: SpeechLaneId, durationMs: Double) {
+        let now = self.now()
+        prune(now)
+        _ = getOrCreate(turnId: turnId, lane: lane)
+        let leadMs = max(networkLeadMs, clientHardwareTailMs)
+        let startAt = max(playbackCursor, now + leadMs)
+        let safeDuration = max(0, durationMs)
+        mutate(turnId) { entry in
+            if !entry.hasAudio {
+                entry.hasAudio = true
+                audioEmitSeq += 1
+                entry.emitOrder = audioEmitSeq
+                entry.firstAudioAt = max(now, startAt - leadMs)
+            }
+            entry.durationMs += safeDuration
+            entry.clientEndedConfirmed = false
+            entry.cancelled = false
+            playbackCursor = startAt + safeDuration
+            entry.playbackEndAt = playbackCursor
+        }
+    }
+
+    public func noteClientPlaybackStarted(
+        turnId: Int? = nil,
+        remainingMs: Double? = nil,
+        hardwareTailMs: Double? = nil,
+        startsInMs: Double? = nil
+    ) {
+        let now = self.now()
+        if let hardwareTailMs, hardwareTailMs.isFinite {
+            clientHardwareTailMs = max(80, min(600, hardwareTailMs.rounded()))
+        }
+        var targetId: Int?
+        if let turnId, entries[turnId] != nil {
+            targetId = turnId
+        }
+        if targetId == nil {
+            for id in order {
+                guard let entry = entries[id] else { continue }
+                if entry.hasAudio && !entry.clientEndedConfirmed && !entry.cancelled {
+                    targetId = id
+                }
+            }
+        }
+        guard let targetId, let target = entries[targetId], target.hasAudio else { return }
+        let starts = (startsInMs?.isFinite == true && (startsInMs ?? 0) > 0) ? (startsInMs ?? 0) : 0
+        let audibleAt = now + starts
+
+        var updated = target
+        updated.firstAudioAt = updated.firstAudioAt > 0 ? min(updated.firstAudioAt, audibleAt) : audibleAt
+        updated.clientEndedConfirmed = false
+        updated.cancelled = false
+        if let remainingMs, remainingMs.isFinite, remainingMs > 0 {
+            let candidateEnd = now + remainingMs + clientHardwareTailMs
+            if candidateEnd > updated.playbackEndAt {
+                updated.playbackEndAt = candidateEnd
+            }
+            if updated.playbackEndAt > playbackCursor {
+                playbackCursor = updated.playbackEndAt
+            }
+        }
+        entries[targetId] = updated
+    }
+
+    public func noteClientPlaybackEnded(turnId: Int? = nil, hardwareTailMs: Double? = nil) {
+        let now = self.now()
+        let hwTail: Double = {
+            if let hardwareTailMs, hardwareTailMs.isFinite {
+                return max(80, min(600, hardwareTailMs.rounded()))
+            }
+            return clientHardwareTailMs
+        }()
+        clientHardwareTailMs = hwTail
+        let actualEndAt = now + hwTail
+
+        if let turnId, var exact = entries[turnId], exact.hasAudio {
+            exact.playbackEndAt = actualEndAt
+            exact.clientEndedConfirmed = true
+            entries[turnId] = exact
+            for id in order {
+                guard var entry = entries[id], id != turnId else { continue }
+                if entry.hasAudio && !entry.clientEndedConfirmed && entry.emitOrder > 0 && entry.emitOrder < exact.emitOrder {
+                    entry.playbackEndAt = min(entry.playbackEndAt, actualEndAt)
+                    entry.clientEndedConfirmed = true
+                    entries[id] = entry
+                }
+            }
+            let laterQueued = order.compactMap { entries[$0] }
+                .filter { $0.hasAudio && !$0.clientEndedConfirmed && !$0.cancelled && $0.emitOrder > exact.emitOrder }
+                .sorted { $0.emitOrder < $1.emitOrder }
+            var reflowCursor = actualEndAt
+            let leadMs = max(networkLeadMs, clientHardwareTailMs)
+            for queued in laterQueued {
+                var entry = queued
+                let earliestStart = max(entry.firstAudioAt, reflowCursor - leadMs)
+                entry.firstAudioAt = earliestStart
+                let minEnd = reflowCursor + max(0, entry.durationMs)
+                if minEnd > entry.playbackEndAt {
+                    entry.playbackEndAt = minEnd
+                }
+                reflowCursor = max(reflowCursor, entry.playbackEndAt)
+                entries[entry.turnId] = entry
+            }
+        } else {
+            for id in order {
+                guard var entry = entries[id] else { continue }
+                if entry.hasAudio && !entry.clientEndedConfirmed && entry.firstAudioAt <= now {
+                    entry.playbackEndAt = min(entry.playbackEndAt, actualEndAt)
+                    entry.clientEndedConfirmed = true
+                    entries[id] = entry
+                }
+            }
+        }
+
+        var maxRemainingActiveEnd = 0.0
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if entry.hasAudio && !entry.clientEndedConfirmed && !entry.cancelled {
+                maxRemainingActiveEnd = max(maxRemainingActiveEnd, entry.playbackEndAt)
+            }
+        }
+        playbackCursor = maxRemainingActiveEnd > 0
+            ? max(maxRemainingActiveEnd, actualEndAt)
+            : min(playbackCursor, actualEndAt)
+        prune(now)
+    }
+
+    public func notePlaybackCancelled() {
+        let now = self.now()
+        for id in order {
+            guard var entry = entries[id] else { continue }
+            if entry.hasAudio && entry.playbackEndAt + tailMs >= now {
+                if entry.playbackEndAt > now {
+                    entry.playbackEndAt = now
+                }
+                entry.clientEndedConfirmed = true
+                entry.cancelled = true
+                entries[id] = entry
+            }
+        }
+        playbackCursor = min(playbackCursor, now)
+    }
+
+    private func matchesLane(_ entry: SpokenOutputEntry, _ lane: SonioxLaneId) -> Bool {
+        lane == .all || entry.lane.rawValue == lane.rawValue
+    }
+
+    public func isEchoRisk(lane: SonioxLaneId, now: Double, hadProvisionalActivity: Bool = false) -> Bool {
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if entry.hasAudio && matchesLane(entry, lane) &&
+                now >= entry.firstAudioAt &&
+                now <= entry.playbackEndAt + effectiveTailMs(entry, hadProvisionalActivity: hadProvisionalActivity) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func hasUnpopulatedAudio(lane: SonioxLaneId, sinceMs: Double) -> Bool {
+        let now = self.now()
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if entry.hasAudio && entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                matchesLane(entry, lane) &&
+                entry.firstAudioAt <= now &&
+                entry.playbackEndAt + effectiveTailMs(entry, hadProvisionalActivity: false) >= sinceMs {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func getOverlappingEntries(
+        lane: SonioxLaneId,
+        sinceMs: Double,
+        hadProvisionalActivity: Bool = false,
+        untilMs: Double? = nil
+    ) -> [SpokenOutputEntry] {
+        let upperMs = untilMs ?? now()
+        var matched: [SpokenOutputEntry] = []
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if entry.hasAudio && !entry.text.isEmpty &&
+                matchesLane(entry, lane) &&
+                entry.firstAudioAt <= upperMs &&
+                entry.playbackEndAt + effectiveTailMs(entry, hadProvisionalActivity: hadProvisionalActivity) >= sinceMs {
+                matched.append(entry)
+            }
+        }
+        return matched
+    }
+
+    public func echoScore(lane: SonioxLaneId, text: String, sinceMs: Double) -> Double {
+        let matched = getOverlappingEntries(lane: lane, sinceMs: sinceMs)
+        if matched.isEmpty { return 0 }
+        return computeEchoContainment(input: text, reference: matched.map(\.text).joined(separator: " "))
+    }
+
+    public func shouldDropAsEcho(
+        lane: SonioxLaneId,
+        text: String,
+        sinceMs: Double,
+        hadProvisionalActivity: Bool = false,
+        untilMs: Double? = nil,
+        avgConfidence: Double? = nil,
+        confidenceIsCalibrated: Bool = false
+    ) -> Bool {
+        let matched = getOverlappingEntries(
+            lane: lane,
+            sinceMs: sinceMs,
+            hadProvisionalActivity: hadProvisionalActivity,
+            untilMs: untilMs
+        )
+        if matched.isEmpty { return false }
+
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compactInput = normalizeForEchoCompare(trimmedText)
+        let combinedRef = matched.map(\.text).joined(separator: " ")
+        let score = computeEchoContainment(input: text, reference: combinedRef)
+        let effectiveLang: LanguageCode =
+            lane == .th || SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, trimmedText) ? .th : (partnerLang == .et ? .et : .en)
+        let calibratedConf: Double? = {
+            guard let avgConfidence, avgConfidence.isFinite else { return nil }
+            return confidenceIsCalibrated
+                ? avgConfidence
+                : ConfidenceCalibration.calibrateTokenConfidence(rawProb: avgConfidence, lang: effectiveLang)
+        }()
+        let isGarbledLowConfEcho =
+            calibratedConf != nil &&
+            (calibratedConf ?? 1) < 0.62 &&
+            score >= 0.3 &&
+            compactInput.utf16.count >= 3
+        if score < dropMinScore && !isGarbledLowConfEcho { return false }
+
+        let contributingMin = isGarbledLowConfEcho ? 0.3 : min(0.4, dropMinScore)
+        let contributing = matched.filter {
+            computeEchoContainment(input: text, reference: $0.text) >= contributingMin
+        }
+        let activeMatched = contributing.isEmpty ? matched : contributing
+
+        let allEndedBeforeSpeech = activeMatched.allSatisfy {
+            $0.clientEndedConfirmed && sinceMs >= $0.playbackEndAt
+        }
+        let isStandaloneQuickReply = SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedText)
+        let isLowConfidence = (calibratedConf ?? 1) < 0.72
+
+        if isStandaloneQuickReply && !compactInput.isEmpty {
+            if allEndedBeforeSpeech {
+                let isLowConfImmediateSuffixLeak = isLowConfidence && activeMatched.contains { entry in
+                    let compactRef = normalizeForEchoCompare(entry.text)
+                    return !compactRef.isEmpty &&
+                        compactRef.hasSuffix(compactInput) &&
+                        sinceMs <= entry.playbackEndAt + 400
+                }
+                if !isLowConfImmediateSuffixLeak {
+                    return false
+                }
+            }
+            let isNonEdgeInMuchLongerOutput = activeMatched.allSatisfy { entry in
+                let compactRef = normalizeForEchoCompare(entry.text)
+                if compactRef.isEmpty { return true }
+                return Double(compactInput.utf16.count) < Double(compactRef.utf16.count) * 0.5 &&
+                    !compactRef.hasPrefix(compactInput) &&
+                    !compactRef.hasSuffix(compactInput)
+            }
+            if isNonEdgeInMuchLongerOutput {
+                return false
+            }
+        }
+
+        if allEndedBeforeSpeech {
+            let isShortQuestionReply = !compactInput.isEmpty && activeMatched.allSatisfy { entry in
+                let trimmedRef = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !SonioxDuplexText.matches(SonioxDuplexText.questionEnding, trimmedRef) { return false }
+                let compactRef = normalizeForEchoCompare(trimmedRef)
+                if compactRef.isEmpty { return false }
+                if Double(compactInput.utf16.count) < Double(compactRef.utf16.count) * 0.85 &&
+                    !compactRef.hasSuffix(compactInput) {
+                    return true
+                }
+                return SonioxDuplexText.matches(SonioxDuplexText.questionMarkEnd, trimmedRef) &&
+                    !SonioxDuplexText.matches(SonioxDuplexText.thaiQuestionParticleEnd, trimmedText) &&
+                    !isLowConfidence &&
+                    sinceMs >= entry.playbackEndAt + 500 &&
+                    Double(compactInput.utf16.count) < Double(compactRef.utf16.count) * 0.55
+            }
+            if isShortQuestionReply {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func shouldDropCrossLaneEcho(
+        lane: SonioxLaneId,
+        text: String,
+        sinceMs: Double,
+        hadProvisionalActivity: Bool = false,
+        untilMs: Double? = nil
+    ) -> Bool {
+        if lane == .all { return false }
+        let compactIn = normalizeForEchoCompare(text)
+        if compactIn.utf16.count < 3 { return false }
+        let upperMs = untilMs ?? now()
+        var matchedEntries: [SpokenOutputEntry] = []
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if !entry.hasAudio || entry.text.isEmpty || entry.lane.rawValue == lane.rawValue ||
+                entry.firstAudioAt > upperMs ||
+                entry.playbackEndAt + effectiveTailMs(entry, hadProvisionalActivity: hadProvisionalActivity) < sinceMs {
+                continue
+            }
+            if lane == .partner && !SonioxDuplexText.matches(SonioxDuplexText.latinLetterRegex, entry.text) {
+                continue
+            }
+            if lane == .th && !SonioxDuplexText.matches(SonioxDuplexText.thaiCharRegex, entry.text) {
+                continue
+            }
+            matchedEntries.append(entry)
+        }
+        if matchedEntries.isEmpty { return false }
+        let refs = matchedEntries.map(\.text).joined(separator: " ")
+        if computeEchoContainment(input: text, reference: refs) < 0.85 { return false }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contributing = matchedEntries.filter {
+            computeEchoContainment(input: text, reference: $0.text) >= 0.4
+        }
+        let activeMatched = contributing.isEmpty ? matchedEntries : contributing
+        if SonioxDuplexText.matches(SonioxDuplexText.shortQuickReply, trimmedText) &&
+            activeMatched.allSatisfy({ $0.clientEndedConfirmed && sinceMs >= $0.playbackEndAt }) {
+            return false
+        }
+        return true
+    }
+
+    private func prune(_ now: Double) {
+        var removed = Set<Int>()
+        for id in order {
+            guard let entry = entries[id] else { continue }
+            if entry.hasAudio && now - (entry.playbackEndAt + tailMs) > retentionMs {
+                entries.removeValue(forKey: id)
+                removed.insert(id)
+            }
+        }
+        if !removed.isEmpty {
+            order.removeAll { removed.contains($0) }
+        }
+        if entries.count > 32 {
+            for id in order {
+                guard let entry = entries[id] else { continue }
+                if !entry.hasAudio {
+                    entries.removeValue(forKey: id)
+                    order.removeAll { $0 == id }
+                }
+                if entries.count <= 24 { break }
+            }
+        }
+    }
+
+    public func forget(turnId: Int) {
+        if let entry = entries[turnId], !entry.hasAudio {
+            entries.removeValue(forKey: turnId)
+            order.removeAll { $0 == turnId }
+        }
+    }
+
+    public func reset() {
+        entries.removeAll()
+        order.removeAll()
+        audioEmitSeq = 0
+        playbackCursor = 0
+    }
+}
+
+public struct SpokenAudioTurnSequencerCallbacks {
+    public var emitAudio: (Int, String) -> Void
+    public var emitComplete: (Int, Bool?) -> Void
+
+    public init(
+        emitAudio: @escaping (Int, String) -> Void,
+        emitComplete: @escaping (Int, Bool?) -> Void
+    ) {
+        self.emitAudio = emitAudio
+        self.emitComplete = emitComplete
+    }
+}
+
+private struct QueuedSpokenTurn {
+    var order: Int
+    var chunks: [String] = []
+    var completed: QueuedCompletion?
+}
+
+private struct QueuedCompletion {
+    let empty: Bool?
+}
+
+/// Mirrors `SpokenAudioTurnSequencer` in `backend/src/utils/sonioxDuplexLogic.ts`.
+public final class SpokenAudioTurnSequencer {
+    private static let maxQueuedChunksPerTurn = 4000
+    private let callbacks: SpokenAudioTurnSequencerCallbacks
+    private var current: Int?
+    private var queued: [Int: QueuedSpokenTurn] = [:]
+    private var orderSeq = 0
+    private var advancing = false
+
+    public init(callbacks: SpokenAudioTurnSequencerCallbacks) {
+        self.callbacks = callbacks
+    }
+
+    public var speakingTurnId: Int? { current }
+    public var hasQueuedAudio: Bool { !queued.isEmpty }
+
+    public func pushAudio(turnId: Int, chunk: String) {
+        if chunk.isEmpty { return }
+        if current == nil && queued[turnId] == nil {
+            current = turnId
+        }
+        if current == turnId {
+            callbacks.emitAudio(turnId, chunk)
+            return
+        }
+        if queued[turnId] == nil {
+            orderSeq += 1
+            queued[turnId] = QueuedSpokenTurn(order: orderSeq)
+        }
+        if queued[turnId]!.chunks.count < Self.maxQueuedChunksPerTurn {
+            queued[turnId]!.chunks.append(chunk)
+        }
+    }
+
+    public func complete(turnId: Int, empty: Bool?) {
+        if current == turnId {
+            current = nil
+            callbacks.emitComplete(turnId, empty)
+            advance()
+            return
+        }
+        if queued[turnId] != nil {
+            queued[turnId]!.completed = QueuedCompletion(empty: empty)
+            return
+        }
+        callbacks.emitComplete(turnId, empty)
+    }
+
+    private func advance() {
+        if advancing { return }
+        advancing = true
+        defer { advancing = false }
+        while current == nil && !queued.isEmpty {
+            var nextId: Int?
+            var nextOrder = Int.max
+            for (id, entry) in queued {
+                if entry.order < nextOrder {
+                    nextOrder = entry.order
+                    nextId = id
+                }
+            }
+            guard let nextId else { return }
+            let entry = queued.removeValue(forKey: nextId)!
+            current = nextId
+            for chunk in entry.chunks {
+                if current != nextId { break }
+                callbacks.emitAudio(nextId, chunk)
+            }
+            if let completed = entry.completed, current == nextId {
+                current = nil
+                callbacks.emitComplete(nextId, completed.empty)
+            }
+        }
+    }
+
+    public func cancelAll() -> [Int] {
+        var cancelled: [Int] = []
+        if let current {
+            cancelled.append(current)
+            self.current = nil
+        }
+        let pendingQueued = queued.sorted { $0.value.order < $1.value.order }
+        queued.removeAll()
+        for (id, entry) in pendingQueued {
+            cancelled.append(id)
+            if let completed = entry.completed {
+                callbacks.emitComplete(id, completed.empty)
+            }
+        }
+        return cancelled
+    }
+
+    public func reset() {
+        current = nil
+        queued.removeAll()
+    }
+}

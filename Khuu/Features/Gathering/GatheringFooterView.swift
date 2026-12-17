@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Bottom control bar for Gathering mode: pinned health banner, privacy notice, action chips, hero Start/Stop + Mute, and manual Tap-to-Speak fallback.

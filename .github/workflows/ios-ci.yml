@@ -8,6 +8,7 @@ on:
       - "Khuu/**"
       - "KhuuTests/**"
       - "KhuuWidgets/**"
+      - "Packages/KhuuCore/**"
       - "project.yml"
       - "contracts/**"
       - ".github/workflows/ios-ci.yml"
@@ -17,6 +18,7 @@ on:
       - "Khuu/**"
       - "KhuuTests/**"
       - "KhuuWidgets/**"
+      - "Packages/KhuuCore/**"
       - "project.yml"
       - "contracts/**"
       - ".github/workflows/ios-ci.yml"
@@ -84,6 +86,9 @@ jobs:
 
       - name: Generate Xcode project from project.yml
         run: xcodegen generate --spec project.yml
+
+      - name: Run KhuuCore SwiftPM parity tests
+        run: swift test --package-path Packages/KhuuCore
 
       - name: Compute version metadata
         id: meta

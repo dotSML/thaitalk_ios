@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Multi-speaker Gathering Live mode with diarized speaker pills, two-sided feed, and Tap-to-Speak fallback.

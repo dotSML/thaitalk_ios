@@ -1,3 +1,4 @@
+import KhuuCore
 import Foundation
 
 public struct PaneCopy: Sendable {

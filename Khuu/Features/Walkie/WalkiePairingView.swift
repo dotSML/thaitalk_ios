@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Walkie-Talkie room creation, code entry, and QR pairing screen, localized via WalkieCopy.

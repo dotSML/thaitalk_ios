@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Two-sided transcript feed for Gathering mode (left-aligned room guests, right-aligned Thai speaker).

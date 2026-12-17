@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Collapsible speaker rail for Gathering mode showing live diarized speaker pills + voice-cloning status.

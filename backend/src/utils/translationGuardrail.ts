@@ -180,7 +180,7 @@ function hasRepeatingNgramLoop(output: string): boolean {
 /**
  * Deterministic, sub-millisecond rejection gate for LLM-generated translation
  * output, calibrated for EN<->TH expansion and script purity. Mirrored on iOS
- * in `Khuu/Protocol/TranslationGuardrail.swift`.
+ * in `Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift`.
  */
 export function evaluateTranslationGuardrail(
   params: EvaluateTranslationGuardrailParams

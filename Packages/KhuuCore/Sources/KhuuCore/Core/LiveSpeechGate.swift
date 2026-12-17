@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 public struct LiveSpeechGateConfig: Sendable, Equatable {
     public var idleRmsMin: Double?
@@ -120,7 +119,7 @@ public final class LiveSpeechGate: Sendable {
     }
 
     private let maxPlaybackPreRollSamples16k = Int(round((16_000.0 * playbackPreRollMs) / 1000.0))
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let lock = KhuuStateLock(initialState: State())
 
     public init(initialConfig: LiveSpeechGateConfig? = nil) {
         if let initialConfig {
@@ -191,8 +190,8 @@ public final class LiveSpeechGate: Sendable {
 
     public func hasRecentSpeechActivity(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000, windowMs: Double = 5000) -> Bool {
         lock.withLock { state in
-            if state.gateOpen { return true }
-            guard nowMs.isFinite, windowMs.isFinite, state.lastGateOpenAtMs > 0 else { return false }
+            if state.hasSpeechInTurn || state.gateOpen { return true }
+            guard state.lastGateOpenAtMs > 0 else { return false }
             return (nowMs - state.lastGateOpenAtMs) <= windowMs
         }
     }
@@ -218,21 +217,17 @@ public final class LiveSpeechGate: Sendable {
         for part in decoded {
             combined.append(part)
         }
-
-        let alignedMax = max(2, maxSingleFrameBytes - (maxSingleFrameBytes % 2))
-        if totalBytes <= alignedMax {
+        if totalBytes <= maxSingleFrameBytes {
             return [combined.base64EncodedString()]
         }
-
-        var output: [String] = []
-        output.reserveCapacity((totalBytes + alignedMax - 1) / alignedMax)
-        var offset = 0
-        while offset < totalBytes {
-            let end = min(totalBytes, offset + alignedMax)
-            output.append(combined.subdata(in: offset..<end).base64EncodedString())
-            offset = end
+        let splitBytes = (totalBytes / 4) * 2
+        if splitBytes < 2 || splitBytes >= totalBytes {
+            return [combined.base64EncodedString()]
         }
-        return output
+        return [
+            combined.subdata(in: 0..<splitBytes).base64EncodedString(),
+            combined.subdata(in: splitBytes..<totalBytes).base64EncodedString(),
+        ]
     }
 
     private enum EvalAction {
@@ -314,10 +309,8 @@ public final class LiveSpeechGate: Sendable {
 
             if input.isRejectedNoise {
                 state.consecutiveSoftMs = 0
-            } else if frameRms >= activeThreshold || (!input.playbackActive && input.isProcessorSpeech) {
-                // Neural VAD classifies quiet speaker bleed during TTS playback as
-                // speech; never let it satisfy onset while playback is active.
-                state.consecutiveSoftMs = min(1000.0, state.consecutiveSoftMs + onsetStepMs)
+            } else if frameRms >= activeThreshold {
+                state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
             } else {
                 state.consecutiveSoftMs = 0
             }
@@ -381,9 +374,6 @@ public final class LiveSpeechGate: Sendable {
                         )
                     )
                 }
-                // Hangover just closed: clear onset accumulator so the next frame
-                // cannot re-open immediately on a single 20 ms frame.
-                state.consecutiveSoftMs = 0
             }
 
             let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples

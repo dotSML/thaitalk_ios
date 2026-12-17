@@ -1,3 +1,4 @@
+import KhuuCore
 import UIKit
 import XCTest
 @testable import Khuu

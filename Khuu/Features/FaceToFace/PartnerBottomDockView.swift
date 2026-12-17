@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Bottom dock for one F2F pane: pinned HealthBanner (bottom pane), PTT/hold-to-talk mic bar, Auto Live status bar, and text composer.

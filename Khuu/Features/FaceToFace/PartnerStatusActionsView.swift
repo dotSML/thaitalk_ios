@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Header strip (speaker pill, EN/ET switch, history stepper, status chips, Listen/Slow/Fix) for one F2F pane.

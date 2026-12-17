@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// One side of the Face-to-Face split screen, composing status header, turn stage, bottom dock, and in-pane profile card.

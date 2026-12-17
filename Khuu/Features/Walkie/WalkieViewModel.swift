@@ -1,3 +1,4 @@
+import KhuuCore
 import AVFAudio
 import Foundation
 import Observation
@@ -927,7 +928,7 @@ public final class WalkieViewModel {
         room = res.room
         mySlot = res.slot
         members = res.members
-        messages = Self.sortedMessages(res.messages)
+        messages = WalkieLogic.sortedMessages(res.messages)
         savedRoomCode = res.room.roomCode
         persistence.saveWalkieRoom(res.room.roomCode)
 
@@ -972,7 +973,7 @@ public final class WalkieViewModel {
             room = r
             mySlot = slot
             members = m
-            messages = Self.sortedMessages(msgs)
+            messages = WalkieLogic.sortedMessages(msgs)
         case .roomUpdated(let r):
             guard room?.roomCode == r.roomCode else { return }
             room = r
@@ -1011,31 +1012,15 @@ public final class WalkieViewModel {
         }
     }
 
-    private static func sortedMessages(_ input: [WalkieMessage]) -> [WalkieMessage] {
-        let sorted = input.sorted {
-            if $0.clientCreatedAtMs != $1.clientCreatedAtMs {
-                return $0.clientCreatedAtMs < $1.clientCreatedAtMs
-            }
-            return $0.id < $1.id
-        }
-        return sorted.count > 250 ? Array(sorted.suffix(250)) : sorted
-    }
-
     private func upsertMessage(_ msg: WalkieMessage) {
-        var updated = messages
-        if let idx = updated.firstIndex(where: { $0.id == msg.id }) {
-            updated[idx] = msg
-        } else {
-            updated.append(msg)
-        }
-        let sorted = Self.sortedMessages(updated)
+        let sorted = WalkieLogic.upsertMessage(msg, into: messages)
         if sorted != messages {
             messages = sorted
         }
     }
 
     private func targetLanguage(for source: LanguageCode, partnerLanguage: PartnerLanguage) -> LanguageCode {
-        source == .th ? (partnerLanguage == .et ? .et : .en) : .th
+        WalkieLogic.targetLanguage(for: source, partnerLanguage: partnerLanguage)
     }
 
     private func recentContext(limit: Int) -> [ContextMessage] {

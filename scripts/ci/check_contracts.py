@@ -258,10 +258,13 @@ def validate_repo(repo_root: Path) -> list[str]:
     if errors:
         return errors
 
-    # 2. Load Swift protocol sources individually for per-file validation
+    # 2. Load Swift protocol sources individually for per-file validation.
+    # Pure DTOs, wire frames, URL builders and the guardrail live in the KhuuCore SwiftPM
+    # package; platform networking clients remain in the app target.
+    core_dir = repo_root / "Packages" / "KhuuCore" / "Sources" / "KhuuCore" / "Core"
     try:
-        models_src = _read_text(repo_root / "Khuu/Protocol/KhuuModels.swift")
-        frames_src = _read_text(repo_root / "Khuu/Protocol/LiveWireFrames.swift")
+        models_src = _read_text(core_dir / "KhuuModels.swift")
+        frames_src = _read_text(core_dir / "LiveWireFrames.swift")
         api_src = _read_text(repo_root / "Khuu/Protocol/KhuuAPIClient.swift")
         live_ws_src = _read_text(repo_root / "Khuu/Protocol/LiveWebSocketClient.swift")
         walkie_ws_src = _read_text(repo_root / "Khuu/Protocol/WalkieWebSocketClient.swift")
@@ -282,9 +285,9 @@ def validate_repo(repo_root: Path) -> list[str]:
         if field not in frames_src:
             errors.append(f"LiveWireFrames.swift missing zero-drift frame field: {field}")
 
-    guardrail_path = repo_root / "Khuu" / "Protocol" / "TranslationGuardrail.swift"
+    guardrail_path = core_dir / "TranslationGuardrail.swift"
     if not guardrail_path.is_file():
-        errors.append("Missing Khuu/Protocol/TranslationGuardrail.swift")
+        errors.append("Missing Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift")
     else:
         guardrail_src = guardrail_path.read_text(encoding="utf-8")
         for reason in REQUIRED_GUARDRAIL_REASONS:

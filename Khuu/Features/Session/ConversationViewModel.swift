@@ -1,88 +1,9 @@
+import KhuuCore
 import AVFAudio
 import Foundation
 import Observation
 import os
 import UIKit
-
-/// Thread-safe bridge coordinating manual turn audio buffering before WebSocket `ready`.
-private final class ManualHandshakeBuffer: @unchecked Sendable {
-    private struct State {
-        var mode: String? = nil
-        var isReady: Bool = false
-        var bufferedFrames: [String] = []
-    }
-
-    private let lock = OSAllocatedUnfairLock(initialState: State())
-
-    private static func maxBufferedFrames(for mode: String?) -> Int {
-        mode == "auto" ? 75 : 250
-    }
-
-    private static func coalesceFrames(_ frames: [String], maxBytes: Int = 6_400) -> [String] {
-        guard !frames.isEmpty else { return [] }
-        var combined = Data()
-        for frame in frames {
-            if let data = Data(base64Encoded: frame), !data.isEmpty {
-                combined.append(data)
-            }
-        }
-        let evenCount = combined.count - (combined.count % 2)
-        guard evenCount > 0 else { return [] }
-        let alignedMax = max(2, maxBytes - (maxBytes % 2))
-        var output: [String] = []
-        var offset = 0
-        while offset < evenCount {
-            let end = min(evenCount, offset + alignedMax)
-            output.append(combined.subdata(in: offset..<end).base64EncodedString())
-            offset = end
-        }
-        return output
-    }
-
-    func reset(mode: String?) {
-        lock.withLock { state in
-            state.mode = mode
-            state.isReady = false
-            state.bufferedFrames.removeAll(keepingCapacity: false)
-        }
-    }
-
-    func isReady() -> Bool {
-        lock.withLock { $0.isReady }
-    }
-
-    /// Returns frames that should be sent immediately over WS (empty when buffered pre-ready).
-    /// In manual and auto modes pre-ready onset audio is retained briefly so speech that starts
-    /// before the WebSocket handshake completes is never lost.
-    func acceptCapturedFrames(_ frames: [String]) -> [String] {
-        lock.withLock { state in
-            guard (state.mode == "manual" || state.mode == "auto"), !state.isReady else {
-                return frames
-            }
-            let cap = Self.maxBufferedFrames(for: state.mode)
-            for frame in frames where state.bufferedFrames.count < cap {
-                state.bufferedFrames.append(frame)
-            }
-            return []
-        }
-    }
-
-    /// Delivers `.activityStart` + coalesced pre-ready audio while holding the lock so live
-    /// `dspQueue` frames cannot overtake the handshake queue; only then flips `isReady = true`.
-    func markReadyAndDrain(
-        deliverControl: () -> Void,
-        sendAudio: ([String]) -> Void
-    ) {
-        lock.withLockUnchecked { state in
-            guard !state.isReady else { return }
-            deliverControl()
-            let chunks = Self.coalesceFrames(state.bufferedFrames)
-            state.bufferedFrames.removeAll(keepingCapacity: false)
-            sendAudio(chunks)
-            state.isReady = true
-        }
-    }
-}
 
 /// Main @Observable coordinator for Face-to-Face and Gathering live translation sessions.
 @MainActor
@@ -159,13 +80,9 @@ public final class ConversationViewModel {
     private var streamWatchdogTask: Task<Void, Never>?
     private var volatileDebounceTask: Task<Void, Never>?
     private var playbackProgressTask: Task<Void, Never>?
-    private var lastServerFrameAtMs: Double = 0
-    private var awaitingServerSinceMs: Double? = nil
     internal static let streamStallThresholdMs: Double = 6_000
-    private var stallFirstObservedAtMs: Double? = nil
-    private var didForceReconnectForStall = false
-    private var seenTurnSignatures: [String: String] = [:]
-    private var seenTurnSignatureOrder: [String] = []
+    private var streamWatchdog = LiveStreamWatchdog()
+    private var turnSignatures = TurnSignatureRegistry()
     private var lastTurnCommitMonotonicMs: Double? = nil
     private var pendingDeactivateSafetyTask: Task<Void, Never>? = nil
     private var isBackTranslationInFlight = false
@@ -443,8 +360,7 @@ public final class ConversationViewModel {
         gatheringSpeakers.removeAll()
         turnBuffer.clear()
         activeTurns = []
-        seenTurnSignatures.removeAll()
-        seenTurnSignatureOrder.removeAll()
+        turnSignatures.reset()
         lastTurnCommitMonotonicMs = nil
         persistence.saveTurns([])
         if isAutoLiveActive {
@@ -671,14 +587,11 @@ public final class ConversationViewModel {
         pendingDeactivateAfterPlayback = false
         pendingDeactivateSafetyTask?.cancel()
         pendingDeactivateSafetyTask = nil
-        seenTurnSignatures.removeAll()
-        seenTurnSignatureOrder.removeAll()
+        turnSignatures.reset()
         gatheringSpeakers.removeAll()
         lastTurnCommitMonotonicMs = nil
-        stallFirstObservedAtMs = nil
-        didForceReconnectForStall = false
-        lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
-        awaitingServerSinceMs = nil
+        streamWatchdog.reset()
+        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
         isStreamStalled = false
         isHoldingFinalizedTurn = false
         checkingMeaningTurnId = nil
@@ -757,14 +670,11 @@ public final class ConversationViewModel {
         pendingDeactivateSafetyTask?.cancel()
         pendingDeactivateSafetyTask = nil
 
-        seenTurnSignatures.removeAll()
-        seenTurnSignatureOrder.removeAll()
+        turnSignatures.reset()
         gatheringSpeakers.removeAll()
         lastTurnCommitMonotonicMs = nil
-        stallFirstObservedAtMs = nil
-        didForceReconnectForStall = false
-        lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
-        awaitingServerSinceMs = nil
+        streamWatchdog.reset()
+        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
         isStreamStalled = false
         isHoldingFinalizedTurn = false
         checkingMeaningTurnId = nil
@@ -910,9 +820,7 @@ public final class ConversationViewModel {
         livePlaybackDurationMs = 0
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
-        awaitingServerSinceMs = nil
-        stallFirstObservedAtMs = nil
-        didForceReconnectForStall = false
+        streamWatchdog.reset()
         isStreamStalled = false
         checkingMeaningTurnId = nil
 
@@ -1601,17 +1509,14 @@ public final class ConversationViewModel {
             Task { @MainActor [weak self] in
                 guard let self, self.isAutoLiveActive else { return }
                 updateLiveState(.reconnecting)
-                self.awaitingServerSinceMs = nil
+                self.streamWatchdog.reset()
                 self.isStreamStalled = false
                 self.diagnostics.isStreamStalled = false
                 self.diagnostics.reconnectAttempts = attempt
                 self.diagnostics.wsReconnectCount += 1
                 self.turnBuffer.clear()
                 self.activeTurns = []
-                self.seenTurnSignatures.removeAll()
-                self.seenTurnSignatureOrder.removeAll()
-                self.stallFirstObservedAtMs = nil
-                self.didForceReconnectForStall = false
+                self.turnSignatures.reset()
                 self.lastTurnCommitMonotonicMs = nil
                 self.haptics?.play(.connectionWarning)
                 self.syncCarPlaySurfaces(immediate: true)
@@ -2012,78 +1917,34 @@ public final class ConversationViewModel {
 
     private func noteServerFrameReceived(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
         let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
-        lastServerFrameAtMs = safeNowMs
-        stallFirstObservedAtMs = nil
-        didForceReconnectForStall = false
-        if awaitingServerSinceMs != nil {
-            awaitingServerSinceMs = safeNowMs
-        }
-        if isStreamStalled {
+        let wasStalled = streamWatchdog.noteServerFrame(nowMs: safeNowMs)
+        if wasStalled || isStreamStalled {
             isStreamStalled = false
             diagnostics.isStreamStalled = false
         }
     }
 
     internal func evaluateStreamWatchdog(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
-        guard liveMode != nil,
-              liveState != .idle,
-              liveState != .connecting,
-              liveState != .reconnecting else {
-            awaitingServerSinceMs = nil
-            stallFirstObservedAtMs = nil
-            if isStreamStalled {
-                isStreamStalled = false
-                diagnostics.isStreamStalled = false
-            }
-            return
+        let decision = streamWatchdog.evaluate(
+            liveMode: liveMode,
+            liveState: liveState,
+            activeTurnsCount: activeTurns.count,
+            isVoiceDetected: isVoiceDetected,
+            nowMs: nowMs
+        )
+        if decision.stallStateChanged {
+            isStreamStalled = decision.stalled
+            diagnostics.isStreamStalled = decision.stalled
         }
-
-        // Only expect server JSON frames while actively translating, holding an in-flight
-        // turn, or streaming live Auto speech — never during quiet idle listening.
-        let expectingServerResponse =
-            liveState == .translating ||
-            !activeTurns.isEmpty ||
-            (liveMode == "auto" && liveState == .speaking && isVoiceDetected)
-
-        guard expectingServerResponse else {
-            awaitingServerSinceMs = nil
-            stallFirstObservedAtMs = nil
-            if isStreamStalled {
-                isStreamStalled = false
-                diagnostics.isStreamStalled = false
-            }
-            return
-        }
-
-        if awaitingServerSinceMs == nil {
-            awaitingServerSinceMs = nowMs
-        }
-        let baselineMs = max(lastServerFrameAtMs, awaitingServerSinceMs ?? nowMs)
-        let stalled = (nowMs - baselineMs) > Self.streamStallThresholdMs
-        if stalled != isStreamStalled {
-            isStreamStalled = stalled
-            diagnostics.isStreamStalled = stalled
-        }
-        if stalled {
-            if stallFirstObservedAtMs == nil {
-                stallFirstObservedAtMs = nowMs
-            }
-            if liveMode == "auto",
-               let since = stallFirstObservedAtMs,
-               (nowMs - since) >= 15_000,
-               !didForceReconnectForStall {
-                didForceReconnectForStall = true
-                ws.forceReconnect()
-            }
-        } else {
-            stallFirstObservedAtMs = nil
+        if decision.shouldForceReconnect {
+            ws.forceReconnect()
         }
     }
 
     private func startStreamWatchdog() {
         streamWatchdogTask?.cancel()
-        lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
-        awaitingServerSinceMs = nil
+        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        streamWatchdog.awaitingServerSinceMs = nil
         streamWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -2315,18 +2176,7 @@ public final class ConversationViewModel {
     }
 
     private func registerTurnSignature(key: String, signature: String) -> Bool {
-        if let existing = seenTurnSignatures[key], existing == signature {
-            return false
-        }
-        if seenTurnSignatures[key] == nil {
-            seenTurnSignatureOrder.append(key)
-        }
-        seenTurnSignatures[key] = signature
-        while seenTurnSignatureOrder.count > 256 {
-            let oldest = seenTurnSignatureOrder.removeFirst()
-            seenTurnSignatures.removeValue(forKey: oldest)
-        }
-        return true
+        turnSignatures.register(key: key, signature: signature)
     }
 
     @discardableResult

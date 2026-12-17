@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 public struct AdaptiveEchoShieldConfig: Sendable, Equatable {
     public var decayMinMs: Double?
@@ -89,7 +88,7 @@ public final class AdaptiveEchoShield: Sendable {
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
     }
 
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let lock = KhuuStateLock(initialState: State())
 
     public init(initialConfig: AdaptiveEchoShieldConfig? = nil) {
         if let initialConfig {

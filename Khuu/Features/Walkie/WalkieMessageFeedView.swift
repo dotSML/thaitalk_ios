@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Walkie-Talkie message feed with day separators, PWA-styled bubbles, partner speaking pill, and localized empty state.

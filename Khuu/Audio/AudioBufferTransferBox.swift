@@ -1,3 +1,4 @@
+import KhuuCore
 import AVFAudio
 
 /// Synchronous, single-owner transfer wrapper for `AVAudioConverter`'s `@Sendable`

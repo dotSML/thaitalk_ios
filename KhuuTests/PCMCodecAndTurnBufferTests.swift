@@ -1,3 +1,4 @@
+import KhuuCore
 import Foundation
 import XCTest
 @testable import Khuu
@@ -134,11 +135,12 @@ final class PCMCodecAndTurnBufferTests: XCTestCase {
         XCTAssertEqual(completed1.input, "Hello ")
         XCTAssertEqual(completed1.output, "สวัสดีครับ")
 
-        // Stale turn with non-empty output MUST also be pruned once maxAgeMs elapses
+        // TS parity: output-bearing turns are never pruned as stale input-only entries
         buffer.appendOutput(text: "Partial", turnId: 2, nowMs: 1100, sourceLang: .th, targetLang: .en)
         let pruned = buffer.pruneStaleTurnIds(nowMs: 30_000, maxAgeMs: 25_000)
-        XCTAssertEqual(pruned, [2])
-        XCTAssertFalse(buffer.hasAnyContent)
+        XCTAssertEqual(pruned, [])
+        XCTAssertTrue(buffer.hasAnyContent)
+        buffer.clear()
 
         // 8-turn FIFO eviction
         for id in 1...10 {
@@ -150,8 +152,8 @@ final class PCMCodecAndTurnBufferTests: XCTestCase {
         XCTAssertNotNil(buffer.getTurn(10))
         buffer.clear()
 
-        // Multi-turn completeTurnOrDrain preserves metadata, provisional fallback, and shifts uncertainSpans
-        buffer.setProvisionalInput(turnId: 10, text: "Meet at Ari", sourceLang: .en, targetLang: .th, nowMs: 2000)
+        // Multi-turn completeTurnOrDrain preserves metadata and shifts uncertainSpans
+        buffer.appendInput(text: "Meet at Ari", turnId: 10, nowMs: 2000, sourceLang: .en, targetLang: .th)
         buffer.setInputMetadata(
             turnId: 10,
             meta: LiveTurnInputMetadata(
@@ -178,8 +180,9 @@ final class PCMCodecAndTurnBufferTests: XCTestCase {
         let drained = buffer.completeTurnOrDrain(turnId: 99, drainWhenMissing: true)
         XCTAssertEqual(drained.input, "Meet at Ari at 7")
         XCTAssertEqual(drained.output, "เจอกันที่อารีย์ตอนทุ่มนึง")
-        XCTAssertEqual(drained.sourceLang, .en)
-        XCTAssertEqual(drained.targetLang, .th)
+        // TS parity: multi-turn drain returns no per-language hint
+        XCTAssertNil(drained.sourceLang)
+        XCTAssertNil(drained.targetLang)
         XCTAssertEqual(drained.avgConfidence ?? 0, 0.8, accuracy: 0.001)
         XCTAssertEqual(drained.speakerId, "spk_1")
         XCTAssertEqual(drained.speakerLabel, "Guest 1")

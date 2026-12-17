@@ -1,3 +1,4 @@
+import KhuuCore
 import Foundation
 import XCTest
 @testable import Khuu

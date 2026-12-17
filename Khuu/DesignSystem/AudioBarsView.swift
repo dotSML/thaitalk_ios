@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Smooth GPU-scaled 4-bar voice level indicator matching Khuu's AudioBars (2pt wide, 2pt gap, 16pt tall).

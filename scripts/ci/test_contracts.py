@@ -19,6 +19,11 @@ def _copy_minimal_repo(tmp: str) -> Path:
     copy_root = Path(tmp) / "repo"
     for rel in ("contracts", "Khuu", "KhuuWidgets"):
         shutil.copytree(REPO_ROOT / rel, copy_root / rel)
+    package_root = REPO_ROOT / "Packages" / "KhuuCore"
+    target_root = copy_root / "Packages" / "KhuuCore"
+    target_root.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(package_root / "Package.swift", target_root / "Package.swift")
+    shutil.copytree(package_root / "Sources", target_root / "Sources")
     return copy_root
 
 

@@ -1,3 +1,4 @@
+import KhuuCore
 import Foundation
 import XCTest
 @testable import Khuu
@@ -290,22 +291,26 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertTrue(bargeRes.gateOpen)
     }
 
-    func testCoalesceSplitsLargePreRollIntoEvenAlignedChunksWithinLimit() {
+    func testCoalesceSplitsLargePreRollIntoOneOrTwoLosslessAlignedFrames() {
         let singleChunk = Data(repeating: 0x2A, count: 640).base64EncodedString()
-        // 32 chunks * 640 bytes = 20,480 bytes (> 3 * 6400)
+        // 32 chunks * 640 bytes = 20,480 bytes (> 6400) -> 2 balanced sample-aligned frames (TS parity)
         let chunks = Array(repeating: singleChunk, count: 32)
         let coalesced = LiveSpeechGate.coalescePcm16Base64Chunks(chunks, maxSingleFrameBytes: 6400)
 
-        XCTAssertEqual(coalesced.count, 4) // 6400 + 6400 + 6400 + 1280
+        XCTAssertEqual(coalesced.count, 2) // 10,240 + 10,240
         var totalBytes = 0
         for part in coalesced {
             let bytes = Data(base64Encoded: part)?.count ?? 0
-            XCTAssertLessThanOrEqual(bytes, 6400)
             XCTAssertEqual(bytes % 2, 0)
             XCTAssertGreaterThan(bytes, 0)
             totalBytes += bytes
         }
         XCTAssertEqual(totalBytes, 20_480)
+
+        // Small bursts <= max still coalesce into a single frame.
+        let small = LiveSpeechGate.coalescePcm16Base64Chunks(Array(chunks.prefix(4)), maxSingleFrameBytes: 6400)
+        XCTAssertEqual(small.count, 1)
+        XCTAssertEqual(Data(base64Encoded: small[0])?.count, 4 * 640)
     }
 
     func testPlaybackProcessorSpeechQuietBleedNeverOpensOrOscillatesGate() {

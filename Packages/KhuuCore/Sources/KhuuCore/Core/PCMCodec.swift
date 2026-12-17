@@ -251,12 +251,13 @@ public enum PCMCodec {
         fadeMs: Double = 15.0,
         sampleRate: Double = 16_000.0
     ) -> String {
-        guard var data = Data(base64Encoded: base64) else { return base64 }
-        let sampleCount = data.count / 2
+        guard let decoded = Data(base64Encoded: base64) else { return base64 }
+        let sampleCount = decoded.count / 2
         guard sampleCount > 0 else { return base64 }
-        let safeFadeMs = fadeMs.isFinite ? max(0, fadeMs) : 15.0
+        let safeFadeMs = (fadeMs.isFinite && fadeMs > 0) ? fadeMs : 15.0
         let safeSampleRate = (sampleRate.isFinite && sampleRate > 0) ? sampleRate : 16_000.0
-        let fadeSamples = max(1, min(sampleCount, Int(round((safeFadeMs / 1000.0) * safeSampleRate))))
+        let fadeSamples = max(1, min(sampleCount, Int(jsRound((safeFadeMs / 1000.0) * safeSampleRate))))
+        var data = Data(decoded.prefix(sampleCount * 2))
         let startIdx = sampleCount - fadeSamples
         data.withUnsafeMutableBytes { rawBuf in
             for k in 0..<fadeSamples {
@@ -265,7 +266,7 @@ public enum PCMCodec {
                 let rawSample = rawBuf.loadUnaligned(fromByteOffset: byteOffset, as: Int16.self)
                 let sample = Double(Int16(littleEndian: rawSample))
                 let gain = 0.5 * (1.0 + cos((Double.pi * Double(k + 1)) / Double(fadeSamples)))
-                let faded = Int16(max(-32768.0, min(32767.0, round(sample * gain))))
+                let faded = Int16(max(-32768.0, min(32767.0, jsRound(sample * gain))))
                 rawBuf.storeBytes(of: faded.littleEndian, toByteOffset: byteOffset, as: Int16.self)
             }
         }

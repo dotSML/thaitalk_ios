@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Primary Face-to-Face dual-pane screen (across-the-table 180° top rotation + iPad/landscape side-by-side).

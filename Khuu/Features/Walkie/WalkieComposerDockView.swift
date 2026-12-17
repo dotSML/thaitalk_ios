@@ -1,3 +1,4 @@
+import KhuuCore
 import SwiftUI
 
 /// Walkie-Talkie bottom composer dock: hold-to-talk + tap-latch mic, slide-up cancel, timer, rose halo, and collapsible keyboard.

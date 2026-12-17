@@ -37,7 +37,10 @@ public enum LiveTurnLanguageResolver {
         let safePartner: LanguageCode = partner == .th ? .en : partner
 
         if let speaker {
-            return speaker == .th ? (.th, safePartner) : (safePartner, .th)
+            if speaker == .th {
+                return (.th, safePartner)
+            }
+            return (speaker, .th)
         }
         if let s = hintSource, let t = hintTarget, (s == .th) != (t == .th) {
             return (s == .th ? .th : safePartner, t == .th ? .th : safePartner)
@@ -61,8 +64,26 @@ public enum LiveTurnLanguageResolver {
         return (safePartner, .th)
     }
 
-    /// Script-based detection: Thai if Thai letters dominate (excluding Thai digits/currency/punctuation),
-    /// counting both ASCII Latin and Estonian diacritic letters on the partner side.
+    private static let thaiGrammarMarker = try! NSRegularExpression(
+        pattern: "(?:นะ|ครับ|ค่ะ|คะ|มั้ย|ไหม|ป่าว|เหรอ|หรือ|ยัง|แล้ว|อยู่|หน่อย|กัน|เลย|มาก|ไป|มา|ไม่|ได้|จะ|ให้|เอา|อยาก|ต้อง|ซื้อ|กิน|ดู|สั่ง|ส่ง|ชอบ|จอง|เจอ|ที่|ใช้|กำลัง|เพิ่ง)"
+    )
+    private static let enFunctionWord = try! NSRegularExpression(
+        pattern: "\\b(?:i|you|we|they|he|she|it|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|us|get|want|to|for|with|from|this|that|what|where|when|why|how)\\b",
+        options: [.caseInsensitive]
+    )
+    private static let etFunctionWord = try! NSRegularExpression(
+        pattern: "\\b(?:ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)\\b",
+        options: [.caseInsensitive]
+    )
+    private static let lowercaseThe = try! NSRegularExpression(pattern: "\\bthe\\b")
+
+    private static func regexMatches(_ regex: NSRegularExpression, _ text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    /// Script-based detection matching `detectPrimaryLanguage` in `liveTranscriptLogic.ts`:
+    /// Thai if Thai letters dominate (excluding Thai digits/currency/punctuation), or when Thai
+    /// grammar particles frame partner-language loanwords without partner function words.
     public static func detectPrimaryLanguage(_ text: String, partner: LanguageCode) -> LanguageCode {
         let safePartner: LanguageCode = partner == .th ? .en : partner
         var thai = 0
@@ -76,10 +97,15 @@ public enum LiveTurnLanguageResolver {
         }
         if thai == 0 { return safePartner }
         if latin == 0 { return .th }
-        // Weight Thai script presence so a Thai sentence with an embedded English place/brand
-        // name (e.g. "Starbucks Siam Paragon") still resolves as Thai, while a lone Thai word
-        // inside a longer Estonian/English sentence still resolves to the partner language.
-        return (thai * 2) > latin ? .th : safePartner
+        if thai > latin { return .th }
+        let hasPartnerFunctionWord =
+            regexMatches(enFunctionWord, text) ||
+            regexMatches(lowercaseThe, text) ||
+            (safePartner == .et && regexMatches(etFunctionWord, text))
+        if thai >= 2 && regexMatches(thaiGrammarMarker, text) && !hasPartnerFunctionWord {
+            return .th
+        }
+        return safePartner
     }
 
     private static func isThaiLetterScalar(_ scalar: UnicodeScalar) -> Bool {

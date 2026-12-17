@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(NaturalLanguage)
 import NaturalLanguage
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -188,6 +190,7 @@ public enum TranslationGuardrail {
 
     /// `NLTokenizer(unit: .word)` with Thai language set for unspaced Thai text.
     public static func thaiWordTokens(_ text: String) -> [String] {
+        #if canImport(NaturalLanguage)
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.setLanguage(.thai)
         tokenizer.string = text
@@ -198,11 +201,18 @@ public enum TranslationGuardrail {
             return true
         }
         return tokens
+        #else
+        return text
+            .split(whereSeparator: \.isWhitespace)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        #endif
     }
 
     /// Constrains `NLLanguageRecognizer` to Thai and English for script/dialect detection.
     public static func constrainedLanguage(of text: String) -> LanguageCode? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        #if canImport(NaturalLanguage)
         let recognizer = NLLanguageRecognizer()
         recognizer.languageConstraints = [.thai, .english]
         recognizer.processString(text)
@@ -210,11 +220,18 @@ public enum TranslationGuardrail {
         case .thai?: return .th
         case .english?: return .en
         default:
-            let thai = text.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
-            let latin = text.unicodeScalars.filter { isLatinLetter($0) }.count
-            if thai == 0 && latin == 0 { return nil }
-            return thai >= latin ? .th : .en
+            return scriptLanguage(of: text)
         }
+        #else
+        return scriptLanguage(of: text)
+        #endif
+    }
+
+    private static func scriptLanguage(of text: String) -> LanguageCode? {
+        let thai = text.unicodeScalars.filter { $0.value >= 0x0E00 && $0.value <= 0x0E7F }.count
+        let latin = text.unicodeScalars.filter { isLatinLetter($0) }.count
+        if thai == 0 && latin == 0 { return nil }
+        return thai >= latin ? .th : .en
     }
 
     private static func isLatinLetter(_ scalar: Unicode.Scalar) -> Bool {
