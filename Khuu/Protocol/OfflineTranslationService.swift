@@ -480,7 +480,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         private let lock = OSAllocatedUnfairLock(uncheckedState: State())
 
         func prepare(_ continuation: CheckedContinuation<String, Error>) {
-            let immediate: Result<String, Error>? = lock.withLock { state in
+            let immediate: Result<String, Error>? = lock.withLockUnchecked { state in
                 state.continuation = continuation
                 return state.settled ? state.pendingResult : nil
             }
@@ -490,7 +490,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
 
         func attach(_ task: SFSpeechRecognitionTask) {
-            let shouldCancel = lock.withLock { state -> Bool in
+            let shouldCancel = lock.withLockUnchecked { state -> Bool in
                 if state.settled { return true }
                 state.task = task
                 return false
@@ -502,7 +502,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         func finish(_ result: Result<String, Error>) {
             let (continuation, taskToCancel): (CheckedContinuation<String, Error>?, SFSpeechRecognitionTask?) =
-                lock.withLock { state in
+                lock.withLockUnchecked { state in
                     guard !state.settled else { return (nil, nil) }
                     state.settled = true
                     state.pendingResult = result
