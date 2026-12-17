@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit && oxlint --type-aware && eslint .",
-    "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\""
+    "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" && tsx --test \"evals/**/*.test.ts\"",
+    "eval": "tsx evals/run.ts",
+    "eval:validate": "tsx evals/validate.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

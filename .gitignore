@@ -12,3 +12,4 @@ xcuserdata/
 *.xcuserstate
 
 backend/node_modules
+backend/evals/reports/

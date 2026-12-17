@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeAsrScore,
+  computeChrF,
+  isRequiredScriptOk,
+  scoreDeterministic,
+} from './scorers.ts';
+import {
+  containsNormalizedTerm,
+  normalizeExact,
+  normalizeMatchText,
+  tokenizeWords,
+} from './normalize.ts';
+import { makeResolvedCase } from './testSupport.ts';
+
+test('computeChrF returns 1 for identical text, 0 when one side is empty, and ranks closer translations higher', () => {
+  assert.equal(computeChrF('สวัสดีครับ', 'สวัสดีครับ'), 1);
+  assert.equal(computeChrF('hello', 'hello'), 1);
+  assert.equal(computeChrF('', ''), 1);
+  assert.equal(computeChrF('hello', ''), 0);
+  assert.equal(computeChrF('', 'hello'), 0);
+  const close = computeChrF('อร่อยมากเลยนะ', 'อร่อยมากนะ');
+  const far = computeChrF('รถไฟออกตอนเช้า', 'อร่อยมากนะ');
+  assert.ok(close > far, `expected ${close} > ${far}`);
+  assert.ok(close > 0 && close < 1);
+});
+
+test('normalized term matching respects Latin/digit boundaries while allowing Thai substrings and Thai digits', () => {
+  const haystack = normalizeMatchText('The total is 500 baht.');
+  assert.equal(containsNormalizedTerm(haystack, normalizeMatchText('500')), true);
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('The total is 1500 baht.'), '500'),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('start now'), 'art'),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('start now'), 'start'),
+    true
+  );
+  const thai = normalizeMatchText('สวัสดีครับวันนี้');
+  assert.equal(containsNormalizedTerm(thai, normalizeMatchText('สวัสดี')), true);
+  // Thai digits normalize to ASCII digits.
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('ราคา ๕๐๐ บาท'), '500'),
+    true
+  );
+  assert.equal(normalizeExact('  Hello,   World! '), 'hello world');
+});
+
+test('tokenizeWords handles Thai without spaces and falls back cleanly', () => {
+  const thaiTokens = tokenizeWords('อยากกินข้าว', 'th');
+  assert.ok(thaiTokens.length >= 2);
+  const enTokens = tokenizeWords('Hello there, friend!', 'en');
+  assert.deepEqual(enTokens, ['hello', 'there', 'friend']);
+});
+
+test('scoreDeterministic passes a clean translation with terms, glossary, and correct script', () => {
+  const evalCase = makeResolvedCase({
+    sourceText: 'Send me the location on LINE.',
+    references: ['ส่งโลเคชั่นมาใน LINE หน่อยได้ไหม'],
+    targetLang: 'th',
+    requiredTerms: ['LINE'],
+    forbiddenTerms: ['โทร'],
+    partnerProfile: {
+      politeParticle: 'none',
+      register: 'casual',
+      customGlossary: { location: 'โลเคชั่น' },
+    },
+  });
+  const score = scoreDeterministic({
+    evalCase,
+    outputText: 'ส่งโลเคชั่นมาใน LINE หน่อยได้ไหม',
+    status: 'translated',
+  });
+  assert.equal(score.guardrail.ok, true);
+  assert.equal(score.statusMatched, true);
+  assert.equal(score.exactReferenceMatch, true);
+  assert.equal(score.chrF, 1);
+  assert.deepEqual(score.requiredTerms.missing, []);
+  assert.equal(score.glossaryTerms.matchedCount, 1);
+  assert.deepEqual(score.forbiddenTerms.hits, []);
+  assert.equal(score.scriptOk, true);
+  assert.equal(score.passed, true);
+});
+
+test('scoreDeterministic flags missing required terms, forbidden hits, wrong script, and guardrail rejection', () => {
+  const evalCase = makeResolvedCase({
+    sourceText: 'The total is 450 baht.',
+    references: ['ทั้งหมด 450 บาทนะ'],
+    targetLang: 'th',
+    requiredTerms: ['450'],
+    forbiddenTerms: ['ฟรี'],
+  });
+  const missing = scoreDeterministic({
+    evalCase,
+    outputText: 'ทั้งหมดห้าร้อยบาทฟรีนะ',
+    status: 'translated',
+  });
+  assert.deepEqual(missing.requiredTerms.missing, ['450']);
+  assert.deepEqual(missing.forbiddenTerms.hits, ['ฟรี']);
+  assert.equal(missing.passed, false);
+
+  const wrongScript = scoreDeterministic({
+    evalCase,
+    outputText: '450 baht total',
+    status: 'translated',
+  });
+  assert.equal(wrongScript.scriptOk, false);
+  assert.equal(wrongScript.passed, false);
+
+  const rejected = scoreDeterministic({
+    evalCase,
+    outputText: '',
+    status: undefined,
+    guardrailRejection: { reason: 'meta_commentary', detail: 'meta phrase' },
+  });
+  assert.equal(rejected.guardrail.ok, false);
+  assert.equal(rejected.guardrail.reason, 'meta_commentary');
+  assert.equal(rejected.passed, false);
+});
+
+test('scoreDeterministic handles noop expectations and status mismatch', () => {
+  const noiseCase = makeResolvedCase({
+    id: 'noise',
+    sourceText: 'اثاث',
+    references: [],
+    expectedStatus: 'noop_noise',
+    targetLang: 'th',
+  });
+  const silent = scoreDeterministic({
+    evalCase: noiseCase,
+    outputText: '',
+    status: 'noop_noise',
+  });
+  assert.equal(silent.guardrail.ok, true);
+  assert.equal(silent.statusMatched, true);
+  assert.equal(silent.passed, true);
+
+  const spurious = scoreDeterministic({
+    evalCase: noiseCase,
+    outputText: 'สวัสดี',
+    status: 'translated',
+  });
+  assert.equal(spurious.statusMatched, false);
+
+  const translatedExpected = makeResolvedCase();
+  const noopOutput = scoreDeterministic({
+    evalCase: translatedExpected,
+    outputText: '',
+    status: 'noop_noise',
+  });
+  assert.equal(noopOutput.statusMatched, false);
+  assert.equal(noopOutput.passed, false);
+});
+
+test('isRequiredScriptOk requires target script for non-empty output', () => {
+  assert.equal(isRequiredScriptOk('สวัสดี', 'th'), true);
+  assert.equal(isRequiredScriptOk('hello', 'th'), false);
+  assert.equal(isRequiredScriptOk('hello', 'en'), true);
+  assert.equal(isRequiredScriptOk('', 'en'), false);
+  assert.equal(isRequiredScriptOk('Tere õhtust', 'et'), true);
+});
+
+test('computeAsrScore computes normalized exact match, WER, and CER', () => {
+  const exact = computeAsrScore({
+    referenceText: 'Hello there!',
+    hypothesisText: 'hello there',
+    lang: 'en',
+  });
+  assert.equal(exact.normalizedExactMatch, true);
+  assert.equal(exact.wer, 0);
+  assert.equal(exact.cer, 0);
+
+  const wrong = computeAsrScore({
+    referenceText: 'Hello there',
+    hypothesisText: 'Hello chair',
+    lang: 'en',
+  });
+  assert.equal(wrong.normalizedExactMatch, false);
+  assert.ok(wrong.wer !== null && wrong.wer > 0 && wrong.wer <= 1);
+  assert.ok(wrong.cer !== null && wrong.cer > 0);
+
+  const thai = computeAsrScore({
+    referenceText: 'สวัสดีครับ',
+    hypothesisText: 'สวัสดีคับ',
+    lang: 'th',
+  });
+  assert.equal(thai.normalizedExactMatch, false);
+  assert.ok(thai.wer !== null && thai.wer > 0);
+  assert.ok(thai.cer !== null && thai.cer > 0 && thai.cer < 1);
+});

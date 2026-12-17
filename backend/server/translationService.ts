@@ -150,6 +150,9 @@ export async function generateNativeTranslation(params: {
   speakerMemory?: SpeakerMemory;
   partnerProfile?: Partial<PartnerProfile>;
   proMode?: boolean;
+  /** Optional explicit model overrides (eval harness); defaults preserve env-based behavior. */
+  primaryModel?: string;
+  fallbackModel?: string;
   signal?: AbortSignal;
   aiClient?: {
     models: {
@@ -186,8 +189,10 @@ export async function generateNativeTranslation(params: {
   };
 
   const envPrimaryModel = process.env.KHUU_TRANSLATION_MODEL?.trim();
-  const primaryModel = envPrimaryModel || 'gemini-3.5-flash-lite';
+  const primaryModel =
+    params.primaryModel?.trim() || envPrimaryModel || 'gemini-3.5-flash-lite';
   const fallbackModel =
+    params.fallbackModel?.trim() ||
     process.env.KHUU_TRANSLATION_FALLBACK_MODEL?.trim() ||
     'gemini-3.5-flash-lite';
 
@@ -302,6 +307,9 @@ export async function polishRegisterTranslation(params: {
   partnerLanguage?: PartnerLanguage;
   partnerProfile?: Partial<PartnerProfile>;
   verifiedContext?: ContextMessage[];
+  /** Optional explicit model overrides (eval harness); defaults preserve env-based behavior. */
+  primaryModel?: string;
+  fallbackModel?: string;
   signal?: AbortSignal;
   aiClient?: Parameters<typeof generateNativeTranslation>[0]['aiClient'];
 }): Promise<{
@@ -321,6 +329,8 @@ export async function polishRegisterTranslation(params: {
     contextHistory: (params.verifiedContext ?? []).slice(-3),
     partnerProfile: params.partnerProfile,
     proMode: false,
+    primaryModel: params.primaryModel,
+    fallbackModel: params.fallbackModel,
     signal: params.signal,
     aiClient: params.aiClient,
   });
@@ -330,7 +340,7 @@ export async function polishRegisterTranslation(params: {
   ) {
     return {
       translation: result.translation.trim(),
-      model: 'gemini-3.5-flash-lite',
+      model: params.primaryModel?.trim() || 'gemini-3.5-flash-lite',
       usedGuardrailFallback: false,
     };
   }

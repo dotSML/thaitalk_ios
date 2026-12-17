@@ -1,8 +1,6 @@
-import { ThinkingLevel } from '@google/genai';
 import type {
   GatheringSpeakerProfile,
   LanguageCode,
-  LiveThinkingLevel,
   SpeakerGender,
   ToneRegister,
 } from '../../src/types/translator.ts';
@@ -21,8 +19,6 @@ import {
 import { resolveNativeTtsModel } from '../../src/utils/requestResilience.ts';
 import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
 import {
-  buildSonioxToGeminiLiveSystemInstruction,
-  buildSonioxToGeminiLiveTurnPrompt,
   checkEntitySurvival,
   extractStreamingTtsChunk,
   isInvalidLiveTranslationOutput,
@@ -46,25 +42,16 @@ import {
   streamLiveTextTranslation,
   streamNativeSpeech,
 } from '../translationService.ts';
+import {
+  buildLiveLlmTurnPrompts,
+  toGeminiThinkingLevel,
+} from './liveTurnPrompts.ts';
 
 const LLM_CONTEXT_TURNS = 3;
 const LLM_CONTEXT_CHARS_PER_SIDE = 160;
 const RTF_WINDOW_SIZE = 8;
 const RTF_SHED_HEALTH_THROTTLE_MS = 5_000;
 export const MAX_PENDING_TURNS_PER_LANE = 3;
-
-function toGeminiThinkingLevel(level: LiveThinkingLevel): ThinkingLevel {
-  switch (level) {
-    case 'minimal':
-      return ThinkingLevel.MINIMAL;
-    case 'low':
-      return ThinkingLevel.LOW;
-    case 'medium':
-      return ThinkingLevel.MEDIUM;
-    case 'high':
-      return ThinkingLevel.HIGH;
-  }
-}
 
 function computeMedian(values: readonly number[]): number {
   if (values.length === 0) return 0;
@@ -246,7 +233,7 @@ export function createLlmTurnTranslator(
     const knownCopyThroughTerms = host.getKnownCopyThroughTerms();
 
     // Cache-stable systemInstruction (scenePreset + memory, NO dynamic recentContext)
-    const systemInstruction = buildSonioxToGeminiLiveSystemInstruction({
+    const { systemInstruction, turnPrompt } = buildLiveLlmTurnPrompts({
       partnerLang: host.params.partnerLang,
       tone: currentTone,
       enSpeakerGender: currentEnGender,
@@ -255,25 +242,20 @@ export function createLlmTurnTranslator(
       thSpeakerName: host.params.thSpeakerName,
       speakerMemory: effectiveSpeakerMemory,
       scenePreset: host.getScenePreset(),
-      outputMode: 'text',
       directionLock,
-      ...(host.gatheringMode ? { gatheringMode: true } : {}),
-    });
-    const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({
+      gatheringMode: host.gatheringMode,
       text: mtInputText,
       sourceLang,
       targetLang,
-      tone: currentTone,
       speakerGender,
-      ...(host.gatheringMode ? { gatheringMode: true } : {}),
-      ...(turnSpeakerLabel ? { speakerLabel: turnSpeakerLabel } : {}),
-      ...(isGatheringRoomTurn && activeSpeakerProfile
-        ? { speakerGenderOverride: activeSpeakerProfile.gender }
-        : {}),
+      speakerGenderOverride:
+        isGatheringRoomTurn && activeSpeakerProfile
+          ? activeSpeakerProfile.gender
+          : undefined,
+      speakerLabel: turnSpeakerLabel,
       recentContext: recentContextSnapshot,
       maxContextTurns,
       uncertainSpans: alignedUncertainSpans,
-      partnerLang: host.params.partnerLang,
     });
 
     const {

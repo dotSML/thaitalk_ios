@@ -1,0 +1,255 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseTextVariant,
+  runTextVariant,
+  type TextAdapterDeps,
+} from './textAdapters.ts';
+import { resolveVariantSelection } from './index.ts';
+import { makeResolvedCase } from '../testSupport.ts';
+import { buildLiveLlmTurnPrompts } from '../../../server/liveTranslators/liveTurnPrompts.ts';
+
+function translationJson(translation: string): string {
+  return JSON.stringify({
+    status: 'translated',
+    source_lang: 'en',
+    target_lang: 'th',
+    translation,
+  });
+}
+
+function makeMockClient(options?: {
+  translation?: string;
+  streamDeltas?: string[];
+}) {
+  const generateContentCalls: Array<Record<string, unknown>> = [];
+  const streamCalls: Array<Record<string, unknown>> = [];
+  const translation = options?.translation ?? 'สวัสดีครับ';
+  const deltas = options?.streamDeltas ?? ['สวัสดี', 'ครับ'];
+  const client = {
+    models: {
+      generateContent: async (req: unknown) => {
+        generateContentCalls.push(req as Record<string, unknown>);
+        return { text: translationJson(translation) };
+      },
+      generateContentStream: async (req: unknown) => {
+        streamCalls.push(req as Record<string, unknown>);
+        return (async function* () {
+          for (const delta of deltas) {
+            yield { text: delta };
+          }
+        })();
+      },
+    },
+  };
+  const deps: TextAdapterDeps = { aiClient: client };
+  return { client, deps, generateContentCalls, streamCalls };
+}
+
+test('parseTextVariant canonicalizes ids and rejects audio-only/unknown models', () => {
+  const native = parseTextVariant('native');
+  assert.equal(native.variant?.info.id, 'native:gemini-3.5-flash-lite');
+  assert.deepEqual(native.variant?.info.requiresKeys, ['gemini']);
+
+  const polish = parseTextVariant('polish:my-model');
+  assert.equal(polish.variant?.info.id, 'polish:my-model');
+  assert.equal(polish.variant?.apiModelId, 'my-model');
+
+  const claude = parseTextVariant('llm-tts:claude-haiku-5-5');
+  assert.equal(claude.variant?.info.id, 'llm-tts:claude-haiku-5-5');
+  assert.deepEqual(claude.variant?.info.requiresKeys, ['anthropic']);
+
+  const audioOnly = parseTextVariant('llm-tts:soniox_sts_v6');
+  assert.match(audioOnly.error ?? '', /--tier live/);
+  const streamOnly = parseTextVariant('soniox_gemini_polish');
+  assert.match(streamOnly.error ?? '', /--tier live/);
+  const apple = parseTextVariant('apple_offline');
+  assert.match(apple.error ?? '', /device-only/);
+  const unknown = parseTextVariant('nonsense');
+  assert.match(unknown.error ?? '', /unknown text variant/);
+});
+
+test('resolveVariantSelection expands default/all, deduplicates, and reports invalid variants', () => {
+  const textDefault = resolveVariantSelection('text', ['default']);
+  assert.deepEqual(textDefault.errors, []);
+  assert.deepEqual(
+    textDefault.variants.map((v) => v.info.id),
+    ['polish:gemini-3.5-flash-lite', 'native:gemini-3.5-flash-lite', 'llm-tts:gemini-4-hydrogen']
+  );
+  const textAll = resolveVariantSelection('text', ['all', 'native']);
+  assert.equal(textAll.errors.length, 0);
+  const ids = textAll.variants.map((v) => v.info.id);
+  assert.ok(ids.includes('llm-tts:gemini-4-neon'));
+  assert.ok(ids.includes('llm-tts:claude-haiku-5-5'));
+  assert.equal(new Set(ids).size, ids.length);
+
+  const liveDefault = resolveVariantSelection('live', ['default']);
+  assert.deepEqual(liveDefault.errors, []);
+  assert.equal(liveDefault.variants[0]?.info.id, 'soniox_gemini_polish');
+  assert.deepEqual(liveDefault.variants[0]?.info.requiresKeys, ['soniox']);
+
+  const liveBad = resolveVariantSelection('live', ['apple_offline', 'nope']);
+  assert.ok(liveBad.errors.some((e) => e.includes('apple_offline')));
+  assert.ok(liveBad.errors.some((e) => e.includes('unknown live model')));
+});
+
+test('runTextVariant native forwards case context, profile, memory, and explicit model override', async () => {
+  const prevEnv = process.env.KHUU_TRANSLATION_MODEL;
+  process.env.KHUU_TRANSLATION_MODEL = 'env-model-should-not-win';
+  try {
+    const { deps, generateContentCalls } = makeMockClient({
+      translation: 'สวัสดีครับ',
+    });
+    const variant = parseTextVariant('native:custom-model').variant!;
+    const evalCase = makeResolvedCase({
+      sourceText: 'Hello mom, send it on LINE.',
+      speakerMemory: {
+        vocabulary: ['Ploy'],
+        corrections: [{ id: 'c1', heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
+      },
+      partnerProfile: {
+        politeParticle: 'kha',
+        register: 'polite',
+        customGlossary: { mom: 'แม่' },
+      },
+      context: [
+        { speaker: 'th', originalText: 'สวัสดี', translatedText: 'Hello' },
+      ],
+    });
+    const attempt = await runTextVariant({ variant, evalCase, deps });
+    assert.equal(attempt.error, undefined);
+    assert.equal(attempt.outputText, 'สวัสดีครับ');
+    assert.equal(attempt.status, 'translated');
+    assert.equal(attempt.modelUsed, 'custom-model');
+    assert.ok(typeof attempt.durationMs === 'number' && attempt.durationMs >= 0);
+    assert.equal(generateContentCalls.length, 1);
+    const req = generateContentCalls[0]!;
+    assert.equal(req.model, 'custom-model');
+    const config = req.config as Record<string, unknown>;
+    assert.equal(config.responseMimeType, 'application/json');
+    const systemInstruction = String(config.systemInstruction);
+    assert.match(systemInstruction, /Preferred glossary/i);
+    assert.match(systemInstruction, /Ploy/);
+    assert.match(String(req.contents), /<readonly_context>/);
+    assert.match(String(req.contents), /Hello mom/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.KHUU_TRANSLATION_MODEL;
+    else process.env.KHUU_TRANSLATION_MODEL = prevEnv;
+  }
+});
+
+test('runTextVariant captures guardrail rejection as a structured attempt error', async () => {
+  const { deps, generateContentCalls } = makeMockClient({
+    translation: 'Here is the translation: Hello',
+  });
+  const variant = parseTextVariant('native:custom-model').variant!;
+  const attempt = await runTextVariant({
+    variant,
+    evalCase: makeResolvedCase({
+      sourceLang: 'th',
+      sourceText: 'สวัสดี',
+      targetLang: 'en',
+      references: ['Hello'],
+    }),
+    deps,
+  });
+  assert.equal(attempt.outputText, '');
+  assert.equal(attempt.error?.category, 'guardrail');
+  assert.equal(attempt.guardrailRejection?.reason, 'meta_commentary');
+  assert.ok(generateContentCalls.length >= 2);
+});
+
+test('runTextVariant polish reports the explicit model and translation', async () => {
+  const { deps } = makeMockClient({ translation: 'สวัสดีครับ' });
+  const variant = parseTextVariant('polish:my-polish-model').variant!;
+  const attempt = await runTextVariant({
+    variant,
+    evalCase: makeResolvedCase(),
+    deps,
+  });
+  assert.equal(attempt.error, undefined);
+  assert.equal(attempt.outputText, 'สวัสดีครับ');
+  assert.equal(attempt.modelUsed, 'my-polish-model');
+  assert.equal(attempt.status, 'translated');
+});
+
+test('runTextVariant llm-tts streams production prompts with context/memory/glossary and returns telemetry fields', async () => {
+  const { deps, streamCalls } = makeMockClient({ streamDeltas: ['สวัสดี', 'ครับ'] });
+  const variant = parseTextVariant('llm-tts:gemini-4-hydrogen').variant!;
+  const evalCase = makeResolvedCase({
+    sourceText: 'Send it on LINE.',
+    speakerMemory: {
+      vocabulary: ['Ploy'],
+      corrections: [{ id: 'c1', heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
+    },
+    sessionGlossary: 'Suvarnabhumi',
+    context: [
+      { speaker: 'en', originalText: 'Are you free?', translatedText: 'ว่างไหม' },
+    ],
+  });
+  const attempt = await runTextVariant({ variant, evalCase, deps });
+  assert.equal(attempt.error, undefined);
+  assert.equal(attempt.outputText, 'สวัสดีครับ');
+  assert.equal(attempt.status, 'translated');
+  assert.equal(attempt.modelUsed, 'gemini-4-hydrogen');
+  assert.equal(attempt.usedFallback, false);
+  assert.ok(typeof attempt.ttftMs === 'number');
+  assert.equal(streamCalls.length, 1);
+  const req = streamCalls[0]!;
+  assert.equal(req.model, 'gemini-4-hydrogen');
+  const config = req.config as Record<string, unknown>;
+  const systemInstruction = String(config.systemInstruction);
+  assert.match(systemInstruction, /Ploy/);
+  assert.match(systemInstruction, /Suvarnabhumi/);
+  assert.match(systemInstruction, /ตังค์/);
+  const contents = String(req.contents);
+  assert.match(contents, /Send it on LINE/);
+  assert.match(contents, /Are you free\?/);
+});
+
+test('runTextVariant llm-tts converts guardrail-violating streamed output into guardrail error', async () => {
+  const { deps } = makeMockClient({
+    streamDeltas: ['Here is the translation: ', 'Hello'],
+  });
+  const variant = parseTextVariant('llm-tts:gemini-4-hydrogen').variant!;
+  const attempt = await runTextVariant({
+    variant,
+    evalCase: makeResolvedCase({
+      sourceLang: 'th',
+      sourceText: 'สวัสดี',
+      targetLang: 'en',
+      references: ['Hello'],
+    }),
+    deps,
+  });
+  assert.equal(attempt.outputText, '');
+  assert.equal(attempt.error?.category, 'guardrail');
+  assert.equal(attempt.guardrailRejection?.reason, 'meta_commentary');
+});
+
+test('buildLiveLlmTurnPrompts includes memory/glossary/context and respects direction lock', () => {
+  const prompts = buildLiveLlmTurnPrompts({
+    partnerLang: 'en',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    speakerMemory: {
+      vocabulary: ['Ploy'],
+      corrections: [{ id: 'c1', heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
+    },
+    scenePreset: 'dining',
+    directionLock: 'to-th',
+    text: 'Hello',
+    sourceLang: 'en',
+    targetLang: 'th',
+    speakerGender: 'male',
+    recentContext: [{ speaker: 'th', originalText: 'หิวไหม', translatedText: 'Are you hungry?' }],
+    maxContextTurns: 3,
+  });
+  assert.match(prompts.systemInstruction, /Ploy/);
+  assert.match(prompts.systemInstruction, /ตังค์/);
+  assert.match(prompts.turnPrompt, /Translate English -> Thai/);
+  assert.match(prompts.turnPrompt, /Are you hungry\?/);
+});
