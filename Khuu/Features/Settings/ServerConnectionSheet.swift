@@ -1,6 +1,7 @@
 import KhuuCore
 import SwiftUI
 import Translation
+import UIKit
 
 /// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
@@ -51,8 +52,14 @@ public struct ServerConnectionSheet: View {
     }
 
     private var sharedAirPodsSplitStatus: String {
-        guard vm.audioRoute.effectiveProfile == .sharedAirPods else {
+        guard vm.audioRoute.activeProfile == .sharedAirPods else {
             return "Waiting for stereo AirPods"
+        }
+        guard vm.audioRoute.isSharedAirPodsStereoReady,
+              vm.audioRoute.effectiveProfile == .sharedAirPods else {
+            return vm.audioRoute.effectiveProfile == .sharedAirPods
+                ? "Waiting for A2DP stereo (\(vm.audioRoute.outputChannelCount) ch)…"
+                : "Waiting for stereo AirPods"
         }
         let partnerLabel = vm.settings.partnerLanguage.fullLabel
         if vm.settings.dualRouteWearer == .thai {
@@ -258,6 +265,19 @@ public struct ServerConnectionSheet: View {
 
                         LabeledContent("Shared AirPods Split", value: sharedAirPodsSplitStatus)
 
+                        if vm.audioRoute.effectiveProfile == .sharedAirPods,
+                           !vm.audioRoute.isSharedAirPodsStereoReady {
+                            Text("AirPods aren't on stereo A2DP yet. If this persists, disconnect and reconnect the AirPods (in mono call audio/HFP, left and right collapse).")
+                                .font(.caption)
+                                .foregroundStyle(KhuuTheme.amber)
+                        }
+
+                        if UIAccessibility.isMonoAudioEnabled {
+                            Text("Mono Audio is enabled in Accessibility — it merges left and right into both AirPods. Turn it off to split channels.")
+                                .font(.caption)
+                                .foregroundStyle(KhuuTheme.dangerRed)
+                        }
+
                         Text("Both AirPods must be out of the case and in ears. Turn off Mono Audio and Spatial Audio for clean left/right separation.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -281,7 +301,7 @@ public struct ServerConnectionSheet: View {
                     }
 
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
-                    LabeledContent("Output", value: vm.audioRoute.currentOutputPortSummary)
+                    LabeledContent("Output", value: "\(vm.audioRoute.currentOutputPortSummary) · \(vm.audioRoute.outputChannelCount) ch")
                     LabeledContent("Sample Rate", value: Self.formatSampleRate(vm.audioRoute.actualInputSampleRateHz))
                     LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
 

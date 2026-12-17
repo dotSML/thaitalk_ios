@@ -80,6 +80,47 @@ final class NativeAudioUpgradeTests: XCTestCase {
         ))
     }
 
+    @MainActor
+    func testSharedAirPodsRouteStateDistinguishesStereoPendingAndNoHeadphones() {
+        XCTAssertEqual(
+            AudioRouteController.sharedAirPodsRouteState(
+                outputs: [(.bluetoothA2DP, nil)],
+                totalOutputChannels: 2
+            ),
+            .stereoReady
+        )
+        XCTAssertEqual(
+            AudioRouteController.sharedAirPodsRouteState(
+                outputs: [(.headphones, 2)],
+                totalOutputChannels: 2
+            ),
+            .stereoReady
+        )
+        // AirPods still on mono HFP while the Bluetooth link negotiates A2DP.
+        XCTAssertEqual(
+            AudioRouteController.sharedAirPodsRouteState(
+                outputs: [(.bluetoothHFP, 1)],
+                totalOutputChannels: 1
+            ),
+            .headphoneConnectedWaitingForStereo
+        )
+        // An A2DP route momentarily reporting mono is pending, not a hard failure.
+        XCTAssertEqual(
+            AudioRouteController.sharedAirPodsRouteState(
+                outputs: [(.bluetoothA2DP, nil)],
+                totalOutputChannels: 1
+            ),
+            .headphoneConnectedWaitingForStereo
+        )
+        XCTAssertEqual(
+            AudioRouteController.sharedAirPodsRouteState(
+                outputs: [(.builtInSpeaker, 2)],
+                totalOutputChannels: 2
+            ),
+            .noHeadphoneOutput
+        )
+    }
+
     func testSharedAirPodsRoutingSendsEachLanguageToItsWearersEar() {
         // English speaker wears the left AirPod: English translations go left, Thai goes right.
         XCTAssertEqual(

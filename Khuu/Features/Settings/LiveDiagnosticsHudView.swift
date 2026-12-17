@@ -33,6 +33,11 @@ public struct LiveDiagnosticsHudView: View {
         return min(1.0, max(0.05, diagnostics.frameRms / (floorVal * 6.0)))
     }
 
+    private var sharedAirPodsDiagSuffix: String {
+        guard audioRoute.activeProfile == .sharedAirPods else { return "" }
+        return audioRoute.isSharedAirPodsStereoReady ? " · STEREO" : " · MONO/HFP"
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Collapsed bar
@@ -174,8 +179,13 @@ public struct LiveDiagnosticsHudView: View {
                     }
                 }
 
-                Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(ServerConnectionSheet.formatSampleRate(diagnostics.sampleRateHz)) · UND \(diagnostics.playbackUnderrunCount)")
+                Text("ROUTE \(audioRoute.effectiveProfile.rawValue)\(diagnostics.dualRouteSplitActive ? " (SPLIT)" : "") · \(audioRoute.outputChannelCount)ch\(sharedAirPodsDiagSuffix) · \(ServerConnectionSheet.formatSampleRate(diagnostics.sampleRateHz)) · UND \(diagnostics.playbackUnderrunCount)")
                     .fixedSize(horizontal: false, vertical: true)
+
+                if UIAccessibility.isMonoAudioEnabled {
+                    Text("MONO AUDIO ON — left/right merged into both ears")
+                        .foregroundStyle(Tw.rose300)
+                }
 
                 if !diagnostics.pendingServerRestartKeys.isEmpty {
                     Text("Restart pending: \(diagnostics.pendingServerRestartKeys.joined(separator: ", "))")
@@ -208,6 +218,9 @@ public struct LiveDiagnosticsHudView: View {
             let clippingRatio: Double
             let speakingRateWpm: Double?
             let route: String
+            let outputChannels: Int
+            let sharedAirPodsStereoReady: Bool
+            let monoAudioEnabled: Bool
             let dualRouteSplitActive: Bool
             let isBluetoothRoute: Bool
             let narrowbandDetected: Bool
@@ -245,6 +258,9 @@ public struct LiveDiagnosticsHudView: View {
             clippingRatio: diagnostics.clippingRatio,
             speakingRateWpm: diagnostics.speakingRateWpm,
             route: audioRoute.effectiveProfile.rawValue,
+            outputChannels: audioRoute.outputChannelCount,
+            sharedAirPodsStereoReady: audioRoute.isSharedAirPodsStereoReady,
+            monoAudioEnabled: UIAccessibility.isMonoAudioEnabled,
             dualRouteSplitActive: diagnostics.dualRouteSplitActive,
             isBluetoothRoute: diagnostics.isBluetoothRoute,
             narrowbandDetected: diagnostics.narrowbandDetected,

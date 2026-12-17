@@ -73,6 +73,7 @@ public final class ConversationViewModel {
     private var wasAutoMutedByInterruption = false
     private var capturePausedByInterruption = false
     private var runtimeEchoLeak = false
+    private var lastSharedAirPodsNoticeShown: String?
     private var lastFrameSpeechAtMs: Double = 0
     private var lastMutedToastAtMs: Double = 0
     private var wasGateOpenLastFrame = false
@@ -143,6 +144,7 @@ public final class ConversationViewModel {
 
         wireCallbacks(wireAudioRouteCallbacks: wireAudioRouteCallbacks)
         audioRoute.syncAutoCarAudioProfileIfNeeded()
+        syncAudioConfig()
     }
 
     public var partnerLangCode: LanguageCode {
@@ -394,6 +396,15 @@ public final class ConversationViewModel {
     // MARK: - Unified System Audio Lifecycle Handlers (invoked by AppContainer or AudioRouteController)
 
     public func handleAudioRouteDidChange() {
+        if audioRoute.activeProfile == .sharedAirPods,
+           let notice = audioRoute.fallbackNotice {
+            if notice != lastSharedAirPodsNoticeShown {
+                lastSharedAirPodsNoticeShown = notice
+                toastCenter?.show(.init(id: "shared-airpods-route", message: notice, tone: .warning, placement: .top))
+            }
+        } else {
+            lastSharedAirPodsNoticeShown = nil
+        }
         let desiredRate = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         if isAutoLiveActive, let activeRate = activeSessionSampleRateHz, activeRate != desiredRate {
             // Cleanly reconnect Auto Live when switching between 8 kHz narrowband and 16 kHz wideband
@@ -2388,6 +2399,13 @@ public final class ConversationViewModel {
                 decayMinMs: widen ? 540 : AdaptiveEchoShield.decayMinDefaultMs,
                 decayMaxMs: widen ? 1180 : AdaptiveEchoShield.decayMaxDefaultMs
             )
+        }
+
+        if audioRoute.effectiveProfile == .sharedAirPods {
+            // VoiceProcessingIO runs the I/O in voice-chat mode and can collapse output to mono.
+            // The earbuds are in-ear so AEC isn't needed; use plain stereo I/O for the L/R pan.
+            cfg.aecConfirmedOn = false
+            cfg.voiceProcessingAGC = false
         }
 
         let effectiveAec = cfg.aecConfirmedOn && (liveMode == nil || audioEngine.isVoiceProcessingActive)
