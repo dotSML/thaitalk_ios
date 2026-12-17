@@ -477,7 +477,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             var pendingResult: Result<String, Error>?
         }
 
-        private let lock = OSAllocatedUnfairLock(initialState: State())
+        private let lock = OSAllocatedUnfairLock(uncheckedState: State())
 
         func prepare(_ continuation: CheckedContinuation<String, Error>) {
             let immediate: Result<String, Error>? = lock.withLock { state in
