@@ -2336,6 +2336,7 @@ public final class ConversationViewModel {
             cfg.narrowbandMode = audioRoute.isNarrowbandHardware
         }
         cfg.dualRouteTopology = audioRoute.dualRouteTopology
+        cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
         cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
             && audioRoute.dualRouteTopology.supportsIndependentSplit
 
@@ -2404,11 +2405,18 @@ public final class ConversationViewModel {
         diagnostics.aecActive = effectiveAec
         diagnostics.isBluetoothRoute = audioRoute.isBluetoothRoute
         diagnostics.narrowbandDetected = cfg.narrowbandMode
-        diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive
+        diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive || cfg.stereoEarbudSplitActive
         audioEngine.updateConfig(cfg)
     }
 
     private func resolveDualRouteBus(for targetLang: LanguageCode?) -> AudioOutputBus {
+        if audioRoute.effectiveProfile == .sharedAirPods {
+            return SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: targetLang,
+                leftEarbudWearer: settings.dualRouteWearer,
+                partnerLanguage: partnerLangCode
+            )
+        }
         guard audioRoute.effectiveProfile == .dualRouteWhisper,
               audioRoute.dualRouteTopology.supportsIndependentSplit else {
             return .defaultBus

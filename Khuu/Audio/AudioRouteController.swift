@@ -144,6 +144,7 @@ public enum KhuuAudioProfile: String, CaseIterable, Codable, Sendable, Identifia
     case headsetEarbuds
     case carAudio
     case dualRouteWhisper
+    case sharedAirPods
 
     public var id: String { rawValue }
 
@@ -153,6 +154,7 @@ public enum KhuuAudioProfile: String, CaseIterable, Codable, Sendable, Identifia
         case .headsetEarbuds: return "Headset / AirPods"
         case .carAudio: return "CarPlay / Car Audio"
         case .dualRouteWhisper: return "DualRoute Whisper (iOS 26.2)"
+        case .sharedAirPods: return "Shared AirPods (One Each)"
         }
     }
 }
@@ -319,6 +321,26 @@ public final class AudioRouteController {
         (isBluetoothRoute || isCarAudioRoute) && sampleRateHz > 0 && sampleRateHz <= 8_000
     }
 
+    /// True when the output route terminates in a stereo earbud/headphone port capable of carrying
+    /// independent left/right program channels (A2DP / wired headphones). Mono HFP and the built-in
+    /// speaker or receiver do not qualify, because HFP collapses playback and defeats the L/R split.
+    public static func hasStereoEarbudOutput(
+        outputs: [(AVAudioSession.Port, Int?)],
+        totalOutputChannels: Int
+    ) -> Bool {
+        let stereoEarbudPorts: Set<AVAudioSession.Port> = [
+            .headphones, .bluetoothA2DP, .bluetoothLE, .usbAudio,
+        ]
+        let reconciled = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: outputs,
+            totalOutputChannels: totalOutputChannels
+        )
+        let earbudChannels = reconciled
+            .filter { stereoEarbudPorts.contains($0.0) }
+            .reduce(0) { $0 + max(0, $1.1) }
+        return earbudChannels >= 2
+    }
+
     /// Ensures the requested audio profile is active without redundantly reconfiguring
     /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
     public func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
@@ -401,6 +423,18 @@ public final class AudioRouteController {
                     }
                 } else {
                     fallbackNotice = "Connect earbuds for DualRoute Whisper; using Speakerphone."
+                    try configureTabletopSpeakerphone(session: session, intent: intent)
+                    effectiveProfile = .tabletopSpeakerphone
+                    isDualRouteActive = false
+                }
+
+            case .sharedAirPods:
+                let stereoReady = try configureSharedAirPods(session: session, intent: intent)
+                if stereoReady {
+                    effectiveProfile = .sharedAirPods
+                    isDualRouteActive = false
+                } else {
+                    fallbackNotice = "Connect stereo AirPods or headphones for Shared AirPods; using Speakerphone."
                     try configureTabletopSpeakerphone(session: session, intent: intent)
                     effectiveProfile = .tabletopSpeakerphone
                     isDualRouteActive = false
@@ -534,6 +568,36 @@ public final class AudioRouteController {
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true, options: [])
         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+    }
+
+    /// Configures A2DP stereo headphone output while capturing from the built-in mic.
+    /// `.allowBluetoothA2DP` (without `.allowBluetoothHFP`) keeps AirPods in stereo media mode so
+    /// independent left/right channel panning reaches each earbud; HFP would collapse playback to mono.
+    private func configureSharedAirPods(session: AVAudioSession, intent: AudioCaptureIntent) throws -> Bool {
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP]
+        )
+        try? session.setPreferredInput(nil)
+        try session.setPreferredSampleRate(48_000)
+        try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try session.setActive(true, options: [])
+        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+
+        return Self.hasStereoEarbudOutput(
+            outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+    }
+
+    private func currentRouteSupportsSharedAirPods() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        return Self.hasStereoEarbudOutput(
+            outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
+            totalOutputChannels: session.outputNumberOfChannels
+        )
     }
 
     /// Configures cabin-tuned CarPlay / Car Audio routing.
@@ -761,6 +825,13 @@ public final class AudioRouteController {
                             self.apply(profile: .dualRouteWhisper, intent: self.activeCaptureIntent)
                         }
                     }
+                    if self.isSessionDesiredActive,
+                       self.activeProfile == .sharedAirPods {
+                        let stereoReady = self.currentRouteSupportsSharedAirPods()
+                        if stereoReady != (self.effectiveProfile == .sharedAirPods) {
+                            self.apply(profile: .sharedAirPods, intent: self.activeCaptureIntent)
+                        }
+                    }
                     if self.isMicModeProbeActive && self.didResignActiveDuringMicModeProbe {
                         self.stopMicrophoneModeProbe()
                     }
@@ -791,6 +862,18 @@ public final class AudioRouteController {
             let eligible = hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
             if eligible != isDualRouteActive {
                 apply(profile: .dualRouteWhisper, intent: activeCaptureIntent)
+                return
+            }
+        }
+
+        // Re-evaluate Shared AirPods (one bud each) when AirPods connect or disconnect
+        if activeProfile == .sharedAirPods,
+           isSessionDesiredActive,
+           let reason,
+           (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) {
+            let stereoReady = currentRouteSupportsSharedAirPods()
+            if stereoReady != (effectiveProfile == .sharedAirPods) {
+                apply(profile: .sharedAirPods, intent: activeCaptureIntent)
                 return
             }
         }

@@ -10,6 +10,21 @@ public enum AudioOutputBus: String, Sendable, Equatable {
     case earbudsOnly
 }
 
+/// Pure bus routing for Shared AirPods (one bud each). The left-pod wearer's own language goes to
+/// the `.earbudsOnly` bus (earbud lane, panned hard left); the other language goes to the
+/// `.speakerOnly` bus (speaker lane, panned hard right).
+public enum SharedAirPodsSplitRouting {
+    public static func outputBus(
+        forTargetLanguage targetLang: LanguageCode?,
+        leftEarbudWearer: DualRouteEarbudWearer,
+        partnerLanguage: LanguageCode
+    ) -> AudioOutputBus {
+        guard let targetLang else { return .earbudsOnly }
+        let leftWearerLang: LanguageCode = leftEarbudWearer == .thai ? .th : partnerLanguage
+        return targetLang == leftWearerLang ? .earbudsOnly : .speakerOnly
+    }
+}
+
 public struct CaptureFrameEvent: Sendable {
     public let framesBase64: [String]
     public let sampleRate: Int
@@ -104,6 +119,7 @@ public struct AudioCaptureConfig: Sendable {
     public var narrowbandMode: Bool = false
     public var hardwareTailMs: Int = 120
     public var dualRouteSplitActive: Bool = false
+    public var stereoEarbudSplitActive: Bool = false
     public var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
 
     public init() {}
@@ -428,6 +444,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let cutoff = abs(state.config.highPassCutoffHz - config.highPassCutoffHz) > 0.1
             let split = state.config.dualRouteSplitActive != config.dualRouteSplitActive
                 || state.config.dualRouteTopology != config.dualRouteTopology
+                || state.config.stereoEarbudSplitActive != config.stereoEarbudSplitActive
             let agc = state.config.voiceProcessingAGC != config.voiceProcessingAGC
             let aec = state.config.aecConfirmedOn != config.aecConfirmedOn
             state.config = config
@@ -917,14 +934,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
               let bothNode = bothPlayerNode,
               let repNode = replayPlayerNode else { return }
 
-        let (splitActive, topology) = stateLock.withLockUnchecked {
-            ($0.config.dualRouteSplitActive, $0.config.dualRouteTopology)
+        let (splitActive, topology, stereoEarbudSplit) = stateLock.withLockUnchecked {
+            ($0.config.dualRouteSplitActive, $0.config.dualRouteTopology, $0.config.stereoEarbudSplitActive)
         }
 
         bothNode.pan = 0.0
         repNode.pan = 0.0
 
-        if splitActive && topology.supportsIndependentSplit {
+        if !stereoEarbudSplit && splitActive && topology.supportsIndependentSplit {
             var mapApplied = false
             if let audioUnit = eng.outputNode.audioUnit {
                 var channelMap = DualRouteChannelTopology.buildSplitChannelMap(for: topology)
@@ -968,8 +985,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             stateLock.withLockUnchecked { $0.dualRouteChannelMapApplied = mapApplied }
         } else {
-            spkNode.pan = 0.0
-            earNode.pan = 0.0
+            // Shared AirPods pans the legacy speaker lane to the right pod and the earbud lane to
+            // the left pod; all other non-split routes center both lanes.
+            spkNode.pan = stereoEarbudSplit ? 1.0 : 0.0
+            earNode.pan = stereoEarbudSplit ? -1.0 : 0.0
             let wasApplied = stateLock.withLockUnchecked { state -> Bool in
                 let prev = state.dualRouteChannelMapApplied
                 state.dualRouteChannelMapApplied = false
@@ -1458,7 +1477,18 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 guard state.pendingCaptureSamples.count >= frameSize else { return nil }
                 let slice = Array(state.pendingCaptureSamples.prefix(frameSize))
                 state.pendingCaptureSamples.removeFirst(frameSize)
-                let speakerAudibleBuffers = state.speakerLane.activeBuffers + state.bothLane.activeBuffers
+                let speakerAudibleBuffers: Int
+                let earbudAudibleBuffers: Int
+                if state.config.stereoEarbudSplitActive {
+                    // Both pan-split lanes play into earbuds, never the built-in speaker.
+                    speakerAudibleBuffers = 0
+                    earbudAudibleBuffers = state.speakerLane.activeBuffers
+                        + state.bothLane.activeBuffers
+                        + state.earbudLane.activeBuffers
+                } else {
+                    speakerAudibleBuffers = state.speakerLane.activeBuffers + state.bothLane.activeBuffers
+                    earbudAudibleBuffers = state.earbudLane.activeBuffers
+                }
                 return (
                     slice,
                     state.captureSampleRate,
@@ -1467,7 +1497,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     state.modelResponding,
                     state.modelRespondingAtMs,
                     speakerAudibleBuffers,
-                    state.earbudLane.activeBuffers,
+                    earbudAudibleBuffers,
                     state.isExternalPlaying,
                     state.playbackEndedAtMs,
                     state.externalPlaybackEndedAtMs,
@@ -1560,7 +1590,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             // Evaluate Echo Shield BEFORE adapting noiseFloor so speaker playback cannot poison noiseFloor upward.
             // In DualRoute split mode, earbud-only playback does NOT leak into the built-in mic.
-            let earbudOnlyMode = config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0 && activeEarbudBuffers > 0
+            let earbudOnlyMode = (config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0 && activeEarbudBuffers > 0)
+                || (config.stereoEarbudSplitActive && activeEarbudBuffers > 0)
             let shieldDecision = echoShield.evaluate(
                 EchoShieldInput(
                     nowMs: nowMs,
@@ -1736,9 +1767,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
 
         let (splitReady, targetKind): (Bool, PlaybackLaneKind) = stateLock.withLockUnchecked { state in
-            let ready = state.config.dualRouteSplitActive
-                && state.config.dualRouteTopology.supportsIndependentSplit
-                && state.dualRouteChannelMapApplied
+            let ready = state.config.stereoEarbudSplitActive
+                || (state.config.dualRouteSplitActive
+                    && state.config.dualRouteTopology.supportsIndependentSplit
+                    && state.dualRouteChannelMapApplied)
             guard ready else {
                 return (false, .speaker)
             }
@@ -1899,13 +1931,14 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
 
         guard let runningEngine = engine, runningEngine.isRunning else { return }
-        let committed = stateLock.withLockUnchecked { state -> Bool in
+        let (committed, speakerAudible): (Bool, Bool) = stateLock.withLockUnchecked { state -> (Bool, Bool) in
             var lane = self.laneState(in: &state, for: kind)
-            guard lane.generation == burst.expectedGeneration else { return false }
+            guard lane.generation == burst.expectedGeneration else { return (false, false) }
             lane.rampSamplesApplied = rampApplied
             lane.activeBuffers += 1
             self.setLaneState(lane, in: &state, for: kind)
-            return true
+            // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output).
+            return (true, kind != .earbud && !state.config.stereoEarbudSplitActive)
         }
         guard committed else { return }
 
@@ -1913,7 +1946,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             emitPlaybackState(
                 PlaybackStateEvent(
                     isPlaying: true,
-                    isSpeakerAudible: kind != .earbud,
+                    isSpeakerAudible: speakerAudible,
                     remainingMs: Int(round((Double(burst.sampleCount) / 24_000.0) * 1000.0)),
                     hardwareTailMs: burst.hwTailMs,
                     underrunCount: burst.underruns
@@ -1943,7 +1976,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     if !state.modelResponding {
                         lane.oddByteRemainder = nil
                     }
-                    if kind != .earbud {
+                    if kind != .earbud && !state.config.stereoEarbudSplitActive {
                         // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
                         // protection; arming a second postPlaybackGate on top double-stacked
                         // hardwareTailMs + gate + decayMax.
@@ -1952,10 +1985,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 }
                 self.setLaneState(lane, in: &state, for: kind)
 
-                let speakerAudibleActive = state.speakerLane.activeBuffers > 0
-                    || !state.speakerLane.pendingChunks.isEmpty
-                    || state.bothLane.activeBuffers > 0
-                    || !state.bothLane.pendingChunks.isEmpty
+                let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                    && (state.speakerLane.activeBuffers > 0
+                        || !state.speakerLane.pendingChunks.isEmpty
+                        || state.bothLane.activeBuffers > 0
+                        || !state.bothLane.pendingChunks.isEmpty)
                 let earbudActive = state.earbudLane.activeBuffers > 0
                     || !state.earbudLane.pendingChunks.isEmpty
                 return (
@@ -2071,12 +2105,21 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             pitchNode.rate = clampedRate
             pitchNode.pitch = 0
 
-            let splitActive = stateLock.withLockUnchecked {
-                $0.config.dualRouteSplitActive
-                    && $0.config.dualRouteTopology.supportsIndependentSplit
-                    && $0.dualRouteChannelMapApplied
+            let (splitActive, stereoEarbudSplit) = stateLock.withLockUnchecked {
+                (
+                    $0.config.dualRouteSplitActive
+                        && $0.config.dualRouteTopology.supportsIndependentSplit
+                        && $0.dualRouteChannelMapApplied,
+                    $0.config.stereoEarbudSplitActive
+                )
             }
-            if splitActive {
+            if stereoEarbudSplit {
+                switch bus {
+                case .speakerOnly: node.pan = 1.0   // right AirPod
+                case .earbudsOnly: node.pan = -1.0  // left AirPod
+                case .defaultBus: node.pan = 0.0
+                }
+            } else if splitActive {
                 switch bus {
                 case .speakerOnly: node.pan = -1.0
                 case .earbudsOnly: node.pan = 1.0

@@ -684,8 +684,8 @@ public enum DualRouteOutputPolicy: String, CaseIterable, Codable, Sendable, Iden
 }
 
 public enum DualRouteEarbudWearer: String, CaseIterable, Codable, Sendable, Identifiable {
-    case partner // Non-Thai speaker wears AirPods
-    case thai    // Thai speaker wears AirPods
+    case partner // Non-Thai speaker wears AirPods (or the left pod in Shared AirPods mode)
+    case thai    // Thai speaker wears AirPods (or the left pod in Shared AirPods mode)
 
     public var id: String { rawValue }
 }

@@ -58,6 +58,65 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertFalse(AudioRouteController.isNarrowbandSampleRate(8_000, isBluetoothRoute: false, isCarAudioRoute: false))
     }
 
+    @MainActor
+    func testSharedAirPodsRequiresStereoHeadphoneOutput() {
+        XCTAssertTrue(AudioRouteController.hasStereoEarbudOutput(
+            outputs: [(.bluetoothA2DP, nil)],
+            totalOutputChannels: 2
+        ))
+        XCTAssertTrue(AudioRouteController.hasStereoEarbudOutput(
+            outputs: [(.headphones, 2)],
+            totalOutputChannels: 2
+        ))
+        // HFP is mono and collapses the left/right channel split.
+        XCTAssertFalse(AudioRouteController.hasStereoEarbudOutput(
+            outputs: [(.bluetoothHFP, 1)],
+            totalOutputChannels: 1
+        ))
+        // Built-in speaker / receiver is not a stereo earbud route.
+        XCTAssertFalse(AudioRouteController.hasStereoEarbudOutput(
+            outputs: [(.builtInSpeaker, 2)],
+            totalOutputChannels: 2
+        ))
+    }
+
+    func testSharedAirPodsRoutingSendsEachLanguageToItsWearersEar() {
+        // English speaker wears the left AirPod: English translations go left, Thai goes right.
+        XCTAssertEqual(
+            SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: .en,
+                leftEarbudWearer: .partner,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+        XCTAssertEqual(
+            SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: .th,
+                leftEarbudWearer: .partner,
+                partnerLanguage: .en
+            ),
+            .speakerOnly
+        )
+        // Thai speaker wears the left AirPod: Thai translations go left, English goes right.
+        XCTAssertEqual(
+            SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: .th,
+                leftEarbudWearer: .thai,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+        XCTAssertEqual(
+            SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: .en,
+                leftEarbudWearer: .thai,
+                partnerLanguage: .en
+            ),
+            .speakerOnly
+        )
+    }
+
     func testAmbientSoundTrackerDetectsSpeechRejectsNoiseAndResetsStreakInDeadband() {
         var tracker = AmbientSoundTracker()
 

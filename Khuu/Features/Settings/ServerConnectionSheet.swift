@@ -50,6 +50,17 @@ public struct ServerConnectionSheet: View {
         return draftURL != savedURL || draftToken != savedToken
     }
 
+    private var sharedAirPodsSplitStatus: String {
+        guard vm.audioRoute.effectiveProfile == .sharedAirPods else {
+            return "Waiting for stereo AirPods"
+        }
+        let partnerLabel = vm.settings.partnerLanguage.fullLabel
+        if vm.settings.dualRouteWearer == .thai {
+            return "Active (Left: Thai · Right: \(partnerLabel))"
+        }
+        return "Active (Left: \(partnerLabel) · Right: Thai)"
+    }
+
     public var body: some View {
         if let offlineService {
             sheetContent
@@ -233,6 +244,23 @@ public struct ServerConnectionSheet: View {
                                 ? "Active (Speaker + Earbuds)"
                                 : "Waiting for earbuds"
                         )
+                    }
+
+                    if vm.audioRoute.activeProfile == .sharedAirPods {
+                        Picker("Left AirPod Wearer", selection: $vm.settings.dualRouteWearer) {
+                            Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
+                            Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
+                        }
+                        .pickerStyle(.segmented)
+                        .onChange(of: vm.settings.dualRouteWearer) { _, _ in
+                            vm.persistSettings()
+                        }
+
+                        LabeledContent("Shared AirPods Split", value: sharedAirPodsSplitStatus)
+
+                        Text("Both AirPods must be out of the case and in ears. Turn off Mono Audio and Spatial Audio for clean left/right separation.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     HStack {
