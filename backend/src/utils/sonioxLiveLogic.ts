@@ -496,10 +496,11 @@ export function buildSonioxLiveStartConfig(
     enable_language_identification: true,
     ...(params.enableSpeakerDiarization ? { enable_speaker_diarization: true } : {}),
     enable_endpoint_detection: isAuto,
-    endpoint_latency_adjustment_level: endpointLatencyLevel,
-    endpoint_sensitivity: endpointSensitivity,
+    // Soniox rejects endpoint_* tuning fields unless enable_endpoint_detection is true.
     ...(isAuto
       ? {
+          endpoint_latency_adjustment_level: endpointLatencyLevel,
+          endpoint_sensitivity: endpointSensitivity,
           max_endpoint_delay_ms: maxEndpointDelayMs,
         }
       : {}),

@@ -107,6 +107,8 @@ test('buildSonioxLiveStartConfig builds one-way manual config and filters generi
 
   assert.equal(cfg.enable_endpoint_detection, false);
   assert.equal(cfg.max_endpoint_delay_ms, undefined);
+  assert.equal(cfg.endpoint_sensitivity, undefined);
+  assert.equal(cfg.endpoint_latency_adjustment_level, undefined);
   assert.deepEqual(cfg.language_hints, ['et']);
   assert.equal(cfg.language_hints_strict, true);
   assert.equal(cfg.translation, undefined);
