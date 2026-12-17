@@ -272,6 +272,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private let tapBufferPoolLock = NSLock()
     private var tapBufferPool: [AVAudioPCMBuffer] = []
+    private var tapBufferPoolFormat: AVAudioFormat?
 
     // Owned exclusively by dspQueue
     private var captureConverter: AVAudioConverter?
@@ -663,6 +664,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         tapBufferPoolLock.lock()
         tapBufferPool = buffers
+        tapBufferPoolFormat = format
         tapBufferPoolLock.unlock()
     }
 
@@ -674,7 +676,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func recycleTapBuffer(_ buffer: AVAudioPCMBuffer) {
         tapBufferPoolLock.lock()
-        if tapBufferPool.count < Self.maxDspInFlight {
+        if tapBufferPool.count < Self.maxDspInFlight,
+           let poolFormat = tapBufferPoolFormat,
+           formatsMatch(buffer.format, poolFormat) {
             tapBufferPool.append(buffer)
         }
         tapBufferPoolLock.unlock()
@@ -683,6 +687,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func clearTapBufferPool() {
         tapBufferPoolLock.lock()
         tapBufferPool.removeAll(keepingCapacity: false)
+        tapBufferPoolFormat = nil
         tapBufferPoolLock.unlock()
     }
 
@@ -866,10 +871,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
         }
 
+        // Register the configuration-change observer before starting: VPIO can reconfigure the
+        // I/O unit right after start, and a missed notification leaves a stopped engine silent.
+        installConfigChangeObserver(for: newEngine)
         newEngine.prepare()
         do {
             try newEngine.start()
         } catch {
+            if let token = configChangeToken {
+                NotificationCenter.default.removeObserver(token)
+                configChangeToken = nil
+            }
             newEngine.inputNode.removeTap(onBus: 0)
             if newEngine.inputNode.isVoiceProcessingEnabled {
                 try? newEngine.inputNode.setVoiceProcessingEnabled(false)
@@ -891,7 +903,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
         applyRoutingAndChannelMapOnQueue()
 
-        installConfigChangeObserver(for: newEngine)
         stateLock.withLockUnchecked { state in
             state.isRunning = true
             state.isVoiceProcessingActive = newEngine.inputNode.isVoiceProcessingEnabled
@@ -1118,7 +1129,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 sampleRate: targetRate,
                 channels: 1,
                 interleaved: false
-            ), let converter = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            ), let converter = Self.makeAudioConverter(from: hwFormat, to: targetFormat) else {
                 emitEngineError("Unable to initialize PCM resampler")
                 return
             }
@@ -1157,12 +1168,25 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
 
             let tapFrames = AVAudioFrameCount(max(256, min(4096, Int(hwFormat.sampleRate * 0.02))))
-            prepareTapBufferPool(format: hwFormat, frameCapacity: tapFrames)
+            // Tap bufferSize is advisory; preallocate headroom so VPIO buffers sized by the
+            // hardware IO quantum never fall back to per-callback allocation.
+            let poolCapacity = max(tapFrames, AVAudioFrameCount(4096))
+            prepareTapBufferPool(format: hwFormat, frameCapacity: poolCapacity)
             // Install with format: nil so a mid-call Bluetooth SCO sample-rate change never trips
             // AVAudioEngine's explicit-hwFormat tap assertion; the DSP queue rebuilds the converter lazily.
             inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: nil) { [weak self] buffer, _ in
                 self?.handleInputTapBuffer(buffer, generation: nextGeneration)
             }
+            // Voice processing can reconfigure the I/O unit right after start and leave the engine
+            // stopped; make sure the engine is pulling audio once the tap is attached.
+            if !eng.isRunning {
+                do {
+                    try eng.start()
+                } catch {
+                    emitEngineError("Audio capture failed: \(error.localizedDescription)")
+                }
+            }
+            Self.logger.info("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
         } catch {
             emitEngineError("Audio capture failed: \(error.localizedDescription)")
         }
@@ -1262,16 +1286,28 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         guard accepted else { return }
 
-        guard let copy = acquireTapBuffer() else {
-            stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
-            return
-        }
-        guard copy.frameCapacity >= inputBuffer.frameLength,
-              copy.format.sampleRate == inputBuffer.format.sampleRate,
-              copy.format.channelCount == inputBuffer.format.channelCount else {
-            recycleTapBuffer(copy)
-            stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
-            return
+        // The pool is only a fast path: the tap's delivered format/size can differ from the
+        // node's format sampled when the pool was prepared (VPIO renegotiation, advisory
+        // bufferSize, route changes). Never drop audio on a mismatch — allocate a matching
+        // buffer off-pool instead, like the original per-callback copy path.
+        let pooled = acquireTapBuffer()
+        let copy: AVAudioPCMBuffer
+        if let pooled,
+           pooled.frameCapacity >= inputBuffer.frameLength,
+           formatsMatch(pooled.format, inputBuffer.format) {
+            copy = pooled
+        } else {
+            if let pooled {
+                recycleTapBuffer(pooled)
+            }
+            guard let fresh = AVAudioPCMBuffer(
+                pcmFormat: inputBuffer.format,
+                frameCapacity: inputBuffer.frameLength
+            ) else {
+                stateLock.withLockUnchecked { $0.dspInFlight = max(0, $0.dspInFlight - 1) }
+                return
+            }
+            copy = fresh
         }
         copy.frameLength = inputBuffer.frameLength
         let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputBuffer.audioBufferList))
@@ -1306,6 +1342,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             && a.channelCount == b.channelCount
             && a.commonFormat == b.commonFormat
             && a.isInterleaved == b.isInterleaved
+    }
+
+    /// Builds an `AVAudioConverter` that maps any multichannel voice-processing input down to
+    /// the single processed-voice channel. Without an explicit channel map, VPIO's discrete
+    /// multichannel layout can convert to silence without reporting an error.
+    static func makeAudioConverter(from inputFormat: AVAudioFormat, to outputFormat: AVAudioFormat) -> AVAudioConverter? {
+        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else { return nil }
+        if inputFormat.channelCount > 1, outputFormat.channelCount == 1 {
+            converter.channelMap = [0]
+        }
+        return converter
     }
 
     private func cachedSilenceBase64OnDspQueue(sampleCount: Int) -> String {
@@ -1344,10 +1391,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let converter: AVAudioConverter
         if let existing = captureConverter, formatsMatch(inputBuffer.format, existing.inputFormat) {
             converter = existing
-        } else if let rebuilt = AVAudioConverter(from: inputBuffer.format, to: targetFormat) {
+        } else if let rebuilt = Self.makeAudioConverter(from: inputBuffer.format, to: targetFormat) {
             // Rebuild lazily when Bluetooth SCO / route changes alter the hardware rate mid-call.
             captureConverter = rebuilt
             converter = rebuilt
+            Self.logger.info("Capture converter rebuilt for input format \(inputBuffer.format.sampleRate, privacy: .public) Hz / \(inputBuffer.format.channelCount, privacy: .public) ch")
         } else {
             return
         }

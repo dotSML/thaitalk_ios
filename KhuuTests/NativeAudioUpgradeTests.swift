@@ -218,4 +218,32 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertFalse(OfflineTranslationService.supportsPair(source: .et, target: .th))
         XCTAssertFalse(OfflineTranslationService.supportsPair(source: .th, target: .et))
     }
+
+    func testVoiceProcessingMultichannelConverterMapsToFirstVoiceChannel() throws {
+        // VPIO can expose multichannel input; without an explicit channel map, the
+        // multichannel -> mono conversion can produce silence with no converter error.
+        let stereo = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: false
+        ))
+        let mono16k = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let converter = try XCTUnwrap(LiveAudioEngine.makeAudioConverter(from: stereo, to: mono16k))
+        XCTAssertEqual(converter.channelMap?.map(\.intValue), [0])
+
+        let mono48k = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let monoConverter = try XCTUnwrap(LiveAudioEngine.makeAudioConverter(from: mono48k, to: mono16k))
+        XCTAssertNil(monoConverter.channelMap)
+    }
 }
