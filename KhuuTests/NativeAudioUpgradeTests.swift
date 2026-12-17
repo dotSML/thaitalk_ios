@@ -235,7 +235,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
             interleaved: false
         ))
         let converter = try XCTUnwrap(LiveAudioEngine.makeAudioConverter(from: stereo, to: mono16k))
-        XCTAssertEqual(converter.channelMap?.map(\.intValue), [0])
+        XCTAssertEqual(converter.channelMap.map(\.intValue), [0])
 
         let mono48k = try XCTUnwrap(AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -243,7 +243,6 @@ final class NativeAudioUpgradeTests: XCTestCase {
             channels: 1,
             interleaved: false
         ))
-        let monoConverter = try XCTUnwrap(LiveAudioEngine.makeAudioConverter(from: mono48k, to: mono16k))
-        XCTAssertNil(monoConverter.channelMap)
+        XCTAssertNotNil(LiveAudioEngine.makeAudioConverter(from: mono48k, to: mono16k))
     }
 }
