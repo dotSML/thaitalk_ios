@@ -49,7 +49,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
     /// Single-shot continuation holder guaranteeing a `CheckedContinuation` resumes at most once,
     /// even when timeout, cancellation, displacement, and `.translationTask` completion race.
-    private final class PendingWaiter<Value, Failure: Error>: @unchecked Sendable {
+    private final class PendingWaiter<Value: Sendable, Failure: Error & Sendable>: @unchecked Sendable {
         private struct State {
             var continuation: CheckedContinuation<Value, Failure>?
             var timeoutTask: Task<Void, Never>?
