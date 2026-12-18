@@ -10,7 +10,7 @@ public final class LocalPersistence: @unchecked Sendable {
         static let turns = "khuu_conversation_turns_v1"
         static let deviceId = "khuu_device_id_v1"
         static let devSettings = "khuu_dev_settings_v1"
-        static let savedWalkieRoom = "khuu_walkie_saved_room_v1"
+        static let savedWalkieRoomsByServer = "khuu_walkie_saved_rooms_by_server_v2"
         static let walkieMyLang = "khuu_walkie_my_lang_v1"
         static let walkieMyName = "khuu_walkie_my_name_v1"
         static let walkieMyGender = "khuu_walkie_my_gender_v1"
@@ -120,15 +120,22 @@ public final class LocalPersistence: @unchecked Sendable {
         writeCodable(state, forKey: Keys.devSettings)
     }
 
-    public func loadSavedWalkieRoom() -> String? {
-        defaults.string(forKey: Keys.savedWalkieRoom)
+    public func loadSavedWalkieRoom(serverScope: String) -> String? {
+        let map = defaults.dictionary(forKey: Keys.savedWalkieRoomsByServer) as? [String: String]
+        return map?[serverScope]
     }
 
-    public func saveWalkieRoom(_ code: String?) {
+    public func saveWalkieRoom(_ code: String?, serverScope: String) {
+        var map = (defaults.dictionary(forKey: Keys.savedWalkieRoomsByServer) as? [String: String]) ?? [:]
         if let code, !code.isEmpty {
-            defaults.set(code.uppercased(), forKey: Keys.savedWalkieRoom)
+            map[serverScope] = code.uppercased()
         } else {
-            defaults.removeObject(forKey: Keys.savedWalkieRoom)
+            map.removeValue(forKey: serverScope)
+        }
+        if map.isEmpty {
+            defaults.removeObject(forKey: Keys.savedWalkieRoomsByServer)
+        } else {
+            defaults.set(map, forKey: Keys.savedWalkieRoomsByServer)
         }
     }
 
@@ -255,7 +262,34 @@ public final class LocalPersistence: @unchecked Sendable {
         guard let directory = storageDirectory else { return nil }
         let url = directory.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            Self.logger.error(
+                "Failed to decode \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            quarantineCorruptFile(at: url)
+            return nil
+        }
+    }
+
+    /// Moves an undecodable persistence file aside instead of silently overwriting it on the next save.
+    private func quarantineCorruptFile(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.lastPathComponent).corrupt-\(UUID().uuidString)")
+        do {
+            try fm.moveItem(at: url, to: backup)
+            try? fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: backup.path
+            )
+        } catch {
+            Self.logger.error(
+                "Failed to quarantine \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+        }
     }
 
     private func persistCodableSync<T: Encodable>(_ value: T, fileName: String) -> Bool {

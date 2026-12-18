@@ -311,22 +311,16 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
         _ browser: MCNearbyServiceBrowser,
         lostPeer peerID: MCPeerID
     ) {
-        let peerName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
+        let rawPeerName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
+        let peerName = rawPeerName.isEmpty ? "peer" : rawPeerName
         let browserId = ObjectIdentifier(browser)
         Task { @MainActor [weak self] in
             guard let self, let current = self.browser, ObjectIdentifier(current) == browserId else { return }
             let matchingKeys = self.roomsByPeer.compactMap { key, value -> String? in
                 value.peerDisplayName == peerName ? key : nil
             }
-            if peerName.isEmpty {
-                // Fall back to a single matching entry when hostile display names sanitize empty.
-                if let onlyKey = self.roomsByPeer.keys.first {
-                    self.roomsByPeer.removeValue(forKey: onlyKey)
-                }
-            } else {
-                for key in matchingKeys {
-                    self.roomsByPeer.removeValue(forKey: key)
-                }
+            for key in matchingKeys {
+                self.roomsByPeer.removeValue(forKey: key)
             }
             self.discoveredRooms = Array(self.roomsByPeer.values).sorted {
                 if $0.roomCode != $1.roomCode { return $0.roomCode < $1.roomCode }

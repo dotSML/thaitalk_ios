@@ -117,6 +117,18 @@ public final class NetworkMonitor {
 
     private var lastInterfaceSignature: String = ""
 
+    /// Waits briefly for the first NWPathMonitor snapshot, which is debounced, so cold-start
+    /// actions do not misclassify the device as offline before any path has arrived.
+    public func waitForInitialPath(maxWaitMs: Int = 1_500) async {
+        guard !hasReceivedInitialPath else { return }
+        let stepMs = 50
+        let iterations = max(1, maxWaitMs / stepMs)
+        for _ in 0..<iterations {
+            guard !hasReceivedInitialPath, !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(stepMs))
+        }
+    }
+
     deinit {
         monitor.cancel()
     }

@@ -188,13 +188,12 @@ public final class NowPlayingSessionController {
             let box = SendableImageBox(image: image)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.isRenderingArtwork = false
                 guard self.isActive,
                       self.isEnabled,
                       self.artworkRenderGeneration == expectedGen else {
-                    self.queuedArtworkSnapshot = nil
                     return
                 }
+                self.isRenderingArtwork = false
                 let artwork = Self.makeArtwork(image: box.image)
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 self.cachedArtwork = artwork

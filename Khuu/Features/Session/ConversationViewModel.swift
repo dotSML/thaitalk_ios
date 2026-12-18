@@ -17,6 +17,7 @@ public final class ConversationViewModel {
     public var sideBySide: Bool
     public var capabilities: LiveCapabilities?
     public var onServerSettingsChanged: (() -> Void)?
+    public var onUnauthorized: (() -> Void)?
 
     public private(set) var liveState: LiveStreamState = .idle
     public private(set) var liveMode: String? = nil // "auto" or "manual"
@@ -57,9 +58,11 @@ public final class ConversationViewModel {
     private let turnBuffer = LiveTurnBuffer()
     private let handshakeBuffer = ManualHandshakeBuffer()
 
-    // 24-entry true-LRU WAV cache for instant replay & slow mode
+    // 24-entry true-LRU WAV cache for instant replay & slow mode, also byte-bounded.
     private var ttsCache: [String: Data] = [:]
     private var ttsCacheOrder: [String] = []
+    private var ttsCacheBytes: Int = 0
+    private static let maxTtsCacheBytes = 16 * 1024 * 1024
     private var activeManualFallbackTask: Task<Void, Never>?
     private let manualFallbackDelayMs: UInt64
     private var isManualFallbackInFlight = false
@@ -222,13 +225,22 @@ public final class ConversationViewModel {
         } catch is CancellationError {
             return
         } catch {
-            if case KhuuAPIError.unauthorized = error {
-                authUnauthorized = true
-            }
+            noteUnauthorizedIfNeeded(error)
             // Do not spam errors before user configures token; keep capability nil
             if !api.currentAPIToken().isEmpty {
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    public func handleUnauthorized() {
+        authUnauthorized = true
+        onUnauthorized?()
+    }
+
+    private func noteUnauthorizedIfNeeded(_ error: Error) {
+        if case KhuuAPIError.unauthorized = error {
+            handleUnauthorized()
         }
     }
 
@@ -376,6 +388,7 @@ public final class ConversationViewModel {
         activeTurns = []
         turnSignatures.reset()
         lastTurnCommitMonotonicMs = nil
+        clearTtsCache()
         persistence.saveTurns([])
         if isAutoLiveActive {
             syncCarPlaySurfaces(immediate: true)
@@ -589,21 +602,27 @@ public final class ConversationViewModel {
             return
         }
 
-        if networkMonitor?.isOnline == false {
-            let msg: String
-            if settings.offlineFallbackEnabled && settings.partnerLanguage == .et {
-                msg = offlineEnThOnlyMessage
-            } else if settings.offlineFallbackEnabled {
-                msg = "Auto Live requires internet. Use Tap-to-Speak or typing for offline EN↔TH translation."
-            } else {
-                msg = "You're offline. Reconnect to start Auto Live."
+        let startGen = sessionGeneration
+        if let monitor = networkMonitor {
+            if !monitor.hasReceivedInitialPath {
+                await monitor.waitForInitialPath()
             }
-            errorMessage = msg
-            toastCenter?.show(.init(id: "auto-live-offline", message: msg, tone: .warning, placement: .top))
-            return
+            guard !Task.isCancelled, sessionGeneration == startGen else { return }
+            if !monitor.isConnected {
+                let msg: String
+                if settings.offlineFallbackEnabled && settings.partnerLanguage == .et {
+                    msg = offlineEnThOnlyMessage
+                } else if settings.offlineFallbackEnabled {
+                    msg = "Auto Live requires internet. Use Tap-to-Speak or typing for offline EN↔TH translation."
+                } else {
+                    msg = "You're offline. Reconnect to start Auto Live."
+                }
+                errorMessage = msg
+                toastCenter?.show(.init(id: "auto-live-offline", message: msg, tone: .warning, placement: .top))
+                return
+            }
         }
 
-        let startGen = sessionGeneration
         guard await ensureMicPermission() else {
             errorMessage = "Microphone access is required for live voice translation."
             return
@@ -776,6 +795,11 @@ public final class ConversationViewModel {
             guard let self else { return }
             let capturedWav = await self.audioEngine.stopCaptureAndExportManualWavBase64()
             guard !Task.isCancelled, self.sessionGeneration == expectedGen, self.liveMode == "manual" else { return }
+            guard let capturedWav, !capturedWav.isEmpty else {
+                self.errorMessage = "No audio was captured. Hold the button a little longer and try again."
+                self.stopLiveSession(flushPlayback: true)
+                return
+            }
 
             let useOnDeviceOffline = self.settings.liveModel == .appleOffline
             if useOnDeviceOffline || (self.networkMonitor?.isOnline == false && self.settings.offlineFallbackEnabled) {
@@ -1090,6 +1114,8 @@ public final class ConversationViewModel {
             updateBackTranslation(turnId: turn.id, value: clean)
             return clean
         } catch {
+            noteUnauthorizedIfNeeded(error)
+            errorMessage = error.localizedDescription
             return nil
         }
     }
@@ -1106,10 +1132,11 @@ public final class ConversationViewModel {
         stopReplay()
     }
 
-    public func sendTextTurn(text: String, speaker: LanguageCode) async {
+    @discardableResult
+    public func sendTextTurn(text: String, speaker: LanguageCode) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard !isSendingText else { return }
+        guard !trimmed.isEmpty else { return false }
+        guard !isSendingText else { return false }
 
         let target = targetLanguage(for: speaker)
         let expectedTextGen = textWorkGeneration
@@ -1123,18 +1150,18 @@ public final class ConversationViewModel {
             if settings.partnerLanguage == .et
                 || !OfflineTranslationService.supportsPair(source: speaker, target: target) {
                 errorMessage = offlineEnThOnlyMessage
-                return
+                return false
             }
             guard let offlineService else {
                 errorMessage = "Offline translation is unavailable on this device."
-                return
+                return false
             }
             do {
                 let translated = try await offlineService.translateText(trimmed, sourceLang: speaker, targetLang: target)
-                guard expectedTextGen == textWorkGeneration else { return }
+                guard expectedTextGen == textWorkGeneration else { return false }
                 guard passesGuardrail(sourceText: trimmed, translation: translated, targetLang: target) else {
                     errorMessage = guardrailErrorMessage
-                    return
+                    return false
                 }
                 let turn = ConversationTurn(
                     speaker: speaker,
@@ -1152,10 +1179,13 @@ public final class ConversationViewModel {
                 if settings.autoPlayAudio && !translated.isEmpty {
                     await replayTurn(turn, slow: false)
                 }
+                return true
+            } catch is CancellationError {
+                return false
             } catch {
                 errorMessage = error.localizedDescription
+                return false
             }
-            return
         }
 
         do {
@@ -1175,8 +1205,8 @@ public final class ConversationViewModel {
                 )
             )
 
-            guard expectedTextGen == textWorkGeneration else { return }
-            if res.isNoop { return }
+            guard expectedTextGen == textWorkGeneration else { return false }
+            if res.isNoop { return false }
             let resolvedSource = res.detectedSourceLang ?? speaker
             let resolvedTarget = res.targetLang ?? target
             var verifiedTranslation = res.translation
@@ -1191,12 +1221,12 @@ public final class ConversationViewModel {
                    passesGuardrail(sourceText: trimmed, translation: fallback, targetLang: resolvedTarget) {
                     verifiedTranslation = fallback
                 } else {
-                    if expectedTextGen != textWorkGeneration { return }
+                    if expectedTextGen != textWorkGeneration { return false }
                     let offlineBlockedByEstonian = settings.offlineFallbackEnabled
                         && (settings.partnerLanguage == .et
                             || !OfflineTranslationService.supportsPair(source: resolvedSource, target: resolvedTarget))
                     errorMessage = offlineBlockedByEstonian ? offlineEnThOnlyMessage : guardrailErrorMessage
-                    return
+                    return false
                 }
             }
             let turn = ConversationTurn(
@@ -1217,10 +1247,13 @@ public final class ConversationViewModel {
             if settings.autoPlayAudio && !verifiedTranslation.isEmpty {
                 await replayTurn(turn, slow: false)
             }
+            return true
         } catch is CancellationError {
-            return
+            return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1300,6 +1333,7 @@ public final class ConversationViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             errorMessage = error.localizedDescription
             return false
         }
@@ -1372,6 +1406,7 @@ public final class ConversationViewModel {
                 replayingTurnId = nil
             }
         } catch {
+            noteUnauthorizedIfNeeded(error)
             guard replayingTurnId == turn.id, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
                 audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
@@ -1443,6 +1478,7 @@ public final class ConversationViewModel {
                 replayingTurnId = nil
             }
         } catch {
+            noteUnauthorizedIfNeeded(error)
             guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
                 audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
@@ -2168,7 +2204,11 @@ public final class ConversationViewModel {
                 stopLiveSession(flushPlayback: !startedAudioReplay)
             }
         }
-        guard let wavBase64, !wavBase64.isEmpty else { return }
+        guard let wavBase64, !wavBase64.isEmpty else {
+            errorMessage = "No audio was captured. Hold the button a little longer and try again."
+            stopLiveSession(flushPlayback: true)
+            return
+        }
         ws.disconnect()
         didTakeFallbackOwnership = true
 
@@ -2232,6 +2272,7 @@ public final class ConversationViewModel {
             didTakeFallbackOwnership = false
             return
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if sessionGeneration == expectedGen {
                 errorMessage = error.localizedDescription
             }
@@ -2626,15 +2667,31 @@ public final class ConversationViewModel {
     }
 
     private func storeTtsCache(key: String, data: Data) {
+        if let previous = ttsCache[key] {
+            ttsCacheBytes = max(0, ttsCacheBytes - previous.count)
+        }
         if let idx = ttsCacheOrder.firstIndex(of: key) {
             ttsCacheOrder.remove(at: idx)
         }
         ttsCacheOrder.append(key)
         ttsCache[key] = data
-        while ttsCacheOrder.count > 24 {
+        ttsCacheBytes += data.count
+        while ttsCacheOrder.count > 24 || (ttsCacheBytes > Self.maxTtsCacheBytes && !ttsCacheOrder.isEmpty) {
             let evicted = ttsCacheOrder.removeFirst()
-            ttsCache.removeValue(forKey: evicted)
+            if let removed = ttsCache.removeValue(forKey: evicted) {
+                ttsCacheBytes = max(0, ttsCacheBytes - removed.count)
+            }
         }
+    }
+
+    private func clearTtsCache() {
+        ttsCache.removeAll(keepingCapacity: false)
+        ttsCacheOrder.removeAll(keepingCapacity: false)
+        ttsCacheBytes = 0
+    }
+
+    public func trimCachesForMemoryPressure() {
+        clearTtsCache()
     }
 
     private func startStalePruneLoop() {

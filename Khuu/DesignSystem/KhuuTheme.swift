@@ -119,13 +119,19 @@ public enum KhuuTheme {
         Tw.violet300, Tw.sky300, Tw.amber300, Tw.rose300, Tw.emerald300, Tw.indigo300,
     ]
 
+    private static func speakerIndex(_ index: Int) -> Int {
+        let count = speakerPalette.count
+        guard count > 0 else { return 0 }
+        let remainder = index % count
+        return remainder >= 0 ? remainder : remainder + count
+    }
+
     public static func speakerColor(index: Int) -> Color {
-        let safe = abs(index) % speakerPalette.count
-        return speakerPalette[safe]
+        speakerPalette[speakerIndex(index)]
     }
 
     public static func speakerInk(index: Int, _ scheme: ColorScheme) -> Color {
-        let safe = abs(index) % speakerPalette.count
+        let safe = speakerIndex(index)
         return scheme == .dark ? speakerInkDark[safe] : speakerInkLight[safe]
     }
 

@@ -256,6 +256,15 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           supportsSttSelection: true,
         },
         {
+          id: 'gemini-live-1-full',
+          provider: 'gemini',
+          pipeline: 'gemini-live-native-full',
+          available: p.gemini,
+          supportsGathering: false,
+          supportsTtsSelection: false,
+          supportsSttSelection: false,
+        },
+        {
           id: 'gemini-live-duplex-1',
           provider: 'gemini',
           pipeline: 'gemini-live-duplex',

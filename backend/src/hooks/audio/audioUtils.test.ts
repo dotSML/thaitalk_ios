@@ -358,6 +358,7 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
       // Coupled native models emit their liveModel and omit liveTts across auto & manual
       for (const coupledModel of [
         'gemini-live-1',
+        'gemini-live-1-full',
         'gemini-live-duplex-1',
         'gemini_live_translate',
         'apple_offline',

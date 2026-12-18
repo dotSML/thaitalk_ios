@@ -104,73 +104,32 @@ public protocol KhuuAPIProviding: Sendable {
 }
 
 public extension KhuuAPIProviding {
-    func checkHealth(baseURLOverride: String? = nil) async throws -> HealthResponseDTO {
-        try await checkHealth(baseURLOverride: baseURLOverride)
+    func checkHealth() async throws -> HealthResponseDTO {
+        try await checkHealth(baseURLOverride: nil)
     }
 
-    func fetchLiveCapabilities(
-        baseURLOverride: String? = nil,
-        tokenOverride: String? = nil
-    ) async throws -> LiveCapabilities {
-        try await fetchLiveCapabilities(baseURLOverride: baseURLOverride, tokenOverride: tokenOverride)
+    func fetchLiveCapabilities() async throws -> LiveCapabilities {
+        try await fetchLiveCapabilities(baseURLOverride: nil, tokenOverride: nil)
     }
 
-    func translateText(_ request: TranslateRequestDTO, walkieToken: String? = nil) async throws -> TranslateResponseDTO {
-        try await translateText(request, walkieToken: walkieToken)
+    func translateText(_ request: TranslateRequestDTO) async throws -> TranslateResponseDTO {
+        try await translateText(request, walkieToken: nil)
     }
 
-    func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String? = nil) async throws -> VoiceTurnResponseDTO {
-        try await submitVoiceTurn(request, walkieToken: walkieToken)
+    func submitVoiceTurn(_ request: VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO {
+        try await submitVoiceTurn(request, walkieToken: nil)
     }
 
-    func fetchTTS(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> Data {
-        try await fetchTTS(request, walkieToken: walkieToken)
+    func fetchTTS(_ request: TTSRequestDTO) async throws -> Data {
+        try await fetchTTS(request, walkieToken: nil)
     }
 
-    func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> (data: Data, mimeType: String?) {
-        try await fetchTTSAudio(request, walkieToken: walkieToken)
+    func fetchTTSAudio(_ request: TTSRequestDTO) async throws -> (data: Data, mimeType: String?) {
+        try await fetchTTSAudio(request, walkieToken: nil)
     }
 
     func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String {
         await enrichThaiPhonetics(thaiText: thaiText, partnerLanguage: partnerLanguage, walkieToken: nil)
-    }
-
-    func updateWalkieRoom(
-        roomCode: String,
-        memberToken: String,
-        name: String? = nil,
-        tone: ToneRegister? = nil,
-        partnerLanguage: PartnerLanguage? = nil
-    ) async throws -> WalkieRoom {
-        try await updateWalkieRoom(
-            roomCode: roomCode,
-            memberToken: memberToken,
-            name: name,
-            tone: tone,
-            partnerLanguage: partnerLanguage
-        )
-    }
-
-    func updateWalkieMember(
-        roomCode: String,
-        memberToken: String,
-        displayName: String? = nil,
-        lang: LanguageCode? = nil,
-        uiLocale: LanguageCode? = nil,
-        gender: SpeakerGender? = nil,
-        status: WalkieMemberStatus? = nil,
-        voiceAutoPlay: Bool? = nil
-    ) async throws -> WalkieRoomMember {
-        try await updateWalkieMember(
-            roomCode: roomCode,
-            memberToken: memberToken,
-            displayName: displayName,
-            lang: lang,
-            uiLocale: uiLocale,
-            gender: gender,
-            status: status,
-            voiceAutoPlay: voiceAutoPlay
-        )
     }
 }
 
@@ -253,13 +212,13 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         keychain.readString(for: .backendAPIToken)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    public func checkHealth(baseURLOverride: String? = nil) async throws -> HealthResponseDTO {
+    public func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO {
         try await get(path: "/api/health", timeout: 6, baseURLOverride: baseURLOverride, includeAuth: false)
     }
 
     public func fetchLiveCapabilities(
-        baseURLOverride: String? = nil,
-        tokenOverride: String? = nil
+        baseURLOverride: String?,
+        tokenOverride: String?
     ) async throws -> LiveCapabilities {
         try await get(
             path: "/api/live-capabilities",
@@ -270,17 +229,17 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         )
     }
 
-    public func translateText(_ request: TranslateRequestDTO, walkieToken: String? = nil) async throws -> TranslateResponseDTO {
+    public func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
         try await post(path: "/api/translate", body: request, timeout: 19, walkieToken: walkieToken)
     }
 
-    public func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String? = nil) async throws -> VoiceTurnResponseDTO {
+    public func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
         try await post(path: "/api/voice-turn", body: request, timeout: 42, walkieToken: walkieToken)
     }
 
     public func fetchTTSAudio(
         _ request: TTSRequestDTO,
-        walkieToken: String? = nil
+        walkieToken: String?
     ) async throws -> (data: Data, mimeType: String?) {
         let response: TTSResponseDTO = try await post(path: "/api/tts", body: request, timeout: 30, walkieToken: walkieToken)
         guard let data = Data(base64Encoded: response.audioBase64, options: .ignoreUnknownCharacters), !data.isEmpty else {
@@ -289,14 +248,14 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         return (data, response.mimeType)
     }
 
-    public func fetchTTS(_ request: TTSRequestDTO, walkieToken: String? = nil) async throws -> Data {
+    public func fetchTTS(_ request: TTSRequestDTO, walkieToken: String?) async throws -> Data {
         try await fetchTTSAudio(request, walkieToken: walkieToken).data
     }
 
     public func enrichThaiPhonetics(
         thaiText: String,
         partnerLanguage: PartnerLanguage,
-        walkieToken: String? = nil
+        walkieToken: String?
     ) async -> String {
         do {
             let res: PhoneticEnrichResponseDTO = try await post(
@@ -389,9 +348,9 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     public func updateWalkieRoom(
         roomCode: String,
         memberToken: String,
-        name: String? = nil,
-        tone: ToneRegister? = nil,
-        partnerLanguage: PartnerLanguage? = nil
+        name: String?,
+        tone: ToneRegister?,
+        partnerLanguage: PartnerLanguage?
     ) async throws -> WalkieRoom {
         guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
             throw KhuuAPIError.invalidBaseURL
@@ -415,12 +374,12 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     public func updateWalkieMember(
         roomCode: String,
         memberToken: String,
-        displayName: String? = nil,
-        lang: LanguageCode? = nil,
-        uiLocale: LanguageCode? = nil,
-        gender: SpeakerGender? = nil,
-        status: WalkieMemberStatus? = nil,
-        voiceAutoPlay: Bool? = nil
+        displayName: String?,
+        lang: LanguageCode?,
+        uiLocale: LanguageCode?,
+        gender: SpeakerGender?,
+        status: WalkieMemberStatus?,
+        voiceAutoPlay: Bool?
     ) async throws -> WalkieRoomMember {
         guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
             throw KhuuAPIError.invalidBaseURL

@@ -40,7 +40,7 @@ public struct PartnerBottomDockView: View {
     public let onToggleLiveMute: () -> Void
     public let onInterruptLive: () -> Void
     public let onCommitLiveTurn: () -> Void
-    public let onSendText: (String) -> Void
+    public let onSendText: (String, @escaping (Bool) -> Void) -> Void
     public let onDismissHealth: () -> Void
     public let onSwitchToPtt: () -> Void
 
@@ -82,7 +82,7 @@ public struct PartnerBottomDockView: View {
         onToggleLiveMute: @escaping () -> Void,
         onInterruptLive: @escaping () -> Void,
         onCommitLiveTurn: @escaping () -> Void,
-        onSendText: @escaping (String) -> Void,
+        onSendText: @escaping (String, @escaping (Bool) -> Void) -> Void,
         onDismissHealth: @escaping () -> Void,
         onSwitchToPtt: @escaping () -> Void
     ) {
@@ -519,7 +519,11 @@ public struct PartnerBottomDockView: View {
     private func sendDraft() {
         let clean = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !isSendingText else { return }
-        draftText = ""
-        onSendText(clean)
+        let draftBinding = $draftText
+        let draftAtSend = draftText
+        onSendText(clean) { succeeded in
+            guard succeeded, draftBinding.wrappedValue == draftAtSend else { return }
+            draftBinding.wrappedValue = ""
+        }
     }
 }

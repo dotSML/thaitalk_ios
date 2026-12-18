@@ -27,6 +27,7 @@ export type LiveModelId =
   | 'apple_offline'
   | 'soniox-direct'
   | 'gemini-live-1'
+  | 'gemini-live-1-full'
   | 'gemini-live-duplex-1'
   /** @deprecated Legacy alias for `gemini-live-1`; accepted on input only. */
   | 'gemini-4-live'
@@ -51,6 +52,7 @@ export type LivePipelineKind =
   | 'soniox-direct'
   | 'soniox-gemini-polish'
   | 'gemini-live-native'
+  | 'gemini-live-native-full'
   | 'gemini-live-translate'
   | 'gemini-live-duplex'
   | 'llm-tts'

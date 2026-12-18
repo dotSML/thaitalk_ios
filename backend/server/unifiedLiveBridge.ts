@@ -81,6 +81,7 @@ import type {
 } from './liveBridgeTypes.ts';
 import { connectGeminiLiveTranslateBridge } from './geminiLiveTranslateBridge.ts';
 import { connectGeminiLiveDuplexBridge } from './geminiLiveDuplexBridge.ts';
+import { connectGeminiLiveNativeBridge } from './geminiLiveNativeBridge.ts';
 import { createGeminiLiveSlotTranslator } from './liveTranslators/geminiLiveSlotTranslator.ts';
 import {
   MAX_PENDING_TURNS_PER_LANE,
@@ -315,6 +316,9 @@ export async function connectUnifiedLiveBridge(
   }
   if (modelSpec.pipeline === 'gemini-live-duplex') {
     return connectGeminiLiveDuplexBridge(options);
+  }
+  if (modelSpec.pipeline === 'gemini-live-native-full') {
+    return connectGeminiLiveNativeBridge(options);
   }
   if (modelSpec.pipeline === 'apple-offline') {
     throw new Error(

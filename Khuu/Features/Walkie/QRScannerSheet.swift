@@ -162,6 +162,10 @@ public struct QRScannerSheet: View {
                     authStatus = granted ? .authorized : .denied
                 }
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active else { return }
+                authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            }
             .onDisappear {
                 invalidBannerTask?.cancel()
                 invalidBannerTask = nil
@@ -259,7 +263,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: QRScannerViewController, coordinator: ()) {
-        uiViewController.stopSessionImmediately()
+        uiViewController.tearDownImmediately()
     }
 }
 
@@ -285,8 +289,33 @@ private final class CaptureSessionHolder: @unchecked Sendable {
         }
     }
 
+    /// Stops the session and clears the retained AVFoundation delegate so `QRScannerViewController`
+    /// can deallocate instead of leaking through `session -> output -> delegate` on every sheet open.
+    func tearDownImmediately() {
+        let box = CaptureSessionBox(session)
+        queue.async {
+            // AVCaptureMetadataOutput retains its delegate; nil it before dropping the session.
+            for output in box.session.outputs {
+                if let metadataOutput = output as? AVCaptureMetadataOutput {
+                    metadataOutput.setMetadataObjectsDelegate(nil, queue: nil)
+                }
+            }
+            if box.session.isRunning {
+                box.session.stopRunning()
+            }
+            box.session.beginConfiguration()
+            for output in box.session.outputs {
+                box.session.removeOutput(output)
+            }
+            for input in box.session.inputs {
+                box.session.removeInput(input)
+            }
+            box.session.commitConfiguration()
+        }
+    }
+
     deinit {
-        stopImmediately()
+        tearDownImmediately()
     }
 }
 
@@ -348,6 +377,15 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         onCameraStateChange?(false, false)
     }
 
+    func tearDownImmediately() {
+        holder.tearDownImmediately()
+        onCameraStateChange?(false, false)
+        onDetected = nil
+        onInvalidCode = nil
+        onHostMismatch = nil
+        onCameraStateChange = nil
+    }
+
     private func startSessionOnQueue() {
         let holder = self.holder
         let ownerBox = WeakScannerControllerBox(self)
@@ -371,7 +409,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        stopSessionImmediately()
+        tearDownImmediately()
     }
 
     private func configureAndStartSession() {

@@ -202,6 +202,27 @@ const GEMINI_LIVE_1_SPEC: LiveModelSpec = Object.freeze({
   fallbackFirstChunkTimeoutMs: 10000,
 });
 
+const GEMINI_LIVE_1_FULL_SPEC: LiveModelSpec = Object.freeze({
+  id: 'gemini-live-1-full',
+  apiModelId: 'gemini-live-1',
+  provider: 'gemini',
+  providerLabel: 'Gemini',
+  shortLabel: 'Live 1 Full',
+  fullLabel: 'Gemini Live 1 Full',
+  tier: 'balanced',
+  pipeline: 'gemini-live-native-full',
+  supportsTtsSelection: false,
+  supportsSttSelection: false,
+  supportsGathering: false,
+  supportsToneAndMemory: true,
+  requiredProviders: Object.freeze(['gemini'] as const),
+  openTimeoutMs: 12000,
+  firstChunkTimeoutMs: 12000,
+  chunkStallTimeoutMs: 10000,
+  fallbackModelId: null,
+  fallbackProvider: null,
+});
+
 const GEMINI_LIVE_DUPLEX_1_SPEC: LiveModelSpec = Object.freeze({
   id: 'gemini-live-duplex-1',
   apiModelId: 'gemini-live-duplex-1',
@@ -335,6 +356,7 @@ export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
   APPLE_OFFLINE_SPEC,
   SONIOX_DIRECT_SPEC,
   GEMINI_LIVE_1_SPEC,
+  GEMINI_LIVE_1_FULL_SPEC,
   GEMINI_LIVE_DUPLEX_1_SPEC,
   GEMINI_4_HYDROGEN_SPEC,
   GEMINI_4_NEON_SPEC,
@@ -378,6 +400,11 @@ const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['live-1', 'gemini-live-1'],
   ['live1', 'gemini-live-1'],
   ['gemini-4-live', 'gemini-live-1'],
+  ['gemini-live-1-full', 'gemini-live-1-full'],
+  ['gemini-live-1-native', 'gemini-live-1-full'],
+  ['live1-full', 'gemini-live-1-full'],
+  ['live-1-full', 'gemini-live-1-full'],
+  ['gemini-live-full', 'gemini-live-1-full'],
   ['gemini-live-duplex-1', 'gemini-live-duplex-1'],
   ['gemini-live-duplex', 'gemini-live-duplex-1'],
   ['live-duplex-1', 'gemini-live-duplex-1'],
@@ -596,6 +623,9 @@ export function buildLiveSessionModelName(
   const spec = getLiveModelSpec(modelId);
   if (spec.id === 'gemini-live-duplex-1') {
     return 'gemini-live-duplex-1';
+  }
+  if (spec.id === 'gemini-live-1-full') {
+    return 'gemini-live-1-full';
   }
   if (spec.pipeline === 'gemini-live-translate') {
     return textOnly

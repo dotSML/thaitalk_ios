@@ -23,12 +23,12 @@ public protocol WalkieWebSocketProviding: AnyObject, Sendable {
 }
 
 public extension WalkieWebSocketProviding {
-    func reconnectNowIfNeeded(roomCode: String? = nil, memberToken: String? = nil) {
-        reconnectNowIfNeeded(roomCode: roomCode, memberToken: memberToken)
+    func reconnectNowIfNeeded() {
+        reconnectNowIfNeeded(roomCode: nil, memberToken: nil)
     }
 
-    func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int = 350) async {
-        await sendPresenceAndWait(status, timeoutMs: timeoutMs)
+    func sendPresenceAndWait(_ status: WalkieMemberStatus) async {
+        await sendPresenceAndWait(status, timeoutMs: 350)
     }
 }
 
@@ -210,7 +210,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         return cb
     }
 
-    public func reconnectNowIfNeeded(roomCode: String? = nil, memberToken: String? = nil) {
+    public func reconnectNowIfNeeded(roomCode: String?, memberToken: String?) {
         let info: (
             String,
             String,
@@ -302,7 +302,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
     }
 
     /// Sends a presence update and awaits completion up to `timeoutMs` (useful for graceful `.offline` flush).
-    public func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int = 350) async {
+    public func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int) async {
         guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
         let task: URLSessionWebSocketTask? = lock.withLock { state in

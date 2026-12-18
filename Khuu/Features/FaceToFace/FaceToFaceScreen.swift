@@ -15,6 +15,7 @@ public struct FaceToFaceScreen: View {
 
     @State private var composerDrafts: [LanguageCode: String] = [:]
     @State private var paneStates = FaceToFacePaneStateStore()
+    @State private var showClearConfirm = false
 
     public init(
         vm: ConversationViewModel,
@@ -142,6 +143,11 @@ public struct FaceToFaceScreen: View {
                 vm.toggleMute()
             }
         }
+        .confirmationDialog(clearConversationTitle, isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button(clearConversationTitle, role: .destructive) {
+                vm.clearConversation()
+            }
+        }
         .onDisappear {
             cleanUpPaneStatesOnDisappear()
         }
@@ -193,8 +199,19 @@ public struct FaceToFaceScreen: View {
             onToggleGathering: { vm.setGatheringMode(!vm.settings.gatheringMode) },
             onOpenWalkie: onOpenWalkie,
             onOpenServerSettings: onOpenServerSettings,
-            onClearTurns: { vm.clearConversation() }
+            onClearTurns: { showClearConfirm = true }
         )
+    }
+
+    private var clearConversationTitle: String {
+        SpineCopy.make(
+            mainLang: bottomLang,
+            tone: vm.settings.defaultTone,
+            engineSummary: vm.settings.engineSummary(),
+            isAutoLiveActive: vm.isAutoLiveActive,
+            isLiveMuted: vm.isMicMuted,
+            voiceEnabled: vm.settings.autoPlayAudio
+        ).clearAria
     }
 
     private func paneView(
@@ -293,8 +310,11 @@ public struct FaceToFaceScreen: View {
             onCommitLiveTurn: {
                 vm.commitLiveTurn()
             },
-            onSendText: { text in
-                Task { await vm.sendTextTurn(text: text, speaker: lang) }
+            onSendText: { text, completion in
+                Task { @MainActor in
+                    let succeeded = await vm.sendTextTurn(text: text, speaker: lang)
+                    completion(succeeded)
+                }
             },
             onReplay: { turn, slow in
                 Task { await vm.replayTurn(turn, slow: slow) }

@@ -352,6 +352,15 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         supportsSttSelection: true,
       },
       {
+        id: 'gemini-live-1-full',
+        provider: 'gemini',
+        pipeline: 'gemini-live-native-full',
+        available: false,
+        supportsGathering: false,
+        supportsTtsSelection: false,
+        supportsSttSelection: false,
+      },
+      {
         id: 'gemini-live-duplex-1',
         provider: 'gemini',
         pipeline: 'gemini-live-duplex',

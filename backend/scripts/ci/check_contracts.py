@@ -43,6 +43,7 @@ REQUIRED_LIVE_MODELS = (
     "apple_offline",
     "soniox-direct",
     "gemini-live-1",
+    "gemini-live-1-full",
     "gemini-live-duplex-1",
     "gemini-4-hydrogen",
     "gemini-4-neon",

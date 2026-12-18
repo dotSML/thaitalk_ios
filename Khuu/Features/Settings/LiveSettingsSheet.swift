@@ -608,7 +608,7 @@ public struct LiveSettingsSheet: View {
             return ls.voiceAppleOfflineLabel
         case .geminiLiveTranslate:
             return ls.voiceGeminiLiveTranslateLabel
-        case .geminiLive1, .geminiLiveDuplex1, .gemini4Live:
+        case .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live:
             return ls.voiceBuiltInLabel
         default:
             return ls.voiceBuiltInLabel
@@ -621,7 +621,7 @@ public struct LiveSettingsSheet: View {
             return ls.voiceAppleOfflineHint
         case .geminiLiveTranslate:
             return ls.voiceGeminiLiveTranslateHint
-        case .geminiLive1, .geminiLiveDuplex1, .gemini4Live:
+        case .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live:
             return ls.voiceBuiltInHint
         default:
             return ls.voiceBuiltInHint
@@ -644,7 +644,7 @@ public struct LiveSettingsSheet: View {
     private func providerLabel(for model: LiveModelId) -> String {
         switch model {
         case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return "Soniox"
-        case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
+        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
         case .appleOffline: return "Apple On-Device"
         case .claudeHaiku55: return "Anthropic"
         case .gpt6LunaFast: return "OpenRouter"

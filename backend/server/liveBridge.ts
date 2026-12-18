@@ -85,8 +85,13 @@ const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'gemini-live',
   'gemini-live-native',
   'gemini-live-1',
+  'gemini-live-1-full',
+  'gemini-live-1-native',
   'live-1',
   'live1',
+  'live1-full',
+  'live-1-full',
+  'gemini-live-full',
   'gemini-live-duplex-1',
   'gemini-live-duplex',
   'duplex',
@@ -270,6 +275,24 @@ function validateEngineProviderKeys(
       ? 'gpt-6-luna-fast'
       : 'gemini-4-hydrogen';
     spec = getLiveModelSpec(effectiveLiveModel);
+  }
+
+  if (spec.pipeline === 'gemini-live-native-full') {
+    if (!geminiAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Gemini Live 1 Full is not configured on this server (missing GEMINI_API_KEY).',
+        closeReason: 'GEMINI_API_KEY not configured',
+      };
+    }
+    return {
+      ok: true,
+      sonioxKey: sonioxAvailable ? sonioxKeyRaw!.trim() : '',
+      geminiKey: geminiRaw!.trim(),
+      effectiveLiveModel,
+      effectiveLiveTts: params.liveTts,
+    };
   }
 
   if (spec.pipeline === 'gemini-live-duplex') {
@@ -1574,6 +1597,8 @@ async function handleClientConnection(
           ? 'apple_offline'
           : activeLiveModel === 'gemini-live-1'
           ? 'native_voice'
+          : activeLiveModel === 'gemini-live-1-full'
+          ? 'native_full_s2s'
           : 'legacy';
       sendJson({
         type: 'ready',

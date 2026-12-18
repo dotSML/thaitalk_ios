@@ -118,7 +118,7 @@ public final class KeychainStore: Sendable {
         case serverBaseURL
         case backendAPIToken
         case deviceId
-        case walkieMemberToken(roomCode: String)
+        case walkieMemberToken(roomCode: String, serverScope: String)
 
         var account: String {
             switch self {
@@ -128,9 +128,20 @@ public final class KeychainStore: Sendable {
                 return "ee.personal.khuu.backend_api_token"
             case .deviceId:
                 return "ee.personal.khuu.device_id"
-            case .walkieMemberToken(let code):
-                return "ee.personal.khuu.walkie_token.\(code.uppercased())"
+            case .walkieMemberToken(let code, let serverScope):
+                return "ee.personal.khuu.walkie_token.\(Self.scopeDigest(serverScope)).\(code.uppercased())"
             }
+        }
+
+        /// Stable non-reversible fingerprint so credentials are scoped to one configured server
+        /// and the account name does not expose the full server URL in diagnostics/logs.
+        private static func scopeDigest(_ scope: String) -> String {
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in scope.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x100000001b3
+            }
+            return String(hash, radix: 16)
         }
     }
 

@@ -72,12 +72,12 @@ public enum UncertainTextSegmenter {
             String(decoding: units[start..<end], as: UTF16.self)
         }
         func matchesAt(_ start: Int, _ needle: [UInt16]) -> Bool {
+            guard start >= 0, start <= len, needle.count <= len - start else { return false }
             let end = start + needle.count
-            guard start >= 0, end <= len else { return false }
             for offset in 0..<needle.count where units[start + offset] != needle[offset] {
                 return false
             }
-            return true
+            return end <= len
         }
 
         var segments: [UncertainTextSegment] = []
@@ -98,15 +98,16 @@ public enum UncertainTextSegmenter {
                 resolvedStart = clampedStart
                 resolvedEnd = clampedEnd
             } else {
-                let minStart = max(cursor, item.rawStart - maxDriftChars)
-                let maxStart = min(len - needle.count, item.rawStart + maxDriftChars)
+                let driftAnchor = clampedStart
+                let minStart = max(cursor, driftAnchor - maxDriftChars)
+                let maxStart = min(len - needle.count, driftAnchor + maxDriftChars)
                 if minStart <= maxStart {
                     var bestStart = -1
                     var bestDist = Int.max
                     var idx = minStart
                     while idx <= maxStart {
                         if matchesAt(idx, needle) {
-                            let dist = abs(idx - item.rawStart)
+                            let dist = abs(idx - driftAnchor)
                             if dist < bestDist {
                                 bestDist = dist
                                 bestStart = idx

@@ -11,6 +11,8 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         var sendDelayMs: Int = 0
         var ttsGenders: [SpeakerGender] = []
         var postedMessageIds: [String] = []
+        var baseURLString: String = "https://khuu.test"
+        var lastJoinMemberToken: String? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -19,10 +21,12 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     var updatedRoomPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.updatedRoomPartnerLanguage } }
     var ttsGenders: [SpeakerGender] { lock.withLockUnchecked { $0.ttsGenders } }
     var postedMessageIds: [String] { lock.withLockUnchecked { $0.postedMessageIds } }
+    var lastJoinMemberToken: String? { lock.withLockUnchecked { $0.lastJoinMemberToken } }
 
     func setSendDelay(ms: Int) { lock.withLockUnchecked { $0.sendDelayMs = ms } }
+    func setBaseURL(_ url: String) { lock.withLockUnchecked { $0.baseURLString = url } }
 
-    func currentBaseURLString() -> String { "https://khuu.test" }
+    func currentBaseURLString() -> String { lock.withLockUnchecked { $0.baseURLString } }
     func currentAPIToken() -> String { "tok" }
     func checkHealth(baseURLOverride: String?) async throws -> HealthResponseDTO { HealthResponseDTO(ok: true) }
     func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities {
@@ -103,6 +107,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         uiLocale: LanguageCode,
         gender: SpeakerGender
     ) async throws -> WalkieRoomResponseDTO {
+        lock.withLockUnchecked { $0.lastJoinMemberToken = memberToken }
         let room = WalkieRoom(roomCode: roomCode, name: "Joined", creatorUid: "other")
         return WalkieRoomResponseDTO(room: room, slot: .partner, members: [:], messages: [], memberToken: "member-tok-2")
     }
@@ -284,7 +289,7 @@ final class WalkieViewModelTests: XCTestCase {
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: storageDirectory)
             keychain.delete(for: .deviceId)
-            keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P"))
+            keychain.delete(for: .walkieMemberToken(roomCode: "KH7M4P", serverScope: WalkieViewModel.normalizedServerScope("https://khuu.test")))
         }
     }
 
@@ -608,5 +613,38 @@ final class WalkieViewModelTests: XCTestCase {
         vm.stopReplay()
         XCTAssertNil(vm.replayingMessageId)
         XCTAssertFalse(vm.replayingSlow)
+    }
+
+    func testWalkieTokenAndSavedRoomAreScopedToConfiguredServer() async throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom(roomName: "Trip")
+        XCTAssertEqual(vm.room?.roomCode, "KH7M4P")
+        let originalScope = WalkieViewModel.normalizedServerScope("https://khuu.test")
+        let originalKey = KeychainStore.SecretKey.walkieMemberToken(roomCode: "KH7M4P", serverScope: originalScope)
+        XCTAssertEqual(env.keychain.readString(for: originalKey), "member-tok-1")
+
+        // Server change must not keep the old room active or offer its saved room on the new server.
+        env.api.setBaseURL("https://other.test")
+        vm.handleServerSettingsChanged()
+        XCTAssertNil(vm.room)
+        XCTAssertNil(vm.savedRoomCode)
+
+        // Switching back restores only that server's saved room and scoped token.
+        env.api.setBaseURL("https://khuu.test")
+        vm.handleServerSettingsChanged()
+        XCTAssertEqual(vm.savedRoomCode, "KH7M4P")
+
+        // Joining the same room code on another server must not send the first server's token.
+        env.api.setBaseURL("https://other.test")
+        vm.handleServerSettingsChanged()
+        await vm.joinRoom(code: "KH7M4P")
+        XCTAssertNil(env.api.lastJoinMemberToken)
+        let otherScope = WalkieViewModel.normalizedServerScope("https://other.test")
+        let otherKey = KeychainStore.SecretKey.walkieMemberToken(roomCode: "KH7M4P", serverScope: otherScope)
+        XCTAssertEqual(env.keychain.readString(for: otherKey), "member-tok-2")
+        XCTAssertEqual(env.keychain.readString(for: originalKey), "member-tok-1")
     }
 }

@@ -119,6 +119,7 @@ public enum LivePipelineKind: String, Codable, Sendable {
     case sonioxDirect = "soniox-direct"
     case sonioxGeminiPolish = "soniox-gemini-polish"
     case geminiLiveNative = "gemini-live-native"
+    case geminiLiveNativeFull = "gemini-live-native-full"
     case geminiLiveTranslate = "gemini-live-translate"
     case geminiLiveDuplex = "gemini-live-duplex"
     case llmTts = "llm-tts"
@@ -132,6 +133,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     case appleOffline = "apple_offline"
     case sonioxDirect = "soniox-direct"
     case geminiLive1 = "gemini-live-1"
+    case geminiLive1Full = "gemini-live-1-full"
     case geminiLiveDuplex1 = "gemini-live-duplex-1"
     /// Legacy persisted id accepted for migration only.
     case gemini4Live = "gemini-4-live"
@@ -150,6 +152,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .appleOffline: return "Offline"
         case .sonioxDirect: return "Direct"
         case .geminiLive1: return "Live 1"
+        case .geminiLive1Full: return "Live 1 Full"
         case .geminiLiveDuplex1: return "Duplex 1"
         case .gemini4Live: return "Live"
         case .gemini4Hydrogen: return "Hydrogen"
@@ -167,6 +170,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .appleOffline: return "Apple On-Device Offline"
         case .sonioxDirect: return "Soniox Direct"
         case .geminiLive1: return "Gemini Live 1"
+        case .geminiLive1Full: return "Gemini Live 1 Full"
         case .geminiLiveDuplex1: return "Gemini Live Duplex 1 (Beta)"
         case .gemini4Live: return "Gemini 4 Live"
         case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
@@ -179,13 +183,13 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     public var supportsGathering: Bool {
         switch self {
         case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: return true
-        case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .geminiLive1, .geminiLiveDuplex1, .gemini4Live: return false
+        case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live: return false
         }
     }
 
     public var supportsTtsSelection: Bool {
         switch self {
-        case .geminiLiveTranslate, .appleOffline, .geminiLive1, .geminiLiveDuplex1, .gemini4Live: return false
+        case .geminiLiveTranslate, .appleOffline, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live: return false
         default: return true
         }
     }
@@ -208,7 +212,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .claudeHaiku55: return .anthropic
         case .gpt6LunaFast: return .openrouter
         case .appleOffline: return .apple
-        case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return .gemini
+        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return .gemini
         }
     }
 }
@@ -489,6 +493,20 @@ public struct UncertainSpan: Codable, Sendable, Equatable {
         self.confidence = confidence
         self.isEntityOrNumber = isEntityOrNumber
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case start, end, text, confidence, isEntityOrNumber
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        start = (try? c.decode(Int.self, forKey: .start)) ?? 0
+        end = (try? c.decode(Int.self, forKey: .end)) ?? 0
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        let rawConfidence = (try? c.decode(Double.self, forKey: .confidence)) ?? 0
+        confidence = rawConfidence.isFinite ? rawConfidence : 0
+        isEntityOrNumber = try? c.decode(Bool.self, forKey: .isEntityOrNumber)
+    }
 }
 
 public enum LiveHealthEventCode: String, Codable, Sendable {
@@ -714,6 +732,42 @@ public struct ConversationTurn: Codable, Sendable, Equatable, Identifiable {
         self.segmentId = segmentId
         self.backTranslation = backTranslation
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, speaker, sourceLang, targetLang, originalText, translatedText
+        case phonetic, alternatives, tone, timestamp, uncertainSpans, avgConfidence
+        case speakerId, speakerLabel, speakerColorIndex, speakerVoiceStatus
+        case isGatheringTurn, turnSeq, segmentId, backTranslation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let rawSource = (try? c.decode(String.self, forKey: .sourceLang)).flatMap(LanguageCode.init(rawValue:)) ?? .en
+        sourceLang = rawSource
+        let defaultTarget: LanguageCode = rawSource == .th ? .en : .th
+        targetLang = (try? c.decode(String.self, forKey: .targetLang)).flatMap(LanguageCode.init(rawValue:)) ?? defaultTarget
+        speaker = (try? c.decode(String.self, forKey: .speaker)).flatMap(LanguageCode.init(rawValue:)) ?? rawSource
+        originalText = (try? c.decode(String.self, forKey: .originalText)) ?? ""
+        translatedText = (try? c.decode(String.self, forKey: .translatedText)) ?? ""
+        phonetic = (try? c.decode(String.self, forKey: .phonetic)) ?? ""
+        alternatives = (try? c.decode([String].self, forKey: .alternatives)) ?? []
+        tone = (try? c.decode(String.self, forKey: .tone)).flatMap(ToneRegister.init(rawValue:)) ?? .couple
+        let rawTimestamp = (try? c.decode(Double.self, forKey: .timestamp)) ?? (Date().timeIntervalSince1970 * 1000)
+        timestamp = rawTimestamp.isFinite ? rawTimestamp : (Date().timeIntervalSince1970 * 1000)
+        uncertainSpans = try? c.decode([UncertainSpan].self, forKey: .uncertainSpans)
+        let rawConfidence = try? c.decode(Double.self, forKey: .avgConfidence)
+        avgConfidence = rawConfidence.flatMap { $0.isFinite ? $0 : nil }
+        speakerId = try? c.decode(String.self, forKey: .speakerId)
+        speakerLabel = try? c.decode(String.self, forKey: .speakerLabel)
+        speakerColorIndex = try? c.decode(Int.self, forKey: .speakerColorIndex)
+        speakerVoiceStatus = (try? c.decode(String.self, forKey: .speakerVoiceStatus))
+            .flatMap(GatheringSpeakerVoiceStatus.init(rawValue:))
+        isGatheringTurn = try? c.decode(Bool.self, forKey: .isGatheringTurn)
+        turnSeq = try? c.decode(Int.self, forKey: .turnSeq)
+        segmentId = try? c.decode(String.self, forKey: .segmentId)
+        backTranslation = try? c.decode(String.self, forKey: .backTranslation)
+    }
 }
 
 public enum AppearancePref: String, CaseIterable, Codable, Sendable, Identifiable {
@@ -807,38 +861,50 @@ public struct UserSettings: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        partnerLanguage = try c.decodeIfPresent(PartnerLanguage.self, forKey: .partnerLanguage) ?? .en
-        enSpeakerName = try c.decodeIfPresent(String.self, forKey: .enSpeakerName) ?? "You"
-        thSpeakerName = try c.decodeIfPresent(String.self, forKey: .thSpeakerName) ?? "Partner"
-        enSpeakerGender = try c.decodeIfPresent(SpeakerGender.self, forKey: .enSpeakerGender) ?? .male
-        thSpeakerGender = try c.decodeIfPresent(SpeakerGender.self, forKey: .thSpeakerGender) ?? .female
-        defaultTone = try c.decodeIfPresent(ToneRegister.self, forKey: .defaultTone) ?? .couple
-        autoPlayAudio = try c.decodeIfPresent(Bool.self, forKey: .autoPlayAudio) ?? true
-        showPhonetics = try c.decodeIfPresent(Bool.self, forKey: .showPhonetics) ?? true
-        if let app = try c.decodeIfPresent(AppearancePref.self, forKey: .appearance) {
+        partnerLanguage = (try? c.decode(String.self, forKey: .partnerLanguage))
+            .flatMap(PartnerLanguage.init(rawValue:)) ?? .en
+        enSpeakerName = (try? c.decode(String.self, forKey: .enSpeakerName)) ?? "You"
+        thSpeakerName = (try? c.decode(String.self, forKey: .thSpeakerName)) ?? "Partner"
+        enSpeakerGender = (try? c.decode(String.self, forKey: .enSpeakerGender))
+            .flatMap(SpeakerGender.init(rawValue:)) ?? .male
+        thSpeakerGender = (try? c.decode(String.self, forKey: .thSpeakerGender))
+            .flatMap(SpeakerGender.init(rawValue:)) ?? .female
+        defaultTone = (try? c.decode(String.self, forKey: .defaultTone))
+            .flatMap(ToneRegister.init(rawValue:)) ?? .couple
+        autoPlayAudio = (try? c.decode(Bool.self, forKey: .autoPlayAudio)) ?? true
+        showPhonetics = (try? c.decode(Bool.self, forKey: .showPhonetics)) ?? true
+        if let rawAppearance = (try? c.decode(String.self, forKey: .appearance)),
+           let app = AppearancePref(rawValue: rawAppearance) {
             appearance = app
-        } else if let legacyDark = try c.decodeIfPresent(Bool.self, forKey: .darkMode) {
+        } else if let legacyDark = try? c.decode(Bool.self, forKey: .darkMode) {
             appearance = legacyDark ? .dark : .system
         } else {
             appearance = .system
         }
-        let decodedModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .sonioxGeminiPolish
+        let decodedModel = (try? c.decode(String.self, forKey: .liveModel))
+            .flatMap(LiveModelId.init(rawValue:)) ?? .sonioxGeminiPolish
         liveModel = decodedModel == .gemini4Live ? .geminiLive1 : decodedModel
-        liveTts = try c.decodeIfPresent(LiveTtsBackend.self, forKey: .liveTts) ?? .sonioxTtsRtV2
-        liveStt = try c.decodeIfPresent(LiveSttBackend.self, forKey: .liveStt) ?? .sonioxSttRtV6
-        scenePreset = try c.decodeIfPresent(LiveScenePreset.self, forKey: .scenePreset) ?? .everyday
-        sessionGlossary = try c.decodeIfPresent(String.self, forKey: .sessionGlossary) ?? ""
-        pausePacing = try c.decodeIfPresent(LivePausePacing.self, forKey: .pausePacing) ?? .normal
-        gatheringMode = try c.decodeIfPresent(Bool.self, forKey: .gatheringMode) ?? false
-        gatheringAutoClone = try c.decodeIfPresent(Bool.self, forKey: .gatheringAutoClone) ?? true
-        dualRouteOutputPolicy = try c.decodeIfPresent(DualRouteOutputPolicy.self, forKey: .dualRouteOutputPolicy) ?? .splitByLanguage
-        dualRouteWearer = try c.decodeIfPresent(DualRouteEarbudWearer.self, forKey: .dualRouteWearer) ?? .partner
-        hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
-        nowPlayingEnabled = try c.decodeIfPresent(Bool.self, forKey: .nowPlayingEnabled) ?? true
-        offlineFallbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .offlineFallbackEnabled) ?? true
-        autoCarAudioProfile = try c.decodeIfPresent(Bool.self, forKey: .autoCarAudioProfile) ?? true
-        carPlayLiveActivityEnabled = try c.decodeIfPresent(Bool.self, forKey: .carPlayLiveActivityEnabled) ?? true
-        partnerProfile = try c.decodeIfPresent(PartnerProfile.self, forKey: .partnerProfile) ?? PartnerProfile()
+        liveTts = (try? c.decode(String.self, forKey: .liveTts))
+            .flatMap(LiveTtsBackend.init(rawValue:)) ?? .sonioxTtsRtV2
+        liveStt = (try? c.decode(String.self, forKey: .liveStt))
+            .flatMap(LiveSttBackend.init(rawValue:)) ?? .sonioxSttRtV6
+        scenePreset = (try? c.decode(String.self, forKey: .scenePreset))
+            .flatMap(LiveScenePreset.init(rawValue:)) ?? .everyday
+        sessionGlossary = (try? c.decode(String.self, forKey: .sessionGlossary)) ?? ""
+        pausePacing = (try? c.decode(String.self, forKey: .pausePacing))
+            .flatMap(LivePausePacing.init(rawValue:)) ?? .normal
+        gatheringMode = (try? c.decode(Bool.self, forKey: .gatheringMode)) ?? false
+        gatheringAutoClone = (try? c.decode(Bool.self, forKey: .gatheringAutoClone)) ?? true
+        dualRouteOutputPolicy = (try? c.decode(String.self, forKey: .dualRouteOutputPolicy))
+            .flatMap(DualRouteOutputPolicy.init(rawValue:)) ?? .splitByLanguage
+        dualRouteWearer = (try? c.decode(String.self, forKey: .dualRouteWearer))
+            .flatMap(DualRouteEarbudWearer.init(rawValue:)) ?? .partner
+        hapticsEnabled = (try? c.decode(Bool.self, forKey: .hapticsEnabled)) ?? true
+        nowPlayingEnabled = (try? c.decode(Bool.self, forKey: .nowPlayingEnabled)) ?? true
+        offlineFallbackEnabled = (try? c.decode(Bool.self, forKey: .offlineFallbackEnabled)) ?? true
+        autoCarAudioProfile = (try? c.decode(Bool.self, forKey: .autoCarAudioProfile)) ?? true
+        carPlayLiveActivityEnabled = (try? c.decode(Bool.self, forKey: .carPlayLiveActivityEnabled)) ?? true
+        partnerProfile = (try? c.decode(PartnerProfile.self, forKey: .partnerProfile)) ?? PartnerProfile()
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1205,7 +1271,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
                 case .claudeHaiku55: provider = .anthropic
                 case .gpt6LunaFast: provider = .openrouter
-                case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
                 case .appleOffline: provider = .apple
                 }
             }
@@ -1219,6 +1285,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .geminiLiveTranslate: pipeline = .geminiLiveTranslate
                 case .appleOffline: pipeline = .appleOffline
                 case .geminiLive1, .gemini4Live: pipeline = .geminiLiveNative
+                case .geminiLive1Full: pipeline = .geminiLiveNativeFull
                 case .geminiLiveDuplex1: pipeline = .geminiLiveDuplex
                 case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: pipeline = .llmTts
                 }

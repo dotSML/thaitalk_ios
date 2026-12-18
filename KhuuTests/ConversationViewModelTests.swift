@@ -201,6 +201,10 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var stopAllCount: Int { lock.withLockUnchecked { $0.stopAllCount } }
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
 
+    func setManualWavBase64(_ value: String?) {
+        lock.withLockUnchecked { $0.manualWavBase64 = value }
+    }
+
     func updateConfig(_ config: AudioCaptureConfig) {}
     func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
     func setModelResponding(_ responding: Bool) {}
@@ -1040,5 +1044,53 @@ final class ConversationViewModelTests: XCTestCase {
         vm.applyCapabilities(olderServerCaps)
         XCTAssertEqual(vm.settings.liveModel, .sonioxDirect)
         XCTAssertEqual(vm.settings.liveTts, .sonioxTtsRtV2)
+    }
+
+    func testFinishManualTurnWithMissingWavStopsSessionAndSurfacesError() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .speaking)
+
+        env.engine.setManualWavBase64(nil)
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    func testSendTextTurnReturnsFalseAndDoesNotAppendOnFailure() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        env.api.setTranslateHandler { _ in
+            throw KhuuAPIError.transport("offline")
+        }
+        let succeeded = await vm.sendTextTurn(text: "Keep this draft", speaker: .en)
+        XCTAssertFalse(succeeded)
+        XCTAssertTrue(vm.turns.isEmpty)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    func testSendTextUnauthorizedTriggersAuthRecoveryHook() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        let flagged = OSAllocatedUnfairLock(initialState: false)
+        vm.onUnauthorized = { flagged.withLock { $0 = true } }
+
+        env.api.setTranslateHandler { _ in
+            throw KhuuAPIError.unauthorized("token rejected")
+        }
+        let succeeded = await vm.sendTextTurn(text: "Hello", speaker: .en)
+        XCTAssertFalse(succeeded)
+        XCTAssertTrue(vm.authUnauthorized)
+        XCTAssertTrue(flagged.withLock { $0 })
     }
 }

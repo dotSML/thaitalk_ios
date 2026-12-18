@@ -82,6 +82,7 @@ function getModelActiveClasses(modelId: LiveModelId): string {
       return 'bg-emerald-600 text-white border-emerald-600 dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-500 shadow-xs';
     case 'gemini-4-live':
     case 'gemini-live-1':
+    case 'gemini-live-1-full':
     case 'gemini-live-duplex-1':
     case 'soniox_gemini_polish':
     case 'gemini-4-hydrogen':

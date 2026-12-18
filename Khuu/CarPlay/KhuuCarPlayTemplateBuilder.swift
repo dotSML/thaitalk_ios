@@ -40,8 +40,14 @@ enum KhuuCarPlayTemplateBuilder {
             let item = CPListItem(text: summary.listTitle, detailText: summary.listDetail)
             item.handler = { _, completion in
                 completion()
-                MainActor.assumeIsolated {
-                    onSelect(summary)
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        onSelect(summary)
+                    }
+                } else {
+                    Task { @MainActor in
+                        onSelect(summary)
+                    }
                 }
             }
             return item
@@ -86,8 +92,14 @@ enum KhuuCarPlayTemplateBuilder {
         buttons.map { spec in
             let action = spec.action.liveActivityAction
             return CPTextButton(title: spec.title, textStyle: spec.style.textButtonStyle) { _ in
-                MainActor.assumeIsolated {
-                    _ = KhuuLiveActivityActionBus.shared.dispatch(action)
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        _ = KhuuLiveActivityActionBus.shared.dispatch(action)
+                    }
+                } else {
+                    Task { @MainActor in
+                        _ = KhuuLiveActivityActionBus.shared.dispatch(action)
+                    }
                 }
             }
         }

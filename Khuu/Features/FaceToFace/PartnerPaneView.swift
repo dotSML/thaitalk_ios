@@ -62,7 +62,7 @@ public struct PartnerPaneView: View {
     public let onToggleLiveMute: () -> Void
     public let onInterruptLive: () -> Void
     public let onCommitLiveTurn: () -> Void
-    public let onSendText: (String) -> Void
+    public let onSendText: (String, @escaping (Bool) -> Void) -> Void
     public let onReplay: (ConversationTurn, Bool) -> Void
     public let onSpeakAlternative: (String, LanguageCode) -> Void
     public let onCorrectTurn: (String, String) async -> Bool
@@ -122,7 +122,7 @@ public struct PartnerPaneView: View {
         onToggleLiveMute: @escaping () -> Void,
         onInterruptLive: @escaping () -> Void,
         onCommitLiveTurn: @escaping () -> Void,
-        onSendText: @escaping (String) -> Void,
+        onSendText: @escaping (String, @escaping (Bool) -> Void) -> Void,
         onReplay: @escaping (ConversationTurn, Bool) -> Void,
         onSpeakAlternative: @escaping (String, LanguageCode) -> Void,
         onCorrectTurn: @escaping (String, String) async -> Bool,

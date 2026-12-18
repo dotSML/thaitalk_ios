@@ -401,8 +401,10 @@ public final class LiveTurnBuffer: Sendable {
                 inputParts.append(trimmedInput)
                 if let spans = turn.uncertainSpans {
                     for span in spans {
-                        let adjustedStart = max(0, span.start - leadingTrimUtf16)
-                        let adjustedEnd = max(adjustedStart, min(segmentLen, span.end - leadingTrimUtf16))
+                        let clampedSpanStart = max(0, min(segmentLen, span.start))
+                        let clampedSpanEnd = max(clampedSpanStart, min(segmentLen, span.end))
+                        let adjustedStart = max(0, clampedSpanStart - leadingTrimUtf16)
+                        let adjustedEnd = max(adjustedStart, clampedSpanEnd - leadingTrimUtf16)
                         mergedSpans.append(
                             UncertainSpan(
                                 start: segmentStart + adjustedStart,

@@ -3,6 +3,18 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+private enum WalkieRoomViewSheet: Identifiable {
+    case share
+    case edit(WalkieMessage)
+
+    var id: String {
+        switch self {
+        case .share: return "share"
+        case .edit(let message): return "edit-\(message.id)"
+        }
+    }
+}
+
 /// Persistent 2-phone Walkie-Talkie room view with localized presence, WebSocket status strip, feed, and composer dock.
 public struct WalkieRoomView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -14,8 +26,7 @@ public struct WalkieRoomView: View {
     public let hapticsEnabled: Bool
     public let onBack: () -> Void
 
-    @State private var showShareSheet: Bool = false
-    @State private var editingMessage: WalkieMessage? = nil
+    @State private var activeSheet: WalkieRoomViewSheet? = nil
     @State private var editDraft: String = ""
     @State private var isSavingEdit: Bool = false
     @State private var editSaveTask: Task<Void, Never>?
@@ -61,10 +72,10 @@ public struct WalkieRoomView: View {
                 copy: copy,
                 showPhonetics: showPhonetics,
                 hapticsEnabled: hapticsEnabled,
-                onOpenShare: { showShareSheet = true },
+                onOpenShare: { activeSheet = .share },
                 onEditMessage: { msg in
                     walkieVM.dismissError()
-                    editingMessage = msg
+                    activeSheet = .edit(msg)
                     editDraft = msg.originalText
                 }
             )
@@ -86,67 +97,69 @@ public struct WalkieRoomView: View {
                 Task { await refreshNotificationStatus() }
             }
         }
-        .sheet(isPresented: $showShareSheet) {
-            WalkieShareSheet(
-                walkieVM: walkieVM,
-                nearbyDiscovery: nearbyDiscovery,
-                hapticsEnabled: hapticsEnabled
-            )
-        }
-        .sheet(item: $editingMessage) { msg in
-            NavigationStack {
-                Form {
-                    if let error = walkieVM.errorMessage {
-                        Section {
-                            KhuuAlertBanner(tone: .error, message: error) {
-                                walkieVM.dismissError()
-                            }
-                        }
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                    }
-                    TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
-                        .lineLimit(3...6)
-                }
-                .navigationTitle(copy.fixBtn)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(copy.cancelBtn) { editingMessage = nil }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button {
-                            guard !isSavingEdit else { return }
-                            isSavingEdit = true
-                            editSaveTask?.cancel()
-                            editSaveTask = Task { @MainActor in
-                                let ok = await walkieVM.correctMessage(msg, correctedOriginal: editDraft, speakerMemory: speakerMemory)
-                                guard !Task.isCancelled else { return }
-                                isSavingEdit = false
-                                if ok {
-                                    editingMessage = nil
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .share:
+                WalkieShareSheet(
+                    walkieVM: walkieVM,
+                    nearbyDiscovery: nearbyDiscovery,
+                    hapticsEnabled: hapticsEnabled
+                )
+            case .edit(let msg):
+                NavigationStack {
+                    Form {
+                        if let error = walkieVM.errorMessage {
+                            Section {
+                                KhuuAlertBanner(tone: .error, message: error) {
+                                    walkieVM.dismissError()
                                 }
                             }
-                        } label: {
-                            if isSavingEdit {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Text(copy.saveFixBtn)
-                            }
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
                         }
-                        .disabled(
-                            isSavingEdit
-                            || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || editDraft.trimmingCharacters(in: .whitespacesAndNewlines) == msg.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
+                        TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
+                            .lineLimit(3...6)
+                    }
+                    .navigationTitle(copy.fixBtn)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(copy.cancelBtn) { activeSheet = nil }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button {
+                                guard !isSavingEdit else { return }
+                                isSavingEdit = true
+                                editSaveTask?.cancel()
+                                editSaveTask = Task { @MainActor in
+                                    let ok = await walkieVM.correctMessage(msg, correctedOriginal: editDraft, speakerMemory: speakerMemory)
+                                    guard !Task.isCancelled else { return }
+                                    isSavingEdit = false
+                                    if ok {
+                                        activeSheet = nil
+                                    }
+                                }
+                            } label: {
+                                if isSavingEdit {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Text(copy.saveFixBtn)
+                                }
+                            }
+                            .disabled(
+                                isSavingEdit
+                                || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || editDraft.trimmingCharacters(in: .whitespacesAndNewlines) == msg.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        }
                     }
                 }
-            }
-            .presentationDetents([.medium, .large])
-            .onDisappear {
-                editSaveTask?.cancel()
-                editSaveTask = nil
-                isSavingEdit = false
+                .presentationDetents([.medium, .large])
+                .onDisappear {
+                    editSaveTask?.cancel()
+                    editSaveTask = nil
+                    isSavingEdit = false
+                }
             }
         }
     }
@@ -251,7 +264,7 @@ public struct WalkieRoomView: View {
                 .accessibilityLabel(notifStatus == .authorized ? copy.notifActive : (notifStatus == .denied ? copy.notifBlocked : copy.notifEnable))
 
                 Button {
-                    showShareSheet = true
+                    activeSheet = .share
                 } label: {
                     Image(systemName: "qrcode")
                         .font(.subheadline.weight(.semibold))

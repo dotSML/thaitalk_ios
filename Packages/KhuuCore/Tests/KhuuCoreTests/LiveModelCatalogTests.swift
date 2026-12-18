@@ -4,8 +4,13 @@ import XCTest
 final class LiveModelCatalogTests: XCTestCase {
     func testLiveModelCatalogIncludesLive1AndDuplexWithExpectedCapabilities() {
         XCTAssertEqual(LiveModelId.geminiLive1.rawValue, "gemini-live-1")
+        XCTAssertEqual(LiveModelId.geminiLive1Full.rawValue, "gemini-live-1-full")
         XCTAssertEqual(LiveModelId.geminiLiveDuplex1.rawValue, "gemini-live-duplex-1")
+        XCTAssertEqual(LivePipelineKind.geminiLiveNativeFull.rawValue, "gemini-live-native-full")
         XCTAssertTrue(LiveModelId.geminiLive1.supportsSttSelection)
+        XCTAssertFalse(LiveModelId.geminiLive1Full.supportsSttSelection)
+        XCTAssertFalse(LiveModelId.geminiLive1Full.supportsTtsSelection)
+        XCTAssertFalse(LiveModelId.geminiLive1Full.supportsGathering)
         XCTAssertTrue(LiveModelId.gemini4Hydrogen.supportsSttSelection)
         XCTAssertFalse(LiveModelId.sonioxGeminiPolish.supportsSttSelection)
         XCTAssertFalse(LiveModelId.geminiLiveDuplex1.supportsSttSelection)

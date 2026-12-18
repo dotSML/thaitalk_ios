@@ -370,6 +370,7 @@ function isLivePipelineKind(value: unknown): value is LivePipelineKind {
     value === 'soniox-direct' ||
     value === 'soniox-gemini-polish' ||
     value === 'gemini-live-native' ||
+    value === 'gemini-live-native-full' ||
     value === 'gemini-live-translate' ||
     value === 'gemini-live-duplex' ||
     value === 'llm-tts' ||

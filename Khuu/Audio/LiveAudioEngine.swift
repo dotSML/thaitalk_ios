@@ -227,25 +227,24 @@ public extension LiveAudioEngineProviding {
 
     func setExternalSpeechActive(_ active: Bool) {}
 
-    func hasRecentSpeechActivity(windowMs: Double = 5000) -> Bool {
-        hasRecentSpeechActivity(windowMs: windowMs)
+    func hasRecentSpeechActivity() -> Bool {
+        hasRecentSpeechActivity(windowMs: 5000)
     }
 
-    func startCapture(clearManualBuffer: Bool = true) {
-        startCapture(clearManualBuffer: clearManualBuffer)
+    func startCapture() {
+        startCapture(clearManualBuffer: true)
     }
 
-    func enqueueLivePCM24k(base64: String, turnId: Int = 0, bus: AudioOutputBus = .defaultBus) {
-        enqueueLivePCM24k(base64: base64, turnId: turnId, bus: bus)
+    func enqueueLivePCM24k(base64: String) {
+        enqueueLivePCM24k(base64: base64, turnId: 0, bus: .defaultBus)
     }
 
     func playWavData(
         _ wavData: Data,
-        playbackRate: Float = 1.0,
-        bus: AudioOutputBus = .defaultBus,
-        onComplete: (@Sendable () -> Void)? = nil
+        playbackRate: Float,
+        onComplete: (@Sendable () -> Void)?
     ) {
-        playWavData(wavData, playbackRate: playbackRate, bus: bus, onComplete: onComplete)
+        playWavData(wavData, playbackRate: playbackRate, bus: .defaultBus, onComplete: onComplete)
     }
 }
 
@@ -364,6 +363,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var speakerFlushWorkItem: DispatchWorkItem?
     private var earbudFlushWorkItem: DispatchWorkItem?
     private var bothFlushWorkItem: DispatchWorkItem?
+    private var pendingBargeFlushWorkItem: DispatchWorkItem?
+    private var pendingBargeFlushMixer: AVAudioMixerNode?
+    private var pendingBargeFlushRestoreVolume: Float?
+    private var bargeFlushGeneration: UInt64 = 0
     private var configChangeToken: NSObjectProtocol?
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
@@ -447,6 +450,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func performDeinitTeardownOnQueue() {
         configReconfigureWorkItem?.cancel()
         configReconfigureWorkItem = nil
+        cancelPendingBargeFlushOnQueue(restoreVolume: true)
         speakerFlushWorkItem?.cancel()
         speakerFlushWorkItem = nil
         earbudFlushWorkItem?.cancel()
@@ -526,6 +530,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.ownershipLease == expectedLease || state.ownershipLease == nil
         }
         guard shouldDrain else { return }
+        cancelPendingBargeFlushOnQueue(restoreVolume: true)
         cancelPendingFlushWorkItemsOnQueue()
         clearTapBufferPool()
         ambientAnalyzer.reset()
@@ -718,7 +723,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateLock.withLockUnchecked { $0.modelResponding = false }
     }
 
-    public func hasRecentSpeechActivity(windowMs: Double = 5000) -> Bool {
+    public func hasRecentSpeechActivity(windowMs: Double) -> Bool {
         speechGate.hasRecentSpeechActivity(nowMs: Self.monotonicNowMs(), windowMs: windowMs)
     }
 
@@ -789,7 +794,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     /// Starts the shared `AVAudioEngine` with VPIO hardware AEC and begins microphone capture.
-    public func startCapture(clearManualBuffer: Bool = true) {
+    public func startCapture(clearManualBuffer: Bool) {
         audioQueue.async { [weak self] in
             self?.startCaptureOnQueue(clearManualBuffer: clearManualBuffer)
         }
@@ -836,10 +841,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     /// Enqueues a 24 kHz Int16 mono PCM base64 chunk onto either speaker, earbuds, or default bus.
-    public func enqueueLivePCM24k(base64: String, turnId: Int = 0, bus: AudioOutputBus = .defaultBus) {
-        guard let raw = Data(base64Encoded: base64), !raw.isEmpty else { return }
+    public func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {
         audioQueue.async { [weak self] in
-            self?.enqueueLivePCM24kOnQueue(raw, turnId: turnId, bus: bus)
+            guard let self, let raw = Data(base64Encoded: base64), !raw.isEmpty else { return }
+            self.enqueueLivePCM24kOnQueue(raw, turnId: turnId, bus: bus)
         }
     }
 
@@ -853,9 +858,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Plays a one-shot WAV buffer (replay / slow mode / Walkie message) in memory with optional pitch-preserved speed.
     public func playWavData(
         _ wavData: Data,
-        playbackRate: Float = 1.0,
-        bus: AudioOutputBus = .defaultBus,
-        onComplete: (@Sendable () -> Void)? = nil
+        playbackRate: Float,
+        bus: AudioOutputBus,
+        onComplete: (@Sendable () -> Void)?
     ) {
         audioQueue.async { [weak self] in
             self?.playWavDataOnQueue(wavData, playbackRate: playbackRate, bus: bus, onComplete: onComplete)
@@ -877,6 +882,25 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         earbudFlushWorkItem = nil
         bothFlushWorkItem?.cancel()
         bothFlushWorkItem = nil
+    }
+
+    private func cancelPendingBargeFlushOnQueue(restoreVolume: Bool) {
+        bargeFlushGeneration &+= 1
+        pendingBargeFlushWorkItem?.cancel()
+        pendingBargeFlushWorkItem = nil
+        if restoreVolume, let mixer = pendingBargeFlushMixer, let volume = pendingBargeFlushRestoreVolume {
+            mixer.outputVolume = volume
+        }
+        pendingBargeFlushMixer = nil
+        pendingBargeFlushRestoreVolume = nil
+    }
+
+    private func finishPendingBargeFlushOnQueue() {
+        guard pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil else { return }
+        let mixer = pendingBargeFlushMixer
+        let restoreVolume = pendingBargeFlushRestoreVolume
+        cancelPendingBargeFlushOnQueue(restoreVolume: false)
+        performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: restoreVolume)
     }
 
     private func prepareTapBufferPool(format: AVAudioFormat, frameCapacity: AVAudioFrameCount) {
@@ -913,6 +937,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func teardownEngineGraphOnQueue(preserveTurnAudio: Bool) {
         configReconfigureWorkItem?.cancel()
         configReconfigureWorkItem = nil
+        cancelPendingBargeFlushOnQueue(restoreVolume: true)
         cancelPendingFlushWorkItemsOnQueue()
         clearTapBufferPool()
         if let token = configChangeToken {
@@ -1261,6 +1286,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         guard let eng = engine else { return }
 
         // Remove any stale tap BEFORE starting the engine after a hardware format change.
+        cancelPendingBargeFlushOnQueue(restoreVolume: true)
         eng.inputNode.removeTap(onBus: 0)
         cancelPendingFlushWorkItemsOnQueue()
         speakerPlayerNode?.stop()
@@ -1973,6 +1999,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
+        // Complete any in-flight barge-in fade before accepting fresh TTS audio so stale
+        // playback cannot be stopped after the new turn has been scheduled.
+        if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
+            finishPendingBargeFlushOnQueue()
+        }
         // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
         // under the same lock that guards the playback ring/lane buffers.
         let playbackEndedAtMs = stateLock.withLockUnchecked { state -> Double in
@@ -2321,28 +2352,104 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func flushLivePlaybackOnQueue() {
+        if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
+            finishPendingBargeFlushOnQueue()
+            return
+        }
         let (anyLaneActive, bargeFadeMs) = stateLock.withLockUnchecked { state -> (Bool, Double) in
             let active = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
             let raw = state.config.bargeInFadeOutMs
             return (active, raw.isFinite ? max(0, min(300, raw)) : 25.0)
         }
-        let mixer = engine?.mainMixerNode
-        let originalMixerVolume = mixer?.outputVolume ?? 1.0
-        if anyLaneActive, bargeFadeMs >= 5, let mixer {
-            let steps = max(1, Int(ceil(bargeFadeMs / 5.0)))
-            let stepDuration = (bargeFadeMs / 1000.0) / Double(steps)
-            for step in 1...steps {
-                let remaining = Float(steps - step) / Float(steps)
-                mixer.outputVolume = originalMixerVolume * remaining
-                Thread.sleep(forTimeInterval: stepDuration)
-            }
+        if anyLaneActive, bargeFadeMs >= 5, let mixer = engine?.mainMixerNode {
+            beginBargeFadeFlushOnQueue(
+                mixer: mixer,
+                originalVolume: mixer.outputVolume,
+                fadeMs: bargeFadeMs
+            )
+            return
         }
+        performLivePlaybackFlushStopOnQueue(mixer: nil, restoringVolume: nil)
+    }
+
+    private func beginBargeFadeFlushOnQueue(
+        mixer: AVAudioMixerNode,
+        originalVolume: Float,
+        fadeMs: Double
+    ) {
+        cancelPendingBargeFlushOnQueue(restoreVolume: false)
+        bargeFlushGeneration &+= 1
+        let generation = bargeFlushGeneration
+        pendingBargeFlushMixer = mixer
+        pendingBargeFlushRestoreVolume = originalVolume
+        let steps = max(1, Int(ceil(fadeMs / 5.0)))
+        let stepDuration = (fadeMs / 1000.0) / Double(steps)
+        scheduleBargeFadeStepOnQueue(
+            generation: generation,
+            step: 1,
+            steps: steps,
+            stepDuration: stepDuration
+        )
+    }
+
+    private func scheduleBargeFadeStepOnQueue(
+        generation: UInt64,
+        step: Int,
+        steps: Int,
+        stepDuration: TimeInterval
+    ) {
+        guard generation == bargeFlushGeneration,
+              let mixer = pendingBargeFlushMixer,
+              let originalVolume = pendingBargeFlushRestoreVolume else { return }
+        let remaining = Float(steps - step) / Float(steps)
+        mixer.outputVolume = originalVolume * remaining
+        let work = DispatchWorkItem { [weak self] in
+            self?.runBargeFadeStepCompletionOnQueue(
+                generation: generation,
+                step: step,
+                steps: steps,
+                stepDuration: stepDuration
+            )
+        }
+        pendingBargeFlushWorkItem = work
+        audioQueue.asyncAfter(deadline: .now() + stepDuration, execute: work)
+    }
+
+    private func runBargeFadeStepCompletionOnQueue(
+        generation: UInt64,
+        step: Int,
+        steps: Int,
+        stepDuration: TimeInterval
+    ) {
+        guard generation == bargeFlushGeneration else { return }
+        if step < steps {
+            scheduleBargeFadeStepOnQueue(
+                generation: generation,
+                step: step + 1,
+                steps: steps,
+                stepDuration: stepDuration
+            )
+            return
+        }
+        let mixer = pendingBargeFlushMixer
+        let originalVolume = pendingBargeFlushRestoreVolume
+        pendingBargeFlushWorkItem = nil
+        pendingBargeFlushMixer = nil
+        pendingBargeFlushRestoreVolume = nil
+        bargeFlushGeneration &+= 1
+        performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: originalVolume)
+    }
+
+    private func performLivePlaybackFlushStopOnQueue(
+        mixer: AVAudioMixerNode?,
+        restoringVolume: Float?
+    ) {
         cancelPendingFlushWorkItemsOnQueue()
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
         bothPlayerNode?.stop()
-        if let mixer {
-            mixer.outputVolume = originalMixerVolume
+        if let mixer, let restoringVolume {
+            mixer.outputVolume = restoringVolume
         }
 
         let nowMs = Self.monotonicNowMs()

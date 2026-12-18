@@ -1,6 +1,7 @@
 import KhuuCore
 import SwiftUI
 import Translation
+import UIKit
 
 /// Shared process-wide composition-root bootstrapper. Both the SwiftUI app and a cold
 /// CarPlay launch (`KhuuCarPlaySceneDelegate`) must initialize the container through here so
@@ -13,6 +14,7 @@ enum KhuuAppBootstrap {
     }
 
     private static var sharedContainer: AppContainer?
+    private static var launchTask: Task<Void, Never>?
 
     static func containerIfNeeded(allowingXCTest: Bool = false) -> AppContainer? {
         guard allowingXCTest || !isRunningUnderXCTest else { return nil }
@@ -20,6 +22,59 @@ enum KhuuAppBootstrap {
         let created = AppContainer()
         sharedContainer = created
         return created
+    }
+
+    /// Idempotent process-wide launch bootstrap shared by the phone scene and cold CarPlay connect.
+    @discardableResult
+    static func ensureAppLaunchStarted(allowingXCTest: Bool = false) -> Task<Void, Never>? {
+        guard let container = containerIfNeeded(allowingXCTest: allowingXCTest) else { return nil }
+        if let launchTask { return launchTask }
+        let task = Task { @MainActor in
+            await container.onAppLaunch()
+        }
+        launchTask = task
+        return task
+    }
+
+    static func awaitAppLaunch() async {
+        guard let task = ensureAppLaunchStarted() else { return }
+        await task.value
+    }
+}
+
+private enum PrivacyShield {
+    private static let overlayTag = 0x4B485555
+
+    @MainActor
+    static func setProtected(_ isProtected: Bool) {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        for window in windows {
+            if isProtected {
+                guard window.viewWithTag(overlayTag) == nil else { continue }
+                let shield = UIView(frame: window.bounds)
+                shield.tag = overlayTag
+                shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                shield.backgroundColor = UIColor(red: 0.043, green: 0.067, blue: 0.090, alpha: 1.0)
+                shield.isAccessibilityElement = true
+                shield.accessibilityLabel = "Khuu"
+                let label = UILabel()
+                label.text = "Khuu"
+                label.textColor = .white
+                label.font = .systemFont(ofSize: 24, weight: .bold)
+                label.translatesAutoresizingMaskIntoConstraints = false
+                shield.addSubview(label)
+                NSLayoutConstraint.activate([
+                    label.centerXAnchor.constraint(equalTo: shield.centerXAnchor),
+                    label.centerYAnchor.constraint(equalTo: shield.centerYAnchor),
+                ])
+                window.addSubview(shield)
+                window.bringSubviewToFront(shield)
+            } else {
+                window.viewWithTag(overlayTag)?.removeFromSuperview()
+            }
+        }
     }
 }
 
@@ -41,12 +96,13 @@ public struct KhuuApp: App {
                 RootContentView(container: container)
                     .preferredColorScheme(container.conversationVM.settings.appearance.colorScheme)
                     .task {
-                        await container.onAppLaunch()
+                        await KhuuAppBootstrap.awaitAppLaunch()
                     }
                     .onOpenURL { url in
                         container.handleDeepLink(url)
                     }
                     .onChange(of: scenePhase) { _, newPhase in
+                        PrivacyShield.setProtected(newPhase != .active)
                         switch newPhase {
                         case .active:
                             container.handleSceneDidBecomeActive()
@@ -57,6 +113,9 @@ public struct KhuuApp: App {
                         @unknown default:
                             break
                         }
+                    }
+                    .onAppear {
+                        PrivacyShield.setProtected(scenePhase != .active)
                     }
                     .translationTask(offlineService.translationConfiguration) { session in
                         await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
@@ -203,20 +262,21 @@ private struct RootContentView: View {
             }
         }
         .khuuToastHost(container.toastCenter)
-        .sheet(isPresented: $container.showServerSetupSheet) {
-            ServerConnectionSheet(
-                vm: container.conversationVM,
-                offlineService: container.offlineService
-            )
-        }
-        .sheet(isPresented: $container.showLiveSettingsSheet) {
-            LiveSettingsSheet(
-                vm: container.conversationVM,
-                offlineService: container.offlineService
-            )
-        }
-        .sheet(isPresented: $container.showDevSettingsSheet) {
-            DevSettingsSheet(vm: container.conversationVM)
+        .sheet(item: $container.activeSheet, onDismiss: { container.sheetDidDismiss() }) { sheet in
+            switch sheet {
+            case .serverSetup:
+                ServerConnectionSheet(
+                    vm: container.conversationVM,
+                    offlineService: container.offlineService
+                )
+            case .liveSettings:
+                LiveSettingsSheet(
+                    vm: container.conversationVM,
+                    offlineService: container.offlineService
+                )
+            case .devSettings:
+                DevSettingsSheet(vm: container.conversationVM)
+            }
         }
     }
 }

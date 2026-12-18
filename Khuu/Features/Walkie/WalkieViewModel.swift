@@ -28,6 +28,7 @@ public final class WalkieViewModel {
         }
     }
     public var onIncomingPartnerMessage: ((WalkieMessage) -> Void)?
+    public var onUnauthorized: (() -> Void)?
 
     public private(set) var isCreatingRoom: Bool = false
     public private(set) var isJoiningRoom: Bool = false
@@ -56,6 +57,7 @@ public final class WalkieViewModel {
     private let deviceId: String
 
     private var activeMemberToken: String? = nil
+    private var roomServerScope: String? = nil
     private var roomSessionId: UInt64 = 0
     private var wsBoundSessionId: UInt64 = 0
     private var replayGeneration: UInt64 = 0
@@ -69,6 +71,21 @@ public final class WalkieViewModel {
     private var lastAutoPlayedMessageId: String? = nil
     private var wavCache: [String: Data] = [:]
     private var wavCacheOrder: [String] = []
+    private var wavCacheBytes: Int = 0
+    private static let maxWavCacheBytes = 12 * 1024 * 1024
+
+    internal static func normalizedServerScope(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return KhuuURLBuilder.normalizeBaseURLString(trimmed, allowBareHost: true) ?? trimmed
+    }
+
+    private var currentServerScope: String {
+        Self.normalizedServerScope(api.currentBaseURLString())
+    }
+
+    private static func tokenKey(roomCode: String, serverScope: String) -> KeychainStore.SecretKey {
+        .walkieMemberToken(roomCode: roomCode.uppercased(), serverScope: serverScope)
+    }
 
     public init(
         api: any KhuuAPIProviding,
@@ -91,11 +108,12 @@ public final class WalkieViewModel {
         self.networkMonitor = networkMonitor
         self.micPermissionProvider = micPermissionProvider
 
+        let initialServerScope = Self.normalizedServerScope(api.currentBaseURLString())
         self.myName = persistence.loadWalkieMyName()
         self.myLang = persistence.loadWalkieMyLang()
         self.myGender = persistence.loadWalkieMyGender()
         self.voiceAutoPlay = persistence.loadWalkieAutoPlay()
-        self.savedRoomCode = persistence.loadSavedWalkieRoom()
+        self.savedRoomCode = persistence.loadSavedWalkieRoom(serverScope: initialServerScope)
         self.deviceId = persistence.loadOrCreateDeviceId(keychain: keychain)
 
         wireWebSocket()
@@ -143,12 +161,24 @@ public final class WalkieViewModel {
         genderSyncTask?.cancel()
         genderSyncTask = Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.api.updateWalkieMember(
-                roomCode: roomCode,
-                memberToken: token,
-                gender: gender
-            )
-            guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+            do {
+                _ = try await self.api.updateWalkieMember(
+                    roomCode: roomCode,
+                    memberToken: token,
+                    displayName: nil,
+                    lang: nil,
+                    uiLocale: nil,
+                    gender: gender,
+                    status: nil,
+                    voiceAutoPlay: nil
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                self.noteUnauthorizedIfNeeded(error)
+                self.errorMessage = self.mapWalkieError(error)
+            }
         }
     }
 
@@ -164,21 +194,43 @@ public final class WalkieViewModel {
         langSyncTask?.cancel()
         langSyncTask = Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.api.updateWalkieMember(
-                roomCode: roomCode,
-                memberToken: token,
-                lang: lang,
-                uiLocale: lang
-            )
-            guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
-            if shouldUpdateRoomPartnerLang, let nextPartnerLang = derivedPartnerLang {
-                if let updated = try? await self.api.updateWalkieRoom(
+            do {
+                _ = try await self.api.updateWalkieMember(
                     roomCode: roomCode,
                     memberToken: token,
-                    partnerLanguage: nextPartnerLang
-                ), !Task.isCancelled, self.roomSessionId == expectedSession {
-                    self.room = updated
+                    displayName: nil,
+                    lang: lang,
+                    uiLocale: lang,
+                    gender: nil,
+                    status: nil,
+                    voiceAutoPlay: nil
+                )
+                guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                if shouldUpdateRoomPartnerLang, let nextPartnerLang = derivedPartnerLang {
+                    do {
+                        let updated = try await self.api.updateWalkieRoom(
+                            roomCode: roomCode,
+                            memberToken: token,
+                            name: nil,
+                            tone: nil,
+                            partnerLanguage: nextPartnerLang
+                        )
+                        guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                        self.room = updated
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                        self.noteUnauthorizedIfNeeded(error)
+                        self.errorMessage = self.mapWalkieError(error)
+                    }
                 }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                self.noteUnauthorizedIfNeeded(error)
+                self.errorMessage = self.mapWalkieError(error)
             }
         }
     }
@@ -220,6 +272,7 @@ public final class WalkieViewModel {
         case .en: resolvedPartnerLang = .en
         case .th: resolvedPartnerLang = partnerLanguage
         }
+        let serverScope = currentServerScope
 
         do {
             let res = try await api.createWalkieRoom(
@@ -232,11 +285,13 @@ public final class WalkieViewModel {
                 tone: tone,
                 partnerLanguage: resolvedPartnerLang
             )
-            applyRoomResponse(res)
+            guard currentServerScope == serverScope else { return }
+            applyRoomResponse(res, serverScope: serverScope)
             Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
             return
         } catch {
+            noteUnauthorizedIfNeeded(error)
             errorMessage = mapWalkieError(error)
         }
     }
@@ -254,8 +309,11 @@ public final class WalkieViewModel {
         errorMessage = nil
         defer { isJoiningRoom = false }
 
+        let serverScope = currentServerScope
+        let tokenKey = Self.tokenKey(roomCode: code, serverScope: serverScope)
+
         do {
-            let storedToken = keychain.readString(for: .walkieMemberToken(roomCode: code))
+            let storedToken = keychain.readString(for: tokenKey)
             let res = try await api.joinWalkieRoom(
                 roomCode: code,
                 deviceId: deviceId,
@@ -265,18 +323,20 @@ public final class WalkieViewModel {
                 uiLocale: myLang,
                 gender: myGender
             )
-            applyRoomResponse(res)
+            guard currentServerScope == serverScope else { return }
+            applyRoomResponse(res, serverScope: serverScope)
             Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
             return
         } catch {
             if case let KhuuAPIError.httpStatus(status, _) = error, status == 404 {
-                if savedRoomCode == code {
+                if savedRoomCode == code, currentServerScope == serverScope {
                     savedRoomCode = nil
-                    persistence.saveWalkieRoom(nil)
+                    persistence.saveWalkieRoom(nil, serverScope: serverScope)
                 }
-                keychain.delete(for: .walkieMemberToken(roomCode: code))
+                keychain.delete(for: tokenKey)
             }
+            noteUnauthorizedIfNeeded(error)
             errorMessage = mapWalkieError(error)
         }
     }
@@ -289,6 +349,12 @@ public final class WalkieViewModel {
             if !msg.isEmpty { return msg }
         }
         return error.localizedDescription
+    }
+
+    private func noteUnauthorizedIfNeeded(_ error: Error) {
+        if case KhuuAPIError.unauthorized = error {
+            onUnauthorized?()
+        }
     }
 
     public func leaveRoom(forgetSaved: Bool = false) {
@@ -338,13 +404,14 @@ public final class WalkieViewModel {
         isVoiceDetected = false
         UIApplication.shared.isIdleTimerDisabled = false
 
-        wavCache.removeAll()
-        wavCacheOrder.removeAll()
+        clearWavCache()
         lastAutoPlayedMessageId = nil
+        clearWalkieNotifications()
 
+        let scope = roomServerScope ?? currentServerScope
         if let code = forgetCode {
-            keychain.delete(for: .walkieMemberToken(roomCode: code))
-            persistence.saveWalkieRoom(nil)
+            keychain.delete(for: Self.tokenKey(roomCode: code, serverScope: scope))
+            persistence.saveWalkieRoom(nil, serverScope: scope)
             savedRoomCode = nil
         }
         room = nil
@@ -352,6 +419,7 @@ public final class WalkieViewModel {
         members = [:]
         messages = []
         activeMemberToken = nil
+        roomServerScope = nil
     }
 
     @discardableResult
@@ -431,6 +499,7 @@ public final class WalkieViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -627,6 +696,7 @@ public final class WalkieViewModel {
         } catch is CancellationError {
             return
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -700,6 +770,7 @@ public final class WalkieViewModel {
                 replayingSlow = false
             }
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession && replayGeneration == expectedReplay {
                 replayingMessageId = nil
                 replayingSlow = false
@@ -723,14 +794,46 @@ public final class WalkieViewModel {
     }
 
     private func storeWavCache(key: String, data: Data) {
+        if let previous = wavCache[key] {
+            wavCacheBytes = max(0, wavCacheBytes - previous.count)
+        }
         if let idx = wavCacheOrder.firstIndex(of: key) {
             wavCacheOrder.remove(at: idx)
         }
         wavCacheOrder.append(key)
         wavCache[key] = data
-        while wavCacheOrder.count > 16 {
+        wavCacheBytes += data.count
+        while wavCacheOrder.count > 16 || (wavCacheBytes > Self.maxWavCacheBytes && !wavCacheOrder.isEmpty) {
             let evicted = wavCacheOrder.removeFirst()
-            wavCache.removeValue(forKey: evicted)
+            if let removed = wavCache.removeValue(forKey: evicted) {
+                wavCacheBytes = max(0, wavCacheBytes - removed.count)
+            }
+        }
+    }
+
+    private func clearWavCache() {
+        wavCache.removeAll(keepingCapacity: false)
+        wavCacheOrder.removeAll(keepingCapacity: false)
+        wavCacheBytes = 0
+    }
+
+    public func trimCachesForMemoryPressure() {
+        clearWavCache()
+    }
+
+    private func clearWalkieNotifications() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
+            let ids = requests.map(\.identifier).filter { $0.hasPrefix("walkie-") }
+            if !ids.isEmpty {
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+            }
+        }
+        UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
+            let ids = notifications.map(\.request.identifier).filter { $0.hasPrefix("walkie-") }
+            if !ids.isEmpty {
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+            }
         }
     }
 
@@ -777,6 +880,7 @@ public final class WalkieViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -793,13 +897,16 @@ public final class WalkieViewModel {
             let updated = try await api.updateWalkieRoom(
                 roomCode: room.roomCode,
                 memberToken: token,
-                tone: room.tone.next
+                name: nil,
+                tone: room.tone.next,
+                partnerLanguage: nil
             )
             guard roomSessionId == expectedSession else { return }
             self.room = updated
         } catch is CancellationError {
             return
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -814,7 +921,9 @@ public final class WalkieViewModel {
             let updated = try await api.updateWalkieRoom(
                 roomCode: room.roomCode,
                 memberToken: token,
-                name: newName
+                name: newName,
+                tone: nil,
+                partnerLanguage: nil
             )
             guard roomSessionId == expectedSession else { return false }
             self.room = updated
@@ -822,6 +931,7 @@ public final class WalkieViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -839,18 +949,36 @@ public final class WalkieViewModel {
         voiceAutoPlaySyncTask?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
-            _ = try? await self.api.updateWalkieMember(
-                roomCode: roomCode,
-                memberToken: token,
-                voiceAutoPlay: desired
-            )
-            guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+            do {
+                _ = try await self.api.updateWalkieMember(
+                    roomCode: roomCode,
+                    memberToken: token,
+                    displayName: nil,
+                    lang: nil,
+                    uiLocale: nil,
+                    gender: nil,
+                    status: nil,
+                    voiceAutoPlay: desired
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.roomSessionId == expectedSession else { return }
+                self.noteUnauthorizedIfNeeded(error)
+                self.errorMessage = self.mapWalkieError(error)
+            }
         }
         voiceAutoPlaySyncTask = task
         await task.value
     }
 
     public func handleServerSettingsChanged() {
+        let scope = currentServerScope
+        if room != nil, roomServerScope != scope {
+            resetRoomStateLocally(forgetCode: nil)
+            ws.disconnect()
+        }
+        savedRoomCode = persistence.loadSavedWalkieRoom(serverScope: scope)
         guard let room, let token = activeMemberToken else { return }
         ws.connect(roomCode: room.roomCode, memberToken: token)
     }
@@ -867,6 +995,7 @@ public final class WalkieViewModel {
         } catch is CancellationError {
             return false
         } catch {
+            noteUnauthorizedIfNeeded(error)
             if roomSessionId == expectedSession {
                 errorMessage = error.localizedDescription
             }
@@ -943,7 +1072,7 @@ public final class WalkieViewModel {
 
     // MARK: - Internal Helpers
 
-    private func applyRoomResponse(_ res: WalkieRoomResponseDTO) {
+    private func applyRoomResponse(_ res: WalkieRoomResponseDTO, serverScope: String) {
         roomSessionId &+= 1
         wsBoundSessionId = roomSessionId
         langSyncTask?.cancel()
@@ -955,22 +1084,27 @@ public final class WalkieViewModel {
         recordingCapTask?.cancel()
         recordingCapTask = nil
         stopReplay()
-        wavCache.removeAll()
-        wavCacheOrder.removeAll()
+        clearWavCache()
         lastAutoPlayedMessageId = nil
 
         room = res.room
+        roomServerScope = serverScope
         mySlot = res.slot
         members = res.members
         messages = WalkieMessageStore.sortedMessages(res.messages)
         savedRoomCode = res.room.roomCode
-        persistence.saveWalkieRoom(res.room.roomCode)
+        persistence.saveWalkieRoom(res.room.roomCode, serverScope: serverScope)
 
+        let key = Self.tokenKey(roomCode: res.room.roomCode, serverScope: serverScope)
         if let token = res.memberToken, !token.isEmpty {
             activeMemberToken = token
-            try? keychain.saveString(token, for: .walkieMemberToken(roomCode: res.room.roomCode))
+            do {
+                try keychain.saveString(token, for: key)
+            } catch {
+                errorMessage = "Connected, but the room credential could not be saved securely. You may need to rejoin after relaunch."
+            }
         } else {
-            activeMemberToken = keychain.readString(for: .walkieMemberToken(roomCode: res.room.roomCode))
+            activeMemberToken = keychain.readString(for: key)
         }
 
         if let token = activeMemberToken {

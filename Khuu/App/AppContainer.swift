@@ -9,6 +9,14 @@ public enum AppScreenMode: Sendable, Equatable {
     case walkie
 }
 
+public enum AppRootSheet: String, Identifiable, Sendable {
+    case serverSetup
+    case liveSettings
+    case devSettings
+
+    public var id: String { rawValue }
+}
+
 private final class AppLifecycleTokenBag: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(uncheckedState: [NSObjectProtocol]())
 
@@ -52,9 +60,43 @@ public final class AppContainer {
             walkieVM.isWalkieVisible = (screenMode == .walkie)
         }
     }
-    public var showServerSetupSheet: Bool = false
-    public var showLiveSettingsSheet: Bool = false
-    public var showDevSettingsSheet: Bool = false
+    public var activeSheet: AppRootSheet? = nil
+    private var pendingSheet: AppRootSheet? = nil
+    public var showServerSetupSheet: Bool {
+        get { activeSheet == .serverSetup || pendingSheet == .serverSetup }
+        set { requestSheet(.serverSetup, presented: newValue) }
+    }
+    public var showLiveSettingsSheet: Bool {
+        get { activeSheet == .liveSettings || pendingSheet == .liveSettings }
+        set { requestSheet(.liveSettings, presented: newValue) }
+    }
+    public var showDevSettingsSheet: Bool {
+        get { activeSheet == .devSettings || pendingSheet == .devSettings }
+        set { requestSheet(.devSettings, presented: newValue) }
+    }
+
+    private func requestSheet(_ sheet: AppRootSheet, presented: Bool) {
+        if presented {
+            if activeSheet == nil {
+                activeSheet = sheet
+            } else if activeSheet != sheet {
+                pendingSheet = sheet
+            }
+        } else {
+            if pendingSheet == sheet { pendingSheet = nil }
+            if activeSheet == sheet { activeSheet = nil }
+        }
+    }
+
+    public func sheetDidDismiss() {
+        activeSheet = nil
+        guard let next = pendingSheet else { return }
+        pendingSheet = nil
+        Task { @MainActor [weak self] in
+            guard let self, self.activeSheet == nil else { return }
+            self.activeSheet = next
+        }
+    }
 
     private let lifecycleTokens = AppLifecycleTokenBag()
     private var hasStartedLaunch = false
@@ -124,6 +166,12 @@ public final class AppContainer {
         walkieVM.isWalkieVisible = (screenMode == .walkie)
         conversationVM.onServerSettingsChanged = { [weak self] in
             self?.walkieVM.handleServerSettingsChanged()
+        }
+        conversationVM.onUnauthorized = { [weak self] in
+            self?.showServerSetupSheet = true
+        }
+        walkieVM.onUnauthorized = { [weak self] in
+            self?.conversationVM.handleUnauthorized()
         }
 
         wireSystemIntegrations()
@@ -338,6 +386,19 @@ public final class AppContainer {
                     self?.persistence.flushPendingWrites()
                     self?.liveActivity.endForAppTermination()
                     self?.nowPlaying.deactivate()
+                }
+            }
+        )
+
+        lifecycleTokens.add(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.conversationVM.trimCachesForMemoryPressure()
+                    self?.walkieVM.trimCachesForMemoryPressure()
                 }
             }
         )

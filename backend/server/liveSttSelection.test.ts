@@ -149,6 +149,14 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
     assert.equal(liveOne.liveStt, 'gemini-transcribe-live-1');
     assert.equal(liveOne.model, 'gemini-transcribe-live-1+gemini-live-1');
 
+    const liveFull = await openForReady(
+      port,
+      'liveModel=gemini-live-1-full&turnMode=manual'
+    );
+    assert.equal(liveFull.liveModel, 'gemini-live-1-full');
+    assert.equal(liveFull.model, 'gemini-live-1-full');
+    assert.equal(liveFull.liveStt, undefined);
+
     const duplex = await openForReady(port, 'liveModel=gemini-live-duplex-1');
     assert.equal(duplex.liveModel, 'gemini-live-duplex-1');
     assert.equal(duplex.engineSubMode, 'full_duplex_beta');
@@ -183,13 +191,14 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
       /disabled/i
     );
 
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, 5);
     assert.ok(captured.every((entry) => entry.sonioxKey === ''));
     assert.ok(captured.every((entry) => entry.geminiKey === 'gm_test_valid'));
     assert.equal(captured[0]?.liveStt, 'gemini-transcribe-live-1');
     assert.equal(captured[1]?.liveStt, 'gemini-transcribe-live-1');
     assert.equal(captured[2]?.liveStt, 'gemini-transcribe-live-1');
     assert.equal(captured[3]?.liveStt, undefined);
+    assert.equal(captured[4]?.liveStt, undefined);
   } finally {
     if (prevDisable === undefined) delete process.env.DISABLE_GEMINI_LIVE_DUPLEX;
     else process.env.DISABLE_GEMINI_LIVE_DUPLEX = prevDisable;

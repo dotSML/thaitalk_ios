@@ -176,6 +176,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง (รุ่นเดิม)',
           'gemini-live-1':
             'Gemini Live 1 — โมเดลเสียงพูดรุ่นใหม่ล่าสุด เป็นธรรมชาติ หลายภาษา และตอบสนองไว',
+          'gemini-live-1-full':
+            'Gemini Live 1 Full — ส่งเสียงเข้า Live 1 โดยตรง ให้โมเดลถอดเสียง แปล และพูดในขั้นตอนเดียว ไม่ใช้ STT แยก',
           'gemini-live-duplex-1':
             'Gemini Live Duplex 1 (เบต้า) — แปลเสียงต่อเนื่องแบบ full-duplex โหมดอัตโนมัติเท่านั้น (ทดลอง)',
           'gemini-4-hydrogen':
@@ -419,6 +421,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'Tasakaalus sisseehitatud hääl ja loomulik toon (pärand)',
           'gemini-live-1':
             'Gemini Live 1 — uusim loomulik mitmekeelne häälemudel kiireks vestluseks',
+          'gemini-live-1-full':
+            'Gemini Live 1 Full — tooraudio otse Live 1-le: mudel teeb kõnetuvastuse, tõlke ja kõne ühe vooga, ilma eraldi STT-ta',
           'gemini-live-duplex-1':
             'Gemini Live Duplex 1 (beeta) — pidev kahesuunaline tõlge ainult automaatrežiimis (katseline)',
           'gemini-4-hydrogen':
@@ -659,6 +663,8 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           'Balanced single-hop native voice & natural tone (legacy)',
         'gemini-live-1':
           'Gemini Live 1 — newest natural multilingual voice model with fast turn-taking',
+        'gemini-live-1-full':
+          'Gemini Live 1 Full — raw audio-in: Live 1 handles speech recognition, translation and speech in one pass, with no separate STT',
         'gemini-live-duplex-1':
           'Gemini Live Duplex 1 (Beta) — continuous full-duplex translation, Auto mode only (experimental)',
         'gemini-4-hydrogen':
