@@ -58,6 +58,7 @@ public final class AppContainer {
     public var showDevSettingsSheet: Bool = false
 
     private let lifecycleTokens = AppLifecycleTokenBag()
+    private var hasStartedLaunch = false
     private var isAppLaunched = false
     private var pendingIntentAction: AppIntentLaunchCoordinator.PendingAction?
 
@@ -130,6 +131,8 @@ public final class AppContainer {
     }
 
     public func onAppLaunch() async {
+        guard !hasStartedLaunch else { return }
+        hasStartedLaunch = true
         liveActivity.cleanupOrphanedActivities()
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
@@ -181,9 +184,8 @@ public final class AppContainer {
                 if screenMode == .walkie {
                     returnToFaceToFace()
                 }
-                if conversationVM.settings.gatheringMode {
-                    screenMode = .gathering
-                }
+                screenMode = conversationVM.settings.gatheringMode ? .gathering : .faceToFace
+                conversationVM.syncAudioConfig()
                 return
             }
             if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
@@ -226,6 +228,7 @@ public final class AppContainer {
         UIApplication.shared.isIdleTimerDisabled = false
         walkieVM.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
+        persistence.flushPendingWrites()
     }
 
     private func wireSystemIntegrations() {
@@ -270,7 +273,7 @@ public final class AppContainer {
         networkMonitor.onBecameOnline = { [weak self] in
             guard let self else { return }
             self.conversationVM.handleNetworkBecameOnline()
-            self.walkieVM.reconnectNowIfNeeded()
+            self.walkieVM.handleNetworkInterfaceChanged()
             Task { await self.conversationVM.refreshCapabilities() }
         }
         networkMonitor.onInterfaceChanged = { [weak self] _ in
@@ -330,6 +333,7 @@ public final class AppContainer {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.persistence.flushPendingWrites()
                     self?.liveActivity.endForAppTermination()
                     self?.nowPlaying.deactivate()
                 }

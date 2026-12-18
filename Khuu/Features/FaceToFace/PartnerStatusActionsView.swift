@@ -153,6 +153,7 @@ public struct PartnerStatusActionsView: View {
             headerRow(.minimal)
         }
         .frame(minHeight: 44)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     private func headerRow(_ tier: HeaderTier) -> some View {

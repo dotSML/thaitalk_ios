@@ -95,6 +95,7 @@ private struct RootContentView: View {
                         nearbyDiscovery: container.nearbyDiscovery,
                         speakerMemory: container.conversationVM.speakerMemory,
                         showPhonetics: container.conversationVM.settings.showPhonetics,
+                        hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
                         onBack: { container.returnToFaceToFace() }
                     )
                 } else {
@@ -103,6 +104,7 @@ private struct RootContentView: View {
                         nearbyDiscovery: container.nearbyDiscovery,
                         partnerLanguage: container.conversationVM.settings.partnerLanguage,
                         defaultTone: container.conversationVM.settings.defaultTone,
+                        hapticsEnabled: container.conversationVM.settings.hapticsEnabled,
                         onBack: { container.returnToFaceToFace() }
                     )
                 }
@@ -142,7 +144,8 @@ private struct RootContentView: View {
                     message: offlineMsg,
                     tone: .warning,
                     placement: .top,
-                    persistent: true
+                    persistent: true,
+                    icon: "wifi.slash"
                 ))
             } else {
                 container.toastCenter.dismiss(id: "offline")

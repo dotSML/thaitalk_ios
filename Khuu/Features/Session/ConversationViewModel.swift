@@ -545,7 +545,9 @@ public final class ConversationViewModel {
     public func handleNetworkBecameOnline() {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.reconnectNowIfWaiting()
+            // Covers both paused backoff retries and half-open sockets that survived an offline transition.
+            ws.forceReconnect()
+            syncCarPlaySurfaces(immediate: true)
         }
     }
 
@@ -1301,10 +1303,9 @@ public final class ConversationViewModel {
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
             offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                 Task { @MainActor [weak self] in
-                    if self?.replayingTurnId == turn.id {
-                        self?.replayingTurnId = nil
-                        self?.maybeDeactivateAfterTrailingPlayback()
-                    }
+                    guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
+                    self.replayingTurnId = nil
+                    self.maybeDeactivateAfterTrailingPlayback()
                 }
             }
             return
@@ -1332,10 +1333,9 @@ public final class ConversationViewModel {
             if settings.offlineFallbackEnabled, let offlineService {
                 offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                     Task { @MainActor [weak self] in
-                        if self?.replayingTurnId == turn.id {
-                            self?.replayingTurnId = nil
-                            self?.maybeDeactivateAfterTrailingPlayback()
-                        }
+                        guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
+                        self.replayingTurnId = nil
+                        self.maybeDeactivateAfterTrailingPlayback()
                     }
                 }
                 return
@@ -1372,10 +1372,9 @@ public final class ConversationViewModel {
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
             offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                 Task { @MainActor [weak self] in
-                    if self?.replayingTurnId == tokenId {
-                        self?.replayingTurnId = nil
-                        self?.maybeDeactivateAfterTrailingPlayback()
-                    }
+                    guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
+                    self.replayingTurnId = nil
+                    self.maybeDeactivateAfterTrailingPlayback()
                 }
             }
             return
@@ -1403,10 +1402,9 @@ public final class ConversationViewModel {
             if settings.offlineFallbackEnabled, let offlineService {
                 offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                     Task { @MainActor [weak self] in
-                        if self?.replayingTurnId == tokenId {
-                            self?.replayingTurnId = nil
-                            self?.maybeDeactivateAfterTrailingPlayback()
-                        }
+                        guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
+                        self.replayingTurnId = nil
+                        self.maybeDeactivateAfterTrailingPlayback()
                     }
                 }
                 return
@@ -1986,9 +1984,8 @@ public final class ConversationViewModel {
         guard volatileDebounceTask == nil else { return }
         volatileDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.volatileDebounceTask = nil
-            guard !Task.isCancelled else { return }
             self.activeTurns = self.turnBuffer.getActiveTurns()
             if self.isAutoLiveActive {
                 self.syncCarPlaySurfaces(immediate: false)
@@ -2052,6 +2049,7 @@ public final class ConversationViewModel {
                     )
                 )
             }
+            guard !Task.isCancelled else { return }
             self?.playbackProgressTask = nil
         }
     }

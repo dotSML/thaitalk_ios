@@ -145,6 +145,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
 
     var connectedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.connectedOptions } }
     var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
+    var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
 
     func connect(options: LiveSessionStartOptions) {
         lock.withLockUnchecked { $0.connectedOptions.append(options) }
@@ -316,6 +317,10 @@ final class ConversationViewModelTests: XCTestCase {
         await vm.startAutoLive()
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .connecting)
+
+        // Connectivity returning forces a fresh socket (covers half-open sockets after offline).
+        vm.handleNetworkBecameOnline()
+        XCTAssertEqual(env.ws.forceReconnectCount, 1)
 
         env.ws.onFrame?(.ready(model: "soniox-hydrogen", liveModel: .gemini4Hydrogen, liveTts: .gemini38Tts, sttRegion: "eu"))
         try? await Task.sleep(for: .milliseconds(30))

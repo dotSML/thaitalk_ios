@@ -360,4 +360,37 @@ final class UIPolishTests: XCTestCase {
         let warning = WalkieCopy.make(locale: .en).crossServerQrWarning("other.example")
         XCTAssertTrue(warning.contains("other.example"))
     }
+
+    @MainActor
+    func testFaceToFacePaneStateStoreIsolatesPerLanguageStateAcrossSwap() {
+        let store = FaceToFacePaneStateStore()
+        var en = store[.en]
+        en.showComposer = true
+        en.editingTurnId = "turn-1"
+        en.editDraft = "hello"
+        store[.en] = en
+
+        var th = store[.th]
+        th.showProfileCard = true
+        store[.th] = th
+
+        // Reordering panes on swap only re-identifies views; per-language state must survive.
+        XCTAssertTrue(store[.en].showComposer)
+        XCTAssertEqual(store[.en].editingTurnId, "turn-1")
+        XCTAssertEqual(store[.en].editDraft, "hello")
+        XCTAssertFalse(store[.en].showProfileCard)
+        XCTAssertTrue(store[.th].showProfileCard)
+        XCTAssertNil(store[.th].editingTurnId)
+
+        var editing = store[.en]
+        editing.cancelFix()
+        store[.en] = editing
+        XCTAssertNil(store[.en].editingTurnId)
+        XCTAssertEqual(store[.en].editDraft, "")
+        XCTAssertTrue(store[.en].showComposer)
+
+        store.reset()
+        XCTAssertFalse(store[.en].showComposer)
+        XCTAssertFalse(store[.th].showProfileCard)
+    }
 }

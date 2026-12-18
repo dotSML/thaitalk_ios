@@ -11,6 +11,7 @@ public struct WalkieRoomView: View {
     public var nearbyDiscovery: NearbyWalkieDiscovery?
     public let speakerMemory: SpeakerMemory
     public let showPhonetics: Bool
+    public let hapticsEnabled: Bool
     public let onBack: () -> Void
 
     @State private var showShareSheet: Bool = false
@@ -25,12 +26,14 @@ public struct WalkieRoomView: View {
         nearbyDiscovery: NearbyWalkieDiscovery? = nil,
         speakerMemory: SpeakerMemory,
         showPhonetics: Bool,
+        hapticsEnabled: Bool = true,
         onBack: @escaping () -> Void
     ) {
         self.walkieVM = walkieVM
         self.nearbyDiscovery = nearbyDiscovery
         self.speakerMemory = speakerMemory
         self.showPhonetics = showPhonetics
+        self.hapticsEnabled = hapticsEnabled
         self.onBack = onBack
     }
 
@@ -57,6 +60,7 @@ public struct WalkieRoomView: View {
                 walkieVM: walkieVM,
                 copy: copy,
                 showPhonetics: showPhonetics,
+                hapticsEnabled: hapticsEnabled,
                 onOpenShare: { showShareSheet = true },
                 onEditMessage: { msg in
                     walkieVM.dismissError()
@@ -83,7 +87,11 @@ public struct WalkieRoomView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            WalkieShareSheet(walkieVM: walkieVM, nearbyDiscovery: nearbyDiscovery)
+            WalkieShareSheet(
+                walkieVM: walkieVM,
+                nearbyDiscovery: nearbyDiscovery,
+                hapticsEnabled: hapticsEnabled
+            )
         }
         .sheet(item: $editingMessage) { msg in
             NavigationStack {
@@ -134,7 +142,7 @@ public struct WalkieRoomView: View {
                     }
                 }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .onDisappear {
                 editSaveTask?.cancel()
                 editSaveTask = nil
@@ -151,30 +159,50 @@ public struct WalkieRoomView: View {
     // MARK: - Header
 
     private var roomHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            roomHeaderRow(showBackLabel: true, showPresence: true)
+            roomHeaderRow(showBackLabel: false, showPresence: true)
+            roomHeaderRow(showBackLabel: false, showPresence: false)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .frame(maxWidth: 720)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(KhuuTheme.surfaceBackground(colorScheme))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
+        }
+    }
+
+    private func roomHeaderRow(showBackLabel: Bool, showPresence: Bool) -> some View {
         HStack(spacing: 8) {
             Button(action: onBack) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.bold))
-                    Text(copy.backToF2f)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                    if showBackLabel {
+                        Text(copy.backToF2f)
+                            .font(.caption.weight(.semibold))
+                            .truncatingLabel(minimumScale: 0.85)
+                    }
                 }
                 .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
                 .frame(minHeight: 44)
-                .background(Tw.teal600.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(KhuuTheme.accentFill(for: .th, colorScheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.backAria)
 
             Spacer(minLength: 4)
 
-            TimelineView(.periodic(from: .now, by: 30)) { ctx in
-                presenceBadge(at: ctx.date)
+            if showPresence {
+                TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                    presenceBadge(at: ctx.date)
+                }
+                Spacer(minLength: 4)
             }
-
-            Spacer(minLength: 4)
 
             HStack(spacing: 6) {
                 Menu {
@@ -190,15 +218,20 @@ public struct WalkieRoomView: View {
                     Text(walkieVM.myLang.rawValue.uppercased())
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .frame(minWidth: 40, minHeight: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .accessibilityLabel(copy.yourLanguageLabel)
 
                 Button {
-                    if notifStatus == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    } else {
+                    switch notifStatus {
+                    case .authorized:
+                        break
+                    case .denied:
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    default:
                         Task {
                             notifStatus = await walkieVM.requestNotificationPermission()
                         }
@@ -206,8 +239,12 @@ public struct WalkieRoomView: View {
                 } label: {
                     Image(systemName: notifStatus == .authorized ? "bell.badge.fill" : (notifStatus == .denied ? "bell.slash.fill" : "bell.fill"))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(notifStatus == .authorized ? Tw.emerald600 : (notifStatus == .denied ? Tw.amber600 : KhuuTheme.secondaryText(colorScheme)))
-                        .frame(width: 40, height: 44)
+                        .foregroundStyle(
+                            notifStatus == .authorized
+                                ? KhuuTheme.successText(colorScheme)
+                                : (notifStatus == .denied ? KhuuTheme.warningText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                        )
+                        .frame(width: 44, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -219,20 +256,12 @@ public struct WalkieRoomView: View {
                     Image(systemName: "qrcode")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                        .frame(width: 40, height: 44)
+                        .frame(width: 44, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copy.roomSettingsTitle)
             }
-        }
-        .frame(maxWidth: 720)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(KhuuTheme.surfaceBackground(colorScheme))
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
         }
     }
 

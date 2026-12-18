@@ -162,7 +162,7 @@ public struct LiveSettingsSheet: View {
                         if matchingPreset == nil {
                             KhuuPill(
                                 ls.customBadge,
-                                foreground: Tw.violet600,
+                                foreground: KhuuTheme.violetText(colorScheme),
                                 background: Tw.violet600.opacity(0.14)
                             )
                         }
@@ -198,10 +198,10 @@ public struct LiveSettingsSheet: View {
 
                                     HStack(spacing: 4) {
                                         if !available {
-                                            KhuuPill(ls.noKey, foreground: Tw.rose600, background: Tw.rose500.opacity(0.15))
+                                            KhuuPill(ls.noKey, foreground: KhuuTheme.dangerText(colorScheme), background: Tw.rose500.opacity(0.15))
                                         }
                                         if !model.supportsGathering {
-                                            KhuuPill(ls.gatheringTranslatorBadge, foreground: Tw.amber600, background: Tw.amber500.opacity(0.15))
+                                            KhuuPill(ls.gatheringTranslatorBadge, foreground: KhuuTheme.warningText(colorScheme), background: Tw.amber500.opacity(0.15))
                                         }
                                     }
                                 }
@@ -248,7 +248,7 @@ public struct LiveSettingsSheet: View {
                                         Text(tts.label)
                                             .font(.subheadline.weight(.semibold))
                                         if !available {
-                                            KhuuPill(ls.noKey, foreground: Tw.rose600, background: Tw.rose500.opacity(0.15))
+                                            KhuuPill(ls.noKey, foreground: KhuuTheme.dangerText(colorScheme), background: Tw.rose500.opacity(0.15))
                                         }
                                     }
                                     .frame(maxWidth: .infinity)
@@ -384,7 +384,7 @@ public struct LiveSettingsSheet: View {
                                 if modifiedDevCount > 0 {
                                     KhuuPill(
                                         ls.modifiedCount(modifiedDevCount),
-                                        foreground: Tw.amber600,
+                                        foreground: KhuuTheme.warningText(colorScheme),
                                         background: Tw.amber500.opacity(0.14)
                                     )
                                 }

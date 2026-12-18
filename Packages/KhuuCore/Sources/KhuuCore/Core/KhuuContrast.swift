@@ -1,6 +1,6 @@
 import Foundation
 
-/// Canonical semantic palette hex values shared by the app, WidgetKit extension, and CarPlay renderers.
+/// Canonical semantic palette hex values for Khuu's design tokens.
 /// UI layers map these values to platform colors; contrast tests guard them in `KhuuCoreTests`.
 public enum KhuuColorTokens {
     // MARK: Surfaces

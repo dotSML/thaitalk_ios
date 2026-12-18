@@ -139,6 +139,7 @@ public struct CenterControlSpineView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.toolbarAria)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     // MARK: - Horizontal (Across-the-table / Portrait)

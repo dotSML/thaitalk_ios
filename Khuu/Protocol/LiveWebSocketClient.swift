@@ -205,6 +205,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastOptions = options
             state.reconnectAttempt = 0
             state.connectedAtUptime = 0
+            state.lastForceReconnectUptime = 0
             state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
@@ -737,6 +738,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.pendingAudioTexts.removeAll(keepingCapacity: false)
             let prevTask = state.task
             state.task = nil
+            state.receiveLoopTask = nil
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if WebSocketReconnectPolicy.shouldResetAttemptBudget(
                 connectedAtUptime: state.connectedAtUptime,

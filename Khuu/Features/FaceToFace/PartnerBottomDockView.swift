@@ -182,6 +182,7 @@ public struct PartnerBottomDockView: View {
             readyFlashTask?.cancel()
             readyFlashTask = nil
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     // MARK: - Auto Live Dock Bar

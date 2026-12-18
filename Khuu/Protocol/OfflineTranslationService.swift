@@ -176,6 +176,10 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
                 // Cleanly resume any superseded download waiter before storing the new one.
                 if let displaced = pendingDownload {
                     pendingDownload = nil
@@ -264,6 +268,10 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 if let displaced = pendingTranslation {
                     pendingTranslation = nil
                     displaced.timeoutTask.cancel()

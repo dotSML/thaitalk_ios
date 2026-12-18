@@ -17,6 +17,7 @@ public struct QRScannerSheet: View {
     public let unavailableTitle: String
     public let expectedServerHost: String?
     public let hostMismatchWarning: ((String) -> String)?
+    public let hapticsEnabled: Bool
 
     @State private var authStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isCameraRunning: Bool = false
@@ -35,6 +36,7 @@ public struct QRScannerSheet: View {
         unavailableTitle: String = "Camera unavailable on this device",
         expectedServerHost: String? = nil,
         hostMismatchWarning: ((String) -> String)? = nil,
+        hapticsEnabled: Bool = true,
         onCodeScanned: @escaping (String) -> Void
     ) {
         self.title = title
@@ -47,6 +49,7 @@ public struct QRScannerSheet: View {
         self.unavailableTitle = unavailableTitle
         self.expectedServerHost = expectedServerHost?.lowercased()
         self.hostMismatchWarning = hostMismatchWarning
+        self.hapticsEnabled = hapticsEnabled
         self.onCodeScanned = onCodeScanned
     }
 
@@ -62,7 +65,9 @@ public struct QRScannerSheet: View {
                         expectedServerHost: expectedServerHost,
                         hostMismatchWarning: hostMismatchWarning,
                         onDetected: { code in
-                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            if hapticsEnabled {
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            }
                             onCodeScanned(code)
                         },
                         onInvalidCode: {
@@ -130,7 +135,7 @@ public struct QRScannerSheet: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 20)
                                 .padding(.vertical, 12)
-                                .background(KhuuTheme.teal, in: Capsule())
+                                .background(KhuuTheme.tealFill(.light), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }

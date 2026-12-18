@@ -175,6 +175,7 @@ public struct GatheringFooterView: View {
         .overlay(alignment: .top) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     private var activeStopButtonTitle: String {

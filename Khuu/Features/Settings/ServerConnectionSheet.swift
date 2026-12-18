@@ -6,6 +6,7 @@ import UIKit
 /// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable public var vm: ConversationViewModel
     public var offlineService: OfflineTranslationService?
 
@@ -142,7 +143,7 @@ public struct ServerConnectionSheet: View {
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.secondary)
-                                    .frame(minWidth: 32, minHeight: 32)
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
                             .buttonStyle(.plain)
                             .disabled(isTesting)
@@ -154,7 +155,7 @@ public struct ServerConnectionSheet: View {
                         } label: {
                             Image(systemName: showToken ? "eye.slash.fill" : "eye.fill")
                                 .foregroundStyle(.secondary)
-                                .frame(minWidth: 32, minHeight: 32)
+                                .frame(minWidth: 44, minHeight: 44)
                         }
                         .buttonStyle(.plain)
                         .disabled(isTesting)
@@ -205,11 +206,11 @@ public struct ServerConnectionSheet: View {
                         LabeledContent("CarPlay Audio") {
                             if vm.audioRoute.isCarAudioRoute {
                                 Text(vm.audioRoute.carPortName ?? "Connected")
-                                    .foregroundStyle(Tw.emerald600)
+                                    .foregroundStyle(KhuuTheme.successText(colorScheme))
                                     .fontWeight(.semibold)
                             } else if vm.audioRoute.isCarAudioAvailable {
                                 Text("Detected")
-                                    .foregroundStyle(KhuuTheme.deepTeal)
+                                    .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                                     .fontWeight(.semibold)
                             } else {
                                 Text("Standby (uses Car / Bluetooth)")
@@ -269,13 +270,13 @@ public struct ServerConnectionSheet: View {
                            !vm.audioRoute.isSharedAirPodsStereoReady {
                             Text("AirPods aren't on stereo A2DP yet. If this persists, disconnect and reconnect the AirPods (in mono call audio/HFP, left and right collapse).")
                                 .font(.caption)
-                                .foregroundStyle(KhuuTheme.amber)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
                         }
 
                         if UIAccessibility.isMonoAudioEnabled {
                             Text("Mono Audio is enabled in Accessibility — it merges left and right into both AirPods. Turn it off to split channels.")
                                 .font(.caption)
-                                .foregroundStyle(KhuuTheme.dangerRed)
+                                .foregroundStyle(KhuuTheme.dangerText(colorScheme))
                         }
 
                         Text("Both AirPods must be out of the case and in ears. Turn off Mono Audio and Spatial Audio for clean left/right separation.")
@@ -308,12 +309,12 @@ public struct ServerConnectionSheet: View {
                     if let notice = vm.audioRoute.fallbackNotice {
                         Text(notice)
                             .font(.caption)
-                            .foregroundStyle(KhuuTheme.amber)
+                            .foregroundStyle(KhuuTheme.warningText(colorScheme))
                     }
                     if let routeErr = vm.audioRoute.lastError {
                         Text(routeErr)
                             .font(.caption)
-                            .foregroundStyle(KhuuTheme.dangerRed)
+                            .foregroundStyle(KhuuTheme.dangerText(colorScheme))
                     }
                 }
 
@@ -322,9 +323,9 @@ public struct ServerConnectionSheet: View {
                         LabeledContent("Apple Translation Pack") {
                             switch offlineService.packStatus {
                             case .installed:
-                                Text("Installed").foregroundStyle(Tw.emerald600).fontWeight(.semibold)
+                                Text("Installed").foregroundStyle(KhuuTheme.successText(colorScheme)).fontWeight(.semibold)
                             case .downloadable:
-                                Text("Available to download").foregroundStyle(Tw.amber600)
+                                Text("Available to download").foregroundStyle(KhuuTheme.warningText(colorScheme))
                             case .unsupported:
                                 Text("Unavailable on device").foregroundStyle(.secondary)
                             case .unknown:
@@ -334,7 +335,7 @@ public struct ServerConnectionSheet: View {
 
                         LabeledContent("On-Device Speech Models") {
                             Text(offlineService.speechAssetsInstalled ? "Installed" : "Not Downloaded")
-                                .foregroundStyle(offlineService.speechAssetsInstalled ? Tw.emerald600 : .secondary)
+                                .foregroundStyle(offlineService.speechAssetsInstalled ? KhuuTheme.successText(colorScheme) : .secondary)
                                 .fontWeight(offlineService.speechAssetsInstalled ? .semibold : .regular)
                         }
 
@@ -411,7 +412,7 @@ public struct ServerConnectionSheet: View {
             Text(name)
                 .font(.caption.weight(.bold))
         }
-        .foregroundStyle(ready ? Tw.emerald600 : .secondary)
+        .foregroundStyle(ready ? KhuuTheme.successText(colorScheme) : .secondary)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)

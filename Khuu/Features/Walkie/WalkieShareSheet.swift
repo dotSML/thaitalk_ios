@@ -8,6 +8,8 @@ public struct WalkieShareSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var walkieVM: WalkieViewModel
     public var nearbyDiscovery: NearbyWalkieDiscovery?
+    @Environment(\.colorScheme) private var colorScheme
+    public var hapticsEnabled: Bool
 
     @State private var roomNameDraft: String = ""
     @State private var cachedQRURL: String = ""
@@ -20,9 +22,10 @@ public struct WalkieShareSheet: View {
     @State private var isClearingMessages: Bool = false
     @State private var broadcastNearby: Bool = false
 
-    public init(walkieVM: WalkieViewModel, nearbyDiscovery: NearbyWalkieDiscovery? = nil) {
+    public init(walkieVM: WalkieViewModel, nearbyDiscovery: NearbyWalkieDiscovery? = nil, hapticsEnabled: Bool = true) {
         self.walkieVM = walkieVM
         self.nearbyDiscovery = nearbyDiscovery
+        self.hapticsEnabled = hapticsEnabled
     }
 
     private var copy: WalkieCopy {
@@ -82,7 +85,7 @@ public struct WalkieShareSheet: View {
                             if nearbyDiscovery?.isAdvertising == true {
                                 Label(copy.nearbyBroadcasting, systemImage: "wave.3.right")
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Tw.teal600)
+                                    .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 4)
                                     .background(Tw.teal500.opacity(0.12), in: Capsule())
@@ -111,14 +114,14 @@ public struct WalkieShareSheet: View {
                                     Label(copiedCode ? copy.copied : copy.copyCode, systemImage: copiedCode ? "checkmark" : "doc.on.doc")
                                 }
                                 .buttonStyle(.bordered)
-                                .sensoryFeedback(.success, trigger: copiedCode)
+                                .sensoryFeedback(.success, trigger: copiedCode) { _, _ in hapticsEnabled }
 
                                 if let url = URL(string: walkieVM.shareURLString) {
                                     ShareLink(item: url) {
                                         Label(copy.shareLink, systemImage: "square.and.arrow.up")
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .tint(KhuuTheme.teal)
+                                    .tint(KhuuTheme.tealFill(colorScheme))
                                 }
                             }
                         }

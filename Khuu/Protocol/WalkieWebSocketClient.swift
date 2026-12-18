@@ -143,6 +143,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.memberToken = cleanToken
             state.reconnectAttempt = 0
             state.connectedAtUptime = 0
+            state.lastForceReconnectUptime = 0
             state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             let t = state.task
@@ -601,6 +602,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.awaitingPongSinceUptime = nil
             let prevTask = state.task
             state.task = nil
+            state.receiveTask = nil
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if WebSocketReconnectPolicy.shouldResetAttemptBudget(
                 connectedAtUptime: state.connectedAtUptime,

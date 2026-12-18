@@ -278,6 +278,12 @@ public final class LocalPersistence: @unchecked Sendable {
         }
     }
 
+    /// Blocks until every queued async persistence write has completed.
+    /// Call on background/termination from the main actor only.
+    public func flushPendingWrites() {
+        storageQueue.sync {}
+    }
+
     @discardableResult
     private static func writeProtectedAtomically(_ data: Data, to url: URL, directory: URL) -> Bool {
         let fm = FileManager.default

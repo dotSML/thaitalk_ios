@@ -99,7 +99,7 @@ public struct LiveDiagnosticsHudView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Copy diagnostics JSON")
-                .sensoryFeedback(.success, trigger: copiedSnapshot)
+                .sensoryFeedback(.success, trigger: copiedSnapshot) { _, _ in vm.settings.hapticsEnabled }
 
                 if let onOpenDevSettings {
                     Button(action: onOpenDevSettings) {
