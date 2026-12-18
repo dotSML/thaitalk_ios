@@ -23,14 +23,14 @@ bash scripts/linux/check_ios_host.sh
    bash scripts/linux/install_local_ipa.sh
    ```
    (Pass a specific release tag as the first argument if needed, e.g. `bash scripts/linux/install_local_ipa.sh v1.9.4-build.5`, or `--help` for options.)
-3. In **iloader**, sign in with your Apple Account (a free Apple Account works because both `Khuu.entitlements` and `KhuuWidgets.entitlements` have zero paid-only entitlements or App Groups), select your USB-connected device, and install `dist/Khuu.ipa` with **App Extensions enabled** (uses 2 of your 10 weekly Free Apple ID App IDs: `ee.personal.khuu` + `ee.personal.khuu.widgets`).
+3. In **iloader**, sign in with your Apple Account (a free Apple Account still works for sideloading: `Khuu.entitlements` carries only the optional `com.apple.developer.carplay-voice-based-conversation` key for Apple-approved CarPlay app builds, and `KhuuWidgets.entitlements` stays empty; Free Apple ID profiles simply omit the CarPlay app entitlement, so Dashboard Live Activity and Now Playing keep working). Select your USB-connected device, and install `dist/Khuu.ipa` with **App Extensions enabled** (uses 2 of your 10 weekly Free Apple ID App IDs: `ee.personal.khuu` + `ee.personal.khuu.widgets`).
 4. First time only on iPhone/iPad:
    - **Settings → General → VPN & Device Management** → Trust your Apple Account.
    - **Settings → Privacy & Security → Developer Mode** → ON (reboot if prompted).
    - **Settings → Apps → Khuu → Live Activities** → ON (enables iOS 26 CarPlay Dashboard & Lock Screen Live Activity).
 5. On first launch in **Khuu → Server & Audio**, verify the server URL (`https://khuu.sml.ee`) and enter your `KHUU_API_TOKEN`, then tap **Save & Test Connection**.
 
-## 3. Using Khuu in CarPlay (Zero Paid Entitlements)
+## 3. Using Khuu in CarPlay (Dashboard Live Activity + Now Playing, Zero Paid Entitlements)
 
 - **CarPlay Dashboard Live Activity (iOS 26+):** When you start Live mode in Khuu, a glanceable high-contrast bilingual translation card automatically mirrors onto the CarPlay Dashboard beside Maps. Ensure **Settings → General → CarPlay → [Your Car] → Live Activities** is ON (and keep App Extensions enabled when signing in `iloader` / SideStore).
 - **CarPlay Now Playing Card & Steering-Wheel Controls:** Open CarPlay's built-in **Now Playing** screen to view a full carified Khuu card (translation, Thai phonetics, original phrase, live status & tone) and control Khuu from the dash or steering wheel:
@@ -40,6 +40,11 @@ bash scripts/linux/check_ios_host.sh
   - **Star / Like (`★`)** → Cycle Tone (`Couple` / `Casual` / `Polite`)
   - **Bookmark** → Slow Replay last translation
 - **Automatic CarPlay Audio Routing:** When CarPlay connects, Khuu automatically switches to the **CarPlay / Car Audio** profile (preferring the vehicle's cabin mic with automotive AEC and tuning echo-shield tail latency for car speakers) and restores your previous profile when disconnected. You can toggle this in **Server & Audio** or **Live Settings**.
+- **Full-screen CarPlay app (requires Apple approval):** Khuu also ships a CarPlay template app scene (`KhuuCarPlaySceneDelegate`) with a **Live** tab (current translation, pronunciation, status, and Mute/Unmute, Replay, Stop — or Start Live when idle) and a **Recent** tab (history with detail views). It uses `com.apple.developer.carplay-voice-based-conversation` (minimum iOS 26.4). To enable it:
+  1. Request the CarPlay voice-based conversational entitlement at `https://developer.apple.com/carplay` (requires a paid Apple Developer account and Apple review).
+  2. Enable the matching CarPlay capability on the `ee.personal.khuu` App ID and create a provisioning profile that includes it.
+  3. Sign the build with that provisioning profile — the entitlement key is already present in `Khuu/App/Khuu.entitlements`.
+  Without that entitlement the Khuu app icon will not appear on the CarPlay Home Screen; the Dashboard Live Activity and Now Playing surfaces remain available regardless. Note: Apple's voice-based conversational guidelines require a voice-first experience and may reject a text-first translation UI during review.
 
 Every push to `main` touching `Khuu/**`, `KhuuTests/**`, `KhuuWidgets/**`, `project.yml`, or `contracts/**` (or any `v*` tag) triggers `.github/workflows/ios-ci.yml`, runs `KhuuTests` on iOS 26.2+ Simulator, builds an unsigned `Khuu.ipa`, and uploads it to GitHub Releases. Re-run `bash scripts/linux/install_local_ipa.sh` and install `dist/Khuu.ipa` in **iloader** whenever you want to update or refresh over USB.
 

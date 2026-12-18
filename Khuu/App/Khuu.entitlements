@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Intentionally minimal for Free Apple ID / SideStore 7-day signing compatibility. -->
+	<!-- CarPlay voice-based conversational app entitlement; requires Apple approval and a provisioning profile containing it. -->
+	<key>com.apple.developer.carplay-voice-based-conversation</key>
+	<true/>
 </dict>
 </plist>

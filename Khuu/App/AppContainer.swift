@@ -303,16 +303,21 @@ public final class AppContainer {
             self.handleAppIntentAction(action)
         }
         KhuuLiveActivityActionBus.shared.onAction = { [weak self] action in
-            guard let self, self.screenMode != .walkie, self.conversationVM.liveMode != nil else {
-                return false
-            }
+            guard let self, self.screenMode != .walkie else { return false }
             switch action {
+            case .startLive:
+                guard !self.conversationVM.isAutoLiveActive else { return false }
+                Task { @MainActor [weak self] in
+                    await self?.conversationVM.startAutoLive()
+                }
             case .toggleMute:
                 guard self.conversationVM.isAutoLiveActive else { return false }
                 self.conversationVM.toggleMute()
             case .replayLast:
+                guard self.conversationVM.liveMode != nil else { return false }
                 self.conversationVM.replayLastIncomingTurn()
             case .stopLive:
+                guard self.conversationVM.liveMode != nil else { return false }
                 self.conversationVM.stopLiveSession()
             }
             return true

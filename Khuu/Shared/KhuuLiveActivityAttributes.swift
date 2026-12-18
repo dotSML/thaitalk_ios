@@ -181,6 +181,7 @@ public enum KhuuLiveActivityAction: String, Sendable, Equatable {
     case toggleMute
     case replayLast
     case stopLive
+    case startLive
 }
 
 /// Executes `LiveActivityIntent` actions directly inside the running Khuu main app process

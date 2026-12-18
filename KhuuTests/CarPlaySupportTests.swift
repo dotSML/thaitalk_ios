@@ -1,5 +1,6 @@
 import KhuuCore
 import AVFAudio
+import CarPlay
 import Foundation
 import MediaPlayer
 import UIKit
@@ -366,13 +367,15 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertTrue(bus.dispatch(.toggleMute))
         XCTAssertTrue(bus.dispatch(.replayLast))
         XCTAssertTrue(bus.dispatch(.stopLive))
-        XCTAssertEqual(received, [.toggleMute, .replayLast, .stopLive])
+        XCTAssertTrue(bus.dispatch(.startLive))
+        XCTAssertEqual(received, [.toggleMute, .replayLast, .stopLive, .startLive])
 
         // Idle/cold in-process session declines the action so intents can clear orphaned activities.
         bus.onAction = { _ in false }
         XCTAssertFalse(bus.dispatch(.toggleMute))
         XCTAssertFalse(bus.dispatch(.replayLast))
         XCTAssertFalse(bus.dispatch(.stopLive))
+        XCTAssertFalse(bus.dispatch(.startLive))
 
         bus.onAction = nil
         XCTAssertFalse(bus.dispatch(.stopLive))
@@ -430,5 +433,221 @@ final class CarPlaySupportTests: XCTestCase {
         }
 
         XCTAssertLessThanOrEqual(controller.artworkRenderLaunchCount, 3)
+    }
+
+    private func makeKhuuCarPlaySnapshot(
+        isMuted: Bool = false,
+        originalText: String = "Where is the station?",
+        translatedText: String = "สถานีอยู่ที่ไหน",
+        phoneticText: String = "sà-thǎa-nii yùu thîi nǎi",
+        isStreamingPartial: Bool = false
+    ) -> CarPlaySurfaceSnapshot {
+        CarPlaySurfaceSnapshot(
+            status: isMuted ? .muted : .listening,
+            isMuted: isMuted,
+            isPlayingAudio: false,
+            sourceLang: .en,
+            targetLang: .th,
+            partnerLang: .en,
+            speakerName: "Sten",
+            originalText: originalText,
+            translatedText: translatedText,
+            phoneticText: phoneticText,
+            tone: .couple,
+            isGathering: false,
+            isCarAudio: true,
+            carPortName: "CarPlay",
+            isVoiceOutputEnabled: false,
+            isStreamingPartial: isStreamingPartial,
+            turnSequence: 1
+        )
+    }
+
+    func testKhuuCarPlayContentBuilderMapsLiveMutedAndIdleStates() {
+        let active = KhuuCarPlayContentBuilder.liveContent(
+            snapshot: makeKhuuCarPlaySnapshot(),
+            isSessionActive: true
+        )
+        XCTAssertEqual(active.title, "Khuu Live")
+        XCTAssertEqual(active.items.count, 3)
+        XCTAssertEqual(active.items[0].title, "สถานีอยู่ที่ไหน")
+        XCTAssertEqual(active.items[0].detail, "Sten: Where is the station?")
+        XCTAssertEqual(active.items[1].title, "Pronunciation")
+        XCTAssertEqual(active.items[1].detail, "sà-thǎa-nii yùu thîi nǎi")
+        XCTAssertTrue(active.items[2].detail.contains("Listening"))
+        XCTAssertTrue(active.items[2].detail.contains("EN → ไทย"))
+        XCTAssertTrue(active.items[2].detail.contains("Couple"))
+        XCTAssertEqual(active.buttons.map(\.action), [.toggleMute, .replay, .stop])
+        XCTAssertEqual(active.buttons.map(\.title), ["Mute", "Replay", "Stop"])
+        XCTAssertEqual(active.buttons.map(\.style), [.normal, .normal, .cancel])
+
+        let muted = KhuuCarPlayContentBuilder.liveContent(
+            snapshot: makeKhuuCarPlaySnapshot(isMuted: true),
+            isSessionActive: true
+        )
+        XCTAssertEqual(muted.buttons.first?.action, .toggleMute)
+        XCTAssertEqual(muted.buttons.first?.title, "Unmute")
+        XCTAssertTrue(muted.items.last?.detail.contains("Muted") == true)
+
+        let empty = KhuuCarPlayContentBuilder.liveContent(
+            snapshot: makeKhuuCarPlaySnapshot(originalText: "", translatedText: "", phoneticText: ""),
+            isSessionActive: true
+        )
+        XCTAssertEqual(empty.items.count, 2)
+        XCTAssertEqual(empty.buttons.map(\.action), [.toggleMute, .stop])
+
+        let idle = KhuuCarPlayContentBuilder.liveContent(snapshot: nil, isSessionActive: false)
+        XCTAssertEqual(idle.items.first?.title, "Khuu Live")
+        XCTAssertEqual(idle.items.first?.detail, "Ready · Start a live session")
+        XCTAssertEqual(idle.buttons.map(\.action), [.start])
+        XCTAssertEqual(idle.buttons.first?.title, "Start Live")
+        XCTAssertEqual(idle.buttons.first?.style, .confirm)
+    }
+
+    func testKhuuCarPlayHistorySummariesAreNewestFirstBoundedAndSanitized() {
+        let older = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            phonetic: "sà-wàt-dii",
+            tone: .couple
+        )
+        let empty = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "   ",
+            translatedText: "",
+            tone: .couple
+        )
+        let newer = ConversationTurn(
+            speaker: .th,
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: "ขอบคุณ",
+            translatedText: "Thank you",
+            tone: .polite
+        )
+
+        let summaries = KhuuCarPlayContentBuilder.historySummaries(
+            from: [older, empty, newer],
+            limit: 10
+        )
+        XCTAssertEqual(summaries.map(\.id), [newer.id, older.id])
+        XCTAssertEqual(summaries[0].listTitle, "Thank you")
+        XCTAssertEqual(summaries[0].listDetail, "ขอบคุณ")
+        XCTAssertEqual(summaries[0].directionBadge, "ไทย → EN")
+        XCTAssertEqual(summaries[0].toneLabel, "Polite")
+        XCTAssertEqual(summaries[1].listTitle, "สวัสดี")
+        XCTAssertEqual(summaries[1].listDetail, "Hello · sà-wàt-dii")
+        XCTAssertEqual(summaries[1].directionBadge, "EN → ไทย")
+
+        let limited = KhuuCarPlayContentBuilder.historySummaries(from: [older, newer], limit: 1)
+        XCTAssertEqual(limited.map(\.id), [newer.id])
+    }
+
+    @MainActor
+    func testKhuuCarPlayAppBridgeNotifiesObserversOnlyWhenStateChanges() {
+        let bridge = KhuuCarPlayAppBridge()
+        var announced: [KhuuCarPlayAppState] = []
+        let token = bridge.addObserver { announced.append($0) }
+
+        let turn = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi",
+            translatedText: "หวัดดี",
+            tone: .casual
+        )
+        bridge.update(snapshot: nil, recentTurns: [turn], isSessionActive: false)
+        XCTAssertEqual(announced.count, 1)
+        XCTAssertEqual(bridge.state.recentTurns.map(\.id), [turn.id])
+
+        bridge.update(snapshot: nil, recentTurns: [turn], isSessionActive: false)
+        XCTAssertEqual(announced.count, 1)
+
+        bridge.update(snapshot: nil, recentTurns: [], isSessionActive: false)
+        XCTAssertEqual(announced.count, 2)
+
+        bridge.removeObserver(token)
+        bridge.update(snapshot: makeKhuuCarPlaySnapshot(), recentTurns: [], isSessionActive: true)
+        XCTAssertEqual(announced.count, 2)
+        XCTAssertTrue(bridge.state.isSessionActive)
+    }
+
+    @MainActor
+    func testKhuuCarPlayAppBridgeThrottlesStreamingPartialsWithTrailingFlush() async {
+        let bridge = KhuuCarPlayAppBridge()
+        var delivered: [KhuuCarPlayAppState] = []
+        bridge.addObserver { delivered.append($0) }
+
+        let first = makeKhuuCarPlaySnapshot(translatedText: "หนึ่ง", isStreamingPartial: true)
+        bridge.update(snapshot: first, recentTurns: [], isSessionActive: true)
+        XCTAssertEqual(delivered.count, 1)
+
+        let second = makeKhuuCarPlaySnapshot(translatedText: "หนึ่งสอง", isStreamingPartial: true)
+        bridge.update(snapshot: second, recentTurns: [], isSessionActive: true)
+        XCTAssertEqual(delivered.count, 1)
+
+        try? await Task.sleep(for: .milliseconds(900))
+        XCTAssertEqual(delivered.count, 2)
+        XCTAssertEqual(delivered.last?.snapshot?.translatedText, "หนึ่งสอง")
+    }
+
+    @MainActor
+    func testKhuuCarPlayTemplateBuilderBuildsTemplatesAndDispatchesSelection() {
+        let liveTemplate = KhuuCarPlayTemplateBuilder.makeLiveTemplate(
+            content: KhuuCarPlayContentBuilder.liveContent(
+                snapshot: makeKhuuCarPlaySnapshot(),
+                isSessionActive: true
+            )
+        )
+        XCTAssertEqual(liveTemplate.title, "Khuu Live")
+        XCTAssertEqual(liveTemplate.items.count, 3)
+        XCTAssertEqual(liveTemplate.items.first?.title, "สถานีอยู่ที่ไหน")
+        XCTAssertEqual(liveTemplate.actions.map(\.title), ["Mute", "Replay", "Stop"])
+        XCTAssertEqual(liveTemplate.actions.first?.textStyle.rawValue, CPTextButtonStyle.normal.rawValue)
+        XCTAssertEqual(liveTemplate.actions.last?.textStyle.rawValue, CPTextButtonStyle.cancel.rawValue)
+
+        KhuuCarPlayTemplateBuilder.apply(
+            KhuuCarPlayContentBuilder.liveContent(snapshot: nil, isSessionActive: false),
+            to: liveTemplate
+        )
+        XCTAssertEqual(liveTemplate.actions.map(\.title), ["Start Live"])
+        XCTAssertEqual(liveTemplate.actions.first?.textStyle.rawValue, CPTextButtonStyle.confirm.rawValue)
+
+        let summary = KhuuCarPlayTurnSummary(
+            id: "turn-1",
+            translatedText: "Thank you",
+            originalText: "ขอบคุณ",
+            phoneticText: "khàawp-khun",
+            directionBadge: "ไทย → EN",
+            toneLabel: "Polite"
+        )
+        var selected: KhuuCarPlayTurnSummary?
+        let section = KhuuCarPlayTemplateBuilder.makeHistorySection(summaries: [summary]) { picked in
+            selected = picked
+        }
+        XCTAssertEqual(section.items.count, 1)
+        let listItem = section.items.first as? CPListItem
+        XCTAssertEqual(listItem?.text, "Thank you")
+        XCTAssertEqual(listItem?.detailText, "ขอบคุณ · khàawp-khun")
+        if let listItem, let handler = listItem.handler {
+            handler(listItem, {})
+        }
+        XCTAssertEqual(selected?.id, "turn-1")
+
+        let historyTemplate = KhuuCarPlayTemplateBuilder.makeHistoryTemplate(summaries: [summary]) { _ in }
+        XCTAssertEqual(historyTemplate.title, "Recent")
+        XCTAssertEqual(historyTemplate.sections.count, 1)
+        XCTAssertEqual(historyTemplate.emptyViewTitleVariants, ["No translations yet"])
+
+        let detailTemplate = KhuuCarPlayTemplateBuilder.makeHistoryDetailTemplate(for: summary)
+        XCTAssertEqual(detailTemplate.title, "Translation")
+        XCTAssertEqual(detailTemplate.items.first?.title, "Thank you")
+        XCTAssertEqual(detailTemplate.items.count, 3)
     }
 }

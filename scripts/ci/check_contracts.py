@@ -45,6 +45,10 @@ REQUIRED_BONJOUR_SERVICES = (
     "_khuu-walkie._udp",
 )
 
+ALLOWED_CARPLAY_ENTITLEMENT_KEYS = (
+    "com.apple.developer.carplay-voice-based-conversation",
+)
+
 REQUIRED_FONT_FILES = (
     "NotoSansThai-Regular.ttf",
     "NotoSansThai-Medium.ttf",
@@ -348,7 +352,7 @@ def validate_repo(repo_root: Path) -> list[str]:
             if key not in models_src:
                 errors.append(f"KhuuModels.swift missing Walkie {section} key: {key}")
 
-    # 7. Verify iOS packaging invariants for Free Apple ID / SideStore
+    # 7. Verify iOS packaging invariants for Free Apple ID / SideStore and CarPlay scene wiring
     fonts_dir = repo_root / "Khuu" / "Resources" / "Fonts"
 
     entitlements_path = repo_root / "Khuu" / "App" / "Khuu.entitlements"
@@ -356,8 +360,18 @@ def validate_repo(repo_root: Path) -> list[str]:
         errors.append(f"Missing entitlements file: {entitlements_path}")
     else:
         ent = plistlib.loads(entitlements_path.read_bytes())
-        if not isinstance(ent, dict) or len(ent) != 0:
-            errors.append("Khuu.entitlements must be an empty <dict/> for Free Apple ID / SideStore")
+        if not isinstance(ent, dict):
+            errors.append("Khuu.entitlements must be a plist <dict/>")
+        else:
+            unexpected = sorted(set(ent.keys()) - set(ALLOWED_CARPLAY_ENTITLEMENT_KEYS))
+            if unexpected:
+                errors.append(
+                    "Khuu.entitlements may only contain the CarPlay voice-based conversational entitlement; "
+                    f"remove: {', '.join(unexpected)}"
+                )
+            for key in ALLOWED_CARPLAY_ENTITLEMENT_KEYS:
+                if key in ent and ent[key] is not True:
+                    errors.append(f"Khuu.entitlements {key} must be boolean true")
 
     info_plist_path = repo_root / "Khuu" / "App" / "Info.plist"
     if not info_plist_path.is_file():
@@ -394,6 +408,33 @@ def validate_repo(repo_root: Path) -> list[str]:
             errors.append("Info.plist must set NSSupportsLiveActivities=true for CarPlay Live Activities")
         if info.get("NSSupportsLiveActivitiesFrequentUpdates") is not True:
             errors.append("Info.plist must set NSSupportsLiveActivitiesFrequentUpdates=true for real-time updates")
+
+        scene_manifest = info.get("UIApplicationSceneManifest")
+        if not isinstance(scene_manifest, dict):
+            errors.append("Info.plist must declare UIApplicationSceneManifest with a CarPlay scene")
+        else:
+            if scene_manifest.get("UIApplicationSupportsMultipleScenes") is not True:
+                errors.append("Info.plist UIApplicationSceneManifest must set UIApplicationSupportsMultipleScenes=true for CarPlay")
+            scene_configs = scene_manifest.get("UISceneConfigurations")
+            carplay_scenes = (
+                scene_configs.get("CPTemplateApplicationSceneSessionRoleApplication")
+                if isinstance(scene_configs, dict)
+                else None
+            )
+            if not isinstance(carplay_scenes, list) or not carplay_scenes:
+                errors.append(
+                    "Info.plist UIApplicationSceneManifest must declare "
+                    "CPTemplateApplicationSceneSessionRoleApplication for the CarPlay app"
+                )
+            elif not any(
+                isinstance(entry, dict)
+                and isinstance(entry.get("UISceneDelegateClassName"), str)
+                and entry["UISceneDelegateClassName"].endswith("KhuuCarPlaySceneDelegate")
+                for entry in carplay_scenes
+            ):
+                errors.append(
+                    "Info.plist CarPlay scene must reference KhuuCarPlaySceneDelegate as UISceneDelegateClassName"
+                )
 
     widget_ent_path = repo_root / "KhuuWidgets" / "KhuuWidgets.entitlements"
     if not widget_ent_path.is_file():

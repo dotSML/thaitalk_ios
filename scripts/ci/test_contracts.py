@@ -51,6 +51,32 @@ class CheckContractsTests(unittest.TestCase):
             errors = validate_repo(copy_root)
             self.assertTrue(any("Khuu.entitlements" in err for err in errors))
 
+    def test_allows_carplay_voice_entitlement_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            ent_file = copy_root / "Khuu" / "App" / "Khuu.entitlements"
+            ent_file.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                '<key>com.apple.developer.carplay-voice-based-conversation</key><true/>'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            errors = validate_repo(copy_root)
+            self.assertEqual(errors, [])
+
+    def test_detects_missing_carplay_scene_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            plist_path = copy_root / "Khuu" / "App" / "Info.plist"
+            info = plistlib.loads(plist_path.read_bytes())
+            info["UIApplicationSceneManifest"] = {"UIApplicationSupportsMultipleScenes": False}
+            plist_path.write_bytes(plistlib.dumps(info))
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("CPTemplateApplicationSceneSessionRoleApplication" in err for err in errors)
+            )
+
     def test_detects_non_empty_widget_entitlements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = _copy_minimal_repo(tmp)

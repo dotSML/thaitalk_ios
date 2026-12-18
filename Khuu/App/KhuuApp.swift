@@ -4,6 +4,7 @@ import Translation
 
 @main
 public struct KhuuApp: App {
+    @UIApplicationDelegateAdaptor(KhuuAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var container: AppContainer?
 

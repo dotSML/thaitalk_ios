@@ -145,6 +145,7 @@ public final class ConversationViewModel {
         wireCallbacks(wireAudioRouteCallbacks: wireAudioRouteCallbacks)
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         syncAudioConfig()
+        KhuuCarPlayAppBridge.shared.update(snapshot: nil, recentTurns: turns, isSessionActive: false)
     }
 
     public var partnerLangCode: LanguageCode {
@@ -367,6 +368,8 @@ public final class ConversationViewModel {
         persistence.saveTurns([])
         if isAutoLiveActive {
             syncCarPlaySurfaces(immediate: true)
+        } else {
+            syncCarPlayAppBridge(snapshot: nil)
         }
     }
 
@@ -875,6 +878,7 @@ public final class ConversationViewModel {
         wasGateOpenLastFrame = false
         resetTransientDiagnostics()
         setIdleTimerDisabled(false)
+        syncCarPlayAppBridge(snapshot: nil)
     }
 
     public func switchToPushToTalk() {
@@ -2182,6 +2186,8 @@ public final class ConversationViewModel {
             self.persistence.saveTurns(self.turns)
             if self.isAutoLiveActive {
                 self.syncCarPlaySurfaces(immediate: true)
+            } else {
+                self.syncCarPlayAppBridge(snapshot: nil)
             }
         }
     }
@@ -2209,6 +2215,7 @@ public final class ConversationViewModel {
             turns.removeFirst(turns.count - 50)
         }
         persistence.saveTurns(turns)
+        syncCarPlayAppBridge()
         return true
     }
 
@@ -2468,6 +2475,7 @@ public final class ConversationViewModel {
         let snapshot = currentCarPlaySnapshot()
         nowPlaying?.activate(snapshot: snapshot)
         liveActivity?.start(snapshot: snapshot)
+        syncCarPlayAppBridge(snapshot: snapshot)
     }
 
     private func syncCarPlaySurfaces(immediate: Bool) {
@@ -2475,6 +2483,17 @@ public final class ConversationViewModel {
         let snapshot = currentCarPlaySnapshot()
         nowPlaying?.activate(snapshot: snapshot)
         liveActivity?.update(snapshot: snapshot, immediate: immediate)
+        syncCarPlayAppBridge(snapshot: snapshot)
+    }
+
+    private func syncCarPlayAppBridge(snapshot: CarPlaySurfaceSnapshot? = nil) {
+        let active = isAutoLiveActive
+        let resolvedSnapshot = snapshot ?? (active ? currentCarPlaySnapshot() : nil)
+        KhuuCarPlayAppBridge.shared.update(
+            snapshot: resolvedSnapshot,
+            recentTurns: turns,
+            isSessionActive: active
+        )
     }
 
     private func playReplayData(
