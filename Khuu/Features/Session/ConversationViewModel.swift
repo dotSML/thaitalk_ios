@@ -86,6 +86,8 @@ public final class ConversationViewModel {
     private var streamWatchdogTask: Task<Void, Never>?
     private var volatileDebounceTask: Task<Void, Never>?
     private var playbackProgressTask: Task<Void, Never>?
+    private var carPlaySyncTask: Task<Void, Never>?
+    private var lastCarPlaySurfaceSyncMs: Double = 0
     internal static let streamStallThresholdMs: Double = 6_000
     private var streamWatchdog = LiveStreamWatchdog()
     private var turnSignatures = TurnSignatureRegistry()
@@ -348,6 +350,7 @@ public final class ConversationViewModel {
     }
 
     public func applyAudioProfile(_ profile: KhuuAudioProfile) {
+        runtimeEchoLeak = false
         audioRoute.apply(profile: profile)
         persistence.saveAudioProfileRaw(profile.rawValue)
         syncAudioConfig()
@@ -423,6 +426,10 @@ public final class ConversationViewModel {
     // MARK: - Unified System Audio Lifecycle Handlers (invoked by AppContainer or AudioRouteController)
 
     public func handleAudioRouteDidChange() {
+        // A route change (e.g. speakerphone -> AirPods/headphones) invalidates a prior
+        // echo-leak latch; give acoustic AEC/full-duplex another chance instead of staying
+        // half-duplex for the rest of a long session.
+        runtimeEchoLeak = false
         if audioRoute.activeProfile == .sharedAirPods,
            let notice = audioRoute.fallbackNotice {
             if notice != lastSharedAirPodsNoticeShown {
@@ -512,6 +519,7 @@ public final class ConversationViewModel {
     }
 
     public func handleMediaServicesReset() {
+        runtimeEchoLeak = false
         if isAutoLiveActive {
             audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
             syncAudioConfig()
@@ -876,6 +884,8 @@ public final class ConversationViewModel {
         streamWatchdogTask = nil
         volatileDebounceTask?.cancel()
         volatileDebounceTask = nil
+        carPlaySyncTask?.cancel()
+        carPlaySyncTask = nil
         playbackProgressTask?.cancel()
         playbackProgressTask = nil
         pendingDeactivateSafetyTask?.cancel()
@@ -1583,6 +1593,12 @@ public final class ConversationViewModel {
             }
         )
         audioEngineLease = audioEngine.acquireOwnership(.conversation, callbacks: callbacks)
+        audioEngine.setStateChangeListener { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.liveMode != nil || self.audioEngine.isVoiceProcessingActive else { return }
+                self.syncAudioConfig()
+            }
+        }
     }
 
     /// Releases the shared engine callback slots so another screen can take ownership safely.
@@ -1620,6 +1636,17 @@ public final class ConversationViewModel {
                 self.turnSignatures.reset()
                 self.lastTurnCommitMonotonicMs = nil
                 self.wasGateOpenLastFrame = false
+                // A new server bridge restarts turn ids at 1 and sends a fresh `ready`:
+                // re-arm pre-ready buffering, drop stale playback-progress tracking and
+                // old captured TTS audio keyed by reused turn ids, and clear the old
+                // session's echo-leak latch.
+                self.handshakeBuffer.reset(mode: "auto")
+                self.playbackProgressTask?.cancel()
+                self.playbackProgressTask = nil
+                self.playbackProgressTracker.reset()
+                self.activePlaybackTargetLang = nil
+                self.audioEngine.clearCapturedTurnAudio()
+                self.runtimeEchoLeak = false
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
                     self.lastConnectionWarningHapticAtMs = nowMs
@@ -2614,18 +2641,44 @@ public final class ConversationViewModel {
     }
 
     private func activateCarPlaySurfaces() {
+        carPlaySyncTask?.cancel()
+        carPlaySyncTask = nil
+        lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentCarPlaySnapshot()
         nowPlaying?.activate(snapshot: snapshot)
         liveActivity?.start(snapshot: snapshot)
         syncCarPlayAppBridge(snapshot: snapshot)
     }
 
-    private func syncCarPlaySurfaces(immediate: Bool) {
-        guard isAutoLiveActive else { return }
+    private func performCarPlaySurfaceSync(immediate: Bool) {
         let snapshot = currentCarPlaySnapshot()
         nowPlaying?.activate(snapshot: snapshot)
         liveActivity?.update(snapshot: snapshot, immediate: immediate)
         syncCarPlayAppBridge(snapshot: snapshot)
+    }
+
+    private func syncCarPlaySurfaces(immediate: Bool) {
+        guard isAutoLiveActive else { return }
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000
+        if !immediate && nowMs - lastCarPlaySurfaceSyncMs < 250 {
+            // Coalesce rapid streaming partial transcript updates so CarPlay/NowPlaying/
+            // LiveActivity snapshot construction cannot backlog the MainActor in long sessions.
+            if carPlaySyncTask == nil {
+                let delayMs = max(20, Int(250 - (nowMs - lastCarPlaySurfaceSyncMs)))
+                carPlaySyncTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self, self.isAutoLiveActive else { return }
+                    self.carPlaySyncTask = nil
+                    self.lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
+                    self.performCarPlaySurfaceSync(immediate: false)
+                }
+            }
+            return
+        }
+        carPlaySyncTask?.cancel()
+        carPlaySyncTask = nil
+        lastCarPlaySurfaceSyncMs = nowMs
+        performCarPlaySurfaceSync(immediate: immediate)
     }
 
     private func syncCarPlayAppBridge(snapshot: CarPlaySurfaceSnapshot? = nil) {

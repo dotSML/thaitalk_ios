@@ -109,15 +109,16 @@ public final class LiveTurnBuffer: Sendable {
 
     public init() {}
 
+    /// Removes the turn from the dictionary and returns the owned value so callers can
+    /// mutate its Strings in place before reinserting. Leaving a copy in the dictionary
+    /// during mutation forces Swift String COW to copy the entire growing text per token.
     private static func getOrCreate(in state: inout State, turnId: Int, nowMs: Double) -> LiveTurnSnapshot {
-        if var existing = state.turns[turnId] {
+        if var existing = state.turns.removeValue(forKey: turnId) {
             existing.updatedAtMs = nowMs
-            state.turns[turnId] = existing
             return existing
         }
         let created = LiveTurnSnapshot(turnId: turnId, updatedAtMs: nowMs)
         state.order.append(turnId)
-        state.turns[turnId] = created
         while state.order.count > Self.maxBufferedTurns {
             let oldest = state.order.removeFirst()
             state.turns.removeValue(forKey: oldest)
@@ -224,7 +225,7 @@ public final class LiveTurnBuffer: Sendable {
     @discardableResult
     public func commitVolatileOutput(turnId: Int = 0, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> LiveTurnSnapshot? {
         lock.withLock { state in
-            guard var entry = state.turns[turnId] else { return nil }
+            guard var entry = state.turns.removeValue(forKey: turnId) else { return nil }
             entry.committedText += entry.volatileTailText
             entry.volatileTailText = ""
             entry.updatedAtMs = nowMs
@@ -236,7 +237,7 @@ public final class LiveTurnBuffer: Sendable {
     @discardableResult
     public func setTurnIdentity(turnId: Int, turnSeq: Int?, segmentId: String?) -> LiveTurnSnapshot? {
         lock.withLock { state in
-            guard var entry = state.turns[turnId] else { return nil }
+            guard var entry = state.turns.removeValue(forKey: turnId) else { return nil }
             if let turnSeq { entry.turnSeq = turnSeq }
             if let segmentId { entry.segmentId = segmentId }
             state.turns[turnId] = entry
@@ -246,12 +247,12 @@ public final class LiveTurnBuffer: Sendable {
 
     public func touchTurn(_ turnId: Int = 0, nowMs: Double = Date().timeIntervalSince1970 * 1000) {
         lock.withLock { state in
-            if var entry = state.turns[turnId] {
+            if var entry = state.turns.removeValue(forKey: turnId) {
                 entry.updatedAtMs = nowMs
                 state.turns[turnId] = entry
             } else if turnId == 0 {
                 for key in state.order {
-                    if var entry = state.turns[key] {
+                    if var entry = state.turns.removeValue(forKey: key) {
                         entry.updatedAtMs = nowMs
                         state.turns[key] = entry
                     }

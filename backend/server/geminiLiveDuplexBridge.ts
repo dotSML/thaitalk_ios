@@ -285,6 +285,9 @@ export async function connectGeminiLiveDuplexBridge(
       sourceLang: langs.sourceLang,
       targetLang: langs.targetLang,
     });
+    // Completed/cancelled turns are terminal for all later events; drop them so the map
+    // does not retain one entry per conversation turn for the lifetime of a long session.
+    turns.delete(turn.id);
   };
 
   const scheduleCompletion = (turn: DuplexTurn, delayMs: number) => {

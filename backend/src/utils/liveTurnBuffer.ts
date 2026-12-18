@@ -494,10 +494,23 @@ export class LiveTurnBuffer {
 }
 
 const MAX_TURN_AUDIO_CHUNKS = 3600;
+// ~50s of 24 kHz mono PCM16, bounding replay-cache memory per live turn.
+const MAX_TURN_AUDIO_DECODED_BYTES = 2_400_000;
+const turnAudioBytesByMap = new WeakMap<Map<number, string[]>, Map<number, number>>();
+
+function estimateDecodedBase64Bytes(base64: string): number {
+  const len = base64.length;
+  if (len === 0) return 0;
+  let padding = 0;
+  if (base64.endsWith('==')) padding = 2;
+  else if (base64.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor(len / 4) * 3 - padding);
+}
 
 /**
  * Appends a spoken-audio chunk under its own turn id so overlapping full-duplex turns
- * never mix (or wipe) each other's replay audio.
+ * never mix (or wipe) each other's replay audio. Bounded by both chunk count and decoded
+ * byte size, keeping the newest tail of very long turns.
  */
 export function pushTurnAudioChunk(
   chunksByTurn: Map<number, string[]>,
@@ -505,19 +518,37 @@ export function pushTurnAudioChunk(
   chunk: string
 ): void {
   const id = Number.isFinite(turnId) ? turnId : 0;
+  let bytesByTurn = turnAudioBytesByMap.get(chunksByTurn);
+  if (!bytesByTurn) {
+    bytesByTurn = new Map<number, number>();
+    turnAudioBytesByMap.set(chunksByTurn, bytesByTurn);
+  }
   let chunks = chunksByTurn.get(id);
   if (!chunks) {
     chunks = [];
     chunksByTurn.set(id, chunks);
+    bytesByTurn.set(id, 0);
     while (chunksByTurn.size > MAX_BUFFERED_TURNS) {
       const oldestKey = chunksByTurn.keys().next().value;
       if (oldestKey === undefined) break;
       chunksByTurn.delete(oldestKey);
+      bytesByTurn.delete(oldestKey);
     }
   }
-  if (chunks.length < MAX_TURN_AUDIO_CHUNKS) {
-    chunks.push(chunk);
+  const chunkBytes = estimateDecodedBase64Bytes(chunk);
+  if (chunkBytes > MAX_TURN_AUDIO_DECODED_BYTES) return;
+  chunks.push(chunk);
+  let totalBytes = (bytesByTurn.get(id) ?? 0) + chunkBytes;
+  bytesByTurn.set(id, totalBytes);
+  while (
+    (chunks.length > MAX_TURN_AUDIO_CHUNKS ||
+      totalBytes > MAX_TURN_AUDIO_DECODED_BYTES) &&
+    chunks.length > 1
+  ) {
+    const removed = chunks.shift()!;
+    totalBytes = Math.max(0, totalBytes - estimateDecodedBase64Bytes(removed));
   }
+  bytesByTurn.set(id, totalBytes);
 }
 
 /**
@@ -528,10 +559,12 @@ export function takeTurnAudioChunks(
   chunksByTurn: Map<number, string[]>,
   turnId?: number
 ): string[] {
+  const bytesByTurn = turnAudioBytesByMap.get(chunksByTurn);
   if (typeof turnId === 'number') {
     const id = Number.isFinite(turnId) ? turnId : 0;
     const chunks = chunksByTurn.get(id) ?? [];
     chunksByTurn.delete(id);
+    bytesByTurn?.delete(id);
     return chunks;
   }
   const all: string[] = [];
@@ -539,5 +572,6 @@ export function takeTurnAudioChunks(
     all.push(...chunks);
   }
   chunksByTurn.clear();
+  bytesByTurn?.clear();
   return all.slice(0, MAX_TURN_AUDIO_CHUNKS);
 }

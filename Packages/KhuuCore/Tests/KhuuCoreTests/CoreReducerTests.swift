@@ -95,6 +95,29 @@ struct CoreReducerTests {
         #expect(buffer.acceptCapturedFrames(["next"]) == ["next"])
     }
 
+    @Test("ManualHandshakeBuffer retains the newest pre-ready frames when capped")
+    func manualHandshakeBufferKeepsNewest() {
+        let buffer = ManualHandshakeBuffer()
+        buffer.reset(mode: "auto")
+        // Cap is 75 auto frames; feed 80 distinct one-byte-pair frames (0..79).
+        let frames: [String] = (0..<80).map { idx in
+            Data([UInt8(idx), 0]).base64EncodedString()
+        }
+        _ = buffer.acceptCapturedFrames(frames)
+        var sent: [String] = []
+        buffer.markReadyAndDrain(deliverControl: {}, sendAudio: { sent = $0 })
+        var decoded = Data()
+        for part in sent {
+            decoded.append(Data(base64Encoded: part) ?? Data())
+        }
+        #expect(decoded.count == 75 * 2)
+        // First retained frame should be index 5, last should be index 79.
+        #expect(decoded.first == 5)
+        #expect(decoded.last == 0)
+        #expect(Array(decoded.suffix(2)) == [79, 0])
+        #expect(buffer.isReady())
+    }
+
     @Test("LiveAudioMeterState freezes noise floor while still updating clipping ratio")
     func liveAudioMeterState() {
         var meter = LiveAudioMeterState(noiseFloor: 0.01)
@@ -104,6 +127,20 @@ struct CoreReducerTests {
 
         _ = meter.update(frameRms: 0.005, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
         #expect(meter.noiseFloor < 0.01)
+
+        // Continuous speech must never drag the noise floor upward toward speech RMS.
+        var speechMeter = LiveAudioMeterState(noiseFloor: 0.005)
+        let floorBeforeSpeech = speechMeter.noiseFloor
+        for _ in 0..<500 {
+            _ = speechMeter.update(
+                frameRms: 0.03,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false,
+                isSpeech: true
+            )
+        }
+        #expect(speechMeter.noiseFloor == floorBeforeSpeech)
 
         var throttle = LiveAudioMeterThrottle(minIntervalMs: 50)
         let firstEmit = throttle.shouldEmit(nowMs: 100, gateOpen: false, shielded: true, shieldReason: .activePlayback, isAmbientNoisy: false)

@@ -189,7 +189,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
             state.enabled = enabled
             if !enabled {
-                state.generation &+= 1
+                // Keep the observer generation intact so re-enabling receives results again.
                 let wasNoisy = state.latest.isAmbientNoisy
                 state.tracker.reset()
                 state.latest = .neutral
@@ -249,6 +249,20 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
                 self.observerProxy = nil
             }
         }
+    }
+
+    /// Clears adaptive classification state without tearing down the configured stream
+    /// analyzer, so callers that temporarily stop feeding buffers (e.g. mic mute) can
+    /// resume neural VAD immediately on unmute.
+    public func resetTracking() {
+        let notifyClear: (@Sendable (Bool) -> Void)? = lock.withLockUnchecked { state in
+            let wasNoisy = state.latest.isAmbientNoisy
+            state.tracker.reset()
+            state.latest = .neutral
+            state.lastResultAtMs = nil
+            return wasNoisy ? state.onAmbientNoisyChanged : nil
+        }
+        notifyClear?(false)
     }
 
     public func reset() {

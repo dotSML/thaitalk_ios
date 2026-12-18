@@ -6,6 +6,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var mode: String?
         var isReady: Bool = false
         var bufferedFrames: [String] = []
+        var bufferedBytes: Int = 0
     }
 
     private let lock = KhuuStateLock(initialState: State())
@@ -14,6 +15,25 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
 
     private static func maxBufferedFrames(for mode: String?) -> Int {
         mode == "auto" ? 75 : 250
+    }
+
+    private static func maxBufferedBytes(for mode: String?) -> Int {
+        mode == "auto" ? 180_000 : 640_000
+    }
+
+    /// Estimates decoded PCM byte length without allocating a full Data buffer.
+    private static func estimatedDecodedBytes(_ base64: String) -> Int {
+        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let padding: Int
+        if trimmed.hasSuffix("==") {
+            padding = 2
+        } else if trimmed.hasSuffix("=") {
+            padding = 1
+        } else {
+            padding = 0
+        }
+        return max(0, (trimmed.utf8.count / 4) * 3 - padding)
     }
 
     private static func coalesceFrames(_ frames: [String], maxBytes: Int = 6_400) -> [String] {
@@ -42,6 +62,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
             state.mode = mode
             state.isReady = false
             state.bufferedFrames.removeAll(keepingCapacity: false)
+            state.bufferedBytes = 0
         }
     }
 
@@ -55,9 +76,19 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
             guard (state.mode == "manual" || state.mode == "auto"), !state.isReady else {
                 return frames
             }
-            let cap = Self.maxBufferedFrames(for: state.mode)
-            for frame in frames where state.bufferedFrames.count < cap {
+            let frameCap = Self.maxBufferedFrames(for: state.mode)
+            let byteCap = Self.maxBufferedBytes(for: state.mode)
+            for frame in frames where !frame.isEmpty {
+                let frameBytes = Self.estimatedDecodedBytes(frame)
                 state.bufferedFrames.append(frame)
+                state.bufferedBytes += frameBytes
+                // Keep the newest pre-ready audio (evict oldest) so a slow ready/reconnect
+                // never clips the current utterance while replaying stale opening audio.
+                while state.bufferedFrames.count > frameCap
+                    || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
+                    let removed = state.bufferedFrames.removeFirst()
+                    state.bufferedBytes = max(0, state.bufferedBytes - Self.estimatedDecodedBytes(removed))
+                }
             }
             return []
         }
@@ -74,6 +105,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
             deliverControl()
             let chunks = Self.coalesceFrames(state.bufferedFrames)
             state.bufferedFrames.removeAll(keepingCapacity: false)
+            state.bufferedBytes = 0
             sendAudio(chunks)
             state.isReady = true
         }

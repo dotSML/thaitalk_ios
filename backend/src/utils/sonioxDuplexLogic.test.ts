@@ -345,6 +345,29 @@ test('SpokenAudioTurnSequencer plays parallel translations one after another', (
   assert.equal(seq.speakingTurnId, 4);
 });
 
+test('SpokenAudioTurnSequencer bounds queued turns and suppresses stale queued audio', () => {
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer({
+    emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+    emitComplete: (turnId, empty) => events.push(`c${turnId}${empty ? ':empty' : ''}`),
+  });
+  seq.pushAudio(1, 'one');
+  for (let id = 2; id <= 8; id++) {
+    seq.pushAudio(id, `chunk-${id}`);
+  }
+  seq.complete(1, false);
+  // Oldest queued turns were evicted; turn 3 becomes current immediately.
+  assert.deepEqual(events, ['a1:one', 'c1', 'a3:chunk-3']);
+  // Suppressed turn 2 still settles its caption when its upstream completes.
+  seq.complete(2, false);
+  assert.equal(events.includes('c2:empty'), false);
+  assert.ok(events.includes('c2'));
+  assert.equal(events.some((e) => e.startsWith('a2:')), false);
+  // Any late audio for a suppressed turn is ignored.
+  seq.pushAudio(2, 'late');
+  assert.equal(events.some((e) => e === 'a2:late'), false);
+});
+
 test('SpokenAudioTurnSequencer hands the speaker to a queued turn that is still generating', () => {
   const events: string[] = [];
   const seq = new SpokenAudioTurnSequencer({

@@ -663,6 +663,7 @@ export class SonioxSttSession implements LiveSttSession {
       conn.detachEarlyListeners();
       for (const earlyMsg of conn.earlyMessages) {
         if (this.closed || this.isAborted()) break;
+        this.captureReconnectMetadata(earlyMsg);
         this.handlers.onMessage(earlyMsg);
       }
     }
@@ -912,6 +913,15 @@ export class SonioxSttSession implements LiveSttSession {
     this.clearMemoryRefreshTimer();
   }
 
+  private captureReconnectMetadata(msg: SonioxStreamMessage): void {
+    if (typeof msg.reconnect_token === 'string' && msg.reconnect_token) {
+      this.reconnectToken = msg.reconnect_token;
+    }
+    if (msg.last_request !== undefined) {
+      this.lastRequest = msg.last_request;
+    }
+  }
+
   private attachSocketListeners(ws: WebSocket): void {
     // WebSocket protocol pong only refreshes transport liveness (NEVER `lastSpeechOrProcAt`!)
     ws.on('pong', () => {
@@ -927,12 +937,7 @@ export class SonioxSttSession implements LiveSttSession {
         // Application JSON pong MUST NOT refresh `lastSpeechOrProcAt` so deaf-ASR
         // output-gap stalls are still detected even while keepalive pongs answer.
         if (msg.type === 'pong') return;
-        if (typeof msg.reconnect_token === 'string' && msg.reconnect_token) {
-          this.reconnectToken = msg.reconnect_token;
-        }
-        if (msg.last_request !== undefined) {
-          this.lastRequest = msg.last_request;
-        }
+        this.captureReconnectMetadata(msg);
 
         const hasTokens = Array.isArray(msg.tokens) && msg.tokens.length > 0;
         const procAdvanced =
@@ -1068,6 +1073,11 @@ export class SonioxSttSession implements LiveSttSession {
   ): Promise<void> {
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     this.recycleInFlight = true;
+    if (recycleOptions?.freshStream) {
+      // Never let an abandoned stream's resume metadata leak into a later recycle.
+      this.reconnectToken = undefined;
+      this.lastRequest = undefined;
+    }
     const oldWs = this.activeWs;
     const nonSilentSeqAtStart = this.nonSilentAudioFrameSeq;
     const lastNonSilentAtStart = this.lastNonSilentAudioSentAt;
@@ -1180,6 +1190,10 @@ export class SonioxSttSession implements LiveSttSession {
       this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
       this.highProcessingLagTicks = 0;
+      // The cached resume metadata was consumed while opening this replacement;
+      // the new socket will supply fresh metadata if Soniox sends it.
+      this.reconnectToken = undefined;
+      this.lastRequest = undefined;
 
       this.attachSocketListeners(nextConn.ws);
       nextConn.detachEarlyListeners();
@@ -1188,6 +1202,7 @@ export class SonioxSttSession implements LiveSttSession {
       }
       for (const earlyMsg of nextConn.earlyMessages) {
         if (this.closed || this.isAborted()) break;
+        this.captureReconnectMetadata(earlyMsg);
         this.handlers?.onMessage(earlyMsg);
       }
     } catch (err) {

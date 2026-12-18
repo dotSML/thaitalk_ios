@@ -159,6 +159,18 @@ export function createSonioxDirectTurnTranslator(
     return state;
   };
 
+  const cleanupDroppedTurnState = (turnId?: number): void => {
+    if (typeof turnId !== 'number') return;
+    const state = turnStates.get(turnId);
+    if (state) {
+      state.completed = true;
+      state.textAbortController.abort();
+      state.ttsAbortController.abort();
+      turnStates.delete(turnId);
+    }
+    turnSourceTextById.delete(turnId);
+  };
+
   const canStreamVoiceForState = (state: DirectTurnRuntimeState): boolean =>
     !host.isClosedOrAborted() &&
     !host.getIsTextOnly() &&
@@ -1297,11 +1309,13 @@ export function createSonioxDirectTurnTranslator(
       }
       fastCoordinator.noteInputEmitted(resolvedLane, turnId, langs);
     },
-    onEchoDropped: (lane) => {
+    onEchoDropped: (lane, turnId) => {
       fastCoordinator.noteEchoDropped(lane);
+      cleanupDroppedTurnState(turnId);
     },
-    onTurnDropped: (lane) => {
+    onTurnDropped: (lane, turnId) => {
       fastCoordinator.noteEchoDropped(lane ?? (laneMode ? 'partner' : 'all'));
+      cleanupDroppedTurnState(turnId);
     },
     onTurnDispatched: (task) => {
       const resolvedLane: SonioxLaneId =

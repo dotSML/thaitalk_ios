@@ -910,6 +910,8 @@ interface QueuedSpokenTurn {
 }
 
 const MAX_QUEUED_CHUNKS_PER_TURN = 4000;
+const MAX_QUEUED_SPOKEN_TURNS = 6;
+const MAX_TOTAL_QUEUED_SPOKEN_CHUNKS = 400;
 
 /**
  * Lets translations for several turns stream in parallel while guaranteeing their
@@ -922,6 +924,8 @@ export class SpokenAudioTurnSequencer {
   private readonly callbacks: SpokenAudioTurnSequencerCallbacks;
   private current: number | null = null;
   private readonly queued = new Map<number, QueuedSpokenTurn>();
+  private readonly suppressedTurnIds = new Set<number>();
+  private queuedChunkCount = 0;
   private orderSeq = 0;
   private advancing = false;
 
@@ -938,7 +942,7 @@ export class SpokenAudioTurnSequencer {
   }
 
   pushAudio(turnId: number, chunk: string): void {
-    if (!chunk) return;
+    if (!chunk || this.suppressedTurnIds.has(turnId)) return;
     if (this.current === null && !this.queued.has(turnId)) {
       this.current = turnId;
     }
@@ -953,10 +957,52 @@ export class SpokenAudioTurnSequencer {
     }
     if (entry.chunks.length < MAX_QUEUED_CHUNKS_PER_TURN) {
       entry.chunks.push(chunk);
+      this.queuedChunkCount += 1;
+    }
+    this.trimQueuedOverflow();
+  }
+
+  private trimQueuedOverflow(): void {
+    while (
+      this.queued.size > MAX_QUEUED_SPOKEN_TURNS ||
+      this.queuedChunkCount > MAX_TOTAL_QUEUED_SPOKEN_CHUNKS
+    ) {
+      let oldestId: number | null = null;
+      let oldestOrder = Infinity;
+      for (const [id, entry] of this.queued) {
+        if (entry.order < oldestOrder) {
+          oldestOrder = entry.order;
+          oldestId = id;
+        }
+      }
+      if (oldestId === null) break;
+      const entry = this.queued.get(oldestId)!;
+      this.queued.delete(oldestId);
+      this.queuedChunkCount = Math.max(
+        0,
+        this.queuedChunkCount - entry.chunks.length
+      );
+      if (entry.completed) {
+        // Turn already generated all audio; commit its caption without the stale audio.
+        this.callbacks.emitComplete(oldestId, entry.completed.empty);
+      } else {
+        // Still generating: suppress its remaining audio and settle when it completes.
+        this.suppressedTurnIds.add(oldestId);
+      }
+      if (this.suppressedTurnIds.size > 64) {
+        const oldestSuppressed = this.suppressedTurnIds.values().next().value;
+        if (oldestSuppressed !== undefined) {
+          this.suppressedTurnIds.delete(oldestSuppressed);
+        }
+      }
     }
   }
 
   complete(turnId: number, empty: boolean | undefined): void {
+    if (this.suppressedTurnIds.delete(turnId)) {
+      this.callbacks.emitComplete(turnId, empty);
+      return;
+    }
     if (this.current === turnId) {
       this.current = null;
       this.callbacks.emitComplete(turnId, empty);
@@ -987,6 +1033,10 @@ export class SpokenAudioTurnSequencer {
         if (nextId === null) return;
         const entry = this.queued.get(nextId)!;
         this.queued.delete(nextId);
+        this.queuedChunkCount = Math.max(
+          0,
+          this.queuedChunkCount - entry.chunks.length
+        );
         this.current = nextId;
         for (const chunk of entry.chunks) {
           if (this.current !== nextId) break;
@@ -1018,6 +1068,11 @@ export class SpokenAudioTurnSequencer {
       (a, b) => a[1].order - b[1].order
     );
     this.queued.clear();
+    this.queuedChunkCount = 0;
+    for (const id of this.suppressedTurnIds) {
+      cancelled.push(id);
+    }
+    this.suppressedTurnIds.clear();
     for (const [id, entry] of pendingQueued) {
       cancelled.push(id);
       if (entry.completed) {
@@ -1030,6 +1085,8 @@ export class SpokenAudioTurnSequencer {
   reset(): void {
     this.current = null;
     this.queued.clear();
+    this.queuedChunkCount = 0;
+    this.suppressedTurnIds.clear();
   }
 }
 

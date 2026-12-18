@@ -282,7 +282,7 @@ export interface ConnectUnifiedLiveBridgeOptions {
     base64Pcm24k: string,
     turnId: number,
     targetLang?: LanguageCode
-  ) => void;
+  ) => unknown;
   onTurnComplete: (
     empty: boolean | undefined,
     turnId: number,

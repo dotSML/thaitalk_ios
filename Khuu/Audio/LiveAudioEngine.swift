@@ -195,6 +195,8 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func startMicModeProbe() async throws
     func stopMicModeProbe()
     func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus)
+    func clearCapturedTurnAudio()
+    func setStateChangeListener(_ listener: (@Sendable () -> Void)?)
     func flushLivePlayback()
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?)
     func stopReplay()
@@ -238,6 +240,9 @@ public extension LiveAudioEngineProviding {
     func enqueueLivePCM24k(base64: String) {
         enqueueLivePCM24k(base64: base64, turnId: 0, bus: .defaultBus)
     }
+
+    func clearCapturedTurnAudio() {}
+    func setStateChangeListener(_ listener: (@Sendable () -> Void)?) {}
 
     func playWavData(
         _ wavData: Data,
@@ -337,6 +342,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var onEngineError: (@Sendable (String) -> Void)? = nil
         var onMutedSpeechDetected: (@Sendable () -> Void)? = nil
         var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? = nil
+        var onStateChanged: (@Sendable () -> Void)? = nil
     }
 
     private static let maxCapturedTurnPCMBytesPerTurn = 2_400_000
@@ -613,6 +619,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         cb?(isNoisy)
     }
 
+    private func emitEngineStateChanged() {
+        let cb = stateLock.withLockUnchecked { $0.onStateChanged }
+        cb?()
+    }
+
     /// Sniffs common audio container magic bytes so `AVAudioFile` gets an accurate format hint.
     public static func sniffAudioFileExtension(for data: Data) -> String {
         guard data.count >= 4 else { return "wav" }
@@ -693,7 +704,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
         if muted {
             speechGate.onShielded()
-            ambientAnalyzer.reset()
+            ambientAnalyzer.resetTracking()
         }
         audioQueue.async { [weak self] in
             guard let self, let engine = self.engine else { return }
@@ -838,6 +849,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         audioQueue.async { [weak self] in
             self?.stopMicModeProbeOnQueue()
         }
+    }
+
+    /// Drops cached captured TTS PCM keyed by server turnId (called on reconnect where
+    /// the new server session reuses low turn ids).
+    public func clearCapturedTurnAudio() {
+        speechGate.reset()
+        echoShield.reset()
+        stateLock.withLockUnchecked { state in
+            state.capturedTurnPCM24k.removeAll(keepingCapacity: false)
+            state.capturedTurnOrder.removeAll(keepingCapacity: false)
+        }
+    }
+
+    /// Registers a lightweight listener invoked when engine/capture/VPIO readiness changes.
+    public func setStateChangeListener(_ listener: (@Sendable () -> Void)?) {
+        stateLock.withLockUnchecked { $0.onStateChanged = listener }
     }
 
     /// Enqueues a 24 kHz Int16 mono PCM base64 chunk onto either speaker, earbuds, or default bus.
@@ -998,6 +1025,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
             )
         }
+        emitEngineStateChanged()
     }
 
     private func rebuildEnginePreservingStateOnQueue() {
@@ -1040,6 +1068,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         state.isVoiceProcessingActive = existing.inputNode.isVoiceProcessingEnabled
                     }
                     applyRoutingAndChannelMapOnQueue()
+                    emitEngineStateChanged()
                 }
                 return existing
             }
@@ -1151,6 +1180,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.isRunning = true
             state.isVoiceProcessingActive = newEngine.inputNode.isVoiceProcessingEnabled
         }
+        emitEngineStateChanged()
         return newEngine
     }
 
@@ -1342,6 +1372,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.isVoiceProcessingActive = eng.inputNode.isVoiceProcessingEnabled
             }
             applyRoutingAndChannelMapOnQueue()
+            emitEngineStateChanged()
             if wasCapturing {
                 startCaptureOnQueue(clearManualBuffer: false)
             } else if wasProbe {
@@ -1434,6 +1465,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 }
             }
             Self.logger.info("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
+            emitEngineStateChanged()
         } catch {
             emitEngineError("Audio capture failed: \(error.localizedDescription)")
         }
@@ -1849,20 +1881,23 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
             )
 
+            let ambientSnap = config.ambientSoundAnalysisEnabled
+                ? ambientAnalyzer.currentSnapshot(nowMs: nowMs)
+                : .neutral
+            let isLikelySpeech = speechGate.isGateOpen
+                || (config.neuralVadEnabled && ambientSnap.isProcessorSpeech)
             let freezeNoiseFloor = shieldDecision.shielded || playbackActiveNow
             let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
                 state.audioMeter.update(
                     frameRms: frameRms,
                     sampleCount: frame.count,
                     clippedSamples: encoded.clippedSamples,
-                    freezeNoiseFloor: freezeNoiseFloor
+                    freezeNoiseFloor: freezeNoiseFloor,
+                    isSpeech: isLikelySpeech
                 )
             }
 
             ambientAnalyzer.updateNoiseFloor(updatedFloor)
-            let ambientSnap = config.ambientSoundAnalysisEnabled
-                ? ambientAnalyzer.currentSnapshot(nowMs: nowMs)
-                : .neutral
 
             if shieldDecision.shielded {
                 speechGate.onShielded()
@@ -2158,9 +2193,21 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             )
         }
 
-        guard let burst,
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(burst.sampleCount)),
+        let rollbackExtractedBurst: (UInt64, Bool) -> Void = { expectedGeneration, wasAlreadyActive in
+            self.stateLock.withLockUnchecked { state in
+                var lane = self.laneState(in: &state, for: kind)
+                guard lane.generation == expectedGeneration else { return }
+                lane.turnActive = wasAlreadyActive
+                self.setLaneState(lane, in: &state, for: kind)
+            }
+        }
+
+        guard let burst else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(burst.sampleCount)),
               let outPtr = buffer.floatChannelData?[0] else {
+            // Extraction already consumed pendingChunks and set turnActive; roll back so a
+            // transient allocation failure cannot wedge the lane/speaker echo shield forever.
+            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
             return
         }
 
@@ -2182,7 +2229,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
         }
 
-        guard let runningEngine = engine, runningEngine.isRunning else { return }
+        guard let runningEngine = engine, runningEngine.isRunning else {
+            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
+            return
+        }
         let (committed, speakerAudible): (Bool, Bool) = stateLock.withLockUnchecked { state -> (Bool, Bool) in
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == burst.expectedGeneration else { return (false, false) }
@@ -2311,13 +2361,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         drainToken: UInt64
     ) {
         let nowMs = Self.monotonicNowMs()
-        let event: PlaybackStateEvent? = stateLock.withLockUnchecked { state -> PlaybackStateEvent? in
+        let outcome: (event: PlaybackStateEvent?, rescheduleToken: UInt64?) = stateLock.withLockUnchecked {
+            state -> (PlaybackStateEvent?, UInt64?) in
             var lane = self.laneState(in: &state, for: kind)
             guard lane.generation == expectedGeneration,
                   lane.drainToken == drainToken,
                   lane.activeBuffers == 0,
                   lane.pendingChunks.isEmpty,
-                  lane.turnActive else { return nil }
+                  lane.turnActive else { return (nil, nil) }
+            if state.modelResponding {
+                // The turn is still streaming; keep the lane active instead of flapping
+                // playback ended/started and prematurely clearing client progress.
+                lane.drainToken &+= 1
+                let nextToken = lane.drainToken
+                self.setLaneState(lane, in: &state, for: kind)
+                return (nil, nextToken)
+            }
             lane.turnActive = false
             lane.rampSamplesApplied = 0
             lane.oddByteRemainder = nil
@@ -2337,16 +2396,27 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 || state.earbudLane.turnActive
                 || (state.config.stereoEarbudSplitActive
                     && (state.speakerLane.isActive || state.bothLane.isActive))
-            guard !(speakerAudibleActive || earbudActive) else { return nil }
-            return PlaybackStateEvent(
-                isPlaying: false,
-                isSpeakerAudible: false,
-                remainingMs: 0,
-                hardwareTailMs: state.config.hardwareTailMs,
-                underrunCount: state.playbackUnderrunCount
+            guard !(speakerAudibleActive || earbudActive) else { return (nil, nil) }
+            return (
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: state.config.hardwareTailMs,
+                    underrunCount: state.playbackUnderrunCount
+                ),
+                nil
             )
         }
-        if let event {
+        if let nextToken = outcome.rescheduleToken {
+            scheduleLaneDrainGraceFinalize(
+                kind: kind,
+                expectedGeneration: expectedGeneration,
+                drainToken: nextToken
+            )
+            return
+        }
+        if let event = outcome.event {
             emitPlaybackState(event)
         }
     }

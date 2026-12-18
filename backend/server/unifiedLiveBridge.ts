@@ -357,6 +357,10 @@ export async function connectUnifiedLiveBridge(
   let guardrailRejectCount = 0;
   const agentTextSentCharsByTurn = new Map<number, number>();
   const agentTextEndedTurns = new Set<number>();
+  const agentTextCleanupTimers = new Map<
+    number,
+    ReturnType<typeof setTimeout>
+  >();
 
   let devOverrides: Partial<ServerDevConfig> = sanitizeServerDevConfig(
     params.devConfig
@@ -515,6 +519,54 @@ export async function connectUnifiedLiveBridge(
     sttSessionRef?.sendAgentText(text, endOfSegment);
   };
 
+  const clearAgentTextTimer = (turnId: number): void => {
+    const timer = agentTextCleanupTimers.get(turnId);
+    if (timer) {
+      clearTimeout(timer);
+      agentTextCleanupTimers.delete(turnId);
+    }
+  };
+
+  const markAgentTextEnded = (turnId: number): void => {
+    agentTextEndedTurns.delete(turnId);
+    agentTextEndedTurns.add(turnId);
+    while (agentTextEndedTurns.size > 256) {
+      const oldest = agentTextEndedTurns.values().next().value;
+      if (oldest === undefined) break;
+      agentTextEndedTurns.delete(oldest);
+    }
+  };
+
+  const finishAgentTextTurn = (
+    turnId: number,
+    sendEndIfOpen = true
+  ): void => {
+    clearAgentTextTimer(turnId);
+    const hasOpenSegment =
+      agentTextSentCharsByTurn.has(turnId) &&
+      !agentTextEndedTurns.has(turnId);
+    if (sendEndIfOpen && hasOpenSegment) {
+      sendAgentText('', true);
+      markAgentTextEnded(turnId);
+    }
+    agentTextSentCharsByTurn.delete(turnId);
+    turnOutputTextById.delete(turnId);
+  };
+
+  const scheduleAgentTextSafetyEnd = (turnId: number): void => {
+    if (agentTextCleanupTimers.has(turnId)) return;
+    const now = Date.now();
+    const playbackDeadline = Math.max(clientPlaybackActiveUntilAt, now + 1000);
+    const delayMs = Math.max(1000, playbackDeadline - now + 2000);
+    const timer = setTimeout(() => {
+      agentTextCleanupTimers.delete(turnId);
+      if (closed || isAborted()) return;
+      finishAgentTextTurn(turnId, true);
+    }, delayMs);
+    timer.unref?.();
+    agentTextCleanupTimers.set(turnId, timer);
+  };
+
   const handlePlaybackProgress = (event: LivePlaybackProgressEvent): void => {
     if (closed || isAborted()) return;
     const turnId =
@@ -566,7 +618,10 @@ export async function connectUnifiedLiveBridge(
     }
     if (event.audioEnded) {
       sendAgentText('', true);
-      agentTextEndedTurns.add(turnId);
+      markAgentTextEnded(turnId);
+      agentTextSentCharsByTurn.delete(turnId);
+      turnOutputTextById.delete(turnId);
+      clearAgentTextTimer(turnId);
     }
   };
 
@@ -850,6 +905,10 @@ export async function connectUnifiedLiveBridge(
         [chunk],
         SONIOX_TTS_SAMPLE_RATE
       );
+      // If the downstream client socket rejected the chunk (backpressure drop),
+      // do not advance echo/playback timelines for audio the client never received.
+      const accepted = options.onAudioChunk(chunk, turnId, targetLang);
+      if (accepted === false) return;
       if (targetLang) {
         echoTracker.noteAudioEmitted(
           turnId,
@@ -863,7 +922,6 @@ export async function connectUnifiedLiveBridge(
       if (spokenText) {
         recordSpokenOutputForOscillation(turnId, spokenText, now);
       }
-      options.onAudioChunk(chunk, turnId, targetLang);
     },
     emitComplete: (turnId, empty) => {
       const sourceLang = turnSourceLangById.get(turnId);
@@ -874,17 +932,22 @@ export async function connectUnifiedLiveBridge(
       turnTargetLangById.delete(turnId);
       turnMetaById.delete(turnId);
       turnTelemetryById.delete(turnId);
-      turnOutputTextById.delete(turnId);
       committedInputTextByTurnId.delete(turnId);
       bargeInEmittedForTurnIds.delete(turnId);
       echoDroppedTurnIds.delete(turnId);
       clearProvisionalStateForTurn(turnId);
       cancelledAudioTurnIds.delete(turnId);
-      if (agentTextSentCharsByTurn.has(turnId) && !agentTextEndedTurns.has(turnId)) {
-        sttSessionRef?.sendAgentText('', true);
+      // Streaming TTS often finishes generating before the client finishes playing it.
+      // Keep an open agent_text segment paced by playback_progress until audioEnded, then
+      // clean up; a safety timer closes it if the client's audioEnded frame is lost.
+      const agentTextStillPlaying =
+        agentTextSentCharsByTurn.has(turnId) &&
+        !agentTextEndedTurns.has(turnId);
+      if (agentTextStillPlaying) {
+        scheduleAgentTextSafetyEnd(turnId);
+      } else {
+        finishAgentTextTurn(turnId, false);
       }
-      agentTextSentCharsByTurn.delete(turnId);
-      agentTextEndedTurns.delete(turnId);
       echoTracker.forget(turnId);
       if (isAborted()) return;
       const telemetry: LiveTurnTelemetry | undefined =
@@ -1654,15 +1717,29 @@ export async function connectUnifiedLiveBridge(
         });
         // In manual mode, if captions were held during playback drain and dropped as echo,
         // SonioxLanguageLaneRouter skips onEmptyTurnComplete; settle turnId cleanly so the
-        // client's finishing-turn wait never stalls.
-        if (params.turnMode === 'manual') {
-          queueMicrotask(() => {
-            if (closed || isAborted()) return;
+        // client's finishing-turn wait never stalls. In auto mode, an unheld dropped caption
+        // emits onEmptyTurnComplete synchronously right after this callback (cleaning maps via
+        // emitComplete); held echo fragments never emit turnComplete, so drop their per-turn
+        // state here or it would grow unbounded across a long session.
+        queueMicrotask(() => {
+          if (closed || isAborted()) return;
+          if (params.turnMode === 'manual') {
             if (echoDroppedTurnIds.has(turnId)) {
               emitTurnComplete(true, turnId);
             }
-          });
-        }
+            return;
+          }
+          if (echoDroppedTurnIds.has(turnId)) {
+            turnMetaById.delete(turnId);
+            turnSourceLangById.delete(turnId);
+            turnTargetLangById.delete(turnId);
+            turnTelemetryById.delete(turnId);
+            committedInputTextByTurnId.delete(turnId);
+            bargeInEmittedForTurnIds.delete(turnId);
+            echoDroppedTurnIds.delete(turnId);
+            echoTracker.forget(turnId);
+          }
+        });
       },
     },
   });
@@ -1781,6 +1858,10 @@ export async function connectUnifiedLiveBridge(
         // Best-effort ephemeral cloned voice deletion
       });
     }
+    for (const timer of agentTextCleanupTimers.values()) {
+      clearTimeout(timer);
+    }
+    agentTextCleanupTimers.clear();
     cancelledAudioTurnIds.clear();
     turnSourceLangById.clear();
     turnTargetLangById.clear();
@@ -1906,6 +1987,10 @@ export async function connectUnifiedLiveBridge(
     },
     onCancelPlayback: (turnId?: number) => {
       if (closed) return;
+      for (const timer of agentTextCleanupTimers.values()) {
+        clearTimeout(timer);
+      }
+      agentTextCleanupTimers.clear();
       const hadAgentText = agentTextSentCharsByTurn.size > 0;
       if (hadAgentText) {
         sttSessionRef?.sendAgentText('', true);

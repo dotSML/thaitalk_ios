@@ -353,6 +353,19 @@ const AUTO_LIVE_CLIENT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const AUTO_LIVE_CLIENT_MAX_AGE_MS = 90 * 60 * 1000;
 const AUTO_PRE_READY_MAX_AGE_MS = 6_000;
 const AUTO_PRE_READY_MAX_BYTES = 180_000;
+// Keep the browser's outgoing send buffer bounded to ~2s of 16k PCM so a degraded uplink
+// drops stale live audio instead of delaying all subsequent speech indefinitely.
+const LIVE_AUDIO_WS_BUFFERED_HIGH_WATER_BYTES = 120_000;
+const MAX_LIVE_PLAYBACK_BACKLOG_SEC = 4.0;
+
+function sendLiveAudioFrame(
+  ws: WebSocket | null | undefined,
+  audioBase64: string
+): boolean {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  if (ws.bufferedAmount > LIVE_AUDIO_WS_BUFFERED_HIGH_WATER_BYTES) return false;
+  return safeWsSend(ws, JSON.stringify({ audio: audioBase64 }));
+}
 
 interface PreReadyAudioFrame {
   audio: string;
@@ -850,7 +863,7 @@ export function useLiveVoiceSession({
         activeWs &&
         activeWs.readyState === WebSocket.OPEN
       ) {
-        if (safeWsSend(activeWs, JSON.stringify({ audio: base64 }))) {
+        if (sendLiveAudioFrame(activeWs, base64)) {
           sentAudioFramesInTurnRef.current += 1;
         }
       } else if (liveTurnModeRef.current === 'manual') {
@@ -969,6 +982,7 @@ export function useLiveVoiceSession({
     micPipelineActiveRef.current = false;
     micCaptureReadyRef.current = false;
     resamplerRef.current = null;
+    speechGateRef.current.reset();
     micPipelineGenRef.current += 1;
     if (micLivenessTimerRef.current !== null) {
       window.clearTimeout(micLivenessTimerRef.current);
@@ -1294,6 +1308,16 @@ export function useLiveVoiceSession({
           }
         });
       }
+      // Never schedule against a suspended/frozen AudioContext clock or unboundedly ahead
+      // of real time; dropping stale chunks keeps the live translation audio current.
+      if (ctx.state !== 'running') return;
+      if (
+        activeLiveSourcesRef.current.size > 0 &&
+        nextStartTimeRef.current - ctx.currentTime >=
+          MAX_LIVE_PLAYBACK_BACKLOG_SEC
+      ) {
+        return;
+      }
 
       const floats = pcmBase64ToFloat32(base64Audio);
       if (!floats.length) return;
@@ -1421,6 +1445,13 @@ export function useLiveVoiceSession({
       const sourceWs = wsRef.current;
 
       src.onended = () => {
+        src.onended = null;
+        try {
+          src.disconnect();
+          src.buffer = null;
+        } catch {
+          // Ignore already disconnected/ended source
+        }
         activeLiveSourcesRef.current.delete(src);
         let thisTurnDrained = false;
         const perTurnSet = activeSourcesByTurnRef.current.get(sourceTurnKey);
@@ -2691,6 +2722,9 @@ export function useLiveVoiceSession({
               setAudioLevel(0);
             }
             updateVoiceDetectedState(false);
+            // Advance the stateful resampler even while echo-shielded so ScriptProcessor
+            // frame sizes don't accumulate rounding drift in the silence clock.
+            const shieldPcm = resampler.process(rawSamples);
             const idlePauseMs = clientDevConfigRef.current.idleSilencePauseMs;
             const alreadyIdlePausedOnSoniox =
               idlePauseMs > 0 &&
@@ -2703,20 +2737,17 @@ export function useLiveVoiceSession({
             if (
               turnMode === 'auto' &&
               !alreadyIdlePausedOnSoniox &&
+              shieldPcm.length > 0 &&
               liveReadyRef.current &&
               activeWs &&
               activeWs.readyState === WebSocket.OPEN
             ) {
-              safeWsSend(
-                activeWs,
-                JSON.stringify({
-                  audio: getSilenceFrameBase64(
-                    rawSamples.length,
-                    ctx.sampleRate,
-                    targetRate
-                  ),
-                })
+              const silenceB64 = getSilenceFrameBase64(
+                shieldPcm.length,
+                targetRate,
+                targetRate
               );
+              sendLiveAudioFrame(activeWs, silenceB64);
             }
             syncDiagnosticsState(false, now);
             return;
@@ -2932,9 +2963,10 @@ export function useLiveVoiceSession({
             if (gated.gateOpen) {
               gateClosedSinceRef.current = 0;
               for (const frame of gated.framesToSend) {
-                safeWsSend(activeWs, JSON.stringify({ audio: frame }));
+                if (sendLiveAudioFrame(activeWs, frame)) {
+                  sentAudioFramesInTurnRef.current += 1;
+                }
               }
-              sentAudioFramesInTurnRef.current += gated.framesToSend.length;
               return;
             }
 
@@ -2954,7 +2986,7 @@ export function useLiveVoiceSession({
               activeLiveSourcesRef.current.size === 0;
             if (!shouldPauseIdleSilence) {
               for (const frame of gated.framesToSend) {
-                safeWsSend(activeWs, JSON.stringify({ audio: frame }));
+                if (!sendLiveAudioFrame(activeWs, frame)) break;
               }
             }
             return;
@@ -3000,7 +3032,7 @@ export function useLiveVoiceSession({
             return;
           }
 
-          if (safeWsSend(activeWs, JSON.stringify({ audio: base64 }))) {
+          if (sendLiveAudioFrame(activeWs, base64)) {
             sentAudioFramesInTurnRef.current += 1;
           }
         };
@@ -3662,7 +3694,7 @@ export function useLiveVoiceSession({
               safeWsSend(activeWs, JSON.stringify({ type: 'activityStart' }));
             }
             for (const frame of remainingFrames) {
-              if (safeWsSend(activeWs, JSON.stringify({ audio: frame }))) {
+              if (sendLiveAudioFrame(activeWs, frame)) {
                 sentAudioFramesInTurnRef.current += 1;
               }
             }
@@ -3771,6 +3803,9 @@ export function useLiveVoiceSession({
 
         if (hardwareChanged) {
           narrowbandDetectorRef.current.reset();
+          // A route/AEC change invalidates a prior runtime echo-leak latch; retry
+          // full-duplex instead of staying stuck half-duplex for the whole session.
+          runtimeEchoLeakRef.current = false;
           if (fromDeviceChange) {
             emittedTrackHealthCodesRef.current.delete('aec_off');
             emittedTrackHealthCodesRef.current.delete('narrowband_bt');
@@ -3879,12 +3914,18 @@ export function useLiveVoiceSession({
         if (rateChanged && resamplerRef.current && ctx) {
           resamplerRef.current.reset(ctx.sampleRate, nextTargetRate);
         }
+        if (rateChanged || shouldReopenWs || shouldReconnectAutoWs) {
+          // Never mix old-rate pre-roll/pre-ready PCM with a new-rate socket.
+          speechGateRef.current.reset();
+          preReadyQueueRef.current = [];
+          preReadyQueueBytesRef.current = 0;
+          manualPreReadyBufferRef.current.clear();
+          if (rateChanged) {
+            manualInputPcmBufferRef.current.clear();
+          }
+        }
 
         if (shouldReopenWs) {
-          if (turnMode === 'auto') {
-            preReadyQueueRef.current = [];
-            preReadyQueueBytesRef.current = 0;
-          }
           openLiveWebSocket(false);
         } else if (shouldReconnectAutoWs) {
           sessionHandleRef.current = null;
@@ -3937,6 +3978,10 @@ export function useLiveVoiceSession({
         suppressedTurnIdsRef.current.clear();
         cancelledPlaybackTurnIdsRef.current.clear();
         activePlaybackTurnIdRef.current = null;
+        lastSpokenOutputTextRef.current = '';
+        lastSpeechEndedAtRef.current = 0;
+        runtimeEchoLeakRef.current = false;
+        speechGateRef.current.reset();
         // Soniox diarization restarts speaker IDs from "1" on each new STT socket, so
         // never carry stale speaker overrides across a WebSocket reconnect/reopen.
         gatheringSpeakerUpdatesRef.current.clear();
@@ -3944,32 +3989,13 @@ export function useLiveVoiceSession({
         if (isReconnect) {
           const reconnectNow = Date.now();
           reconnectingFlagRef.current = true;
-          const activeCtx = liveAudioCtxRef.current;
-          const remainingPlaybackMs =
-            activeLiveSourcesRef.current.size > 0 &&
-            activeCtx &&
-            activeCtx.state === 'running'
-              ? Math.max(0, (nextStartTimeRef.current - activeCtx.currentTime) * 1000)
-              : 0;
-          if (remainingPlaybackMs > 50) {
-            // Let already-scheduled Web Audio translation speech finish smoothly across a
-            // transient socket reconnect instead of cutting off playback mid-sentence.
-            activeSourcesByTurnRef.current.clear();
-            activePlaybackTurnIdRef.current = null;
-          } else {
-            // Clear any orphaned Web Audio nodes / echo-shield holds so a reconnect starts clean
-            stopAllLiveOutputAudio(0);
-            echoShieldRef.current.reset();
-            forcedHoldUntilRef.current = 0;
-            livePlaybackEndedAtRef.current = 0;
-          }
+          // The replacement server session has no echo-tracking entries for audio still
+          // playing from the old session, so stop it and start the new socket clean.
+          stopAllLiveOutputAudio(0);
+          echoShieldRef.current.reset();
+          forcedHoldUntilRef.current = 0;
+          livePlaybackEndedAtRef.current = 0;
           healthMonitorRef.current.resetSession(reconnectNow);
-          if (remainingPlaybackMs > 50) {
-            healthMonitorRef.current.onPlaybackScheduled(
-              reconnectNow,
-              remainingPlaybackMs
-            );
-          }
           setLiveState('reconnecting');
           onUpdateRef.current?.({ reconnecting: true });
         }
@@ -4465,7 +4491,7 @@ export function useLiveVoiceSession({
                   if (queuedFrames.length > 0) {
                     safeWsSend(ws, JSON.stringify({ type: 'activityStart' }));
                     for (const frame of queuedFrames) {
-                      if (safeWsSend(ws, JSON.stringify({ audio: frame }))) {
+                      if (sendLiveAudioFrame(ws, frame)) {
                         sentAudioFramesInTurnRef.current += 1;
                       }
                     }
@@ -4487,7 +4513,7 @@ export function useLiveVoiceSession({
                   stopLiveMicCaptureOnly(true);
                   safeWsSend(ws, JSON.stringify({ type: 'activityStart' }));
                   for (const frame of queuedFrames) {
-                    if (safeWsSend(ws, JSON.stringify({ audio: frame }))) {
+                    if (sendLiveAudioFrame(ws, frame)) {
                       sentAudioFramesInTurnRef.current += 1;
                     }
                   }
@@ -4501,7 +4527,7 @@ export function useLiveVoiceSession({
                 } else {
                   safeWsSend(ws, JSON.stringify({ type: 'activityStart' }));
                   for (const frame of queuedFrames) {
-                    if (safeWsSend(ws, JSON.stringify({ audio: frame }))) {
+                    if (sendLiveAudioFrame(ws, frame)) {
                       sentAudioFramesInTurnRef.current += 1;
                     }
                   }
@@ -4534,7 +4560,10 @@ export function useLiveVoiceSession({
                   if (flushNow - queued.at > AUTO_PRE_READY_MAX_AGE_MS) {
                     continue;
                   }
-                  if (safeWsSend(ws, JSON.stringify({ audio: queued.audio }))) {
+                  if (ws.bufferedAmount > LIVE_AUDIO_WS_BUFFERED_HIGH_WATER_BYTES) {
+                    break;
+                  }
+                  if (sendLiveAudioFrame(ws, queued.audio)) {
                     sentAudioFramesInTurnRef.current += 1;
                   }
                 }
@@ -5919,6 +5948,10 @@ export function useLiveVoiceSession({
             turnFirstAudioRecordedRef.current.delete(prunedId);
             liveTurnAudioChunksRef.current.delete(prunedId);
             recordedSpeakingRateTurnIdsRef.current.delete(prunedId);
+            suppressedTurnIdsRef.current.delete(prunedId);
+            cancelledPlaybackTurnIdsRef.current.delete(prunedId);
+            respondingTurnIdsRef.current.delete(prunedId);
+            audioProducedTurnIdsRef.current.delete(prunedId);
           }
           syncDiagnosticsState(false, now);
 

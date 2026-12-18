@@ -173,6 +173,17 @@ test('LiveTurnBuffer.pruneStaleTurnIds returns evicted IDs, interruptTurn ignore
   assert.equal(audioMap.size, 8);
   assert.equal(audioMap.has(1), false);
   assert.equal(audioMap.has(12), true);
+
+  // Very long turns are also bounded by decoded byte size, keeping the newest audio.
+  const bigChunk = 'A'.repeat(1_000_000);
+  const bigMap = new Map<number, string[]>();
+  for (let i = 0; i < 4; i++) {
+    pushTurnAudioChunk(bigMap, 1, bigChunk);
+  }
+  const kept = bigMap.get(1) ?? [];
+  assert.ok(kept.length < 4, 'expected byte cap to evict oldest chunks');
+  assert.ok(kept.length >= 1);
+  assert.equal(kept.every((c) => c === bigChunk), true);
 });
 
 test('LiveTurnBuffer setProvisionalInput preserves committed prefix, appendInput clears stale provisional, and setInputMetadata flows through completion', () => {

@@ -13,9 +13,13 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         frameRms: Double,
         sampleCount: Int,
         clippedSamples: Int,
-        freezeNoiseFloor: Bool
+        freezeNoiseFloor: Bool,
+        isSpeech: Bool = false
     ) -> (noiseFloor: Double, clippingRatio: Double) {
-        if !freezeNoiseFloor {
+        // Never let speech raise the ambient noise floor. Previously the non-frozen EMA
+        // converged toward speech RMS over continuous talking, raising both idle and
+        // playback gate thresholds until real speech could no longer open the gate.
+        if !freezeNoiseFloor && !isSpeech {
             if frameRms < noiseFloor * 1.8 {
                 noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
             } else {

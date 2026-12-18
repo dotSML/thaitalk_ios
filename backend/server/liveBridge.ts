@@ -930,7 +930,7 @@ async function handleClientConnection(
   let droppedClientAudioChunks = 0;
   let lastClientAudioDropHealthAt = 0;
 
-  const sendJson = (payload: Record<string, unknown>) => {
+  const sendJson = (payload: Record<string, unknown>): boolean => {
     if (
       payload.type === 'audio' &&
       clientWs.bufferedAmount > backpressureConfig.maxClientAudioBufferedBytes
@@ -957,9 +957,9 @@ async function handleClientConnection(
           })
         );
       }
-      return;
+      return false;
     }
-    safeWsSend(clientWs, JSON.stringify(payload));
+    return safeWsSend(clientWs, JSON.stringify(payload));
   };
 
   const closeBridge = () => {
@@ -1455,14 +1455,13 @@ async function handleClientConnection(
             : {}),
         });
       },
-      onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) => {
+      onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) =>
         sendJson({
           type: 'audio',
           audio,
           turnId,
           ...(targetLang ? { targetLang } : {}),
-        });
-      },
+        }),
       onTurnComplete: (
         empty: boolean | undefined,
         turnId: number,
