@@ -45,70 +45,86 @@ public struct FaceToFaceScreen: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                let useHorizontalSplit = vm.sideBySide
-                let topShouldRotate = !useHorizontalSplit && !voiceOverEnabled
-                let layout: AnyLayout = useHorizontalSplit
-                    ? AnyLayout(HStackLayout(spacing: 0))
-                    : AnyLayout(VStackLayout(spacing: 0))
+        GeometryReader { geo in
+            let spineWidth = CenterControlSpineView.verticalWidth
+            let useHorizontalSplit = vm.sideBySide
+            let topShouldRotate = !useHorizontalSplit && !voiceOverEnabled
+            let paneWidth: CGFloat = useHorizontalSplit
+                ? max(0, (geo.size.width - spineWidth) / 2)
+                : geo.size.width
+            let layout: AnyLayout = useHorizontalSplit
+                ? AnyLayout(HStackLayout(spacing: 0))
+                : AnyLayout(VStackLayout(spacing: 0))
 
-                layout {
-                    // Same child structure/identity regardless of layout so Side-by-Side
-                    // toggling preserves pane @State (drafts, profile card, fix editor).
-                    paneView(
-                        for: topLang,
-                        isBottomPane: false,
-                        isHorizontalSplit: useHorizontalSplit,
-                        containerHeight: geo.size.height,
-                        isTopPaneRotated: topShouldRotate
-                    )
-                    .id(topLang)
-                    .rotationEffect(.degrees(topShouldRotate ? 180 : 0))
-                    .background {
-                        if !useHorizontalSplit {
-                            KhuuTheme.paneBackground(for: topLang, colorScheme)
-                                .ignoresSafeArea(edges: .top)
-                        }
+            layout {
+                // Same child structure/identity regardless of layout so Side-by-Side
+                // toggling preserves pane @State (drafts, profile card, fix editor).
+                paneView(
+                    for: topLang,
+                    isBottomPane: false,
+                    isHorizontalSplit: useHorizontalSplit,
+                    containerHeight: geo.size.height,
+                    isTopPaneRotated: topShouldRotate
+                )
+                .frame(width: paneWidth)
+                .id(topLang)
+                .rotationEffect(.degrees(topShouldRotate ? 180 : 0))
+                .background {
+                    if !useHorizontalSplit {
+                        KhuuTheme.paneBackground(for: topLang, colorScheme)
+                            .ignoresSafeArea(edges: .top)
                     }
-
-                    centerSpine(isVertical: useHorizontalSplit)
-
-                    paneView(
-                        for: bottomLang,
-                        isBottomPane: true,
-                        isHorizontalSplit: useHorizontalSplit,
-                        containerHeight: geo.size.height,
-                        isTopPaneRotated: false
-                    )
-                    .id(bottomLang)
                 }
-                .overlay(alignment: .center) {
-                    if vm.isStreamStalled || vm.liveState == .reconnecting {
-                        let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting
-                        Text(reconnectText)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(KhuuTheme.warningFill(colorScheme), in: Capsule())
-                            .accessibilityLabel(reconnectText)
-                            .allowsHitTesting(false)
-                    }
+
+                centerSpine(isVertical: useHorizontalSplit)
+
+                paneView(
+                    for: bottomLang,
+                    isBottomPane: true,
+                    isHorizontalSplit: useHorizontalSplit,
+                    containerHeight: geo.size.height,
+                    isTopPaneRotated: false
+                )
+                .frame(width: paneWidth)
+                .id(bottomLang)
+            }
+            .overlay(alignment: .center) {
+                if vm.isStreamStalled || vm.liveState == .reconnecting {
+                    let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting
+                    Text(reconnectText)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(KhuuTheme.warningFill(colorScheme), in: Capsule())
+                        .accessibilityLabel(reconnectText)
+                        .allowsHitTesting(false)
                 }
             }
-            .background(KhuuTheme.canvasBackground(colorScheme))
-
-            // Position Diagnostics HUD cleanly near bottom-center above the bottom dock so it never blocks the rotated top dock.
-            if vm.devSettings.enabled && vm.devSettings.showHud {
-                LiveDiagnosticsHudView(
-                    vm: vm,
-                    onOpenDevSettings: onOpenDevSettings
-                )
-                .padding(.horizontal, 14)
-                .padding(.bottom, 76)
+            .overlay(alignment: useHorizontalSplit ? Alignment.bottomLeading : Alignment.bottom) {
+                if vm.devSettings.enabled && vm.devSettings.showHud {
+                    if useHorizontalSplit {
+                        // Keep the HUD inside the leading pane so it never covers the center spine.
+                        LiveDiagnosticsHudView(
+                            vm: vm,
+                            onOpenDevSettings: onOpenDevSettings
+                        )
+                        .frame(maxWidth: max(0, paneWidth - 16))
+                        .padding(.leading, 8)
+                        .padding(.bottom, 72)
+                    } else {
+                        LiveDiagnosticsHudView(
+                            vm: vm,
+                            onOpenDevSettings: onOpenDevSettings
+                        )
+                        .frame(maxWidth: 720)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 76)
+                    }
+                }
             }
         }
+        .background(KhuuTheme.canvasBackground(colorScheme))
         .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening) { _, isListening in
             isListening && vm.settings.hapticsEnabled
         }

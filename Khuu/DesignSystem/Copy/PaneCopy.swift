@@ -178,6 +178,7 @@ public struct PaneCopy: Sendable {
     public let checkMeaningLabel: String
     public let checkMeaningAria: String
     public let backTranslationCheckAria: String
+    public let moreActionsAria: String
     public let copyTurnLabel: String
     public let copyTurnAria: String
     public let appearanceLabel: String
@@ -422,6 +423,7 @@ public struct PaneCopy: Sendable {
             checkMeaningLabel: "ตรวจความหมาย",
             checkMeaningAria: "ตรวจความหมาย: แปลย้อนกลับเทิร์นนี้",
             backTranslationCheckAria: "ผลตรวจการแปลย้อนกลับ",
+            moreActionsAria: "การทำงานเพิ่มเติม",
             copyTurnLabel: "คัดลอก",
             copyTurnAria: "คัดลอกข้อความเทิร์นนี้",
             appearanceLabel: "ธีม",
@@ -648,6 +650,7 @@ public struct PaneCopy: Sendable {
             checkMeaningLabel: "Kontrolli tähendust",
             checkMeaningAria: "Kontrolli tähendust: tõlgi see lause tagasi",
             backTranslationCheckAria: "Tagasitõlke kontroll",
+            moreActionsAria: "Rohkem toiminguid",
             copyTurnLabel: "Kopeeri",
             copyTurnAria: "Kopeeri selle lause tekst",
             appearanceLabel: "Teema",
@@ -874,6 +877,7 @@ public struct PaneCopy: Sendable {
             checkMeaningLabel: "Check Meaning",
             checkMeaningAria: "Check Meaning: back-translate this turn",
             backTranslationCheckAria: "Back-translation check",
+            moreActionsAria: "More actions",
             copyTurnLabel: "Copy",
             copyTurnAria: "Copy this turn's text",
             appearanceLabel: "Appearance",

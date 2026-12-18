@@ -3,6 +3,13 @@ import SwiftUI
 
 /// Center control bar between the two Face-to-Face panes (horizontal across-the-table or vertical 82pt side-by-side).
 public struct CenterControlSpineView: View {
+    public static let verticalWidth: CGFloat = 82
+    private static let compactLayoutMaxHeight: CGFloat = 540
+
+    public static func usesCompactVerticalLayout(forHeight height: CGFloat) -> Bool {
+        height < compactLayoutMaxHeight
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -169,28 +176,17 @@ public struct CenterControlSpineView: View {
     // MARK: - Vertical (Side-by-Side 82pt Scrollable Spine)
 
     private var verticalBody: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 8) {
-                toneButton(compact: false, vertical: true)
-                voiceButton(width: 44)
-                liveSettingsButton(width: 44)
-
-                liveHeroGroupVertical
-                    .padding(.vertical, 6)
-
-                if hasTurns && !isAutoLiveActive {
-                    clearButton(width: 44)
+        GeometryReader { geo in
+            ScrollView(.vertical, showsIndicators: false) {
+                if Self.usesCompactVerticalLayout(forHeight: geo.size.height) {
+                    compactVerticalContent
+                } else {
+                    fullVerticalContent
                 }
-                swapButton(width: 44)
-                walkieButton(showLabel: true, width: 44)
-                gatheringButton(showLabel: true, width: 44)
-                moreMenuButton(width: 44)
             }
-            .padding(.vertical, 12)
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .frame(width: 82)
+        .frame(width: Self.verticalWidth)
         .frame(maxHeight: .infinity)
         .background(KhuuTheme.surfaceBackground(colorScheme))
         .overlay(alignment: .leading) {
@@ -199,6 +195,65 @@ public struct CenterControlSpineView: View {
         .overlay(alignment: .trailing) {
             Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(width: 1)
         }
+    }
+
+    private var fullVerticalContent: some View {
+        VStack(spacing: 8) {
+            toneButton(compact: false, vertical: true)
+            voiceButton(width: 44)
+            liveSettingsButton(width: 44)
+
+            liveHeroGroupVertical
+                .padding(.vertical, 6)
+
+            if hasTurns && !isAutoLiveActive {
+                clearButton(width: 44)
+            }
+            swapButton(width: 44)
+            walkieButton(showLabel: true, width: 44)
+            gatheringButton(showLabel: true, width: 44)
+            moreMenuButton(width: 44)
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// Two-up rows keep every spine control reachable without scrolling on short landscape phones.
+    private var compactVerticalContent: some View {
+        let buttonWidth: CGFloat = 36
+        return VStack(spacing: 6) {
+            toneButton(compact: false, vertical: true)
+
+            HStack(spacing: 4) {
+                voiceButton(width: buttonWidth)
+                liveSettingsButton(width: buttonWidth)
+            }
+
+            liveHeroGroupVertical
+                .padding(.vertical, 2)
+
+            HStack(spacing: 4) {
+                swapButton(width: buttonWidth)
+                if hasTurns && !isAutoLiveActive {
+                    clearButton(width: buttonWidth)
+                } else {
+                    moreMenuButton(width: buttonWidth)
+                }
+            }
+
+            HStack(spacing: 4) {
+                walkieButton(showLabel: false, width: buttonWidth)
+                gatheringButton(showLabel: false, width: buttonWidth)
+            }
+
+            if hasTurns && !isAutoLiveActive {
+                moreMenuButton(width: Self.verticalWidth - 6)
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 3)
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Clusters
@@ -382,7 +437,7 @@ public struct CenterControlSpineView: View {
         Button(action: onOpenWalkie) {
             ZStack(alignment: .topTrailing) {
                 Group {
-                    if isVertical {
+                    if isVertical && showLabel {
                         VStack(spacing: 3) {
                             Image(systemName: "iphone.radiowaves.left.and.right")
                                 .font(.caption.weight(.semibold))
@@ -435,7 +490,7 @@ public struct CenterControlSpineView: View {
         let fg: Color = gatheringMode ? .white : (colorScheme == .dark ? Tw.violet200 : Tw.violet800)
         return Button(action: onToggleGathering) {
             Group {
-                if isVertical {
+                if isVertical && showLabel {
                     VStack(spacing: 3) {
                         Image(systemName: "person.3.fill")
                             .font(.caption.weight(.semibold))

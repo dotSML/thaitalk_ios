@@ -38,6 +38,7 @@ final class UIPolishTests: XCTestCase {
                 }
                 XCTAssertFalse(copy.thaiSpeechProfileTitle.isEmpty)
                 XCTAssertFalse(copy.checkMeaningLabel.isEmpty)
+                XCTAssertFalse(copy.moreActionsAria.isEmpty)
                 XCTAssertFalse(copy.copyTurnLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.iosSectionLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceAppleOfflineLabel.isEmpty)
@@ -87,6 +88,14 @@ final class UIPolishTests: XCTestCase {
             XCTAssertFalse(portraitSpine.serverAudioLabel.isEmpty)
             XCTAssertNotEqual(portraitSpine.swapSidesAria, landscapeSpine.swapSidesAria)
         }
+    }
+
+    @MainActor
+    func testSideBySideSpineSwitchesToCompactLayoutOnShortLandscapeHeights() {
+        XCTAssertTrue(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 390))
+        XCTAssertTrue(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 430))
+        XCTAssertFalse(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 744))
+        XCTAssertFalse(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 1024))
     }
 
     @MainActor

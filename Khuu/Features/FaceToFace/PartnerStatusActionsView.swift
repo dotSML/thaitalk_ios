@@ -120,14 +120,16 @@ public struct PartnerStatusActionsView: View {
         case iconSecondary
         case iconAll
         case minimal
+        case menu
 
         var showsSlowLabel: Bool { self == .full }
         var showsFixLabel: Bool { self == .full }
         var showsListenLabel: Bool { self == .full || self == .iconSecondary }
-        var stepperButtonWidth: CGFloat { 44 }
-        var rowSpacing: CGFloat { self == .full ? 8 : 6 }
+        var showsProfileName: Bool { self != .menu }
+        var stepperButtonWidth: CGFloat { self == .menu ? 34 : 44 }
+        var rowSpacing: CGFloat { self == .menu ? 4 : (self == .full ? 8 : 6) }
         var actionSpacing: CGFloat { self == .full ? 6 : 4 }
-        var yieldsLanguageToggleToStepper: Bool { self == .minimal }
+        var yieldsLanguageToggleToStepper: Bool { self == .minimal || self == .menu }
     }
 
     /// Shared stepper caption, e.g. `3/12`. Kept free of spaces so it is a single unbreakable token.
@@ -151,6 +153,7 @@ public struct PartnerStatusActionsView: View {
             headerRow(.iconSecondary)
             headerRow(.iconAll)
             headerRow(.minimal)
+            compactMenuHeaderRow
         }
         .frame(minHeight: 44)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -158,7 +161,7 @@ public struct PartnerStatusActionsView: View {
 
     private func headerRow(_ tier: HeaderTier) -> some View {
         HStack(spacing: tier.rowSpacing) {
-            profileButton
+            profileButton(showsName: tier.showsProfileName)
 
             if lang != .th && !(tier.yieldsLanguageToggleToStepper && isStepperShown) {
                 partnerLanguageSegmentedControl
@@ -177,6 +180,121 @@ public struct PartnerStatusActionsView: View {
 
             rightStatusOrActions(tier)
                 .layoutPriority(1)
+        }
+    }
+
+    /// Narrowest fallback: profile collapses to an icon, secondary actions fold into one menu,
+    /// and the back-translation pill moves to its own full-width line so the header can never
+    /// force a side-by-side pane wider than its share of the split.
+    private var compactMenuHeaderRow: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 4) {
+                profileButton(showsName: false)
+                if lang != .th && !isStepperShown {
+                    partnerLanguageSegmentedControl
+                }
+                Spacer(minLength: 2)
+                compactRightStatusOrActions
+            }
+            if let back = trimmedBackTranslation {
+                backTranslationPill(back)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private var trimmedBackTranslation: String? {
+        guard let back = backTranslationText?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty else { return nil }
+        return back
+    }
+
+    private var showsPrimaryStatusOnly: Bool {
+        isAutoLiveActive
+            || isManualBusyElsewhere
+            || (isManualActiveForThisPane && (liveState == .speaking || isManualTranslating || liveState == .connecting || liveState == .reconnecting))
+    }
+
+    @ViewBuilder
+    private var compactRightStatusOrActions: some View {
+        if showsPrimaryStatusOnly {
+            rightStatusOrActions(.minimal)
+        } else {
+            HStack(spacing: 4) {
+                if isStepperShown {
+                    historyStepper(.menu)
+                }
+                if let turn = displayedTurn, livePreview == nil, editingTurnId != turn.id {
+                    compactTurnActions(turn)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func compactTurnActions(_ turn: ConversationTurn) -> some View {
+        let hasContent = !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !isSpokenPlaceholder(turn.originalText)
+        let showsCheckMeaning = onCheckMeaning != nil && hasContent
+
+        if hasContent {
+            let isReplaying = replayingTurnId == turn.id
+            let listenActive = isReplaying && !replayingSlow
+            let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: partnerLanguage).listenAria
+            actionChip(
+                active: listenActive,
+                prominent: true,
+                showsLabel: false,
+                label: copy.listen,
+                ariaLabel: targetListenAria,
+                symbol: listenActive ? "speaker.wave.3.fill" : "speaker.wave.2.fill",
+                isBusy: listenActive
+            ) {
+                onReplay(turn, false)
+            }
+        }
+
+        if hasContent || canFix || showsCheckMeaning {
+            Menu {
+                if hasContent {
+                    Button {
+                        onReplay(turn, true)
+                    } label: {
+                        Label("\(copy.slow) (\(turn.targetLang.fullLabel))", systemImage: "tortoise.fill")
+                    }
+                }
+                if canFix {
+                    Button {
+                        onBeginFix(turn)
+                    } label: {
+                        Label(copy.fixWord, systemImage: "pencil")
+                    }
+                }
+                if showsCheckMeaning, let onCheckMeaning {
+                    Button {
+                        onCheckMeaning()
+                    } label: {
+                        Label(copy.checkMeaningLabel, systemImage: "arrow.left.arrow.right")
+                    }
+                }
+            } label: {
+                Group {
+                    if isCheckingMeaning {
+                        ProgressView().controlSize(.mini).tint(accentText)
+                    } else {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.bold))
+                    }
+                }
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .frame(width: 44, height: 44)
+                .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .accessibilityLabel(copy.moreActionsAria)
         }
     }
 
@@ -223,29 +341,38 @@ public struct PartnerStatusActionsView: View {
         .accessibilityLabel(copy.langFull)
     }
 
-    private var profileButton: some View {
+    private func profileButton(showsName: Bool) -> some View {
         Button(action: onOpenProfile) {
-            HStack(spacing: 5) {
-                Text(speakerName)
-                    .font(.subheadline.weight(.bold))
-                    .truncatingLabel(minimumScale: 0.8)
-                if lang == .th || hSizeClass == .regular {
-                    Text("·")
-                        .foregroundStyle(accentText.opacity(0.65))
-                        .atomicLabel()
-                    Text(speakerGender.shortLabel(for: lang))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(accentText.opacity(0.85))
-                        .truncatingLabel(minimumScale: 0.8)
+            Group {
+                if showsName {
+                    HStack(spacing: 5) {
+                        Text(speakerName)
+                            .font(.subheadline.weight(.bold))
+                            .truncatingLabel(minimumScale: 0.8)
+                        if lang == .th || hSizeClass == .regular {
+                            Text("·")
+                                .foregroundStyle(accentText.opacity(0.65))
+                                .atomicLabel()
+                            Text(speakerGender.shortLabel(for: lang))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentText.opacity(0.85))
+                                .truncatingLabel(minimumScale: 0.8)
+                        }
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accentText.opacity(0.75))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .frame(minHeight: 44)
+                } else {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accentText)
+                        .frame(width: 44, height: 44)
                 }
-                Image(systemName: "slider.horizontal.3")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(accentText.opacity(0.75))
             }
             .foregroundStyle(accentText)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .frame(minHeight: 44)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -369,15 +496,8 @@ public struct PartnerStatusActionsView: View {
                         }
                     }
                 }
-                if let back = backTranslationText?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
-                    KhuuPill(
-                        "↩ \(back)",
-                        foreground: colorScheme == .dark ? Tw.emerald200 : Tw.emerald800,
-                        background: Tw.emerald500.opacity(0.13),
-                        border: Tw.emerald500.opacity(0.28)
-                    )
-                    .lineLimit(1)
-                    .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
+                if let back = trimmedBackTranslation {
+                    backTranslationPill(back)
                 }
             }
         }
@@ -452,6 +572,19 @@ public struct PartnerStatusActionsView: View {
                     .atomicLabel()
             }
         }
+    }
+
+    private func backTranslationPill(_ back: String) -> some View {
+        Text("↩ \(back)")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(colorScheme == .dark ? Tw.emerald200 : Tw.emerald800)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Tw.emerald500.opacity(0.13), in: Capsule())
+            .overlay(Capsule().stroke(Tw.emerald500.opacity(0.28), lineWidth: 1))
+            .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
     }
 
     private func actionChip(
