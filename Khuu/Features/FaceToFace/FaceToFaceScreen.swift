@@ -1,10 +1,9 @@
 import KhuuCore
 import SwiftUI
 
-/// Primary Face-to-Face dual-pane screen (across-the-table 180° top rotation + iPad/landscape side-by-side).
+/// Primary Face-to-Face dual-pane screen (across-the-table 180° top rotation + side-by-side horizontal split).
 public struct FaceToFaceScreen: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     @Bindable public var vm: ConversationViewModel
@@ -47,15 +46,15 @@ public struct FaceToFaceScreen: View {
     public var body: some View {
         ZStack(alignment: .bottom) {
             GeometryReader { geo in
-                let useHorizontalSplit = vm.sideBySide && (geo.size.width > geo.size.height || hSizeClass == .regular)
-                let topShouldRotate = !useHorizontalSplit && !vm.sideBySide && !voiceOverEnabled
+                let useHorizontalSplit = vm.sideBySide
+                let topShouldRotate = !useHorizontalSplit && !voiceOverEnabled
                 let layout: AnyLayout = useHorizontalSplit
                     ? AnyLayout(HStackLayout(spacing: 0))
                     : AnyLayout(VStackLayout(spacing: 0))
 
                 layout {
-                    // Same child structure/identity regardless of layout so device rotation and
-                    // Side-by-Side toggling preserve pane @State (drafts, profile card, fix editor).
+                    // Same child structure/identity regardless of layout so Side-by-Side
+                    // toggling preserves pane @State (drafts, profile card, fix editor).
                     paneView(
                         for: topLang,
                         isBottomPane: false,

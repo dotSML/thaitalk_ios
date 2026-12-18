@@ -113,4 +113,48 @@ struct CoreReducerTests {
         #expect(!suppressed)
         #expect(changedState)
     }
+
+    @Test("WebSocketReconnectPolicy only resets retry budget after a stable connection window")
+    func webSocketReconnectPolicy() {
+        // A connection that sends ready and drops almost immediately must keep counting retries.
+        #expect(
+            !WebSocketReconnectPolicy.shouldResetAttemptBudget(
+                connectedAtUptime: 1_000,
+                failedAtUptime: 1_002
+            )
+        )
+        // Never connected at all (no ready/snapshot) also never resets.
+        #expect(
+            !WebSocketReconnectPolicy.shouldResetAttemptBudget(
+                connectedAtUptime: 0,
+                failedAtUptime: 5_000
+            )
+        )
+        // A connection that stayed healthy past the stability window gets a fresh budget.
+        #expect(
+            WebSocketReconnectPolicy.shouldResetAttemptBudget(
+                connectedAtUptime: 1_000,
+                failedAtUptime: 1_000 + WebSocketReconnectPolicy.stableConnectionResetSeconds
+            )
+        )
+        // The first force-reconnect is always allowed; bursts inside the cooldown are ignored.
+        #expect(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 0,
+                nowUptime: 10
+            )
+        )
+        #expect(
+            !WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 10,
+                nowUptime: 10.5
+            )
+        )
+        #expect(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 10,
+                nowUptime: 10 + WebSocketReconnectPolicy.forceReconnectCooldownSeconds
+            )
+        )
+    }
 }

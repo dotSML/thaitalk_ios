@@ -48,6 +48,9 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         var memberToken: String?
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
+        var connectedAtUptime: TimeInterval = 0
+        var lastForceReconnectUptime: TimeInterval = 0
+        var lastServerErrorMessage: String?
         var awaitingPongSinceUptime: TimeInterval? = nil
         var lastFrameReceivedUptime: TimeInterval = 0
         var exhaustedAutoRetries: Bool = false
@@ -139,6 +142,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.roomCode = cleanCode
             state.memberToken = cleanToken
             state.reconnectAttempt = 0
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             let t = state.task
             let r = state.receiveTask
@@ -180,6 +185,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.exhaustedAutoRetries = false
             state.roomCode = nil
             state.memberToken = nil
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             let t = state.task
@@ -218,6 +225,8 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
             state.exhaustedAutoRetries = false
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             state.generation &+= 1
@@ -244,6 +253,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             guard !state.isClosed,
                   let code = state.roomCode, !code.isEmpty,
                   let token = state.memberToken, !token.isEmpty else { return nil }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            guard WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: state.lastForceReconnectUptime,
+                nowUptime: nowUptime
+            ) else { return nil }
+            state.lastForceReconnectUptime = nowUptime
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             let oldTask = state.task
             let oldRecv = state.receiveTask
             let oldPing = state.pingTask
@@ -358,6 +375,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             }
             let prev = state.task
             state.task = wsTask
+            state.connectedAtUptime = 0
             state.awaitingPongSinceUptime = nil
             return (true, prev)
         }
@@ -435,8 +453,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                     guard state.generation == generation, !state.isClosed else { return (nil, nil) }
                     var connectedCb: (@Sendable (WalkieWSConnectionState) -> Void)? = nil
                     if case .snapshot = event {
-                        state.reconnectAttempt = 0
+                        // Keep the retry budget bounded across flapping connections; it is only
+                        // reset after a stable window in scheduleReconnect.
+                        state.connectedAtUptime = ProcessInfo.processInfo.systemUptime
+                        state.lastServerErrorMessage = nil
                         connectedCb = state.onStateChange
+                    }
+                    if case .error(let message) = event {
+                        state.lastServerErrorMessage = message
                     }
                     return (connectedCb, state.onEvent)
                 }
@@ -577,6 +601,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.awaitingPongSinceUptime = nil
             let prevTask = state.task
             state.task = nil
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if WebSocketReconnectPolicy.shouldResetAttemptBudget(
+                connectedAtUptime: state.connectedAtUptime,
+                failedAtUptime: nowUptime
+            ) {
+                state.reconnectAttempt = 0
+            }
+            state.connectedAtUptime = 0
 
             if let fatalMessage {
                 state.isClosed = true
@@ -607,7 +639,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                     oldTask: prevTask,
                     stateCb: state.onStateChange,
                     eventCb: state.onEvent,
-                    errorMessage: "Unable to reconnect to Walkie room."
+                    errorMessage: state.lastServerErrorMessage ?? "Unable to reconnect to Walkie room."
                 )
             }
 

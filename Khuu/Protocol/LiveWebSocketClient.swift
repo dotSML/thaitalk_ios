@@ -117,6 +117,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
+        var connectedAtUptime: TimeInterval = 0
+        var lastForceReconnectUptime: TimeInterval = 0
+        var lastSocketInputSampleRate: Int = 0
+        var lastServerErrorMessage: String?
         var inFlightAudioSends: Int = 0
         var pendingAudioTexts: [String] = []
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
@@ -200,6 +204,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastFrameReceivedUptime = 0
             state.lastOptions = options
             state.reconnectAttempt = 0
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
@@ -231,6 +237,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = true
             state.lastOptions = nil
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
@@ -266,6 +274,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
             state.exhaustedAutoRetries = false
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
             state.pendingAudioTexts.removeAll(keepingCapacity: false)
             state.activeGeneration &+= 1
@@ -293,7 +303,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 return nil
             }
             let opts = state.optionsProvider?() ?? fallback
+            let sampleRateChanged = state.lastSocketInputSampleRate != 0
+                && state.lastSocketInputSampleRate != opts.inputSampleRate
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            guard sampleRateChanged || WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: state.lastForceReconnectUptime,
+                nowUptime: nowUptime
+            ) else { return nil }
+            state.lastForceReconnectUptime = nowUptime
             state.lastOptions = opts
+            state.connectedAtUptime = 0
+            state.lastServerErrorMessage = nil
             let oldTask = state.task
             let oldRecv = state.receiveLoopTask
             let oldPing = state.pingLoopTask
@@ -460,6 +480,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             }
             let prev = state.task
             state.task = wsTask
+            state.connectedAtUptime = 0
+            state.lastSocketInputSampleRate = options.inputSampleRate
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightAudioSends = 0
@@ -572,14 +594,21 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     state -> ((@Sendable (ServerLiveFrame) -> Void)?, Bool) in
                     guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return (nil, true) }
                     if case .ready = frame {
-                        state.reconnectAttempt = 0
+                        // Do not reset the retry budget here: a server that sends ready and
+                        // immediately drops would otherwise reconnect forever. The budget is
+                        // only reset once the connection has stayed healthy (handleSocketFailure).
+                        state.connectedAtUptime = ProcessInfo.processInfo.systemUptime
+                        state.lastServerErrorMessage = nil
                     }
-                    if case .error(_, let fatal) = frame, fatal {
-                        state.isExplicitlyClosed = true
-                        state.didEmitFatalError = true
-                        state.pingLoopTask?.cancel()
-                        state.pingLoopTask = nil
-                        return (state.onFrame, true)
+                    if case .error(let message, let fatal) = frame {
+                        state.lastServerErrorMessage = message
+                        if fatal {
+                            state.isExplicitlyClosed = true
+                            state.didEmitFatalError = true
+                            state.pingLoopTask?.cancel()
+                            state.pingLoopTask = nil
+                            return (state.onFrame, true)
+                        }
                     }
                     return (state.onFrame, false)
                 }
@@ -708,6 +737,14 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.pendingAudioTexts.removeAll(keepingCapacity: false)
             let prevTask = state.task
             state.task = nil
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if WebSocketReconnectPolicy.shouldResetAttemptBudget(
+                connectedAtUptime: state.connectedAtUptime,
+                failedAtUptime: nowUptime
+            ) {
+                state.reconnectAttempt = 0
+            }
+            state.connectedAtUptime = 0
 
             // Do not overwrite fatal server errors or fire callbacks after explicit close.
             if state.isExplicitlyClosed || state.didEmitFatalError {
@@ -746,7 +783,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     oldTask: prevTask,
                     onReconnecting: nil,
                     onDisconnected: state.onDisconnected,
-                    disconnectMessage: error.localizedDescription
+                    disconnectMessage: state.lastServerErrorMessage ?? error.localizedDescription
                 )
             }
 

@@ -5,7 +5,7 @@ import Foundation
 import UIKit
 import os
 
-public enum KhuuHapticCue: Sendable {
+public enum KhuuHapticCue: Sendable, Hashable {
     case speechGateOpened
     case translationReceived
     case bargeInInterrupt
@@ -28,6 +28,18 @@ public final class HapticsController {
         set { engineRunningLock.withLock { $0 = newValue } }
     }
     private let supportsHaptics: Bool
+    private var lastPlayedAtMs: [KhuuHapticCue: Double] = [:]
+
+    private static func minimumIntervalMs(for cue: KhuuHapticCue) -> Double {
+        switch cue {
+        case .speechGateOpened: return 800
+        case .translationReceived: return 500
+        case .bargeInInterrupt: return 250
+        case .walkiePTTDown, .walkiePTTUp: return 150
+        case .micMuted, .micUnmuted: return 150
+        case .connectionWarning: return 3_000
+        }
+    }
 
     public init() {
         self.supportsHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
@@ -50,6 +62,11 @@ public final class HapticsController {
 
     public func play(_ cue: KhuuHapticCue) {
         guard isEnabled else { return }
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        if let last = lastPlayedAtMs[cue], nowMs - last < Self.minimumIntervalMs(for: cue) {
+            return
+        }
+        lastPlayedAtMs[cue] = nowMs
         guard supportsHaptics else {
             playFallbackUIKit(cue)
             return

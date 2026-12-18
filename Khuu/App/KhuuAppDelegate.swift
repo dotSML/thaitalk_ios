@@ -18,4 +18,11 @@ final class KhuuAppDelegate: UIResponder, UIApplicationDelegate {
         // Leave delegateClass unset so SwiftUI supplies its own phone scene delegate.
         return UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
     }
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        .portrait
+    }
 }

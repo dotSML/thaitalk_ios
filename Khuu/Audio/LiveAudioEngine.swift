@@ -208,6 +208,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var turnActive: Bool = false
         var rampSamplesApplied: Int = 0
         var activeBuffers: Int = 0
+        var drainToken: UInt64 = 0
 
         mutating func resetForFlush() {
             generation &+= 1
@@ -217,11 +218,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             turnActive = false
             rampSamplesApplied = 0
             activeBuffers = 0
+            drainToken &+= 1
         }
 
         var isActive: Bool {
             activeBuffers > 0 || !pendingChunks.isEmpty || turnActive
         }
+    }
+
+    private struct BufferCompletionOutcome {
+        let laneEnded: Bool
+        let deferredDrain: Bool
+        let drainToken: UInt64
+        let anyPlaying: Bool
+        let speakerStillPlaying: Bool
+        let tailMs: Int
+        let underruns: Int
     }
 
     private struct EngineState {
@@ -1477,17 +1489,26 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 guard state.pendingCaptureSamples.count >= frameSize else { return nil }
                 let slice = Array(state.pendingCaptureSamples.prefix(frameSize))
                 state.pendingCaptureSamples.removeFirst(frameSize)
-                let speakerAudibleBuffers: Int
-                let earbudAudibleBuffers: Int
+                // Treat a lane that is holding a turn (including the short drain grace while TTS
+                // chunks are still streaming) as audible, so jittery delivery does not flap the
+                // echo shield / speech gate between chunks.
+                let speakerAudibleBuffers = max(
+                    state.speakerLane.activeBuffers + state.bothLane.activeBuffers,
+                    (state.speakerLane.isActive || state.bothLane.isActive) ? 1 : 0
+                )
+                let earbudAudibleBuffers = max(
+                    state.earbudLane.activeBuffers,
+                    state.earbudLane.isActive ? 1 : 0
+                )
+                let resolvedSpeakerBuffers: Int
+                let resolvedEarbudBuffers: Int
                 if state.config.stereoEarbudSplitActive {
                     // Both pan-split lanes play into earbuds, never the built-in speaker.
-                    speakerAudibleBuffers = 0
-                    earbudAudibleBuffers = state.speakerLane.activeBuffers
-                        + state.bothLane.activeBuffers
-                        + state.earbudLane.activeBuffers
+                    resolvedSpeakerBuffers = 0
+                    resolvedEarbudBuffers = max(speakerAudibleBuffers, earbudAudibleBuffers)
                 } else {
-                    speakerAudibleBuffers = state.speakerLane.activeBuffers + state.bothLane.activeBuffers
-                    earbudAudibleBuffers = state.earbudLane.activeBuffers
+                    resolvedSpeakerBuffers = speakerAudibleBuffers
+                    resolvedEarbudBuffers = earbudAudibleBuffers
                 }
                 return (
                     slice,
@@ -1496,8 +1517,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     state.audioMeter.noiseFloor,
                     state.modelResponding,
                     state.modelRespondingAtMs,
-                    speakerAudibleBuffers,
-                    earbudAudibleBuffers,
+                    resolvedSpeakerBuffers,
+                    resolvedEarbudBuffers,
                     state.isExternalPlaying,
                     state.playbackEndedAtMs,
                     state.externalPlaybackEndedAtMs,
@@ -1962,25 +1983,34 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             let nowMs = Self.monotonicNowMs()
-            let result: (Bool, Bool, Bool, Int, Int)? = self.stateLock.withLockUnchecked { state in
+            let outcome: BufferCompletionOutcome? = self.stateLock.withLockUnchecked { state in
                 var lane = self.laneState(in: &state, for: kind)
                 guard lane.generation == expectedGen else { return nil }
                 lane.activeBuffers = max(0, lane.activeBuffers - 1)
-                let laneEnded = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
-                if laneEnded {
+                let drained = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
+                var laneEnded = false
+                var deferredDrain = false
+                var drainToken: UInt64 = 0
+                if drained {
                     if state.modelResponding {
+                        // Keep the lane "active" for a short grace period after playback drains
+                        // while the model is still streaming. Jittery network delivery otherwise
+                        // flips playback state / echo shield / speech gate on every chunk gap.
                         state.playbackUnderrunCount += 1
-                    }
-                    lane.turnActive = false
-                    lane.rampSamplesApplied = 0
-                    if !state.modelResponding {
+                        lane.drainToken &+= 1
+                        drainToken = lane.drainToken
+                        deferredDrain = true
+                    } else {
+                        laneEnded = true
+                        lane.turnActive = false
+                        lane.rampSamplesApplied = 0
                         lane.oddByteRemainder = nil
-                    }
-                    if kind != .earbud && !state.config.stereoEarbudSplitActive {
-                        // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
-                        // protection; arming a second postPlaybackGate on top double-stacked
-                        // hardwareTailMs + gate + decayMax.
-                        state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                        if kind != .earbud && !state.config.stereoEarbudSplitActive {
+                            // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
+                            // protection; arming a second postPlaybackGate on top double-stacked
+                            // hardwareTailMs + gate + decayMax.
+                            state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                        }
                     }
                 }
                 self.setLaneState(lane, in: &state, for: kind)
@@ -1988,29 +2018,105 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 let speakerAudibleActive = !state.config.stereoEarbudSplitActive
                     && (state.speakerLane.activeBuffers > 0
                         || !state.speakerLane.pendingChunks.isEmpty
+                        || state.speakerLane.turnActive
                         || state.bothLane.activeBuffers > 0
-                        || !state.bothLane.pendingChunks.isEmpty)
+                        || !state.bothLane.pendingChunks.isEmpty
+                        || state.bothLane.turnActive)
                 let earbudActive = state.earbudLane.activeBuffers > 0
                     || !state.earbudLane.pendingChunks.isEmpty
-                return (
-                    laneEnded,
-                    speakerAudibleActive || earbudActive,
-                    speakerAudibleActive,
-                    state.config.hardwareTailMs,
-                    state.playbackUnderrunCount
+                    || state.earbudLane.turnActive
+                    || (state.config.stereoEarbudSplitActive
+                        && (state.speakerLane.isActive || state.bothLane.isActive))
+                return BufferCompletionOutcome(
+                    laneEnded: laneEnded,
+                    deferredDrain: deferredDrain,
+                    drainToken: drainToken,
+                    anyPlaying: speakerAudibleActive || earbudActive,
+                    speakerStillPlaying: speakerAudibleActive,
+                    tailMs: state.config.hardwareTailMs,
+                    underruns: state.playbackUnderrunCount
                 )
             }
-            if let (laneEnded, anyPlaying, speakerStillPlaying, tailMs, underruns) = result, laneEnded {
+            guard let outcome else { return }
+            if outcome.deferredDrain {
+                self.scheduleLaneDrainGraceFinalize(
+                    kind: kind,
+                    expectedGeneration: expectedGen,
+                    drainToken: outcome.drainToken
+                )
+            } else if outcome.laneEnded {
                 self.emitPlaybackState(
                     PlaybackStateEvent(
-                        isPlaying: anyPlaying,
-                        isSpeakerAudible: speakerStillPlaying,
+                        isPlaying: outcome.anyPlaying,
+                        isSpeakerAudible: outcome.speakerStillPlaying,
                         remainingMs: 0,
-                        hardwareTailMs: tailMs,
-                        underrunCount: underruns
+                        hardwareTailMs: outcome.tailMs,
+                        underrunCount: outcome.underruns
                     )
                 )
             }
+        }
+    }
+
+    private static let playbackDrainGraceMs: Double = 220.0
+
+    private func scheduleLaneDrainGraceFinalize(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        drainToken: UInt64
+    ) {
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(Self.playbackDrainGraceMs))) { [weak self] in
+            self?.finalizeDrainedLaneIfIdleOnQueue(
+                kind: kind,
+                expectedGeneration: expectedGeneration,
+                drainToken: drainToken
+            )
+        }
+    }
+
+    private func finalizeDrainedLaneIfIdleOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        drainToken: UInt64
+    ) {
+        let nowMs = Self.monotonicNowMs()
+        let event: PlaybackStateEvent? = stateLock.withLockUnchecked { state -> PlaybackStateEvent? in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == expectedGeneration,
+                  lane.drainToken == drainToken,
+                  lane.activeBuffers == 0,
+                  lane.pendingChunks.isEmpty,
+                  lane.turnActive else { return nil }
+            lane.turnActive = false
+            lane.rampSamplesApplied = 0
+            lane.oddByteRemainder = nil
+            self.setLaneState(lane, in: &state, for: kind)
+            if kind != .earbud && !state.config.stereoEarbudSplitActive {
+                state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+            }
+            let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                && (state.speakerLane.activeBuffers > 0
+                    || !state.speakerLane.pendingChunks.isEmpty
+                    || state.speakerLane.turnActive
+                    || state.bothLane.activeBuffers > 0
+                    || !state.bothLane.pendingChunks.isEmpty
+                    || state.bothLane.turnActive)
+            let earbudActive = state.earbudLane.activeBuffers > 0
+                || !state.earbudLane.pendingChunks.isEmpty
+                || state.earbudLane.turnActive
+                || (state.config.stereoEarbudSplitActive
+                    && (state.speakerLane.isActive || state.bothLane.isActive))
+            guard !(speakerAudibleActive || earbudActive) else { return nil }
+            return PlaybackStateEvent(
+                isPlaying: false,
+                isSpeakerAudible: false,
+                remainingMs: 0,
+                hardwareTailMs: state.config.hardwareTailMs,
+                underrunCount: state.playbackUnderrunCount
+            )
+        }
+        if let event {
+            emitPlaybackState(event)
         }
     }
 

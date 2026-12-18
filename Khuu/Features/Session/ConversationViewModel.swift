@@ -76,6 +76,8 @@ public final class ConversationViewModel {
     private var lastSharedAirPodsNoticeShown: String?
     private var lastFrameSpeechAtMs: Double = 0
     private var lastMutedToastAtMs: Double = 0
+    private var lastConnectionWarningHapticAtMs: Double = 0
+    private var lastSpeechGateHapticAtMs: Double = 0
     private var wasGateOpenLastFrame = false
     private var finalizedHoldTask: Task<Void, Never>?
     private var streamWatchdogTask: Task<Void, Never>?
@@ -1533,7 +1535,12 @@ public final class ConversationViewModel {
                 self.activeTurns = []
                 self.turnSignatures.reset()
                 self.lastTurnCommitMonotonicMs = nil
-                self.haptics?.play(.connectionWarning)
+                self.wasGateOpenLastFrame = false
+                let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
+                    self.lastConnectionWarningHapticAtMs = nowMs
+                    self.haptics?.play(.connectionWarning)
+                }
                 self.syncCarPlaySurfaces(immediate: true)
             }
         }
@@ -1615,8 +1622,13 @@ public final class ConversationViewModel {
                 self.diagnostics.echoGateSuppressedMs += 20
             }
 
-            if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted {
-                self.haptics?.play(.speechGateOpened)
+            if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted,
+               (self.liveState == .listening || self.liveState == .speaking) {
+                let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                if nowMs - self.lastSpeechGateHapticAtMs >= 900 {
+                    self.lastSpeechGateHapticAtMs = nowMs
+                    self.haptics?.play(.speechGateOpened)
+                }
             }
             self.wasGateOpenLastFrame = event.gateOpen
 
@@ -1843,17 +1855,18 @@ public final class ConversationViewModel {
                         turnSeq: turnSeq ?? completed.turnSeq,
                         segmentId: segmentId ?? completed.segmentId
                     )
-                    if appendTurn(newTurn) {
+                    let isNewTurn = appendTurn(newTurn)
+                    if isNewTurn {
                         holdFinalizedTurnBriefly()
+                        enqueueBackgroundPhoneticEnrich(for: newTurn)
+                        haptics?.play(.translationReceived)
                     }
-                    enqueueBackgroundPhoneticEnrich(for: newTurn)
                     if let capturedPcm, !capturedPcm.isEmpty, !cleanOut.isEmpty {
                         let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: capturedPcm, sampleRate: 24_000)
                         let voiceGender = src == .th ? settings.thSpeakerGender : settings.enSpeakerGender
                         let key = ttsCacheKey(targetLang: tgt, tone: settings.defaultTone, voiceGender: voiceGender, text: cleanOut)
                         storeTtsCache(key: key, data: wav)
                     }
-                    haptics?.play(.translationReceived)
                 }
             }
 
@@ -2071,6 +2084,8 @@ public final class ConversationViewModel {
         }
         if let reason, !reason.isEmpty, liveState != .idle {
             errorMessage = reason
+        } else if liveState != .idle {
+            errorMessage = "Live connection lost. Tap Live to reconnect."
         }
         stopLiveSession()
     }
