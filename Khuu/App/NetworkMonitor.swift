@@ -127,7 +127,6 @@ public final class NetworkMonitor {
     private var lastInterfaceSignature: String = ""
 
     deinit {
-        debounceTask?.cancel()
         monitor.cancel()
     }
 }

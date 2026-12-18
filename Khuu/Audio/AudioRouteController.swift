@@ -319,11 +319,6 @@ public final class AudioRouteController {
         installNotificationObservers()
     }
 
-    deinit {
-        micModeProbeCleanupTask?.cancel()
-        sharedAirPodsRecheckTask?.cancel()
-    }
-
     /// True only for genuine 8 kHz narrowband HFP CVSD / car hands-free links.
     /// 16 kHz Bluetooth HFP (AirPods mSBC wideband) is NOT narrowband and must stay at 16 kHz STT.
     public static func isNarrowbandSampleRate(

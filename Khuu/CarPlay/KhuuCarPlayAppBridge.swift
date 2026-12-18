@@ -35,10 +35,6 @@ final class KhuuCarPlayAppBridge {
 
     init() {}
 
-    deinit {
-        trailingTask?.cancel()
-    }
-
     func update(
         snapshot: CarPlaySurfaceSnapshot?,
         recentTurns: [ConversationTurn],
