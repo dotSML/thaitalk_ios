@@ -16,6 +16,8 @@ const SONIOX_STT_HEDGE_DELAY_MS = 750;
 const SONIOX_STT_KEEPALIVE_INTERVAL_MS = 6_000;
 const SONIOX_STT_STALE_SILENCE_TIMEOUT_MS = 40_000;
 export const SONIOX_STT_ASR_STALL_TIMEOUT_MS = 12_000;
+export const SONIOX_STT_MAX_PROCESSING_LAG_MS = 8_000;
+const SONIOX_STT_LAG_RECYCLE_TICKS = 2;
 const MAX_AUDIO_BASE64_LENGTH = 262_144; // ~196 KB PCM frame ceiling per WS message
 export const MAX_SONIOX_WS_BUFFERED_BYTES = 96_000;
 const SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
@@ -461,6 +463,7 @@ export interface SonioxSttSessionOptions {
   staleTimeoutMs?: number;
   asrStallTimeoutMs?: number;
   getAsrStallTimeoutMs?: () => number;
+  maxProcessingLagMs?: number;
   refreshIdleDelayMs?: number;
   maxBufferedBytes?: number;
   logPrefix?: string;
@@ -500,6 +503,7 @@ export class SonioxSttSession implements LiveSttSession {
   private readonly pingIntervalMs: number;
   private readonly staleTimeoutMs: number;
   private readonly getAsrStallTimeoutMs: () => number;
+  private readonly maxProcessingLagMs: number;
   private readonly refreshIdleDelayMs: number;
   private readonly maxBufferedBytes: number;
   private readonly logPrefix: string;
@@ -527,6 +531,7 @@ export class SonioxSttSession implements LiveSttSession {
   private lastNonSilentAudioSentAt = 0;
   private nonSilentAudioFrameSeq = 0;
   private recycleInFlight = false;
+  private highProcessingLagTicks = 0;
   private pendingMemoryRefresh = false;
   private memoryRefreshRequestedAt = 0;
 
@@ -558,6 +563,12 @@ export class SonioxSttSession implements LiveSttSession {
       options.asrStallTimeoutMs ?? SONIOX_STT_ASR_STALL_TIMEOUT_MS;
     this.getAsrStallTimeoutMs =
       options.getAsrStallTimeoutMs ?? (() => staticAsrStallTimeoutMs);
+    this.maxProcessingLagMs =
+      typeof options.maxProcessingLagMs === 'number' &&
+      Number.isFinite(options.maxProcessingLagMs) &&
+      options.maxProcessingLagMs > 0
+        ? options.maxProcessingLagMs
+        : SONIOX_STT_MAX_PROCESSING_LAG_MS;
     this.refreshIdleDelayMs =
       options.refreshIdleDelayMs ?? STT_REFRESH_IDLE_DELAY_MS;
     this.maxBufferedBytes =
@@ -679,6 +690,17 @@ export class SonioxSttSession implements LiveSttSession {
     if (this.lastFinalAudioProcMs <= 0 || this.audioSentBytes <= 0) return 0;
     const sentMs = this.audioSentBytes / this.bytesPerMs;
     return Math.max(0, sentMs - this.lastFinalAudioProcMs);
+  }
+
+  /**
+   * Audio-duration lead of the client stream over Soniox's total processed audio
+   * (`total_audio_proc_ms`, final + non-final). Unlike `final_audio_proc_ms`, this
+   * advances during continuous speech and exposes real processing backlog.
+   */
+  getCurrentProcessingLagMs(): number {
+    if (this.lastTotalAudioProcMs <= 0 || this.audioSentBytes <= 0) return 0;
+    const sentMs = this.audioSentBytes / this.bytesPerMs;
+    return Math.max(0, sentMs - this.lastTotalAudioProcMs);
   }
 
   sendAudioBase64(
@@ -988,8 +1010,32 @@ export class SonioxSttSession implements LiveSttSession {
         message: 'Speech recognition stalled — reconnecting microphone stream.',
         detail: `silentProcGapMs=${now - this.lastSpeechOrProcAt}`,
       });
-      void this.recycleSocket('asr_stall');
+      void this.recycleSocket('asr_stall', { freshStream: true });
       return;
+    }
+
+    // Processing backlog guard: if Soniox is falling behind live audio (or the client sent
+    // more audio duration than wall time), transcripts become stale. Require sustained lag
+    // across keepalive ticks to avoid reacting to a one-off burst or network jitter.
+    const processingLagMs = this.getCurrentProcessingLagMs();
+    if (isActivelyStreamingAudio && processingLagMs >= this.maxProcessingLagMs) {
+      this.highProcessingLagTicks += 1;
+      if (this.highProcessingLagTicks >= SONIOX_STT_LAG_RECYCLE_TICKS) {
+        console.warn(
+          `${this.logPrefix} STT processing lag reached ${Math.round(processingLagMs)}ms (limit=${this.maxProcessingLagMs}ms); recycling Soniox WebSocket.`
+        );
+        this.handlers?.onHealthEvent({
+          code: 'asr_stall',
+          severity: 'warn',
+          message: 'Speech recognition fell behind — reconnecting microphone stream.',
+          detail: `sttLagMs=${Math.round(processingLagMs)}`,
+        });
+        this.highProcessingLagTicks = 0;
+        void this.recycleSocket('asr_stall', { freshStream: true });
+        return;
+      }
+    } else {
+      this.highProcessingLagTicks = 0;
     }
 
     if (now - this.lastMessageAt >= this.staleTimeoutMs) {
@@ -1014,7 +1060,11 @@ export class SonioxSttSession implements LiveSttSession {
 
   private async recycleSocket(
     reason: 'asr_stall' | 'memory_refresh',
-    recycleOptions?: { allowBusyAudio?: boolean; requestedAt?: number }
+    recycleOptions?: {
+      allowBusyAudio?: boolean;
+      requestedAt?: number;
+      freshStream?: boolean;
+    }
   ): Promise<void> {
     if (this.closed || this.isAborted() || this.recycleInFlight) return;
     this.recycleInFlight = true;
@@ -1048,14 +1098,15 @@ export class SonioxSttSession implements LiveSttSession {
         this.handlers?.onBeforeAsrStallSwap();
       }
 
+      const reuseStreamContext = !recycleOptions?.freshStream;
       const nextConn = await openSonioxSttWithFallback({
         apiKey: this.apiKey,
         startConfig: {
           ...this.buildStartConfig(),
-          ...(this.reconnectToken
+          ...(reuseStreamContext && this.reconnectToken
             ? { reconnect_token: this.reconnectToken }
             : {}),
-          ...(this.lastRequest !== undefined
+          ...(reuseStreamContext && this.lastRequest !== undefined
             ? { last_request: this.lastRequest }
             : {}),
         },
@@ -1128,6 +1179,7 @@ export class SonioxSttSession implements LiveSttSession {
       this.lastMessageAt = now;
       this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
+      this.highProcessingLagTicks = 0;
 
       this.attachSocketListeners(nextConn.ws);
       nextConn.detachEarlyListeners();

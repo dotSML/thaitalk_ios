@@ -103,12 +103,18 @@ public final class LiveSpeechGate: Sendable {
     private struct PreRollEntry: Sendable {
         let pcmBase64: String
         let samples: Int
+        /// True when an idle silence frame was already sent upstream for this captured audio.
+        let sentAsSilence: Bool
     }
 
     private struct State: Sendable {
         var config = LiveSpeechGateConfig()
         var preRoll: [PreRollEntry] = []
         var preRollSamples: Int = 0
+        /// Samples of pre-roll audio already sent on speech onset ahead of wall-clock time.
+        /// Repaid by suppressing an equal amount of subsequent idle silence so the upstream
+        /// audio clock never drifts ahead of real time (which would accumulate STT lag).
+        var pendingSilenceSkipSamples: Int = 0
         var hangoverRemainingMs: Double = 0
         var consecutiveSoftMs: Double = 0
         var gateOpen: Bool = false
@@ -152,6 +158,7 @@ public final class LiveSpeechGate: Sendable {
         lock.withLock { state in
             state.preRoll.removeAll()
             state.preRollSamples = 0
+            state.pendingSilenceSkipSamples = 0
             state.hangoverRemainingMs = 0
             state.consecutiveSoftMs = 0
             state.gateOpen = false
@@ -335,6 +342,11 @@ public final class LiveSpeechGate: Sendable {
 
                 if wasClosed && !state.preRoll.isEmpty {
                     var flushed = state.preRoll.map(\.pcmBase64)
+                    // Only frames whose time was already represented by upstream silence add to
+                    // the audio-clock debt. Frames captured during debt repayment were never sent.
+                    for entry in state.preRoll where entry.sentAsSilence {
+                        state.pendingSilenceSkipSamples += entry.samples
+                    }
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
                     flushed.append(input.pcmBase64)
@@ -380,11 +392,28 @@ public final class LiveSpeechGate: Sendable {
             state.gateOpen = false
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 
+            if willApplyBoundaryFade {
+                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.hasSpeechInTurn)
+            }
+
+            // Repay pre-roll audio sent ahead of real time by skipping idle silence frames.
+            // Skipping a whole frame can undershoot by at most one frame (<20 ms), which is safe.
+            let skipIdleSilence = state.pendingSilenceSkipSamples > 0
+            if skipIdleSilence {
+                state.pendingSilenceSkipSamples = max(0, state.pendingSilenceSkipSamples - safeSamples)
+            }
+
             if preRollLimitSamples <= 0 {
                 state.preRoll.removeAll()
                 state.preRollSamples = 0
-            } else if !willApplyBoundaryFade {
-                state.preRoll.append(PreRollEntry(pcmBase64: input.pcmBase64, samples: safeSamples))
+            } else {
+                state.preRoll.append(
+                    PreRollEntry(
+                        pcmBase64: input.pcmBase64,
+                        samples: safeSamples,
+                        sentAsSilence: !skipIdleSilence
+                    )
+                )
                 state.preRollSamples += safeSamples
                 while state.preRoll.count > 1 {
                     let oldest = state.preRoll[0]
@@ -396,8 +425,14 @@ public final class LiveSpeechGate: Sendable {
                 }
             }
 
-            if willApplyBoundaryFade {
-                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.hasSpeechInTurn)
+            if skipIdleSilence {
+                return .direct(
+                    SpeechGateFrameResult(
+                        framesToSend: [],
+                        gateOpen: false,
+                        hasSpeechInTurn: state.hasSpeechInTurn
+                    )
+                )
             }
 
             return .direct(

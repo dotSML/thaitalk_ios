@@ -20,6 +20,143 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+test('SonioxSttSession recycles a fresh stream when total processed audio falls persistently behind sent audio', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const healthEvents: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      const socketIndex = sockets.length;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+          ws.send(JSON.stringify({ type: 'pong' }));
+          if (socketIndex === 1) {
+            setTimeout(() => {
+              ws.send(
+                JSON.stringify({
+                  tokens: [],
+                  reconnect_token: 'stale-token',
+                  last_request: 12,
+                  total_audio_proc_ms: 1,
+                })
+              );
+            }, 10);
+          }
+          return;
+        }
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_lag',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'auto',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 25,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      maxProcessingLagMs: 100,
+      refreshIdleDelayMs: 1,
+      maxBufferedBytes: 512_000,
+    });
+
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: (event) => healthEvents.push(event as unknown as Record<string, unknown>),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+
+    await waitForCondition(
+      () => sockets.length >= 1 && startPayloads.length >= 1,
+      1_000,
+      'first socket connected'
+    );
+    // Let the first socket deliver the initial (stale) reconnect metadata/proc watermark.
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Stream 200ms of non-silent audio while the server keeps total_audio_proc_ms at 1ms.
+    const pcm = Buffer.alloc(640);
+    for (let i = 0; i + 1 < pcm.length; i += 2) pcm.writeInt16LE(12000, i);
+    const frameBase64 = pcm.toString('base64');
+    for (let i = 0; i < 10; i++) {
+      session.sendAudioBase64(frameBase64);
+    }
+
+    await waitForCondition(
+      () => sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'lag-triggered fresh stream'
+    );
+
+    const recycled = startPayloads[1]!;
+    assert.equal(recycled.reconnect_token, undefined, 'lag recycle must not resume stale stream');
+    assert.equal(recycled.last_request, undefined, 'lag recycle must not resume stale stream');
+    assert.equal(recycled.model, 'stt-rt-v6');
+    assert.ok(
+      healthEvents.some(
+        (event) =>
+          event.code === 'asr_stall' &&
+          typeof event.detail === 'string' &&
+          event.detail.includes('sttLagMs=')
+      ),
+      'expected sttLagMs asr_stall health event'
+    );
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('SonioxSttSession sends agent_text and preserves reconnect_token/last_request across memory refresh recycle', async () => {
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });

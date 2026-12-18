@@ -70,6 +70,80 @@ final class LiveSpeechGateTests: XCTestCase {
         XCTAssertEqual(LiveSpeechGate.softOnsetMs, 40)
     }
 
+    func testFlushedPreRollIsRepaidBySkippingLaterIdleSilence() {
+        let gate = LiveSpeechGate(initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 200))
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = makeToneBase64(amplitude: 0.2)
+
+        // 10 x 20ms idle frames (200ms pre-roll window): send silence while buffering raw audio.
+        for idx in 0..<10 {
+            let idle = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0005,
+                    noiseFloor: 0.001,
+                    nowMs: Double(idx * 20),
+                    frameDurationMs: 20,
+                    applyBoundaryFade: false
+                )
+            )
+            XCTAssertFalse(idle.gateOpen)
+            XCTAssertEqual(idle.framesToSend, [silence])
+        }
+
+        // Onset flushes 10 pre-roll frames + current frame (11 frames = 220ms for a 20ms tick).
+        let onset = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                nowMs: 200,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertTrue(onset.gateOpen)
+        XCTAssertEqual(onset.framesToSend.count, 11)
+
+        // The next 10 closed frames must skip silence to repay the 200ms pre-roll debt,
+        // then normal silence resumes on the 11th frame.
+        for idx in 0..<10 {
+            let repay = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0005,
+                    noiseFloor: 0.001,
+                    nowMs: 220 + Double(idx * 20),
+                    frameDurationMs: 20,
+                    applyBoundaryFade: false
+                )
+            )
+            XCTAssertFalse(repay.gateOpen)
+            XCTAssertEqual(repay.framesToSend, [], "Expected skipped silence frame \(idx)")
+        }
+        let resumed = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0005,
+                noiseFloor: 0.001,
+                nowMs: 420,
+                frameDurationMs: 20,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertEqual(resumed.framesToSend, [silence])
+    }
+
     func testShortThaiUtteranceAndProcessorSpeechOpenPromptly() {
         let gate = LiveSpeechGate()
         let silence = PCMCodec.silenceBase64(sampleCount: 320)

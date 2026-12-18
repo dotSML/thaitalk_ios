@@ -14,6 +14,8 @@ export const SPEECH_GATE_COALESCE_SINGLE_MAX_BYTES = 6400;
 interface PreRollEntry {
   pcmBase64: string;
   samples16k: number;
+  /** True when an idle silence frame was already sent upstream for this captured audio. */
+  sentAsSilence: boolean;
 }
 
 export interface LiveSpeechGateConfig {
@@ -173,6 +175,12 @@ export class LiveSpeechGate {
   private config: LiveSpeechGateConfig = {};
   private preRoll: PreRollEntry[] = [];
   private preRollSamples = 0;
+  /**
+   * Samples of pre-roll audio already sent on speech onset ahead of wall-clock time.
+   * Repaid by suppressing an equal amount of subsequent idle silence so the upstream
+   * audio clock never drifts ahead of real time (which would accumulate STT lag).
+   */
+  private pendingSilenceSkipSamples = 0;
   private hangoverRemainingMs = 0;
   private consecutiveSoftMs = 0;
   private gateOpen = false;
@@ -247,6 +255,7 @@ export class LiveSpeechGate {
   reset(): void {
     this.preRoll = [];
     this.preRollSamples = 0;
+    this.pendingSilenceSkipSamples = 0;
     this.hangoverRemainingMs = 0;
     this.consecutiveSoftMs = 0;
     this.gateOpen = false;
@@ -459,6 +468,13 @@ export class LiveSpeechGate {
 
       if (wasClosed && this.preRoll.length > 0) {
         const flushed = this.preRoll.map((entry) => entry.pcmBase64);
+        // Only frames whose time was already represented by upstream silence add to the
+        // audio-clock debt. Frames captured during debt repayment were never sent at all.
+        for (const entry of this.preRoll) {
+          if (entry.sentAsSilence) {
+            this.pendingSilenceSkipSamples += entry.samples16k;
+          }
+        }
         this.preRoll = [];
         this.preRollSamples = 0;
         flushed.push(pcmBase64);
@@ -496,17 +512,45 @@ export class LiveSpeechGate {
       }
     }
 
+    this.gateOpen = false;
+
+    if (wasOpenAtStart && applyBoundaryFade) {
+      const faded = applyPcm16FadeOutBase64(
+        pcmBase64,
+        SPEECH_GATE_BOUNDARY_FADE_MS,
+        safeSampleRate
+      );
+      return {
+        framesToSend: [faded],
+        gateOpen: false,
+        hasSpeechInTurn: this.hasSpeechInTurn,
+      };
+    }
+
+    // Repay pre-roll audio sent ahead of real time by skipping idle silence frames.
+    // Skipping a whole frame can undershoot by at most one frame (<20 ms), which is safe.
+    const skipIdleSilence = this.pendingSilenceSkipSamples > 0;
+    if (skipIdleSilence) {
+      this.pendingSilenceSkipSamples = Math.max(
+        0,
+        this.pendingSilenceSkipSamples - safeSamples
+      );
+    }
+
     // Idle room: buffer raw audio locally for lossless pre-roll and send pure zero silence upstream.
     // Cap pre-roll tightly during playback so speaker echo never flushes ahead of a real barge-in.
     const preRollLimitSamples = playbackActive
       ? maxPlaybackPreRollSamples
       : maxIdlePreRollSamples;
-    this.gateOpen = false;
     if (preRollLimitSamples <= 0) {
       this.preRoll = [];
       this.preRollSamples = 0;
     } else {
-      this.preRoll.push({ pcmBase64, samples16k: safeSamples });
+      this.preRoll.push({
+        pcmBase64,
+        samples16k: safeSamples,
+        sentAsSilence: !skipIdleSilence,
+      });
       this.preRollSamples += safeSamples;
       while (this.preRoll.length > 1) {
         const oldest = this.preRoll[0];
@@ -520,14 +564,9 @@ export class LiveSpeechGate {
       }
     }
 
-    if (wasOpenAtStart && applyBoundaryFade) {
-      const faded = applyPcm16FadeOutBase64(
-        pcmBase64,
-        SPEECH_GATE_BOUNDARY_FADE_MS,
-        safeSampleRate
-      );
+    if (skipIdleSilence) {
       return {
-        framesToSend: [faded],
+        framesToSend: [],
         gateOpen: false,
         hasSpeechInTurn: this.hasSpeechInTurn,
       };

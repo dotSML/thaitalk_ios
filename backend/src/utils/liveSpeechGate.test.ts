@@ -53,6 +53,66 @@ test('LiveSpeechGate sends pure digital silence while idle and flushes bounded 4
   assert.equal(onset.framesToSend[onset.framesToSend.length - 1], 'raw-15');
 });
 
+test('LiveSpeechGate repays flushed pre-roll by skipping later idle silence so audio stays 1:1 with real time', () => {
+  const gate = new LiveSpeechGate({ hangoverMs: 0, preRollMs: 200 });
+
+  // 10 x 20ms idle frames (200ms pre-roll window); each sends silence while buffering raw audio.
+  for (let i = 0; i < 10; i++) {
+    const idle = gate.evaluateFrame({
+      pcmBase64: `idle-${i}`,
+      silenceBase64: 'ZERO',
+      samples16kLength: 320,
+      frameDurationMs: 20,
+      frameRms: 0.001,
+      noiseFloor: 0.001,
+      isProcessorSpeech: false,
+    });
+    assert.deepEqual(idle.framesToSend, ['ZERO']);
+  }
+
+  // Onset flushes 10 pre-roll frames + current frame (11 frames = 220ms for a 20ms tick).
+  const onset = gate.evaluateFrame({
+    pcmBase64: 'speech',
+    silenceBase64: 'ZERO',
+    samples16kLength: 320,
+    frameDurationMs: 20,
+    frameRms: 0.05,
+    noiseFloor: 0.001,
+    isProcessorSpeech: true,
+    applyBoundaryFade: false,
+  });
+  assert.equal(onset.gateOpen, true);
+  assert.equal(onset.framesToSend.length, 11);
+
+  // The next 10 closed frames must skip silence to repay the 200ms pre-roll debt,
+  // then normal silence resumes on the 11th frame.
+  for (let i = 0; i < 10; i++) {
+    const repay = gate.evaluateFrame({
+      pcmBase64: `idle-after-${i}`,
+      silenceBase64: 'ZERO',
+      samples16kLength: 320,
+      frameDurationMs: 20,
+      frameRms: 0.001,
+      noiseFloor: 0.001,
+      isProcessorSpeech: false,
+      applyBoundaryFade: false,
+    });
+    assert.equal(repay.gateOpen, false);
+    assert.deepEqual(repay.framesToSend, []);
+  }
+  const resumed = gate.evaluateFrame({
+    pcmBase64: 'idle-resumed',
+    silenceBase64: 'ZERO',
+    samples16kLength: 320,
+    frameDurationMs: 20,
+    frameRms: 0.001,
+    noiseFloor: 0.001,
+    isProcessorSpeech: false,
+    applyBoundaryFade: false,
+  });
+  assert.deepEqual(resumed.framesToSend, ['ZERO']);
+});
+
 test('LiveSpeechGate keeps streaming raw audio through hangover so soft Thai endings are preserved, then returns to silence', () => {
   const gate = new LiveSpeechGate();
 
