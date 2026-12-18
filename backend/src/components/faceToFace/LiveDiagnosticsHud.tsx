@@ -99,6 +99,14 @@ export const LiveDiagnosticsHud: React.FC<LiveDiagnosticsHudProps> = ({
   const fullModel = diagnostics?.sessionModel || effectiveLiveModel;
   const shortModel = formatShortModel(fullModel);
   const sttRegion = diagnostics?.sttRegion ?? telemetry?.sttRegion ?? null;
+  const sttBackend = diagnostics?.sttBackend ?? telemetry?.sttBackend ?? null;
+  const sttLabel = sttBackend
+    ? sttBackend === 'gemini-transcribe-live-1'
+      ? 'Gemini STT'
+      : sttBackend === 'soniox-stt-rt-v6'
+      ? 'Soniox STT'
+      : sttBackend
+    : null;
   const isFullDuplex = Boolean(diagnostics?.isFullDuplex);
   const duplexFallbackReason = diagnostics?.duplexFallbackReason ?? null;
   const frameRms = diagnostics?.frameRms ?? 0;
@@ -187,6 +195,11 @@ export const LiveDiagnosticsHud: React.FC<LiveDiagnosticsHudProps> = ({
           >
             {shortModel}
           </span>
+          {sttLabel && (
+            <span className="px-1 py-px rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 shrink-0">
+              {sttLabel}
+            </span>
+          )}
           {sttRegion && (
             <span className="px-1 py-px rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 uppercase shrink-0">
               {sttRegion}
@@ -299,6 +312,7 @@ export const LiveDiagnosticsHud: React.FC<LiveDiagnosticsHudProps> = ({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span className="text-slate-500 uppercase">PIPE</span>
             <span className="text-slate-100">{fullModel}</span>
+            <span>stt:{sttBackend ?? 'builtin'}</span>
             <span>reg:{sttRegion ?? '—'}</span>
             <span>st:{liveState}</span>
             <span>

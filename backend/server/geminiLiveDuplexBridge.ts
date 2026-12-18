@@ -1,0 +1,962 @@
+import { GoogleGenAI } from '@google/genai';
+import type {
+  ContextMessage,
+  LanguageCode,
+  PartnerProfile,
+  SpeakerGender,
+  ToneRegister,
+} from '../src/types/translator.ts';
+import {
+  GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE,
+  GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS,
+  GEMINI_LIVE_DUPLEX_MODEL,
+  buildDuplexSilencePcmBase64,
+  buildGeminiLiveDuplexInteractionConfig,
+  buildGeminiLiveDuplexInterpretationInstruction,
+  resamplePcm16Base64ForDuplex,
+  resolveDuplexDirectionTarget,
+  resolveDuplexLanguagePair,
+} from '../src/utils/geminiLiveDuplexLogic.ts';
+import type {
+  ClientPlaybackStateEvent,
+  SanitizedAmbientUpdate,
+  SanitizedGatheringSpeakerUpdate,
+  SanitizedMemoryUpdate,
+} from '../src/utils/liveProtocolLogic.ts';
+import type {
+  ConnectUnifiedLiveBridgeOptions,
+  LivePlaybackProgressEvent,
+  LiveTurnLanguagePair,
+  SonioxLiveBridgeController,
+} from './liveBridgeTypes.ts';
+
+export interface DuplexSessionLike {
+  readonly interactionId?: string;
+  send(event: Record<string, unknown>): Promise<void> | void;
+  receive(): AsyncIterable<Record<string, unknown>>;
+  complete?(): Promise<void> | void;
+  cancel?(): Promise<void> | void;
+  detach?(): void;
+  close?(): void;
+}
+
+export interface OpenGeminiLiveDuplexSessionParams {
+  apiKey: string;
+  instruction: string;
+  inputSampleRate: 16000;
+  /** Set on reconnect to resume the same interaction. */
+  interactionId?: string;
+}
+
+export type OpenGeminiLiveDuplexSessionFn = (
+  params: OpenGeminiLiveDuplexSessionParams
+) => Promise<DuplexSessionLike>;
+
+export interface GeminiLiveDuplexBridgeOptions
+  extends ConnectUnifiedLiveBridgeOptions {
+  duplexApiKey?: string;
+  /** Deterministic test seam. */
+  openDuplexSession?: OpenGeminiLiveDuplexSessionFn;
+}
+
+const DUPLEX_RECONNECT_DELAYS_MS = [200, 600, 1200] as const;
+const DUPLEX_SILENCE_KEEPALIVE_B64 = buildDuplexSilencePcmBase64(
+  GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE
+);
+const DUPLEX_MAX_QUEUED_AUDIO_CHUNKS = 64;
+const DUPLEX_MODEL_TURN_QUIET_MS = 700;
+const DUPLEX_MODEL_TURN_HARD_QUIET_MS = 1000;
+const DUPLEX_INPUT_ONLY_SETTLE_MS = 1500;
+const DUPLEX_AUDIO_TARGET_WAIT_MS = 250;
+
+function toDuplexSession(
+  connection: {
+    send(event: unknown): Promise<void>;
+    receive(): AsyncIterable<unknown>;
+    complete(): Promise<void>;
+    cancel(): Promise<void>;
+    detach(): void;
+  },
+  interactionId: string
+): DuplexSessionLike {
+  return {
+    interactionId,
+    send: (event) => connection.send(event),
+    receive: () => connection.receive() as AsyncIterable<Record<string, unknown>>,
+    complete: () => connection.complete(),
+    cancel: () => connection.cancel(),
+    detach: () => connection.detach(),
+  };
+}
+
+async function defaultOpenGeminiLiveDuplexSession(
+  params: OpenGeminiLiveDuplexSessionParams
+): Promise<DuplexSessionLike> {
+  const ai = new GoogleGenAI({ apiKey: params.apiKey, apiVersion: 'v1beta' });
+  let interactionId = params.interactionId;
+  if (!interactionId) {
+    const config = buildGeminiLiveDuplexInteractionConfig({
+      instruction: params.instruction,
+      inputSampleRate: params.inputSampleRate,
+    });
+    const interaction = await ai.interactions.create(config as never);
+    interactionId = interaction.id;
+  }
+  const connection = await ai.interactions.connect(interactionId, {
+    transport: 'websocket',
+    api_version: 'v1beta',
+  });
+  return toDuplexSession(connection, interactionId);
+}
+
+interface DuplexTurn {
+  id: number;
+  inputText: string;
+  provisionalInputText: string;
+  finalInputText: string;
+  outputText: string;
+  sourceLang?: LanguageCode;
+  targetLang?: LanguageCode;
+  pendingAudio: string[];
+  audioStreamActive: boolean;
+  audioStopped: boolean;
+  hasModelActivity: boolean;
+  hasAudio: boolean;
+  cancelled: boolean;
+  completed: boolean;
+  createdAt: number;
+  lastAudioAt: number;
+  completionTimer: ReturnType<typeof setTimeout> | null;
+  inputOnlyTimer: ReturnType<typeof setTimeout> | null;
+  audioTargetTimer: ReturnType<typeof setTimeout> | null;
+  modelTranscriptStopped: boolean;
+}
+
+interface TranscriptState {
+  turnId: number;
+  interimText: string;
+  finalText: string;
+}
+
+export async function connectGeminiLiveDuplexBridge(
+  options: GeminiLiveDuplexBridgeOptions
+): Promise<SonioxLiveBridgeController> {
+  const { params, isAborted } = options;
+  const apiKey =
+    options.duplexApiKey?.trim() ||
+    options.geminiApiKey?.trim() ||
+    process.env.GEMINI_API_KEY?.trim() ||
+    '';
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please check your Secrets settings.'
+    );
+  }
+  const openSessionFn =
+    options.openDuplexSession ?? defaultOpenGeminiLiveDuplexSession;
+  const inputSampleRate = params.inputSampleRate === 8000 ? 8000 : 16000;
+  const initialInstruction = buildGeminiLiveDuplexInterpretationInstruction({
+    direction: params.direction,
+    partnerLang: params.partnerLang,
+    tone: params.tone,
+    enSpeakerName: params.enSpeakerName,
+    thSpeakerName: params.thSpeakerName,
+    scenePreset: params.scenePreset,
+    sessionGlossary: params.sessionGlossary,
+    speakerMemory: params.speakerMemory,
+    partnerProfile: params.partnerProfile,
+  });
+
+  let closed = false;
+  let session: DuplexSessionLike | null = null;
+  let interactionId: string | undefined;
+  let outputMuted = Boolean(params.textOnly);
+  let reconnecting = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  let lastClientAudioSentAt = 0;
+  let nextTurnId = 1;
+  let activeOutputTurnId: number | null = null;
+
+  const turns = new Map<number, DuplexTurn>();
+  const openInputTurnIds: number[] = [];
+  const userTranscripts = new Map<string, TranscriptState>();
+  const modelTranscripts = new Map<string, TranscriptState>();
+  const streamToTurnId = new Map<string, number>();
+  const pendingAudioWhileReconnecting: string[] = [];
+  const initialDevConfig = { ...(params.devConfig ?? {}) };
+  let currentTone: ToneRegister = params.tone;
+  let currentEnGender: SpeakerGender = params.enSpeakerGender;
+  let currentThGender: SpeakerGender = params.thSpeakerGender;
+  const pendingRestartKeys = new Set<string>();
+
+  const isInactive = () => closed || isAborted();
+
+  const clearTurnTimers = (turn: DuplexTurn) => {
+    if (turn.completionTimer) {
+      clearTimeout(turn.completionTimer);
+      turn.completionTimer = null;
+    }
+    if (turn.inputOnlyTimer) {
+      clearTimeout(turn.inputOnlyTimer);
+      turn.inputOnlyTimer = null;
+    }
+    if (turn.audioTargetTimer) {
+      clearTimeout(turn.audioTargetTimer);
+      turn.audioTargetTimer = null;
+    }
+  };
+
+  const getTurnLangs = (turn: DuplexTurn): LiveTurnLanguagePair =>
+    resolveDuplexLanguagePair({
+      direction: params.direction,
+      partnerLang: params.partnerLang,
+      sourceText: turn.inputText || turn.provisionalInputText,
+      outputText: turn.outputText,
+    });
+
+  const updateTurnLangs = (turn: DuplexTurn) => {
+    const langs = getTurnLangs(turn);
+    turn.sourceLang = langs.sourceLang;
+    turn.targetLang = langs.targetLang;
+    return langs;
+  };
+
+  const createTurn = (): DuplexTurn => {
+    const turn: DuplexTurn = {
+      id: nextTurnId++,
+      inputText: '',
+      provisionalInputText: '',
+      finalInputText: '',
+      outputText: '',
+      pendingAudio: [],
+      audioStreamActive: false,
+      audioStopped: false,
+      hasModelActivity: false,
+      hasAudio: false,
+      cancelled: false,
+      completed: false,
+      createdAt: Date.now(),
+      lastAudioAt: 0,
+      completionTimer: null,
+      inputOnlyTimer: null,
+      audioTargetTimer: null,
+      modelTranscriptStopped: false,
+    };
+    turns.set(turn.id, turn);
+    return turn;
+  };
+
+  const removeFromOpenInputQueue = (turnId: number) => {
+    const idx = openInputTurnIds.indexOf(turnId);
+    if (idx >= 0) openInputTurnIds.splice(idx, 1);
+  };
+
+  const bindModelTurn = (): DuplexTurn => {
+    if (activeOutputTurnId !== null) {
+      const active = turns.get(activeOutputTurnId);
+      if (active && !active.completed && !active.cancelled) return active;
+    }
+    while (openInputTurnIds.length > 0) {
+      const id = openInputTurnIds.shift()!;
+      const candidate = turns.get(id);
+      if (candidate && !candidate.completed && !candidate.cancelled) {
+        activeOutputTurnId = id;
+        return candidate;
+      }
+    }
+    const turn = createTurn();
+    activeOutputTurnId = turn.id;
+    return turn;
+  };
+
+  const completeTurn = (turn: DuplexTurn, empty: boolean) => {
+    if (turn.completed || isInactive()) return;
+    turn.completed = true;
+    clearTurnTimers(turn);
+    removeFromOpenInputQueue(turn.id);
+    if (activeOutputTurnId === turn.id) activeOutputTurnId = null;
+    for (const [streamId, mappedTurnId] of streamToTurnId.entries()) {
+      if (mappedTurnId === turn.id) streamToTurnId.delete(streamId);
+    }
+    const langs = updateTurnLangs(turn);
+    options.onTurnComplete(empty, turn.id, {
+      sourceLang: langs.sourceLang,
+      targetLang: langs.targetLang,
+    });
+  };
+
+  const scheduleCompletion = (turn: DuplexTurn, delayMs: number) => {
+    if (turn.completed || isInactive()) return;
+    if (turn.completionTimer) clearTimeout(turn.completionTimer);
+    turn.completionTimer = setTimeout(() => {
+      turn.completionTimer = null;
+      if (isInactive() || turn.completed) return;
+      if (!turn.hasModelActivity && !turn.modelTranscriptStopped) {
+        completeTurn(turn, true);
+        return;
+      }
+      completeTurn(turn, false);
+    }, delayMs);
+    turn.completionTimer.unref?.();
+  };
+
+  const armInputOnlySettle = (turn: DuplexTurn) => {
+    if (turn.completed || turn.hasModelActivity) return;
+    if (turn.inputOnlyTimer) clearTimeout(turn.inputOnlyTimer);
+    turn.inputOnlyTimer = setTimeout(() => {
+      turn.inputOnlyTimer = null;
+      if (isInactive() || turn.completed || turn.hasModelActivity) return;
+      // A user turn may still receive a delayed model response; only settle if
+      // no output activity showed up at all and the turn is no longer active.
+      completeTurn(turn, true);
+    }, DUPLEX_INPUT_ONLY_SETTLE_MS);
+    turn.inputOnlyTimer.unref?.();
+  };
+
+  const markModelActivity = (turn: DuplexTurn) => {
+    turn.hasModelActivity = true;
+    if (turn.inputOnlyTimer) {
+      clearTimeout(turn.inputOnlyTimer);
+      turn.inputOnlyTimer = null;
+    }
+  };
+
+  const emitAudioChunk = (
+    turn: DuplexTurn,
+    base64Pcm: string,
+    targetLang: LanguageCode
+  ) => {
+    if (isInactive() || turn.completed || turn.cancelled || outputMuted) return;
+    if (!base64Pcm) return;
+    options.onAudioChunk(base64Pcm, turn.id, targetLang);
+    turn.hasAudio = true;
+    turn.lastAudioAt = Date.now();
+    options.onTurnProgress?.(turn.id);
+  };
+
+  const flushPendingAudio = (turn: DuplexTurn, force = false) => {
+    if (turn.pendingAudio.length === 0) return;
+    const langs = updateTurnLangs(turn);
+    // In Auto mode wait for a transcript hint unless the short wait expired.
+    const directionTarget = resolveDuplexDirectionTarget(
+      params.direction,
+      params.partnerLang
+    );
+    if (
+      !force &&
+      params.direction === 'auto' &&
+      !directionTarget &&
+      !turn.inputText &&
+      !turn.provisionalInputText &&
+      !turn.outputText
+    ) {
+      return;
+    }
+    const queued = turn.pendingAudio.splice(0);
+    for (const chunk of queued) {
+      emitAudioChunk(turn, chunk, langs.targetLang);
+    }
+  };
+
+  const enqueueOrEmitAudio = (turn: DuplexTurn, base64Pcm: string) => {
+    if (isInactive() || turn.completed || turn.cancelled || outputMuted) return;
+    if (!base64Pcm) return;
+    markModelActivity(turn);
+    turn.audioStreamActive = true;
+    turn.audioStopped = false;
+    const directionTarget = resolveDuplexDirectionTarget(
+      params.direction,
+      params.partnerLang
+    );
+    const hasTextHint = Boolean(
+      turn.inputText || turn.provisionalInputText || turn.outputText
+    );
+    if (params.direction === 'auto' && !directionTarget && !hasTextHint) {
+      turn.pendingAudio.push(base64Pcm);
+      if (turn.pendingAudio.length > 32) turn.pendingAudio.shift();
+      if (!turn.audioTargetTimer) {
+        turn.audioTargetTimer = setTimeout(() => {
+          turn.audioTargetTimer = null;
+          flushPendingAudio(turn, true);
+        }, DUPLEX_AUDIO_TARGET_WAIT_MS);
+        turn.audioTargetTimer.unref?.();
+      }
+      return;
+    }
+    const langs = updateTurnLangs(turn);
+    emitAudioChunk(turn, base64Pcm, langs.targetLang);
+  };
+
+  const onUserTranscriptStart = (transcriptId: string) => {
+    if (userTranscripts.has(transcriptId)) return;
+    const turn = createTurn();
+    userTranscripts.set(transcriptId, {
+      turnId: turn.id,
+      interimText: '',
+      finalText: '',
+    });
+    openInputTurnIds.push(turn.id);
+  };
+
+  const onUserTranscriptDelta = (
+    transcriptId: string,
+    text: string,
+    isFinalDelta: boolean
+  ) => {
+    if (!text) return;
+    let state = userTranscripts.get(transcriptId);
+    if (!state) {
+      onUserTranscriptStart(transcriptId);
+      state = userTranscripts.get(transcriptId);
+      if (!state) return;
+    }
+    const turn = turns.get(state.turnId);
+    if (!turn || turn.completed) return;
+    if (isFinalDelta) {
+      state.finalText += text;
+      turn.finalInputText = state.finalText;
+    } else {
+      state.interimText += text;
+      turn.provisionalInputText = state.interimText;
+      const langs = updateTurnLangs(turn);
+      flushPendingAudio(turn);
+      options.onInputTranscript(state.interimText, turn.id, {
+        ...langs,
+        provisional: true,
+      });
+    }
+  };
+
+  const onUserTranscriptStop = (transcriptId: string) => {
+    const state = userTranscripts.get(transcriptId);
+    if (!state) return;
+    userTranscripts.delete(transcriptId);
+    const turn = turns.get(state.turnId);
+    if (!turn || turn.completed) return;
+    const finalText = state.finalText || state.interimText;
+    const langs = updateTurnLangs(turn);
+    if (state.interimText) {
+      options.onInputTranscript('', turn.id, {
+        ...langs,
+        provisional: true,
+      });
+    }
+    turn.provisionalInputText = '';
+    turn.inputText = finalText;
+    if (finalText) {
+      options.onInputTranscript(finalText, turn.id, {
+        ...langs,
+        echoFiltered: true,
+      });
+    }
+    flushPendingAudio(turn);
+    if (!turn.hasModelActivity) armInputOnlySettle(turn);
+  };
+
+  const onModelTranscriptStart = (transcriptId: string) => {
+    if (modelTranscripts.has(transcriptId)) return;
+    const turn = bindModelTurn();
+    markModelActivity(turn);
+    modelTranscripts.set(transcriptId, {
+      turnId: turn.id,
+      interimText: '',
+      finalText: '',
+    });
+  };
+
+  const onModelTranscriptDelta = (
+    transcriptId: string,
+    text: string,
+    isFinalDelta: boolean
+  ) => {
+    let state = modelTranscripts.get(transcriptId);
+    if (!state) {
+      onModelTranscriptStart(transcriptId);
+      state = modelTranscripts.get(transcriptId);
+      if (!state) return;
+    }
+    const turn = turns.get(state.turnId);
+    if (!turn || turn.completed) return;
+    markModelActivity(turn);
+    if (isFinalDelta) {
+      state.finalText += text;
+      turn.outputText = (turn.outputText + text).slice(0, 8000);
+    } else {
+      state.interimText += text;
+    }
+    updateTurnLangs(turn);
+    flushPendingAudio(turn);
+    scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+  };
+
+  const onModelTranscriptStop = (transcriptId: string) => {
+    const state = modelTranscripts.get(transcriptId);
+    if (!state) return;
+    modelTranscripts.delete(transcriptId);
+    const turn = turns.get(state.turnId);
+    if (!turn || turn.completed) return;
+    markModelActivity(turn);
+    const finalText = (state.finalText || state.interimText).trim();
+    turn.modelTranscriptStopped = true;
+    const langs = updateTurnLangs(turn);
+    if (finalText) {
+      options.onOutputTranscript(finalText, turn.id, langs);
+    } else if (turn.hasAudio) {
+      // Audio-only output: settle without an empty output transcript.
+    }
+    if (!turn.hasAudio) {
+      // Transcript-only turn: complete promptly once stopped.
+      scheduleCompletion(turn, DUPLEX_MODEL_TURN_QUIET_MS);
+    } else {
+      scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+    }
+  };
+
+  const resolveStreamTurn = (streamId: string, forceNew = false): DuplexTurn => {
+    const mapped = streamToTurnId.get(streamId);
+    const existing = mapped !== undefined ? turns.get(mapped) : undefined;
+    // Normal appends may resolve to a cancelled turn so trailing chunks are
+    // dropped; a new output.audio.start forces a fresh active turn.
+    if (!forceNew && existing) return existing;
+    if (
+      forceNew &&
+      existing &&
+      !existing.completed &&
+      !existing.cancelled
+    ) {
+      return existing;
+    }
+    const candidate = bindModelTurn();
+    const fresh =
+      candidate.completed || candidate.cancelled ? createTurn() : candidate;
+    if (fresh.id !== candidate.id) activeOutputTurnId = fresh.id;
+    streamToTurnId.set(streamId, fresh.id);
+    return fresh;
+  };
+
+  const onOutputAudioEvent = (
+    eventType: 'output.audio.start' | 'output.audio.append' | 'output.audio.stop',
+    event: Record<string, unknown>
+  ) => {
+    const streamId =
+      typeof event.stream_id === 'string' ? event.stream_id : '_default';
+    if (eventType === 'output.audio.start') {
+      const turn = resolveStreamTurn(streamId, true);
+      markModelActivity(turn);
+      turn.audioStreamActive = true;
+      turn.audioStopped = false;
+      scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+      return;
+    }
+    if (eventType === 'output.audio.append') {
+      const turn = resolveStreamTurn(streamId);
+      const data = typeof event.data === 'string' ? event.data : '';
+      if (data) enqueueOrEmitAudio(turn, data);
+      scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+      return;
+    }
+    // output.audio.stop
+    const turnId = streamToTurnId.get(streamId) ?? activeOutputTurnId;
+    if (turnId === null || turnId === undefined) return;
+    const turn = turns.get(turnId);
+    if (!turn || turn.completed) return;
+    if (turn.cancelled) {
+      streamToTurnId.delete(streamId);
+      return;
+    }
+    turn.audioStopped = true;
+    turn.audioStreamActive = false;
+    const delay = turn.modelTranscriptStopped
+      ? DUPLEX_MODEL_TURN_QUIET_MS
+      : DUPLEX_MODEL_TURN_HARD_QUIET_MS;
+    scheduleCompletion(turn, delay);
+  };
+
+  const handleEvent = (event: Record<string, unknown>) => {
+    if (isInactive()) return;
+    const eventType =
+      typeof event.event_type === 'string' ? event.event_type : '';
+    if (!eventType) return;
+
+    switch (eventType) {
+      case 'interaction.requires_reconnection':
+        scheduleReconnect('server requested reconnection');
+        return;
+      case 'interaction.failed':
+      case 'error': {
+        const err = event.error as { message?: unknown } | undefined;
+        const detail =
+          typeof err?.message === 'string'
+            ? err.message
+            : 'Gemini Live Duplex reported an error.';
+        options.onRuntimeError(detail);
+        handleFatalClose(1011, detail);
+        return;
+      }
+      case 'interaction.cancelled':
+      case 'interaction.completed':
+        if (reconnecting || closed) return;
+        handleFatalClose(1000, 'Gemini Live Duplex interaction ended.');
+        return;
+      case 'output.transcript.start': {
+        const transcriptId =
+          typeof event.transcript_id === 'string'
+            ? event.transcript_id
+            : `tr_${Math.random().toString(36).slice(2)}`;
+        const source = event.source === 'user' ? 'user' : 'model';
+        if (source === 'user') onUserTranscriptStart(transcriptId);
+        else onModelTranscriptStart(transcriptId);
+        return;
+      }
+      case 'output.transcript.delta': {
+        const transcriptId =
+          typeof event.transcript_id === 'string' ? event.transcript_id : '';
+        const text = typeof event.text === 'string' ? event.text : '';
+        const isInterim = event.transcription_type === 'interim';
+        if (!transcriptId || !text) return;
+        if (userTranscripts.has(transcriptId)) {
+          onUserTranscriptDelta(transcriptId, text, !isInterim);
+        } else if (modelTranscripts.has(transcriptId)) {
+          onModelTranscriptDelta(transcriptId, text, !isInterim);
+        } else {
+          // Missing start event: infer the source from which map is relevant.
+          onModelTranscriptStart(transcriptId);
+          onModelTranscriptDelta(transcriptId, text, !isInterim);
+        }
+        return;
+      }
+      case 'output.transcript.stop': {
+        const transcriptId =
+          typeof event.transcript_id === 'string' ? event.transcript_id : '';
+        if (!transcriptId) return;
+        if (userTranscripts.has(transcriptId)) {
+          onUserTranscriptStop(transcriptId);
+        } else if (modelTranscripts.has(transcriptId)) {
+          onModelTranscriptStop(transcriptId);
+        }
+        return;
+      }
+      case 'output.audio.start':
+      case 'output.audio.append':
+      case 'output.audio.stop':
+        onOutputAudioEvent(eventType, event);
+        return;
+      case 'output.interrupted': {
+        const targetId = activeOutputTurnId;
+        if (targetId !== null) cancelOutputTurn(targetId);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  const cancelOutputTurn = (turnId?: number) => {
+    const target =
+      turnId !== undefined
+        ? turns.get(turnId)
+        : activeOutputTurnId !== null
+        ? turns.get(activeOutputTurnId)
+        : undefined;
+    if (!target) return;
+    target.cancelled = true;
+    target.pendingAudio.length = 0;
+    if (target.audioTargetTimer) {
+      clearTimeout(target.audioTargetTimer);
+      target.audioTargetTimer = null;
+    }
+    if (activeOutputTurnId === target.id) activeOutputTurnId = null;
+    // Keep stream mappings until output.audio.stop so trailing chunks for the
+    // cancelled turn are dropped instead of re-binding to a fresh turn.
+  };
+
+  const clearAllTurnTimers = () => {
+    for (const turn of turns.values()) clearTurnTimers(turn);
+  };
+
+  const handleFatalClose = (code: number, reason: string) => {
+    if (closed) return;
+    closed = true;
+    clearTimers();
+    clearAllTurnTimers();
+    const current = session;
+    session = null;
+    try {
+      current?.detach?.();
+    } catch {
+      // ignore
+    }
+    options.onRuntimeClose(code, reason);
+  };
+
+  const clearTimers = () => {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const startReceiveLoop = (current: DuplexSessionLike) => {
+    void (async () => {
+      try {
+        for await (const event of current.receive()) {
+          if (closed || isAborted()) break;
+          if (session !== current && !reconnecting) break;
+          if (session !== current) break;
+          handleEvent(event);
+          if (reconnecting) break;
+          if (event.event_type === 'interaction.requires_reconnection') break;
+        }
+      } catch (err) {
+        if (closed || isAborted() || session !== current) return;
+        if (reconnecting) return;
+        scheduleReconnect(
+          err instanceof Error ? err.message : 'Duplex receive stream failed.'
+        );
+        return;
+      }
+      if (closed || isAborted() || session !== current || reconnecting) return;
+      scheduleReconnect('Duplex receive stream ended.');
+    })();
+  };
+
+  const flushPendingAudioWhileReconnecting = () => {
+    if (!session || pendingAudioWhileReconnecting.length === 0) return;
+    const queued = pendingAudioWhileReconnecting.splice(0);
+    for (const data of queued) {
+      void Promise.resolve(
+        session.send({ event_type: 'input.audio.append', data })
+      ).catch(() => {
+        // Ignore dropped flush frames.
+      });
+    }
+  };
+
+  const scheduleReconnect = (reason: string) => {
+    if (closed || isAborted() || reconnecting || reconnectTimer) return;
+    if (reconnectAttempt >= DUPLEX_RECONNECT_DELAYS_MS.length) {
+      options.onRuntimeError(
+        `Gemini Live Duplex connection lost: ${reason}`
+      );
+      handleFatalClose(1011, reason);
+      return;
+    }
+    const delay = DUPLEX_RECONNECT_DELAYS_MS[reconnectAttempt] ?? 1200;
+    reconnectAttempt += 1;
+    reconnecting = true;
+    const previous = session;
+    session = null;
+    try {
+      previous?.detach?.();
+    } catch {
+      // ignore
+    }
+    options.onHealthEvent?.({
+      code: 'asr_stall',
+      severity: 'warn',
+      message: 'Reconnecting full-duplex interpreter…',
+      detail: reason,
+    });
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void (async () => {
+        if (closed || isAborted()) {
+          reconnecting = false;
+          return;
+        }
+        try {
+          const next = await openSessionFn({
+            apiKey,
+            instruction: initialInstruction,
+            inputSampleRate: GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE,
+            interactionId,
+          });
+          if (closed || isAborted()) {
+            try {
+              next.detach?.();
+            } catch {
+              // ignore
+            }
+            reconnecting = false;
+            return;
+          }
+          interactionId = next.interactionId ?? interactionId;
+          session = next;
+          reconnecting = false;
+          reconnectAttempt = 0;
+          flushPendingAudioWhileReconnecting();
+          startReceiveLoop(next);
+        } catch (err) {
+          reconnecting = false;
+          scheduleReconnect(
+            err instanceof Error ? err.message : 'Duplex reconnect failed.'
+          );
+        }
+      })();
+    }, delay);
+    reconnectTimer.unref?.();
+  };
+
+  const initialSession = await openSessionFn({
+    apiKey,
+    instruction: initialInstruction,
+    inputSampleRate: GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE,
+  });
+  if (closed || isAborted()) {
+    try {
+      initialSession.detach?.();
+    } catch {
+      // ignore
+    }
+    throw new Error('Client disconnected during Gemini Live Duplex setup.');
+  }
+  session = initialSession;
+  interactionId = initialSession.interactionId;
+  startReceiveLoop(initialSession);
+
+  keepaliveTimer = setInterval(() => {
+    if (closed || isAborted() || reconnecting || !session) return;
+    if (Date.now() - lastClientAudioSentAt < GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS) {
+      return;
+    }
+    void Promise.resolve(
+      session.send({
+        event_type: 'input.audio.append',
+        data: DUPLEX_SILENCE_KEEPALIVE_B64,
+      })
+    ).catch(() => {
+      // Ignore keepalive send race during reconnect.
+    });
+  }, GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS);
+  keepaliveTimer.unref?.();
+
+  const controller: SonioxLiveBridgeController = {
+    model: GEMINI_LIVE_DUPLEX_MODEL,
+    sendAudioBase64: (base64Pcm: string) => {
+      if (closed || isAborted() || !base64Pcm) return;
+      const data = resamplePcm16Base64ForDuplex(base64Pcm, inputSampleRate);
+      if (!data) return;
+      if (!session || reconnecting) {
+        pendingAudioWhileReconnecting.push(data);
+        if (
+          pendingAudioWhileReconnecting.length >
+          DUPLEX_MAX_QUEUED_AUDIO_CHUNKS
+        ) {
+          pendingAudioWhileReconnecting.shift();
+        }
+        return;
+      }
+      lastClientAudioSentAt = Date.now();
+      try {
+        void Promise.resolve(
+          session.send({ event_type: 'input.audio.append', data })
+        ).catch(() => {
+          scheduleReconnect('Duplex audio send failed.');
+        });
+      } catch {
+        scheduleReconnect('Duplex audio send failed.');
+      }
+    },
+    onActivityEnd: () => {
+      // Duplex is continuous and does not support manual VAD/turn boundaries.
+    },
+    onAudioStreamEnd: () => {
+      // Duplex is continuous; client mic end does not close the interaction.
+    },
+    onToneUpdate: (nextTone: ToneRegister) => {
+      if (nextTone === currentTone) return;
+      currentTone = nextTone;
+      pendingRestartKeys.add('tone');
+    },
+    onGenderUpdate: (
+      nextEnGender: SpeakerGender,
+      nextThGender: SpeakerGender
+    ) => {
+      if (nextEnGender === currentEnGender && nextThGender === currentThGender) {
+        return;
+      }
+      currentEnGender = nextEnGender;
+      currentThGender = nextThGender;
+      pendingRestartKeys.add('gender');
+    },
+    onVoiceOutputUpdate: (muted: boolean) => {
+      outputMuted = Boolean(muted);
+    },
+    onContextSeed: (_turns: ContextMessage[]) => {
+      // Context seeding is setup-only on Live Interactions.
+    },
+    onCancelPlayback: (turnId?: number) => {
+      if (closed) return;
+      cancelOutputTurn(turnId);
+    },
+    onPlaybackState: (_event: ClientPlaybackStateEvent) => {
+      // Playback state is client-managed; Duplex has no server interrupt event.
+    },
+    onPlaybackProgress: (_event: LivePlaybackProgressEvent) => {
+      // Optional progress tracking is not emitted by the Duplex bridge.
+    },
+    updatePartnerProfile: (_profile: PartnerProfile | null) => {
+      pendingRestartKeys.add('partnerProfile');
+    },
+    updateMemory: (_update: SanitizedMemoryUpdate) => {
+      pendingRestartKeys.add('memory');
+    },
+    updateAmbient: (_update: SanitizedAmbientUpdate) => {
+      // Duplex handles noise filtering internally.
+    },
+    updateGatheringSpeaker: (_update: SanitizedGatheringSpeakerUpdate) => {
+      // Gathering is not supported with Duplex.
+    },
+    updateDevConfig: (overrides) => {
+      const pending = Object.keys(overrides).filter(
+        (key) => overrides[key as keyof typeof overrides] !== initialDevConfig[key as keyof typeof initialDevConfig]
+      );
+      for (const key of pending) pendingRestartKeys.add(key);
+      return { appliedDevConfig: {}, pendingRestartKeys: Array.from(pendingRestartKeys) };
+    },
+    getAppliedDevConfig: () => ({}),
+    getSttRegion: () => null,
+    close: () => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      clearAllTurnTimers();
+      const current = session;
+      session = null;
+      if (current) {
+        try {
+          const completion = current.complete?.();
+          if (completion && typeof completion.finally === 'function') {
+            void completion
+              .catch(() => {
+                // ignore
+              })
+              .finally(() => {
+                try {
+                  current.detach?.();
+                } catch {
+                  // ignore
+                }
+              });
+          } else {
+            current.detach?.();
+          }
+        } catch {
+          try {
+            current.detach?.();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+  };
+
+  return controller;
+}

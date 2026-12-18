@@ -4,6 +4,7 @@ import type {
   LiveModelId,
   LiveModelProvider,
   LivePipelineKind,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   SpeakerGender,
@@ -20,6 +21,11 @@ import {
   LIVE_TTS_OPTIONS,
 } from './liveModels.ts';
 import {
+  DEFAULT_LIVE_STT,
+  isLiveSttBackend,
+  LIVE_STT_OPTIONS,
+} from './liveSttModels.ts';
+import {
   fetchWithTimeout,
   RequestTimeoutError,
   resolveTtsTimeoutMs,
@@ -32,6 +38,16 @@ export interface LiveCapabilitiesModel {
   available: boolean;
   supportsGathering: boolean;
   supportsTtsSelection: boolean;
+  supportsSttSelection: boolean;
+  experimental?: boolean;
+}
+
+export interface LiveCapabilitiesSttBackend {
+  id: LiveSttBackend;
+  provider: 'gemini' | 'soniox';
+  available: boolean;
+  supportsDiarization?: boolean;
+  supportsConfidence?: boolean;
 }
 
 export interface LiveCapabilitiesTtsBackend {
@@ -58,6 +74,8 @@ export interface LiveCapabilities {
   models: LiveCapabilitiesModel[];
   defaultTts: LiveTtsBackend;
   ttsBackends: LiveCapabilitiesTtsBackend[];
+  defaultStt?: LiveSttBackend;
+  sttBackends?: LiveCapabilitiesSttBackend[];
   defaultProModel?: LiveModelId;
   proModels?: LiveCapabilitiesProModel[];
   devConfigEnabled?: boolean;
@@ -343,12 +361,17 @@ function isLiveTtsProvider(value: unknown): value is 'gemini' | 'soniox' {
   return value === 'gemini' || value === 'soniox';
 }
 
+function isSonioxOnlyAvailability(sonioxAvailable: boolean): boolean {
+  return sonioxAvailable;
+}
+
 function isLivePipelineKind(value: unknown): value is LivePipelineKind {
   return (
     value === 'soniox-direct' ||
     value === 'soniox-gemini-polish' ||
     value === 'gemini-live-native' ||
     value === 'gemini-live-translate' ||
+    value === 'gemini-live-duplex' ||
     value === 'llm-tts' ||
     value === 'apple-offline'
   );
@@ -418,7 +441,9 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
     'defaultModel' in raw ||
     'models' in raw ||
     'defaultTts' in raw ||
-    'ttsBackends' in raw;
+    'ttsBackends' in raw ||
+    'defaultStt' in raw ||
+    'sttBackends' in raw;
 
   if (hasUnifiedShape) {
     if (!isLiveModelId(raw.defaultModel)) {
@@ -441,14 +466,33 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
       ) {
         return null;
       }
-      if (isLiveModelId(item.id)) {
+      if (item.supportsSttSelection !== undefined && typeof item.supportsSttSelection !== 'boolean') {
+        return null;
+      }
+      if (item.experimental !== undefined && typeof item.experimental !== 'boolean') {
+        return null;
+      }
+      const canonicalModelId =
+        item.id === 'gemini-4-live' ? 'gemini-live-1' : item.id;
+      if (isLiveModelId(canonicalModelId)) {
+        const spec = LIVE_MODELS.find((entry) => entry.id === canonicalModelId);
+        const supportsSttSelection =
+          typeof item.supportsSttSelection === 'boolean'
+            ? item.supportsSttSelection
+            : spec?.supportsSttSelection ?? false;
+        const experimental =
+          typeof item.experimental === 'boolean'
+            ? item.experimental
+            : spec?.experimental ?? false;
         models.push({
-          id: item.id,
+          id: canonicalModelId,
           provider: item.provider,
           pipeline: item.pipeline,
           available: item.available,
           supportsGathering: item.supportsGathering,
           supportsTtsSelection: item.supportsTtsSelection,
+          supportsSttSelection,
+          ...(experimental ? { experimental: true } : {}),
         });
       }
     }
@@ -499,6 +543,61 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
       }));
     }
 
+    let defaultStt: LiveSttBackend = DEFAULT_LIVE_STT;
+    if (raw.defaultStt !== undefined) {
+      if (!isLiveSttBackend(raw.defaultStt)) {
+        return null;
+      }
+      defaultStt = raw.defaultStt;
+    }
+
+    let sttBackends: LiveCapabilitiesSttBackend[];
+    if (raw.sttBackends !== undefined) {
+      if (!Array.isArray(raw.sttBackends) || raw.sttBackends.length === 0) {
+        return null;
+      }
+      sttBackends = [];
+      for (const item of raw.sttBackends) {
+        if (
+          !isPlainRecord(item) ||
+          typeof item.id !== 'string' ||
+          !isLiveTtsProvider(item.provider) ||
+          typeof item.available !== 'boolean'
+        ) {
+          return null;
+        }
+        if (isLiveSttBackend(item.id)) {
+          const spec = LIVE_STT_OPTIONS.find((entry) => entry.id === item.id);
+          sttBackends.push({
+            id: item.id,
+            provider: item.provider,
+            available: item.available,
+            ...(spec
+              ? {
+                  supportsDiarization: spec.supportsDiarization,
+                  supportsConfidence: spec.supportsConfidence,
+                }
+              : {}),
+          });
+        }
+      }
+      if (sttBackends.length === 0) {
+        return null;
+      }
+    } else {
+      // Older servers only had Soniox STT; do not advertise Gemini STT.
+      sttBackends = [
+        {
+          id: 'soniox-stt-rt-v6',
+          provider: 'soniox',
+          available: isSonioxOnlyAvailability(soniox),
+          supportsDiarization: true,
+          supportsConfidence: true,
+        },
+      ];
+      defaultStt = 'soniox-stt-rt-v6';
+    }
+
     let defaultProModel: LiveModelId | undefined;
     if (raw.defaultProModel !== undefined) {
       if (!isLiveModelId(raw.defaultProModel)) {
@@ -522,6 +621,8 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
       models,
       defaultTts,
       ttsBackends,
+      defaultStt,
+      sttBackends,
       ...(defaultProModel ? { defaultProModel } : {}),
       ...(proModels ? { proModels } : {}),
       devConfigEnabled,
@@ -551,6 +652,8 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
       : providers[spec.provider],
     supportsGathering: spec.supportsGathering,
     supportsTtsSelection: spec.supportsTtsSelection,
+    supportsSttSelection: spec.supportsSttSelection,
+    ...(spec.experimental ? { experimental: true } : {}),
   }));
 
   const ttsBackends: LiveCapabilitiesTtsBackend[] = LIVE_TTS_OPTIONS.map(
@@ -567,6 +670,16 @@ export function parseLiveCapabilities(raw: unknown): LiveCapabilities | null {
     models,
     defaultTts: DEFAULT_LIVE_TTS,
     ttsBackends,
+    defaultStt: DEFAULT_LIVE_STT,
+    sttBackends: [
+      {
+        id: 'soniox-stt-rt-v6',
+        provider: 'soniox',
+        available: providers.soniox,
+        supportsDiarization: true,
+        supportsConfidence: true,
+      },
+    ],
     defaultProModel: raw.defaultProModel,
     proModels,
     devConfigEnabled,

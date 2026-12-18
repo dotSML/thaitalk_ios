@@ -26,6 +26,9 @@ export type LiveModelId =
   | 'gemini_live_translate'
   | 'apple_offline'
   | 'soniox-direct'
+  | 'gemini-live-1'
+  | 'gemini-live-duplex-1'
+  /** @deprecated Legacy alias for `gemini-live-1`; accepted on input only. */
   | 'gemini-4-live'
   | 'gemini-4-hydrogen'
   | 'gemini-4-neon'
@@ -40,11 +43,16 @@ export type LiveLlmModelId =
 
 export type LiveTtsBackend = 'gemini-3.8-tts' | 'soniox-tts-rt-v2';
 
+export type LiveSttBackend =
+  | 'soniox-stt-rt-v6'
+  | 'gemini-transcribe-live-1';
+
 export type LivePipelineKind =
   | 'soniox-direct'
   | 'soniox-gemini-polish'
   | 'gemini-live-native'
   | 'gemini-live-translate'
+  | 'gemini-live-duplex'
   | 'llm-tts'
   | 'apple-offline';
 
@@ -146,6 +154,7 @@ export interface AudioTrackDiagnostics {
 
 export interface LiveTurnTelemetry {
   turnId?: number;
+  sttBackend?: string;
   sttRegion?: 'eu' | 'global';
   sttLagMs?: number;
   turnDurationMs?: number;
@@ -186,6 +195,7 @@ export interface LiveDiagnosticsState {
     | 'queue-busy';
   lastHealthEvent: LiveHealthEvent | null;
   sessionModel?: string | null;
+  sttBackend?: string | null;
   sttRegion?: 'eu' | 'global' | null;
   isFullDuplex?: boolean;
   duplexFallbackReason?: string | null;
@@ -255,6 +265,7 @@ export interface UserSettings {
   darkMode: boolean;
   liveModel: LiveModelId;
   liveTts: LiveTtsBackend;
+  liveStt?: LiveSttBackend;
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;

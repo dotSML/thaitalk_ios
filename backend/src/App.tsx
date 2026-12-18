@@ -10,6 +10,7 @@ import {
 import type {
   LiveModelId,
   LivePresetId,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   ToneRegister,
@@ -35,6 +36,7 @@ import { useVoiceRecorder } from './hooks/useVoiceRecorder';
 import { useConversationSession } from './hooks/useConversationSession';
 import {
   resolveEffectiveLiveModel,
+  resolveEffectiveLiveStt,
   resolveEffectiveLiveTts,
   useLiveCapabilities,
 } from './hooks/useLiveCapabilities';
@@ -173,11 +175,24 @@ export default function App() {
     effectiveLiveModel,
     liveCapabilities
   );
+  const {
+    effectiveStt: effectiveLiveStt,
+    isCoupledNative: isCoupledNativeStt,
+    isGatheringForced: isGatheringForcedStt,
+    isSavedSttUnavailable,
+    availableMap: sttAvailableMap,
+  } = resolveEffectiveLiveStt(
+    settings.liveStt,
+    effectiveLiveModel,
+    liveCapabilities,
+    { gatheringMode: Boolean(settings.gatheringMode) }
+  );
   useAppThemeAndViewport(settings, appMode);
   const session = useConversationSession({
     settings,
     effectiveLiveModel,
     effectiveLiveTts,
+    effectiveLiveStt,
     recorder,
     serverDevOverrides: effectiveServerDevOverrides,
   });
@@ -481,6 +496,24 @@ export default function App() {
   const liveTtsRef = useRef<LiveTtsBackend>(settings.liveTts);
   liveTtsRef.current = settings.liveTts;
 
+  const liveSttRef = useRef<LiveSttBackend>(settings.liveStt ?? 'soniox-stt-rt-v6');
+  liveSttRef.current = settings.liveStt ?? 'soniox-stt-rt-v6';
+
+  const handleChangeLiveStt = useCallback(
+    (nextStt: LiveSttBackend) => {
+      if (nextStt === liveSttRef.current) return;
+      liveSttRef.current = nextStt;
+      if (isLiveActiveRef.current) {
+        resetActiveCapture();
+      }
+      setSettings((prev) => ({
+        ...prev,
+        liveStt: nextStt,
+      }));
+    },
+    [resetActiveCapture]
+  );
+
   const handleChangeLiveModel = useCallback(
     (nextModel: LiveModelId) => {
       if (nextModel === liveModelRef.current) return;
@@ -653,6 +686,7 @@ export default function App() {
           onChangePartnerLanguage={handleChangePartnerLanguage}
           onChangeLiveModel={handleChangeLiveModel}
           onChangeLiveTts={handleChangeLiveTts}
+          onChangeLiveStt={handleChangeLiveStt}
           onApplyLivePreset={handleApplyLivePreset}
           liveCapabilities={liveCapabilities}
           effectiveLiveModel={effectiveLiveModel}
@@ -663,6 +697,11 @@ export default function App() {
           isCoupledNativeTts={isCoupledNativeTts}
           isSavedTtsUnavailable={isSavedTtsUnavailable}
           ttsAvailableMap={ttsAvailableMap}
+          effectiveLiveStt={effectiveLiveStt}
+          isCoupledNativeStt={isCoupledNativeStt}
+          isGatheringForcedStt={isGatheringForcedStt}
+          isSavedSttUnavailable={isSavedSttUnavailable}
+          sttAvailableMap={sttAvailableMap}
           walkieRoomPaired={Boolean(walkie.savedRoomCode || walkie.room)}
           onOpenWalkieMode={handleOpenWalkieMode}
           gatheringMode={Boolean(settings.gatheringMode)}

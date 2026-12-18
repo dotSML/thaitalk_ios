@@ -724,13 +724,17 @@ test('formatLiveSettingsSummary and formatLiveSettingsFull produce concise summa
     'Soniox Direct · Gemini 3.8'
   );
   assert.equal(
-    formatLiveSettingsSummary('gemini-4-live', 'soniox-tts-rt-v2'),
-    'Gemini 4 Live'
+    formatLiveSettingsSummary('gemini-live-1', 'soniox-tts-rt-v2'),
+    'Gemini Live 1'
   );
 
   assert.equal(
-    formatLiveSettingsFull('gemini-4-live', 'soniox-tts-rt-v2'),
-    'Gemini 4 Live'
+    formatLiveSettingsFull('gemini-live-1', 'soniox-tts-rt-v2'),
+    'Gemini Live 1'
+  );
+  assert.equal(
+    formatLiveSettingsSummary('gemini-live-duplex-1', 'soniox-tts-rt-v2'),
+    'Gemini Live Duplex 1 (Beta)'
   );
   assert.equal(
     formatLiveSettingsFull('gemini-4-hydrogen', 'gemini-3.8-tts'),
@@ -785,16 +789,16 @@ test('getSpineLabels provides unified autoLiveAria and liveSettings summaries ac
   assert.equal(enActive.liveSettingsShort, 'Soniox Direct');
   assert.equal(enActive.liveSettingsModelShort, 'Direct');
 
-  // Gemini 4 Live omits TTS from summary and full title
+  // Gemini Live 1 omits TTS from summary and full title
   const enGeminiLive = getSpineLabels({
     ...base,
     mainLang: 'en',
-    liveModel: 'gemini-4-live',
+    liveModel: 'gemini-live-1',
     liveTts: 'soniox-tts-rt-v2',
   });
-  assert.equal(enGeminiLive.liveSettingsShort, 'Gemini 4 Live');
-  assert.equal(enGeminiLive.liveSettingsModelShort, 'Live');
-  assert.equal(enGeminiLive.liveSettingsAria, 'Live settings (Gemini 4 Live)');
+  assert.equal(enGeminiLive.liveSettingsShort, 'Gemini Live 1');
+  assert.equal(enGeminiLive.liveSettingsModelShort, 'Live 1');
+  assert.equal(enGeminiLive.liveSettingsAria, 'Live settings (Gemini Live 1)');
 
   // Estonian — idle & active with Claude Haiku 5.5 + Soniox TTS
   const etHaiku = getSpineLabels({

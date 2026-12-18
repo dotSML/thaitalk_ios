@@ -12,6 +12,7 @@ import {
   parseGatheringSpeakerProfile,
   parseGatheringTurnSpeakerMeta,
   resolveLiveModelParam,
+  resolveLiveSttParam,
   resolveLiveTtsParam,
   type GatheringSpeakerUpdateInput,
   type LiveStartParams,
@@ -43,7 +44,7 @@ const BASE_PARAMS: LiveStartParams = {
   thSpeakerGender: 'female',
 };
 
-test('resolveLiveModelParam resolves all 10 models, defaults cleanly when omitted, and honors new + legacy URL overrides', () => {
+test('resolveLiveModelParam resolves all canonical models, defaults cleanly when omitted, and honors new + legacy URL overrides', () => {
   // Saved models resolve cleanly (omitted defaults to zero-drift Soniox Gemini Polish)
   assert.equal(resolveLiveModelParam({}), 'soniox_gemini_polish');
   assert.equal(resolveLiveModelParam({ liveModel: 'soniox_sts_v6' }), 'soniox_sts_v6');
@@ -55,8 +56,16 @@ test('resolveLiveModelParam resolves all 10 models, defaults cleanly when omitte
     'soniox-direct'
   );
   assert.equal(
+    resolveLiveModelParam({ liveModel: 'gemini-live-1' }),
+    'gemini-live-1'
+  );
+  assert.equal(
+    resolveLiveModelParam({ liveModel: 'gemini-live-duplex-1' }),
+    'gemini-live-duplex-1'
+  );
+  assert.equal(
     resolveLiveModelParam({ liveModel: 'gemini-4-live' }),
-    'gemini-4-live'
+    'gemini-live-1'
   );
   assert.equal(
     resolveLiveModelParam({ liveModel: 'gemini-4-hydrogen' }),
@@ -348,7 +357,8 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
 
       // Coupled native models emit their liveModel and omit liveTts across auto & manual
       for (const coupledModel of [
-        'gemini-4-live',
+        'gemini-live-1',
+        'gemini-live-duplex-1',
         'gemini_live_translate',
         'apple_offline',
       ] as const) {
@@ -488,6 +498,47 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
       );
       assert.equal(url.searchParams.get('liveModel'), 'soniox_sts_v6');
       assert.equal(url.searchParams.get('liveTts'), 'soniox-tts-rt-v2');
+    }
+  );
+});
+
+test('resolveLiveSttParam selects STT only for STT-based models, forces Soniox in Gathering, and serializes liveStt in the WS URL', () => {
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-hydrogen', false), 'gemini-transcribe-live-1');
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-hydrogen', true), 'soniox-stt-rt-v6');
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-live-1', false), 'gemini-transcribe-live-1');
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'soniox_gemini_polish', false), undefined);
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini_live_translate', false), undefined);
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-live-duplex-1', false), undefined);
+  assert.equal(
+    resolveLiveSttParam({ liveStt: 'soniox-stt-rt-v6' }, 'gemini-4-hydrogen', false, '?liveStt=gemini'),
+    'gemini-transcribe-live-1'
+  );
+  withMockWindowLocation(
+    { protocol: 'https:', host: 'khuu.app', search: '' },
+    () => {
+      const params = { ...BASE_PARAMS, liveModel: 'gemini-live-1' as const, liveStt: 'gemini-transcribe-live-1' as const };
+      const directUrl = new URL(buildLiveWebSocketUrl({
+        params,
+        turnMode: 'auto',
+        tone: 'couple',
+        ambientNoisy: false,
+      }));
+      assert.equal(directUrl.searchParams.get('liveStt'), 'gemini-transcribe-live-1');
+      const gatheringUrl = new URL(buildLiveWebSocketUrl({
+        params: { ...BASE_PARAMS, liveModel: 'gemini-4-hydrogen' as const, liveStt: 'gemini-transcribe-live-1' as const },
+        turnMode: 'auto',
+        tone: 'couple',
+        ambientNoisy: false,
+        gatheringMode: true,
+      }));
+      assert.equal(gatheringUrl.searchParams.get('liveStt'), 'soniox-stt-rt-v6');
+      const polishUrl = new URL(buildLiveWebSocketUrl({
+        params: { ...BASE_PARAMS, liveModel: 'soniox_gemini_polish' as const },
+        turnMode: 'auto',
+        tone: 'couple',
+        ambientNoisy: false,
+      }));
+      assert.equal(polishUrl.searchParams.get('liveStt'), null);
     }
   );
 });

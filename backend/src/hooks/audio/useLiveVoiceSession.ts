@@ -188,6 +188,10 @@ function parseLiveTurnTelemetry(raw: unknown): LiveTurnTelemetry | null {
     obj.sttRegion === 'eu' || obj.sttRegion === 'global'
       ? obj.sttRegion
       : undefined;
+  const sttBackend =
+    typeof obj.sttBackend === 'string' && obj.sttBackend.trim()
+      ? obj.sttBackend.trim()
+      : undefined;
   const turnId = parseOptionalFiniteNumber(obj.turnId);
   const sttLagMs = parseOptionalFiniteNumber(obj.sttLagMs);
   const turnDurationMs = parseOptionalFiniteNumber(obj.turnDurationMs);
@@ -216,6 +220,7 @@ function parseLiveTurnTelemetry(raw: unknown): LiveTurnTelemetry | null {
   const timestamp = parseOptionalFiniteNumber(obj.timestamp) ?? Date.now();
   return {
     ...(turnId !== undefined ? { turnId } : {}),
+    ...(sttBackend ? { sttBackend } : {}),
     ...(sttRegion ? { sttRegion } : {}),
     ...(sttLagMs !== undefined ? { sttLagMs } : {}),
     ...(turnDurationMs !== undefined ? { turnDurationMs } : {}),
@@ -285,6 +290,7 @@ const INITIAL_LIVE_DIAGNOSTICS: LiveDiagnosticsState = {
   recoveryState: 'none',
   lastHealthEvent: null,
   sessionModel: null,
+  sttBackend: null,
   sttRegion: null,
   isFullDuplex: false,
   duplexFallbackReason: null,
@@ -315,6 +321,7 @@ function areDiagnosticsEqual(
     a.recoveryState === b.recoveryState &&
     a.lastHealthEvent === b.lastHealthEvent &&
     a.sessionModel === b.sessionModel &&
+    a.sttBackend === b.sttBackend &&
     a.sttRegion === b.sttRegion &&
     a.isFullDuplex === b.isFullDuplex &&
     a.duplexFallbackReason === b.duplexFallbackReason &&
@@ -517,6 +524,7 @@ export function useLiveVoiceSession({
   const reconnectingFlagRef = useRef<boolean>(false);
   const sessionModelRef = useRef<string>('');
   const sttRegionRef = useRef<'eu' | 'global' | null>(null);
+  const sttBackendRef = useRef<string | null>(null);
   const lastPingSentAtRef = useRef<number>(0);
   const wsRttMsRef = useRef<number | null>(null);
   const latestFrameRmsRef = useRef<number>(0);
@@ -695,6 +703,7 @@ export function useLiveVoiceSession({
         recoveryState,
         lastHealthEvent: lastHealthEventRef.current,
         sessionModel: sessionModelRef.current || null,
+        sttBackend: sttBackendRef.current,
         sttRegion: sttRegionRef.current,
         isFullDuplex: isEffectiveFullDuplex(),
         duplexFallbackReason: getDuplexFallbackReason(),
@@ -1145,6 +1154,7 @@ export function useLiveVoiceSession({
     reconnectingFlagRef.current = false;
     sessionModelRef.current = '';
     sttRegionRef.current = null;
+    sttBackendRef.current = null;
     lastPingSentAtRef.current = 0;
     wsRttMsRef.current = null;
     latestFrameRmsRef.current = 0;
@@ -2264,6 +2274,7 @@ export function useLiveVoiceSession({
       micRecoveryGenRef.current += 1;
       sessionModelRef.current = '';
       sttRegionRef.current = null;
+    sttBackendRef.current = null;
       lastPingSentAtRef.current = 0;
       wsRttMsRef.current = null;
       latestFrameRmsRef.current = 0;
@@ -4327,6 +4338,12 @@ export function useLiveVoiceSession({
               }, 15_000);
               sessionModelRef.current =
                 typeof msg.model === 'string' ? msg.model : '';
+              sttBackendRef.current =
+                typeof msg.liveStt === 'string'
+                  ? msg.liveStt
+                  : typeof msg.sttBackend === 'string'
+                  ? msg.sttBackend
+                  : null;
               sttRegionRef.current =
                 msg.sttRegion === 'eu' || msg.sttRegion === 'global'
                   ? msg.sttRegion

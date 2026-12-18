@@ -14,7 +14,8 @@
       "pipeline": "soniox-direct",
       "available": true,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": false
     },
     {
       "id": "soniox_gemini_polish",
@@ -22,7 +23,8 @@
       "pipeline": "soniox-gemini-polish",
       "available": true,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": false
     },
     {
       "id": "gemini_live_translate",
@@ -30,7 +32,8 @@
       "pipeline": "gemini-live-translate",
       "available": true,
       "supportsGathering": false,
-      "supportsTtsSelection": false
+      "supportsTtsSelection": false,
+      "supportsSttSelection": false
     },
     {
       "id": "apple_offline",
@@ -38,7 +41,8 @@
       "pipeline": "apple-offline",
       "available": true,
       "supportsGathering": false,
-      "supportsTtsSelection": false
+      "supportsTtsSelection": false,
+      "supportsSttSelection": false
     },
     {
       "id": "soniox-direct",
@@ -46,15 +50,27 @@
       "pipeline": "soniox-direct",
       "available": true,
       "supportsGathering": false,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": false
     },
     {
-      "id": "gemini-4-live",
+      "id": "gemini-live-1",
       "provider": "gemini",
       "pipeline": "gemini-live-native",
       "available": true,
       "supportsGathering": false,
-      "supportsTtsSelection": false
+      "supportsTtsSelection": false,
+      "supportsSttSelection": true
+    },
+    {
+      "id": "gemini-live-duplex-1",
+      "provider": "gemini",
+      "pipeline": "gemini-live-duplex",
+      "available": true,
+      "supportsGathering": false,
+      "supportsTtsSelection": false,
+      "supportsSttSelection": false,
+      "experimental": true
     },
     {
       "id": "gemini-4-hydrogen",
@@ -62,7 +78,8 @@
       "pipeline": "llm-tts",
       "available": true,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": true
     },
     {
       "id": "gemini-4-neon",
@@ -70,7 +87,8 @@
       "pipeline": "llm-tts",
       "available": true,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": true
     },
     {
       "id": "claude-haiku-5-5",
@@ -78,7 +96,8 @@
       "pipeline": "llm-tts",
       "available": false,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": true
     },
     {
       "id": "gpt-6-luna-fast",
@@ -86,7 +105,8 @@
       "pipeline": "llm-tts",
       "available": false,
       "supportsGathering": true,
-      "supportsTtsSelection": true
+      "supportsTtsSelection": true,
+      "supportsSttSelection": true
     }
   ],
   "defaultTts": "soniox-tts-rt-v2",
@@ -125,5 +145,22 @@
       "available": false
     }
   ],
-  "devConfigEnabled": true
+  "devConfigEnabled": true,
+  "defaultStt": "soniox-stt-rt-v6",
+  "sttBackends": [
+    {
+      "id": "soniox-stt-rt-v6",
+      "provider": "soniox",
+      "available": true,
+      "supportsDiarization": true,
+      "supportsConfidence": true
+    },
+    {
+      "id": "gemini-transcribe-live-1",
+      "provider": "gemini",
+      "available": true,
+      "supportsDiarization": false,
+      "supportsConfidence": false
+    }
+  ]
 }

@@ -17,6 +17,10 @@ import {
   parseLiveModel,
   parseLiveTts,
 } from './liveModels.ts';
+import {
+  DEFAULT_LIVE_STT,
+  parseLiveStt,
+} from './liveSttModels.ts';
 
 export { parseLiveModel, parseLiveTts };
 
@@ -38,6 +42,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   darkMode: false,
   liveModel: DEFAULT_LIVE_MODEL,
   liveTts: DEFAULT_LIVE_TTS,
+  liveStt: DEFAULT_LIVE_STT,
   scenePreset: 'everyday',
   sessionGlossary: '',
   pausePacing: 'normal',
@@ -371,6 +376,7 @@ export function loadUserSettings(): UserSettings {
         : DEFAULT_SETTINGS.darkMode,
     liveModel,
     liveTts,
+    liveStt: parseLiveStt(stored.liveStt),
     scenePreset: parseScenePreset(stored.scenePreset),
     sessionGlossary: sanitizeSessionGlossary(stored.sessionGlossary),
     pausePacing: parsePausePacing(stored.pausePacing),
@@ -400,6 +406,7 @@ export function saveUserSettings(settings: UserSettings): void {
     ...cleanSettings,
     liveModel: parseLiveModel(settings.liveModel),
     liveTts: parseLiveTts(settings.liveTts),
+    liveStt: parseLiveStt(settings.liveStt),
     scenePreset: parseScenePreset(settings.scenePreset),
     sessionGlossary: sanitizeSessionGlossary(settings.sessionGlossary),
     pausePacing: parsePausePacing(settings.pausePacing),

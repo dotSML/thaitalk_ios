@@ -7,6 +7,7 @@ import type {
   LiveDiagnosticsState,
   LiveModelId,
   LivePresetId,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   SpeakerMemory,
@@ -61,6 +62,7 @@ interface FaceToFaceViewProps {
   onChangePartnerLanguage: (lang: PartnerLanguage) => void;
   onChangeLiveModel: (model: LiveModelId) => void;
   onChangeLiveTts: (tts: LiveTtsBackend) => void;
+  onChangeLiveStt: (stt: LiveSttBackend) => void;
   onApplyLivePreset: (presetId: LivePresetId) => void;
   liveCapabilities: LiveCapabilities | null;
   effectiveLiveModel: LiveModelId;
@@ -71,6 +73,11 @@ interface FaceToFaceViewProps {
   isCoupledNativeTts: boolean;
   isSavedTtsUnavailable: boolean;
   ttsAvailableMap: ReadonlyMap<LiveTtsBackend, boolean> | null;
+  effectiveLiveStt: LiveSttBackend;
+  isCoupledNativeStt: boolean;
+  isGatheringForcedStt: boolean;
+  isSavedSttUnavailable: boolean;
+  sttAvailableMap: ReadonlyMap<LiveSttBackend, boolean> | null;
   walkieRoomPaired: boolean;
   onOpenWalkieMode: () => void;
   gatheringMode?: boolean;
@@ -148,6 +155,7 @@ export const FaceToFaceView: React.FC<FaceToFaceViewProps> = ({
   onChangePartnerLanguage,
   onChangeLiveModel,
   onChangeLiveTts,
+  onChangeLiveStt,
   onApplyLivePreset,
   liveCapabilities,
   effectiveLiveModel,
@@ -158,6 +166,11 @@ export const FaceToFaceView: React.FC<FaceToFaceViewProps> = ({
   isCoupledNativeTts,
   isSavedTtsUnavailable,
   ttsAvailableMap,
+  effectiveLiveStt,
+  isCoupledNativeStt,
+  isGatheringForcedStt,
+  isSavedSttUnavailable,
+  sttAvailableMap,
   walkieRoomPaired,
   onOpenWalkieMode,
   gatheringMode,
@@ -425,9 +438,15 @@ export const FaceToFaceView: React.FC<FaceToFaceViewProps> = ({
       isCoupledNativeTts={isCoupledNativeTts}
       isSavedTtsUnavailable={isSavedTtsUnavailable}
       ttsAvailableMap={ttsAvailableMap}
+      effectiveLiveStt={effectiveLiveStt}
+      isCoupledNativeStt={isCoupledNativeStt}
+      isGatheringForcedStt={isGatheringForcedStt}
+      isSavedSttUnavailable={isSavedSttUnavailable}
+      sttAvailableMap={sttAvailableMap}
       onApplyLivePreset={onApplyLivePreset}
       onChangeLiveModel={onChangeLiveModel}
       onChangeLiveTts={onChangeLiveTts}
+      onChangeLiveStt={onChangeLiveStt}
       onUpdateSettings={onUpdateSettings}
       onToggleGatheringMode={onToggleGatheringMode}
       devModeEnabled={devSettings.enabled}

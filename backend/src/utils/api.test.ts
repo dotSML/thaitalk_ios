@@ -184,14 +184,16 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: false,
         supportsTtsSelection: true,
+        supportsSttSelection: false,
       },
       {
-        id: 'gemini-4-live',
+        id: 'gemini-live-1',
         provider: 'gemini',
         pipeline: 'gemini-live-native',
         available: true,
         supportsGathering: false,
         supportsTtsSelection: false,
+        supportsSttSelection: true,
       },
       {
         id: 'gemini-4-hydrogen',
@@ -200,6 +202,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'gemini-4-neon',
@@ -208,6 +211,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'claude-haiku-5-5',
@@ -216,6 +220,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'gpt-6-luna-fast',
@@ -224,12 +229,18 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
     ],
     defaultTts: 'soniox-tts-rt-v2',
     ttsBackends: [
       { id: 'gemini-3.8-tts', provider: 'gemini', available: true },
       { id: 'soniox-tts-rt-v2', provider: 'soniox', available: true },
+    ],
+    defaultStt: 'soniox-stt-rt-v6',
+    sttBackends: [
+      { id: 'soniox-stt-rt-v6', provider: 'soniox', available: true, supportsDiarization: true, supportsConfidence: true },
+      { id: 'gemini-transcribe-live-1', provider: 'gemini', available: true, supportsDiarization: false, supportsConfidence: false },
     ],
     defaultProModel: 'soniox_gemini_polish',
     proModels: [
@@ -293,6 +304,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: false,
       },
       {
         id: 'soniox_gemini_polish',
@@ -301,6 +313,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: false,
       },
       {
         id: 'gemini_live_translate',
@@ -309,6 +322,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: false,
         supportsTtsSelection: false,
+        supportsSttSelection: false,
       },
       {
         id: 'apple_offline',
@@ -317,6 +331,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: false,
         supportsTtsSelection: false,
+        supportsSttSelection: false,
       },
       {
         id: 'soniox-direct',
@@ -325,14 +340,26 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: false,
         supportsTtsSelection: true,
+        supportsSttSelection: false,
       },
       {
-        id: 'gemini-4-live',
+        id: 'gemini-live-1',
         provider: 'gemini',
         pipeline: 'gemini-live-native',
         available: false,
         supportsGathering: false,
         supportsTtsSelection: false,
+        supportsSttSelection: true,
+      },
+      {
+        id: 'gemini-live-duplex-1',
+        provider: 'gemini',
+        pipeline: 'gemini-live-duplex',
+        available: false,
+        supportsGathering: false,
+        supportsTtsSelection: false,
+        supportsSttSelection: false,
+        experimental: true,
       },
       {
         id: 'gemini-4-hydrogen',
@@ -341,6 +368,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'gemini-4-neon',
@@ -349,6 +377,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'claude-haiku-5-5',
@@ -357,6 +386,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: true,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
       {
         id: 'gpt-6-luna-fast',
@@ -365,12 +395,17 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         available: false,
         supportsGathering: true,
         supportsTtsSelection: true,
+        supportsSttSelection: true,
       },
     ],
     defaultTts: 'soniox-tts-rt-v2',
     ttsBackends: [
       { id: 'gemini-3.8-tts', provider: 'gemini', available: false },
       { id: 'soniox-tts-rt-v2', provider: 'soniox', available: true },
+    ],
+    defaultStt: 'soniox-stt-rt-v6',
+    sttBackends: [
+      { id: 'soniox-stt-rt-v6', provider: 'soniox', available: true, supportsDiarization: true, supportsConfidence: true },
     ],
     defaultProModel: 'gemini-4-hydrogen',
     proModels: [

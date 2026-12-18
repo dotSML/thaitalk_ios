@@ -44,6 +44,7 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertTrue(query.contains("partnerLang=et"))
         XCTAssertTrue(query.contains("liveModel=gemini-4-hydrogen"))
         XCTAssertTrue(query.contains("liveTts=gemini-3.8-tts"))
+        XCTAssertTrue(query.contains("liveStt=soniox-stt-rt-v6"))
         XCTAssertTrue(query.contains("ambientNoisy=1"))
         XCTAssertTrue(query.contains("gathering=1"))
         XCTAssertTrue(query.contains("awaitInit=1"))
@@ -152,5 +153,60 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertNil(credsURL.user)
         XCTAssertNil(credsURL.password)
         XCTAssertEqual(credsURL.host, "khuu.sml.ee")
+    }
+
+    func testLiveWebSocketURLSerializesGeminiSttOnlyForSttSelectableModels() throws {
+        var options = makeLiveOptions()
+        options = LiveSessionStartOptions(
+            direction: options.direction,
+            partnerLang: options.partnerLang,
+            turnMode: options.turnMode,
+            liveModel: .geminiLive1,
+            liveTts: options.liveTts,
+            liveStt: .geminiTranscribeLive1,
+            tone: options.tone,
+            enSpeakerGender: options.enSpeakerGender,
+            thSpeakerGender: options.thSpeakerGender,
+            enSpeakerName: options.enSpeakerName,
+            thSpeakerName: options.thSpeakerName,
+            speakerMemory: options.speakerMemory,
+            recentContext: options.recentContext,
+            scenePreset: options.scenePreset,
+            sessionGlossary: options.sessionGlossary,
+            pausePacing: options.pausePacing,
+            inputSampleRate: options.inputSampleRate,
+            ambientNoisy: options.ambientNoisy,
+            gatheringMode: options.gatheringMode,
+            gatheringAutoClone: options.gatheringAutoClone,
+            textOnly: options.textOnly
+        )
+        let live1URL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.test", options: options)
+        )
+        XCTAssertTrue((live1URL.query ?? "").contains("liveStt=gemini-transcribe-live-1"))
+        XCTAssertFalse((live1URL.query ?? "").contains("liveTts="))
+
+        let coupled = LiveSessionStartOptions(
+            direction: .auto,
+            partnerLang: .en,
+            turnMode: "auto",
+            liveModel: .sonioxGeminiPolish,
+            liveTts: .sonioxTtsRtV2,
+            liveStt: .geminiTranscribeLive1,
+            tone: .couple,
+            enSpeakerGender: .male,
+            thSpeakerGender: .female,
+            enSpeakerName: "Sten",
+            thSpeakerName: "May",
+            speakerMemory: SpeakerMemory(),
+            recentContext: [],
+            scenePreset: .everyday,
+            sessionGlossary: "",
+            pausePacing: .normal
+        )
+        let coupledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.test", options: coupled)
+        )
+        XCTAssertFalse((coupledURL.query ?? "").contains("liveStt="))
     }
 }

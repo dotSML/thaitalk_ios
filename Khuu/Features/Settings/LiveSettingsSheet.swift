@@ -67,7 +67,7 @@ public struct LiveSettingsSheet: View {
                 }
 
                 // Alert banners
-                if let caps = vm.capabilities, !caps.providers.soniox {
+                if let caps = vm.capabilities, !caps.providers.soniox, sonioxRequiredForCurrentSettings {
                     Section {
                         KhuuAlertBanner(tone: .error, message: ls.sonioxMissingBanner)
                     }
@@ -188,7 +188,8 @@ public struct LiveSettingsSheet: View {
                     LazyVGrid(columns: gridColumns, spacing: 10) {
                         ForEach(LiveModelId.allCases.filter { $0 != .gemini4Live }) { model in
                             let selected = vm.settings.liveModel == model
-                            let available = isModelAvailable(model)
+                            let manualDuplexUnsupported = model == .geminiLiveDuplex1 && isManualTurnMode
+                            let available = isModelAvailable(model) && !manualDuplexUnsupported
                             Button {
                                 guard available && !isLiveLocked else { return }
                                 vm.settings.liveModel = model
@@ -211,7 +212,10 @@ public struct LiveSettingsSheet: View {
                                         .opacity(selected ? 0.85 : 0.72)
 
                                     HStack(spacing: 4) {
-                                        if !available {
+                                        if model.isExperimental {
+                                            KhuuPill(ls.experimentalBadge, foreground: KhuuTheme.warningText(colorScheme), background: Tw.amber500.opacity(0.15))
+                                        }
+                                        if !isModelAvailable(model) && !manualDuplexUnsupported {
                                             KhuuPill(ls.noKey, foreground: KhuuTheme.dangerText(colorScheme), background: Tw.rose500.opacity(0.15))
                                         }
                                         if !model.supportsGathering {
@@ -243,6 +247,72 @@ public struct LiveSettingsSheet: View {
                 } footer: {
                     if let hint = ls.modelHints[vm.settings.liveModel] {
                         Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
+                    }
+                }
+
+                // Speech recognition (STT)
+                Section {
+                    if vm.settings.liveModel.supportsSttSelection {
+                        if isGatheringForcedStt {
+                            Text(ls.sttGatheringForcedNotice)
+                                .font(.caption)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        }
+                        HStack(spacing: 8) {
+                            ForEach(LiveSttBackend.allCases) { stt in
+                                let selected = effectiveStt == stt
+                                let available = isSttAvailable(stt)
+                                Button {
+                                    guard available && !isLiveLocked else { return }
+                                    vm.settings.liveStt = stt
+                                    vm.persistSettings()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(stt.label)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.8)
+                                        if !available {
+                                            KhuuPill(ls.noKey, foreground: KhuuTheme.dangerText(colorScheme), background: Tw.rose500.opacity(0.15))
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(minHeight: 40)
+                                    .foregroundStyle(selected ? .white : KhuuTheme.primaryText(colorScheme))
+                                    .background(
+                                        selected ? KhuuTheme.deepTeal : KhuuTheme.elevatedSurface(colorScheme),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                                    .opacity(available && !isLiveLocked ? 1.0 : 0.45)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!available || isLiveLocked)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    } else {
+                        LabeledContent(ls.sttLabel, value: sttBuiltInValue)
+                    }
+                } header: {
+                    Text(ls.sttLabel)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(sttHintText).thaiTextIfNeeded(sttHintText, lineSpacing: 3)
+                        if isSavedSttFallback {
+                            Text(ls.sttFallbackNotice(
+                                (vm.settings.liveStt).label,
+                                effectiveStt.label
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        }
+                        if vm.settings.liveModel == .geminiLiveDuplex1 {
+                            Text(ls.duplexBetaNotice)
+                                .font(.caption2)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                                .thaiTextIfNeeded(ls.duplexBetaNotice, lineSpacing: 3)
+                        }
                     }
                 }
 
@@ -473,6 +543,59 @@ public struct LiveSettingsSheet: View {
         vm.persistSettings()
     }
 
+    private var isManualTurnMode: Bool { vm.liveMode == "manual" }
+
+    private var effectiveStt: LiveSttBackend {
+        guard vm.settings.liveModel.supportsSttSelection else { return vm.settings.liveStt }
+        if vm.settings.gatheringMode { return .sonioxSttRtV6 }
+        guard let caps = vm.capabilities, !caps.sttBackends.isEmpty else { return vm.settings.liveStt }
+        if let current = caps.sttBackends.first(where: { $0.id == vm.settings.liveStt }), current.available {
+            return vm.settings.liveStt
+        }
+        if let preferred = caps.sttBackends.first(where: { $0.id == caps.defaultStt && $0.available }) {
+            return preferred.id
+        }
+        return caps.sttBackends.first(where: { $0.available })?.id ?? vm.settings.liveStt
+    }
+
+    private var isGatheringForcedStt: Bool {
+        vm.settings.liveModel.supportsSttSelection && vm.settings.gatheringMode
+    }
+
+    private var isSavedSttFallback: Bool {
+        guard vm.settings.liveModel.supportsSttSelection, !vm.settings.gatheringMode else { return false }
+        return effectiveStt != vm.settings.liveStt
+    }
+
+    private var sttBuiltInValue: String {
+        switch vm.settings.liveModel.providerForDisplay {
+        case .soniox:
+            return LiveSttBackend.sonioxSttRtV6.label
+        default:
+            return ls.sttBuiltInLabel
+        }
+    }
+
+    private var sttHintText: String {
+        if vm.settings.liveModel.supportsSttSelection {
+            return ls.sttHints[effectiveStt] ?? ls.sttBuiltInHint
+        }
+        return ls.sttBuiltInHint
+    }
+
+    private var sonioxRequiredForCurrentSettings: Bool {
+        let model = vm.settings.liveModel
+        if model.providerForDisplay == .soniox { return true }
+        if model.supportsSttSelection && effectiveStt == .sonioxSttRtV6 { return true }
+        if model.supportsTtsSelection && vm.settings.liveTts == .sonioxTtsRtV2 { return true }
+        return false
+    }
+
+    private func isSttAvailable(_ stt: LiveSttBackend) -> Bool {
+        guard let caps = vm.capabilities, !caps.sttBackends.isEmpty else { return true }
+        return caps.sttBackends.first(where: { $0.id == stt })?.available ?? false
+    }
+
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
         if model == .appleOffline { return vm.settings.partnerLanguage != .et }
         guard let caps = vm.capabilities, !caps.models.isEmpty else { return true }
@@ -485,6 +608,8 @@ public struct LiveSettingsSheet: View {
             return ls.voiceAppleOfflineLabel
         case .geminiLiveTranslate:
             return ls.voiceGeminiLiveTranslateLabel
+        case .geminiLive1, .geminiLiveDuplex1, .gemini4Live:
+            return ls.voiceBuiltInLabel
         default:
             return ls.voiceBuiltInLabel
         }
@@ -496,6 +621,8 @@ public struct LiveSettingsSheet: View {
             return ls.voiceAppleOfflineHint
         case .geminiLiveTranslate:
             return ls.voiceGeminiLiveTranslateHint
+        case .geminiLive1, .geminiLiveDuplex1, .gemini4Live:
+            return ls.voiceBuiltInHint
         default:
             return ls.voiceBuiltInHint
         }
@@ -517,7 +644,7 @@ public struct LiveSettingsSheet: View {
     private func providerLabel(for model: LiveModelId) -> String {
         switch model {
         case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return "Soniox"
-        case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
+        case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
         case .appleOffline: return "Apple On-Device"
         case .claudeHaiku55: return "Anthropic"
         case .gpt6LunaFast: return "OpenRouter"

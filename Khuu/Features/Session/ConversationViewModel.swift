@@ -1704,6 +1704,13 @@ public final class ConversationViewModel {
         switch frame {
         case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _):
             diagnostics.sessionModel = model
+            if model.hasPrefix("gemini-transcribe-live-1+") {
+                diagnostics.sttBackend = LiveSttBackend.geminiTranscribeLive1.rawValue
+            } else if model.hasPrefix("soniox-stt-rt-v6+") {
+                diagnostics.sttBackend = LiveSttBackend.sonioxSttRtV6.rawValue
+            } else {
+                diagnostics.sttBackend = nil
+            }
             diagnostics.sttRegion = sttRegion
             diagnostics.activeEngine = engine ?? liveModel?.rawValue
             diagnostics.engineSubMode = engineSubMode
@@ -2379,6 +2386,19 @@ public final class ConversationViewModel {
         }
     }
 
+    private func resolveEffectiveStt(for model: LiveModelId, gatheringMode: Bool) -> LiveSttBackend {
+        guard model.supportsSttSelection else { return settings.liveStt }
+        if gatheringMode { return .sonioxSttRtV6 }
+        guard let caps = capabilities, !caps.sttBackends.isEmpty else { return settings.liveStt }
+        if let current = caps.sttBackends.first(where: { $0.id == settings.liveStt }), current.available {
+            return settings.liveStt
+        }
+        if let fallback = caps.sttBackends.first(where: { $0.id == caps.defaultStt && $0.available }) {
+            return fallback.id
+        }
+        return caps.sttBackends.first(where: { $0.available })?.id ?? settings.liveStt
+    }
+
     private func buildSessionStartOptions(direction: LiveDirection, turnMode: String) -> LiveSessionStartOptions {
         let rate = activeSessionSampleRateHz ?? (audioRoute.isNarrowbandHardware ? 8_000 : 16_000)
         let isGatheringSession = settings.gatheringMode && turnMode == "auto"
@@ -2388,16 +2408,21 @@ public final class ConversationViewModel {
         if isGatheringSession && !requestedModel.supportsGathering {
             effectiveModel = capabilities?.defaultProModel ?? .sonioxGeminiPolish
             effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
+        } else if requestedModel == .geminiLiveDuplex1 && turnMode == "manual" {
+            effectiveModel = capabilities?.defaultModel ?? .sonioxGeminiPolish
+            effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
         } else {
             effectiveModel = requestedModel
             effectiveTts = settings.liveTts
         }
+        let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
         return LiveSessionStartOptions(
             direction: direction,
             partnerLang: settings.partnerLanguage,
             turnMode: turnMode,
             liveModel: effectiveModel,
             liveTts: effectiveTts,
+            liveStt: effectiveStt,
             tone: settings.defaultTone,
             enSpeakerGender: settings.enSpeakerGender,
             thSpeakerGender: settings.thSpeakerGender,

@@ -120,6 +120,7 @@ public enum LivePipelineKind: String, Codable, Sendable {
     case sonioxGeminiPolish = "soniox-gemini-polish"
     case geminiLiveNative = "gemini-live-native"
     case geminiLiveTranslate = "gemini-live-translate"
+    case geminiLiveDuplex = "gemini-live-duplex"
     case llmTts = "llm-tts"
     case appleOffline = "apple-offline"
 }
@@ -130,6 +131,9 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     case geminiLiveTranslate = "gemini_live_translate"
     case appleOffline = "apple_offline"
     case sonioxDirect = "soniox-direct"
+    case geminiLive1 = "gemini-live-1"
+    case geminiLiveDuplex1 = "gemini-live-duplex-1"
+    /// Legacy persisted id accepted for migration only.
     case gemini4Live = "gemini-4-live"
     case gemini4Hydrogen = "gemini-4-hydrogen"
     case gemini4Neon = "gemini-4-neon"
@@ -145,6 +149,8 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .geminiLiveTranslate: return "Live Translate"
         case .appleOffline: return "Offline"
         case .sonioxDirect: return "Direct"
+        case .geminiLive1: return "Live 1"
+        case .geminiLiveDuplex1: return "Duplex 1"
         case .gemini4Live: return "Live"
         case .gemini4Hydrogen: return "Hydrogen"
         case .gemini4Neon: return "Neon"
@@ -160,6 +166,8 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .geminiLiveTranslate: return "Gemini Live Translate"
         case .appleOffline: return "Apple On-Device Offline"
         case .sonioxDirect: return "Soniox Direct"
+        case .geminiLive1: return "Gemini Live 1"
+        case .geminiLiveDuplex1: return "Gemini Live Duplex 1 (Beta)"
         case .gemini4Live: return "Gemini 4 Live"
         case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
         case .gemini4Neon: return "Gemini 4 Neon"
@@ -171,14 +179,36 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     public var supportsGathering: Bool {
         switch self {
         case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: return true
-        case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .gemini4Live: return false
+        case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .geminiLive1, .geminiLiveDuplex1, .gemini4Live: return false
         }
     }
 
     public var supportsTtsSelection: Bool {
         switch self {
-        case .geminiLiveTranslate, .appleOffline, .gemini4Live: return false
+        case .geminiLiveTranslate, .appleOffline, .geminiLive1, .geminiLiveDuplex1, .gemini4Live: return false
         default: return true
+        }
+    }
+
+    public var supportsSttSelection: Bool {
+        switch self {
+        case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast, .geminiLive1, .gemini4Live: return true
+        default: return false
+        }
+    }
+
+    public var isExperimental: Bool {
+        self == .geminiLiveDuplex1
+    }
+
+    /// UI display grouping matching the server capability provider labels.
+    public var providerForDisplay: LiveModelProvider {
+        switch self {
+        case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return .soniox
+        case .claudeHaiku55: return .anthropic
+        case .gpt6LunaFast: return .openrouter
+        case .appleOffline: return .apple
+        case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return .gemini
         }
     }
 }
@@ -194,6 +224,31 @@ public enum LiveTtsBackend: String, CaseIterable, Codable, Sendable, Identifiabl
         case .gemini38Tts: return "Gemini 3.8"
         case .sonioxTtsRtV2: return "Soniox"
         }
+    }
+}
+
+public enum LiveSttBackend: String, CaseIterable, Codable, Sendable, Identifiable {
+    case sonioxSttRtV6 = "soniox-stt-rt-v6"
+    case geminiTranscribeLive1 = "gemini-transcribe-live-1"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .sonioxSttRtV6: return "Soniox STT"
+        case .geminiTranscribeLive1: return "Gemini Transcribe Live 1"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .sonioxSttRtV6: return "Soniox"
+        case .geminiTranscribeLive1: return "Gemini STT"
+        }
+    }
+
+    public var supportsDiarization: Bool {
+        self == .sonioxSttRtV6
     }
 }
 
@@ -476,6 +531,7 @@ public struct LiveHealthEvent: Codable, Sendable, Equatable {
 
 public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     public var turnId: Int?
+    public var sttBackend: String?
     public var sttRegion: String?
     public var sttLagMs: Double?
     public var turnDurationMs: Double?
@@ -521,6 +577,7 @@ public struct LiveDiagnosticsState: Sendable, Equatable {
     public var rtfShedding: Bool = false
     public var lastHealthEvent: LiveHealthEvent?
     public var sessionModel: String?
+    public var sttBackend: String?
     public var sttRegion: String?
     public var isFullDuplex: Bool = false
     public var wsRttMs: Double?
@@ -702,6 +759,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var appearance: AppearancePref = .system
     public var liveModel: LiveModelId = .sonioxGeminiPolish
     public var liveTts: LiveTtsBackend = .sonioxTtsRtV2
+    public var liveStt: LiveSttBackend = .sonioxSttRtV6
     public var scenePreset: LiveScenePreset = .everyday
     public var sessionGlossary: String = ""
     public var pausePacing: LivePausePacing = .normal
@@ -731,6 +789,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case darkMode
         case liveModel
         case liveTts
+        case liveStt
         case scenePreset
         case sessionGlossary
         case pausePacing
@@ -763,8 +822,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
         } else {
             appearance = .system
         }
-        liveModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .sonioxGeminiPolish
+        let decodedModel = try c.decodeIfPresent(LiveModelId.self, forKey: .liveModel) ?? .sonioxGeminiPolish
+        liveModel = decodedModel == .gemini4Live ? .geminiLive1 : decodedModel
         liveTts = try c.decodeIfPresent(LiveTtsBackend.self, forKey: .liveTts) ?? .sonioxTtsRtV2
+        liveStt = try c.decodeIfPresent(LiveSttBackend.self, forKey: .liveStt) ?? .sonioxSttRtV6
         scenePreset = try c.decodeIfPresent(LiveScenePreset.self, forKey: .scenePreset) ?? .everyday
         sessionGlossary = try c.decodeIfPresent(String.self, forKey: .sessionGlossary) ?? ""
         pausePacing = try c.decodeIfPresent(LivePausePacing.self, forKey: .pausePacing) ?? .normal
@@ -792,8 +853,9 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(showPhonetics, forKey: .showPhonetics)
         try c.encode(appearance, forKey: .appearance)
         try c.encode(appearance == .dark, forKey: .darkMode)
-        try c.encode(liveModel, forKey: .liveModel)
+        try c.encode(liveModel == .gemini4Live ? LiveModelId.geminiLive1 : liveModel, forKey: .liveModel)
         try c.encode(liveTts, forKey: .liveTts)
+        try c.encode(liveStt, forKey: .liveStt)
         try c.encode(scenePreset, forKey: .scenePreset)
         try c.encode(sessionGlossary, forKey: .sessionGlossary)
         try c.encode(pausePacing, forKey: .pausePacing)
@@ -810,14 +872,19 @@ public struct UserSettings: Codable, Sendable, Equatable {
     }
 
     public func engineSummary() -> String {
+        let base: String
         if !liveModel.supportsTtsSelection {
-            return liveModel.fullLabel
+            base = liveModel.fullLabel
+        } else if (liveModel == .sonioxDirect || liveModel == .sonioxStsV6),
+                  liveTts == .sonioxTtsRtV2 {
+            base = liveModel.fullLabel
+        } else {
+            base = "\(liveModel.shortLabel) · \(liveTts.label)"
         }
-        if (liveModel == .sonioxDirect || liveModel == .sonioxStsV6),
-           liveTts == .sonioxTtsRtV2 {
-            return liveModel.fullLabel
+        if liveModel.supportsSttSelection && liveStt != .sonioxSttRtV6 {
+            return "\(base) · \(liveStt.shortLabel)"
         }
-        return "\(liveModel.shortLabel) · \(liveTts.label)"
+        return base
     }
 }
 
@@ -978,6 +1045,8 @@ public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable 
     public let available: Bool
     public let supportsGathering: Bool
     public let supportsTtsSelection: Bool
+    public let supportsSttSelection: Bool
+    public let experimental: Bool
 
     public init(
         id: LiveModelId,
@@ -985,7 +1054,9 @@ public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable 
         pipeline: LivePipelineKind,
         available: Bool,
         supportsGathering: Bool,
-        supportsTtsSelection: Bool
+        supportsTtsSelection: Bool,
+        supportsSttSelection: Bool = false,
+        experimental: Bool = false
     ) {
         self.id = id
         self.provider = provider
@@ -993,6 +1064,30 @@ public struct LiveCapabilitiesModel: Codable, Sendable, Equatable, Identifiable 
         self.available = available
         self.supportsGathering = supportsGathering
         self.supportsTtsSelection = supportsTtsSelection
+        self.supportsSttSelection = supportsSttSelection
+        self.experimental = experimental
+    }
+}
+
+public struct LiveCapabilitiesSttBackend: Codable, Sendable, Equatable, Identifiable {
+    public let id: LiveSttBackend
+    public let provider: String
+    public let available: Bool
+    public let supportsDiarization: Bool?
+    public let supportsConfidence: Bool?
+
+    public init(
+        id: LiveSttBackend,
+        provider: String,
+        available: Bool,
+        supportsDiarization: Bool? = nil,
+        supportsConfidence: Bool? = nil
+    ) {
+        self.id = id
+        self.provider = provider
+        self.available = available
+        self.supportsDiarization = supportsDiarization
+        self.supportsConfidence = supportsConfidence
     }
 }
 
@@ -1029,6 +1124,8 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
     public let defaultProModel: LiveModelId?
     public let proModels: [LiveCapabilitiesProModel]?
     public let devConfigEnabled: Bool?
+    public let defaultStt: LiveSttBackend
+    public let sttBackends: [LiveCapabilitiesSttBackend]
 
     public init(
         providers: LiveCapabilitiesProviders,
@@ -1038,7 +1135,9 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         ttsBackends: [LiveCapabilitiesTtsBackend],
         defaultProModel: LiveModelId? = nil,
         proModels: [LiveCapabilitiesProModel]? = nil,
-        devConfigEnabled: Bool? = nil
+        devConfigEnabled: Bool? = nil,
+        defaultStt: LiveSttBackend = .sonioxSttRtV6,
+        sttBackends: [LiveCapabilitiesSttBackend] = []
     ) {
         self.providers = providers
         self.defaultModel = defaultModel
@@ -1048,11 +1147,14 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         self.defaultProModel = defaultProModel
         self.proModels = proModels
         self.devConfigEnabled = devConfigEnabled
+        self.defaultStt = defaultStt
+        self.sttBackends = sttBackends
     }
 
     private enum CodingKeys: String, CodingKey {
         case providers, defaultModel, models, defaultTts, ttsBackends
         case defaultProModel, proModels, devConfigEnabled
+        case defaultStt, sttBackends
     }
 
     private struct RawModel: Decodable {
@@ -1062,6 +1164,16 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         let available: Bool?
         let supportsGathering: Bool?
         let supportsTtsSelection: Bool?
+        let supportsSttSelection: Bool?
+        let experimental: Bool?
+    }
+
+    private struct RawSttBackend: Decodable {
+        let id: String
+        let provider: String?
+        let available: Bool?
+        let supportsDiarization: Bool?
+        let supportsConfidence: Bool?
     }
 
     private struct RawTtsBackend: Decodable {
@@ -1083,7 +1195,8 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
         let rawModels = try c.decodeIfPresent([RawModel].self, forKey: .models) ?? []
         var parsedModels: [LiveCapabilitiesModel] = []
         for raw in rawModels {
-            guard let modelId = LiveModelId(rawValue: raw.id) else { continue }
+            guard let rawModelId = LiveModelId(rawValue: raw.id) else { continue }
+            let modelId: LiveModelId = rawModelId == .gemini4Live ? .geminiLive1 : rawModelId
             let provider: LiveModelProvider
             if let rawProv = raw.provider, let p = LiveModelProvider(rawValue: rawProv) {
                 provider = p
@@ -1092,7 +1205,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
                 case .claudeHaiku55: provider = .anthropic
                 case .gpt6LunaFast: provider = .openrouter
-                case .geminiLiveTranslate, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                case .geminiLiveTranslate, .geminiLive1, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
                 case .appleOffline: provider = .apple
                 }
             }
@@ -1105,7 +1218,8 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .sonioxGeminiPolish: pipeline = .sonioxGeminiPolish
                 case .geminiLiveTranslate: pipeline = .geminiLiveTranslate
                 case .appleOffline: pipeline = .appleOffline
-                case .gemini4Live: pipeline = .geminiLiveNative
+                case .geminiLive1, .gemini4Live: pipeline = .geminiLiveNative
+                case .geminiLiveDuplex1: pipeline = .geminiLiveDuplex
                 case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: pipeline = .llmTts
                 }
             }
@@ -1116,14 +1230,19 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                     pipeline: pipeline,
                     available: raw.available ?? false,
                     supportsGathering: raw.supportsGathering ?? modelId.supportsGathering,
-                    supportsTtsSelection: raw.supportsTtsSelection ?? modelId.supportsTtsSelection
+                    supportsTtsSelection: raw.supportsTtsSelection ?? modelId.supportsTtsSelection,
+                    supportsSttSelection: raw.supportsSttSelection ?? modelId.supportsSttSelection,
+                    experimental: raw.experimental ?? modelId.isExperimental
                 )
             )
         }
         models = parsedModels
 
         let rawDefaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
-        defaultModel = rawDefaultModel.flatMap(LiveModelId.init(rawValue:))
+        let canonicalDefaultModel = rawDefaultModel.flatMap(LiveModelId.init(rawValue:)).map {
+            $0 == .gemini4Live ? .geminiLive1 : $0
+        }
+        defaultModel = canonicalDefaultModel
             ?? parsedModels.first(where: { $0.available })?.id
             ?? parsedModels.first?.id
             ?? .sonioxGeminiPolish
@@ -1147,6 +1266,39 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
             ?? parsedTts.first(where: { $0.available })?.id
             ?? parsedTts.first?.id
             ?? .sonioxTtsRtV2
+
+        let rawSttBackends = try c.decodeIfPresent([RawSttBackend].self, forKey: .sttBackends) ?? []
+        var parsedStt: [LiveCapabilitiesSttBackend] = []
+        for raw in rawSttBackends {
+            guard let sttId = LiveSttBackend(rawValue: raw.id) else { continue }
+            parsedStt.append(
+                LiveCapabilitiesSttBackend(
+                    id: sttId,
+                    provider: raw.provider ?? "",
+                    available: raw.available ?? false,
+                    supportsDiarization: raw.supportsDiarization,
+                    supportsConfidence: raw.supportsConfidence
+                )
+            )
+        }
+        if parsedStt.isEmpty {
+            // Older servers only supported Soniox STT.
+            parsedStt = [
+                LiveCapabilitiesSttBackend(
+                    id: .sonioxSttRtV6,
+                    provider: "soniox",
+                    available: providers.soniox,
+                    supportsDiarization: true,
+                    supportsConfidence: true
+                )
+            ]
+        }
+        sttBackends = parsedStt
+        let rawDefaultStt = try c.decodeIfPresent(String.self, forKey: .defaultStt)
+        defaultStt = rawDefaultStt.flatMap(LiveSttBackend.init(rawValue:))
+            ?? parsedStt.first(where: { $0.available })?.id
+            ?? parsedStt.first?.id
+            ?? .sonioxSttRtV6
 
         let rawDefaultPro = try c.decodeIfPresent(String.self, forKey: .defaultProModel)
         defaultProModel = rawDefaultPro.flatMap(LiveModelId.init(rawValue:))

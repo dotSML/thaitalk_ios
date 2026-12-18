@@ -9,6 +9,7 @@ import type {
   LiveModelId,
   LivePausePacing,
   LiveScenePreset,
+  LiveSttBackend,
   LiveTtsBackend,
   LiveTurnTelemetry,
   PartnerLanguage,
@@ -27,6 +28,11 @@ import {
   parseLiveModel,
   parseLiveTts,
 } from '../src/utils/liveModels.ts';
+import {
+  DEFAULT_LIVE_STT,
+  getLiveSttSpec,
+  parseLiveStt,
+} from '../src/utils/liveSttModels.ts';
 import {
   LiveSessionProtocolGuard,
   sanitizeDevConfigUpdateFrame,
@@ -78,6 +84,15 @@ const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'regular',
   'gemini-live',
   'gemini-live-native',
+  'gemini-live-1',
+  'live-1',
+  'live1',
+  'gemini-live-duplex-1',
+  'gemini-live-duplex',
+  'duplex',
+  'duplex-1',
+  'duplex1',
+  'gemini-4-live',
   'hydrogen',
   'neon',
   'haiku',
@@ -104,6 +119,25 @@ const KNOWN_LIVE_TTS_ALIASES: ReadonlySet<string> = new Set([
   'soniox-tts',
 ]);
 
+const KNOWN_LIVE_STT_ALIASES: ReadonlySet<string> = new Set([
+  'soniox',
+  'soniox-stt',
+  'stt-rt-v6',
+  'gemini',
+  'gemini-stt',
+  'gemini-transcribe',
+  'gemini-transcribe-live-1',
+]);
+
+function isLiveSttBackendNormalized(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return (
+    normalized === 'soniox-stt-rt-v6' ||
+    normalized === 'gemini-transcribe-live-1' ||
+    KNOWN_LIVE_STT_ALIASES.has(normalized)
+  );
+}
+
 export function parseScenePreset(value: unknown): LiveScenePreset {
   if (typeof value !== 'string') return 'everyday';
   const normalized = value.trim().toLowerCase();
@@ -127,6 +161,7 @@ export function parsePausePacing(value: unknown): LivePausePacing {
 interface ParsedLiveParams {
   liveModel: LiveModelId;
   liveTts: LiveTtsBackend;
+  liveStt: LiveSttBackend;
   direction: LiveDirection;
   partnerLang: PartnerLanguage;
   turnMode: 'manual' | 'auto';
@@ -186,6 +221,7 @@ function validateEngineProviderKeys(
       geminiKey?: string;
       effectiveLiveModel: LiveModelId;
       effectiveLiveTts: LiveTtsBackend;
+      effectiveLiveStt?: LiveSttBackend;
     }
   | { ok: false; errorMessage: string; closeReason: string } {
   const sonioxKeyRaw = readers.readSonioxKey();
@@ -224,19 +260,8 @@ function validateEngineProviderKeys(
       effectiveLiveTts: params.liveTts,
     };
   }
-  if (!sonioxAvailable) {
-    return {
-      ok: false,
-      errorMessage:
-        'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
-      closeReason: 'SONIOX_API_KEY not configured',
-    };
-  }
 
-  if (
-    params.gatheringMode &&
-    !spec.supportsGathering
-  ) {
+  if (params.gatheringMode && !spec.supportsGathering) {
     effectiveLiveModel = geminiAvailable
       ? 'gemini-4-hydrogen'
       : anthropicAvailable
@@ -245,6 +270,90 @@ function validateEngineProviderKeys(
       ? 'gpt-6-luna-fast'
       : 'gemini-4-hydrogen';
     spec = getLiveModelSpec(effectiveLiveModel);
+  }
+
+  if (spec.pipeline === 'gemini-live-duplex') {
+    if (process.env.DISABLE_GEMINI_LIVE_DUPLEX === '1') {
+      return {
+        ok: false,
+        errorMessage:
+          'Gemini Live Duplex 1 is disabled on this server. Choose another translator.',
+        closeReason: 'Gemini Live Duplex disabled',
+      };
+    }
+    if (!geminiAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Gemini Live Duplex 1 is not configured on this server (missing GEMINI_API_KEY).',
+        closeReason: 'GEMINI_API_KEY not configured',
+      };
+    }
+    if (params.turnMode === 'manual') {
+      return {
+        ok: false,
+        errorMessage:
+          'Gemini Live Duplex 1 is full-duplex and only supports Auto mode. Choose Auto or another translator.',
+        closeReason: 'duplex requires auto mode',
+      };
+    }
+    return {
+      ok: true,
+      sonioxKey: sonioxAvailable ? sonioxKeyRaw!.trim() : '',
+      geminiKey: geminiRaw!.trim(),
+      effectiveLiveModel,
+      effectiveLiveTts: params.liveTts,
+    };
+  }
+
+  let effectiveLiveStt: LiveSttBackend;
+  if (spec.supportsSttSelection) {
+    const isSttAvailable = (id: LiveSttBackend): boolean => {
+      const provider = getLiveSttSpec(id).provider;
+      return provider === 'gemini' ? geminiAvailable : sonioxAvailable;
+    };
+    const requestedStt = parseLiveStt(params.liveStt ?? DEFAULT_LIVE_STT);
+    if (params.gatheringMode) {
+      // Gathering Mode relies on Soniox speaker diarization.
+      effectiveLiveStt = 'soniox-stt-rt-v6';
+    } else if (isSttAvailable(requestedStt)) {
+      effectiveLiveStt = requestedStt;
+    } else if (isSttAvailable(DEFAULT_LIVE_STT)) {
+      effectiveLiveStt = DEFAULT_LIVE_STT;
+    } else if (isSttAvailable('gemini-transcribe-live-1')) {
+      effectiveLiveStt = 'gemini-transcribe-live-1';
+    } else {
+      effectiveLiveStt = requestedStt;
+    }
+
+    const sttProvider = getLiveSttSpec(effectiveLiveStt).provider;
+    if (sttProvider === 'soniox' && !sonioxAvailable) {
+      return {
+        ok: false,
+        errorMessage: params.gatheringMode
+          ? 'Gathering Mode requires Soniox speech recognition, but this server is missing SONIOX_API_KEY.'
+          : 'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+        closeReason: 'SONIOX_API_KEY not configured',
+      };
+    }
+    if (sttProvider === 'gemini' && !geminiAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Speech recognition is not configured on this server (missing GEMINI_API_KEY).',
+        closeReason: 'GEMINI_API_KEY not configured',
+      };
+    }
+  } else {
+    effectiveLiveStt = 'soniox-stt-rt-v6';
+    if (!sonioxAvailable) {
+      return {
+        ok: false,
+        errorMessage:
+          'Live voice translation is not configured on this server (missing SONIOX_API_KEY).',
+        closeReason: 'SONIOX_API_KEY not configured',
+      };
+    }
   }
 
   for (const requiredProvider of spec.requiredProviders) {
@@ -275,24 +384,35 @@ function validateEngineProviderKeys(
   }
 
   let effectiveLiveTts: LiveTtsBackend = params.liveTts;
-  if (
-    effectiveLiveTts === 'gemini-3.8-tts' &&
-    !geminiAvailable &&
-    (effectiveLiveModel === 'claude-haiku-5-5' ||
-      effectiveLiveModel === 'gpt-6-luna-fast' ||
-      effectiveLiveModel === 'soniox-direct' ||
-      effectiveLiveModel === 'soniox_sts_v6' ||
-      effectiveLiveModel === 'soniox_gemini_polish')
-  ) {
-    effectiveLiveTts = 'soniox-tts-rt-v2';
+  if (spec.supportsTtsSelection) {
+    const isTtsAvailable = (id: LiveTtsBackend): boolean => {
+      if (id === 'gemini-3.8-tts') return geminiAvailable;
+      return sonioxAvailable;
+    };
+    const requested = parseLiveTts(params.liveTts);
+    if (isTtsAvailable(requested)) {
+      effectiveLiveTts = requested;
+    } else if (isTtsAvailable(DEFAULT_LIVE_TTS)) {
+      effectiveLiveTts = DEFAULT_LIVE_TTS;
+    } else if (isTtsAvailable('gemini-3.8-tts')) {
+      effectiveLiveTts = 'gemini-3.8-tts';
+    } else {
+      return {
+        ok: false,
+        errorMessage:
+          'Voice output is not configured on this server (missing SONIOX_API_KEY and GEMINI_API_KEY).',
+        closeReason: 'no TTS provider configured',
+      };
+    }
   }
 
   return {
     ok: true,
-    sonioxKey: sonioxKeyRaw!.trim(),
+    sonioxKey: sonioxAvailable ? sonioxKeyRaw!.trim() : '',
     ...(geminiAvailable ? { geminiKey: geminiRaw!.trim() } : {}),
     effectiveLiveModel,
     effectiveLiveTts,
+    effectiveLiveStt,
   };
 }
 
@@ -346,6 +466,11 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     ''
   ).trim();
   const rawEngine = (url.searchParams.get('engine') ?? '').trim().toLowerCase();
+  const rawStt = (
+    url.searchParams.get('liveStt') ??
+    url.searchParams.get('stt') ??
+    ''
+  ).trim();
 
   let liveModel: LiveModelId;
   let liveTts: LiveTtsBackend;
@@ -388,6 +513,16 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     );
   }
 
+  const liveStt = parseLiveStt(rawStt || undefined);
+  if (
+    rawStt &&
+    !isLiveSttBackendNormalized(rawStt)
+  ) {
+    console.warn(
+      `[LiveBridge] Unknown liveStt "${rawStt.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_STT}.`
+    );
+  }
+
   const inputSampleRate: 8000 | 16000 =
     (url.searchParams.get('inputSampleRate') ?? '').trim() === '8000'
       ? 8000
@@ -402,6 +537,7 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   return {
     liveModel,
     liveTts,
+    liveStt,
     direction,
     partnerLang,
     turnMode,
@@ -577,7 +713,7 @@ function mapSonioxBridgeError(err: unknown): {
 
 /**
  * Attaches the `/ws/live-translate` WebSocket gateway backed by the single
- * unified Always-Soniox live bridge (`soniox-direct`, `gemini-4-live`,
+ * unified live bridge (`soniox-direct`, `gemini-live-1`, `gemini-live-duplex-1`,
  * `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`,
  * `gpt-6-luna-fast`).
  */
@@ -1202,6 +1338,7 @@ async function handleClientConnection(
 
     activeLiveModel = keyValidation.effectiveLiveModel;
     const effectiveLiveTts = keyValidation.effectiveLiveTts;
+    const effectiveLiveStt = keyValidation.effectiveLiveStt;
 
     const bridge = await connectUnified({
       apiKey: keyValidation.sonioxKey,
@@ -1216,6 +1353,7 @@ async function handleClientConnection(
         textOnly: params.textOnly,
         liveModel: activeLiveModel,
         liveTts: effectiveLiveTts,
+        ...(effectiveLiveStt ? { liveStt: effectiveLiveStt } : {}),
         inputSampleRate: params.inputSampleRate,
         scenePreset: params.scenePreset,
         sessionGlossary: params.sessionGlossary,
@@ -1430,8 +1568,12 @@ async function handleClientConnection(
           ? 'fast_direct'
           : activeLiveModel === 'gemini_live_translate'
           ? 'expressive_s2s'
+          : activeLiveModel === 'gemini-live-duplex-1'
+          ? 'full_duplex_beta'
           : activeLiveModel === 'apple_offline'
           ? 'apple_offline'
+          : activeLiveModel === 'gemini-live-1'
+          ? 'native_voice'
           : 'legacy';
       sendJson({
         type: 'ready',
@@ -1443,6 +1585,7 @@ async function handleClientConnection(
         engineSubMode,
         liveModel: activeLiveModel,
         liveTts: effectiveLiveTts,
+        ...(effectiveLiveStt ? { liveStt: effectiveLiveStt } : {}),
         proModel: activeLiveModel,
         proTts: effectiveLiveTts,
         ...(sttRegion ? { sttRegion } : {}),

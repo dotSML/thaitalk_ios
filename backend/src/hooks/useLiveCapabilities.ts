@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
-import type { LiveModelId, LiveTtsBackend } from '../types/translator.ts';
+import type {
+  LiveModelId,
+  LiveSttBackend,
+  LiveTtsBackend,
+} from '../types/translator.ts';
 import {
   fetchLiveCapabilities,
   type LiveCapabilities,
@@ -13,6 +17,11 @@ import {
   parseLiveModel,
   parseLiveTts,
 } from '../utils/liveModels.ts';
+import {
+  DEFAULT_LIVE_STT,
+  LIVE_STT_OPTIONS,
+  parseLiveStt,
+} from '../utils/liveSttModels.ts';
 
 export interface EffectiveLiveModelResolution {
   effectiveModel: LiveModelId;
@@ -26,6 +35,16 @@ export interface EffectiveLiveTtsResolution {
   isCoupledNative: boolean;
   isSavedTtsUnavailable: boolean;
   availableMap: ReadonlyMap<LiveTtsBackend, boolean> | null;
+}
+
+export interface EffectiveLiveSttResolution {
+  effectiveStt: LiveSttBackend;
+  /** True when the selected model has no selectable external STT stage. */
+  isCoupledNative: boolean;
+  /** True when Gathering Mode forces Soniox STT regardless of saved preference. */
+  isGatheringForced: boolean;
+  isSavedSttUnavailable: boolean;
+  availableMap: ReadonlyMap<LiveSttBackend, boolean> | null;
 }
 
 /**
@@ -135,7 +154,7 @@ export function resolveEffectiveLiveModel(
   for (const spec of LIVE_LLM_MODELS) {
     pushUnique(spec.id);
   }
-  pushUnique('gemini-4-live');
+  pushUnique('gemini-live-1');
   pushUnique('soniox-direct');
 
   const fallbackModel = fallbackOrder.find(
@@ -225,6 +244,88 @@ export function resolveEffectiveLiveTts(
  * Fetches server Live model & TTS capabilities once on mount, retrying when the browser
  * fires `'online'` if capabilities have not yet loaded.
  */
+/**
+ * Resolves which live STT backend should be used without overwriting the saved
+ * preference. Models without an external STT stage report coupled/built-in STT;
+ * Gathering Mode forces Soniox for speaker diarization.
+ */
+export function resolveEffectiveLiveStt(
+  savedStt: LiveSttBackend | undefined,
+  effectiveModel: LiveModelId,
+  capabilities: LiveCapabilities | null,
+  options?: { gatheringMode?: boolean }
+): EffectiveLiveSttResolution {
+  const normalizedSaved = parseLiveStt(savedStt ?? DEFAULT_LIVE_STT);
+  const spec = getLiveModelSpec(effectiveModel);
+  const gatheringMode = Boolean(options?.gatheringMode);
+
+  let availableMap: Map<LiveSttBackend, boolean> | null = null;
+  if (capabilities) {
+    availableMap = new Map<LiveSttBackend, boolean>();
+    for (const entry of capabilities.sttBackends ?? []) {
+      availableMap.set(entry.id, entry.available);
+    }
+    for (const option of LIVE_STT_OPTIONS) {
+      if (!availableMap.has(option.id)) {
+        availableMap.set(option.id, capabilities.providers[option.provider]);
+      }
+    }
+  }
+
+  if (!spec.supportsSttSelection) {
+    return {
+      effectiveStt: normalizedSaved,
+      isCoupledNative: true,
+      isGatheringForced: false,
+      isSavedSttUnavailable: false,
+      availableMap,
+    };
+  }
+
+  if (gatheringMode) {
+    return {
+      effectiveStt: 'soniox-stt-rt-v6',
+      isCoupledNative: false,
+      isGatheringForced: true,
+      isSavedSttUnavailable: false,
+      availableMap,
+    };
+  }
+
+  if (!availableMap) {
+    return {
+      effectiveStt: normalizedSaved,
+      isCoupledNative: false,
+      isGatheringForced: false,
+      isSavedSttUnavailable: false,
+      availableMap: null,
+    };
+  }
+
+  if (availableMap.get(normalizedSaved) !== false) {
+    return {
+      effectiveStt: normalizedSaved,
+      isCoupledNative: false,
+      isGatheringForced: false,
+      isSavedSttUnavailable: false,
+      availableMap,
+    };
+  }
+
+  const defaultStt = capabilities?.defaultStt ?? DEFAULT_LIVE_STT;
+  const firstAvailable =
+    (availableMap.get(defaultStt) === true ? defaultStt : undefined) ??
+    LIVE_STT_OPTIONS.find((option) => availableMap?.get(option.id) === true)?.id;
+
+  return {
+    effectiveStt: firstAvailable ?? normalizedSaved,
+    isCoupledNative: false,
+    isGatheringForced: false,
+    isSavedSttUnavailable: true,
+    availableMap,
+  };
+}
+
 export function useLiveCapabilities(): LiveCapabilities | null {
   const [capabilities, setCapabilities] = useState<LiveCapabilities | null>(
     null

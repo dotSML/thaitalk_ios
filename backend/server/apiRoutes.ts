@@ -11,6 +11,10 @@ import {
   LIVE_MODELS,
   LIVE_TTS_OPTIONS,
 } from '../src/utils/liveModels.ts';
+import {
+  DEFAULT_LIVE_STT,
+  LIVE_STT_OPTIONS,
+} from '../src/utils/liveSttModels.ts';
 import { sanitizePartnerProfile } from '../src/utils/liveProtocolLogic.ts';
 import { sanitizeSpeakerMemory } from '../src/utils/speakerMemoryLogic.ts';
 import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
@@ -248,6 +252,33 @@ export function registerApiRoutes(
       openrouter: isOpenRouterConfigured(process.env.OPENROUTER_API_KEY),
       apple: true,
     };
+    const sttBackends = LIVE_STT_OPTIONS.map((spec) => ({
+      id: spec.id,
+      provider: spec.provider,
+      available: providers[spec.provider],
+      supportsDiarization: spec.supportsDiarization,
+      supportsConfidence: spec.supportsConfidence,
+    }));
+    const ttsBackends = LIVE_TTS_OPTIONS.map((spec) => ({
+      id: spec.id,
+      provider: spec.provider,
+      available: providers[spec.provider],
+    }));
+    const hasUsableStt = sttBackends.some((entry) => entry.available);
+    const hasUsableTts = ttsBackends.some((entry) => entry.available);
+    const duplexDisabled = process.env.DISABLE_GEMINI_LIVE_DUPLEX === '1';
+    const isModelAvailable = (spec: (typeof LIVE_MODELS)[number]): boolean => {
+      if (spec.pipeline === 'gemini-live-duplex') {
+        return !duplexDisabled && providers.gemini;
+      }
+      if (spec.pipeline === 'gemini-live-translate') {
+        return providers.gemini;
+      }
+      if (!providers[spec.provider]) return false;
+      if (spec.supportsSttSelection && !hasUsableStt) return false;
+      if (spec.supportsTtsSelection && !hasUsableTts) return false;
+      return true;
+    };
     res.json({
       providers,
       defaultModel: DEFAULT_LIVE_MODEL,
@@ -255,21 +286,21 @@ export function registerApiRoutes(
         id: spec.id,
         provider: spec.provider,
         pipeline: spec.pipeline,
-        available: providers[spec.provider],
+        available: isModelAvailable(spec),
         supportsGathering: spec.supportsGathering,
         supportsTtsSelection: spec.supportsTtsSelection,
+        supportsSttSelection: spec.supportsSttSelection,
+        ...(spec.experimental ? { experimental: true } : {}),
       })),
       defaultTts: DEFAULT_LIVE_TTS,
-      ttsBackends: LIVE_TTS_OPTIONS.map((spec) => ({
-        id: spec.id,
-        provider: spec.provider,
-        available: providers[spec.provider],
-      })),
+      ttsBackends,
+      defaultStt: DEFAULT_LIVE_STT,
+      sttBackends,
       defaultProModel: DEFAULT_LIVE_MODEL,
       proModels: LIVE_LLM_MODELS.map((spec) => ({
         id: spec.id,
         provider: spec.provider,
-        available: providers[spec.provider],
+        available: isModelAvailable(spec),
       })),
       devConfigEnabled: process.env.DISABLE_CLIENT_DEV_CONFIG !== '1',
     });

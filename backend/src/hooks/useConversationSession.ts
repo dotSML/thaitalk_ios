@@ -13,6 +13,7 @@ import type {
   LanguageCode,
   LiveDirection,
   LiveModelId,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   SpeakerGender,
@@ -98,6 +99,7 @@ interface UseConversationSessionOptions {
   settings: UserSettings;
   effectiveLiveModel: LiveModelId;
   effectiveLiveTts: LiveTtsBackend;
+  effectiveLiveStt: LiveSttBackend;
   recorder: VoiceRecorderHandle;
   serverDevOverrides?: Partial<ServerDevConfig>;
 }
@@ -133,6 +135,7 @@ export function useConversationSession({
   settings,
   effectiveLiveModel,
   effectiveLiveTts,
+  effectiveLiveStt,
   recorder,
   serverDevOverrides,
 }: UseConversationSessionOptions) {
@@ -1680,6 +1683,7 @@ export function useConversationSession({
             turnMode: isManualTurn ? 'manual' : 'auto',
             liveModel: effectiveLiveModel,
             liveTts: effectiveLiveTts,
+            liveStt: effectiveLiveStt,
             tone,
             enSpeakerGender: settings.enSpeakerGender,
             thSpeakerGender: settings.thSpeakerGender,
@@ -1726,6 +1730,7 @@ export function useConversationSession({
       commitBufferedLiveTurn,
       effectiveLiveModel,
       effectiveLiveTts,
+      effectiveLiveStt,
       handleInterruptLive,
       partnerLanguage,
       settings.enSpeakerGender,
@@ -1803,6 +1808,7 @@ export function useConversationSession({
           turnMode: isManualTurn ? 'manual' : 'auto',
           liveModel: effectiveLiveModel,
           liveTts: effectiveLiveTts,
+          liveStt: effectiveLiveStt,
           tone,
           enSpeakerGender: settings.enSpeakerGender,
           thSpeakerGender: settings.thSpeakerGender,
@@ -1848,6 +1854,7 @@ export function useConversationSession({
     commitBufferedLiveTurn,
     effectiveLiveModel,
     effectiveLiveTts,
+    effectiveLiveStt,
     partnerLanguage,
     settings.enSpeakerGender,
     settings.enSpeakerName,

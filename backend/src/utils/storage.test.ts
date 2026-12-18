@@ -105,7 +105,8 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
       'gemini_live_translate',
       'apple_offline',
       'soniox-direct',
-      'gemini-4-live',
+      'gemini-live-1',
+      'gemini-live-duplex-1',
       'gemini-4-hydrogen',
       'gemini-4-neon',
       'claude-haiku-5-5',
@@ -139,7 +140,9 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     assert.equal(parseLiveModel('gemini_live_translate'), 'gemini_live_translate');
     assert.equal(parseLiveModel('apple_offline'), 'apple_offline');
     assert.equal(parseLiveModel('soniox-direct'), 'soniox-direct');
-    assert.equal(parseLiveModel('gemini-4-live'), 'gemini-4-live');
+    assert.equal(parseLiveModel('gemini-live-1'), 'gemini-live-1');
+    assert.equal(parseLiveModel('gemini-live-duplex-1'), 'gemini-live-duplex-1');
+    assert.equal(parseLiveModel('gemini-4-live'), 'gemini-live-1');
     assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
     assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
     assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');

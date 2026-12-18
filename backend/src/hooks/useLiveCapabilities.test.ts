@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { LiveModelId, LiveTtsBackend } from '../types/translator.ts';
+import type { LiveModelId, LiveSttBackend, LiveTtsBackend } from '../types/translator.ts';
 import type { LiveCapabilities } from '../utils/api.ts';
 import {
   DEFAULT_LIVE_MODEL,
@@ -11,6 +11,7 @@ import {
 } from '../utils/liveModels.ts';
 import {
   resolveEffectiveLiveModel,
+  resolveEffectiveLiveStt,
   resolveEffectiveLiveTts,
 } from './useLiveCapabilities.ts';
 
@@ -25,6 +26,7 @@ function makeCapabilities(
   overrides?: {
     defaultModel?: LiveModelId;
     defaultTts?: LiveTtsBackend;
+    defaultStt?: LiveSttBackend;
   }
 ): LiveCapabilities {
   const resolvedProviders = {
@@ -42,6 +44,8 @@ function makeCapabilities(
       available: resolvedProviders[spec.provider],
       supportsGathering: spec.supportsGathering,
       supportsTtsSelection: spec.supportsTtsSelection,
+      supportsSttSelection: spec.supportsSttSelection,
+      ...(spec.experimental ? { experimental: true } : {}),
     })),
     defaultTts: overrides?.defaultTts ?? DEFAULT_LIVE_TTS,
     ttsBackends: LIVE_TTS_OPTIONS.map((spec) => ({
@@ -49,6 +53,23 @@ function makeCapabilities(
       provider: spec.provider,
       available: resolvedProviders[spec.provider],
     })),
+    defaultStt: overrides?.defaultStt ?? 'soniox-stt-rt-v6',
+    sttBackends: [
+      {
+        id: 'soniox-stt-rt-v6',
+        provider: 'soniox',
+        available: resolvedProviders.soniox,
+        supportsDiarization: true,
+        supportsConfidence: true,
+      },
+      {
+        id: 'gemini-transcribe-live-1',
+        provider: 'gemini',
+        available: resolvedProviders.gemini,
+        supportsDiarization: false,
+        supportsConfidence: false,
+      },
+    ],
     defaultProModel: DEFAULT_LIVE_MODEL,
     proModels: LIVE_LLM_MODELS.map((spec) => ({
       id: spec.id,
@@ -67,7 +88,7 @@ test('resolveEffectiveLiveModel handles null capabilities for normal and gatheri
   });
 
   assert.deepEqual(resolveEffectiveLiveModel('gemini-4-live', null), {
-    effectiveModel: 'gemini-4-live',
+    effectiveModel: 'gemini-live-1',
     isSavedModelUnavailable: false,
     isGatheringFallback: false,
     availableMap: null,
@@ -211,14 +232,16 @@ test('resolveEffectiveLiveModel follows exact fallback order when saved model pr
       id: spec.id,
       provider: spec.provider,
       pipeline: spec.pipeline,
-      available: spec.id === 'gemini-4-live' || spec.id === 'soniox-direct',
+      available: spec.id === 'gemini-live-1' || spec.id === 'soniox-direct',
       supportsGathering: spec.supportsGathering,
       supportsTtsSelection: spec.supportsTtsSelection,
+      supportsSttSelection: spec.supportsSttSelection,
+      ...(spec.experimental ? { experimental: true } : {}),
     })),
   };
   assert.equal(
     resolveEffectiveLiveModel('gemini-4-hydrogen', onlyGeminiLive).effectiveModel,
-    'gemini-4-live'
+    'gemini-live-1'
   );
 
   // All providers unavailable -> retains savedModel with isSavedModelUnavailable: true
@@ -420,4 +443,61 @@ test('resolveEffectiveLiveTts resolves availability and fallbacks for selectable
   assert.equal(resNone.effectiveTts, 'soniox-tts-rt-v2');
   assert.equal(resNone.isCoupledNative, false);
   assert.equal(resNone.isSavedTtsUnavailable, true);
+});
+
+
+test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved choice, falls back when key missing, and forces Soniox in Gathering', () => {
+  const all = makeCapabilities({ soniox: true, gemini: true, anthropic: true });
+  assert.equal(
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', all)
+      .effectiveStt,
+    'gemini-transcribe-live-1'
+  );
+  assert.equal(
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-live-1', all)
+      .effectiveStt,
+    'gemini-transcribe-live-1'
+  );
+  // Coupled model reports built-in/coupled STT.
+  const coupled = resolveEffectiveLiveStt(
+    'gemini-transcribe-live-1',
+    'soniox_gemini_polish',
+    all
+  );
+  assert.equal(coupled.isCoupledNative, true);
+  assert.equal(coupled.effectiveStt, 'gemini-transcribe-live-1');
+
+  // Gathering forces Soniox without changing saved preference.
+  const forced = resolveEffectiveLiveStt(
+    'gemini-transcribe-live-1',
+    'gemini-4-hydrogen',
+    all,
+    { gatheringMode: true }
+  );
+  assert.equal(forced.effectiveStt, 'soniox-stt-rt-v6');
+  assert.equal(forced.isGatheringForced, true);
+
+  // Gemini STT unavailable -> falls back to Soniox.
+  const geminiOnly = makeCapabilities({ soniox: true, gemini: false, anthropic: false });
+  assert.equal(
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', geminiOnly)
+      .effectiveStt,
+    'soniox-stt-rt-v6'
+  );
+  // Soniox unavailable -> falls back to Gemini STT when saved Soniox.
+  const sonioxMissing = makeCapabilities({ soniox: false, gemini: true, anthropic: false });
+  const fallback = resolveEffectiveLiveStt(
+    'soniox-stt-rt-v6',
+    'gemini-4-hydrogen',
+    sonioxMissing
+  );
+  assert.equal(fallback.effectiveStt, 'gemini-transcribe-live-1');
+  assert.equal(fallback.isSavedSttUnavailable, true);
+
+  // Null capabilities keeps saved choice.
+  assert.equal(
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', null)
+      .effectiveStt,
+    'gemini-transcribe-live-1'
+  );
 });

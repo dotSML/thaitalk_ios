@@ -3,6 +3,7 @@ import type {
   LiveModelId,
   LivePresetId,
   LiveScenePreset,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   SpeakerGender,
@@ -172,7 +173,11 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           'soniox-direct':
             'แปลตรงไวที่สุด — เน้นความเร็วสูงสุด (ไม่ปรับโทนหรือคำลงท้ายเพศ)',
           'gemini-4-live':
-            'เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง',
+            'เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง (รุ่นเดิม)',
+          'gemini-live-1':
+            'Gemini Live 1 — โมเดลเสียงพูดรุ่นใหม่ล่าสุด เป็นธรรมชาติ หลายภาษา และตอบสนองไว',
+          'gemini-live-duplex-1':
+            'Gemini Live Duplex 1 (เบต้า) — แปลเสียงต่อเนื่องแบบ full-duplex โหมดอัตโนมัติเท่านั้น (ทดลอง)',
           'gemini-4-hydrogen':
             'Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน',
           'gemini-4-neon':
@@ -189,14 +194,31 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           `${savedLabel} ยังไม่มีคีย์ — ใช้ ${effectiveLabel} แทน`,
         modelAllUnavailableNotice: (savedLabel: string) =>
           `${savedLabel} ยังไม่ได้ตั้งค่า API คีย์บนเซิร์ฟเวอร์`,
+        experimentalBadge: 'เบต้า',
+        sttLabel: 'ระบบถอดเสียง (STT)',
+        sttHints: {
+          'soniox-stt-rt-v6':
+            'Soniox STT v6 — ถอดเสียงแม่นยำ รองรับการแยกผู้พูดและความมั่นใจของคำ',
+          'gemini-transcribe-live-1':
+            'Gemini Transcribe Live 1 — ถอดเสียง 88 ภาษาแบบตรงคำ ไม่มีข้อมูลผู้พูด/ความมั่นใจ และจะใช้ Soniox ในโหมดวงสนทนา',
+        } satisfies Record<LiveSttBackend, string>,
+        sttBuiltInLabel: 'รวมอยู่ในโมเดลเสียง',
+        sttBuiltInHint:
+          'โมเดลนี้ฟังเสียงและแปลในตัว จึงไม่ใช้ระบบถอดเสียงแยก',
+        sttGatheringForcedNotice:
+          'โหมดวงสนทนาจำเป็นต้องใช้ Soniox STT เพื่อแยกผู้พูด — ระบบใช้ Soniox ชั่วคราวโดยไม่เปลี่ยนค่าที่บันทึกไว้',
+        sttFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
+          `STT ${savedLabel} ยังไม่มีคีย์ — ใช้ ${effectiveLabel} แทน`,
+        duplexBetaNotice:
+          'Duplex 1 เป็นโมเดลทดลองแบบ full-duplex: ใช้โหมดอัตโนมัติเท่านั้น ไม่รองรับวงสนทนา การเลือกเสียง/STT และคิดค่าบริการตามเวลาที่เชื่อมต่อ แนะนำใช้หูฟัง',
         voiceLabel: 'เสียงพูด',
         voiceHints: {
           'gemini-3.8-tts': 'เสียงเป็นธรรมชาติ มีน้ำเสียงและอารมณ์',
           'soniox-tts-rt-v2': 'เสียงสตรีมตอบสนองไวที่สุด',
         } satisfies Record<LiveTtsBackend, string>,
-        voiceBuiltInLabel: 'Gemini 4 Live (เสียงในตัว)',
+        voiceBuiltInLabel: 'เสียงในตัวของ Gemini',
         voiceBuiltInHint:
-          'ใช้เสียงในตัวของ Gemini 4 Live โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น',
+          'ใช้เสียงในตัวของโมเดลเสียง Gemini โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น',
         voiceMutedNotice: 'เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว',
         voiceFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
           `เสียง ${savedLabel} ยังไม่มีคีย์ — ใช้ ${effectiveLabel} แทน`,
@@ -394,7 +416,11 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           'soniox-direct':
             'Kiireim otsevoog — eelistab kiirust tooni ja soo juhiste ees',
           'gemini-4-live':
-            'Tasakaalus sisseehitatud hääl ja loomulik toon',
+            'Tasakaalus sisseehitatud hääl ja loomulik toon (pärand)',
+          'gemini-live-1':
+            'Gemini Live 1 — uusim loomulik mitmekeelne häälemudel kiireks vestluseks',
+          'gemini-live-duplex-1':
+            'Gemini Live Duplex 1 (beeta) — pidev kahesuunaline tõlge ainult automaatrežiimis (katseline)',
           'gemini-4-hydrogen':
             'Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga',
           'gemini-4-neon':
@@ -411,14 +437,31 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           `${savedLabel} API võti puudub — kasutan ${effectiveLabel}`,
         modelAllUnavailableNotice: (savedLabel: string) =>
           `${savedLabel} API võti pole serveris seadistatud`,
+        experimentalBadge: 'Beeta',
+        sttLabel: 'Kõnetuvastus (STT)',
+        sttHints: {
+          'soniox-stt-rt-v6':
+            'Soniox STT v6 — täpne kõnetuvastus koos kõnelejate eristamise ja sõnausaldusega',
+          'gemini-transcribe-live-1':
+            'Gemini Transcribe Live 1 — sõnasõnaline 88 keele tuvastus, ilma kõneleja/usalduse andmeteta; seltskonnarežiimis kasutatakse Sonioxit',
+        } satisfies Record<LiveSttBackend, string>,
+        sttBuiltInLabel: 'Sisseehitatud häälemudelis',
+        sttBuiltInHint:
+          'See mudel kuulab ja tõlgib ise, eraldi kõnetuvastust ei kasutata',
+        sttGatheringForcedNotice:
+          'Seltskonnarežiim vajab kõnelejate eristamiseks Soniox STT-d — kasutatakse ajutiselt Sonioxit ilma salvestatud valikut muutmata',
+        sttFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
+          `${savedLabel} STT-l puudub API võti — kasutan ${effectiveLabel}`,
+        duplexBetaNotice:
+          'Duplex 1 on katseline full-duplex mudel: ainult automaatrežiimis, ei toeta seltskonda ega hääle/STT valikut ning arveldatakse ühenduse kestuse järgi. Soovitame kõrvaklappe.',
         voiceLabel: 'Hääl',
         voiceHints: {
           'gemini-3.8-tts': 'Loomulik ja ilmekas hääl',
           'soniox-tts-rt-v2': 'Kiireim voogedastushääl',
         } satisfies Record<LiveTtsBackend, string>,
-        voiceBuiltInLabel: 'Gemini 4 Live (sisseehitatud)',
+        voiceBuiltInLabel: 'Gemini sisseehitatud hääl',
         voiceBuiltInHint:
-          'Hääl on Gemini 4 Live’i sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.',
+          'Hääl on Gemini häälemudelisse sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.',
         voiceMutedNotice:
           'Ainult tekst on sees — hääleväljund on hetkel vaigistatud',
         voiceFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
@@ -613,7 +656,11 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
         'soniox-direct':
           'Fastest direct streaming — prioritizes speed over tone & gender prompts',
         'gemini-4-live':
-          'Balanced single-hop native voice & natural tone',
+          'Balanced single-hop native voice & natural tone (legacy)',
+        'gemini-live-1':
+          'Gemini Live 1 — newest natural multilingual voice model with fast turn-taking',
+        'gemini-live-duplex-1':
+          'Gemini Live Duplex 1 (Beta) — continuous full-duplex translation, Auto mode only (experimental)',
         'gemini-4-hydrogen':
           'Fast & accurate Gemini 4 — great default with full tone & memory',
         'gemini-4-neon':
@@ -630,14 +677,31 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
         `${savedLabel} has no API key — using ${effectiveLabel}`,
       modelAllUnavailableNotice: (savedLabel: string) =>
         `${savedLabel} has no API key configured on the server`,
+      experimentalBadge: 'Beta',
+      sttLabel: 'Speech recognition (STT)',
+      sttHints: {
+        'soniox-stt-rt-v6':
+          'Soniox STT v6 — accurate transcription with speaker diarization and word confidence',
+        'gemini-transcribe-live-1':
+          'Gemini Transcribe Live 1 — verbatim transcription in 88 languages; no speaker labels or confidence, and Gathering uses Soniox instead',
+      } satisfies Record<LiveSttBackend, string>,
+      sttBuiltInLabel: 'Built into voice model',
+      sttBuiltInHint:
+        'This model listens and translates directly, so no separate STT is used',
+      sttGatheringForcedNotice:
+        'Gathering Mode requires Soniox STT for speaker diarization — using Soniox for this session without changing your saved choice',
+      sttFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
+        `${savedLabel} STT has no API key — using ${effectiveLabel}`,
+      duplexBetaNotice:
+        'Duplex 1 is an experimental full-duplex model: Auto mode only, no Gathering or voice/STT selection, and billing runs per connected second. Headphones recommended.',
       voiceLabel: 'Voice',
       voiceHints: {
         'gemini-3.8-tts': 'Natural, expressive voice & tone',
         'soniox-tts-rt-v2': 'Fastest streaming voice',
       } satisfies Record<LiveTtsBackend, string>,
-      voiceBuiltInLabel: 'Gemini 4 Live (built-in)',
+      voiceBuiltInLabel: 'Gemini built-in voice',
       voiceBuiltInHint:
-        'Voice is built into Gemini 4 Live; your chosen voice stays saved for other translators.',
+        'Voice is built into the Gemini voice model; your chosen voice stays saved for other translators.',
       voiceMutedNotice: 'Text Only is on — voice output is currently muted',
       voiceFallbackNotice: (savedLabel: string, effectiveLabel: string) =>
         `${savedLabel} voice has no API key — using ${effectiveLabel}`,

@@ -38,7 +38,8 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
       'gemini_live_translate',
       'apple_offline',
       'soniox-direct',
-      'gemini-4-live',
+      'gemini-live-1',
+      'gemini-live-duplex-1',
       'gemini-4-hydrogen',
       'gemini-4-neon',
       'claude-haiku-5-5',
@@ -60,7 +61,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
     assert.ok(spec.openTimeoutMs > 0);
     assert.ok(spec.firstChunkTimeoutMs > 0);
     assert.ok(spec.chunkStallTimeoutMs > 0);
-    if (spec.id !== 'apple_offline' && spec.id !== 'gemini_live_translate') {
+    if (spec.pipeline === 'soniox-direct' || spec.pipeline === 'soniox-gemini-polish') {
       assert.ok(spec.requiredProviders.includes('soniox'));
     }
   }
@@ -96,20 +97,30 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(sonioxDirect.fallbackModelId, 'gemini-4-hydrogen');
   assert.equal(sonioxDirect.fallbackProvider, 'gemini');
 
-  const geminiLive = getLiveModelSpec('gemini-4-live');
-  assert.equal(geminiLive.apiModelId, 'gemini-4-live');
+  const geminiLive = getLiveModelSpec('gemini-live-1');
+  assert.equal(geminiLive.apiModelId, 'gemini-live-1');
   assert.equal(geminiLive.provider, 'gemini');
-  assert.equal(geminiLive.providerLabel, 'Gemini 4');
-  assert.equal(geminiLive.shortLabel, 'Live');
-  assert.equal(geminiLive.fullLabel, 'Gemini 4 Live');
+  assert.equal(geminiLive.providerLabel, 'Gemini');
+  assert.equal(geminiLive.shortLabel, 'Live 1');
+  assert.equal(geminiLive.fullLabel, 'Gemini Live 1');
   assert.equal(geminiLive.tier, 'balanced');
   assert.equal(geminiLive.pipeline, 'gemini-live-native');
   assert.equal(geminiLive.supportsTtsSelection, false);
+  assert.equal(geminiLive.supportsSttSelection, true);
   assert.equal(geminiLive.supportsGathering, false);
   assert.equal(geminiLive.supportsToneAndMemory, true);
-  assert.deepEqual(geminiLive.requiredProviders, ['soniox', 'gemini']);
-  assert.equal(geminiLive.fallbackModelId, 'gemini-3.8-live');
+  assert.deepEqual(geminiLive.requiredProviders, ['gemini']);
+  assert.equal(geminiLive.fallbackModelId, 'gemini-4-live');
   assert.equal(geminiLive.fallbackProvider, 'gemini');
+
+  const duplex = getLiveModelSpec('gemini-live-duplex-1');
+  assert.equal(duplex.apiModelId, 'gemini-live-duplex-1');
+  assert.equal(duplex.pipeline, 'gemini-live-duplex');
+  assert.equal(duplex.supportsGathering, false);
+  assert.equal(duplex.supportsSttSelection, false);
+  assert.equal(duplex.supportsTtsSelection, false);
+  assert.equal(duplex.experimental, true);
+  assert.deepEqual(duplex.requiredProviders, ['gemini']);
 
   const hydrogen = getLiveModelSpec('gemini-4-hydrogen');
   assert.equal(hydrogen.apiModelId, 'gemini-4-hydrogen');
@@ -122,7 +133,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(hydrogen.supportsTtsSelection, true);
   assert.equal(hydrogen.supportsGathering, true);
   assert.equal(hydrogen.supportsToneAndMemory, true);
-  assert.deepEqual(hydrogen.requiredProviders, ['soniox', 'gemini']);
+  assert.deepEqual(hydrogen.requiredProviders, ['gemini']);
   assert.equal(hydrogen.geminiThinkingLevel, 'low');
   assert.equal(hydrogen.anthropicThinkingMode, undefined);
   assert.equal(hydrogen.openTimeoutMs, 9500);
@@ -145,7 +156,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(neon.supportsTtsSelection, true);
   assert.equal(neon.supportsGathering, true);
   assert.equal(neon.supportsToneAndMemory, true);
-  assert.deepEqual(neon.requiredProviders, ['soniox', 'gemini']);
+  assert.deepEqual(neon.requiredProviders, ['gemini']);
   assert.equal(neon.geminiThinkingLevel, 'low');
   assert.equal(neon.anthropicThinkingMode, undefined);
   assert.equal(neon.openTimeoutMs, 11500);
@@ -168,7 +179,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(haiku.supportsTtsSelection, true);
   assert.equal(haiku.supportsGathering, true);
   assert.equal(haiku.supportsToneAndMemory, true);
-  assert.deepEqual(haiku.requiredProviders, ['soniox', 'anthropic']);
+  assert.deepEqual(haiku.requiredProviders, ['anthropic']);
   assert.equal(haiku.geminiThinkingLevel, undefined);
   assert.equal(haiku.anthropicThinkingMode, 'disabled');
   assert.equal(haiku.maxOutputTokens, 1024);
@@ -192,7 +203,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(luna.supportsTtsSelection, true);
   assert.equal(luna.supportsGathering, true);
   assert.equal(luna.supportsToneAndMemory, true);
-  assert.deepEqual(luna.requiredProviders, ['soniox', 'openrouter']);
+  assert.deepEqual(luna.requiredProviders, ['openrouter']);
   assert.equal(luna.geminiThinkingLevel, undefined);
   assert.equal(luna.anthropicThinkingMode, undefined);
   assert.equal(luna.openrouterServiceTier, 'priority');
@@ -213,7 +224,9 @@ test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs',
   assert.equal(isLiveModelId('gemini_live_translate'), true);
   assert.equal(isLiveModelId('apple_offline'), true);
   assert.equal(isLiveModelId('soniox-direct'), true);
-  assert.equal(isLiveModelId('gemini-4-live'), true);
+  assert.equal(isLiveModelId('gemini-live-1'), true);
+  assert.equal(isLiveModelId('gemini-live-duplex-1'), true);
+  assert.equal(isLiveModelId('gemini-4-live'), false);
   assert.equal(isLiveModelId('gemini-4-hydrogen'), true);
   assert.equal(isLiveModelId('gemini-4-neon'), true);
   assert.equal(isLiveModelId('claude-haiku-5-5'), true);
@@ -261,7 +274,9 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('gemini_live_translate'), 'gemini_live_translate');
   assert.equal(parseLiveModel('apple_offline'), 'apple_offline');
   assert.equal(parseLiveModel('soniox-direct'), 'soniox-direct');
-  assert.equal(parseLiveModel('gemini-4-live'), 'gemini-4-live');
+  assert.equal(parseLiveModel('gemini-live-1'), 'gemini-live-1');
+  assert.equal(parseLiveModel('gemini-live-duplex-1'), 'gemini-live-duplex-1');
+  assert.equal(parseLiveModel('gemini-4-live'), 'gemini-live-1');
   assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
   assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
   assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');
@@ -269,7 +284,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
 
   // Case/whitespace normalization
   assert.equal(parseLiveModel('  SONIOX-DIRECT  '), 'soniox-direct');
-  assert.equal(parseLiveModel('\tGemini-4-Live\n'), 'gemini-4-live');
+  assert.equal(parseLiveModel('\tGemini-4-Live\n'), 'gemini-live-1');
   assert.equal(parseLiveModel('  GEMINI-4-HYDROGEN  '), 'gemini-4-hydrogen');
   assert.equal(parseLiveModel('\tGemini-4-Neon\n'), 'gemini-4-neon');
   assert.equal(parseLiveModel(' Claude-Haiku-5-5 '), 'claude-haiku-5-5');
@@ -284,7 +299,9 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('  SONIOX-FAST '), 'soniox_sts_v6');
   assert.equal(parseLiveModel('regular'), 'gemini_live_translate');
   assert.equal(parseLiveModel('gemini-live'), 'gemini_live_translate');
-  assert.equal(parseLiveModel('gemini-live-native'), 'gemini-4-live');
+  assert.equal(parseLiveModel('gemini-live-native'), 'gemini-live-1');
+  assert.equal(parseLiveModel('gemini-live-duplex'), 'gemini-live-duplex-1');
+  assert.equal(parseLiveModel('duplex'), 'gemini-live-duplex-1');
   assert.equal(parseLiveModel('  Regular '), 'gemini_live_translate');
   assert.equal(parseLiveModel('hydrogen'), 'gemini-4-hydrogen');
   assert.equal(parseLiveModel('neon'), 'gemini-4-neon');
@@ -360,22 +377,38 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
   );
   assert.equal(buildLiveSessionModelName('apple_offline', false), 'apple_offline');
 
-  // gemini-4-live (coupled native voice; textOnly uses hydrogen text)
+  // gemini-live-1 (native voice; textOnly uses hydrogen text)
+  assert.equal(
+    buildLiveSessionModelName('gemini-live-1', false),
+    'soniox-stt-rt-v6+gemini-live-1'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gemini-live-1', false, 'soniox-tts-rt-v2'),
+    'soniox-stt-rt-v6+gemini-live-1'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gemini-live-1', false, 'soniox-tts-rt-v2', 'gemini-transcribe-live-1'),
+    'gemini-transcribe-live-1+gemini-live-1'
+  );
   assert.equal(
     buildLiveSessionModelName('gemini-4-live', false),
-    'soniox-stt-rt-v6+gemini-4-live'
+    'soniox-stt-rt-v6+gemini-live-1'
   );
   assert.equal(
-    buildLiveSessionModelName('gemini-4-live', false, 'soniox-tts-rt-v2'),
-    'soniox-stt-rt-v6+gemini-4-live'
-  );
-  assert.equal(
-    buildLiveSessionModelName('gemini-4-live', true),
+    buildLiveSessionModelName('gemini-live-1', true),
     'soniox-stt-rt-v6+gemini-4-hydrogen-text'
   );
   assert.equal(
-    buildLiveSessionModelName('gemini-4-live', true, 'soniox-tts-rt-v2'),
+    buildLiveSessionModelName('gemini-live-1', true, 'soniox-tts-rt-v2'),
     'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gemini-live-duplex-1', false),
+    'gemini-live-duplex-1'
+  );
+  assert.equal(
+    buildLiveSessionModelName('gemini-4-hydrogen', false, 'gemini-3.8-tts', 'gemini-transcribe-live-1'),
+    'gemini-transcribe-live-1+gemini-4-hydrogen+gemini-3.8-tts'
   );
 
   // LLMs
@@ -432,6 +465,10 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
       assert.equal(voiceGemini, 'gemini-live-translate');
       assert.equal(voiceSoniox, 'gemini-live-translate');
       assert.equal(textModel, 'soniox-stt-rt-v6+gemini_live_translate-text');
+    } else if (spec.pipeline === 'gemini-live-duplex') {
+      assert.equal(voiceGemini, 'gemini-live-duplex-1');
+      assert.equal(voiceSoniox, 'gemini-live-duplex-1');
+      assert.equal(textModel, 'gemini-live-duplex-1');
     } else if (spec.pipeline === 'apple-offline') {
       assert.equal(textModel, 'apple_offline-text');
     } else {
@@ -599,9 +636,9 @@ test('resolveLoadShedLiveConfig steps Neon -> Hydrogen minimal, Hydrogen low -> 
     }
   );
   assert.deepEqual(
-    resolveLoadShedLiveConfig(getLiveModelSpec('gemini-4-live')),
+    resolveLoadShedLiveConfig(getLiveModelSpec('gemini-live-1')),
     {
-      modelId: 'gemini-4-live',
+      modelId: 'gemini-live-1',
       provider: 'gemini',
       isShed: false,
     }

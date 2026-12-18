@@ -12,7 +12,8 @@
       "engine": "soniox_gemini_polish",
       "engineSubMode": "register_polished",
       "proModel": "soniox_gemini_polish",
-      "proTts": "soniox-tts-rt-v2"
+      "proTts": "soniox-tts-rt-v2",
+      "liveStt": "soniox-stt-rt-v6"
     },
     {
       "type": "inputTranscript",

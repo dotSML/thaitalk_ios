@@ -80,18 +80,28 @@ import type {
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
 import { connectGeminiLiveTranslateBridge } from './geminiLiveTranslateBridge.ts';
+import { connectGeminiLiveDuplexBridge } from './geminiLiveDuplexBridge.ts';
 import { createGeminiLiveSlotTranslator } from './liveTranslators/geminiLiveSlotTranslator.ts';
 import {
   MAX_PENDING_TURNS_PER_LANE,
   createLlmTurnTranslator,
 } from './liveTranslators/llmTurnTranslator.ts';
+import {
+  DEFAULT_LIVE_STT,
+  parseLiveStt,
+} from '../src/utils/liveSttModels.ts';
+import type { LiveSttBackend } from '../src/types/translator.ts';
+import {
+  connectLiveSttSession,
+  resolveGeminiTranscribeLanguageCodes,
+} from './liveSttSession.ts';
 import { createSonioxDirectTurnTranslator } from './liveTranslators/sonioxDirectTurnTranslator.ts';
 import {
   MAX_SONIOX_WS_BUFFERED_BYTES,
   SONIOX_STT_ASR_STALL_TIMEOUT_MS,
-  SonioxSttSession,
   resetSonioxSttRegionPreferenceForTests,
 } from './sonioxSttSession.ts';
+import type { LiveSttSession } from './liveBridgeTypes.ts';
 import {
   SonioxTtsWebSocketClient,
   type SonioxRegion,
@@ -292,7 +302,7 @@ interface RecentSpokenOutput {
  * - Gathering Mode (`SpeakerPcmRingBuffer`, `GatheringSpeakerRegistry`, `SonioxEphemeralVoiceManager`).
  * - Pluggable translator executors:
  *   - `soniox-direct` -> `SonioxDirectTurnTranslator`
- *   - `gemini-4-live` -> `GeminiLiveSlotTranslator`
+ *   - `gemini-live-1` -> `GeminiLiveSlotTranslator`
  *   - `gemini-4-hydrogen` | `gemini-4-neon` | `claude-haiku-5-5` | `gpt-6-luna-fast` -> `LlmTurnTranslator`
  */
 export async function connectUnifiedLiveBridge(
@@ -303,6 +313,9 @@ export async function connectUnifiedLiveBridge(
   if (modelSpec.pipeline === 'gemini-live-translate') {
     return connectGeminiLiveTranslateBridge(options);
   }
+  if (modelSpec.pipeline === 'gemini-live-duplex') {
+    return connectGeminiLiveDuplexBridge(options);
+  }
   if (modelSpec.pipeline === 'apple-offline') {
     throw new Error(
       'Apple Offline translation runs on-device and does not open a server live WebSocket.'
@@ -311,6 +324,11 @@ export async function connectUnifiedLiveBridge(
   const inputSampleRate: 8000 | 16000 =
     params.inputSampleRate === 8000 ? 8000 : 16000;
   const gatheringMode = Boolean(options.gatheringMode ?? params.gatheringMode);
+  const requestedStt = parseLiveStt(params.liveStt ?? DEFAULT_LIVE_STT);
+  const effectiveStt: LiveSttBackend =
+    gatheringMode || !modelSpec.supportsSttSelection
+      ? 'soniox-stt-rt-v6'
+      : requestedStt;
   const gatheringAutoClone =
     gatheringMode &&
     params.turnMode === 'auto' &&
@@ -350,9 +368,11 @@ export async function connectUnifiedLiveBridge(
   let awaitingFinalizeEmitEmpty = false;
   let clientPlaybackActiveUntilAt = 0;
 
-  let activeSttRegion: SonioxRegion = 'eu';
+  let activeSttRegion: SonioxRegion | null = null;
   let sonioxTtsClient: SonioxTtsWebSocketClient | null = null;
-  let sttSessionRef: SonioxSttSession | null = null;
+  let sttSessionRef: LiveSttSession | null = null;
+  const getCurrentSttRegion = (): SonioxRegion | null =>
+    sttSessionRef ? sttSessionRef.region : activeSttRegion;
 
   const contextTracker = new SonioxSessionContextTracker(
     params.recentContext,
@@ -559,9 +579,11 @@ export async function connectUnifiedLiveBridge(
 
   const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
     if (!devConfig.emitTurnTelemetry || closed || isAborted()) return;
+    const region = telemetry.sttRegion ?? getCurrentSttRegion();
     options.onTurnTelemetry?.({
       ...telemetry,
-      sttRegion: telemetry.sttRegion ?? sttSessionRef?.region ?? activeSttRegion,
+      sttBackend: telemetry.sttBackend ?? effectiveStt,
+      ...(region ? { sttRegion: region } : {}),
       timestamp: telemetry.timestamp ?? Date.now(),
     });
   };
@@ -650,7 +672,7 @@ export async function connectUnifiedLiveBridge(
       sonioxTtsClient = new SonioxTtsWebSocketClient({
         apiKey,
         isClosed: () => closed || isAborted(),
-        initialRegion: sttSessionRef?.region ?? activeSttRegion,
+        initialRegion: getCurrentSttRegion() ?? 'eu',
         regionPreference: initialSessionDevConfig.sonioxRegion,
         candidateUrls: options.ttsCandidateUrls,
         connectTimeoutMs: options.ttsConnectTimeoutMs,
@@ -865,7 +887,10 @@ export async function connectUnifiedLiveBridge(
         devConfig.emitTurnTelemetry && !empty && storedTelemetry
           ? {
               turnId,
-              sttRegion: sttSessionRef?.region ?? activeSttRegion,
+              sttBackend: effectiveStt,
+              ...(getCurrentSttRegion()
+                ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
+                : {}),
               ...storedTelemetry,
               timestamp: storedTelemetry.timestamp ?? Date.now(),
             }
@@ -965,7 +990,7 @@ export async function connectUnifiedLiveBridge(
     getScenePreset: () => currentScenePreset,
     getDevConfig: () => devConfig,
     getDevOverrides: () => devOverrides,
-    getSttRegion: () => sttSessionRef?.region ?? activeSttRegion,
+    getSttRegion: () => getCurrentSttRegion() ?? 'eu',
     resolveGeminiVoiceOverride,
     resolveSonioxVoiceOverride,
     getEffectiveSpeakerMemory,
@@ -1082,33 +1107,43 @@ export async function connectUnifiedLiveBridge(
       : buildSonioxLiveStartConfig(cfgParams);
   };
 
-  // Start optional parallel translator pre-warm (e.g. `gemini-4-live` slots) before Soniox handshake
+  // Start optional parallel translator pre-warm (e.g. `gemini-live-1` slots) before STT handshake
   translator.startPrewarm?.();
 
-  let sttSession: SonioxSttSession;
+  let sttSession: LiveSttSession;
   try {
-    sttSession = await SonioxSttSession.connect({
-      apiKey,
-      inputSampleRate,
-      ambientNoisy: currentAmbientNoisy,
+    const geminiLanguageCodes = resolveGeminiTranscribeLanguageCodes(
+      params.direction,
+      params.partnerLang
+    );
+    sttSession = await connectLiveSttSession({
+      backend: effectiveStt,
+      options,
       isAborted,
-      buildStartConfig: buildCurrentStartConfig,
-      candidateUrls: options.sttCandidateUrls,
-      regionPreference: initialSessionDevConfig.sonioxRegion,
-      webSocketFactory: options.webSocketFactory,
-      connectTimeoutMs: options.sttConnectTimeoutMs,
-      verifyTimeoutMs: options.sttVerifyTimeoutMs,
-      hedgeDelayMs: options.sttHedgeDelayMs,
-      pingIntervalMs: options.sttPingIntervalMs,
-      staleTimeoutMs: options.sttStaleTimeoutMs,
-      asrStallTimeoutMs: options.sttAsrStallTimeoutMs,
+      buildSonioxStartConfig: buildCurrentStartConfig,
       getAsrStallTimeoutMs: () =>
         devOverrides.asrStallTimeoutMs !== undefined
           ? devConfig.asrStallTimeoutMs
           : options.sttAsrStallTimeoutMs ?? SONIOX_STT_ASR_STALL_TIMEOUT_MS,
-      refreshIdleDelayMs: options.sttRefreshIdleDelayMs,
-      maxBufferedBytes: options.maxSonioxWsBufferedBytes,
-      logPrefix: '[UnifiedLiveBridge]',
+      buildGeminiSessionHints: () => {
+        const glossary = parseGlossaryTerms(currentSessionGlossary || '');
+        const vocab = currentSpeakerMemory.vocabulary ?? [];
+        const seen = new Set<string>();
+        const customVocabulary: string[] = [];
+        for (const term of [...glossary, ...vocab]) {
+          const clean = typeof term === 'string' ? term.trim() : '';
+          if (!clean) continue;
+          const key = clean.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          customVocabulary.push(clean);
+          if (customVocabulary.length >= 1000) break;
+        }
+        return {
+          languageCodes: geminiLanguageCodes,
+          customVocabulary,
+        };
+      },
     });
     sttSessionRef = sttSession;
     activeSttRegion = sttSession.region;
@@ -1133,7 +1168,7 @@ export async function connectUnifiedLiveBridge(
             : {}),
           baseUrl:
             options.voiceCloneClientOptions?.baseUrl ??
-            resolveSonioxVoiceApiBaseUrl(activeSttRegion),
+            resolveSonioxVoiceApiBaseUrl(getCurrentSttRegion() ?? 'eu'),
           logPrefix: '[UnifiedLiveBridge][VoiceClone]',
         })
       : null;
@@ -1221,7 +1256,10 @@ export async function connectUnifiedLiveBridge(
       );
       emitTurnTelemetry({
         turnId,
-        sttRegion: sttSessionRef?.region ?? activeSttRegion,
+        sttBackend: effectiveStt,
+        ...(getCurrentSttRegion()
+          ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
+          : {}),
         dropReason,
         ...(typeof turn.rawAvgConfidence === 'number'
           ? { rawAvgConfidence: turn.rawAvgConfidence }
@@ -1277,7 +1315,10 @@ export async function connectUnifiedLiveBridge(
           });
           emitTurnTelemetry({
             turnId,
-            sttRegion: sttSessionRef?.region ?? activeSttRegion,
+            sttBackend: effectiveStt,
+            ...(getCurrentSttRegion()
+              ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
+              : {}),
             dropReason: 'echo-oscillation',
             ...(typeof turn.rawAvgConfidence === 'number'
               ? { rawAvgConfidence: turn.rawAvgConfidence }
@@ -1590,7 +1631,10 @@ export async function connectUnifiedLiveBridge(
         );
         emitTurnTelemetry({
           turnId,
-          sttRegion: sttSessionRef?.region ?? activeSttRegion,
+          sttBackend: effectiveStt,
+          ...(getCurrentSttRegion()
+            ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
+            : {}),
           dropReason: 'echo',
           ...(typeof turn.rawAvgConfidence === 'number'
             ? { rawAvgConfidence: turn.rawAvgConfidence }
@@ -1781,6 +1825,9 @@ export async function connectUnifiedLiveBridge(
         flushRouterBeforeSocketSwap();
       }
       pcmRingBuffer?.clear();
+    },
+    onSessionRotated: () => {
+      clearAllProvisionalState();
     },
   });
 
@@ -2071,7 +2118,7 @@ export async function connectUnifiedLiveBridge(
       };
     },
     getAppliedDevConfig: () => ({ ...devOverrides }),
-    getSttRegion: () => sttSessionRef?.region ?? activeSttRegion,
+    getSttRegion: () => getCurrentSttRegion(),
     close: () => {
       if (closed) return;
       closed = true;

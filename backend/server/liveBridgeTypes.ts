@@ -1,5 +1,6 @@
 import type { GoogleGenAI, LiveServerMessage } from '@google/genai';
 import type { WebSocket } from 'ws';
+import type { OpenGeminiTranscribeSessionFn } from './geminiTranscribeSttSession.ts';
 import type {
   ContextMessage,
   GatheringSpeakerProfile,
@@ -10,6 +11,7 @@ import type {
   LiveModelId,
   LivePausePacing,
   LiveScenePreset,
+  LiveSttBackend,
   LiveTtsBackend,
   LiveTurnTelemetry,
   PartnerLanguage,
@@ -70,6 +72,7 @@ export interface SonioxLiveSessionParams {
   textOnly?: boolean;
   liveModel: LiveModelId;
   liveTts: LiveTtsBackend;
+  liveStt?: LiveSttBackend;
   inputSampleRate?: 8000 | 16000;
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
@@ -221,6 +224,45 @@ export type SonioxWebSocketFactory = (
   options: { headers: Record<string, string> }
 ) => WebSocket;
 
+
+export interface LiveSttSessionHandlers {
+  onMessage: (msg: SonioxStreamMessage) => void;
+  onHealthEvent: (event: LiveHealthEvent) => void;
+  onRuntimeError: (message: string) => void;
+  onRuntimeClose: (code: number, reason: string) => void;
+  onKeepaliveTick: () => void;
+  isRouterIdle: () => boolean;
+  onBeforeAsrStallSwap: () => void;
+  onBeforeSocketCommit: (reason: 'asr_stall' | 'memory_refresh' | 'session_rotation') => void;
+  /** Called after a provider session rotation so the bridge can clear stale provisional state. */
+  onSessionRotated?: () => void;
+}
+
+/**
+ * Provider-neutral live STT session consumed by the unified bridge. Both Soniox
+ * and Gemini Transcribe emit normalized token frames into the same lane/assembler
+ * pipeline so downstream hygiene, echo guard, and translators stay unchanged.
+ */
+export interface LiveSttSession {
+  readonly backend: LiveSttBackend;
+  readonly region: SonioxRegion | null;
+  assertPostHandshakeHealthy(): void;
+  abortBeforeStart(): void;
+  start(handlers: LiveSttSessionHandlers): void;
+  updateAmbientNoisy(noisy: boolean): void;
+  noteFinalAudioProcMs(finalAudioProcMs: number): void;
+  getCurrentSttLagMs(): number;
+  sendAudioBase64(
+    base64Pcm: string,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void;
+  sendFinalize(): boolean;
+  sendAgentText(text: string, endOfSegment: boolean): boolean;
+  terminateActiveSocket(): void;
+  scheduleMemoryRefresh(): void;
+  close(): void;
+}
+
 export interface ConnectUnifiedLiveBridgeOptions {
   apiKey: string;
   geminiApiKey?: string;
@@ -293,6 +335,10 @@ export interface ConnectUnifiedLiveBridgeOptions {
   streamNativeSpeech?: typeof streamNativeSpeech;
   synthesizeFallbackSpeech?: typeof synthesizeNativeSpeech;
   openGeminiSession?: OpenGeminiLiveSessionFn;
+  /** Optional deterministic seam for Gemini Transcribe Live 1 STT sessions. */
+  openGeminiTranscribeSession?: OpenGeminiTranscribeSessionFn;
+  geminiSttMaxSessionMs?: number;
+  geminiSttRotationLeadMs?: number;
   /** Optional availability check for Gemini streaming TTS & cross-provider Gemini fallback. */
   canUseGeminiFallback?: () => boolean;
 }

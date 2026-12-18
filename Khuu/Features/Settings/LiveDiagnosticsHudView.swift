@@ -51,6 +51,13 @@ public struct LiveDiagnosticsHudView: View {
                     .fontWeight(.bold)
                     .lineLimit(1)
 
+                if let stt = diagnostics.sttBackend {
+                    Text(stt == LiveSttBackend.geminiTranscribeLive1.rawValue ? "GEMINI STT" : "SONIOX STT")
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                }
+
                 if let reg = diagnostics.sttRegion {
                     Text(reg.uppercased())
                         .padding(.horizontal, 5)
@@ -126,6 +133,7 @@ public struct LiveDiagnosticsHudView: View {
                 Divider().overlay(Color.white.opacity(0.15))
 
                 FlowLayout(spacing: 10, alignment: .leading) {
+                    Text("STT \(diagnostics.sttBackend ?? "builtin")")
                     Text("REG \(diagnostics.sttRegion ?? "—")")
                     Text("RECONN \(diagnostics.reconnectAttempts)")
                     Text("RTT \(diagnostics.wsRttMs.map { "\(Int($0))ms" } ?? "—")")

@@ -5,10 +5,16 @@ import type {
   LiveModelProvider,
   LivePipelineKind,
   LivePresetId,
+  LiveSttBackend,
   LiveThinkingLevel,
   LiveTtsBackend,
   OpenRouterServiceTier,
 } from '../types/translator.ts';
+import {
+  DEFAULT_LIVE_STT,
+  getLiveSttSessionPrefix,
+  parseLiveStt,
+} from './liveSttModels.ts';
 
 export type {
   AnthropicThinkingMode,
@@ -17,6 +23,7 @@ export type {
   LiveModelProvider,
   LivePipelineKind,
   LivePresetId,
+  LiveSttBackend,
   LiveThinkingLevel,
   LiveTtsBackend,
   OpenRouterServiceTier,
@@ -32,8 +39,10 @@ export interface LiveModelSpec {
   tier: 'fastest' | 'fast' | 'balanced' | 'quality';
   pipeline: LivePipelineKind;
   supportsTtsSelection: boolean;
+  supportsSttSelection: boolean;
   supportsGathering: boolean;
   supportsToneAndMemory: boolean;
+  experimental?: boolean;
   requiredProviders: readonly LiveModelProvider[];
   geminiThinkingLevel?: LiveThinkingLevel;
   anthropicThinkingMode?: AnthropicThinkingMode;
@@ -54,6 +63,7 @@ export interface LiveLlmModelSpec extends LiveModelSpec {
   provider: 'gemini' | 'anthropic' | 'openrouter';
   pipeline: 'llm-tts';
   supportsTtsSelection: true;
+  supportsSttSelection: true;
   supportsGathering: true;
   supportsToneAndMemory: true;
 }
@@ -70,6 +80,7 @@ const SONIOX_STS_V6_SPEC: LiveModelSpec = Object.freeze({
   tier: 'fastest',
   pipeline: 'soniox-direct',
   supportsTtsSelection: true,
+  supportsSttSelection: false,
   supportsGathering: true,
   supportsToneAndMemory: false,
   requiredProviders: Object.freeze(['soniox'] as const),
@@ -90,6 +101,7 @@ const SONIOX_GEMINI_POLISH_SPEC: LiveModelSpec = Object.freeze({
   tier: 'balanced',
   pipeline: 'soniox-gemini-polish',
   supportsTtsSelection: true,
+  supportsSttSelection: false,
   supportsGathering: true,
   supportsToneAndMemory: true,
   requiredProviders: Object.freeze(['soniox'] as const),
@@ -111,6 +123,7 @@ const GEMINI_LIVE_TRANSLATE_SPEC: LiveModelSpec = Object.freeze({
   tier: 'balanced',
   pipeline: 'gemini-live-translate',
   supportsTtsSelection: false,
+  supportsSttSelection: false,
   supportsGathering: false,
   supportsToneAndMemory: true,
   requiredProviders: Object.freeze(['gemini'] as const),
@@ -131,6 +144,7 @@ const APPLE_OFFLINE_SPEC: LiveModelSpec = Object.freeze({
   tier: 'fastest',
   pipeline: 'apple-offline',
   supportsTtsSelection: false,
+  supportsSttSelection: false,
   supportsGathering: false,
   supportsToneAndMemory: true,
   requiredProviders: Object.freeze([] as const),
@@ -151,6 +165,7 @@ const SONIOX_DIRECT_SPEC: LiveModelSpec = Object.freeze({
   tier: 'fastest',
   pipeline: 'soniox-direct',
   supportsTtsSelection: true,
+  supportsSttSelection: false,
   supportsGathering: false,
   supportsToneAndMemory: false,
   requiredProviders: Object.freeze(['soniox'] as const),
@@ -164,26 +179,49 @@ const SONIOX_DIRECT_SPEC: LiveModelSpec = Object.freeze({
   fallbackFirstChunkTimeoutMs: 9000,
 });
 
-const GEMINI_4_LIVE_SPEC: LiveModelSpec = Object.freeze({
-  id: 'gemini-4-live',
-  apiModelId: 'gemini-4-live',
+const GEMINI_LIVE_1_SPEC: LiveModelSpec = Object.freeze({
+  id: 'gemini-live-1',
+  apiModelId: 'gemini-live-1',
   provider: 'gemini',
-  providerLabel: 'Gemini 4',
-  shortLabel: 'Live',
-  fullLabel: 'Gemini 4 Live',
+  providerLabel: 'Gemini',
+  shortLabel: 'Live 1',
+  fullLabel: 'Gemini Live 1',
   tier: 'balanced',
   pipeline: 'gemini-live-native',
   supportsTtsSelection: false,
+  supportsSttSelection: true,
   supportsGathering: false,
   supportsToneAndMemory: true,
-  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  requiredProviders: Object.freeze(['gemini'] as const),
   openTimeoutMs: 9500,
   firstChunkTimeoutMs: 10000,
   chunkStallTimeoutMs: 7500,
-  fallbackModelId: 'gemini-3.8-live',
+  fallbackModelId: 'gemini-4-live',
   fallbackProvider: 'gemini',
   fallbackOpenTimeoutMs: 9500,
   fallbackFirstChunkTimeoutMs: 10000,
+});
+
+const GEMINI_LIVE_DUPLEX_1_SPEC: LiveModelSpec = Object.freeze({
+  id: 'gemini-live-duplex-1',
+  apiModelId: 'gemini-live-duplex-1',
+  provider: 'gemini',
+  providerLabel: 'Gemini',
+  shortLabel: 'Duplex 1',
+  fullLabel: 'Gemini Live Duplex 1 (Beta)',
+  tier: 'balanced',
+  pipeline: 'gemini-live-duplex',
+  supportsTtsSelection: false,
+  supportsSttSelection: false,
+  supportsGathering: false,
+  supportsToneAndMemory: true,
+  experimental: true,
+  requiredProviders: Object.freeze(['gemini'] as const),
+  openTimeoutMs: 12000,
+  firstChunkTimeoutMs: 15000,
+  chunkStallTimeoutMs: 10000,
+  fallbackModelId: null,
+  fallbackProvider: null,
 });
 
 const GEMINI_4_HYDROGEN_SPEC: LiveLlmModelSpec = Object.freeze({
@@ -196,9 +234,10 @@ const GEMINI_4_HYDROGEN_SPEC: LiveLlmModelSpec = Object.freeze({
   tier: 'balanced',
   pipeline: 'llm-tts',
   supportsTtsSelection: true,
+  supportsSttSelection: true,
   supportsGathering: true,
   supportsToneAndMemory: true,
-  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  requiredProviders: Object.freeze(['gemini'] as const),
   geminiThinkingLevel: 'low',
   openTimeoutMs: 9500,
   firstChunkTimeoutMs: 10000,
@@ -220,9 +259,10 @@ const GEMINI_4_NEON_SPEC: LiveLlmModelSpec = Object.freeze({
   tier: 'quality',
   pipeline: 'llm-tts',
   supportsTtsSelection: true,
+  supportsSttSelection: true,
   supportsGathering: true,
   supportsToneAndMemory: true,
-  requiredProviders: Object.freeze(['soniox', 'gemini'] as const),
+  requiredProviders: Object.freeze(['gemini'] as const),
   geminiThinkingLevel: 'low',
   openTimeoutMs: 11500,
   firstChunkTimeoutMs: 13500,
@@ -244,9 +284,10 @@ const CLAUDE_HAIKU_5_5_SPEC: LiveLlmModelSpec = Object.freeze({
   tier: 'fast',
   pipeline: 'llm-tts',
   supportsTtsSelection: true,
+  supportsSttSelection: true,
   supportsGathering: true,
   supportsToneAndMemory: true,
-  requiredProviders: Object.freeze(['soniox', 'anthropic'] as const),
+  requiredProviders: Object.freeze(['anthropic'] as const),
   anthropicThinkingMode: 'disabled',
   maxOutputTokens: 1024,
   openTimeoutMs: 9500,
@@ -271,9 +312,10 @@ const GPT_6_LUNA_FAST_SPEC: LiveLlmModelSpec = Object.freeze({
   tier: 'fast',
   pipeline: 'llm-tts',
   supportsTtsSelection: true,
+  supportsSttSelection: true,
   supportsGathering: true,
   supportsToneAndMemory: true,
-  requiredProviders: Object.freeze(['soniox', 'openrouter'] as const),
+  requiredProviders: Object.freeze(['openrouter'] as const),
   openrouterServiceTier: 'priority',
   maxOutputTokens: 1024,
   openTimeoutMs: 9500,
@@ -292,7 +334,8 @@ export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
   GEMINI_LIVE_TRANSLATE_SPEC,
   APPLE_OFFLINE_SPEC,
   SONIOX_DIRECT_SPEC,
-  GEMINI_4_LIVE_SPEC,
+  GEMINI_LIVE_1_SPEC,
+  GEMINI_LIVE_DUPLEX_1_SPEC,
   GEMINI_4_HYDROGEN_SPEC,
   GEMINI_4_NEON_SPEC,
   CLAUDE_HAIKU_5_5_SPEC,
@@ -330,7 +373,17 @@ const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['regular', 'gemini_live_translate'],
   ['gemini-live-translate', 'gemini_live_translate'],
   ['gemini-live', 'gemini_live_translate'],
-  ['gemini-live-native', 'gemini-4-live'],
+  ['gemini-live-native', 'gemini-live-1'],
+  ['gemini-live-1', 'gemini-live-1'],
+  ['live-1', 'gemini-live-1'],
+  ['live1', 'gemini-live-1'],
+  ['gemini-4-live', 'gemini-live-1'],
+  ['gemini-live-duplex-1', 'gemini-live-duplex-1'],
+  ['gemini-live-duplex', 'gemini-live-duplex-1'],
+  ['live-duplex-1', 'gemini-live-duplex-1'],
+  ['duplex', 'gemini-live-duplex-1'],
+  ['duplex-1', 'gemini-live-duplex-1'],
+  ['duplex1', 'gemini-live-duplex-1'],
   ['apple_offline', 'apple_offline'],
   ['apple-offline', 'apple_offline'],
   ['offline', 'apple_offline'],
@@ -363,6 +416,7 @@ export function parseLiveModel(value: unknown): LiveModelId {
 }
 
 export function getLiveModelSpec(id: LiveModelId): LiveModelSpec {
+  if (id === 'gemini-4-live') return GEMINI_LIVE_1_SPEC;
   return LIVE_MODEL_MAP.get(id) ?? SONIOX_GEMINI_POLISH_SPEC;
 }
 
@@ -529,18 +583,20 @@ export function detectMatchingLivePreset(
   return null;
 }
 
+export function supportsLiveSttSelection(spec: LiveModelSpec): boolean {
+  return spec.supportsSttSelection;
+}
+
 export function buildLiveSessionModelName(
   modelId: LiveModelId,
   textOnly: boolean,
-  ttsBackend: LiveTtsBackend = DEFAULT_LIVE_TTS
+  ttsBackend: LiveTtsBackend = DEFAULT_LIVE_TTS,
+  sttBackend: LiveSttBackend = DEFAULT_LIVE_STT
 ): string {
   const spec = getLiveModelSpec(modelId);
-  if (spec.id === 'gemini-4-live') {
-    return textOnly
-      ? 'soniox-stt-rt-v6+gemini-4-hydrogen-text'
-      : 'soniox-stt-rt-v6+gemini-4-live';
+  if (spec.id === 'gemini-live-duplex-1') {
+    return 'gemini-live-duplex-1';
   }
-  const resolvedTts = parseLiveTts(ttsBackend);
   if (spec.pipeline === 'gemini-live-translate') {
     return textOnly
       ? 'soniox-stt-rt-v6+gemini_live_translate-text'
@@ -549,7 +605,17 @@ export function buildLiveSessionModelName(
   if (spec.pipeline === 'apple-offline') {
     return textOnly ? 'apple_offline-text' : 'apple_offline';
   }
+  if (spec.id === 'gemini-live-1') {
+    const sttModel = getLiveSttSessionPrefix(parseLiveStt(sttBackend));
+    return textOnly
+      ? `${sttModel}+gemini-4-hydrogen-text`
+      : `${sttModel}+gemini-live-1`;
+  }
+  const resolvedTts = parseLiveTts(ttsBackend);
+  const sttModel = spec.supportsSttSelection
+    ? getLiveSttSessionPrefix(parseLiveStt(sttBackend))
+    : getLiveSttSessionPrefix('soniox-stt-rt-v6');
   return textOnly
-    ? `soniox-stt-rt-v6+${spec.id}-text`
-    : `soniox-stt-rt-v6+${spec.id}+${resolvedTts}`;
+    ? `${sttModel}+${spec.id}-text`
+    : `${sttModel}+${spec.id}+${resolvedTts}`;
 }

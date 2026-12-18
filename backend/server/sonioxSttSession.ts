@@ -7,7 +7,7 @@ import {
   type SonioxStreamMessage,
 } from '../src/utils/sonioxLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
-import type { SonioxWebSocketFactory } from './liveBridgeTypes.ts';
+import type { LiveSttSession, SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts';
 
 const SONIOX_STT_CONNECT_TIMEOUT_MS = 4_500;
@@ -474,7 +474,7 @@ export interface SonioxSttSessionHandlers {
   onKeepaliveTick: () => void;
   isRouterIdle: () => boolean;
   onBeforeAsrStallSwap: () => void;
-  onBeforeSocketCommit: (reason: 'asr_stall' | 'memory_refresh') => void;
+  onBeforeSocketCommit: (reason: 'asr_stall' | 'memory_refresh' | 'session_rotation') => void;
 }
 
 /**
@@ -485,7 +485,8 @@ export interface SonioxSttSessionHandlers {
  * - Silence-gated `memoryUpdate` hot-refresh without wiping live speech
  * - 96 KB upstream audio backpressure guard with throttled `queue_busy` health telemetry
  */
-export class SonioxSttSession {
+export class SonioxSttSession implements LiveSttSession {
+  readonly backend = 'soniox-stt-rt-v6' as const;
   private readonly apiKey: string;
   private readonly bytesPerMs: number;
   private readonly isAborted: () => boolean;

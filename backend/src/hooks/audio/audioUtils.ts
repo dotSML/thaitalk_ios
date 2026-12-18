@@ -10,6 +10,7 @@ import type {
   LiveModelId,
   LivePausePacing,
   LiveScenePreset,
+  LiveSttBackend,
   LiveTtsBackend,
   PartnerLanguage,
   SpeakerGender,
@@ -28,6 +29,10 @@ import {
   parseLiveModel,
   parseLiveTts,
 } from '../../utils/liveModels.ts';
+import {
+  isLiveSttBackend,
+  parseLiveStt,
+} from '../../utils/liveSttModels.ts';
 
 export type ActiveMicTarget = LanguageCode | 'auto';
 
@@ -104,6 +109,7 @@ export interface LiveStartParams {
   turnMode?: 'auto' | 'manual';
   liveModel?: LiveModelId;
   liveTts?: LiveTtsBackend;
+  liveStt?: LiveSttBackend;
   tone: ToneRegister;
   enSpeakerGender: SpeakerGender;
   thSpeakerGender: SpeakerGender;
@@ -498,7 +504,17 @@ const LIVE_MODEL_QUERY_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['regular', 'gemini_live_translate'],
   ['gemini-live', 'gemini_live_translate'],
   ['gemini-live-translate', 'gemini_live_translate'],
-  ['gemini-live-native', 'gemini-4-live'],
+  ['gemini-live-native', 'gemini-live-1'],
+  ['gemini-live-1', 'gemini-live-1'],
+  ['live-1', 'gemini-live-1'],
+  ['live1', 'gemini-live-1'],
+  ['gemini-4-live', 'gemini-live-1'],
+  ['gemini-live-duplex-1', 'gemini-live-duplex-1'],
+  ['gemini-live-duplex', 'gemini-live-duplex-1'],
+  ['live-duplex-1', 'gemini-live-duplex-1'],
+  ['duplex', 'gemini-live-duplex-1'],
+  ['duplex-1', 'gemini-live-duplex-1'],
+  ['duplex1', 'gemini-live-duplex-1'],
   ['soniox-direct', 'soniox-direct'],
   ['apple_offline', 'apple_offline'],
   ['apple-offline', 'apple_offline'],
@@ -630,6 +646,49 @@ export function resolveLiveTtsParam(
   }
 
   return parseLiveTts(params.liveTts);
+}
+
+const LIVE_STT_QUERY_ALIASES: ReadonlyMap<string, LiveSttBackend> = new Map([
+  ['soniox', 'soniox-stt-rt-v6'],
+  ['soniox-stt', 'soniox-stt-rt-v6'],
+  ['stt-rt-v6', 'soniox-stt-rt-v6'],
+  ['gemini', 'gemini-transcribe-live-1'],
+  ['gemini-stt', 'gemini-transcribe-live-1'],
+  ['gemini-transcribe', 'gemini-transcribe-live-1'],
+]);
+
+function parseLiveSttQueryOverride(
+  rawValue: string | null | undefined
+): LiveSttBackend | undefined {
+  if (!rawValue) return undefined;
+  const normalized = rawValue.trim().toLowerCase();
+  if (isLiveSttBackend(normalized)) return normalized;
+  return LIVE_STT_QUERY_ALIASES.get(normalized);
+}
+
+/**
+ * Resolves the `/ws/live-translate` `liveStt` query parameter. Omitted when
+ * the model has no external STT stage (Soniox-coupled, Direct Gemini Live
+ * Translate/Duplex, or Apple Offline). Gathering Mode forces Soniox STT.
+ */
+export function resolveLiveSttParam(
+  params: Pick<LiveStartParams, 'liveStt'>,
+  resolvedModel: LiveModelId,
+  gatheringMode: boolean,
+  pageSearch?: string
+): LiveSttBackend | undefined {
+  if (!getLiveModelSpec(resolvedModel).supportsSttSelection) {
+    return undefined;
+  }
+  if (gatheringMode) {
+    return 'soniox-stt-rt-v6';
+  }
+  if (pageSearch) {
+    const search = new URLSearchParams(pageSearch);
+    const override = parseLiveSttQueryOverride(search.get('liveStt'));
+    if (override) return override;
+  }
+  return parseLiveStt(params.liveStt);
 }
 
 export function parseGatheringSpeakerVoiceStatus(
@@ -858,6 +917,15 @@ export function buildLiveWebSocketUrl(options: {
   }
   const resolvedGatheringMode =
     gatheringMode !== undefined ? gatheringMode : params.gatheringMode;
+  const resolvedStt = resolveLiveSttParam(
+    params,
+    resolvedModel,
+    resolvedGatheringMode === true,
+    window.location.search
+  );
+  if (resolvedStt) {
+    query.set('liveStt', resolvedStt);
+  }
   if (resolvedGatheringMode === true) {
     query.set('gathering', '1');
     const resolvedAutoClone =

@@ -15,6 +15,7 @@ import type {
   LiveModelId,
   LivePausePacing,
   LivePresetId,
+  LiveSttBackend,
   LiveTtsBackend,
   UserSettings,
 } from '../../types/translator';
@@ -27,6 +28,10 @@ import {
   LIVE_PRESETS,
   LIVE_TTS_OPTIONS,
 } from '../../utils/liveModels';
+import {
+  getLiveSttSpec,
+  LIVE_STT_OPTIONS,
+} from '../../utils/liveSttModels';
 import { parseGlossaryTerms } from '../../utils/liveProtocolLogic';
 import { parsePausePacing, parseScenePreset } from '../../utils/storage';
 import { SegmentedControl } from '../ui';
@@ -46,9 +51,15 @@ export interface LiveSettingsPanelProps {
   isCoupledNativeTts: boolean;
   isSavedTtsUnavailable: boolean;
   ttsAvailableMap: ReadonlyMap<LiveTtsBackend, boolean> | null;
+  effectiveLiveStt: LiveSttBackend;
+  isCoupledNativeStt: boolean;
+  isGatheringForcedStt: boolean;
+  isSavedSttUnavailable: boolean;
+  sttAvailableMap: ReadonlyMap<LiveSttBackend, boolean> | null;
   onApplyLivePreset: (presetId: LivePresetId) => void;
   onChangeLiveModel: (model: LiveModelId) => void;
   onChangeLiveTts: (tts: LiveTtsBackend) => void;
+  onChangeLiveStt: (stt: LiveSttBackend) => void;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
   onToggleGatheringMode?: () => void;
   devModeEnabled?: boolean;
@@ -70,6 +81,8 @@ function getModelActiveClasses(modelId: LiveModelId): string {
     case 'apple_offline':
       return 'bg-emerald-600 text-white border-emerald-600 dark:bg-emerald-500 dark:text-slate-950 dark:border-emerald-500 shadow-xs';
     case 'gemini-4-live':
+    case 'gemini-live-1':
+    case 'gemini-live-duplex-1':
     case 'soniox_gemini_polish':
     case 'gemini-4-hydrogen':
     case 'gemini-4-neon':
@@ -94,9 +107,15 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
   isCoupledNativeTts,
   isSavedTtsUnavailable,
   ttsAvailableMap,
+  effectiveLiveStt,
+  isCoupledNativeStt,
+  isGatheringForcedStt,
+  isSavedSttUnavailable,
+  sttAvailableMap,
   onApplyLivePreset,
   onChangeLiveModel,
   onChangeLiveTts,
+  onChangeLiveStt,
   onUpdateSettings,
   onToggleGatheringMode,
   devModeEnabled = false,
@@ -112,7 +131,14 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
   const copy = getPaneCopy(uiLang, settings.partnerLanguage);
   const ls = copy.liveSettings;
 
-  const isSonioxMissing = liveCapabilities?.providers.soniox === false;
+  const effectiveModelSpec = getLiveModelSpec(effectiveLiveModel);
+  const isSonioxMissing =
+    liveCapabilities?.providers.soniox === false &&
+    (effectiveModelSpec.provider === 'soniox' ||
+      (effectiveModelSpec.supportsSttSelection &&
+        effectiveLiveStt === 'soniox-stt-rt-v6') ||
+      (effectiveModelSpec.supportsTtsSelection &&
+        effectiveLiveTts === 'soniox-tts-rt-v2'));
   const activePreset = detectMatchingLivePreset(
     isGatheringContext ? effectiveLiveModel : settings.liveModel,
     isGatheringContext ? effectiveLiveTts : settings.liveTts
@@ -120,7 +146,6 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
   const activeScenePreset = parseScenePreset(settings.scenePreset);
   const activePausePacing = parsePausePacing(settings.pausePacing);
   const glossaryTermsCount = parseGlossaryTerms(settings.sessionGlossary).length;
-  const effectiveModelSpec = getLiveModelSpec(effectiveLiveModel);
 
   const presetOptions = LIVE_PRESETS.map((preset) => {
     const presetModelSpec = getLiveModelSpec(preset.liveModel);
@@ -337,7 +362,15 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
                 <span className="text-xs leading-tight font-bold truncate max-w-full">
                   {model.shortLabel}
                 </span>
-                {isUnavailable ? (
+                {model.experimental ? (
+                  <span
+                    className={`mt-0.5 px-1.5 py-px rounded-full text-[9px] leading-tight font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-200 truncate max-w-full ${
+                      isThai ? 'thai-text' : ''
+                    }`}
+                  >
+                    {ls.experimentalBadge}
+                  </span>
+                ) : isUnavailable ? (
                   <span
                     className={`mt-0.5 px-1.5 py-px rounded-full text-[9px] leading-tight font-semibold bg-slate-200/90 dark:bg-slate-800 text-slate-600 dark:text-slate-300 truncate max-w-full ${
                       isThai ? 'thai-text' : ''
@@ -393,7 +426,145 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
         )}
       </section>
 
-      {/* Section 3: Voice Engine (2 options or Built-in pill for Gemini 4 Live) */}
+      {/* Section 3: Speech Recognition (STT) */}
+      <section
+        data-testid="live-stt-section"
+        className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800"
+      >
+        <div className="space-y-0.5">
+          <span
+            className={`block text-xs font-semibold text-slate-700 dark:text-slate-300 ${
+              isThai ? 'thai-text' : ''
+            }`}
+          >
+            {ls.sttLabel}
+          </span>
+          <p
+            className={`text-[11px] leading-snug text-slate-500 dark:text-slate-400 ${
+              isThai ? 'thai-text' : ''
+            }`}
+          >
+            {isCoupledNativeStt
+              ? ls.sttBuiltInHint
+              : ls.sttHints[effectiveLiveStt]}
+          </p>
+        </div>
+
+        {isCoupledNativeStt ? (
+          <div
+            data-testid="live-stt-builtin-pill"
+            className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/70 flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+          >
+            <Waves
+              className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0"
+              aria-hidden="true"
+            />
+            <span className={isThai ? 'thai-text' : ''}>
+              {effectiveModelSpec.provider === 'soniox'
+                ? 'Soniox STT'
+                : ls.sttBuiltInLabel}
+            </span>
+          </div>
+        ) : (
+          <>
+            {isGatheringForcedStt && (
+              <p
+                role="status"
+                data-testid="live-stt-gathering-forced-notice"
+                className={`text-[11px] leading-snug font-medium px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800/60 ${
+                  isThai ? 'thai-text' : ''
+                }`}
+              >
+                {ls.sttGatheringForcedNotice}
+              </p>
+            )}
+            <div
+              role="group"
+              aria-label={ls.sttLabel}
+              className="grid grid-cols-2 gap-2"
+            >
+              {LIVE_STT_OPTIONS.map((option) => {
+                const isUnavailable = sttAvailableMap?.get(option.id) === false;
+                const isDisabled = isLiveActive || isUnavailable;
+                const isEffective = effectiveLiveStt === option.id;
+                const isActive = isEffective && !isUnavailable;
+                const title = isUnavailable
+                  ? ls.noKeyAria(option.label)
+                  : isLiveActive
+                  ? ls.midSessionLockNotice
+                  : option.label;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    disabled={isDisabled}
+                    onClick={() => onChangeLiveStt(option.id)}
+                    aria-pressed={isEffective}
+                    aria-label={title}
+                    title={title}
+                    data-testid={`live-stt-${option.id}`}
+                    data-effective={isEffective ? 'true' : undefined}
+                    className={`min-h-[44px] px-3 py-1.5 rounded-xl flex flex-col items-center justify-center text-center border transition-colors min-w-0 ${
+                      isActive
+                        ? `bg-cyan-700 text-white border-cyan-700 dark:bg-cyan-600 dark:border-cyan-600 shadow-xs ${
+                            isLiveActive
+                              ? 'opacity-75 cursor-not-allowed'
+                              : 'cursor-pointer'
+                          }`
+                        : isDisabled
+                        ? 'opacity-50 cursor-not-allowed bg-slate-50/80 dark:bg-slate-900/40 text-slate-500 dark:text-slate-400 border-slate-200/80 dark:border-slate-800'
+                        : 'cursor-pointer bg-white dark:bg-slate-900/70 text-slate-800 dark:text-slate-200 border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <span className="text-xs leading-tight font-bold truncate max-w-full">
+                      {option.label}
+                    </span>
+                    {isUnavailable && (
+                      <span
+                        className={`mt-0.5 px-1.5 py-px rounded-full text-[9px] leading-tight font-semibold bg-slate-200/90 dark:bg-slate-800 text-slate-600 dark:text-slate-300 truncate max-w-full ${
+                          isThai ? 'thai-text' : ''
+                        }`}
+                      >
+                        {ls.noKey}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            {isSavedSttUnavailable &&
+              effectiveLiveStt !== (settings.liveStt ?? 'soniox-stt-rt-v6') && (
+                <p
+                  role="status"
+                  data-testid="live-stt-fallback-notice"
+                  className={`text-[11px] leading-snug font-medium px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800/60 ${
+                    isThai ? 'thai-text' : ''
+                  }`}
+                >
+                  {ls.sttFallbackNotice(
+                    getLiveSttSpec(settings.liveStt ?? 'soniox-stt-rt-v6').label,
+                    getLiveSttSpec(effectiveLiveStt).label
+                  )}
+                </p>
+              )}
+          </>
+        )}
+
+        {effectiveLiveModel === 'gemini-live-duplex-1' && (
+          <p
+            role="status"
+            data-testid="live-duplex-beta-notice"
+            className={`text-[11px] leading-snug font-medium px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800/60 ${
+              isThai ? 'thai-text' : ''
+            }`}
+          >
+            {ls.duplexBetaNotice}
+          </p>
+        )}
+      </section>
+
+      {/* Section 4: Voice Engine (2 options or built-in pill for Gemini voice models) */}
+
       <section
         data-testid="live-tts-section"
         className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800"

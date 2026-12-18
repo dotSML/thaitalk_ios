@@ -14,6 +14,7 @@ import {
 } from '../../src/utils/audioCodec.ts';
 import { computePcm16Base64Rms } from '../../src/utils/audioPlaybackLogic.ts';
 import { buildLiveSessionModelName } from '../../src/utils/liveModels.ts';
+import { DEFAULT_LIVE_STT, getLiveSttSessionPrefix, parseLiveStt } from '../../src/utils/liveSttModels.ts';
 import { LIVE_CONTEXT_WINDOW_COMPRESSION } from '../../src/utils/liveProtocolLogic.ts';
 import {
   LIVE_TURN_MAX_TOTAL_MS,
@@ -52,7 +53,8 @@ import {
   synthesizeNativeSpeech,
 } from '../translationService.ts';
 
-const GEMINI_4_LIVE_MODEL = 'gemini-4-live';
+const GEMINI_LIVE_1_MODEL = 'gemini-live-1';
+const GEMINI_4_LIVE_LEGACY_FALLBACK_MODEL = 'gemini-4-live';
 const GEMINI_3_8_LIVE_FALLBACK_MODEL = 'gemini-3.8-live';
 
 const GEMINI_LIVE_CONNECT_TIMEOUT_MS = 7_000;
@@ -105,8 +107,12 @@ export async function openGeminiLiveTranslator(
 
   const candidateModels =
     params.allowModelFallback === false
-      ? [GEMINI_4_LIVE_MODEL]
-      : [GEMINI_4_LIVE_MODEL, GEMINI_3_8_LIVE_FALLBACK_MODEL];
+      ? [GEMINI_LIVE_1_MODEL]
+      : [
+          GEMINI_LIVE_1_MODEL,
+          GEMINI_4_LIVE_LEGACY_FALLBACK_MODEL,
+          GEMINI_3_8_LIVE_FALLBACK_MODEL,
+        ];
   let lastError: unknown;
 
   for (const model of candidateModels) {
@@ -244,7 +250,7 @@ export async function openGeminiLiveTranslator(
 
   throw lastError instanceof Error
     ? lastError
-    : new Error('Unable to open Gemini 4 Live translation session.');
+    : new Error('Unable to open Gemini Live 1 translation session.');
 }
 
 interface PendingGeminiTurn {
@@ -295,15 +301,14 @@ interface GeminiTranslatorSlotState {
 }
 
 /**
- * Single-hop native voice-to-voice translator executor (`gemini-4-live`, fallback
- * `gemini-3.8-live`):
+ * Single-hop native voice-to-voice translator executor (`gemini-live-1`, fallback `gemini-4-live`, `gemini-3.8-live`):
  * - Persistent voice-locked & direction-locked slot pool (`'shared'` or `'to-th'` + `'to-partner'`).
  * - 4-turn / 8-min slot rotation, `goAway` rotation, and tone/gender/memory rotation.
  * - Pre-emit opening validation buffer catching wrong-language drift, meta-commentary,
  *   stale context parroting, and audio-without-text.
  * - Silent text-without-audio & sub-150ms glitch fallback via streaming `streamNativeSpeech`
  *   (or DI-injected `synthesizeFallbackSpeech`).
- * - When `textOnly=1`, bypasses `gemini-4-live` slots completely and streams via
+ * - When `textOnly=1`, bypasses `gemini-live-1` slots completely and streams via
  *   `streamLiveTextTranslation`.
  */
 export function createGeminiLiveSlotTranslator(
@@ -332,7 +337,7 @@ export function createGeminiLiveSlotTranslator(
     turnCount: 0,
     needsRotation: false,
     retireAfterTurn: false,
-    modelName: GEMINI_4_LIVE_MODEL,
+    modelName: GEMINI_LIVE_1_MODEL,
   });
 
   const buildSlotPlan = (
@@ -357,7 +362,7 @@ export function createGeminiLiveSlotTranslator(
     geminiSlots.set(cfg.id, createSlotState(cfg));
   }
 
-  let primaryGeminiModelName = GEMINI_4_LIVE_MODEL;
+  let primaryGeminiModelName = GEMINI_LIVE_1_MODEL;
   let initialPrewarmPromises: Array<Promise<GeminiLiveSession | null>> = [];
   const activeGeminiTurns = new Map<SonioxGeminiSlotId, PendingGeminiTurn>();
   const turnQueues = new Map<LanguageCode, Promise<void>>();
@@ -1232,7 +1237,7 @@ export function createGeminiLiveSlotTranslator(
       partnerLang: host.params.partnerLang,
     });
 
-    // Text-Only & Walkie-Talkie path: bypass gemini-4-live slots completely
+    // Text-Only & Walkie-Talkie path: bypass gemini-live-1 slots completely
     if (host.getIsTextOnly()) {
       let textRejectedAfterEmit = false;
       try {
@@ -1691,12 +1696,18 @@ export function createGeminiLiveSlotTranslator(
 
   return {
     get modelName() {
+      const stt = parseLiveStt(host.params.liveStt ?? DEFAULT_LIVE_STT);
       if (host.getIsTextOnly()) {
-        return buildLiveSessionModelName('gemini-4-live', true);
+        return buildLiveSessionModelName('gemini-live-1', true, host.params.liveTts, stt);
       }
-      return primaryGeminiModelName === GEMINI_4_LIVE_MODEL
-        ? buildLiveSessionModelName('gemini-4-live', false)
-        : `soniox-stt-rt-v6+${primaryGeminiModelName}`;
+      return primaryGeminiModelName === GEMINI_LIVE_1_MODEL
+        ? buildLiveSessionModelName(
+            'gemini-live-1',
+            false,
+            host.params.liveTts,
+            stt
+          )
+        : `${getLiveSttSessionPrefix(stt)}+${primaryGeminiModelName}`;
     },
     startPrewarm: () => {
       if (host.getIsTextOnly()) return;

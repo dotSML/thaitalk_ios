@@ -28,10 +28,21 @@ final class ContractFixtureDecodingTests: XCTestCase {
         XCTAssertFalse(caps.providers.openrouter)
         XCTAssertTrue(caps.providers.apple)
         XCTAssertEqual(caps.defaultModel, .sonioxGeminiPolish)
-        XCTAssertEqual(caps.models.count, 10)
+        XCTAssertEqual(caps.models.count, 11)
         XCTAssertTrue(caps.models.contains { $0.id == .sonioxStsV6 && $0.pipeline == .sonioxDirect })
         XCTAssertTrue(caps.models.contains { $0.id == .sonioxGeminiPolish && $0.pipeline == .sonioxGeminiPolish })
         XCTAssertTrue(caps.models.contains { $0.id == .geminiLiveTranslate && $0.pipeline == .geminiLiveTranslate })
+        XCTAssertTrue(caps.models.contains {
+            $0.id == .geminiLive1 &&
+            $0.pipeline == .geminiLiveNative &&
+            $0.supportsSttSelection == true
+        })
+        XCTAssertTrue(caps.models.contains {
+            $0.id == .geminiLiveDuplex1 &&
+            $0.pipeline == .geminiLiveDuplex &&
+            $0.experimental == true &&
+            $0.supportsSttSelection == false
+        })
         XCTAssertTrue(caps.models.contains { $0.id == .appleOffline && $0.pipeline == .appleOffline })
         XCTAssertTrue(caps.models.contains {
             $0.id == .gpt6LunaFast &&
@@ -42,6 +53,13 @@ final class ContractFixtureDecodingTests: XCTestCase {
         })
         XCTAssertEqual(caps.defaultTts, .sonioxTtsRtV2)
         XCTAssertEqual(caps.ttsBackends.count, 2)
+        XCTAssertEqual(caps.defaultStt, .sonioxSttRtV6)
+        XCTAssertEqual(caps.sttBackends.count, 2)
+        XCTAssertTrue(caps.sttBackends.contains {
+            $0.id == .geminiTranscribeLive1 &&
+            $0.available == true &&
+            $0.supportsDiarization == false
+        })
         XCTAssertEqual(caps.defaultProModel, .sonioxGeminiPolish)
         XCTAssertEqual(caps.proModels?.count, 4)
         XCTAssertTrue(caps.proModels?.contains { $0.id == .gpt6LunaFast && $0.provider == "openrouter" } == true)

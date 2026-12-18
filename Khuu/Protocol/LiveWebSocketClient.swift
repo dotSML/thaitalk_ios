@@ -8,6 +8,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let turnMode: String // "auto" or "manual"
     public let liveModel: LiveModelId
     public let liveTts: LiveTtsBackend
+    public let liveStt: LiveSttBackend
     public let tone: ToneRegister
     public let enSpeakerGender: SpeakerGender
     public let thSpeakerGender: SpeakerGender
@@ -33,6 +34,7 @@ public struct LiveSessionStartOptions: Sendable {
         turnMode: String,
         liveModel: LiveModelId,
         liveTts: LiveTtsBackend,
+        liveStt: LiveSttBackend = .sonioxSttRtV6,
         tone: ToneRegister,
         enSpeakerGender: SpeakerGender,
         thSpeakerGender: SpeakerGender,
@@ -57,6 +59,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.turnMode = turnMode
         self.liveModel = liveModel
         self.liveTts = liveTts
+        self.liveStt = liveStt
         self.tone = tone
         self.enSpeakerGender = enSpeakerGender
         self.thSpeakerGender = thSpeakerGender
@@ -419,6 +422,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         ]
         if options.liveModel.supportsTtsSelection {
             items.append(URLQueryItem(name: "liveTts", value: options.liveTts.rawValue))
+        }
+        if options.liveModel.supportsSttSelection {
+            items.append(URLQueryItem(name: "liveStt", value: options.liveStt.rawValue))
         }
         if options.ambientNoisy {
             items.append(URLQueryItem(name: "ambientNoisy", value: "1"))

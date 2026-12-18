@@ -13,6 +13,14 @@ public struct PaneCopy: Sendable {
         public let modelHints: [LiveModelId: String]
         public let noKey: String
         public let noKeyAria: @Sendable (String) -> String
+        public let experimentalBadge: String
+        public let sttLabel: String
+        public let sttHints: [LiveSttBackend: String]
+        public let sttBuiltInLabel: String
+        public let sttBuiltInHint: String
+        public let sttGatheringForcedNotice: String
+        public let sttFallbackNotice: @Sendable (String, String) -> String
+        public let duplexBetaNotice: String
         public let voiceLabel: String
         public let voiceHints: [LiveTtsBackend: String]
         public let voiceBuiltInLabel: String
@@ -293,6 +301,8 @@ public struct PaneCopy: Sendable {
                     .appleOffline: "แปลและถอดเสียงออฟไลน์บนอุปกรณ์ด้วย Apple frameworks",
                     .sonioxDirect: "แปลตรงไวที่สุด — เน้นความเร็วสูงสุด (ไม่ปรับโทนหรือคำลงท้ายเพศ)",
                     .gemini4Live: "เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง (เดิม)",
+                    .geminiLive1: "Gemini Live 1 — โมเดลเสียงพูดรุ่นใหม่ล่าสุด เป็นธรรมชาติ หลายภาษา และตอบสนองไว",
+                    .geminiLiveDuplex1: "Gemini Live Duplex 1 (เบต้า) — แปลเสียงต่อเนื่องแบบ full-duplex โหมดอัตโนมัติเท่านั้น (ทดลอง)",
                     .gemini4Hydrogen: "Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน",
                     .gemini4Neon: "เข้าใจบริบทและสำนวนละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย",
                     .claudeHaiku55: "โมเดล Anthropic ตอบสนองไว — ถ้อยคำกระชับเป็นธรรมชาติ",
@@ -300,13 +310,24 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "ไม่มีคีย์",
                 noKeyAria: { label in "\(label) ไม่พร้อมใช้งาน — ยังไม่ได้ตั้งค่า API คีย์" },
+                experimentalBadge: "เบต้า",
+                sttLabel: "ระบบถอดเสียง (STT)",
+                sttHints: [
+                    .sonioxSttRtV6: "Soniox STT v6 — ถอดเสียงแม่นยำ รองรับการแยกผู้พูดและความมั่นใจของคำ",
+                    .geminiTranscribeLive1: "Gemini Transcribe Live 1 — ถอดเสียง 88 ภาษาแบบตรงคำ ไม่มีข้อมูลผู้พูด/ความมั่นใจ และจะใช้ Soniox ในโหมดวงสนทนา",
+                ],
+                sttBuiltInLabel: "รวมอยู่ในโมเดลเสียง",
+                sttBuiltInHint: "โมเดลนี้จัดการการได้ยินและแปลในตัว ไม่ใช้ระบบถอดเสียงแยก",
+                sttGatheringForcedNotice: "โหมดวงสนทนาจำเป็นต้องใช้ Soniox STT เพื่อแยกผู้พูด — ระบบใช้ Soniox ชั่วคราวโดยไม่เปลี่ยนค่าที่บันทึกไว้",
+                sttFallbackNotice: { saved, effective in "STT \(saved) ยังไม่มีคีย์ — ใช้ \(effective) แทน" },
+                duplexBetaNotice: "Duplex 1 เป็นโมเดลทดลองแบบ full-duplex: ใช้โหมดอัตโนมัติเท่านั้น ไม่รองรับวงสนทนาการเลือกเสียง/STT และคิดค่าบริการตามเวลาที่เชื่อมต่อ แนะนำใช้หูฟัง",
                 voiceLabel: "เสียงพูด",
                 voiceHints: [
                     .gemini38Tts: "เสียงเป็นธรรมชาติ มีน้ำเสียงและอารมณ์",
                     .sonioxTtsRtV2: "เสียงสตรีมตอบสนองไวที่สุด",
                 ],
-                voiceBuiltInLabel: "Gemini 4 Live (เสียงในตัว)",
-                voiceBuiltInHint: "ใช้เสียงในตัวของ Gemini 4 Live โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น",
+                voiceBuiltInLabel: "เสียงในตัวของ Gemini",
+                voiceBuiltInHint: "ใช้เสียงในตัวของโมเดลเสียง Gemini โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น",
                 voiceMutedNotice: "เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว",
                 midSessionLockNotice: "หยุดแปลสดก่อนเพื่อเปลี่ยนระบบแปลหรือเสียงพูด — บริบท คำศัพท์ และจังหวะปรับได้ทันที",
                 gatheringTranslatorBadge: "เฉพาะ 2 คน",
@@ -512,6 +533,8 @@ public struct PaneCopy: Sendable {
                     .appleOffline: "Apple seadmesisene võrguühenduseta tõlge ja kõnetuvastus",
                     .sonioxDirect: "Kiireim otsevoog — eelistab kiirust tooni ja soo juhiste ees",
                     .gemini4Live: "Tasakaalus sisseehitatud hääl ja loomulik toon (pärand)",
+                    .geminiLive1: "Gemini Live 1 — uusim loomulik mitmekeelne häälemudel kiireks vestluseks",
+                    .geminiLiveDuplex1: "Gemini Live Duplex 1 (beeta) — pidev kahesuunaline tõlge ainult automaatrežiimis (katseline)",
                     .gemini4Hydrogen: "Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga",
                     .gemini4Neon: "Sügavam kontekst ja väljendid — veidi rahulikum vastus",
                     .claudeHaiku55: "Väga kiire Anthropic mudel — selge ja loomulik sõnastus",
@@ -519,13 +542,24 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "Võti puudub",
                 noKeyAria: { label in "\(label) pole saadaval — teenuse API võti puudub" },
+                experimentalBadge: "Beeta",
+                sttLabel: "Kõnetuvastus (STT)",
+                sttHints: [
+                    .sonioxSttRtV6: "Soniox STT v6 — täpne kõnetuvastus koos kõnelejate eristamise ja sõnausaldusega",
+                    .geminiTranscribeLive1: "Gemini Transcribe Live 1 — sõnasõnaline 88 keele tuvastus, ilma kõneleja/usalduse andmeteta; seltskonnarežiimis kasutatakse Sonioxit",
+                ],
+                sttBuiltInLabel: "Sisseehitatud häälemudelis",
+                sttBuiltInHint: "See mudel kuulab ja tõlgib ise, eraldi kõnetuvastust ei kasutata",
+                sttGatheringForcedNotice: "Seltskonnarežiim vajab kõnelejate eristamiseks Soniox STT-d — kasutatakse ajutiselt Sonioxit ilma salvestatud valikut muutmata",
+                sttFallbackNotice: { saved, effective in "\(saved) STT-l puudub API võti — kasutan \(effective)" },
+                duplexBetaNotice: "Duplex 1 on katseline full-duplex mudel: ainult automaatrežiimis, ei toeta seltskonda ega hääle/STT valikut ning arveldatakse ühenduse kestuse järgi. Soovitame kõrvaklappe.",
                 voiceLabel: "Hääl",
                 voiceHints: [
                     .gemini38Tts: "Loomulik ja ilmekas hääl",
                     .sonioxTtsRtV2: "Kiireim voogedastushääl",
                 ],
-                voiceBuiltInLabel: "Gemini 4 Live (sisseehitatud)",
-                voiceBuiltInHint: "Hääl on Gemini 4 Live’i sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.",
+                voiceBuiltInLabel: "Gemini sisseehitatud hääl",
+                voiceBuiltInHint: "Hääl on Gemini häälemudelisse sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.",
                 voiceMutedNotice: "Ainult tekst on sees — hääleväljund on hetkel vaigistatud",
                 midSessionLockNotice: "Peata otsetõlge mudeli või hääle vahetamiseks. Olukord, terminid ja tempo uuenevad kohe.",
                 gatheringTranslatorBadge: "Ainult 2 inimest",
@@ -729,6 +763,8 @@ public struct PaneCopy: Sendable {
                     .appleOffline: "Apple on-device TranslationSession + Speech fallback",
                     .sonioxDirect: "Fastest direct streaming — prioritizes speed over tone & gender prompts",
                     .gemini4Live: "Legacy single-hop native voice & natural tone",
+                    .geminiLive1: "Gemini Live 1 — newest natural multilingual voice model with fast turn-taking",
+                    .geminiLiveDuplex1: "Gemini Live Duplex 1 (Beta) — continuous full-duplex translation, Auto mode only (experimental)",
                     .gemini4Hydrogen: "Fast & accurate Gemini 4 — full tone & memory",
                     .gemini4Neon: "Richer context, idioms & tone — slightly slower response",
                     .claudeHaiku55: "Snappy Anthropic model — quick, crisp phrasing",
@@ -736,13 +772,24 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "No key",
                 noKeyAria: { label in "\(label) unavailable — provider API key not configured" },
+                experimentalBadge: "Beta",
+                sttLabel: "Speech recognition (STT)",
+                sttHints: [
+                    .sonioxSttRtV6: "Soniox STT v6 — accurate transcription with speaker diarization and word confidence",
+                    .geminiTranscribeLive1: "Gemini Transcribe Live 1 — verbatim transcription in 88 languages; no speaker labels or confidence, and Gathering uses Soniox instead",
+                ],
+                sttBuiltInLabel: "Built into model",
+                sttBuiltInHint: "This model handles listening and translation directly, so no separate STT is used",
+                sttGatheringForcedNotice: "Gathering Mode requires Soniox STT for speaker diarization — using Soniox for this session without changing your saved choice",
+                sttFallbackNotice: { saved, effective in "\(saved) STT has no API key — using \(effective)" },
+                duplexBetaNotice: "Duplex 1 is an experimental full-duplex model: Auto mode only, no Gathering or voice/STT selection, and billing runs per connected second. Headphones recommended.",
                 voiceLabel: "Voice",
                 voiceHints: [
                     .gemini38Tts: "Natural, expressive voice & tone",
                     .sonioxTtsRtV2: "Fastest streaming voice",
                 ],
-                voiceBuiltInLabel: "Gemini 4 Live (built-in)",
-                voiceBuiltInHint: "Voice is built into Gemini 4 Live; your chosen voice stays saved for other translators.",
+                voiceBuiltInLabel: "Gemini built-in voice",
+                voiceBuiltInHint: "Voice is built into the Gemini voice model; your chosen voice stays saved for other translators.",
                 voiceMutedNotice: "Text Only is on — voice output is currently muted",
                 midSessionLockNotice: "Stop Live to switch translator or voice. Scene, terms & pacing update live.",
                 gatheringTranslatorBadge: "2-person only",

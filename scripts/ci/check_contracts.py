@@ -63,7 +63,8 @@ REQUIRED_LIVE_MODEL_IDS = (
     "gemini_live_translate",
     "apple_offline",
     "soniox-direct",
-    "gemini-4-live",
+    "gemini-live-1",
+    "gemini-live-duplex-1",
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "claude-haiku-5-5",
@@ -74,6 +75,7 @@ REQUIRED_LIVE_PIPELINES = (
     "soniox-gemini-polish",
     "gemini-live-native",
     "gemini-live-translate",
+    "gemini-live-duplex",
     "llm-tts",
     "apple-offline",
 )
@@ -209,7 +211,7 @@ def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
             errors.append(f"http_live_capabilities.json invalid provider: {model.get('provider')!r}")
         if model.get("pipeline") not in REQUIRED_LIVE_PIPELINES:
             errors.append(f"http_live_capabilities.json invalid pipeline: {model.get('pipeline')!r}")
-        for key in ("available", "supportsGathering", "supportsTtsSelection"):
+        for key in ("available", "supportsGathering", "supportsTtsSelection", "supportsSttSelection"):
             if not isinstance(model.get(key), bool):
                 errors.append(f"http_live_capabilities.json model {model.get('id')} missing boolean {key}")
 
@@ -225,6 +227,16 @@ def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
         if tts_id not in tts_ids:
             errors.append(f"http_live_capabilities.json missing TTS backend: {tts_id}")
+    if caps.get("defaultStt") != "soniox-stt-rt-v6":
+        errors.append("http_live_capabilities.json defaultStt must be soniox-stt-rt-v6")
+    stt_ids = [
+        s.get("id")
+        for s in (caps.get("sttBackends") or [])
+        if isinstance(s, dict)
+    ]
+    for stt_id in ("soniox-stt-rt-v6", "gemini-transcribe-live-1"):
+        if stt_id not in stt_ids:
+            errors.append(f"http_live_capabilities.json missing STT backend: {stt_id}")
 
     client_frames = loaded.get("ws_live_client_frames.json", {}).get("frames", [])
     client_types = {f.get("type") for f in client_frames if isinstance(f, dict)}

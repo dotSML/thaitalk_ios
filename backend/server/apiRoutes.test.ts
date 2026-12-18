@@ -182,6 +182,14 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         }>;
         defaultTts: string;
         ttsBackends: Array<{ id: string; provider: string; available: boolean }>;
+        defaultStt: string;
+        sttBackends: Array<{
+          id: string;
+          provider: string;
+          available: boolean;
+          supportsDiarization: boolean;
+          supportsConfidence: boolean;
+        }>;
         defaultProModel: string;
         proModels: Array<{ id: string; provider: string; available: boolean }>;
         devConfigEnabled: boolean;
@@ -200,6 +208,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.soniox,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: false,
         },
         {
           id: 'soniox_gemini_polish',
@@ -208,6 +217,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.soniox,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: false,
         },
         {
           id: 'gemini_live_translate',
@@ -216,6 +226,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.gemini,
           supportsGathering: false,
           supportsTtsSelection: false,
+          supportsSttSelection: false,
         },
         {
           id: 'apple_offline',
@@ -224,6 +235,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.apple,
           supportsGathering: false,
           supportsTtsSelection: false,
+          supportsSttSelection: false,
         },
         {
           id: 'soniox-direct',
@@ -232,14 +244,26 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.soniox,
           supportsGathering: false,
           supportsTtsSelection: true,
+          supportsSttSelection: false,
         },
         {
-          id: 'gemini-4-live',
+          id: 'gemini-live-1',
           provider: 'gemini',
           pipeline: 'gemini-live-native',
           available: p.gemini,
           supportsGathering: false,
           supportsTtsSelection: false,
+          supportsSttSelection: true,
+        },
+        {
+          id: 'gemini-live-duplex-1',
+          provider: 'gemini',
+          pipeline: 'gemini-live-duplex',
+          available: p.gemini,
+          supportsGathering: false,
+          supportsTtsSelection: false,
+          supportsSttSelection: false,
+          experimental: true,
         },
         {
           id: 'gemini-4-hydrogen',
@@ -248,6 +272,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.gemini,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: true,
         },
         {
           id: 'gemini-4-neon',
@@ -256,6 +281,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.gemini,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: true,
         },
         {
           id: 'claude-haiku-5-5',
@@ -264,6 +290,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.anthropic,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: true,
         },
         {
           id: 'gpt-6-luna-fast',
@@ -272,6 +299,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           available: p.openrouter,
           supportsGathering: true,
           supportsTtsSelection: true,
+          supportsSttSelection: true,
         },
       ];
       assert.deepEqual(body1.providers, {
@@ -287,6 +315,23 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       assert.deepEqual(body1.ttsBackends, [
         { id: 'gemini-3.8-tts', provider: 'gemini', available: true },
         { id: 'soniox-tts-rt-v2', provider: 'soniox', available: false },
+      ]);
+      assert.equal(body1.defaultStt, 'soniox-stt-rt-v6');
+      assert.deepEqual(body1.sttBackends, [
+        {
+          id: 'soniox-stt-rt-v6',
+          provider: 'soniox',
+          available: false,
+          supportsDiarization: true,
+          supportsConfidence: true,
+        },
+        {
+          id: 'gemini-transcribe-live-1',
+          provider: 'gemini',
+          available: true,
+          supportsDiarization: false,
+          supportsConfidence: false,
+        },
       ]);
       assert.equal(body1.defaultProModel, 'soniox_gemini_polish');
       assert.deepEqual(body1.proModels, [

@@ -102,7 +102,7 @@ function openForReady(
   });
 }
 
-test('liveBridge fails fast with fatal SONIOX_API_KEY error and 1008 when key is missing across all models', async () => {
+test('liveBridge fails fast with fatal SONIOX_API_KEY error and 1008 when Soniox-coupled models lack that key', async () => {
   const server = http.createServer();
   let unifiedCalled = false;
   const cleanup = attachLiveTranslateWebSocket(server, {
@@ -120,8 +120,7 @@ test('liveBridge fails fast with fatal SONIOX_API_KEY error and 1008 when key is
     for (const query of [
       'direction=auto&turnMode=auto',
       'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2',
-      'liveModel=gemini-4-hydrogen',
-      'liveModel=claude-haiku-5-5',
+      'liveModel=soniox_sts_v6&liveTts=soniox-tts-rt-v2',
     ]) {
       const res = await openForClose(port, query);
       assert.equal(res.code, 1008);

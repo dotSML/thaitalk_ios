@@ -409,15 +409,82 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.api.ttsRequests.last?.voiceGender, .female)
     }
 
+    func testReadyFrameDerivesSttBackendDiagnosticsFromSessionModelString() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "gemini-transcribe-live-1+gemini-live-1",
+            liveModel: .geminiLive1,
+            liveTts: nil,
+            sttRegion: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.diagnostics.sttBackend, "gemini-transcribe-live-1")
+        XCTAssertNil(vm.diagnostics.sttRegion)
+
+        env.ws.onFrame?(.ready(
+            model: "gemini-live-duplex-1",
+            liveModel: .geminiLiveDuplex1,
+            liveTts: nil,
+            sttRegion: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(vm.diagnostics.sttBackend)
+    }
+
+    func testStartAutoLivePassesSelectedGeminiSttAndForcesSonioxInGathering() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.capabilities = LiveCapabilities(
+            providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false, openrouter: false, apple: true),
+            defaultModel: .sonioxGeminiPolish,
+            models: [
+                LiveCapabilitiesModel(
+                    id: .geminiLive1,
+                    provider: .gemini,
+                    pipeline: .geminiLiveNative,
+                    available: true,
+                    supportsGathering: false,
+                    supportsTtsSelection: false,
+                    supportsSttSelection: true
+                )
+            ],
+            defaultTts: .sonioxTtsRtV2,
+            ttsBackends: [LiveCapabilitiesTtsBackend(id: .sonioxTtsRtV2, provider: "soniox", available: true)],
+            defaultStt: .geminiTranscribeLive1,
+            sttBackends: [
+                LiveCapabilitiesSttBackend(id: .sonioxSttRtV6, provider: "soniox", available: true, supportsDiarization: true, supportsConfidence: true),
+                LiveCapabilitiesSttBackend(id: .geminiTranscribeLive1, provider: "gemini", available: true, supportsDiarization: false, supportsConfidence: false)
+            ]
+        )
+        vm.settings.liveModel = .geminiLive1
+        vm.settings.liveStt = .geminiTranscribeLive1
+        await vm.startAutoLive()
+        XCTAssertEqual(env.ws.connectedOptions.last?.liveStt, .geminiTranscribeLive1)
+
+        vm.stopLiveSession()
+        vm.settings.gatheringMode = true
+        vm.settings.liveModel = .gemini4Hydrogen
+        await vm.startAutoLive()
+        XCTAssertEqual(env.ws.connectedOptions.last?.liveStt, .sonioxSttRtV6)
+        XCTAssertEqual(env.ws.connectedOptions.last?.gatheringMode, true)
+        // Saved non-Gathering preference is preserved.
+        XCTAssertEqual(vm.settings.liveStt, .geminiTranscribeLive1)
+    }
+
     func testPersistDevSettingsDisabledClearsServerOverridesAndGatheringPreservesTwoPersonModel() async {
         let env = makeEnv()
         defer { env.cleanup() }
         let vm = env.vm
 
-        vm.settings.liveModel = .gemini4Live
+        vm.settings.liveModel = .geminiLive1
         vm.setGatheringMode(true)
         // User's 2-person model is preserved in settings while Gathering connects with an LLM translator!
-        XCTAssertEqual(vm.settings.liveModel, .gemini4Live)
+        XCTAssertEqual(vm.settings.liveModel, .geminiLive1)
         await vm.startAutoLive()
         XCTAssertEqual(env.ws.connectedOptions.last?.liveModel, .sonioxGeminiPolish)
 
