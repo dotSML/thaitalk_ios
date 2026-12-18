@@ -23,6 +23,7 @@ public final class ToastCenter {
         public var tone: Tone
         public var placement: Placement
         public var persistent: Bool
+        public var icon: String?
         public var actionTitle: String?
         public var onAction: (@MainActor @Sendable () -> Void)?
         public var onDismiss: (@MainActor @Sendable () -> Void)?
@@ -33,6 +34,7 @@ public final class ToastCenter {
             tone: Tone = .info,
             placement: Placement = .top,
             persistent: Bool = false,
+            icon: String? = nil,
             actionTitle: String? = nil,
             onAction: (@MainActor @Sendable () -> Void)? = nil,
             onDismiss: (@MainActor @Sendable () -> Void)? = nil
@@ -42,6 +44,7 @@ public final class ToastCenter {
             self.tone = tone
             self.placement = placement
             self.persistent = persistent
+            self.icon = icon
             self.actionTitle = actionTitle
             self.onAction = onAction
             self.onDismiss = onDismiss
@@ -53,6 +56,7 @@ public final class ToastCenter {
             lhs.tone == rhs.tone &&
             lhs.placement == rhs.placement &&
             lhs.persistent == rhs.persistent &&
+            lhs.icon == rhs.icon &&
             lhs.actionTitle == rhs.actionTitle
         }
     }
@@ -196,16 +200,17 @@ private struct KhuuToastHostModifier: ViewModifier {
     private func toastCard(_ item: ToastCenter.Item) -> some View {
         let accent: Color = {
             switch item.tone {
-            case .error: return Tw.rose600
-            case .warning: return Tw.amber600
-            case .success: return Tw.emerald600
-            case .info: return Tw.blue600
+            case .error: return KhuuTheme.dangerText(colorScheme)
+            case .warning: return KhuuTheme.warningText(colorScheme)
+            case .success: return KhuuTheme.successText(colorScheme)
+            case .info: return KhuuTheme.infoText(colorScheme)
             }
         }()
         let icon: String = {
+            if let custom = item.icon { return custom }
             switch item.tone {
             case .error: return "exclamationmark.triangle.fill"
-            case .warning: return "wifi.exclamationmark"
+            case .warning: return "exclamationmark.triangle.fill"
             case .success: return "checkmark.circle.fill"
             case .info: return "info.circle.fill"
             }
@@ -221,7 +226,8 @@ private struct KhuuToastHostModifier: ViewModifier {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                 .thaiTextIfNeeded(item.message, lineSpacing: 3)
-                .lineLimit(3)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 4)
 
@@ -237,6 +243,8 @@ private struct KhuuToastHostModifier: ViewModifier {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(accent.opacity(0.14), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -248,7 +256,7 @@ private struct KhuuToastHostModifier: ViewModifier {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 32, minHeight: 32)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

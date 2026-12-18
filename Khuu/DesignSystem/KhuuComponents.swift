@@ -76,10 +76,10 @@ public struct KhuuAlertBanner: View {
 
     private var iconColor: Color {
         switch tone {
-        case .warning: return colorScheme == .dark ? Tw.amber400 : Tw.amber600
-        case .info: return colorScheme == .dark ? Tw.blue400 : Tw.blue600
-        case .error: return colorScheme == .dark ? Tw.rose400 : Tw.rose600
-        case .success: return colorScheme == .dark ? Tw.emerald400 : Tw.emerald600
+        case .warning: return KhuuTheme.warningText(colorScheme)
+        case .info: return KhuuTheme.infoText(colorScheme)
+        case .error: return KhuuTheme.dangerText(colorScheme)
+        case .success: return KhuuTheme.successText(colorScheme)
         }
     }
 
@@ -93,31 +93,31 @@ public struct KhuuAlertBanner: View {
     }
 
     public var body: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: icon ?? defaultIcon)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(iconColor)
+                .padding(.top, 2)
                 .accessibilityHidden(true)
 
-            Text(message)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(textColor)
-                .thaiTextIfNeeded(message, lineSpacing: 3)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(textColor)
+                    .thaiTextIfNeeded(message, lineSpacing: 3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 4)
-
-            ForEach(actions) { action in
-                Button(action.title) {
-                    action.handler()
+                if !actions.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(actions) { actionButton($0) }
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(actions) { actionButton($0) }
+                        }
+                    }
                 }
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(iconColor)
-                .atomicLabel()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .buttonStyle(.plain)
             }
 
             if let onDismiss {
@@ -125,7 +125,7 @@ public struct KhuuAlertBanner: View {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(textColor.opacity(0.8))
-                        .frame(minWidth: 32, minHeight: 32)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -139,6 +139,21 @@ public struct KhuuAlertBanner: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(border, lineWidth: 1)
         )
+    }
+
+    private func actionButton(_ action: Action) -> some View {
+        Button(action.title) {
+            action.handler()
+        }
+        .font(.caption2.weight(.bold))
+        .foregroundStyle(iconColor)
+        .atomicLabel()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .buttonStyle(.plain)
     }
 }
 

@@ -9,6 +9,7 @@ public struct WalkieMessageFeedView: View {
     @Bindable public var walkieVM: WalkieViewModel
     public let copy: WalkieCopy
     public let showPhonetics: Bool
+    public let hapticsEnabled: Bool
     public let onOpenShare: () -> Void
     public let onEditMessage: (WalkieMessage) -> Void
 
@@ -16,12 +17,14 @@ public struct WalkieMessageFeedView: View {
         walkieVM: WalkieViewModel,
         copy: WalkieCopy,
         showPhonetics: Bool = true,
+        hapticsEnabled: Bool = true,
         onOpenShare: @escaping () -> Void,
         onEditMessage: @escaping (WalkieMessage) -> Void
     ) {
         self.walkieVM = walkieVM
         self.copy = copy
         self.showPhonetics = showPhonetics
+        self.hapticsEnabled = hapticsEnabled
         self.onOpenShare = onOpenShare
         self.onEditMessage = onEditMessage
     }
@@ -94,8 +97,8 @@ public struct WalkieMessageFeedView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sensoryFeedback(.success, trigger: lastMyMessageId)
-        .sensoryFeedback(.impact(weight: .light), trigger: lastPartnerMessageId)
+        .sensoryFeedback(.success, trigger: lastMyMessageId) { _, _ in hapticsEnabled }
+        .sensoryFeedback(.impact(weight: .light), trigger: lastPartnerMessageId) { _, _ in hapticsEnabled }
     }
 
     // MARK: - Empty State
@@ -233,6 +236,8 @@ public struct WalkieMessageFeedView: View {
                                 isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
                                 in: Capsule()
                             )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(copy.listenBtn)
@@ -253,6 +258,8 @@ public struct WalkieMessageFeedView: View {
                                 (isSlowPlaying ? Tw.violet500.opacity(0.18) : (isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme))),
                                 in: Capsule()
                             )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(copy.listenBtn) (Slow)")
@@ -267,6 +274,8 @@ public struct WalkieMessageFeedView: View {
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
                                 .background(Color.white.opacity(0.18), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(copy.fixBtn)

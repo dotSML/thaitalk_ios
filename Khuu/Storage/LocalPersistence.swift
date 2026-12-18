@@ -17,7 +17,7 @@ public final class LocalPersistence: @unchecked Sendable {
         static let walkieAutoPlay = "khuu_walkie_auto_play_v1"
         static let audioProfile = "khuu_audio_profile_v1"
         static let panesSwapped = "khuu_panes_swapped_v1"
-        static let sideBySide = "khuu_side_by_side_v1"
+        static let sideBySide = AppOrientationPolicy.sideBySideDefaultsKey
     }
 
     private enum FileNames {

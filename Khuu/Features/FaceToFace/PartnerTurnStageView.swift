@@ -293,6 +293,8 @@ public struct PartnerTurnStageView: View {
                         .padding(.vertical, 6)
                         .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
                         .overlay(Capsule().stroke(colorScheme == .dark ? Tw.amber800 : Tw.amber200, lineWidth: 1))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -329,12 +331,13 @@ public struct PartnerTurnStageView: View {
                             }
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 38)
+                            .frame(minHeight: 44)
                             .background(KhuuTheme.surfaceBackground(colorScheme).opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                             )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(copy.listenAltAria(alt))
@@ -369,7 +372,7 @@ public struct PartnerTurnStageView: View {
                     }
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     .padding(.horizontal, 14)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
                     .opacity(isSavingFix ? 0.45 : 1.0)
                 }
@@ -389,7 +392,7 @@ public struct PartnerTurnStageView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                     .background(accentFill, in: Capsule())
                     .opacity(saveDisabled ? 0.45 : 1.0)
                 }
@@ -426,6 +429,8 @@ public struct PartnerTurnStageView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(accentFill.opacity(0.10), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)

@@ -233,11 +233,11 @@ public struct GatheringFeedView: View {
                 if voiceStatus == .cloned {
                     Text(copy.gathering.voiceMatched)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Tw.emerald600)
+                        .foregroundStyle(KhuuTheme.successText(colorScheme))
                 } else if voiceStatus == .cloning {
                     Text(copy.gathering.matchingVoice)
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Tw.violet600)
+                        .foregroundStyle(KhuuTheme.violetText(colorScheme))
                 }
 
                 Spacer()
@@ -314,7 +314,7 @@ public struct GatheringFeedView: View {
             }
 
             if editingTurnId == turn.id {
-                inlineFixEditor(turn: turn, accent: Tw.teal600)
+                inlineFixEditor(turn: turn, accent: KhuuTheme.accentFill(for: .th, colorScheme))
             } else {
                 Text(turn.translatedText)
                     .font(.title3.weight(.bold))
@@ -369,7 +369,7 @@ public struct GatheringFeedView: View {
                 Spacer()
                 Text(copy.liveLabel)
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(Tw.emerald600)
+                    .foregroundStyle(KhuuTheme.successText(colorScheme))
             }
 
             if !live.output.isEmpty {
@@ -435,8 +435,8 @@ public struct GatheringFeedView: View {
             } label: {
                 Image(systemName: isReplaying && !vm.replayingSlow ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
                     .font(.caption)
-                    .foregroundStyle(isReplaying && !vm.replayingSlow ? Tw.violet600 : KhuuTheme.secondaryText(colorScheme))
-                    .frame(width: 38, height: 38)
+                    .foregroundStyle(isReplaying && !vm.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                    .frame(width: 44, height: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
             }
             .buttonStyle(.plain)
@@ -447,8 +447,8 @@ public struct GatheringFeedView: View {
             } label: {
                 Image(systemName: "tortoise.fill")
                     .font(.caption2)
-                    .foregroundStyle(isReplaying && vm.replayingSlow ? Tw.violet600 : KhuuTheme.secondaryText(colorScheme))
-                    .frame(width: 38, height: 38)
+                    .foregroundStyle(isReplaying && vm.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                    .frame(width: 44, height: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
             }
             .buttonStyle(.plain)
@@ -462,7 +462,7 @@ public struct GatheringFeedView: View {
                     Image(systemName: "pencil")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 38, height: 38)
+                        .frame(width: 44, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
                 }
                 .buttonStyle(.plain)
@@ -487,7 +487,7 @@ public struct GatheringFeedView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 38)
+                        .frame(minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
                         .opacity(isSavingFix ? 0.45 : 1.0)
                 }
@@ -504,7 +504,7 @@ public struct GatheringFeedView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
-                    .frame(minHeight: 38)
+                    .frame(minHeight: 44)
                     .background(accent, in: Capsule())
                     .opacity(saveDisabled ? 0.45 : 1.0)
                 }

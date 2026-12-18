@@ -61,7 +61,7 @@ public struct GatheringScreen: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(Tw.amber600.opacity(0.92), in: Capsule())
+                    .background(KhuuTheme.warningFill(colorScheme), in: Capsule())
                     .padding(.top, 8)
             }
 
@@ -109,7 +109,9 @@ public struct GatheringScreen: View {
             headerContent(showTitleBadge: true, showDirectionSuffix: true, showEngineText: true)
             headerContent(showTitleBadge: true, showDirectionSuffix: false, showEngineText: false)
             headerContent(showTitleBadge: false, showDirectionSuffix: false, showEngineText: false)
+            headerContent(showTitleBadge: false, showDirectionSuffix: false, showEngineText: false, showBackLabel: false)
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .frame(maxWidth: 720)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 12)
@@ -120,19 +122,26 @@ public struct GatheringScreen: View {
         }
     }
 
-    private func headerContent(showTitleBadge: Bool, showDirectionSuffix: Bool, showEngineText: Bool) -> some View {
+    private func headerContent(
+        showTitleBadge: Bool,
+        showDirectionSuffix: Bool,
+        showEngineText: Bool,
+        showBackLabel: Bool = true
+    ) -> some View {
         HStack(spacing: 8) {
             Button(action: onExitGathering) {
                 HStack(spacing: 4) {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.bold))
-                    Text(copy.gathering.backToTwoPerson)
-                        .font(.caption.weight(.bold))
-                        .atomicLabel()
+                    if showBackLabel {
+                        Text(copy.gathering.backToTwoPerson)
+                            .font(.caption.weight(.bold))
+                            .truncatingLabel(minimumScale: 0.85)
+                    }
                 }
                 .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .background(Tw.teal600.opacity(colorScheme == .dark ? 0.20 : 0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
@@ -188,7 +197,7 @@ public struct GatheringScreen: View {
                     }
                 }
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
             }
@@ -220,7 +229,7 @@ public struct GatheringScreen: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .accessibilityLabel(spineCopy.moreLabel)
@@ -288,6 +297,6 @@ public struct GatheringScreen: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

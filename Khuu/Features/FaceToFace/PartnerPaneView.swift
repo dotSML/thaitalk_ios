@@ -20,6 +20,7 @@ public struct PartnerPaneView: View {
 
     public let turns: [ConversationTurn]
     @Binding public var selectedIndexFromEnd: Int
+    @Binding public var paneState: FaceToFacePaneState
     public let livePreview: LiveTurnSnapshot?
     public let showPhonetics: Bool
     public let isAutoLiveActive: Bool
@@ -68,13 +69,6 @@ public struct PartnerPaneView: View {
     public let onDismissHealth: () -> Void
     public let onSwitchToPtt: () -> Void
 
-    @State private var showProfileCard: Bool = false
-    @State private var showComposer: Bool = false
-    @State private var editingTurnId: String? = nil
-    @State private var editDraft: String = ""
-    @State private var isSavingFix: Bool = false
-    @State private var autoPausedForFix: Bool = false
-
     @FocusState private var isFixFocused: Bool
     @FocusState private var isComposerFocused: Bool
 
@@ -91,6 +85,7 @@ public struct PartnerPaneView: View {
         containerHeight: CGFloat,
         turns: [ConversationTurn],
         selectedIndexFromEnd: Binding<Int>,
+        paneState: Binding<FaceToFacePaneState>,
         livePreview: LiveTurnSnapshot?,
         showPhonetics: Bool,
         isAutoLiveActive: Bool,
@@ -149,6 +144,7 @@ public struct PartnerPaneView: View {
         self.containerHeight = containerHeight
         self.turns = turns
         self._selectedIndexFromEnd = selectedIndexFromEnd
+        self._paneState = paneState
         self.livePreview = livePreview
         self.showPhonetics = showPhonetics
         self.isAutoLiveActive = isAutoLiveActive
@@ -285,13 +281,13 @@ public struct PartnerPaneView: View {
                     isVoiceDetected: isVoiceDetected,
                     replayingTurnId: replayingTurnId,
                     replayingSlow: replayingSlow,
-                    editingTurnId: editingTurnId,
+                    editingTurnId: paneState.editingTurnId,
                     backTranslationText: displayedTurn?.backTranslation,
                     isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
                     onOpenProfile: {
                         onNeedsUprightEditing()
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
-                            showProfileCard.toggle()
+                            paneState.showProfileCard.toggle()
                         }
                     },
                     onChangePartnerLanguage: onChangePartnerLanguage,
@@ -319,9 +315,9 @@ public struct PartnerPaneView: View {
                     isManualTranslating: isManualTranslating,
                     isYourTurn: isYourTurn,
                     confidenceThreshold: uncertainConfidenceThreshold,
-                    editingTurnId: $editingTurnId,
-                    editDraft: $editDraft,
-                    isSavingFix: isSavingFix,
+                    editingTurnId: $paneState.editingTurnId,
+                    editDraft: $paneState.editDraft,
+                    isSavingFix: paneState.isSavingFix,
                     isFixFocused: $isFixFocused,
                     onBeginFix: beginFix,
                     onCancelFix: cancelFix,
@@ -350,7 +346,7 @@ public struct PartnerPaneView: View {
                     audioLevel: audioLevel,
                     audioMeterVM: audioMeterVM,
                     activeHealthBanner: activeHealthBanner,
-                    showComposer: $showComposer,
+                    showComposer: $paneState.showComposer,
                     draftText: $draftText,
                     isComposerFocused: $isComposerFocused,
                     onNeedsUprightEditing: onNeedsUprightEditing,
@@ -369,14 +365,14 @@ public struct PartnerPaneView: View {
             .padding(.horizontal, hSizeClass == .regular ? 24 : 16)
             .padding(.top, isBottomPane ? 12 : 14)
             .padding(.bottom, isBottomPane ? 12 : 14)
-            .accessibilityHidden(showProfileCard)
+            .accessibilityHidden(paneState.showProfileCard)
 
-            if showProfileCard {
+            if paneState.showProfileCard {
                 Color.black.opacity(0.24)
                     .ignoresSafeArea(edges: safeEdges)
                     .onTapGesture {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
-                            showProfileCard = false
+                            paneState.showProfileCard = false
                         }
                     }
                     .accessibilityHidden(true)
@@ -401,7 +397,7 @@ public struct PartnerPaneView: View {
                     onPersistMemory: onPersistMemory,
                     onClose: {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
-                            showProfileCard = false
+                            paneState.showProfileCard = false
                         }
                     }
                 )
@@ -414,30 +410,25 @@ public struct PartnerPaneView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.sectionAria)
         .onChange(of: isAutoLiveActive) { _, active in
-            if active { showComposer = false }
+            if active { paneState.showComposer = false }
         }
         .onChange(of: selectedIndexFromEnd) { _, _ in
-            if editingTurnId != nil {
+            if paneState.editingTurnId != nil {
                 cancelFix()
             }
         }
         .onChange(of: turns.count) { _, _ in
-            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
+            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
         .onChange(of: turns.first?.id) { _, _ in
-            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
+            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
         .onChange(of: turns.last?.id) { _, _ in
-            if let id = editingTurnId, !turns.contains(where: { $0.id == id }) {
-                cancelFix()
-            }
-        }
-        .onDisappear {
-            if editingTurnId != nil || autoPausedForFix {
+            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
@@ -449,41 +440,37 @@ public struct PartnerPaneView: View {
         onNeedsUprightEditing()
         if isAutoLiveActive && !isMicMuted {
             onToggleLiveMute()
-            autoPausedForFix = true
+            paneState.autoPausedForFix = true
         }
-        editDraft = turn.originalText
-        editingTurnId = turn.id
+        paneState.editDraft = turn.originalText
+        paneState.editingTurnId = turn.id
     }
 
     private func cancelFix() {
-        editingTurnId = nil
-        editDraft = ""
+        let wasAutoPaused = paneState.autoPausedForFix
+        paneState.cancelFix()
+        paneState.autoPausedForFix = false
         isFixFocused = false
-        if autoPausedForFix {
-            autoPausedForFix = false
-            if isAutoLiveActive && isMicMuted {
-                onToggleLiveMute()
-            }
+        if wasAutoPaused && isAutoLiveActive && isMicMuted {
+            onToggleLiveMute()
         }
     }
 
     private func saveFix() {
-        guard let id = editingTurnId, !isSavingFix else { return }
-        let clean = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = paneState.editingTurnId, !paneState.isSavingFix else { return }
+        let clean = paneState.editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        isSavingFix = true
+        paneState.isSavingFix = true
         Task {
             let ok = await onCorrectTurn(id, clean)
-            isSavingFix = false
+            paneState.isSavingFix = false
             if ok {
-                editingTurnId = nil
-                editDraft = ""
+                let wasAutoPaused = paneState.autoPausedForFix
+                paneState.cancelFix()
+                paneState.autoPausedForFix = false
                 isFixFocused = false
-                if autoPausedForFix {
-                    autoPausedForFix = false
-                    if isAutoLiveActive && isMicMuted {
-                        onToggleLiveMute()
-                    }
+                if wasAutoPaused && isAutoLiveActive && isMicMuted {
+                    onToggleLiveMute()
                 }
             }
         }

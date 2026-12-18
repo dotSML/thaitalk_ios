@@ -8,6 +8,7 @@ public struct WalkiePairingView: View {
     public var nearbyDiscovery: NearbyWalkieDiscovery?
     public let partnerLanguage: PartnerLanguage
     public let defaultTone: ToneRegister
+    public let hapticsEnabled: Bool
     public let onBack: () -> Void
 
     @State private var roomCodeInput: String = ""
@@ -19,12 +20,14 @@ public struct WalkiePairingView: View {
         nearbyDiscovery: NearbyWalkieDiscovery? = nil,
         partnerLanguage: PartnerLanguage,
         defaultTone: ToneRegister,
+        hapticsEnabled: Bool = true,
         onBack: @escaping () -> Void
     ) {
         self.walkieVM = walkieVM
         self.nearbyDiscovery = nearbyDiscovery
         self.partnerLanguage = partnerLanguage
         self.defaultTone = defaultTone
+        self.hapticsEnabled = hapticsEnabled
         self.onBack = onBack
     }
 
@@ -48,7 +51,7 @@ public struct WalkiePairingView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
                                 Image(systemName: "wave.3.left")
-                                    .foregroundStyle(Tw.teal600)
+                                    .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                                     .accessibilityHidden(true)
                                 Text(copy.nearbyHeader)
                                     .font(.caption2.weight(.bold))
@@ -63,7 +66,7 @@ public struct WalkiePairingView: View {
                                     HStack(spacing: 12) {
                                         Image(systemName: "iphone.radiowaves.left.and.right")
                                             .font(.title3.weight(.semibold))
-                                            .foregroundStyle(Tw.teal600)
+                                            .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                                             .accessibilityHidden(true)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(item.roomName.isEmpty ? "\(copy.defaultRoomName) \(item.roomCode)" : item.roomName)
@@ -79,7 +82,7 @@ public struct WalkiePairingView: View {
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 6)
-                                            .background(Tw.teal600, in: Capsule())
+                                            .background(KhuuTheme.accentFill(for: .th, colorScheme), in: Capsule())
                                     }
                                     .padding(12)
                                     .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -114,7 +117,7 @@ public struct WalkiePairingView: View {
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .frame(height: 50)
-                            .background(Tw.emerald600, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(KhuuTheme.successFill(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .opacity(walkieVM.isLoading ? 0.6 : 1.0)
                         }
                         .buttonStyle(.plain)
@@ -149,7 +152,8 @@ public struct WalkiePairingView: View {
                 openSettingsTitle: copy.openSettingsBtn,
                 unavailableTitle: copy.cameraUnavailable,
                 expectedServerHost: expectedServerHost,
-                hostMismatchWarning: copy.crossServerQrWarning
+                hostMismatchWarning: copy.crossServerQrWarning,
+                hapticsEnabled: hapticsEnabled
             ) { code in
                 roomCodeInput = code
                 showQRScanner = false
@@ -174,7 +178,7 @@ public struct WalkiePairingView: View {
                 .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
                 .padding(.horizontal, 10)
                 .frame(minHeight: 44)
-                .background(Tw.teal600.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(KhuuTheme.accentFill(for: .th, colorScheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.backAria)
@@ -192,6 +196,7 @@ public struct WalkiePairingView: View {
             .pickerStyle(.segmented)
             .frame(width: 148)
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
         .background(KhuuTheme.surfaceBackground(colorScheme))
@@ -240,7 +245,7 @@ public struct WalkiePairingView: View {
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(selected ? .white : KhuuTheme.primaryText(colorScheme))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
                             .background(
                                 selected ? KhuuTheme.accentFill(for: lang, colorScheme) : KhuuTheme.elevatedSurface(colorScheme),
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -250,7 +255,7 @@ public struct WalkiePairingView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .sensoryFeedback(.selection, trigger: walkieVM.myLang)
+            .sensoryFeedback(.selection, trigger: walkieVM.myLang) { _, _ in hapticsEnabled }
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(copy.yourNameLabel)

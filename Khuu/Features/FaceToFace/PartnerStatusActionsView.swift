@@ -124,7 +124,7 @@ public struct PartnerStatusActionsView: View {
         var showsSlowLabel: Bool { self == .full }
         var showsFixLabel: Bool { self == .full }
         var showsListenLabel: Bool { self == .full || self == .iconSecondary }
-        var stepperButtonWidth: CGFloat { self == .full ? 36 : 32 }
+        var stepperButtonWidth: CGFloat { 44 }
         var rowSpacing: CGFloat { self == .full ? 8 : 6 }
         var actionSpacing: CGFloat { self == .full ? 6 : 4 }
         var yieldsLanguageToggleToStepper: Bool { self == .minimal }
@@ -194,13 +194,14 @@ public struct PartnerStatusActionsView: View {
                                 : KhuuTheme.secondaryText(colorScheme)
                         )
                         .padding(.horizontal, 9)
-                        .frame(minHeight: 32)
+                        .frame(minWidth: 44, minHeight: 44)
                         .background(
                             selected
-                                ? (colorScheme == .dark ? Tw.blue600 : Tw.blue700)
+                                ? KhuuTheme.accentFill(for: .en, colorScheme)
                                 : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(option.fullLabel)
@@ -261,7 +262,7 @@ public struct PartnerStatusActionsView: View {
                 }
                 Text("\(formatElapsed(recordingElapsedSeconds)) · \(isVoiceDetected ? copy.voiceLocked : copy.listeningTimer)")
                     .font(.caption.monospacedDigit().weight(.bold))
-                    .foregroundStyle(isVoiceDetected ? Tw.emerald600 : Tw.rose600)
+                    .foregroundStyle(isVoiceDetected ? KhuuTheme.successText(colorScheme) : KhuuTheme.dangerText(colorScheme))
                     .thaiText(for: lang, lineSpacing: 2)
                     .atomicLabel()
             }
@@ -279,10 +280,10 @@ public struct PartnerStatusActionsView: View {
             }
         } else if isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting) {
             HStack(spacing: 6) {
-                ProgressView().controlSize(.mini).tint(Tw.amber600)
+                ProgressView().controlSize(.mini).tint(KhuuTheme.warningText(colorScheme))
                 Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Tw.amber600)
+                    .foregroundStyle(KhuuTheme.warningText(colorScheme))
                     .thaiText(for: lang, lineSpacing: 2)
                     .atomicLabel()
             }
@@ -385,10 +386,10 @@ public struct PartnerStatusActionsView: View {
     private var autoLiveChip: some View {
         if liveState == .connecting || liveState == .reconnecting {
             HStack(spacing: 5) {
-                ProgressView().controlSize(.mini).tint(colorScheme == .dark ? Tw.amber400 : Tw.amber600)
+                ProgressView().controlSize(.mini).tint(KhuuTheme.warningText(colorScheme))
                 Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Tw.amber400 : Tw.amber600)
+                    .foregroundStyle(KhuuTheme.warningText(colorScheme))
                     .atomicLabel()
             }
         } else if isMicMuted {
@@ -402,7 +403,7 @@ public struct PartnerStatusActionsView: View {
                 }
                 .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
                 .padding(.horizontal, 10)
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .background(
                     colorScheme == .dark ? Tw.amber950.opacity(0.55) : Tw.amber200.opacity(0.5),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -418,8 +419,8 @@ public struct PartnerStatusActionsView: View {
                         .font(.caption.weight(.semibold))
                         .atomicLabel()
                 }
-                .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
-                .frame(minHeight: 40)
+                .foregroundStyle(KhuuTheme.successText(colorScheme))
+                .frame(minHeight: 44)
             }
             .buttonStyle(.plain)
         } else if livePreview?.sourceLang == lang {
@@ -427,7 +428,7 @@ public struct PartnerStatusActionsView: View {
                 PulsingDot(color: Tw.emerald500, size: 7)
                 Text(isVoiceDetected ? copy.voiceLocked : copy.liveLabel)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
+                    .foregroundStyle(KhuuTheme.successText(colorScheme))
                     .atomicLabel()
             }
         } else if livePreview?.targetLang == lang {
@@ -435,7 +436,7 @@ public struct PartnerStatusActionsView: View {
                 PulsingDot(color: Tw.emerald500, size: 7)
                 Text(copy.translating)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
+                    .foregroundStyle(KhuuTheme.successText(colorScheme))
                     .atomicLabel()
             }
         } else {
@@ -446,7 +447,7 @@ public struct PartnerStatusActionsView: View {
                     .accessibilityHidden(true)
                 Text(isVoiceDetected ? copy.voiceLocked : copy.liveLabel)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(colorScheme == .dark ? Tw.emerald400 : Tw.emerald600)
+                    .foregroundStyle(KhuuTheme.successText(colorScheme))
                     .atomicLabel()
             }
         }

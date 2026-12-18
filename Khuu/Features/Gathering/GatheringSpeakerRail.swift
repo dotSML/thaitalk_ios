@@ -73,8 +73,8 @@ public struct GatheringSpeakerRail: View {
 
         let statusColor: Color = {
             switch speaker.voiceStatus {
-            case .cloned: return Tw.emerald600
-            case .cloning: return Tw.violet600
+            case .cloned: return KhuuTheme.successText(colorScheme)
+            case .cloning: return KhuuTheme.violetText(colorScheme)
             case .preset, .failed: return baseColor
             }
         }()
@@ -106,7 +106,7 @@ public struct GatheringSpeakerRail: View {
                     .background(statusColor.opacity(0.12), in: Capsule())
             }
             .padding(.horizontal, 10)
-            .frame(minHeight: 38)
+            .frame(minHeight: 44)
             .background(KhuuTheme.speakerTint(index: speaker.colorIndex, colorScheme), in: Capsule())
             .overlay(
                 Capsule()

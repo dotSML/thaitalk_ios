@@ -90,6 +90,14 @@ final class UIPolishTests: XCTestCase {
     }
 
     @MainActor
+    func testSideBySideLocksLandscapeOnlyWhileAcrossTableLocksPortrait() {
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: false), .portrait)
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: true), [.landscapeLeft, .landscapeRight])
+        XCTAssertFalse(AppOrientationPolicy.mask(sideBySide: true).contains(.portrait))
+        XCTAssertFalse(AppOrientationPolicy.mask(sideBySide: true).contains(.portraitUpsideDown))
+    }
+
+    @MainActor
     func testBundledNotoSansThaiFontsLoadAtRuntime() {
         for fontName in [
             "NotoSansThai-Regular",

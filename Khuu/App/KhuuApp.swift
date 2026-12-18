@@ -64,6 +64,10 @@ private extension AppearancePref {
 private struct RootContentView: View {
     @Bindable var container: AppContainer
 
+    private var locksLandscape: Bool {
+        container.screenMode == .faceToFace && container.conversationVM.sideBySide
+    }
+
     var body: some View {
         Group {
             switch container.screenMode {
@@ -103,6 +107,12 @@ private struct RootContentView: View {
                     )
                 }
             }
+        }
+        .onAppear {
+            AppOrientationPolicy.apply(sideBySide: locksLandscape, forceUpdate: true)
+        }
+        .onChange(of: locksLandscape) { _, _ in
+            AppOrientationPolicy.apply(sideBySide: locksLandscape)
         }
         .onChange(of: container.conversationVM.settings.gatheringMode) { _, enabled in
             if container.screenMode != .walkie {

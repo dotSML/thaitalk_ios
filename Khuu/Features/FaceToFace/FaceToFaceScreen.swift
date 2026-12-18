@@ -14,6 +14,7 @@ public struct FaceToFaceScreen: View {
     public let onOpenDevSettings: () -> Void
 
     @State private var composerDrafts: [LanguageCode: String] = [:]
+    @State private var paneStates = FaceToFacePaneStateStore()
 
     public init(
         vm: ConversationViewModel,
@@ -90,7 +91,7 @@ public struct FaceToFaceScreen: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(Tw.amber600.opacity(0.92), in: Capsule())
+                            .background(KhuuTheme.warningFill(colorScheme), in: Capsule())
                             .accessibilityLabel(reconnectText)
                             .allowsHitTesting(false)
                     }
@@ -110,6 +111,40 @@ public struct FaceToFaceScreen: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening) { _, isListening in
             isListening && vm.settings.hapticsEnabled
+        }
+        .onChange(of: vm.settings.partnerLanguage) { oldValue, _ in
+            let oldLang: LanguageCode = oldValue == .et ? .et : .en
+            var state = paneStates[oldLang]
+            let shouldUnmute = state.autoPausedForFix && vm.isAutoLiveActive && vm.isMicMuted
+            state.autoPausedForFix = false
+            state.cancelFix()
+            state.showComposer = false
+            state.showProfileCard = false
+            paneStates[oldLang] = state
+            composerDrafts[oldLang] = nil
+            if shouldUnmute {
+                vm.toggleMute()
+            }
+        }
+        .onDisappear {
+            cleanUpPaneStatesOnDisappear()
+        }
+    }
+
+    private func cleanUpPaneStatesOnDisappear() {
+        var shouldUnmute = false
+        for lang in [LanguageCode.th, vm.partnerLangCode] {
+            var state = paneStates[lang]
+            guard state.hasActiveFix else { continue }
+            if state.autoPausedForFix && vm.isAutoLiveActive && vm.isMicMuted {
+                shouldUnmute = true
+            }
+            state.autoPausedForFix = false
+            state.cancelFix()
+            paneStates[lang] = state
+        }
+        if shouldUnmute {
+            vm.toggleMute()
         }
     }
 
@@ -160,6 +195,10 @@ public struct FaceToFaceScreen: View {
         let preview = pickLivePreview(for: lang)
         let isManualHere = vm.liveMode == "manual" && vm.activeManualSpeaker == lang
         let isManualTranslatingHere = isManualHere && vm.liveState == .translating
+        let paneStateBinding = Binding<FaceToFacePaneState>(
+            get: { paneStates[lang] },
+            set: { paneStates[lang] = $0 }
+        )
 
         return PartnerPaneView(
             lang: lang,
@@ -174,6 +213,7 @@ public struct FaceToFaceScreen: View {
             containerHeight: containerHeight,
             turns: vm.turns,
             selectedIndexFromEnd: $vm.viewingTurnIndexFromEnd,
+            paneState: paneStateBinding,
             livePreview: preview,
             showPhonetics: vm.settings.showPhonetics,
             isAutoLiveActive: vm.isAutoLiveActive,

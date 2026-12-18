@@ -206,10 +206,10 @@ public struct CenterControlSpineView: View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 5) {
                 toneButton(compact: hSizeClass != .regular, vertical: false)
-                voiceButton(width: 36)
-                liveSettingsButton(width: 36)
+                voiceButton(width: 44)
+                liveSettingsButton(width: 44)
                 if hasTurns && !isAutoLiveActive {
-                    clearButton(width: 36)
+                    clearButton(width: 44)
                 }
             }
             HStack(spacing: 3) {
@@ -235,10 +235,10 @@ public struct CenterControlSpineView: View {
     private var rightCluster: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
-                swapButton(width: 36)
-                walkieButton(showLabel: hSizeClass == .regular, width: 36)
-                gatheringButton(showLabel: hSizeClass == .regular, width: 36)
-                moreMenuButton(width: 36)
+                swapButton(width: 44)
+                walkieButton(showLabel: hSizeClass == .regular, width: 44)
+                gatheringButton(showLabel: hSizeClass == .regular, width: 44)
+                moreMenuButton(width: 44)
             }
             HStack(spacing: 4) {
                 swapButton(width: 34)
@@ -276,8 +276,7 @@ public struct CenterControlSpineView: View {
                             .font(.system(size: 10, weight: .bold))
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 } else {
                     HStack(spacing: 5) {
                         Image(systemName: KhuuTheme.toneIconName(tone))
@@ -289,7 +288,7 @@ public struct CenterControlSpineView: View {
                         }
                     }
                     .padding(.horizontal, compact ? 9 : 11)
-                    .frame(minWidth: 36, minHeight: 40)
+                    .frame(minWidth: 44, minHeight: 44)
                 }
             }
             .foregroundStyle(fg)
@@ -310,7 +309,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .frame(width: width, height: 44)
                 .background(
                     autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -331,7 +330,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "slider.horizontal.3")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .frame(width: width, height: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -348,7 +347,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "arrow.counterclockwise")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .frame(width: width, height: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -365,7 +364,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .frame(width: width, height: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -390,8 +389,7 @@ public struct CenterControlSpineView: View {
                                 .font(.system(size: 10, weight: .bold))
                                 .lineLimit(1)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                     } else if showLabel {
                         HStack(spacing: 5) {
                             Image(systemName: "iphone.radiowaves.left.and.right")
@@ -401,11 +399,11 @@ public struct CenterControlSpineView: View {
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 10)
-                        .frame(height: 40)
+                        .frame(height: 44)
                     } else {
                         Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.caption.weight(.semibold))
-                            .frame(width: width, height: 40)
+                            .frame(width: width, height: 44)
                     }
                 }
                 .foregroundStyle(walkieRoomPaired ? KhuuTheme.accentText(for: .th, colorScheme) : KhuuTheme.primaryText(colorScheme))
@@ -444,8 +442,7 @@ public struct CenterControlSpineView: View {
                             .font(.system(size: 10, weight: .bold))
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 } else if showLabel {
                     HStack(spacing: 5) {
                         Image(systemName: "person.3.fill")
@@ -455,17 +452,17 @@ public struct CenterControlSpineView: View {
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 40)
+                    .frame(height: 44)
                 } else {
                     Image(systemName: "person.3.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: width, height: 40)
+                        .frame(width: width, height: 44)
                 }
             }
             .foregroundStyle(fg)
             .background(
                 gatheringMode
-                    ? (colorScheme == .dark ? Tw.violet500 : Tw.violet600)
+                    ? Tw.violet600
                     : (colorScheme == .dark ? Color(hex: 0x2E1065).opacity(0.45) : Tw.violet50),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
@@ -518,7 +515,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "ellipsis")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .frame(width: width, height: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -599,12 +596,12 @@ public struct CenterControlSpineView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
+                    .frame(height: 44)
                 }
             }
             .foregroundStyle(isAutoLiveActive ? .white : (colorScheme == .dark ? Tw.slate900 : .white))
             .background(
-                isAutoLiveActive ? Tw.rose600 : (colorScheme == .dark ? Color.white : Tw.slate900),
+                isAutoLiveActive ? KhuuTheme.dangerFill(colorScheme) : (colorScheme == .dark ? Color.white : Tw.slate900),
                 in: RoundedRectangle(cornerRadius: radius, style: .continuous)
             )
             .overlay(
@@ -625,8 +622,8 @@ public struct CenterControlSpineView: View {
         Button(action: onToggleMute) {
             Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isMicMuted ? Tw.amber600 : KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 40)
+                .foregroundStyle(isMicMuted ? KhuuTheme.warningText(colorScheme) : KhuuTheme.primaryText(colorScheme))
+                .frame(width: width, height: 44)
                 .background(
                     isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)

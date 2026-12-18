@@ -157,43 +157,95 @@ public enum KhuuTheme {
 
     public static func accentFill(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return scheme == .dark ? Tw.teal600 : Tw.teal700
+            return tealFill(scheme)
         }
-        return scheme == .dark ? Tw.blue600 : Tw.blue700
+        return infoFill(scheme)
     }
 
     public static func accentText(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return scheme == .dark ? Tw.teal300 : Tw.teal800
+            return tealText(scheme)
         }
-        return scheme == .dark ? Tw.blue300 : Tw.blue700
+        return infoText(scheme)
     }
 
     public static func phoneticText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.teal300 : Tw.teal800
+        tealText(scheme)
+    }
+
+    public static func successText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkSuccessText : KhuuColorTokens.lightSuccessText)
+    }
+
+    public static func warningText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkWarningText : KhuuColorTokens.lightWarningText)
+    }
+
+    public static func dangerText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkDangerText : KhuuColorTokens.lightDangerText)
+    }
+
+    public static func infoText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkInfoText : KhuuColorTokens.lightInfoText)
+    }
+
+    public static func violetText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkVioletText : KhuuColorTokens.lightVioletText)
+    }
+
+    public static func tealText(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkTealText : KhuuColorTokens.lightTealText)
+    }
+
+    public static func successFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkSuccessFill : KhuuColorTokens.lightSuccessFill)
+    }
+
+    public static func warningFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkWarningFill : KhuuColorTokens.lightWarningFill)
+    }
+
+    public static func dangerFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkDangerFill : KhuuColorTokens.lightDangerFill)
+    }
+
+    public static func infoFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkInfoFill : KhuuColorTokens.lightInfoFill)
+    }
+
+    public static func violetFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkVioletFill : KhuuColorTokens.lightVioletFill)
+    }
+
+    public static func tealFill(_ scheme: ColorScheme) -> Color {
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkTealFill : KhuuColorTokens.lightTealFill)
+    }
+
+    public static func controlBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Tw.slate700 : Tw.slate300
     }
 
     public static func paneBackground(for lang: LanguageCode, _ scheme: ColorScheme) -> Color {
         if lang == .th {
-            return scheme == .dark ? Color(hex: 0x0D1519) : Color(hex: 0xF6FAF9)
+            return Color(hex: scheme == .dark ? KhuuColorTokens.darkPaneThai : KhuuColorTokens.lightPaneThai)
         }
-        return scheme == .dark ? Color(hex: 0x0B1117) : Tw.slate50
+        return Color(hex: scheme == .dark ? KhuuColorTokens.darkPanePartner : KhuuColorTokens.lightPanePartner)
     }
 
     public static func canvasBackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: 0x0B1117) : Color(hex: 0xF8F9FA)
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkCanvas : KhuuColorTokens.lightCanvas)
     }
 
     public static func surfaceBackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: 0x111923) : .white
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkSurface : KhuuColorTokens.lightSurface)
     }
 
     public static func elevatedSurface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: 0x1B2634) : Tw.slate100
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkElevatedSurface : KhuuColorTokens.lightElevatedSurface)
     }
 
     public static func walkieIncomingBubble(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: 0x15202E) : .white
+        scheme == .dark ? Color(hex: KhuuColorTokens.darkWalkieIncomingBubble) : .white
     }
 
     public static func subtleBorder(_ scheme: ColorScheme) -> Color {

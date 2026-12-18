@@ -23,6 +23,6 @@ final class KhuuAppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        .portrait
+        AppOrientationPolicy.supportedOrientations
     }
 }

@@ -39,7 +39,7 @@ public struct GatheringFooterView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.caption2)
-                        .foregroundStyle(Tw.emerald600)
+                        .foregroundStyle(KhuuTheme.successText(colorScheme))
                         .accessibilityHidden(true)
                     Text(copy.gathering.ephemeralVoicesNotice)
                         .font(.caption2.weight(.medium))
@@ -58,8 +58,8 @@ public struct GatheringFooterView: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 36)
-                                .background(Tw.emerald600, in: Capsule())
+                                .frame(minHeight: 44)
+                                .background(KhuuTheme.successFill(colorScheme), in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -71,7 +71,7 @@ public struct GatheringFooterView: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(colorScheme == .dark ? Tw.violet300 : Tw.violet800)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                                 .background(Tw.violet600.opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
@@ -162,7 +162,7 @@ public struct GatheringFooterView: View {
                     manualButton(
                         lang: .th,
                         title: copy.gathering.manualThaiSpeak,
-                        idleColor: Tw.teal600
+                        idleColor: KhuuTheme.accentFill(for: .th, colorScheme)
                     )
                 }
             }
@@ -202,7 +202,7 @@ public struct GatheringFooterView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 42, height: 44)
+                        .frame(width: 44, height: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -237,7 +237,7 @@ public struct GatheringFooterView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
                 .background(
-                    isRecording ? Tw.rose600 : (isConnecting ? Tw.amber600 : idleColor),
+                    isRecording ? KhuuTheme.dangerFill(colorScheme) : (isConnecting ? KhuuTheme.warningFill(colorScheme) : idleColor),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
             }

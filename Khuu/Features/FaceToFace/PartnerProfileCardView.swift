@@ -101,7 +101,7 @@ public struct PartnerProfileCardView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .background(accentFill, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -134,6 +134,8 @@ public struct PartnerProfileCardView: View {
                         Button(copy.swapGenders, action: onSwapGenders)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(accentText)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                             .buttonStyle(.plain)
                     }
 
@@ -205,7 +207,7 @@ public struct PartnerProfileCardView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -221,7 +223,7 @@ public struct PartnerProfileCardView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(autoPlayAudio ? accentText : KhuuTheme.secondaryText(colorScheme))
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background(
                             autoPlayAudio ? accentFill.opacity(0.14) : KhuuTheme.elevatedSurface(colorScheme),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -241,7 +243,7 @@ public struct PartnerProfileCardView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                         .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -257,7 +259,7 @@ public struct PartnerProfileCardView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(accentText)
                             .padding(.horizontal, 10)
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                             .background(accentFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -277,6 +279,8 @@ public struct PartnerProfileCardView: View {
                         }
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(accentText)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                             .buttonStyle(.plain)
                         let total = speakerMemory.vocabulary.count + speakerMemory.corrections.count
                         if total > 0 {
@@ -302,8 +306,9 @@ public struct PartnerProfileCardView: View {
                             } label: {
                                 Text(confirmResetMemory ? copy.resetMemoryConfirm : copy.resetMemory)
                                     .font(.caption2.weight(.bold))
-                                    .foregroundStyle(Tw.rose600)
-                                    .padding(.vertical, 4)
+                                    .foregroundStyle(KhuuTheme.dangerText(colorScheme))
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -330,7 +335,7 @@ public struct PartnerProfileCardView: View {
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 36)
+                                .frame(minHeight: 44)
                                 .background(accentFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 .opacity(canAdd ? 1.0 : 0.45)
                         }
@@ -354,13 +359,13 @@ public struct PartnerProfileCardView: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9, weight: .bold))
-                                            .frame(minWidth: 20, minHeight: 20)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(copy.removeItemAria(word))
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
+                                .padding(.leading, 8)
                                 .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
                             }
                             ForEach(speakerMemory.corrections) { corr in
@@ -373,13 +378,13 @@ public struct PartnerProfileCardView: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: 9, weight: .bold))
-                                            .frame(minWidth: 20, minHeight: 20)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(copy.removeItemAria(corr.meant))
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
+                                .padding(.leading, 8)
                                 .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
                             }
                         }

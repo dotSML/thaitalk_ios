@@ -191,7 +191,7 @@ public struct PartnerBottomDockView: View {
         if liveState == .connecting || liveState == .reconnecting {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).tint(Tw.amber600)
+                    ProgressView().controlSize(.small).tint(KhuuTheme.warningText(colorScheme))
                     Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
@@ -244,7 +244,7 @@ public struct PartnerBottomDockView: View {
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: barHeight)
-                .background(Tw.emerald600, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(KhuuTheme.successFill(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
         } else {
@@ -302,9 +302,9 @@ public struct PartnerBottomDockView: View {
             }
 
             let micBg: Color = {
-                if isRecordingHere { return Tw.rose600 }
-                if isLiveSpeakingHere { return Tw.emerald600 }
-                if isConnectingHere { return Tw.amber600 }
+                if isRecordingHere { return KhuuTheme.dangerFill(colorScheme) }
+                if isLiveSpeakingHere { return KhuuTheme.successFill(colorScheme) }
+                if isConnectingHere { return KhuuTheme.warningFill(colorScheme) }
                 return accentFill
             }()
 
@@ -364,6 +364,8 @@ public struct PartnerBottomDockView: View {
             .frame(maxWidth: .infinity)
             .frame(height: barHeight)
             .opacity(micDisabled ? 0.45 : 1.0)
+            .scaleEffect(isPressingMic && !micDisabled ? 0.985 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isPressingMic)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -489,7 +491,7 @@ public struct PartnerBottomDockView: View {
                 .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(isComposerFocused ? accentFill : Tw.slate300, lineWidth: isComposerFocused ? 1.5 : 1)
+                        .stroke(isComposerFocused ? accentFill : KhuuTheme.controlBorder(colorScheme), lineWidth: isComposerFocused ? 1.5 : 1)
                 )
                 .accessibilityLabel(copy.typeAria)
 
