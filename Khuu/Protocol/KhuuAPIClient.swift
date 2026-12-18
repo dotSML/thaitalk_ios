@@ -89,7 +89,8 @@ public protocol KhuuAPIProviding: Sendable {
         translatedText: String,
         phonetic: String,
         tone: ToneRegister,
-        inputMode: String
+        inputMode: String,
+        id: String?
     ) async throws -> WalkieMessage
     func correctWalkieMessage(
         roomCode: String,
@@ -460,12 +461,16 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         translatedText: String,
         phonetic: String,
         tone: ToneRegister,
-        inputMode: String
+        inputMode: String,
+        id: String? = nil
     ) async throws -> WalkieMessage {
         guard let encodedCode = KhuuURLBuilder.encodePathSegment(roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()) else {
             throw KhuuAPIError.invalidBaseURL
         }
+        let trimmedId = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let clientId = trimmedId.isEmpty ? WalkieLogic.makeClientMessageId() : trimmedId
         struct Body: Encodable {
+            let id: String
             let senderName: String
             let sourceLang: LanguageCode
             let targetLang: LanguageCode
@@ -480,6 +485,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         let res: Resp = try await post(
             path: "/api/walkie/rooms/\(encodedCode)/messages",
             body: Body(
+                id: clientId,
                 senderName: senderName,
                 sourceLang: sourceLang,
                 targetLang: targetLang,

@@ -27,6 +27,11 @@ public enum KhuuColorTokens {
 
     // MARK: Semantic foreground text (WCAG AA >= 4.5:1 on every matching surface)
 
+    public static let lightPrimaryText: UInt32 = 0x0F172A // slate-900
+    public static let lightSecondaryText: UInt32 = 0x334155 // slate-700
+    public static let darkPrimaryText: UInt32 = 0xF4F7FB
+    public static let darkSecondaryText: UInt32 = 0xCBD5E1 // slate-300
+
     public static let lightSuccessText: UInt32 = 0x047857 // emerald-700
     public static let lightWarningText: UInt32 = 0x92400E // amber-800
     public static let lightDangerText: UInt32 = 0xBE123C // rose-700
@@ -42,6 +47,8 @@ public enum KhuuColorTokens {
     public static let darkTealText: UInt32 = 0x5EEAD4 // teal-300
 
     public static let semanticTextTokens: [(light: UInt32, dark: UInt32)] = [
+        (lightPrimaryText, darkPrimaryText),
+        (lightSecondaryText, darkSecondaryText),
         (lightSuccessText, darkSuccessText),
         (lightWarningText, darkWarningText),
         (lightDangerText, darkDangerText),

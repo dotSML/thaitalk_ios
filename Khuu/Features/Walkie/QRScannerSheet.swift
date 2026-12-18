@@ -6,6 +6,7 @@ import UIKit
 /// Camera QR code scanner for joining a 6-character ASCII Walkie room code or deep-link URL.
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     public let onCodeScanned: (String) -> Void
     public let title: String
     public let hint: String
@@ -64,6 +65,7 @@ public struct QRScannerSheet: View {
                         unavailableMessage: unavailableTitle,
                         expectedServerHost: expectedServerHost,
                         hostMismatchWarning: hostMismatchWarning,
+                        isSceneActive: scenePhase == .active,
                         onDetected: { code in
                             if hapticsEnabled {
                                 UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -227,6 +229,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
     let unavailableMessage: String
     let expectedServerHost: String?
     let hostMismatchWarning: ((String) -> String)?
+    let isSceneActive: Bool
     let onDetected: (String) -> Void
     let onInvalidCode: () -> Void
     let onHostMismatch: (String) -> Void
@@ -237,6 +240,7 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
         vc.unavailableMessage = unavailableMessage
         vc.expectedServerHost = expectedServerHost
         vc.hostMismatchWarning = hostMismatchWarning
+        vc.isSceneActive = isSceneActive
         vc.onDetected = onDetected
         vc.onInvalidCode = onInvalidCode
         vc.onHostMismatch = onHostMismatch
@@ -252,6 +256,11 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
         uiViewController.onInvalidCode = onInvalidCode
         uiViewController.onHostMismatch = onHostMismatch
         uiViewController.onCameraStateChange = onCameraStateChange
+        uiViewController.setSceneActive(isSceneActive)
+    }
+
+    static func dismantleUIViewController(_ uiViewController: QRScannerViewController, coordinator: ()) {
+        uiViewController.stopSessionImmediately()
     }
 }
 
@@ -302,6 +311,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didEmit = false
     private var lastInvalidAt: Date = .distantPast
+    var isSceneActive: Bool = true
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -319,7 +329,27 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         updatePreviewRotation()
-        guard !didEmit else { return }
+        guard !didEmit, isSceneActive else { return }
+        startSessionOnQueue()
+    }
+
+    func setSceneActive(_ active: Bool) {
+        guard active != isSceneActive else { return }
+        isSceneActive = active
+        if active && !didEmit {
+            startSessionOnQueue()
+        } else if !active {
+            holder.stopImmediately()
+            onCameraStateChange?(false, false)
+        }
+    }
+
+    func stopSessionImmediately() {
+        holder.stopImmediately()
+        onCameraStateChange?(false, false)
+    }
+
+    private func startSessionOnQueue() {
         let holder = self.holder
         let ownerBox = WeakScannerControllerBox(self)
         holder.queue.async {
@@ -342,13 +372,13 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        holder.stopImmediately()
-        onCameraStateChange?(false, false)
+        stopSessionImmediately()
     }
 
     private func configureAndStartSession() {
         let holder = self.holder
         let ownerBox = WeakScannerControllerBox(self)
+        let shouldStart = isSceneActive && !didEmit
         holder.queue.async {
             let session = holder.session
             session.beginConfiguration()
@@ -371,7 +401,9 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
             holder.isConfigured = configuredOK
 
             if configuredOK {
-                session.startRunning()
+                if shouldStart && !session.isRunning {
+                    session.startRunning()
+                }
                 let running = session.isRunning
                 Task { @MainActor in
                     ownerBox.controller?.updatePreviewRotation()

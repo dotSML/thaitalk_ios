@@ -144,6 +144,43 @@ def _validate_ui_app_fonts(plist_data: dict[str, Any], plist_label: str, fonts_d
 
 
 
+def _validate_backend_fixture_parity(
+    fixtures_dir: Path,
+    backend_fixtures_dir: Path,
+    loaded: dict[str, Any],
+) -> list[str]:
+    """Ensure root iOS contract fixtures and backend contract fixtures stay identical."""
+    errors: list[str] = []
+    if not backend_fixtures_dir.is_dir():
+        return [f"Backend contract fixtures directory missing: {backend_fixtures_dir}"]
+
+    root_names = {path.name for path in fixtures_dir.glob("*.json")}
+    backend_names = {path.name for path in backend_fixtures_dir.glob("*.json")}
+
+    for name in sorted(root_names - backend_names):
+        errors.append(f"Backend contract fixture missing: {name}")
+    for name in sorted(backend_names - root_names):
+        errors.append(f"Backend contract fixture unexpected (missing from root contracts): {name}")
+
+    for name in sorted(root_names & backend_names):
+        backend_path = backend_fixtures_dir / name
+        try:
+            backend_data = json.loads(backend_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Invalid JSON in backend fixture {name}: {exc}")
+            continue
+        root_data = loaded.get(name)
+        if root_data is None:
+            try:
+                root_data = json.loads((fixtures_dir / name).read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Invalid JSON in root fixture {name}: {exc}")
+                continue
+        if backend_data != root_data:
+            errors.append(f"Backend contract fixture drift: {name} differs from root contracts")
+    return errors
+
+
 def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
@@ -299,20 +336,13 @@ def validate_repo(repo_root: Path) -> list[str]:
                 errors.append(f"TranslationGuardrail.swift missing reason: {reason}")
 
     # Keep root iOS fixtures and companion backend fixtures atomically synchronized.
-    backend_fixtures_dir = repo_root / "backend" / "contracts" / "fixtures" / "v1"
-    if backend_fixtures_dir.is_dir():
-        for name, root_data in loaded.items():
-            backend_path = backend_fixtures_dir / name
-            if not backend_path.is_file():
-                errors.append(f"Backend contract fixture missing: {name}")
-                continue
-            try:
-                backend_data = json.loads(backend_path.read_text(encoding="utf-8"))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"Invalid JSON in backend fixture {name}: {exc}")
-                continue
-            if backend_data != root_data:
-                errors.append(f"Backend contract fixture drift: {name} differs from root contracts")
+    errors.extend(
+        _validate_backend_fixture_parity(
+            fixtures_dir=fixtures_dir,
+            backend_fixtures_dir=repo_root / "backend" / "contracts" / "fixtures" / "v1",
+            loaded=loaded,
+        )
+    )
 
     # 4. Verify live client & server frame types exist in LiveWireFrames.swift
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])

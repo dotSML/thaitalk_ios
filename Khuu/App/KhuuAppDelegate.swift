@@ -7,6 +7,15 @@ import UIKit
 final class KhuuAppDelegate: UIResponder, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Shared bootstrap also handles cold CarPlay launches where the phone window scene never appears.
+        _ = KhuuAppBootstrap.containerIfNeeded()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {

@@ -74,6 +74,8 @@ final class ContractFixtureDecodingTests: XCTestCase {
         XCTAssertEqual(pair.response.alternatives.count, 1)
         XCTAssertEqual(pair.response.detectedSourceLang, .en)
         XCTAssertEqual(pair.response.targetLang, .th)
+        XCTAssertEqual(pair.response.status, "translated")
+        XCTAssertFalse(pair.response.isNoop)
     }
 
     func testDecodeHttpVoiceTurnFixture() throws {

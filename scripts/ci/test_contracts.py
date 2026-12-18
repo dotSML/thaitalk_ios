@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _copy_minimal_repo(tmp: str) -> Path:
     copy_root = Path(tmp) / "repo"
-    for rel in ("contracts", "Khuu", "KhuuWidgets"):
+    for rel in ("contracts", "Khuu", "KhuuWidgets", "backend/contracts"):
         shutil.copytree(REPO_ROOT / rel, copy_root / rel)
     package_root = REPO_ROOT / "Packages" / "KhuuCore"
     target_root = copy_root / "Packages" / "KhuuCore"
@@ -134,6 +134,34 @@ class CheckContractsTests(unittest.TestCase):
             ).unlink()
             errors = validate_repo(copy_root)
             self.assertTrue(any("LaunchBackground.colorset" in err for err in errors))
+
+    def test_detects_backend_fixture_drift_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            backend_fixtures = copy_root / "backend" / "contracts" / "fixtures" / "v1"
+            tts_path = backend_fixtures / "http_tts.json"
+            tts_data = json.loads(tts_path.read_text(encoding="utf-8"))
+            tts_data["response"]["mimeType"] = "audio/mpeg"
+            tts_path.write_text(json.dumps(tts_data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("Backend contract fixture drift" in err and "http_tts.json" in err for err in errors)
+            )
+
+            tts_path.unlink()
+            (backend_fixtures / "extra_fixture.json").write_text("{}", encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any("Backend contract fixture missing" in err and "http_tts.json" in err for err in errors)
+            )
+            self.assertTrue(any("extra_fixture.json" in err for err in errors))
+
+    def test_detects_missing_backend_fixtures_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            shutil.rmtree(copy_root / "backend")
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("Backend contract fixtures directory missing" in err for err in errors))
 
     def test_detects_zero_drift_contract_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

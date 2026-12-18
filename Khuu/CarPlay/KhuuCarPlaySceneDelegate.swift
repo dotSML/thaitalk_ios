@@ -23,6 +23,9 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
+        // Cold CarPlay launch can skip SwiftUI scene evaluation; ensure the composition root
+        // still wires KhuuCarPlayAppBridge and the Live Activity action bus.
+        _ = KhuuAppBootstrap.containerIfNeeded()
         guard let scene = scene as? CPTemplateApplicationScene else { return }
         scene.delegate = self
     }

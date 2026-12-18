@@ -45,23 +45,35 @@ public struct TranslateResponseDTO: Codable, Sendable, Equatable {
     public let alternatives: [String]
     public let detectedSourceLang: LanguageCode?
     public let targetLang: LanguageCode?
+    public let status: String?
 
     public init(
         translation: String,
         phonetic: String = "",
         alternatives: [String] = [],
         detectedSourceLang: LanguageCode? = nil,
-        targetLang: LanguageCode? = nil
+        targetLang: LanguageCode? = nil,
+        status: String? = nil
     ) {
         self.translation = translation
         self.phonetic = phonetic
         self.alternatives = alternatives
         self.detectedSourceLang = detectedSourceLang
         self.targetLang = targetLang
+        self.status = status
     }
 
+    /// True when the server intentionally skipped translation (silence/noise or already in target language).
+    public var isNoop: Bool {
+        isNoopNoise || isNoopSameLanguage
+    }
+
+    public var isNoopNoise: Bool { status == "noop_noise" }
+
+    public var isNoopSameLanguage: Bool { status == "noop_same_language" }
+
     private enum CodingKeys: String, CodingKey {
-        case translation, phonetic, alternatives, detectedSourceLang, targetLang
+        case translation, phonetic, alternatives, detectedSourceLang, targetLang, status
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,6 +85,7 @@ public struct TranslateResponseDTO: Codable, Sendable, Equatable {
         detectedSourceLang = rawSrc.flatMap(LanguageCode.init(rawValue:))
         let rawTgt = try c.decodeIfPresent(String.self, forKey: .targetLang)
         targetLang = rawTgt.flatMap(LanguageCode.init(rawValue:))
+        status = try c.decodeIfPresent(String.self, forKey: .status)
     }
 }
 

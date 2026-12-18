@@ -44,6 +44,7 @@ final class UIPolishTests: XCTestCase {
                 XCTAssertFalse(copy.liveSettings.voiceAppleOfflineLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceGeminiLiveTranslateLabel.isEmpty)
                 XCTAssertEqual(copy.appearanceSystem.isEmpty, false)
+                XCTAssertFalse(copy.offlineEnThOnlyNotice.isEmpty)
                 XCTAssertFalse((copy.healthBanners["guardrail_reject"] ?? "").isEmpty)
             }
         }
@@ -104,6 +105,14 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: true), [.landscapeLeft, .landscapeRight])
         XCTAssertFalse(AppOrientationPolicy.mask(sideBySide: true).contains(.portrait))
         XCTAssertFalse(AppOrientationPolicy.mask(sideBySide: true).contains(.portraitUpsideDown))
+    }
+
+    @MainActor
+    func testOrientationLockAppliesOnlyToPhoneIdiom() {
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: true, idiom: .phone), [.landscapeLeft, .landscapeRight])
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: false, idiom: .phone), .portrait)
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: true, idiom: .pad), .all)
+        XCTAssertEqual(AppOrientationPolicy.mask(sideBySide: false, idiom: .pad), .all)
     }
 
     @MainActor

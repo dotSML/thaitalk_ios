@@ -90,10 +90,20 @@ public struct WalkieShareSheet: View {
                                     .padding(.vertical, 4)
                                     .background(Tw.teal500.opacity(0.12), in: Capsule())
                             } else if nearbyDiscovery?.localNetworkDenied == true {
-                                Text(copy.nearbyPermissionDenied)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
+                                VStack(spacing: 6) {
+                                    Text(copy.nearbyPermissionDenied)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    Button(copy.openSettingsBtn) {
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
+                                    .buttonStyle(.plain)
+                                }
                             }
 
                             Text(copy.scanOnceHint)

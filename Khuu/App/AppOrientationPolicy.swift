@@ -11,7 +11,13 @@ enum AppOrientationPolicy {
     private static var isLandscapeLocked: Bool = UserDefaults.standard.bool(forKey: sideBySideDefaultsKey)
 
     static var supportedOrientations: UIInterfaceOrientationMask {
-        mask(sideBySide: isLandscapeLocked)
+        mask(sideBySide: isLandscapeLocked, idiom: UIDevice.current.userInterfaceIdiom)
+    }
+
+    /// Phone-only orientation lock. iPad keeps `.all` so Split View and Stage Manager can rotate freely.
+    nonisolated static func mask(sideBySide: Bool, idiom: UIUserInterfaceIdiom) -> UIInterfaceOrientationMask {
+        guard idiom == .phone else { return .all }
+        return mask(sideBySide: sideBySide)
     }
 
     nonisolated static func mask(sideBySide: Bool) -> UIInterfaceOrientationMask {
@@ -26,6 +32,8 @@ enum AppOrientationPolicy {
     }
 
     static func rotateToSupportedOrientation() {
+        // iPad multitasking owns rotation; never force a geometry update there.
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
         guard let scene = activeWindowScene else { return }
         let keyWindow = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first
         keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()

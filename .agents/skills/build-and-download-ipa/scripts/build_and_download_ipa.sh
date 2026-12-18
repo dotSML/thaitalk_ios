@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Triggers (or attaches to) a GitHub Actions iOS build on latest origin/main,
-# waits for completion, and downloads + SHA-256 verifies dist/Khuu.ipa.
+# Release flow: bumps MARKETING_VERSION in project.yml, commits all local changes,
+# pushes to origin/main, waits for the push-triggered GitHub Actions iOS build,
+# and downloads + SHA-256 verifies dist/Khuu.ipa.
 set -euo pipefail
 
 export PATH="${HOME}/.local/bin:${PATH}"
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 GH_REPO="${KHUU_GH_REPO:-dotSML/thaitalk_ios}"
+BRANCH="${KHUU_RELEASE_BRANCH:-main}"
 WORKFLOW_FILE="ios-ci.yml"
 OUT_DIR="${REPO_ROOT}/dist"
 
+RELEASE_MODE="true"
+NO_BUMP="false"
+EXPLICIT_VERSION=""
 REUSE_LATEST="false"
 PUBLISH_RELEASE="true"
 DRY_RUN="false"
@@ -18,33 +23,58 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Triggers a fresh '${WORKFLOW_FILE}' build on latest origin/main (unless one is
-already active for that commit), waits for completion, and downloads + verifies
-the resulting Khuu.ipa into:
-  ${OUT_DIR}/Khuu.ipa
+Default release flow:
+  1. Bumps patch MARKETING_VERSION in project.yml (unless --no-bump/--version).
+  2. Stages and commits ALL local changes to '${BRANCH}'.
+  3. Pushes '${BRANCH}' to origin so GitHub Actions ios-ci.yml builds it.
+  4. Waits for the push-triggered workflow run, then downloads + SHA-256 verifies
+     the resulting IPA into:
+       ${OUT_DIR}/Khuu.ipa
 
 Options:
-  --reuse-latest  Reuse the latest succeeded ios-ci.yml run for origin/main
-                  instead of dispatching a new build
-  --no-publish    Run workflow_dispatch with publish_release=false and download
-                  the Khuu-ipa workflow artifact directly
-  --dry-run       Resolve origin/main and inspect runs without dispatching or
-                  downloading anything
-  -h, --help      Show this help message
+  --version X.Y.Z   Use an explicit release version instead of bumping the patch
+  --no-bump         Commit/push local changes without changing MARKETING_VERSION
+  --no-commit       Legacy build-only mode: do not bump, commit, or push; build
+                    the current origin/${BRANCH} instead
+  --no-publish      Build without publishing a GitHub Release/SideStore feed
+                    (implies --no-commit; dispatches workflow_dispatch artifact build)
+  --reuse-latest    Reuse the latest succeeded ios-ci.yml run for the target commit
+                    instead of dispatching a new build
+  --dry-run         Print the release/build plan without committing, pushing,
+                    dispatching, or downloading anything
+  -h, --help        Show this help message
 
 Environment overrides:
-  KHUU_GH_REPO    GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
+  KHUU_GH_REPO        GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
+  KHUU_RELEASE_BRANCH Release branch to commit/push and build (default: main)
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --reuse-latest)
-      REUSE_LATEST="true"
+    --no-commit)
+      RELEASE_MODE="false"
       shift
+      ;;
+    --no-bump)
+      NO_BUMP="true"
+      shift
+      ;;
+    --version)
+      if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "ERROR: --version requires a value like 1.9.62." >&2
+        exit 1
+      fi
+      EXPLICIT_VERSION="$2"
+      shift 2
       ;;
     --no-publish)
       PUBLISH_RELEASE="false"
+      RELEASE_MODE="false"
+      shift
+      ;;
+    --reuse-latest)
+      REUSE_LATEST="true"
       shift
       ;;
     --dry-run)
@@ -63,6 +93,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "${EXPLICIT_VERSION}" && ! "${EXPLICIT_VERSION}" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "ERROR: --version must be 1-3 dot-separated numeric components (e.g. 1.9.62)." >&2
+  exit 1
+fi
+if [[ -n "${EXPLICIT_VERSION}" && "${NO_BUMP}" == "true" ]]; then
+  echo "ERROR: --version and --no-bump cannot be combined." >&2
+  exit 1
+fi
+if [[ "${RELEASE_MODE}" != "true" && ( -n "${EXPLICIT_VERSION}" || "${NO_BUMP}" == "true" ) ]]; then
+  echo "ERROR: --version/--no-bump require the release flow (do not combine with --no-commit/--no-publish)." >&2
+  exit 1
+fi
+
 for cmd in git gh python3; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     echo "ERROR: Required command '${cmd}' not found in PATH." >&2
@@ -75,23 +118,130 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Fetching latest origin/main..."
-git -C "${REPO_ROOT}" fetch origin main --quiet
-MAIN_SHA="$(git -C "${REPO_ROOT}" rev-parse origin/main)"
+read_marketing_version() {
+  python3 - "$1" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+m = re.search(
+    r'^\s*MARKETING_VERSION:\s*"?([0-9]+(?:\.[0-9]+){0,2})"?',
+    text,
+    re.M,
+)
+if not m:
+    raise SystemExit(f"ERROR: Could not parse MARKETING_VERSION from {path}")
+print(m.group(1))
+PY
+}
+
+bump_version() {
+  python3 - "$1" <<'PY'
+import sys
+parts = [int(p) for p in sys.argv[1].split(".")]
+while len(parts) < 3:
+    parts.append(0)
+parts[2] += 1
+print(".".join(str(p) for p in parts[:3]))
+PY
+}
+
+set_marketing_version() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+path, version = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+pattern = r'^(\s*MARKETING_VERSION:\s*)"?[0-9]+(?:\.[0-9]+){0,2}"?'
+updated, count = re.subn(
+    pattern,
+    lambda m: f'{m.group(1)}"{version}"',
+    text,
+    count=1,
+    flags=re.M,
+)
+if count != 1:
+    raise SystemExit(f"ERROR: Could not update MARKETING_VERSION in {path}")
+open(path, "w", encoding="utf-8").write(updated)
+PY
+}
+
+if [[ "${RELEASE_MODE}" == "true" ]]; then
+  CURRENT_BRANCH="$(git -C "${REPO_ROOT}" symbolic-ref --quiet --short HEAD || true)"
+  if [[ "${CURRENT_BRANCH}" != "${BRANCH}" ]]; then
+    echo "ERROR: Release flow must run on branch '${BRANCH}' (currently '${CURRENT_BRANCH:-detached HEAD}')." >&2
+    exit 1
+  fi
+
+  CURRENT_VERSION="$(read_marketing_version "${REPO_ROOT}/project.yml")"
+  if [[ "${NO_BUMP}" == "true" ]]; then
+    NEW_VERSION="${CURRENT_VERSION}"
+  elif [[ -n "${EXPLICIT_VERSION}" ]]; then
+    NEW_VERSION="${EXPLICIT_VERSION}"
+  else
+    NEW_VERSION="$(bump_version "${CURRENT_VERSION}")"
+  fi
+
+  echo "==> Release mode: MARKETING_VERSION ${CURRENT_VERSION} -> ${NEW_VERSION} on ${BRANCH}"
+
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    if [[ "${NO_BUMP}" == "true" ]]; then
+      echo "[DRY-RUN] Would keep MARKETING_VERSION=${CURRENT_VERSION}."
+    else
+      echo "[DRY-RUN] Would update MARKETING_VERSION in project.yml to ${NEW_VERSION}."
+    fi
+    echo "[DRY-RUN] Would stage ALL local changes: git add -A"
+    echo "[DRY-RUN] Would commit with message: chore(release): v${NEW_VERSION}"
+    echo "[DRY-RUN] Would push: git push origin HEAD:${BRANCH}"
+    echo "[DRY-RUN] Would wait for the push-triggered ${WORKFLOW_FILE} run on the new ${BRANCH} commit and download dist/Khuu.ipa."
+    exit 0
+  fi
+
+  echo "==> Fetching origin/${BRANCH}..."
+  git -C "${REPO_ROOT}" fetch origin "${BRANCH}" --quiet
+  if ! git -C "${REPO_ROOT}" merge-base --is-ancestor "origin/${BRANCH}" HEAD; then
+    echo "ERROR: Local ${BRANCH} is behind origin/${BRANCH}. Run 'git pull --ff-only' and retry." >&2
+    exit 1
+  fi
+
+  if [[ "${NO_BUMP}" != "true" ]]; then
+    set_marketing_version "${REPO_ROOT}/project.yml" "${NEW_VERSION}"
+    echo "==> Bumped MARKETING_VERSION to ${NEW_VERSION}."
+  fi
+
+  git -C "${REPO_ROOT}" add -A
+  if git -C "${REPO_ROOT}" diff --cached --quiet; then
+    echo "==> No working-tree changes to commit; using existing HEAD."
+  else
+    git -C "${REPO_ROOT}" commit -m "chore(release): v${NEW_VERSION}"
+  fi
+
+  echo "==> Pushing ${BRANCH} to origin..."
+  git -C "${REPO_ROOT}" push origin "HEAD:${BRANCH}"
+  git -C "${REPO_ROOT}" fetch origin "${BRANCH}" --quiet
+  MAIN_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+else
+  echo "==> Fetching latest origin/${BRANCH}..."
+  git -C "${REPO_ROOT}" fetch origin "${BRANCH}" --quiet
+  MAIN_SHA="$(git -C "${REPO_ROOT}" rev-parse "origin/${BRANCH}")"
+fi
+
 SHORT_SHA="${MAIN_SHA:0:7}"
 
-BASE_VERSION="$(git -C "${REPO_ROOT}" show "origin/main:project.yml" | python3 -c '
+BASE_VERSION="$(git -C "${REPO_ROOT}" show "${MAIN_SHA}:project.yml" | python3 -c '
 import re, sys
 text = sys.stdin.read()
 m = re.search(r"^\s*MARKETING_VERSION:\s*\"?([0-9]+(?:\.[0-9]+){0,2})\"?", text, re.M)
 if not m:
-    raise SystemExit("ERROR: Could not parse MARKETING_VERSION from origin/main:project.yml")
+    raise SystemExit("ERROR: Could not parse MARKETING_VERSION from target project.yml")
 print(m.group(1))
 ')"
 
-echo "==> Target: origin/main @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}"
+if [[ "${RELEASE_MODE}" == "true" ]]; then
+  echo "==> Target: pushed ${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}"
+else
+  echo "==> Target: origin/${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}"
+fi
 
-RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch main --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
+RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
 
 find_run() {
   local mode="$1"
@@ -110,20 +260,59 @@ elif mode == "latest_success":
         if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success":
             print(r["databaseId"], r["number"], r["status"])
             sys.exit(0)
+elif mode == "any_sha":
+    for r in runs:
+        if r.get("headSha") == sha and r.get("event") in ("push", "workflow_dispatch"):
+            print(r["databaseId"], r["number"], r.get("status", ""), r.get("conclusion", "") or "")
+            sys.exit(0)
 elif mode == "max_id":
     print(max((int(r.get("databaseId", 0)) for r in runs), default=0))
 ' "${mode}" "${MAIN_SHA}" <<< "${RUNS_JSON}"
 }
 
-ACTIVE_MATCH="$(find_run active)"
 RUN_ID=""
 RUN_NUMBER=""
 RUN_STATUS=""
+RUN_CONCLUSION=""
 
-if [[ -n "${ACTIVE_MATCH}" ]]; then
-  read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${ACTIVE_MATCH}"
-  echo "==> Reusing active ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS}) for ${SHORT_SHA}."
-elif [[ "${REUSE_LATEST}" == "true" ]]; then
+if [[ "${RELEASE_MODE}" == "true" ]]; then
+  echo "==> Waiting for push-triggered ${WORKFLOW_FILE} run on ${SHORT_SHA}..."
+  PUSH_MATCH=""
+  for _ in $(seq 1 30); do
+    RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
+    PUSH_MATCH="$(find_run any_sha)"
+    if [[ -n "${PUSH_MATCH}" ]]; then
+      break
+    fi
+    sleep 2
+  done
+  if [[ -n "${PUSH_MATCH}" ]]; then
+    read -r RUN_ID RUN_NUMBER RUN_STATUS RUN_CONCLUSION <<< "${PUSH_MATCH}"
+    echo "==> Found ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS}, conclusion=${RUN_CONCLUSION:-n/a}) for ${SHORT_SHA}."
+    if [[ "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" != "success" ]]; then
+      echo "==> Previous run for ${SHORT_SHA} did not succeed (${RUN_CONCLUSION}); will dispatch a fresh run."
+      RUN_ID=""
+      RUN_NUMBER=""
+      RUN_STATUS=""
+      RUN_CONCLUSION=""
+    fi
+  fi
+else
+  ACTIVE_MATCH="$(find_run active)"
+  if [[ -n "${ACTIVE_MATCH}" ]]; then
+    read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${ACTIVE_MATCH}"
+    echo "==> Reusing active ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS}) for ${SHORT_SHA}."
+  elif [[ "${REUSE_LATEST}" == "true" ]]; then
+    SUCCESS_MATCH="$(find_run latest_success)"
+    if [[ -n "${SUCCESS_MATCH}" ]]; then
+      read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${SUCCESS_MATCH}"
+      echo "==> Reusing succeeded ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}) for ${SHORT_SHA}."
+    fi
+  fi
+fi
+
+if [[ -z "${RUN_ID}" && "${REUSE_LATEST}" == "true" ]]; then
+  RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
   SUCCESS_MATCH="$(find_run latest_success)"
   if [[ -n "${SUCCESS_MATCH}" ]]; then
     read -r RUN_ID RUN_NUMBER RUN_STATUS <<< "${SUCCESS_MATCH}"
@@ -135,19 +324,20 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   if [[ -n "${RUN_ID}" ]]; then
     echo "[DRY-RUN] Would use existing run #${RUN_NUMBER} (ID ${RUN_ID}, tag v${BASE_VERSION}-build.${RUN_NUMBER})."
   else
-    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref main -f publish_release=${PUBLISH_RELEASE}"
+    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref ${BRANCH} -f publish_release=${PUBLISH_RELEASE}"
   fi
   exit 0
 fi
 
 if [[ -z "${RUN_ID}" ]]; then
+  RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
   PREV_MAX_ID="$(find_run max_id)"
-  echo "==> Dispatching fresh ${WORKFLOW_FILE} build on main (publish_release=${PUBLISH_RELEASE})..."
-  gh workflow run "${WORKFLOW_FILE}" -R "${GH_REPO}" --ref main -f "publish_release=${PUBLISH_RELEASE}"
+  echo "==> Dispatching fresh ${WORKFLOW_FILE} build on ${BRANCH} (publish_release=${PUBLISH_RELEASE})..."
+  gh workflow run "${WORKFLOW_FILE}" -R "${GH_REPO}" --ref "${BRANCH}" -f "publish_release=${PUBLISH_RELEASE}"
 
   echo "==> Waiting for GitHub Actions to create the new run..."
   for _ in $(seq 1 30); do
-    POLL_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch main --limit 10 --json databaseId,number,status,headSha,event)"
+    POLL_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 10 --json databaseId,number,status,headSha,event)"
     FOUND="$(python3 -c '
 import json, sys
 prev_max, sha = int(sys.argv[1]), sys.argv[2]

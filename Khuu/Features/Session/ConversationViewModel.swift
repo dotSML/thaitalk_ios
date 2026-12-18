@@ -46,6 +46,7 @@ public final class ConversationViewModel {
     public let keychain: KeychainStore
     private let ws: any LiveWebSocketProviding
     private let audioEngine: any LiveAudioEngineProviding
+    private var audioEngineLease: AudioEngineOwnershipLease?
     private let persistence: LocalPersistence
     private let haptics: HapticsController?
     private let nowPlaying: NowPlayingSessionController?
@@ -89,9 +90,7 @@ public final class ConversationViewModel {
     private var lastTurnCommitMonotonicMs: Double? = nil
     private var pendingDeactivateSafetyTask: Task<Void, Never>? = nil
     private var isBackTranslationInFlight = false
-    private var livePlaybackTurnId: Int? = nil
-    private var livePlaybackStartedAtMs: Double? = nil
-    private var livePlaybackDurationMs: Int = 0
+    private var playbackProgressTracker = LivePlaybackProgressTracker()
     public private(set) var activePlaybackTargetLang: LanguageCode? = nil
 
     public init(
@@ -145,6 +144,9 @@ public final class ConversationViewModel {
         liveActivity?.isEnabled = settings.carPlayLiveActivityEnabled
 
         wireCallbacks(wireAudioRouteCallbacks: wireAudioRouteCallbacks)
+        offlineService?.onSpeakingStateChanged = { [weak self] active in
+            self?.audioEngine.setExternalSpeechActive(active)
+        }
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         syncAudioConfig()
         KhuuCarPlayAppBridge.shared.update(snapshot: nil, recentTurns: turns, isSessionActive: false)
@@ -152,6 +154,14 @@ public final class ConversationViewModel {
 
     public var partnerLangCode: LanguageCode {
         settings.partnerLanguage == .et ? .et : .en
+    }
+
+    private var uiPaneLanguage: LanguageCode {
+        panesSwapped ? partnerLangCode : .th
+    }
+
+    private var offlineEnThOnlyMessage: String {
+        PaneCopy.make(pane: uiPaneLanguage, partner: settings.partnerLanguage).offlineEnThOnlyNotice
     }
 
     public func targetLanguage(for speaker: LanguageCode) -> LanguageCode {
@@ -177,7 +187,7 @@ public final class ConversationViewModel {
         persistSettings()
         if wasActive {
             stopLiveSession()
-            Task { await startAutoLive() }
+            Task { [weak self] in await self?.startAutoLive() }
         }
     }
 
@@ -355,7 +365,7 @@ public final class ConversationViewModel {
         persistSettings()
         if wasActive {
             stopLiveSession()
-            Task { await startAutoLive() }
+            Task { [weak self] in await self?.startAutoLive() }
         }
     }
 
@@ -509,7 +519,7 @@ public final class ConversationViewModel {
         if isAutoLiveActive {
             stopLiveSession()
         } else {
-            Task { await startAutoLive() }
+            Task { [weak self] in await self?.startAutoLive() }
         }
     }
 
@@ -560,7 +570,7 @@ public final class ConversationViewModel {
 
     public func replayLastIncomingTurn(slow: Bool = false) {
         guard let last = turns.last else { return }
-        Task { await replayTurn(last, slow: slow) }
+        Task { [weak self] in await self?.replayTurn(last, slow: slow) }
     }
 
     public func startAutoLive() async {
@@ -569,16 +579,26 @@ public final class ConversationViewModel {
         defer { isStartingAutoLive = false }
 
         if settings.liveModel == .appleOffline {
-            let msg = "Apple On-Device Offline works with Tap-to-Speak and typing. Use Manual mode or choose a cloud model for Auto Live."
+            let msg: String
+            if settings.partnerLanguage == .et {
+                msg = offlineEnThOnlyMessage
+            } else {
+                msg = "Apple On-Device Offline works with Tap-to-Speak and typing. Use Manual mode or choose a cloud model for Auto Live."
+            }
             errorMessage = msg
             toastCenter?.show(.init(id: "apple-offline-auto", message: msg, tone: .warning, placement: .top))
             return
         }
 
         if networkMonitor?.isOnline == false {
-            let msg = settings.offlineFallbackEnabled
-                ? "Auto Live requires internet. Use Tap-to-Speak or typing for offline EN↔TH translation."
-                : "You're offline. Reconnect to start Auto Live."
+            let msg: String
+            if settings.offlineFallbackEnabled && settings.partnerLanguage == .et {
+                msg = offlineEnThOnlyMessage
+            } else if settings.offlineFallbackEnabled {
+                msg = "Auto Live requires internet. Use Tap-to-Speak or typing for offline EN↔TH translation."
+            } else {
+                msg = "You're offline. Reconnect to start Auto Live."
+            }
             errorMessage = msg
             toastCenter?.show(.init(id: "auto-live-offline", message: msg, tone: .warning, placement: .top))
             return
@@ -645,7 +665,7 @@ public final class ConversationViewModel {
         case .denied:
             errorMessage = "Microphone access is required to record voice."
         case .undetermined:
-            Task { await startManualTurn(for: speaker) }
+            Task { [weak self] in await self?.startManualTurn(for: speaker) }
         @unknown default:
             errorMessage = "Microphone access is required to record voice."
         }
@@ -667,10 +687,16 @@ public final class ConversationViewModel {
 
     private func startManualTurnWithGrantedPermission(for speaker: LanguageCode) {
         let target = targetLanguage(for: speaker)
-        if settings.liveModel == .appleOffline {
-            guard offlineService != nil,
-                  OfflineTranslationService.supportsPair(source: speaker, target: target) else {
-                errorMessage = "Apple On-Device Offline supports English ↔ Thai only. Choose a cloud model or an English partner language."
+        let useLocalTurn = settings.liveModel == .appleOffline
+            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)
+        if useLocalTurn {
+            if settings.partnerLanguage == .et
+                || !OfflineTranslationService.supportsPair(source: speaker, target: target) {
+                errorMessage = offlineEnThOnlyMessage
+                return
+            }
+            if offlineService == nil {
+                errorMessage = "Offline translation is unavailable on this device."
                 return
             }
         }
@@ -709,8 +735,6 @@ public final class ConversationViewModel {
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
 
-        let useLocalTurn = settings.liveModel == .appleOffline
-            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)
         if useLocalTurn {
             audioEngine.setMuted(false)
             audioEngine.startCapture(clearManualBuffer: true)
@@ -812,7 +836,7 @@ public final class ConversationViewModel {
 
     private func stopLiveSession(flushPlayback: Bool, deactivateAudioSession: Bool) {
         let hasPendingOrActiveLivePlayback = isPlayingLiveAudio
-            || livePlaybackTurnId != nil
+            || playbackProgressTracker.hasPendingTurns
             || audioEngine.hasPendingLivePlayback
             || replayingTurnId != nil
         sessionGeneration &+= 1
@@ -833,9 +857,7 @@ public final class ConversationViewModel {
         playbackProgressTask = nil
         pendingDeactivateSafetyTask?.cancel()
         pendingDeactivateSafetyTask = nil
-        livePlaybackTurnId = nil
-        livePlaybackStartedAtMs = nil
-        livePlaybackDurationMs = 0
+        playbackProgressTracker.reset()
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
         streamWatchdog.reset()
@@ -845,6 +867,7 @@ public final class ConversationViewModel {
         handshakeBuffer.reset(mode: nil)
         ws.disconnect()
         if flushPlayback {
+            offlineService?.stopSpeaking()
             audioEngine.stopAll()
             isPlayingLiveAudio = false
             pendingDeactivateAfterPlayback = false
@@ -1023,6 +1046,10 @@ public final class ConversationViewModel {
             if checkingMeaningTurnId == turn.id { checkingMeaningTurnId = nil }
         }
 
+        if settings.liveModel == .appleOffline && settings.partnerLanguage == .et {
+            errorMessage = offlineEnThOnlyMessage
+            return nil
+        }
         if let offlineService,
            OfflineTranslationService.supportsPair(source: fromLang, target: targetSource) {
             if let verified = try? await offlineService.backTranslate(text, from: fromLang, to: targetSource),
@@ -1033,6 +1060,9 @@ public final class ConversationViewModel {
             }
         }
         if settings.liveModel == .appleOffline {
+            if !OfflineTranslationService.supportsPair(source: fromLang, target: targetSource) {
+                errorMessage = offlineEnThOnlyMessage
+            }
             // Never silently stream text to cloud models when Apple Offline is selected.
             return nil
         }
@@ -1052,6 +1082,7 @@ public final class ConversationViewModel {
                     partnerProfile: settings.partnerProfile
                 )
             )
+            if res.isNoop { return nil }
             let clean = res.translation.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty,
                   passesGuardrail(sourceText: text, translation: clean, targetLang: targetSource) else {
@@ -1087,15 +1118,18 @@ public final class ConversationViewModel {
         errorMessage = nil
         defer { isSendingText = false }
 
-        if settings.liveModel == .appleOffline,
-           offlineService == nil || !OfflineTranslationService.supportsPair(source: speaker, target: target) {
-            errorMessage = "Apple On-Device Offline supports English ↔ Thai only. Choose a cloud model or an English partner language."
-            return
-        }
-        if let offlineService,
-           OfflineTranslationService.supportsPair(source: speaker, target: target),
-           settings.liveModel == .appleOffline
-            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled) {
+        let wantsOfflineTranslation = settings.liveModel == .appleOffline
+            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)
+        if wantsOfflineTranslation {
+            if settings.partnerLanguage == .et
+                || !OfflineTranslationService.supportsPair(source: speaker, target: target) {
+                errorMessage = offlineEnThOnlyMessage
+                return
+            }
+            guard let offlineService else {
+                errorMessage = "Offline translation is unavailable on this device."
+                return
+            }
             do {
                 let translated = try await offlineService.translateText(trimmed, sourceLang: speaker, targetLang: target)
                 guard expectedTextGen == textWorkGeneration else { return }
@@ -1143,11 +1177,15 @@ public final class ConversationViewModel {
             )
 
             guard expectedTextGen == textWorkGeneration else { return }
+            if res.isNoop { return }
             let resolvedSource = res.detectedSourceLang ?? speaker
             let resolvedTarget = res.targetLang ?? target
             var verifiedTranslation = res.translation
             if !passesGuardrail(sourceText: trimmed, translation: verifiedTranslation, targetLang: resolvedTarget) {
-                if settings.offlineFallbackEnabled,
+                let offlineFallbackAllowed = settings.offlineFallbackEnabled
+                    && settings.partnerLanguage != .et
+                    && OfflineTranslationService.supportsPair(source: resolvedSource, target: resolvedTarget)
+                if offlineFallbackAllowed,
                    let offlineService,
                    let fallback = try? await offlineService.translateText(trimmed, sourceLang: resolvedSource, targetLang: resolvedTarget),
                    expectedTextGen == textWorkGeneration,
@@ -1155,7 +1193,10 @@ public final class ConversationViewModel {
                     verifiedTranslation = fallback
                 } else {
                     if expectedTextGen != textWorkGeneration { return }
-                    errorMessage = guardrailErrorMessage
+                    let offlineBlockedByEstonian = settings.offlineFallbackEnabled
+                        && (settings.partnerLanguage == .et
+                            || !OfflineTranslationService.supportsPair(source: resolvedSource, target: resolvedTarget))
+                    errorMessage = offlineBlockedByEstonian ? offlineEnThOnlyMessage : guardrailErrorMessage
                     return
                 }
             }
@@ -1194,9 +1235,10 @@ public final class ConversationViewModel {
         if oldTurn.originalText.trimmingCharacters(in: .whitespacesAndNewlines) == clean { return true }
 
         if settings.liveModel == .appleOffline {
-            guard let offlineService,
+            guard settings.partnerLanguage != .et,
+                  let offlineService,
                   OfflineTranslationService.supportsPair(source: oldTurn.sourceLang, target: oldTurn.targetLang) else {
-                errorMessage = "Apple On-Device Offline supports English ↔ Thai only. Choose a cloud model or an English partner language."
+                errorMessage = offlineEnThOnlyMessage
                 return false
             }
             do {
@@ -1240,6 +1282,7 @@ public final class ConversationViewModel {
                     partnerProfile: settings.partnerProfile
                 )
             )
+            if res.isNoop { return false }
             guard passesGuardrail(sourceText: clean, translation: res.translation, targetLang: oldTurn.targetLang) else {
                 errorMessage = guardrailErrorMessage
                 return false
@@ -1301,6 +1344,7 @@ public final class ConversationViewModel {
         if let offlineService,
            (settings.liveModel == .appleOffline
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
+            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
             offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
@@ -1331,6 +1375,7 @@ public final class ConversationViewModel {
         } catch {
             guard replayingTurnId == turn.id, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
+                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
                 offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
@@ -1370,6 +1415,7 @@ public final class ConversationViewModel {
         if let offlineService,
            (settings.liveModel == .appleOffline
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
+            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
             offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
@@ -1400,6 +1446,7 @@ public final class ConversationViewModel {
         } catch {
             guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
+                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
                 offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
@@ -1423,10 +1470,11 @@ public final class ConversationViewModel {
     }
 
     public func bindAudioEngineCallbacks() {
-        audioEngine.onCaptureFrame = { [weak self] event in
-            self?.handleCaptureFrameFromAudioThread(event)
-        }
-        audioEngine.onPlaybackStateChanged = { [weak self] event in
+        let callbacks = AudioEngineCallbacks(
+            onCaptureFrame: { [weak self] event in
+                self?.handleCaptureFrameFromAudioThread(event)
+            },
+            onPlaybackStateChanged: { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isPlayingLiveAudio = event.isPlaying
@@ -1448,35 +1496,29 @@ public final class ConversationViewModel {
                         )
                     }
                 }
-                if !event.isPlaying {
+                let playbackNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                if event.isPlaying {
+                    let updates = self.playbackProgressTracker.setPlaybackActive(true, nowMs: playbackNowMs)
+                    self.sendPlaybackProgressUpdates(updates)
+                    if self.playbackProgressTracker.hasPendingTurns {
+                        self.startPlaybackProgressLoop()
+                    }
+                } else {
                     self.playbackProgressTask?.cancel()
                     self.playbackProgressTask = nil
-                    if let activeTurn = self.livePlaybackTurnId {
-                        self.ws.send(
-                            .playbackProgress(
-                                turnId: activeTurn,
-                                playedMs: nil,
-                                durationMs: nil,
-                                text: nil,
-                                characterIndex: nil,
-                                audioEnded: true
-                            )
-                        )
-                    }
-                    self.livePlaybackTurnId = nil
-                    self.livePlaybackStartedAtMs = nil
-                    self.livePlaybackDurationMs = 0
+                    let endedUpdates = self.playbackProgressTracker.setPlaybackActive(false, nowMs: playbackNowMs)
+                    self.sendPlaybackProgressUpdates(endedUpdates)
                     self.activePlaybackTargetLang = nil
                     self.maybeDeactivateAfterTrailingPlayback()
                 }
             }
-        }
-        audioEngine.onEngineError = { [weak self] msg in
-            Task { @MainActor [weak self] in
-                self?.errorMessage = msg
-            }
-        }
-        audioEngine.onMutedSpeechDetected = { [weak self] in
+            },
+            onEngineError: { [weak self] msg in
+                Task { @MainActor [weak self] in
+                    self?.errorMessage = msg
+                }
+            },
+            onMutedSpeechDetected: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isAutoLiveActive, self.isMicMuted else { return }
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -1491,19 +1533,28 @@ public final class ConversationViewModel {
                     )
                 )
             }
-        }
-        audioEngine.onAmbientNoisyChanged = { [weak self] isNoisy in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.diagnostics.isAmbientNoisy = isNoisy
-                if !self.devSettings.enabled || self.devSettings.client.whisperSafeMode == "auto" {
-                    self.syncAudioConfig()
-                }
-                if self.isAutoLiveActive {
-                    self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
+            },
+            onAmbientNoisyChanged: { [weak self] isNoisy in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.diagnostics.isAmbientNoisy = isNoisy
+                    if !self.devSettings.enabled || self.devSettings.client.whisperSafeMode == "auto" {
+                        self.syncAudioConfig()
+                    }
+                    if self.isAutoLiveActive {
+                        self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
+                    }
                 }
             }
-        }
+        )
+        audioEngineLease = audioEngine.acquireOwnership(.conversation, callbacks: callbacks)
+    }
+
+    /// Releases the shared engine callback slots so another screen can take ownership safely.
+    public func releaseAudioEngineOwnership() {
+        guard let lease = audioEngineLease else { return }
+        audioEngineLease = nil
+        audioEngine.releaseOwnership(lease)
     }
 
     // MARK: - Internal Wiring & Event Handlers
@@ -1803,6 +1854,7 @@ public final class ConversationViewModel {
             let turnSeq, let segmentId
         ):
             lastTurnCommitMonotonicMs = nil
+            playbackProgressTracker.markStreamCompleted(turnId: turnId)
             audioEngine.notifyTurnCompleted()
             volatileDebounceTask?.cancel()
             volatileDebounceTask = nil
@@ -1818,6 +1870,7 @@ public final class ConversationViewModel {
                 turnId: turnId,
                 drainWhenMissing: liveMode == "manual"
             )
+            playbackProgressTracker.updateText(turnId: turnId, text: completed.output)
             activeTurns = turnBuffer.getActiveTurns()
 
             if !empty {
@@ -2020,13 +2073,29 @@ public final class ConversationViewModel {
         }
         let byteCount = max(0, (clean.utf8.count / 4) * 3 - padding)
         let chunkMs = Int((Double(byteCount / 2) * 1000.0 / 24_000.0).rounded())
-        if livePlaybackTurnId != turnId {
-            livePlaybackTurnId = turnId
-            livePlaybackStartedAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
-            livePlaybackDurationMs = 0
-        }
-        livePlaybackDurationMs += max(0, chunkMs)
+        let outputText = turnBuffer.getTurn(turnId)?.output
+        playbackProgressTracker.recordChunk(
+            turnId: turnId,
+            chunkMs: max(0, chunkMs),
+            nowMs: ProcessInfo.processInfo.systemUptime * 1000.0,
+            text: outputText
+        )
         startPlaybackProgressLoop()
+    }
+
+    private func sendPlaybackProgressUpdates(_ updates: [LivePlaybackProgressTracker.Update]) {
+        for update in updates {
+            ws.send(
+                .playbackProgress(
+                    turnId: update.turnId,
+                    playedMs: update.playedMs,
+                    durationMs: update.durationMs,
+                    text: update.text,
+                    characterIndex: nil,
+                    audioEnded: update.audioEnded
+                )
+            )
+        }
     }
 
     private func startPlaybackProgressLoop() {
@@ -2034,20 +2103,14 @@ public final class ConversationViewModel {
         playbackProgressTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled, let self, let turnId = self.livePlaybackTurnId else { break }
-                let startedAt = self.livePlaybackStartedAtMs ?? ProcessInfo.processInfo.systemUptime * 1000.0
-                let elapsed = Int(max(0, ProcessInfo.processInfo.systemUptime * 1000.0 - startedAt))
-                let duration = max(self.livePlaybackDurationMs, elapsed)
-                self.ws.send(
-                    .playbackProgress(
-                        turnId: turnId,
-                        playedMs: elapsed,
-                        durationMs: duration,
-                        text: nil,
-                        characterIndex: nil,
-                        audioEnded: false
-                    )
+                guard !Task.isCancelled, let self else { break }
+                let updates = self.playbackProgressTracker.tick(
+                    nowMs: ProcessInfo.processInfo.systemUptime * 1000.0
                 )
+                if updates.isEmpty && !self.playbackProgressTracker.hasPendingTurns {
+                    break
+                }
+                self.sendPlaybackProgressUpdates(updates)
             }
             guard !Task.isCancelled else { return }
             self?.playbackProgressTask = nil
@@ -2269,8 +2332,9 @@ public final class ConversationViewModel {
               let offlineService else { return }
 
         let target = targetLanguage(for: speaker)
-        guard OfflineTranslationService.supportsPair(source: speaker, target: target) else {
-            errorMessage = "Offline voice translation supports English ↔ Thai only."
+        guard settings.partnerLanguage != .et,
+              OfflineTranslationService.supportsPair(source: speaker, target: target) else {
+            errorMessage = offlineEnThOnlyMessage
             return
         }
 

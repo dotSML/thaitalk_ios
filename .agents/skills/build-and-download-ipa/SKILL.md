@@ -1,42 +1,49 @@
 ---
 name: build-and-download-ipa
 description: >-
-  Triggers a fresh GitHub Actions iOS build (ios-ci.yml) on latest origin/main,
-  waits for KhuuTests and Release IPA packaging to succeed, publishes the GitHub
-  Release / SideStore feed, and downloads and SHA-256 verifies the resulting
-  Khuu.ipa into dist/Khuu.ipa. Use when the user asks to build a new IPA, cut a
-  fresh iOS build from main, or download the latest main Khuu.ipa for phone
-  sideloading.
+  Cuts a fresh Khuu iOS release: bumps MARKETING_VERSION in project.yml, stages
+  and commits all local changes, pushes origin/main, waits for the GitHub Actions
+  ios-ci.yml run to pass KhuuTests and package the Release IPA, publishes the
+  GitHub Release / SideStore feed, and downloads and SHA-256 verifies the
+  resulting Khuu.ipa into dist/Khuu.ipa. Use when the user asks to build a new
+  IPA, cut a release, bump the version and download the IPA, or sideload the
+  latest main Khuu.ipa.
 ---
 
-# Build & Download Khuu IPA from Latest `main`
+# Release, Build & Download Khuu IPA from `main`
 
-Builds a fresh unsigned Release `Khuu.ipa` from `origin/main` via GitHub Actions
-(`.github/workflows/ios-ci.yml`), waits for tests and release publishing to finish,
-and downloads + SHA-256 verifies the exact resulting IPA into `dist/Khuu.ipa`.
+Runs the release flow: bumps the patch `MARKETING_VERSION` in `project.yml`
+(or uses an explicit `--version`), commits **everything** currently staged and
+unstaged on `main`, pushes to `origin/main`, waits for the push-triggered iOS
+workflow (`.github/workflows/ios-ci.yml`) to pass `KhuuTests` and publish the
+Release/SideStore feed, and downloads + SHA-256 verifies the exact IPA into
+`dist/Khuu.ipa`.
 
 ## Prerequisites
 
 - Authenticated GitHub CLI (`gh auth status`) with `repo` and `workflow` scopes.
 - `git` and `python3` available locally.
+- Current branch is `main` (override with `KHUU_RELEASE_BRANCH` only when
+  intentionally releasing another branch) and `origin/main` is not ahead of
+  local `main`. The helper refuses to run if local `main` is behind; run
+  `git pull --ff-only` first.
+- The user understands the default flow commits all local changes and pushes
+  them to `main`. Use `--dry-run` to preview the version bump/commit/push plan,
+  or `--no-commit` to build the existing `origin/main` without committing.
 
 ## Workflow
 
-1. **Check local git state vs. `origin/main`.**
-   Run:
+1. **Check prerequisites and working tree briefly.**
    ```bash
-   git fetch origin main --quiet
+   gh auth status
    git status -s
-   git rev-list --left-right --count HEAD...origin/main
+   git rev-parse --abbrev-ref HEAD
    ```
-   - If the user has uncommitted edits or unpushed commits touching iOS sources
-     (`Khuu/`, `KhuuWidgets/`, `KhuuTests/`, `project.yml`) and did not explicitly
-     ask to ignore local changes, warn them and ask whether to commit & push
-     first or build strictly from `origin/main`.
-   - If the user explicitly asked for a build from latest `main` (or the tree
-     has no relevant unpushed iOS changes), proceed immediately.
+   Ensure you are on `main`. The helper commits every local change (tracked,
+   unstaged, and untracked but non-ignored) under a release commit, so surface
+   anything unexpected before running.
 
-2. **Trigger, watch, and download the IPA with the helper script.**
+2. **Run the release + build + download helper script.**
    Run [build_and_download_ipa.sh](./scripts/build_and_download_ipa.sh) as a
    single background-capable command with `NotificationTimeoutSeconds: 1500`
    (macOS Xcode 26 CI runs typically take 8–15 minutes):
@@ -47,30 +54,34 @@ and downloads + SHA-256 verifies the exact resulting IPA into `dist/Khuu.ipa`.
    task completion notification.
 
    Useful flags:
-   - `--reuse-latest` — skip triggering a new build if a successful `ios-ci.yml`
-     run already exists for `origin/main`, and just download its verified IPA.
-   - `--no-publish` — build with `publish_release=false` and download the
-     `Khuu-ipa` workflow artifact directly without creating a GitHub Release or
-     updating SideStore `source.json`.
-   - `--dry-run` — inspect `origin/main` and existing workflow runs without
-     dispatching or downloading anything.
+   - `--version 1.9.62` — use an explicit release version instead of bumping the
+     patch component.
+   - `--no-bump` — commit/push local changes without changing `MARKETING_VERSION`.
+   - `--no-commit` — legacy build-only mode: skip bump/commit/push and build the
+     current `origin/main`.
+   - `--no-publish` — build without publishing a GitHub Release/SideStore feed;
+     implies `--no-commit` and downloads the `Khuu-ipa` workflow artifact.
+   - `--reuse-latest` — reuse a successful `ios-ci.yml` run for the target commit
+     when available.
+   - `--dry-run` — print the release/build plan without bumping, committing,
+     pushing, dispatching, or downloading anything.
 
-   What the script does automatically:
-   - Fetches `origin/main` and resolves its full 40-char commit SHA and
-     `MARKETING_VERSION` directly from `origin/main:project.yml`.
-   - Reuses an already-running (`queued`/`in_progress`) `ios-ci.yml` run for
-     `origin/main` so it never cancels an active macOS build.
-   - Otherwise dispatches `gh workflow run ios-ci.yml --ref main -f publish_release=true`,
-     locates the newly created run ID safely (`databaseId` strictly greater than
-     pre-dispatch max), and watches it with `gh run watch --interval 15 --exit-status`.
+   What the script does automatically (default release mode):
+   - Parses `MARKETING_VERSION` from `project.yml` and bumps the patch component
+     (e.g. `1.9.61` → `1.9.62`), or applies `--version`/`--no-bump`.
+   - Stages all local changes with `git add -A`, commits with
+     `chore(release): v<new-version>`, and pushes `HEAD:main` to `origin`.
+   - Waits for the push-triggered `ios-ci.yml` run on the new commit; if the
+     workflow path filter did not create one, falls back to dispatching
+     `workflow_dispatch` on `main`.
    - Downloads the exact release tag `v<MARKETING_VERSION>-build.<RUN_NUMBER>`
      via `scripts/linux/install_local_ipa.sh` and verifies its SHA-256 against
      `source.json`, saving it to `dist/Khuu.ipa`.
 
 3. **Verify and report.**
    Confirm `dist/Khuu.ipa` exists and report:
-   - Built commit SHA (`origin/main`) and GitHub Actions run ID
-   - Release tag (e.g. `v1.9.4-build.19`)
+   - Bumped version and release commit SHA (and that the working tree is clean)
+   - GitHub Actions run ID and release tag (e.g. `v1.9.62-build.20`)
    - Local file path (`dist/Khuu.ipa`) with clickable `file://` link, file size,
      and verified SHA-256
    - SideStore feed URL (`https://dotSML.github.io/thaitalk_ios/source.json`)
@@ -78,11 +89,15 @@ and downloads + SHA-256 verifies the exact resulting IPA into `dist/Khuu.ipa`.
 
 ## Troubleshooting
 
-- **Workflow run fails (`KhuuTests` or archive error):** inspect the failed step
-  logs with:
+- **Push rejected / local `main` behind `origin/main`:** run
+  `git pull --ff-only` and rerun the helper; it will bump from the updated
+  version and create a new release commit.
+- **Workflow run fails (`KhuuTests` or archive error):** the release commit has
+  already been pushed. Inspect logs with:
   ```bash
   gh run view <RUN_ID> --log-failed
   ```
-  Report the failing test/compiler error rather than retrying blindly.
+  Report the failing test/compiler error rather than retrying blindly. After
+  fixing, rerun the helper to bump again and push the fix.
 - **No `gh` auth / missing `workflow` scope:** run `gh auth status` and ask the
   user to refresh auth with `gh auth refresh -s workflow`.

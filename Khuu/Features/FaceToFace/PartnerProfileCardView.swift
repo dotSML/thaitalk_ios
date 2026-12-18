@@ -4,6 +4,7 @@ import SwiftUI
 /// In-pane localized speaker configuration overlay matching the PWA's PartnerProfileCard (rotates with its pane).
 public struct PartnerProfileCardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     public let lang: LanguageCode
     public let copy: PaneCopy
@@ -411,6 +412,11 @@ public struct PartnerProfileCardView: View {
         .onDisappear {
             resetConfirmTask?.cancel()
             resetConfirmTask = nil
+            flushPendingNamePersist()
+            commitGlossaryDraft(forcePersist: false)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase == .background else { return }
             flushPendingNamePersist()
             commitGlossaryDraft(forcePersist: false)
         }

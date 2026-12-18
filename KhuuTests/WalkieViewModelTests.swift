@@ -10,6 +10,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         var updatedRoomPartnerLanguage: PartnerLanguage?
         var sendDelayMs: Int = 0
         var ttsGenders: [SpeakerGender] = []
+        var postedMessageIds: [String] = []
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -17,6 +18,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     var createdPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.createdPartnerLanguage } }
     var updatedRoomPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.updatedRoomPartnerLanguage } }
     var ttsGenders: [SpeakerGender] { lock.withLockUnchecked { $0.ttsGenders } }
+    var postedMessageIds: [String] { lock.withLockUnchecked { $0.postedMessageIds } }
 
     func setSendDelay(ms: Int) { lock.withLockUnchecked { $0.sendDelayMs = ms } }
 
@@ -154,10 +156,12 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         translatedText: String,
         phonetic: String,
         tone: ToneRegister,
-        inputMode: String
+        inputMode: String,
+        id: String?
     ) async throws -> WalkieMessage {
-        WalkieMessage(
-            id: "msg-\(UUID().uuidString)",
+        lock.withLockUnchecked { $0.postedMessageIds.append(id ?? "") }
+        return WalkieMessage(
+            id: id ?? "msg-\(UUID().uuidString)",
             senderUid: "u1",
             senderSlot: .creator,
             senderName: senderName,
@@ -344,6 +348,21 @@ final class WalkieViewModelTests: XCTestCase {
         let ok = await sendTask.value
         XCTAssertFalse(ok)
         XCTAssertTrue(vm.messages.isEmpty)
+    }
+
+    func testSendTextMessageSendsClientGeneratedIdempotentMessageId() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        let sent = await vm.sendTextMessage("Hello", speakerMemory: SpeakerMemory())
+        XCTAssertTrue(sent)
+        XCTAssertEqual(env.api.postedMessageIds.count, 1)
+        let postedId = env.api.postedMessageIds[0]
+        XCTAssertTrue(postedId.hasPrefix("msg_c_"))
+        XCTAssertNotNil(postedId.range(of: "^[a-zA-Z0-9_-]{1,128}$", options: .regularExpression))
+        XCTAssertEqual(vm.messages.last?.id, postedId)
     }
 
     func testMessagesSortByClientCreatedAtMsAndDeduplicate() async {

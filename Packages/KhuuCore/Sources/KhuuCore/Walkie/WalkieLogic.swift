@@ -212,6 +212,21 @@ public enum WalkieLogic {
         return myUid == creatorUid ? "creator" : "partner"
     }
 
+    /// Client-generated message id matching the backend `/^[a-zA-Z0-9_-]{1,128}$/` contract,
+    /// so a retried POST and the `messageCreated` broadcast reconcile to the same message.
+    public static func makeClientMessageId(
+        nowMs: Double = Date().timeIntervalSince1970 * 1000,
+        nonce: String = UUID().uuidString
+    ) -> String {
+        let safeMs = nowMs.isFinite && nowMs > 0 ? Int64(nowMs) : 0
+        let compactNonce = nonce
+            .lowercased()
+            .filter { $0.isLetter || $0.isNumber }
+            .prefix(16)
+        let suffix = compactNonce.isEmpty ? "0000000000000000" : String(compactNonce)
+        return "msg_c_\(safeMs)_\(suffix)"
+    }
+
     public static func mergeWalkieMessages<T: WalkieMessageIdentifiable>(
         remoteMessages: [T],
         optimisticMessages: [T]

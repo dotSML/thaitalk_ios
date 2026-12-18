@@ -43,9 +43,56 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     private weak var activeUtterance: AVSpeechUtterance?
     private var speakCompletion: (@Sendable () -> Void)?
 
+    /// Invoked on the MainActor when synthesized speech starts or stops so the live audio engine
+    /// can arm its echo shield and keep offline TTS out of an active microphone.
+    public var onSpeakingStateChanged: ((Bool) -> Void)?
+
+    /// Single-shot continuation holder guaranteeing a `CheckedContinuation` resumes at most once,
+    /// even when timeout, cancellation, displacement, and `.translationTask` completion race.
+    private final class PendingWaiter<Value, Failure: Error>: @unchecked Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<Value, Failure>?
+            var timeoutTask: Task<Void, Never>?
+        }
+
+        let id: UInt64
+        let text: String?
+        private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+        init(id: UInt64, text: String? = nil, continuation: CheckedContinuation<Value, Failure>) {
+            self.id = id
+            self.text = text
+            self.lock.withLockUnchecked { $0.continuation = continuation }
+        }
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            let previous = lock.withLockUnchecked { state -> Task<Void, Never>? in
+                let old = state.timeoutTask
+                state.timeoutTask = task
+                return old
+            }
+            previous?.cancel()
+        }
+
+        func settle(_ result: Result<Value, Failure>) {
+            let (continuation, timeoutTask) = lock.withLockUnchecked {
+                state -> (CheckedContinuation<Value, Failure>?, Task<Void, Never>?) in
+                let continuation = state.continuation
+                state.continuation = nil
+                let timeoutTask = state.timeoutTask
+                state.timeoutTask = nil
+                return (continuation, timeoutTask)
+            }
+            timeoutTask?.cancel()
+            continuation?.resume(with: result)
+        }
+    }
+
     private var nextSlotId: UInt64 = 0
-    private var pendingTranslation: (id: UInt64, text: String, continuation: CheckedContinuation<String, Error>, timeoutTask: Task<Void, Never>)?
-    private var pendingDownload: (id: UInt64, continuation: CheckedContinuation<Bool, Never>, timeoutTask: Task<Void, Never>)?
+    private var pendingTranslation: PendingWaiter<String, Error>?
+    private var inFlightTranslation: PendingWaiter<String, Error>?
+    private var pendingDownload: PendingWaiter<Bool, Never>?
+    private var inFlightDownload: PendingWaiter<Bool, Never>?
 
     public override init() {
         super.init()
@@ -180,17 +227,13 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                     continuation.resume(returning: false)
                     return
                 }
-                // Cleanly resume any superseded download waiter before storing the new one.
-                if let displaced = pendingDownload {
-                    pendingDownload = nil
-                    displaced.timeoutTask.cancel()
-                    displaced.continuation.resume(returning: false)
-                }
-                let timeout = Task { @MainActor [weak self] in
+                displacePendingDownload()
+                let waiter = PendingWaiter<Bool, Never>(id: slotId, continuation: continuation)
+                waiter.setTimeoutTask(Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(120))
                     self?.completePendingDownload(slotId: slotId, installed: false)
-                }
-                pendingDownload = (slotId, continuation, timeout)
+                })
+                pendingDownload = waiter
                 triggerTranslationTask(source: .en, target: .th)
             }
         } onCancel: {
@@ -200,18 +243,65 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
 
+    private func displacePendingDownload() {
+        if let pending = pendingDownload {
+            pendingDownload = nil
+            pending.settle(.success(false))
+        }
+        if let inFlight = inFlightDownload {
+            inFlightDownload = nil
+            inFlight.settle(.success(false))
+        }
+    }
+
     private func completePendingDownload(slotId: UInt64, installed: Bool) {
-        guard let current = pendingDownload, current.id == slotId else { return }
-        pendingDownload = nil
-        current.timeoutTask.cancel()
-        current.continuation.resume(returning: installed)
+        if let current = pendingDownload, current.id == slotId {
+            pendingDownload = nil
+            current.settle(.success(installed))
+            return
+        }
+        if let current = inFlightDownload, current.id == slotId {
+            inFlightDownload = nil
+            current.settle(.success(installed))
+        }
     }
 
     private func completePendingTranslation(slotId: UInt64, result: Result<String, Error>) {
-        guard let current = pendingTranslation, current.id == slotId else { return }
-        pendingTranslation = nil
-        current.timeoutTask.cancel()
-        current.continuation.resume(with: result)
+        if let current = pendingTranslation, current.id == slotId {
+            pendingTranslation = nil
+            current.settle(result)
+            return
+        }
+        if let current = inFlightTranslation, current.id == slotId {
+            inFlightTranslation = nil
+            current.settle(result)
+        }
+    }
+
+    private func displacePendingTranslation() {
+        if let pending = pendingTranslation {
+            pendingTranslation = nil
+            pending.settle(.failure(CancellationError()))
+        }
+        if let inFlight = inFlightTranslation {
+            inFlightTranslation = nil
+            inFlight.settle(.failure(CancellationError()))
+        }
+    }
+
+    /// Resumes every pending/in-flight offline waiter with cancellation and stops synthesizer
+    /// playback so no `CheckedContinuation` can leak when the owner is torn down.
+    public func cancelPendingWork() {
+        displacePendingTranslation()
+        displacePendingDownload()
+        stopSpeaking()
+    }
+
+    internal var hasPendingOfflineWorkForTesting: Bool {
+        pendingTranslation != nil
+            || inFlightTranslation != nil
+            || pendingDownload != nil
+            || inFlightDownload != nil
     }
 
     public func translateText(
@@ -272,12 +362,9 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                if let displaced = pendingTranslation {
-                    pendingTranslation = nil
-                    displaced.timeoutTask.cancel()
-                    displaced.continuation.resume(throwing: CancellationError())
-                }
-                let timeout = Task { @MainActor [weak self] in
+                displacePendingTranslation()
+                let waiter = PendingWaiter<String, Error>(id: slotId, text: clean, continuation: continuation)
+                waiter.setTimeoutTask(Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(25))
                     self?.completePendingTranslation(
                         slotId: slotId,
@@ -289,8 +376,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                             )
                         )
                     )
-                }
-                pendingTranslation = (slotId, clean, continuation, timeout)
+                })
+                pendingTranslation = waiter
                 triggerTranslationTask(source: sourceLang, target: targetLang)
             }
         } onCancel: {
@@ -304,38 +391,50 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     internal nonisolated func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
         let session = box.session
 
-        let downloadSlot: (UInt64, CheckedContinuation<Bool, Never>, Task<Void, Never>)? = await MainActor.run {
+        let downloadSlot: PendingWaiter<Bool, Never>? = await MainActor.run {
             guard let item = self.pendingDownload else { return nil }
             self.pendingDownload = nil
-            item.timeoutTask.cancel()
-            return (item.id, item.continuation, item.timeoutTask)
+            self.inFlightDownload = item
+            return item
         }
-        if let (_, downloadCont, _) = downloadSlot {
+        if let item = downloadSlot {
             do {
                 try await session.prepareTranslation()
                 await refreshPackStatus()
                 let installed = await MainActor.run { self.packStatus == .installed }
-                downloadCont.resume(returning: installed)
+                await MainActor.run {
+                    if self.inFlightDownload === item { self.inFlightDownload = nil }
+                    item.settle(.success(installed))
+                }
             } catch {
                 await refreshPackStatus()
-                downloadCont.resume(returning: false)
+                await MainActor.run {
+                    if self.inFlightDownload === item { self.inFlightDownload = nil }
+                    item.settle(.success(false))
+                }
             }
             return
         }
 
-        let translationSlot: (String, CheckedContinuation<String, Error>)? = await MainActor.run {
+        let translationSlot: (String, PendingWaiter<String, Error>)? = await MainActor.run {
             guard let item = self.pendingTranslation else { return nil }
             self.pendingTranslation = nil
-            item.timeoutTask.cancel()
-            return (item.text, item.continuation)
+            self.inFlightTranslation = item
+            return (item.text ?? "", item)
         }
-        if let (text, cont) = translationSlot {
+        if let (text, item) = translationSlot {
             do {
                 let response = try await session.translate(text)
                 await refreshPackStatus()
-                cont.resume(returning: response.targetText)
+                await MainActor.run {
+                    if self.inFlightTranslation === item { self.inFlightTranslation = nil }
+                    item.settle(.success(response.targetText))
+                }
             } catch {
-                cont.resume(throwing: error)
+                await MainActor.run {
+                    if self.inFlightTranslation === item { self.inFlightTranslation = nil }
+                    item.settle(.failure(error))
+                }
             }
         }
     }
@@ -724,16 +823,21 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         activeUtterance = utterance
         speakCompletion = onComplete
         isSpeaking = true
+        onSpeakingStateChanged?(true)
         synthesizer.speak(utterance)
     }
 
     public func stopSpeaking() {
         let displaced = speakCompletion
+        let wasSpeaking = isSpeaking || synthesizer.isSpeaking
         speakCompletion = nil
         activeUtterance = nil
         isSpeaking = false
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
+        }
+        if wasSpeaking {
+            onSpeakingStateChanged?(false)
         }
         displaced?()
     }
@@ -759,6 +863,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == finishedId else { return }
             self.activeUtterance = nil
             self.isSpeaking = false
+            self.onSpeakingStateChanged?(false)
             let cb = self.speakCompletion
             self.speakCompletion = nil
             cb?()
@@ -771,6 +876,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             guard let self, let active = self.activeUtterance, ObjectIdentifier(active) == canceledId else { return }
             self.activeUtterance = nil
             self.isSpeaking = false
+            self.onSpeakingStateChanged?(false)
             let cb = self.speakCompletion
             self.speakCompletion = nil
             cb?()

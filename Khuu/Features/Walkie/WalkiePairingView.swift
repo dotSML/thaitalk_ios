@@ -1,5 +1,6 @@
 import KhuuCore
 import SwiftUI
+import UIKit
 
 /// Walkie-Talkie room creation, code entry, and QR pairing screen, localized via WalkieCopy.
 public struct WalkiePairingView: View {
@@ -100,7 +101,14 @@ public struct WalkiePairingView: View {
                         KhuuAlertBanner(
                             tone: .info,
                             icon: "network.slash",
-                            message: copy.nearbyPermissionDenied
+                            message: copy.nearbyPermissionDenied,
+                            actions: [
+                                .init(copy.openSettingsBtn) {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                },
+                            ]
                         )
                     }
 

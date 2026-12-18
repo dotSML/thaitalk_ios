@@ -2,19 +2,36 @@ import KhuuCore
 import SwiftUI
 import Translation
 
+/// Shared process-wide composition-root bootstrapper. Both the SwiftUI app and a cold
+/// CarPlay launch (`KhuuCarPlaySceneDelegate`) must initialize the container through here so
+/// `KhuuCarPlayAppBridge` and `KhuuLiveActivityActionBus` are wired even when the phone window
+/// scene never appears.
+@MainActor
+enum KhuuAppBootstrap {
+    static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private static var sharedContainer: AppContainer?
+
+    static func containerIfNeeded(allowingXCTest: Bool = false) -> AppContainer? {
+        guard allowingXCTest || !isRunningUnderXCTest else { return nil }
+        if let sharedContainer { return sharedContainer }
+        let created = AppContainer()
+        sharedContainer = created
+        return created
+    }
+}
+
 @main
 public struct KhuuApp: App {
     @UIApplicationDelegateAdaptor(KhuuAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @State private var container: AppContainer?
 
-    private static var isRunningUnderXCTest: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-    }
-
     public init() {
         // Isolate Simulator unit tests so KhuuTests never boots NWPathMonitor, AVAudioSession, or live HTTP calls.
-        _container = State(initialValue: Self.isRunningUnderXCTest ? nil : AppContainer())
+        _container = State(initialValue: KhuuAppBootstrap.containerIfNeeded())
     }
 
     public var body: some Scene {

@@ -183,6 +183,7 @@ public struct PaneCopy: Sendable {
     public let copyTurnAria: String
     public let appearanceLabel: String
     public let appearanceSystem: String
+    public let offlineEnThOnlyNotice: String
 
     private static let thEnCopy = makeThai(partnerLang: .en)
     private static let thEtCopy = makeThai(partnerLang: .et)
@@ -427,7 +428,8 @@ public struct PaneCopy: Sendable {
             copyTurnLabel: "คัดลอก",
             copyTurnAria: "คัดลอกข้อความเทิร์นนี้",
             appearanceLabel: "ธีม",
-            appearanceSystem: "ตามระบบ"
+            appearanceSystem: "ตามระบบ",
+            offlineEnThOnlyNotice: "การแปลออฟไลน์บนอุปกรณ์ของ Apple รองรับเฉพาะอังกฤษ ↔ ไทยเท่านั้น — โปรดเลือกโมเดลคลาวด์หรือคู่สนทนาภาษาอังกฤษเมื่อใช้ภาษาเอสโตเนีย"
         )
     }
 
@@ -654,7 +656,8 @@ public struct PaneCopy: Sendable {
             copyTurnLabel: "Kopeeri",
             copyTurnAria: "Kopeeri selle lause tekst",
             appearanceLabel: "Teema",
-            appearanceSystem: "Süsteem"
+            appearanceSystem: "Süsteem",
+            offlineEnThOnlyNotice: "Apple'i seadmesisene võrguühenduseta tõlge toetab ainult inglise ↔ tai keelt — vali pilvemudel või ingliskeelne vestluspartner, kui kasutad eesti keelt."
         )
     }
 
@@ -881,7 +884,8 @@ public struct PaneCopy: Sendable {
             copyTurnLabel: "Copy",
             copyTurnAria: "Copy this turn's text",
             appearanceLabel: "Appearance",
-            appearanceSystem: "System"
+            appearanceSystem: "System",
+            offlineEnThOnlyNotice: "Apple on-device offline translation supports English ↔ Thai only — choose a cloud model or an English partner language when using Estonian."
         )
     }
 }

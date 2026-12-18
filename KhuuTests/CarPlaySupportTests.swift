@@ -8,6 +8,17 @@ import XCTest
 @testable import Khuu
 
 final class CarPlaySupportTests: XCTestCase {
+    @MainActor
+    func testColdCarPlayBootstrapSharesContainerAndIsGatedUnderXCTest() {
+        XCTAssertTrue(KhuuAppBootstrap.isRunningUnderXCTest)
+        XCTAssertNil(KhuuAppBootstrap.containerIfNeeded())
+
+        let first = KhuuAppBootstrap.containerIfNeeded(allowingXCTest: true)
+        let second = KhuuAppBootstrap.containerIfNeeded(allowingXCTest: true)
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first === second)
+    }
+
     func testCarAudioRouteDetectionAcrossPortConfigurations() {
         let speakerOnly = CarAudioRouteDetection.detect(
             inputs: [(.builtInMic, "iPhone Microphone")],

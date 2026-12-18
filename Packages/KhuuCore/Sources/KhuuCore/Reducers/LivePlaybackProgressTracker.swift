@@ -1,0 +1,239 @@
+import Foundation
+
+/// Pure FIFO per-turn tracker for `/ws/live-translate` `playback_progress` frames.
+///
+/// The shared `LiveAudioEngine` reports aggregate playback (`isPlaying`) across lanes while the
+/// client receives per-turn 24 kHz PCM chunks. Back-to-back or overlapping full-duplex /
+/// DualRoute turns must each receive their own `playedMs`, `durationMs`, `text`, and terminal
+/// `audioEnded: true` so the backend can pace and finish per-turn `agent_text` echo suppression.
+public struct LivePlaybackProgressTracker: Sendable, Equatable {
+    public struct Update: Sendable, Equatable {
+        public let turnId: Int
+        public let playedMs: Int
+        public let durationMs: Int
+        public let text: String?
+        public let audioEnded: Bool
+
+        public init(
+            turnId: Int,
+            playedMs: Int,
+            durationMs: Int,
+            audioEnded: Bool,
+            text: String? = nil
+        ) {
+            self.turnId = turnId
+            self.playedMs = playedMs
+            self.durationMs = durationMs
+            self.audioEnded = audioEnded
+            self.text = text
+        }
+    }
+
+    private struct Entry: Sendable, Equatable {
+        let turnId: Int
+        var durationMs: Int
+        var playedMs: Int
+        var streamCompleted: Bool
+        var finished: Bool
+        var text: String
+    }
+
+    private var entries: [Entry] = []
+    private var isPlaying: Bool = false
+    private var lastTickAtMs: Double?
+
+    public init() {}
+
+    public var hasPendingTurns: Bool {
+        entries.contains { !$0.finished }
+    }
+
+    public var activeTurnId: Int? {
+        entries.first { !$0.finished }?.turnId
+    }
+
+    public var pendingTurnIds: [Int] {
+        entries.filter { !$0.finished }.map(\.turnId)
+    }
+
+    /// Records a 24 kHz PCM chunk for `turnId`. Chunks for the same queued turn accumulate
+    /// duration instead of overwriting the currently tracked turn.
+    public mutating func recordChunk(
+        turnId: Int,
+        chunkMs: Int,
+        nowMs: Double,
+        text: String? = nil
+    ) {
+        guard turnId > 0 else { return }
+        guard !entries.contains(where: { $0.turnId == turnId && $0.finished }) else { return }
+        let hadPendingBeforeAppend = hasPendingTurns
+        let ms = max(0, chunkMs)
+        let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) {
+            entries[idx].durationMs += ms
+            if !cleanText.isEmpty {
+                entries[idx].text = cleanText
+            }
+        } else {
+            entries.append(
+                Entry(
+                    turnId: turnId,
+                    durationMs: ms,
+                    playedMs: 0,
+                    streamCompleted: false,
+                    finished: false,
+                    text: cleanText
+                )
+            )
+        }
+        // If the tracker is already playing but had no pending entries (its 250 ms loop broke
+        // while idle), anchor the clock to when this new turn actually arrived. Otherwise the
+        // first tick would charge the entire idle gap as audio played.
+        if isPlaying && !hadPendingBeforeAppend {
+            lastTickAtMs = nowMs
+        }
+    }
+
+    /// Updates the accumulated output transcript for a pending turn so `playback_progress`
+    /// frames carry the text needed for backend `agent_text` echo suppression.
+    public mutating func updateText(turnId: Int, text: String) {
+        guard turnId > 0 else { return }
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanText.isEmpty,
+              let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else {
+            return
+        }
+        entries[idx].text = cleanText
+    }
+
+    /// Marks that no more audio chunks will arrive for `turnId` (server `turnComplete`).
+    public mutating func markStreamCompleted(turnId: Int) {
+        guard turnId > 0 else { return }
+        guard let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else { return }
+        entries[idx].streamCompleted = true
+    }
+
+    /// Transitions aggregate playback state. When playback stops, every pending turn is
+    /// completed FIFO with `audioEnded: true` so no turn is left un-terminated.
+    public mutating func setPlaybackActive(_ active: Bool, nowMs: Double) -> [Update] {
+        if active {
+            if !isPlaying {
+                // Anchor at the audible-playback start instead of the chunk-arrival timestamp.
+                isPlaying = true
+                lastTickAtMs = nowMs
+                return []
+            }
+            return tick(nowMs: nowMs)
+        }
+        isPlaying = false
+        lastTickAtMs = nil
+        let pending = entries.filter { !$0.finished }
+        entries.removeAll(keepingCapacity: false)
+        return pending.map { entry in
+            Update(
+                turnId: entry.turnId,
+                playedMs: entry.durationMs,
+                durationMs: entry.durationMs,
+                audioEnded: true,
+                text: entry.text.isEmpty ? nil : entry.text
+            )
+        }
+    }
+
+    /// Advances the FIFO playback clock and returns per-turn updates in FIFO order.
+    public mutating func tick(nowMs: Double) -> [Update] {
+        guard isPlaying else { return [] }
+        let delta: Int
+        if let last = lastTickAtMs, nowMs.isFinite, last.isFinite {
+            delta = max(0, Int((nowMs - last).rounded()))
+        } else {
+            delta = 0
+        }
+        lastTickAtMs = nowMs
+        guard !entries.isEmpty else { return [] }
+
+        var remainingDelta = delta
+        var updates: [Update] = []
+        var idx = 0
+        while idx < entries.count {
+            var entry = entries[idx]
+            if entry.finished {
+                idx += 1
+                continue
+            }
+            let text = entry.text.isEmpty ? nil : entry.text
+            let remaining = max(0, entry.durationMs - entry.playedMs)
+            if remaining == 0 {
+                if entry.streamCompleted {
+                    entry.finished = true
+                    entries[idx] = entry
+                    updates.append(
+                        Update(
+                            turnId: entry.turnId,
+                            playedMs: entry.durationMs,
+                            durationMs: entry.durationMs,
+                            audioEnded: true,
+                            text: text
+                        )
+                    )
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            if remainingDelta >= remaining {
+                remainingDelta -= remaining
+                entry.playedMs = entry.durationMs
+                if entry.streamCompleted {
+                    entry.finished = true
+                    entries[idx] = entry
+                    updates.append(
+                        Update(
+                            turnId: entry.turnId,
+                            playedMs: entry.durationMs,
+                            durationMs: entry.durationMs,
+                            audioEnded: true,
+                            text: text
+                        )
+                    )
+                    idx += 1
+                    continue
+                }
+                entries[idx] = entry
+                updates.append(
+                    Update(
+                        turnId: entry.turnId,
+                        playedMs: entry.durationMs,
+                        durationMs: entry.durationMs,
+                        audioEnded: false,
+                        text: text
+                    )
+                )
+                break
+            }
+            entry.playedMs += remainingDelta
+            remainingDelta = 0
+            entries[idx] = entry
+            updates.append(
+                Update(
+                    turnId: entry.turnId,
+                    playedMs: entry.playedMs,
+                    durationMs: entry.durationMs,
+                    audioEnded: false,
+                    text: text
+                )
+            )
+            break
+        }
+        while let first = entries.first, first.finished {
+            entries.removeFirst()
+        }
+        return updates
+    }
+
+    public mutating func reset() {
+        entries.removeAll(keepingCapacity: false)
+        isPlaying = false
+        lastTickAtMs = nil
+    }
+}

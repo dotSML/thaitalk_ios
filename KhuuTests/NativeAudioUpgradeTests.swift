@@ -319,6 +319,88 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertFalse(OfflineTranslationService.supportsPair(source: .th, target: .et))
     }
 
+    @MainActor
+    func testSharedAudioEngineOwnershipLeaseRejectsStaleRelease() {
+        let engine = LiveAudioEngine()
+        let conversation = engine.acquireOwnership(
+            .conversation,
+            callbacks: AudioEngineCallbacks(onCaptureFrame: { _ in })
+        )
+        let walkie = engine.acquireOwnership(
+            .walkie,
+            callbacks: AudioEngineCallbacks(onCaptureFrame: { _ in })
+        )
+
+        // A superseded owner releasing its stale lease must not clear the active walkie callbacks.
+        engine.releaseOwnership(conversation)
+        XCTAssertNotNil(engine.onCaptureFrame)
+
+        engine.releaseOwnership(walkie)
+        XCTAssertNil(engine.onCaptureFrame)
+    }
+
+    @MainActor
+    func testOfflineSpeakingStateHookFollowsSpeakAndStop() {
+        let service = OfflineTranslationService()
+        var states: [Bool] = []
+        service.onSpeakingStateChanged = { states.append($0) }
+
+        service.speak("hello", language: .en)
+        XCTAssertEqual(states.first, true)
+
+        service.stopSpeaking()
+        XCTAssertEqual(states.last, false)
+        XCTAssertFalse(service.hasPendingOfflineWorkForTesting)
+
+        service.cancelPendingWork()
+        XCTAssertFalse(service.hasPendingOfflineWorkForTesting)
+    }
+
+    @MainActor
+    func testOfflineConcurrentTranslationWaitersAreDisplacedAndCancelled() async throws {
+        let service = OfflineTranslationService()
+        await service.refreshPackStatus()
+        guard service.packStatus != .installed, service.packStatus != .unsupported else {
+            throw XCTSkip("Offline pack is not downloadable in this simulator; waiter path not exercised.")
+        }
+
+        let first = Task { @MainActor in
+            try await service.translateText("first", sourceLang: .en, targetLang: .th)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while !service.hasPendingOfflineWorkForTesting && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard service.hasPendingOfflineWorkForTesting else {
+            first.cancel()
+            throw XCTSkip("Offline translation did not enter the .translationTask waiter path.")
+        }
+
+        let second = Task { @MainActor in
+            try await service.translateText("second", sourceLang: .en, targetLang: .th)
+        }
+        do {
+            _ = try await first.value
+            XCTFail("Expected the superseded waiter to throw CancellationError")
+        } catch is CancellationError {
+            // expected: the second call displaces the first waiter cleanly
+        } catch {
+            XCTFail("Unexpected error from superseded waiter: \(error)")
+        }
+
+        XCTAssertTrue(service.hasPendingOfflineWorkForTesting)
+        service.cancelPendingWork()
+        do {
+            _ = try await second.value
+            XCTFail("Expected the pending waiter to throw CancellationError on teardown")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("Unexpected error from pending waiter: \(error)")
+        }
+        XCTAssertFalse(service.hasPendingOfflineWorkForTesting)
+    }
+
     func testVoiceProcessingMultichannelConverterMapsToFirstVoiceChannel() throws {
         // VPIO can expose multichannel input; without an explicit channel map, the
         // multichannel -> mono conversion can produce silence with no converter error.

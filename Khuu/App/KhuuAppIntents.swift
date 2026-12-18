@@ -103,6 +103,21 @@ public struct QuickTranslateTextIntent: AppIntent {
 
     public init() {}
 
+    /// Localized notice explaining that Apple's on-device translation pack only supports EN <-> TH.
+    private static func offlineUnsupportedNotice(settings: UserSettings) -> String? {
+        guard settings.partnerLanguage == .et else { return nil }
+        let preferred = Locale.preferredLanguages.first?.lowercased() ?? ""
+        let pane: LanguageCode
+        if preferred.hasPrefix("th") {
+            pane = .th
+        } else if preferred.hasPrefix("et") {
+            pane = .et
+        } else {
+            pane = .en
+        }
+        return PaneCopy.make(pane: pane, partner: .et).offlineEnThOnlyNotice
+    }
+
     /// Picks speaker gender aligned with the source language (Thai vs partner language).
     public static func resolvedSpeakerGender(
         phrase: String,
@@ -173,7 +188,8 @@ public struct QuickTranslateTextIntent: AppIntent {
         let resolvedOfflineTarget = offlineTarget
 
         func translateOffline() async -> String? {
-            guard let source = resolvedOfflineSource, let target = resolvedOfflineTarget,
+            guard settings.partnerLanguage != .et,
+                  let source = resolvedOfflineSource, let target = resolvedOfflineTarget,
                   OfflineTranslationService.supportsPair(source: source, target: target) else {
                 return nil
             }
@@ -194,6 +210,9 @@ public struct QuickTranslateTextIntent: AppIntent {
 
         if settings.liveModel == .appleOffline {
             guard let offline = await translateOffline() else {
+                if let notice = Self.offlineUnsupportedNotice(settings: settings) {
+                    return .result(value: notice)
+                }
                 return .result(value: "Offline translation unavailable.")
             }
             translation = offline
@@ -215,13 +234,22 @@ public struct QuickTranslateTextIntent: AppIntent {
                         partnerProfile: settings.partnerProfile
                     )
                 )
+                if res.isNoop {
+                    return .result(value: res.isNoopSameLanguage ? clean : "")
+                }
                 translation = res.translation
                 phonetic = res.phonetic
                 resolvedSource = res.detectedSourceLang ?? sourceLang
                 resolvedTarget = res.targetLang ?? targetLang
             } catch {
                 guard settings.offlineFallbackEnabled,
-                      let offline = await translateOffline() else { throw error }
+                      let offline = await translateOffline() else {
+                    if settings.offlineFallbackEnabled,
+                       let notice = Self.offlineUnsupportedNotice(settings: settings) {
+                        return .result(value: notice)
+                    }
+                    throw error
+                }
                 translation = offline
                 resolvedSource = resolvedOfflineSource
                 resolvedTarget = resolvedOfflineTarget

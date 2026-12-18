@@ -98,8 +98,8 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     func updateWalkieMember(roomCode: String, memberToken: String, displayName: String?, lang: LanguageCode?, uiLocale: LanguageCode?, gender: SpeakerGender?, status: WalkieMemberStatus?, voiceAutoPlay: Bool?) async throws -> WalkieRoomMember {
         WalkieRoomMember(slot: .creator, uid: "u1", deviceId: "d1", displayName: displayName ?? "You")
     }
-    func postWalkieMessage(roomCode: String, memberToken: String, senderName: String, sourceLang: LanguageCode, targetLang: LanguageCode, originalText: String, translatedText: String, phonetic: String, tone: ToneRegister, inputMode: String) async throws -> WalkieMessage {
-        WalkieMessage(id: "msg-1", senderUid: "u1", senderSlot: .creator, senderName: senderName, sourceLang: sourceLang, targetLang: targetLang, originalText: originalText, translatedText: translatedText)
+    func postWalkieMessage(roomCode: String, memberToken: String, senderName: String, sourceLang: LanguageCode, targetLang: LanguageCode, originalText: String, translatedText: String, phonetic: String, tone: ToneRegister, inputMode: String, id: String?) async throws -> WalkieMessage {
+        WalkieMessage(id: id ?? "msg-1", senderUid: "u1", senderSlot: .creator, senderName: senderName, sourceLang: sourceLang, targetLang: targetLang, originalText: originalText, translatedText: translatedText)
     }
     func correctWalkieMessage(roomCode: String, messageId: String, memberToken: String, originalText: String, translatedText: String, phonetic: String) async throws -> WalkieMessage {
         WalkieMessage(id: messageId, senderUid: "u1", senderSlot: .creator, senderName: "You", sourceLang: .en, targetLang: .th, originalText: originalText, translatedText: translatedText)
@@ -925,6 +925,19 @@ final class ConversationViewModelTests: XCTestCase {
         container.returnToFaceToFace()
         XCTAssertEqual(container.screenMode, .gathering)
         XCTAssertTrue(container.conversationVM.settings.gatheringMode)
+    }
+
+    func testEstonianPartnerOfflineFallbackSurfacesLocalizedEnThNotice() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.settings.partnerLanguage = .et
+        vm.settings.liveModel = .appleOffline
+        await vm.startManualTurn(for: .th)
+        XCTAssertNil(vm.liveMode)
+        let notice = PaneCopy.make(pane: vm.panesSwapped ? .et : .th, partner: .et).offlineEnThOnlyNotice
+        XCTAssertEqual(vm.errorMessage, notice)
     }
 
     func testApplyCapabilitiesFallsBackWhenSelectedModelMissingFromOlderServer() {

@@ -152,6 +152,7 @@ public final class AppContainer {
     public func openWalkieMode() {
         conversationVM.cancelPendingTextWork()
         conversationVM.stopLiveSession()
+        conversationVM.releaseAudioEngineOwnership()
         sharedAudioEngine.stopAll()
         screenMode = .walkie
     }
@@ -333,6 +334,8 @@ public final class AppContainer {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.walkieVM.flushOfflinePresenceForTermination()
+                    self?.offlineService.cancelPendingWork()
                     self?.persistence.flushPendingWrites()
                     self?.liveActivity.endForAppTermination()
                     self?.nowPlaying.deactivate()

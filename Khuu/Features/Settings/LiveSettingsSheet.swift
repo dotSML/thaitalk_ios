@@ -6,6 +6,7 @@ import Translation
 public struct LiveSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable public var vm: ConversationViewModel
     public var offlineService: OfflineTranslationService?
 
@@ -69,6 +70,19 @@ public struct LiveSettingsSheet: View {
                 if let caps = vm.capabilities, !caps.providers.soniox {
                     Section {
                         KhuuAlertBanner(tone: .error, message: ls.sonioxMissingBanner)
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                }
+
+                if vm.settings.partnerLanguage == .et
+                    && (vm.settings.offlineFallbackEnabled || vm.settings.liveModel == .appleOffline) {
+                    Section {
+                        KhuuAlertBanner(
+                            tone: .info,
+                            icon: "globe",
+                            message: copy.offlineEnThOnlyNotice
+                        )
                     }
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
@@ -412,6 +426,11 @@ public struct LiveSettingsSheet: View {
             }
             .onDisappear {
                 flushGlossaryPersist()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    flushGlossaryPersist()
+                }
             }
             .sheet(isPresented: $showDevSettings) {
                 DevSettingsSheet(vm: vm)

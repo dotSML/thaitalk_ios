@@ -46,6 +46,7 @@ public final class WalkieViewModel {
     private let api: any KhuuAPIProviding
     private let ws: any WalkieWebSocketProviding
     private let audioEngine: any LiveAudioEngineProviding
+    private var audioEngineLease: AudioEngineOwnershipLease?
     private let audioRoute: AudioRouteController
     private let persistence: LocalPersistence
     private let keychain: KeychainStore
@@ -237,7 +238,7 @@ public final class WalkieViewModel {
                 partnerLanguage: resolvedPartnerLang
             )
             applyRoomResponse(res)
-            Task { _ = await self.requestNotificationPermission() }
+            Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
             return
         } catch {
@@ -270,7 +271,7 @@ public final class WalkieViewModel {
                 gender: myGender
             )
             applyRoomResponse(res)
-            Task { _ = await self.requestNotificationPermission() }
+            Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
             return
         } catch {
@@ -334,6 +335,7 @@ public final class WalkieViewModel {
             audioEngine.stopCapture()
         }
         audioEngine.clearManualCaptureBuffer()
+        releaseAudioEngineOwnership()
         stopReplay()
         recordingStartedAt = nil
         isSending = false
@@ -391,7 +393,7 @@ public final class WalkieViewModel {
             }
         }
 
-        let target = targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
+        let target = WalkieMessageStore.targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
         do {
             let translated = try await api.translateText(
                 TranslateRequestDTO(
@@ -409,6 +411,7 @@ public final class WalkieViewModel {
                 walkieToken: token
             )
             guard roomSessionId == expectedSession else { return false }
+            if translated.isNoop { return false }
             guard passesWalkieGuardrail(
                 sourceText: trimmed,
                 translation: translated.translation,
@@ -424,7 +427,8 @@ public final class WalkieViewModel {
                 translatedText: translated.translation,
                 phonetic: translated.phonetic,
                 tone: room.tone,
-                inputMode: "text"
+                inputMode: "text",
+                id: WalkieLogic.makeClientMessageId()
             )
             guard roomSessionId == expectedSession else { return false }
             upsertMessage(created)
@@ -479,24 +483,24 @@ public final class WalkieViewModel {
         cfg.turnMode = "manual"
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
         cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        let callbacks = AudioEngineCallbacks(
+            onCaptureFrame: { [weak self] event in
+                guard event.shouldUpdateUI else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.roomSessionId == expectedSession, self.isRecordingVoice else { return }
+                    self.audioLevel = event.levelNormalized
+                    self.isVoiceDetected = event.gateOpen && !event.shielded
+                }
+            },
+            onEngineError: { [weak self] msg in
+                Task { @MainActor [weak self] in
+                    guard let self, self.roomSessionId == expectedSession else { return }
+                    self.errorMessage = msg
+                }
+            }
+        )
+        audioEngineLease = audioEngine.acquireOwnership(.walkie, callbacks: callbacks)
         audioEngine.updateConfig(cfg)
-        audioEngine.onPlaybackStateChanged = nil
-        audioEngine.onMutedSpeechDetected = nil
-        audioEngine.onAmbientNoisyChanged = nil
-        audioEngine.onEngineError = { [weak self] msg in
-            Task { @MainActor [weak self] in
-                guard let self, self.roomSessionId == expectedSession else { return }
-                self.errorMessage = msg
-            }
-        }
-        audioEngine.onCaptureFrame = { [weak self] event in
-            guard event.shouldUpdateUI else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.roomSessionId == expectedSession, self.isRecordingVoice else { return }
-                self.audioLevel = event.levelNormalized
-                self.isVoiceDetected = event.gateOpen && !event.shielded
-            }
-        }
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
         UIApplication.shared.isIdleTimerDisabled = true
@@ -526,6 +530,7 @@ public final class WalkieViewModel {
             if wasStarting {
                 audioEngine.stopCapture()
                 audioEngine.clearManualCaptureBuffer()
+                releaseAudioEngineOwnership()
                 audioLevel = 0
                 isVoiceDetected = false
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -539,6 +544,7 @@ public final class WalkieViewModel {
         UIApplication.shared.isIdleTimerDisabled = false
         audioEngine.stopCapture()
         audioEngine.clearManualCaptureBuffer()
+        releaseAudioEngineOwnership()
         ws.sendPresence(.online)
     }
 
@@ -562,6 +568,7 @@ public final class WalkieViewModel {
 
         // Drain audioQueue + dspQueue cleanly so the final words are never clipped before WAV export.
         let wavBase64 = await audioEngine.stopCaptureAndExportManualWavBase64()
+        releaseAudioEngineOwnership()
         guard roomSessionId == expectedSession else { return }
         guard let wavBase64 else {
             isSending = false
@@ -575,7 +582,7 @@ public final class WalkieViewModel {
             }
         }
 
-        let target = targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
+        let target = WalkieMessageStore.targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
         do {
             let res = try await api.submitVoiceTurn(
                 VoiceTurnRequestDTO(
@@ -617,7 +624,8 @@ public final class WalkieViewModel {
                 translatedText: res.translation,
                 phonetic: res.phonetic,
                 tone: room.tone,
-                inputMode: "voice"
+                inputMode: "voice",
+                id: WalkieLogic.makeClientMessageId()
             )
             guard roomSessionId == expectedSession else { return }
             upsertMessage(created)
@@ -754,6 +762,7 @@ public final class WalkieViewModel {
                 walkieToken: token
             )
             guard roomSessionId == expectedSession else { return false }
+            if res.isNoop { return false }
             guard passesWalkieGuardrail(
                 sourceText: clean,
                 translation: res.translation,
@@ -881,6 +890,32 @@ public final class WalkieViewModel {
         replayingSlow = false
     }
 
+    private func releaseAudioEngineOwnership() {
+        guard let lease = audioEngineLease else { return }
+        audioEngineLease = nil
+        audioEngine.releaseOwnership(lease)
+    }
+
+    /// Best-effort `.offline` presence flush for `UIApplication.willTerminateNotification`.
+    public func flushOfflinePresenceForTermination() {
+        recordingCapTask?.cancel()
+        recordingCapTask = nil
+        genderSyncTask?.cancel()
+        genderSyncTask = nil
+        langSyncTask?.cancel()
+        langSyncTask = nil
+        voiceAutoPlaySyncTask?.cancel()
+        voiceAutoPlaySyncTask = nil
+        if isRecordingVoice {
+            isRecordingVoice = false
+            audioEngine.stopCapture()
+        }
+        releaseAudioEngineOwnership()
+        if room != nil || activeMemberToken != nil {
+            ws.sendPresence(.offline)
+        }
+    }
+
     public func handleAudioRouteDidChange() {
         // Keep Walkie capture config intact during PTT; never let Face-to-Face reset turnMode to "auto".
         if isRecordingVoice {
@@ -918,6 +953,10 @@ public final class WalkieViewModel {
         wsBoundSessionId = roomSessionId
         langSyncTask?.cancel()
         langSyncTask = nil
+        genderSyncTask?.cancel()
+        genderSyncTask = nil
+        voiceAutoPlaySyncTask?.cancel()
+        voiceAutoPlaySyncTask = nil
         recordingCapTask?.cancel()
         recordingCapTask = nil
         stopReplay()
@@ -928,7 +967,7 @@ public final class WalkieViewModel {
         room = res.room
         mySlot = res.slot
         members = res.members
-        messages = WalkieLogic.sortedMessages(res.messages)
+        messages = WalkieMessageStore.sortedMessages(res.messages)
         savedRoomCode = res.room.roomCode
         persistence.saveWalkieRoom(res.room.roomCode)
 
@@ -973,7 +1012,7 @@ public final class WalkieViewModel {
             room = r
             mySlot = slot
             members = m
-            messages = WalkieLogic.sortedMessages(msgs)
+            messages = WalkieMessageStore.sortedMessages(msgs)
         case .roomUpdated(let r):
             guard room?.roomCode == r.roomCode else { return }
             room = r
@@ -998,7 +1037,7 @@ public final class WalkieViewModel {
                 // recording/sending PTT (prevents locked-pocket loudspeaker playback).
                 if voiceAutoPlay && isAppActive && isWalkieVisible && !isRecordingVoice && !isStartingRecording && !isSending && lastAutoPlayedMessageId != msg.id {
                     lastAutoPlayedMessageId = msg.id
-                    Task { await replayMessage(msg, slow: false) }
+                    Task { [weak self] in await self?.replayMessage(msg, slow: false) }
                 }
             }
         case .messageUpdated(let msg):
@@ -1013,14 +1052,10 @@ public final class WalkieViewModel {
     }
 
     private func upsertMessage(_ msg: WalkieMessage) {
-        let sorted = WalkieLogic.upsertMessage(msg, into: messages)
+        let sorted = WalkieMessageStore.upsertMessage(msg, into: messages)
         if sorted != messages {
             messages = sorted
         }
-    }
-
-    private func targetLanguage(for source: LanguageCode, partnerLanguage: PartnerLanguage) -> LanguageCode {
-        WalkieLogic.targetLanguage(for: source, partnerLanguage: partnerLanguage)
     }
 
     private func recentContext(limit: Int) -> [ContextMessage] {

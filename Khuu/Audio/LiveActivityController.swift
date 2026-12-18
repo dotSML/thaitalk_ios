@@ -174,6 +174,7 @@ public final class LiveActivityController {
         let previous = commandQueueTask
         commandQueueTask = Task {
             await previous?.value
+            guard !Task.isCancelled else { return }
             await operation()
         }
     }
@@ -200,6 +201,8 @@ public final class LiveActivityController {
         heartbeatTask = nil
         stateObserverTask?.cancel()
         stateObserverTask = nil
+        commandQueueTask?.cancel()
+        commandQueueTask = nil
         updateGate.reset()
         activeActivityId = nil
         Task {
@@ -390,8 +393,7 @@ public final class LiveActivityController {
     private func startStateObserver(for activityId: String) {
         stateObserverTask?.cancel()
         stateObserverTask = Task { [weak self] in
-            guard let self else { return }
-            await Self.observeActivityDismissal(id: activityId) {
+            await Self.observeActivityDismissal(id: activityId) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeActivityId == activityId else { return }
                     self.activeActivityId = nil

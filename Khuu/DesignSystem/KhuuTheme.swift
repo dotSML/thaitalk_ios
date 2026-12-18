@@ -245,7 +245,7 @@ public enum KhuuTheme {
     }
 
     public static func walkieIncomingBubble(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: KhuuColorTokens.darkWalkieIncomingBubble) : .white
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkWalkieIncomingBubble : KhuuColorTokens.white)
     }
 
     public static func subtleBorder(_ scheme: ColorScheme) -> Color {
@@ -253,11 +253,11 @@ public enum KhuuTheme {
     }
 
     public static func primaryText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(hex: 0xF4F7FB) : Tw.slate900
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkPrimaryText : KhuuColorTokens.lightPrimaryText)
     }
 
     public static func secondaryText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Tw.slate300 : Tw.slate600
+        Color(hex: scheme == .dark ? KhuuColorTokens.darkSecondaryText : KhuuColorTokens.lightSecondaryText)
     }
 
     public static func turnBorderColor(_ state: PaneBorderState, lang: LanguageCode, _ scheme: ColorScheme) -> Color {
