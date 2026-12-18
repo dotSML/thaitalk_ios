@@ -33,7 +33,7 @@ public struct WalkiePairingView: View {
     }
 
     private var copy: WalkieCopy {
-        WalkieCopy.make(locale: walkieVM.myLang, partnerNonThai: partnerLanguage)
+        WalkieCopy.make(locale: walkieVM.myLang)
     }
 
     private var expectedServerHost: String? {

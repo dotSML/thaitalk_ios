@@ -37,6 +37,11 @@ jobs:
       - name: Run Python CI script unit tests
         run: python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
 
+      - name: Validate backend protocol contracts
+        run: |
+          python3 backend/scripts/ci/check_contracts.py
+          python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v
+
       - name: Check Linux sideloading shell syntax & ShellCheck
         run: |
           bash -n scripts/linux/*.sh
@@ -108,3 +113,10 @@ jobs:
         if: steps.backend-changes.outputs.changed == 'true'
         working-directory: backend
         run: npm test
+
+      - name: Build backend production web bundle
+        if: steps.backend-changes.outputs.changed == 'true'
+        working-directory: backend
+        env:
+          VITE_WALKIE_BACKEND: server
+        run: npm run build

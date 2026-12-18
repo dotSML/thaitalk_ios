@@ -187,7 +187,6 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
     private struct State {
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
-        var disconnectCount: Int = 0
         var presences: [WalkieMemberStatus] = []
     }
 
@@ -202,11 +201,10 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
         set { lock.withLockUnchecked { $0.onStateChange = newValue } }
     }
 
-    var disconnectCount: Int { lock.withLockUnchecked { $0.disconnectCount } }
     var presences: [WalkieMemberStatus] { lock.withLockUnchecked { $0.presences } }
 
     func connect(roomCode: String, memberToken: String) {}
-    func disconnect() { lock.withLockUnchecked { $0.disconnectCount += 1 } }
+    func disconnect() {}
     func reconnectNowIfNeeded(roomCode: String?, memberToken: String?) {}
     func forceReconnect() {}
     func sendPresence(_ status: WalkieMemberStatus) { lock.withLockUnchecked { $0.presences.append(status) } }
@@ -217,7 +215,6 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     private struct State {
         var startCaptureCount: Int = 0
         var autoCompletePlayback: Bool = true
-        var playCalls: Int = 0
         var lastPlaybackRate: Float? = nil
     }
 
@@ -258,7 +255,6 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     func flushLivePlayback() {}
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         let shouldComplete = lock.withLockUnchecked { state -> Bool in
-            state.playCalls += 1
             state.lastPlaybackRate = playbackRate
             return state.autoCompletePlayback
         }

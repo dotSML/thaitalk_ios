@@ -71,7 +71,6 @@ final class UIPolishTests: XCTestCase {
                 isAutoLiveActive: false,
                 isLiveMuted: false,
                 voiceEnabled: true,
-                isSideBySide: false,
                 isHorizontalSplit: false
             )
             let landscapeSpine = SpineCopy.make(
@@ -81,7 +80,6 @@ final class UIPolishTests: XCTestCase {
                 isAutoLiveActive: false,
                 isLiveMuted: false,
                 voiceEnabled: true,
-                isSideBySide: true,
                 isHorizontalSplit: true
             )
             XCTAssertFalse(portraitSpine.autoLiveIdle.isEmpty)

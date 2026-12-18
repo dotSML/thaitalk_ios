@@ -1,4 +1,3 @@
-import Foundation
 import KhuuCore
 
 struct KhuuCarPlayLiveItem: Equatable, Sendable {

@@ -110,13 +110,11 @@ public struct CenterControlSpineView: View {
     private var copy: SpineCopy {
         SpineCopy.make(
             mainLang: mainLang,
-            partnerLang: partnerLang,
             tone: tone,
             engineSummary: engineSummary,
             isAutoLiveActive: isAutoLiveActive,
             isLiveMuted: isMicMuted,
             voiceEnabled: autoPlayAudio,
-            isSideBySide: sideBySide,
             isHorizontalSplit: isVertical
         )
     }

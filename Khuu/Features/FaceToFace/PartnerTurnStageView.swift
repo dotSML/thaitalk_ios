@@ -237,10 +237,10 @@ public struct PartnerTurnStageView: View {
         let primaryText = resolved.primary
         let secondaryText = resolved.secondary
         let size = displaySize(forLength: primaryText.count)
-        let canFix = !isIncoming && !isSpokenPlaceholder(turn.originalText)
+        let canFix = !isIncoming && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
 
         if let prev = previousTurnSubtitle,
-           !isSpokenPlaceholder(prev),
+           !TurnTextFormatting.isSpokenPlaceholder(prev),
            (containerHeight >= 820 || isHorizontalSplit) {
             Text(prev)
                 .font(.caption)
@@ -307,7 +307,7 @@ public struct PartnerTurnStageView: View {
                     .selectableText(!isRotated)
             }
 
-            if !secondaryText.isEmpty, !isSpokenPlaceholder(secondaryText) {
+            if !secondaryText.isEmpty, !TurnTextFormatting.isSpokenPlaceholder(secondaryText) {
                 Text(secondaryText)
                     .font(.subheadline)
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
@@ -453,11 +453,6 @@ public struct PartnerTurnStageView: View {
             return isRegular ? 36 : 24
         }
     }
-
-    private func isSpokenPlaceholder(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
-    }
 }
 
 /// Pane-relative text for a committed turn. Mirrors `resolvePaneContent` in `src/utils/faceToFaceLogic.ts`.
@@ -486,15 +481,6 @@ public struct PaneTurnText: Equatable, Sendable {
 }
 
 private extension View {
-    @ViewBuilder
-    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
-        if condition {
-            transform(self)
-        } else {
-            self
-        }
-    }
-
     @ViewBuilder
     func selectableText(_ enabled: Bool) -> some View {
         if enabled {

@@ -11,7 +11,6 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         var translateHandler: (@Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO)?
         var voiceTurnHandler: (@Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO)?
         var ttsHandler: (@Sendable (TTSRequestDTO) async throws -> Data)?
-        var translateCalls: Int = 0
         var voiceTurnCalls: Int = 0
         var ttsRequests: [TTSRequestDTO] = []
     }
@@ -48,7 +47,6 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
 
     func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
         let handler = lock.withLockUnchecked { state -> (@Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO)? in
-            state.translateCalls += 1
             return state.translateHandler
         }
         if let handler { return try await handler(request) }
@@ -116,7 +114,6 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var connectedOptions: [LiveSessionStartOptions] = []
         var sentFrames: [ClientLiveFrame] = []
-        var disconnectCount: Int = 0
         var forceReconnectCount: Int = 0
     }
 
@@ -150,9 +147,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     func connect(options: LiveSessionStartOptions) {
         lock.withLockUnchecked { $0.connectedOptions.append(options) }
     }
-    func disconnect() {
-        lock.withLockUnchecked { $0.disconnectCount += 1 }
-    }
+    func disconnect() {}
     func updateOptions(_ options: LiveSessionStartOptions) {}
     func reconnectNowIfWaiting() {}
     func forceReconnect() {

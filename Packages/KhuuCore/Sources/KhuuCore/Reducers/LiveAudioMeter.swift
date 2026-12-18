@@ -1,4 +1,3 @@
-import Foundation
 
 /// Pure noise-floor + clipping window accumulator extracted from `LiveAudioEngine`.
 public struct LiveAudioMeterState: Sendable, Equatable {

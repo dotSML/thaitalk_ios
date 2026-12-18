@@ -110,7 +110,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var awaitingPongSinceUptime: TimeInterval? = nil
         var lastFrameReceivedUptime: TimeInterval = 0
         var isExplicitlyClosed: Bool = false
-        var exhaustedAutoRetries: Bool = false
         var didEmitFatalError: Bool = false
         var activeGeneration: UInt64 = 0
         var lastOptions: LiveSessionStartOptions?
@@ -199,7 +198,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state -> (UInt64, URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = false
-            state.exhaustedAutoRetries = false
             state.didEmitFatalError = false
             state.lastFrameReceivedUptime = 0
             state.lastOptions = options
@@ -274,7 +272,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let sleepTask = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
-            state.exhaustedAutoRetries = false
             state.connectedAtUptime = 0
             state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
@@ -328,7 +325,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.inFlightAudioSends = 0
             state.pendingAudioTexts.removeAll(keepingCapacity: false)
             state.reconnectAttempt = 1
-            state.exhaustedAutoRetries = false
             state.activeGeneration &+= 1
             return (opts, state.activeGeneration, oldTask, oldRecv, oldPing, oldSleep, state.onReconnecting)
         }
@@ -777,7 +773,6 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             guard let fallbackOpts = state.lastOptions,
                   fallbackOpts.turnMode == "auto",
                   state.reconnectAttempt < Self.maxReconnectAttempts else {
-                state.exhaustedAutoRetries = true
                 return FailureDecision(
                     shouldReconnect: false,
                     attempt: state.reconnectAttempt,

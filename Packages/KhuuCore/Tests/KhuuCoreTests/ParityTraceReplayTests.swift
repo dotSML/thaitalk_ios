@@ -133,9 +133,8 @@ struct ParityTraceReplayTests {
                 }
                 let firstObj = first.1
                 let category = firstObj["category"] as? String ?? ""
-                let seed = (firstObj["seed"] as? NSNumber)?.intValue ?? 0
                 let firstEvent = firstObj["inputEvent"] as? [String: Any] ?? [:]
-                let driver = ParityScenarioDriver(category: category, seed: seed, firstEvent: firstEvent)
+                let driver = ParityScenarioDriver(category: category, firstEvent: firstEvent)
                 scenarioCount += 1
 
                 for (step, obj) in steps {

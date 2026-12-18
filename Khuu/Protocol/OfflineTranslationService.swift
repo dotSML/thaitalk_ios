@@ -136,14 +136,6 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         return supported.contains(where: { $0.language.languageCode?.identifier == targetCode })
     }
 
-    nonisolated public static func segmentThaiWords(_ text: String) -> [String] {
-        TranslationGuardrail.thaiWordTokens(text)
-    }
-
-    nonisolated public static func detectConstrainedLanguage(_ text: String) -> LanguageCode? {
-        TranslationGuardrail.constrainedLanguage(of: text)
-    }
-
     nonisolated private static func buildOfflineTranscriberModules() async -> [SpeechTranscriber] {
         var modules: [SpeechTranscriber] = []
         for id in ["en-US", "th-TH"] {
@@ -437,16 +429,6 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 }
             }
         }
-    }
-
-    /// Transcribes recorded PCM16 data completely on-device using iOS 26 `SpeechAnalyzer` off the MainActor.
-    nonisolated public func transcribePCM16(
-        _ pcm16Data: Data,
-        sampleRate: Double,
-        language: LanguageCode
-    ) async throws -> String {
-        let floats = PCMCodec.decodeInt16DataToFloat32(pcm16Data)
-        return try await transcribeFloat32PCM(floats, sampleRate: sampleRate, language: language)
     }
 
     /// Transcribes decoded Float32 mono PCM samples completely on-device off the MainActor.

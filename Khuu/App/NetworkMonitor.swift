@@ -1,4 +1,3 @@
-import KhuuCore
 import Foundation
 import Network
 import Observation
@@ -17,8 +16,6 @@ public enum NetworkInterfaceKind: String, Sendable, Equatable {
 public final class NetworkMonitor {
     public private(set) var isConnected: Bool = false
     public private(set) var interfaceKind: NetworkInterfaceKind = .offline
-    public private(set) var isExpensive: Bool = false
-    public private(set) var isConstrained: Bool = false
     /// Primary active interface name (e.g. `en0` / `pdp_ip0`) to detect VPN/SSID handovers.
     public private(set) var primaryInterfaceName: String = ""
     public private(set) var hasReceivedInitialPath: Bool = false
@@ -30,8 +27,6 @@ public final class NetworkMonitor {
     private struct PathSnapshot: Sendable {
         let satisfied: Bool
         let kind: NetworkInterfaceKind
-        let expensive: Bool
-        let constrained: Bool
         let primaryInterfaceName: String
         let interfaceSignature: String
 
@@ -48,8 +43,6 @@ public final class NetworkMonitor {
             } else {
                 kind = .other
             }
-            expensive = path.isExpensive
-            constrained = path.isConstrained
             let interfaces = path.availableInterfaces
             primaryInterfaceName = (interfaces.first(where: {
                 $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
@@ -107,8 +100,6 @@ public final class NetworkMonitor {
         hasReceivedInitialPath = true
         isConnected = snapshot.satisfied
         interfaceKind = snapshot.kind
-        isExpensive = snapshot.expensive
-        isConstrained = snapshot.constrained
         primaryInterfaceName = snapshot.primaryInterfaceName
         lastInterfaceSignature = snapshot.interfaceSignature
 

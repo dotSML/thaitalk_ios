@@ -13,7 +13,6 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
     private var interfaceController: CPInterfaceController?
     private var liveTemplate: CPInformationTemplate?
     private var historyTemplate: CPListTemplate?
-    private var tabBarTemplate: CPTabBarTemplate?
     private var bridgeObserverId: UUID?
 
     // MARK: - CPTemplateApplicationSceneDelegate
@@ -88,7 +87,6 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         let tabBar = CPTabBarTemplate(templates: [live, history])
         self.liveTemplate = live
         self.historyTemplate = history
-        self.tabBarTemplate = tabBar
 
         interfaceController.setRootTemplate(tabBar, animated: true, completion: nil)
 
@@ -106,7 +104,6 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         interfaceController = nil
         liveTemplate = nil
         historyTemplate = nil
-        tabBarTemplate = nil
     }
 
     private func apply(_ state: KhuuCarPlayAppState) {

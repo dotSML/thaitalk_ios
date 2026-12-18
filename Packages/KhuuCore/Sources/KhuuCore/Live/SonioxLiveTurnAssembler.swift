@@ -242,14 +242,6 @@ public final class SonioxLiveTurnAssembler {
         return provisionalLangWeights.dominantKey()
     }
 
-    private func resolveAssemblerTokenLang(_ langCode: String, _ text: String) -> LanguageCode {
-        if langCode == "th" { return .th }
-        if langCode == "et" { return .et }
-        if langCode == "en" { return .en }
-        if AssemblerText.containsThai(text) { return .th }
-        return partnerLang == .et ? .et : .en
-    }
-
     private func buildBoundedProvisionalText(_ tokenTexts: [String]) -> String? {
         guard !tokenTexts.isEmpty else { return nil }
         let tail = tokenTexts.suffix(Self.provisionalMaxTokens)

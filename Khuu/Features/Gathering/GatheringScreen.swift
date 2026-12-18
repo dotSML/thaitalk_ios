@@ -41,13 +41,11 @@ public struct GatheringScreen: View {
     private var spineCopy: SpineCopy {
         SpineCopy.make(
             mainLang: uiLang,
-            partnerLang: vm.settings.partnerLanguage,
             tone: vm.settings.defaultTone,
             engineSummary: vm.settings.engineSummary(),
             isAutoLiveActive: vm.isAutoLiveActive,
             isLiveMuted: vm.isMicMuted,
-            voiceEnabled: vm.settings.autoPlayAudio,
-            isSideBySide: vm.sideBySide
+            voiceEnabled: vm.settings.autoPlayAudio
         )
     }
 

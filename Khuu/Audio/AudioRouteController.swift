@@ -1,4 +1,3 @@
-import KhuuCore
 import AVFAudio
 import AVFoundation
 import Foundation
@@ -251,7 +250,6 @@ public final class AudioRouteController {
     public private(set) var isCarAudioRoute: Bool = false
     public private(set) var isCarAudioAvailable: Bool = false
     public private(set) var carPortName: String? = nil
-    public private(set) var isAutoCarProfileActive: Bool = false
     public var autoSwitchForCarAudio: Bool = true
     public private(set) var isDualRouteActive: Bool = false
     public private(set) var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
@@ -397,7 +395,6 @@ public final class AudioRouteController {
             if isCarAudioAvailable && profile != .carAudio {
                 userOverrodeInCarSession = true
                 savedPreCarProfile = nil
-                isAutoCarProfileActive = false
             } else if profile == .carAudio {
                 userOverrodeInCarSession = false
             }
@@ -872,15 +869,11 @@ public final class AudioRouteController {
         )
         savedPreCarProfile = transition.savedPreCarProfile
         guard let target = transition.targetProfile else {
-            if !isCarAudioAvailable {
-                isAutoCarProfileActive = false
-            }
             return false
         }
         let switchedToCar = target == .carAudio
         let portLabel = carPortName
         isApplyingAutoCarSwitch = true
-        isAutoCarProfileActive = switchedToCar
         apply(profile: target, intent: activeCaptureIntent)
         isApplyingAutoCarSwitch = false
         onAutoCarProfileChanged?(switchedToCar, portLabel)

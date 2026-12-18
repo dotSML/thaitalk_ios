@@ -1,4 +1,3 @@
-import Foundation
 
 /// Public pure helpers for ordering, upserting, and localizing Walkie messages.
 /// Mirrors `backend/src/utils/walkieLogic.ts` and is shared by the app and parity harness.

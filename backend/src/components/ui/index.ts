@@ -1,6 +1,3 @@
-export { AlertBanner } from './AlertBanner';
-export type { AlertBannerProps, AlertTone } from './AlertBanner';
-
 export { ToastProvider, useToast, useSyncedToast } from './ToastProvider';
 export type { ToastInput, SyncedToastOptions } from './ToastProvider';
 

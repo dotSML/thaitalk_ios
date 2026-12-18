@@ -107,11 +107,6 @@ public final class WalkieViewModel {
         return members[partnerKey]
     }
 
-    public var myMember: WalkieRoomMember? {
-        guard let mySlot else { return nil }
-        return members[mySlot.rawValue]
-    }
-
     public enum PartnerPresenceKind: Sendable, Equatable {
         case waiting
         case speaking

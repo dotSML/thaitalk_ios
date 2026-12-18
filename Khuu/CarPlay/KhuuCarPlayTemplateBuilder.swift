@@ -1,7 +1,4 @@
 import CarPlay
-import Foundation
-import KhuuCore
-import UIKit
 
 /// Builds CarPlay-framework templates from pure `KhuuCarPlayContentBuilder` content.
 @MainActor

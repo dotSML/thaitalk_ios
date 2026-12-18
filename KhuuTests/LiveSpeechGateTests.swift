@@ -1,7 +1,6 @@
 import KhuuCore
 import Foundation
 import XCTest
-@testable import Khuu
 
 final class LiveSpeechGateTests: XCTestCase {
     private func makeToneBase64(amplitude: Float = 0.25, samples: Int = 320, phaseOffset: Float = 0) -> String {

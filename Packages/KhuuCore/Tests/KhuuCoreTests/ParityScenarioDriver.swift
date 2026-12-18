@@ -115,7 +115,6 @@ private func parseSlotParams(_ dict: [String: Any]) -> WalkieSlotParams {
 
 final class ParityScenarioDriver {
     let category: String
-    let seed: Int
 
     private var clockBox = ClockBox(0)
     private var assembler: SonioxLiveTurnAssembler?
@@ -132,9 +131,8 @@ final class ParityScenarioDriver {
     private var echoShield: AdaptiveEchoShield?
     private var turnBuffer: LiveTurnBuffer?
 
-    init(category: String, seed: Int, firstEvent: [String: Any]) {
+    init(category: String, firstEvent: [String: Any]) {
         self.category = category
-        self.seed = seed
         switch category {
         case "soniox_assembler":
             let turnMode = jsonString(firstEvent["turnMode"]) ?? "auto"

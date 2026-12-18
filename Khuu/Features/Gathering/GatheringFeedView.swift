@@ -187,11 +187,6 @@ public struct GatheringFeedView: View {
 
     // MARK: - Committed Turn Card
 
-    private func isSpokenPlaceholder(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
-    }
-
     private var uncertaintyThreshold: Double {
         vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : UncertainTextSegmenter.defaultConfidenceThreshold
     }
@@ -270,7 +265,7 @@ public struct GatheringFeedView: View {
                         primaryColor: KhuuTheme.secondaryText(colorScheme),
                         secondaryColor: KhuuTheme.secondaryText(colorScheme),
                         confidenceThreshold: uncertaintyThreshold,
-                        onTapUncertain: isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
+                        onTapUncertain: TurnTextFormatting.isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
                     )
                     .textSelection(.enabled)
                 }
@@ -329,7 +324,7 @@ public struct GatheringFeedView: View {
                         primaryColor: KhuuTheme.accentText(for: .th, colorScheme),
                         secondaryColor: KhuuTheme.secondaryText(colorScheme),
                         confidenceThreshold: uncertaintyThreshold,
-                        onTapUncertain: isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
+                        onTapUncertain: TurnTextFormatting.isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
                     )
                     .thaiText(lineSpacing: 5)
                     .textSelection(.enabled)
@@ -455,7 +450,7 @@ public struct GatheringFeedView: View {
             .accessibilityLabel("\(copy.slowAria) (\(turn.targetLang.fullLabel))")
 
             if !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !isSpokenPlaceholder(turn.originalText) {
+               !TurnTextFormatting.isSpokenPlaceholder(turn.originalText) {
                 Button {
                     beginFix(turn)
                 } label: {
@@ -515,7 +510,7 @@ public struct GatheringFeedView: View {
     }
 
     private func beginFix(_ turn: ConversationTurn) {
-        guard !isSpokenPlaceholder(turn.originalText) else { return }
+        guard !TurnTextFormatting.isSpokenPlaceholder(turn.originalText) else { return }
         if vm.isAutoLiveActive && !vm.isMicMuted {
             vm.toggleMute()
             autoPausedForFix = true
@@ -554,17 +549,6 @@ public struct GatheringFeedView: View {
                     }
                 }
             }
-        }
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
-        if condition {
-            transform(self)
-        } else {
-            self
         }
     }
 }

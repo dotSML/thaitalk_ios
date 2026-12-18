@@ -38,6 +38,11 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
     private static let pingIntervalSeconds: Double = 25.0
     private static let pongTimeoutSeconds: Double = 10.0
 
+    private struct PresencePayload: Encodable {
+        let type = "presence"
+        let status: WalkieMemberStatus
+    }
+
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
         var receiveTask: Task<Void, Never>?
@@ -53,7 +58,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         var lastServerErrorMessage: String?
         var awaitingPongSinceUptime: TimeInterval? = nil
         var lastFrameReceivedUptime: TimeInterval = 0
-        var exhaustedAutoRetries: Bool = false
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
     }
@@ -137,7 +141,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             ) in
             state.generation &+= 1
             state.isClosed = false
-            state.exhaustedAutoRetries = false
             state.lastFrameReceivedUptime = 0
             state.roomCode = cleanCode
             state.memberToken = cleanToken
@@ -183,7 +186,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             ) in
             state.generation &+= 1
             state.isClosed = true
-            state.exhaustedAutoRetries = false
             state.roomCode = nil
             state.memberToken = nil
             state.connectedAtUptime = 0
@@ -225,7 +227,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             let sleep = state.reconnectSleepTask
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
-            state.exhaustedAutoRetries = false
             state.connectedAtUptime = 0
             state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
@@ -273,7 +274,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             state.reconnectAttempt = 0
-            state.exhaustedAutoRetries = false
             state.generation &+= 1
             return (code, token, state.generation, oldTask, oldRecv, oldPing, oldSleep, state.onStateChange)
         }
@@ -287,11 +287,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
     }
 
     public func sendPresence(_ status: WalkieMemberStatus) {
-        struct Payload: Encodable {
-            let type = "presence"
-            let status: WalkieMemberStatus
-        }
-        guard let data = try? JSONEncoder().encode(Payload(status: status)),
+        guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
         let target: (TaskBox, UInt64)? = lock.withLock { state in
             guard !state.isClosed, let task = state.task else { return nil }
@@ -307,11 +303,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
 
     /// Sends a presence update and awaits completion up to `timeoutMs` (useful for graceful `.offline` flush).
     public func sendPresenceAndWait(_ status: WalkieMemberStatus, timeoutMs: Int = 350) async {
-        struct Payload: Encodable {
-            let type = "presence"
-            let status: WalkieMemberStatus
-        }
-        guard let data = try? JSONEncoder().encode(Payload(status: status)),
+        guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
         let task: URLSessionWebSocketTask? = lock.withLock { state in
             guard !state.isClosed else { return nil }
@@ -632,7 +624,6 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                   retryPolicy.shouldRetry else {
                 // Exhausting auto-retries must NOT count as an explicit close: Wi-Fi/cellular
                 // return or foreground re-entry calls reconnectNowIfNeeded/forceReconnect.
-                state.exhaustedAutoRetries = retryPolicy.exhausted
                 return ReconnectDecision(
                     shouldRetry: false,
                     code: nil,

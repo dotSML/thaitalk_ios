@@ -1,12 +1,9 @@
 import KhuuCore
-import Foundation
 
 public struct WalkieCopy: Sendable {
     public let viewAria: String
     public let backToF2f: String
     public let backAria: String
-    public let modeTitle: String
-    public let modeSubtitle: String
     public let pairingTitle: String
     public let pairingSubtitle: String
     public let yourLanguageLabel: String
@@ -53,15 +50,10 @@ public struct WalkieCopy: Sendable {
     public let closeKeyboardAria: String
     public let voiceAutoOn: String
     public let voiceAutoOff: String
-    public let voiceAutoShortOn: String
-    public let voiceAutoShortOff: String
     public let listenBtn: String
     public let fixBtn: String
     public let fixPlaceholder: String
     public let saveFixBtn: String
-    public let sentLabel: String
-    public let translatedForPartner: String
-    public let originalFromPartner: String
     public let notifActive: String
     public let notifEnable: String
     public let notifBlocked: String
@@ -70,7 +62,6 @@ public struct WalkieCopy: Sendable {
     public let roomCodeLabel: String
     public let copyCode: String
     public let copied: String
-    public let copyLink: String
     public let shareLink: String
     public let scanOnceHint: String
     public let roomNameLabel: String
@@ -99,15 +90,13 @@ public struct WalkieCopy: Sendable {
     public let reconnectBtn: String
     public let crossServerQrWarning: @Sendable (String) -> String
 
-    public static func make(locale: LanguageCode, partnerNonThai: PartnerLanguage = .en) -> WalkieCopy {
+    public static func make(locale: LanguageCode) -> WalkieCopy {
         switch locale {
         case .th:
             return WalkieCopy(
                 viewAria: "โหมดวิทยุสื่อสาร 2 เครื่อง",
                 backToF2f: "หน้าคุยใกล้กัน",
                 backAria: "กลับไปโหมดวางเครื่องตรงกลาง",
-                modeTitle: "คุย 2 เครื่อง",
-                modeSubtitle: "ซิงก์ถาวรแบบเรียลไทม์ พร้อมแจ้งเตือนเมื่อไม่ได้เปิดแอป",
                 pairingTitle: "ห้องคู่ของคุณ",
                 pairingSubtitle: "สร้างห้องถาวรครั้งเดียว หรือใส่รหัส 6 ตัวจากเครื่องของแฟน",
                 yourLanguageLabel: "ภาษาของเครื่องนี้",
@@ -154,15 +143,10 @@ public struct WalkieCopy: Sendable {
                 closeKeyboardAria: "ปิดแป้นพิมพ์",
                 voiceAutoOn: "อ่านออกเสียงอัตโนมัติ: เปิด",
                 voiceAutoOff: "ข้อความเท่านั้น (ปิดเสียงอัตโนมัติ)",
-                voiceAutoShortOn: "เสียงอัตโนมัติ",
-                voiceAutoShortOff: "เฉพาะข้อความ",
                 listenBtn: "ฟังเสียง",
                 fixBtn: "แก้คำ",
                 fixPlaceholder: "แก้คำที่ตั้งใจพูด…",
                 saveFixBtn: "บันทึกและแปลใหม่",
-                sentLabel: "ส่งแล้ว",
-                translatedForPartner: partnerNonThai == .et ? "แปลเป็นภาษาเอสโตเนียให้แฟน" : "แปลเป็นภาษาอังกฤษให้แฟน",
-                originalFromPartner: "ต้นฉบับจากแฟน",
                 notifActive: "แจ้งเตือนเปิดอยู่",
                 notifEnable: "เปิดแจ้งเตือน",
                 notifBlocked: "แจ้งเตือนถูกปิดในเครื่อง",
@@ -171,7 +155,6 @@ public struct WalkieCopy: Sendable {
                 roomCodeLabel: "รหัสห้องถาวร",
                 copyCode: "คัดลอกรหัส",
                 copied: "คัดลอกแล้ว",
-                copyLink: "คัดลอกลิงก์เชิญ",
                 shareLink: "ส่งลิงก์ให้แฟน",
                 scanOnceHint: "สแกนหรือเปิดลิงก์แค่ครั้งเดียว เครื่องจะจำห้องนี้ไว้ถาวร",
                 roomNameLabel: "ชื่อห้อง",
@@ -205,8 +188,6 @@ public struct WalkieCopy: Sendable {
                 viewAria: "Kahe telefoni raadiosaatja vaade",
                 backToF2f: "Üle laua",
                 backAria: "Tagasi ühe telefoni vaatesse",
-                modeTitle: "2 telefoni",
-                modeSubtitle: "Püsivalt seotud reaalajas tõlkeraadio koos teavitustega",
                 pairingTitle: "Teie püsiv tuba",
                 pairingSubtitle: "Loo uus tuba üks kord või sisesta partneri 6-kohaline kood",
                 yourLanguageLabel: "Selle telefoni keel",
@@ -253,15 +234,10 @@ public struct WalkieCopy: Sendable {
                 closeKeyboardAria: "Sulge klaviatuur",
                 voiceAutoOn: "Automaatne ettelugemine: Sees",
                 voiceAutoOff: "Ainult tekst (vaikne)",
-                voiceAutoShortOn: "Hääl sees",
-                voiceAutoShortOff: "Ainult tekst",
                 listenBtn: "Kuula",
                 fixBtn: "Paranda",
                 fixPlaceholder: "Paranda mida ütlesid…",
                 saveFixBtn: "Salvesta",
-                sentLabel: "Saadetud",
-                translatedForPartner: "Tõlgitud tai keelde",
-                originalFromPartner: "Partneri originaal",
                 notifActive: "Teavitused sees",
                 notifEnable: "Luba teavitused",
                 notifBlocked: "Teavitused blokeeritud",
@@ -270,7 +246,6 @@ public struct WalkieCopy: Sendable {
                 roomCodeLabel: "Püsiv toakood",
                 copyCode: "Kopeeri kood",
                 copied: "Kopeeritud",
-                copyLink: "Kopeeri link",
                 shareLink: "Jaga linki",
                 scanOnceHint: "Skanni või ava link vaid üks kord — mõlemad telefonid mäletavad tuba püsivalt.",
                 roomNameLabel: "Toa nimi",
@@ -304,8 +279,6 @@ public struct WalkieCopy: Sendable {
                 viewAria: "Two-Device Walkie-Talkie View",
                 backToF2f: "Face-to-Face",
                 backAria: "Back to single-device Face-to-Face mode",
-                modeTitle: "2-Phone Walkie",
-                modeSubtitle: "Permanently paired cloud room with translated push notifications",
                 pairingTitle: "Your Permanent Room",
                 pairingSubtitle: "Create your couple’s room once, or enter your partner’s 6-character code",
                 yourLanguageLabel: "This phone’s language",
@@ -352,15 +325,10 @@ public struct WalkieCopy: Sendable {
                 closeKeyboardAria: "Close keyboard",
                 voiceAutoOn: "Auto-speak incoming: On",
                 voiceAutoOff: "Text-only (silent incoming)",
-                voiceAutoShortOn: "Auto Voice",
-                voiceAutoShortOff: "Text Only",
                 listenBtn: "Listen",
                 fixBtn: "Fix",
                 fixPlaceholder: "Edit what you meant to say…",
                 saveFixBtn: "Save & Retranslate",
-                sentLabel: "Sent",
-                translatedForPartner: "Translated to Thai for partner",
-                originalFromPartner: "Partner said",
                 notifActive: "Alerts On",
                 notifEnable: "Enable Alerts",
                 notifBlocked: "Alerts Blocked",
@@ -369,7 +337,6 @@ public struct WalkieCopy: Sendable {
                 roomCodeLabel: "Permanent Room Code",
                 copyCode: "Copy Code",
                 copied: "Copied",
-                copyLink: "Copy Invite Link",
                 shareLink: "Share Invite",
                 scanOnceHint: "Scan or open this link once—both phones remember the room permanently.",
                 roomNameLabel: "Room Name",

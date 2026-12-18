@@ -29,7 +29,7 @@ public struct WalkieShareSheet: View {
     }
 
     private var copy: WalkieCopy {
-        WalkieCopy.make(locale: walkieVM.myLang, partnerNonThai: walkieVM.room?.partnerLanguage ?? .en)
+        WalkieCopy.make(locale: walkieVM.myLang)
     }
 
     public var body: some View {

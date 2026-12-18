@@ -1,6 +1,5 @@
 import KhuuCore
 import XCTest
-@testable import Khuu
 
 final class UncertainTextTests: XCTestCase {
     func testThaiCombiningMarksUTF16OffsetsSliceExactly() {

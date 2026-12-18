@@ -1,7 +1,6 @@
 import KhuuCore
 import Foundation
 import XCTest
-@testable import Khuu
 
 /// Loads and decodes all 9 shared JSON contract fixtures from `contracts/fixtures/v1/*.json`
 /// bundled into `KhuuTests` resources, guaranteeing Swift DTOs & wire codecs never drift from the contract.

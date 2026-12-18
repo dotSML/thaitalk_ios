@@ -1,4 +1,3 @@
-import Foundation
 
 /// Shared stability guards for WebSocket auto-reconnect in the Live and Walkie clients.
 ///

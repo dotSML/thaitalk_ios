@@ -1,4 +1,3 @@
-import KhuuCore
 import Foundation
 import MultipeerConnectivity
 import Observation
@@ -71,7 +70,6 @@ public final class NearbyWalkieDiscovery: NSObject {
     public private(set) var discoveredRooms: [DiscoveredWalkieRoom] = []
     public private(set) var isAdvertising: Bool = false
     public private(set) var isBrowsing: Bool = false
-    public private(set) var lastError: String? = nil
     public private(set) var localNetworkDenied: Bool = false
 
     private let myPeerID: MCPeerID
@@ -147,7 +145,6 @@ public final class NearbyWalkieDiscovery: NSObject {
         guard Self.isValidRoomCode(cleanCode) else { return }
 
         desiredAdvertising = (cleanCode, roomName, hostName)
-        lastError = nil
         localNetworkDenied = false
         stopAdvertisingInternal(clearDesired: false)
 
@@ -184,7 +181,6 @@ public final class NearbyWalkieDiscovery: NSObject {
 
     public func startBrowsing() {
         desiredBrowsing = true
-        lastError = nil
         localNetworkDenied = false
         stopBrowsingInternal(clearDesired: false)
 
@@ -225,7 +221,6 @@ public final class NearbyWalkieDiscovery: NSObject {
         if code == -72008 || description.lowercased().contains("policy") {
             localNetworkDenied = true
         }
-        lastError = description
     }
 
     /// Resumes any Bonjour advertising/browsing paused when the app backgrounded.

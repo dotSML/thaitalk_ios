@@ -1,4 +1,3 @@
-import Foundation
 
 /// Bounded dedup registry keyed by `seq:<turnSeq>` / `seg:<segmentId>` signatures.
 public struct TurnSignatureRegistry: Sendable, Equatable {

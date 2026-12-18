@@ -1,4 +1,3 @@
-import KhuuCore
 import SwiftUI
 
 // MARK: - Alert Banner
@@ -351,5 +350,19 @@ public struct FlowLayout: Layout {
             rows[idx].height = max(rows[idx].height, size.height)
         }
         return rows.filter { !$0.items.isEmpty }
+    }
+}
+
+extension View {
+    /// Applies `transform` only when `condition` is true.
+    /// Prefer this for static conditions; flipping a dynamic condition resets the
+    /// `_ConditionalContent` branch identity and can drop animations/state.
+    @ViewBuilder
+    func `if`<Content: View>(_ condition: Bool, transform: (Self) -> Content) -> some View {
+        if condition {
+            transform(self)
+        } else {
+            self
+        }
     }
 }

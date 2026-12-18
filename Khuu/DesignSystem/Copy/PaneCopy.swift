@@ -1,5 +1,4 @@
 import KhuuCore
-import Foundation
 
 public struct PaneCopy: Sendable {
     public struct LiveSettingsCopy: Sendable {
@@ -14,14 +13,11 @@ public struct PaneCopy: Sendable {
         public let modelHints: [LiveModelId: String]
         public let noKey: String
         public let noKeyAria: @Sendable (String) -> String
-        public let modelFallbackNotice: @Sendable (String, String) -> String
-        public let modelAllUnavailableNotice: @Sendable (String) -> String
         public let voiceLabel: String
         public let voiceHints: [LiveTtsBackend: String]
         public let voiceBuiltInLabel: String
         public let voiceBuiltInHint: String
         public let voiceMutedNotice: String
-        public let voiceFallbackNotice: @Sendable (String, String) -> String
         public let midSessionLockNotice: String
         public let gatheringTranslatorBadge: String
         public let gatheringTranslatorNotice: @Sendable (String) -> String
@@ -48,18 +44,15 @@ public struct PaneCopy: Sendable {
 
     public struct GatheringCopy: Sendable {
         public let title: String
-        public let modeDesc: String
         public let backToTwoPerson: String
         public let backToTwoPersonAria: String
         public let autoMatchVoices: String
-        public let autoMatchVoicesHint: String
         public let voiceMatched: String
         public let matchingVoice: String
         public let distinctVoice: String
         public let ephemeralVoicesNotice: String
         public let startGathering: String
         public let stopGathering: String
-        public let listeningRoomAndThai: String
         public let listeningForSpeakers: String
         public let renameSpeaker: String
         public let renamePlaceholder: String
@@ -70,7 +63,6 @@ public struct PaneCopy: Sendable {
         public let emptyHint: String
         public let manualRoomSpeak: String
         public let manualThaiSpeak: String
-        public let manualFallbackLabel: String
         public let backendPickerAria: String
         public let roomSpeakerFallback: String
         public let thaiSpeakerFallback: String
@@ -78,8 +70,6 @@ public struct PaneCopy: Sendable {
         public let resumeMic: String
         public let clearHistoryAria: String
         public let scrollToLatestLabel: String
-        public let onLabel: String
-        public let offLabel: String
     }
 
     public let sectionAria: String
@@ -95,9 +85,7 @@ public struct PaneCopy: Sendable {
     public let reconnecting: String
     public let replyNow: String
     public let pausedResume: String
-    public let tapToResumeAudio: String
     public let noisyAudioTapToEdit: String
-    public let fixUncertainAria: @Sendable (String) -> String
     public let scenePresetLabel: String
     public let scenePresets: [LiveScenePreset: String]
     public let sessionGlossaryLabel: String
@@ -218,9 +206,7 @@ public struct PaneCopy: Sendable {
             reconnecting: "กำลังเชื่อมต่อใหม่…",
             replyNow: "พูดแทรกเลย",
             pausedResume: "พักไมค์ · แตะเพื่อเปิด",
-            tapToResumeAudio: "แตะเพื่อเปิดเสียงต่อ",
             noisyAudioTapToEdit: "คำที่ไม่แน่ใจ — แตะเพื่อแก้",
-            fixUncertainAria: { word in "แก้คำ \"\(word)\"" },
             scenePresetLabel: "บริบทการสนทนา",
             scenePresets: [
                 .everyday: "ทั่วไป",
@@ -314,8 +300,6 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "ไม่มีคีย์",
                 noKeyAria: { label in "\(label) ไม่พร้อมใช้งาน — ยังไม่ได้ตั้งค่า API คีย์" },
-                modelFallbackNotice: { saved, effective in "\(saved) ยังไม่มีคีย์ — ใช้ \(effective) แทน" },
-                modelAllUnavailableNotice: { saved in "\(saved) ยังไม่ได้ตั้งค่า API คีย์บนเซิร์ฟเวอร์" },
                 voiceLabel: "เสียงพูด",
                 voiceHints: [
                     .gemini38Tts: "เสียงเป็นธรรมชาติ มีน้ำเสียงและอารมณ์",
@@ -324,7 +308,6 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInLabel: "Gemini 4 Live (เสียงในตัว)",
                 voiceBuiltInHint: "ใช้เสียงในตัวของ Gemini 4 Live โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น",
                 voiceMutedNotice: "เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว",
-                voiceFallbackNotice: { saved, effective in "เสียง \(saved) ยังไม่มีคีย์ — ใช้ \(effective) แทน" },
                 midSessionLockNotice: "หยุดแปลสดก่อนเพื่อเปลี่ยนระบบแปลหรือเสียงพูด — บริบท คำศัพท์ และจังหวะปรับได้ทันที",
                 gatheringTranslatorBadge: "เฉพาะ 2 คน",
                 gatheringTranslatorNotice: { effective in "โหมดวงสนทนาใช้โมเดล LLM — กำลังใช้ \(effective) โดยไม่เปลี่ยนการตั้งค่าโหมด 2 คนของคุณ" },
@@ -377,18 +360,15 @@ public struct PaneCopy: Sendable {
             openKeyboardAria: "พิมพ์ภาษาไทย",
             gathering: GatheringCopy(
                 title: "วงสนทนา",
-                modeDesc: "แปลสดหลายคน แยกเสียงผู้พูดแต่ละคนอัตโนมัติ",
                 backToTwoPerson: "2 คน",
                 backToTwoPersonAria: "กลับไปยังโหมดสนทนา 2 คน",
                 autoMatchVoices: "จับคู่เสียงอัตโนมัติ",
-                autoMatchVoicesHint: "แยกเสียงตามโทนเสียงทันที และปรับให้คล้ายเสียงแขกแต่ละคนหลัง ~5 วินาที โดยลบทิ้งเมื่อจบ",
                 voiceMatched: "จับคู่เสียงแล้ว",
                 matchingVoice: "กำลังจับคู่เสียง…",
                 distinctVoice: "เสียงแยกเฉพาะ",
                 ephemeralVoicesNotice: "เสียงชั่วคราวจะถูกลบทันทีเมื่อจบการสนทนา",
                 startGathering: "เริ่มวงสนทนา",
                 stopGathering: "หยุดวงสนทนา",
-                listeningRoomAndThai: "กำลังฟังห้องสนทนาและภาษาไทย…",
                 listeningForSpeakers: "กำลังฟังเสียงผู้พูดในห้อง…",
                 renameSpeaker: "เปลี่ยนชื่อผู้พูด",
                 renamePlaceholder: "เช่น มาร์โก / แอนนา",
@@ -401,7 +381,6 @@ public struct PaneCopy: Sendable {
                     : "ทุกคนพูดภาษาอังกฤษทีละคน — ระบบจะแปลเป็นไทยด้วยเสียงแยกแต่ละคน ส่วนคนไทยพูดภาษาไทยได้ตลอดแบบแฮนด์ฟรี",
                 manualRoomSpeak: partnerLang == .et ? "แตะพูด: เอสโตเนีย → ไทย" : "แตะพูด: อังกฤษ → ไทย",
                 manualThaiSpeak: partnerLang == .et ? "แตะพูด: ไทย → เอสโตเนีย" : "แตะพูด: ไทย → อังกฤษ",
-                manualFallbackLabel: "แตะเพื่อพูดทีละคน",
                 backendPickerAria: "เปิดตั้งค่าแปลสด",
                 roomSpeakerFallback: "ผู้พูด",
                 thaiSpeakerFallback: "ภาษาไทย",
@@ -409,8 +388,6 @@ public struct PaneCopy: Sendable {
                 resumeMic: "เปิดไมค์",
                 clearHistoryAria: "ล้างบทสนทนา",
                 scrollToLatestLabel: "เลื่อนไปล่าสุด",
-                onLabel: "เปิด",
-                offLabel: "ปิด"
             ),
             thaiSpeechProfileTitle: "โปรไฟล์การพูดภาษาไทย",
             registerLabel: "ระดับความสุภาพ",
@@ -448,9 +425,7 @@ public struct PaneCopy: Sendable {
             reconnecting: "Taasühendan…",
             replyNow: "Vasta kohe",
             pausedResume: "Pausil · Jätka",
-            tapToResumeAudio: "Puuduta heli jätkamiseks",
             noisyAudioTapToEdit: "Ebakindel sõna — puuduta muutmiseks",
-            fixUncertainAria: { word in "Muuda sõna \"\(word)\"" },
             scenePresetLabel: "Olukord",
             scenePresets: [
                 .everyday: "Igapäev",
@@ -544,8 +519,6 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "Võti puudub",
                 noKeyAria: { label in "\(label) pole saadaval — teenuse API võti puudub" },
-                modelFallbackNotice: { saved, effective in "\(saved) API võti puudub — kasutan \(effective)" },
-                modelAllUnavailableNotice: { saved in "\(saved) API võti pole serveris seadistatud" },
                 voiceLabel: "Hääl",
                 voiceHints: [
                     .gemini38Tts: "Loomulik ja ilmekas hääl",
@@ -554,7 +527,6 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInLabel: "Gemini 4 Live (sisseehitatud)",
                 voiceBuiltInHint: "Hääl on Gemini 4 Live’i sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.",
                 voiceMutedNotice: "Ainult tekst on sees — hääleväljund on hetkel vaigistatud",
-                voiceFallbackNotice: { saved, effective in "\(saved) häälel puudub API võti — kasutan \(effective)" },
                 midSessionLockNotice: "Peata otsetõlge mudeli või hääle vahetamiseks. Olukord, terminid ja tempo uuenevad kohe.",
                 gatheringTranslatorBadge: "Ainult 2 inimest",
                 gatheringTranslatorNotice: { effective in "Seltskonnarežiim kasutab LLM-tõlkemudelit — kasutan \(effective) ja hoian sinu 2 inimese seade alles." },
@@ -605,18 +577,15 @@ public struct PaneCopy: Sendable {
             openKeyboardAria: "Kirjuta eesti keeles",
             gathering: GatheringCopy(
                 title: "Seltskond",
-                modeDesc: "Mitme rääkijaga otsetõlge eraldi häältega",
                 backToTwoPerson: "2 inimest",
                 backToTwoPersonAria: "Tagasi 2 inimese vestlusrežiimi",
                 autoMatchVoices: "Sobita hääled",
-                autoMatchVoicesHint: "Eristuvad hääled kohe, kohandatakse iga külalise häälega u 5 s järel ja kustutatakse lõpus.",
                 voiceMatched: "Hääl sobitatud",
                 matchingVoice: "Sobitan häält…",
                 distinctVoice: "Eraldi hääl",
                 ephemeralVoicesNotice: "Ajutised hääled kustutatakse sessiooni lõpus",
                 startGathering: "Alusta seltskonda",
                 stopGathering: "Peata seltskond",
-                listeningRoomAndThai: "Kuulan ruumi ja tai keelt…",
                 listeningForSpeakers: "Kuulan rääkijaid…",
                 renameSpeaker: "Nimeta rääkija",
                 renamePlaceholder: "nt Marko / Anna",
@@ -629,7 +598,6 @@ public struct PaneCopy: Sendable {
                     : "Kõik räägivad inglise keeles kordamööda — igaüks saab oma tai hääle. Tai rääkija saab rääkida igal ajal käed-vabalt.",
                 manualRoomSpeak: partnerLang == .et ? "Puuduta: Eesti → Tai" : "Puuduta: Inglise → Tai",
                 manualThaiSpeak: partnerLang == .et ? "Puuduta: Tai → Eesti" : "Puuduta: Tai → Inglise",
-                manualFallbackLabel: "Puudutusega rääkimine",
                 backendPickerAria: "Ava otsetõlke seaded",
                 roomSpeakerFallback: "Külaline",
                 thaiSpeakerFallback: "Tai",
@@ -637,8 +605,6 @@ public struct PaneCopy: Sendable {
                 resumeMic: "Jätka",
                 clearHistoryAria: "Puhasta vestlus",
                 scrollToLatestLabel: "Keri viimase juurde",
-                onLabel: "Sees",
-                offLabel: "Väljas"
             ),
             thaiSpeechProfileTitle: "Tai kõneprofiil",
             registerLabel: "Registritase",
@@ -676,9 +642,7 @@ public struct PaneCopy: Sendable {
             reconnecting: "Reconnecting…",
             replyNow: "Reply now",
             pausedResume: "Paused · Resume",
-            tapToResumeAudio: "Tap to resume audio",
             noisyAudioTapToEdit: "Uncertain word — tap to fix",
-            fixUncertainAria: { word in "Edit \"\(word)\"" },
             scenePresetLabel: "Scene",
             scenePresets: [
                 .everyday: "Everyday",
@@ -772,8 +736,6 @@ public struct PaneCopy: Sendable {
                 ],
                 noKey: "No key",
                 noKeyAria: { label in "\(label) unavailable — provider API key not configured" },
-                modelFallbackNotice: { saved, effective in "\(saved) has no API key — using \(effective)" },
-                modelAllUnavailableNotice: { saved in "\(saved) has no API key configured on the server" },
                 voiceLabel: "Voice",
                 voiceHints: [
                     .gemini38Tts: "Natural, expressive voice & tone",
@@ -782,7 +744,6 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInLabel: "Gemini 4 Live (built-in)",
                 voiceBuiltInHint: "Voice is built into Gemini 4 Live; your chosen voice stays saved for other translators.",
                 voiceMutedNotice: "Text Only is on — voice output is currently muted",
-                voiceFallbackNotice: { saved, effective in "\(saved) voice has no API key — using \(effective)" },
                 midSessionLockNotice: "Stop Live to switch translator or voice. Scene, terms & pacing update live.",
                 gatheringTranslatorBadge: "2-person only",
                 gatheringTranslatorNotice: { effective in "Gathering uses an LLM translator — using \(effective) while preserving your 2-person setting." },
@@ -833,18 +794,15 @@ public struct PaneCopy: Sendable {
             openKeyboardAria: "Type in English",
             gathering: GatheringCopy(
                 title: "Gathering",
-                modeDesc: "Multi-speaker Live translation with distinct voices per guest",
                 backToTwoPerson: "2-Person",
                 backToTwoPersonAria: "Switch back to 2-Person Face-to-Face mode",
                 autoMatchVoices: "Auto-match voices",
-                autoMatchVoicesHint: "Distinct pitch-matched voices immediately, upgraded to each guest’s voice after ~5 s and deleted when done.",
                 voiceMatched: "Voice matched",
                 matchingVoice: "Matching voice…",
                 distinctVoice: "Distinct voice",
                 ephemeralVoicesNotice: "Ephemeral voices deleted when session ends",
                 startGathering: "Start Gathering",
                 stopGathering: "Stop Gathering",
-                listeningRoomAndThai: "Listening to room & Thai…",
                 listeningForSpeakers: "Listening for speakers…",
                 renameSpeaker: "Rename speaker",
                 renamePlaceholder: "e.g. Marko / Anna",
@@ -857,7 +815,6 @@ public struct PaneCopy: Sendable {
                     : "Guests speak English one at a time — everyone gets a distinct Thai voice. The Thai speaker can talk anytime hands-free.",
                 manualRoomSpeak: partnerLang == .et ? "Tap: Estonian → Thai" : "Tap: English → Thai",
                 manualThaiSpeak: partnerLang == .et ? "Tap: Thai → Estonian" : "Tap: Thai → English",
-                manualFallbackLabel: "Tap-to-Speak fallback",
                 backendPickerAria: "Open Live settings",
                 roomSpeakerFallback: "Guest",
                 thaiSpeakerFallback: "Thai",
@@ -865,8 +822,6 @@ public struct PaneCopy: Sendable {
                 resumeMic: "Resume",
                 clearHistoryAria: "Clear conversation",
                 scrollToLatestLabel: "Scroll to latest",
-                onLabel: "On",
-                offLabel: "Off"
             ),
             thaiSpeechProfileTitle: "Thai Speech Profile",
             registerLabel: "Register",

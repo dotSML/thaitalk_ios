@@ -1,7 +1,6 @@
 import KhuuCore
 import Foundation
 import XCTest
-@testable import Khuu
 
 final class LiveWireFramesTests: XCTestCase {
     func testAll16ClientLiveFramesEncodeExpectedPayloads() throws {

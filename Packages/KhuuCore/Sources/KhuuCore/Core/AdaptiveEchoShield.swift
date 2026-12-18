@@ -1,4 +1,3 @@
-import Foundation
 
 public struct AdaptiveEchoShieldConfig: Sendable, Equatable {
     public var decayMinMs: Double?

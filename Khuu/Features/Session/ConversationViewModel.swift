@@ -2,7 +2,6 @@ import KhuuCore
 import AVFAudio
 import Foundation
 import Observation
-import os
 import UIKit
 
 /// Main @Observable coordinator for Face-to-Face and Gathering live translation sessions.

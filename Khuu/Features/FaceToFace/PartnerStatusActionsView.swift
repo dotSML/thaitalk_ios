@@ -233,7 +233,7 @@ public struct PartnerStatusActionsView: View {
     @ViewBuilder
     private func compactTurnActions(_ turn: ConversationTurn) -> some View {
         let hasContent = !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !isSpokenPlaceholder(turn.originalText)
+        let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
         let showsCheckMeaning = onCheckMeaning != nil && hasContent
 
         if hasContent {
@@ -435,7 +435,7 @@ public struct PartnerStatusActionsView: View {
 
                 if let turn = displayedTurn, livePreview == nil, editingTurnId != turn.id {
                     let hasContent = !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !isSpokenPlaceholder(turn.originalText)
+                    let canFix = !PaneTurnText.isTargetSide(of: turn, for: lang) && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
 
                     if hasContent {
                         let isReplaying = replayingTurnId == turn.id
@@ -672,11 +672,6 @@ public struct PartnerStatusActionsView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
         )
-    }
-
-    private func isSpokenPlaceholder(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == "(Spoken turn)" || trimmed == "(พูด)"
     }
 
     private func formatElapsed(_ sec: Int) -> String {

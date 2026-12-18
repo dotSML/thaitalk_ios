@@ -1,7 +1,6 @@
 import KhuuCore
 import Foundation
 import XCTest
-@testable import Khuu
 
 final class PCMCodecAndTurnBufferTests: XCTestCase {
     func testPCM16RoundTripAndWavHeader() throws {
