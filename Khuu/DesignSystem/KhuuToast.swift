@@ -1,6 +1,14 @@
 import SwiftUI
 import UIKit
 
+private final class ToastCallbackBox: @unchecked Sendable {
+    let action: @MainActor @Sendable () -> Void
+
+    init(_ action: @escaping @MainActor @Sendable () -> Void) {
+        self.action = action
+    }
+}
+
 @MainActor
 @Observable
 public final class ToastCenter {
@@ -24,8 +32,16 @@ public final class ToastCenter {
         public var persistent: Bool
         public var icon: String?
         public var actionTitle: String?
-        public var onAction: (@MainActor @Sendable () -> Void)?
-        public var onDismiss: (@MainActor @Sendable () -> Void)?
+        private var onActionBox: ToastCallbackBox?
+        private var onDismissBox: ToastCallbackBox?
+        public var onAction: (@MainActor @Sendable () -> Void)? {
+            get { onActionBox?.action }
+            set { onActionBox = newValue.map { ToastCallbackBox($0) } }
+        }
+        public var onDismiss: (@MainActor @Sendable () -> Void)? {
+            get { onDismissBox?.action }
+            set { onDismissBox = newValue.map { ToastCallbackBox($0) } }
+        }
 
         public init(
             id: String,
@@ -45,8 +61,8 @@ public final class ToastCenter {
             self.persistent = persistent
             self.icon = icon
             self.actionTitle = actionTitle
-            self.onAction = onAction
-            self.onDismiss = onDismiss
+            self.onActionBox = onAction.map { ToastCallbackBox($0) }
+            self.onDismissBox = onDismiss.map { ToastCallbackBox($0) }
         }
 
         public static func == (lhs: Item, rhs: Item) -> Bool {
@@ -56,7 +72,9 @@ public final class ToastCenter {
             lhs.placement == rhs.placement &&
             lhs.persistent == rhs.persistent &&
             lhs.icon == rhs.icon &&
-            lhs.actionTitle == rhs.actionTitle
+            lhs.actionTitle == rhs.actionTitle &&
+            lhs.onActionBox === rhs.onActionBox &&
+            lhs.onDismissBox === rhs.onDismissBox
         }
     }
 

@@ -333,3 +333,104 @@ test('Gemini Live Translate routes Estonian target sessions and applies mid-sess
 
   controller.close();
 });
+
+test('Gemini Live Translate calls onRuntimeClose after reconnect exhaustion', async () => {
+  const runtimeErrors: string[] = [];
+  const runtimeCloses: Array<{ code: number; reason: string }> = [];
+  let opened = 0;
+  let firstCallbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null =
+    null;
+  const { options } = createBaseOptions(makeParams(), {
+    reconnectBackoffMs: () => 0,
+    onRuntimeError: (message) => runtimeErrors.push(message),
+    onRuntimeClose: (code, reason) => runtimeCloses.push({ code, reason }),
+    openLiveTranslateSession: async (params) => {
+      opened += 1;
+      if (opened === 1) {
+        firstCallbacks = params.callbacks;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      }
+      throw new Error('reconnect failed');
+    },
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  firstCallbacks!.onerror?.(new Error('socket lost'));
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.ok(runtimeErrors.length >= 1);
+  assert.equal(runtimeCloses.length, 1);
+  assert.equal(runtimeCloses[0]?.code, 1011);
+  assert.match(runtimeCloses[0]?.reason ?? '', /could not reconnect/i);
+  controller.close();
+});
+
+test('Gemini Live Translate holds audio until transcript validates and suppresses stale audio after cancelPlayback until next input', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'en-to-th' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        callbacks = params.callbacks;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const cb = callbacks!;
+
+  // Audio arrives before the matching output transcript: held, not emitted yet.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello' },
+      modelTurn: { parts: [{ inlineData: { data: 'QQ==' } }] },
+    },
+  });
+  assert.equal(events.audio.length, 0);
+
+  // Matching validated transcript releases held audio and caption.
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'สวัสดี' },
+    },
+  });
+  assert.equal(events.audio.length, 1);
+  assert.equal(events.audio[0]?.data, 'QQ==');
+  assert.equal(events.outputs.at(-1)?.text, 'สวัสดี');
+
+  const activeTurnId = events.audio[0].turnId;
+  controller.onCancelPlayback?.(activeTurnId);
+  assert.equal(events.bargeIns.length, 1);
+
+  // Stale output/audio for the cancelled turn is dropped until the next input.
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'ขอบคุณ' },
+      modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 1);
+  assert.equal(events.audio.length, 1);
+  assert.equal(events.guardrail.length, 0);
+
+  // Next microphone input clears suppression; fresh validated output emits.
+  controller.sendAudioBase64('AAAA');
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'See you' },
+      outputTranscription: { text: 'แล้วเจอกัน' },
+      modelTurn: { parts: [{ inlineData: { data: 'TkVX' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 2);
+  assert.equal(events.outputs[1]?.text, 'แล้วเจอกัน');
+  assert.equal(events.audio.length, 2);
+  assert.equal(events.audio[1]?.data, 'TkVX');
+  controller.close();
+});

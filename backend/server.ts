@@ -8,9 +8,13 @@ import { attachLiveTranslateWebSocket } from './server/liveBridge.ts';
 import { attachFrontendMiddleware } from './server/devViteShim.ts';
 import {
   extractWalkieMemberToken,
+  isApiAuthConfigured,
   isAuthorizedApiRequest,
+  isLegacyWalkieTokenForAiAllowed,
+  isProductionAuthMisconfigured,
   isServerProduction,
   securityHeadersMiddleware,
+  warnLegacyWalkieTokenUse,
 } from './server/httpSecurity.ts';
 import { createWalkieHub } from './server/walkieBridge.ts';
 import { WalkieStore } from './server/walkieStore.ts';
@@ -22,6 +26,18 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProduction = isServerProduction();
 
 async function startServer() {
+  if (isProduction && !isApiAuthConfigured()) {
+    console.error(
+      '[Khuu Server] ERROR: KHUU_API_TOKEN is required in production but is blank. ' +
+        'Protected API routes will return 503, /api/ready will return 503, and protected WebSocket upgrades will be rejected.'
+    );
+  }
+  if (isLegacyWalkieTokenForAiAllowed()) {
+    console.warn(
+      '[Khuu Server] WARNING: ALLOW_WALKIE_TOKEN_FOR_AI=1 — deprecated Walkie member tokens are temporarily accepted on AI/live routes.'
+    );
+  }
+
   const app = express();
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
@@ -65,8 +81,14 @@ async function startServer() {
   const server = http.createServer(app);
   const verifyLiveAuth = (req: http.IncomingMessage): boolean => {
     if (isAuthorizedApiRequest(req)) return true;
+    if (isProductionAuthMisconfigured()) return false;
+    if (!isLegacyWalkieTokenForAiAllowed()) return false;
     const walkieToken = extractWalkieMemberToken(req);
-    return Boolean(walkieToken && walkieStore.verifyMemberToken(walkieToken));
+    if (walkieToken && walkieStore.verifyMemberToken(walkieToken)) {
+      warnLegacyWalkieTokenUse('/ws/live-translate');
+      return true;
+    }
+    return false;
   };
   const closeLiveWebSockets = attachLiveTranslateWebSocket(server, {
     verifyAuth: verifyLiveAuth,
@@ -124,19 +146,29 @@ async function startServer() {
         console.error('[Khuu Server] Unhandled route error:', err);
       }
 
-      const message = isJsonSyntax
-        ? 'Invalid JSON request payload.'
-        : isEntityTooLarge
-        ? 'Request payload is too large.'
-        : status < 500 && err instanceof Error
-        ? err.message
-        : 'Internal server error.';
-
       if (req.path.startsWith('/api/')) {
+        const message = isJsonSyntax
+          ? 'Invalid JSON request payload.'
+          : isEntityTooLarge
+          ? 'Request payload is too large.'
+          : status < 500 && err instanceof Error
+          ? err.message
+          : 'Internal server error.';
         res.status(status).json({ error: message });
         return;
       }
-      res.status(status).send(message);
+      // Never echo raw filesystem/stack error text on non-API routes.
+      const publicMessage =
+        isJsonSyntax
+          ? 'Invalid JSON request payload.'
+          : isEntityTooLarge
+          ? 'Request payload is too large.'
+          : status === 404
+          ? 'Not found.'
+          : status < 500
+          ? 'Request could not be processed.'
+          : 'Internal server error.';
+      res.status(status).type('text/plain').send(publicMessage);
     }
   );
 

@@ -45,7 +45,9 @@ public struct LifecycleStepResult: Sendable, Equatable {
 }
 
 public enum LiveSessionLifecycleEvent: Sendable, Equatable {
-    case start(mode: String)
+    /// `partnerLang` optionally overrides the reducer's configured partner language
+    /// (defaults to the `LiveSessionLifecycleReducer(partnerLang:)` value, `.en`).
+    case start(mode: String, partnerLang: PartnerLanguage? = nil)
     case inputTranscript(turnId: Int, text: String)
     case interimTranscript(turnId: Int, text: String)
     case outputTranscript(turnId: Int, text: String)
@@ -60,11 +62,16 @@ public enum LiveSessionLifecycleEvent: Sendable, Equatable {
 public final class LiveSessionLifecycleReducer {
     private let buffer = LiveTurnBuffer()
     private var mode = "idle"
+    private var partnerLang: PartnerLanguage
     private var committed: [CommittedLiveTurn] = []
     private var pendingPhonetics: Set<Int> = []
     private var latePhoneticsDropped = 0
 
-    public init() {}
+    /// Defaults to English for backward compatibility with older session callers
+    /// that predate explicit partner language plumbing.
+    public init(partnerLang: PartnerLanguage = .en) {
+        self.partnerLang = partnerLang
+    }
 
     public func snapshot() -> LifecycleSnapshot {
         let buffered = buffer.getActiveTurns().map { turn in
@@ -88,9 +95,10 @@ public final class LiveSessionLifecycleReducer {
     public func apply(_ event: LiveSessionLifecycleEvent) -> LifecycleStepResult {
         var effects: [String] = []
         switch event {
-        case .start(let nextMode):
+        case .start(let nextMode, let nextPartnerLang):
             if nextMode == "auto" || nextMode == "manual" {
                 mode = nextMode
+                if let nextPartnerLang { partnerLang = nextPartnerLang }
                 buffer.clear()
                 committed = []
                 pendingPhonetics = []
@@ -104,7 +112,10 @@ public final class LiveSessionLifecycleReducer {
             if mode == "idle" {
                 effects = ["ignore_idle"]
             } else {
-                buffer.appendInput(text: text, turnId: turnId)
+                // Never create an empty turn entry from an empty transcript frame.
+                if !text.isEmpty || buffer.getTurn(turnId) != nil {
+                    buffer.appendInput(text: text, turnId: turnId)
+                }
                 effects = text.isEmpty ? ["noop"] : ["input_appended"]
             }
 
@@ -112,7 +123,11 @@ public final class LiveSessionLifecycleReducer {
             if mode == "idle" {
                 effects = ["ignore_idle"]
             } else {
-                buffer.setProvisionalInput(turnId: turnId, text: text)
+                // Empty interim text clears an existing provisional tail but must not
+                // materialize a brand-new empty turn.
+                if !text.isEmpty || buffer.getTurn(turnId) != nil {
+                    buffer.setProvisionalInput(turnId: turnId, text: text)
+                }
                 effects = ["interim_updated"]
             }
 
@@ -120,7 +135,9 @@ public final class LiveSessionLifecycleReducer {
             if mode == "idle" {
                 effects = ["ignore_idle"]
             } else {
-                buffer.appendOutput(text: text, turnId: turnId)
+                if !text.isEmpty || buffer.getTurn(turnId) != nil {
+                    buffer.appendOutput(text: text, turnId: turnId)
+                }
                 effects = text.isEmpty ? ["noop"] : ["output_appended"]
             }
 
@@ -134,27 +151,38 @@ public final class LiveSessionLifecycleReducer {
                 if cleanOutput.isEmpty {
                     effects = ["drop_empty"]
                 } else {
-                    let resolved = LiveTranscriptLogic.resolveLiveTurnLanguages(
-                        speaker: speaker ?? "auto",
-                        inputText: cleanInput,
-                        outputText: cleanOutput,
-                        partnerLang: .en,
-                        hintSourceLang: hintSource ?? completed.sourceLang,
-                        hintTargetLang: hintTarget ?? completed.targetLang
+                    let speakerCode: LanguageCode?
+                    switch speaker {
+                    case "en": speakerCode = .en
+                    case "et": speakerCode = .et
+                    case "th": speakerCode = .th
+                    default: speakerCode = nil
+                    }
+                    let partnerCode: LanguageCode = partnerLang == .et ? .et : .en
+                    let resolved = LiveTurnLanguageResolver.resolveLanguages(
+                        input: cleanInput,
+                        output: cleanOutput,
+                        hintSource: hintSource ?? completed.sourceLang,
+                        hintTarget: hintTarget ?? completed.targetLang,
+                        partner: partnerCode,
+                        speaker: speakerCode
                     )
                     let originalText = cleanInput.isEmpty ? "(Spoken turn)" : cleanInput
-                    let id = turnId ?? 0
+                    // Use the completed snapshot's turn id (which may come from a drained
+                    // buffered turn when the event omitted turnId) instead of collapsing
+                    // to 0 and colliding phonetic callbacks across turns.
+                    let id = completed.turnId
                     committed.append(
                         CommittedLiveTurn(
                             turnId: id,
                             originalText: originalText,
                             translatedText: cleanOutput,
-                            sourceLang: resolved.sourceLang,
-                            targetLang: resolved.targetLang
+                            sourceLang: resolved.source,
+                            targetLang: resolved.target
                         )
                     )
                     effects = ["commit_turn"]
-                    if resolved.targetLang == .th {
+                    if resolved.target == .th {
                         pendingPhonetics.insert(id)
                         effects.append("start_phonetic")
                     }

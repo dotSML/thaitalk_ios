@@ -336,7 +336,7 @@ export async function connectUnifiedLiveBridge(
   const gatheringAutoClone =
     gatheringMode &&
     params.turnMode === 'auto' &&
-    (options.gatheringAutoClone ?? params.gatheringAutoClone) !== false;
+    (options.gatheringAutoClone ?? params.gatheringAutoClone) === true;
   const enableSpeakerDiarization =
     gatheringMode || Boolean(params.enableSpeakerDiarization);
   const provisionalThrottleMs =
@@ -2007,6 +2007,7 @@ export async function connectUnifiedLiveBridge(
       const next = profile ?? undefined;
       if (JSON.stringify(next) === JSON.stringify(currentPartnerProfile)) return;
       currentPartnerProfile = next;
+      params.partnerProfile = next;
       translator.onPartnerProfileUpdate?.(profile);
       sttSession.scheduleMemoryRefresh();
     },

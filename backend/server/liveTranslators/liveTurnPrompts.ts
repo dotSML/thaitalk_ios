@@ -5,6 +5,7 @@ import type {
   LiveScenePreset,
   LiveThinkingLevel,
   PartnerLanguage,
+  PartnerProfile,
   SpeakerGender,
   SpeakerMemory,
   ToneRegister,
@@ -48,6 +49,47 @@ export interface LiveLlmTurnPromptParams {
   recentContext?: ContextMessage[];
   maxContextTurns?: number;
   uncertainSpans?: UncertainSpan[];
+  partnerProfile?: PartnerProfile;
+}
+
+/** Formats the partner register/particle/glossary block shared by live system instructions. */
+export function formatLivePartnerProfilePromptBlock(
+  profile?: PartnerProfile | null
+): string {
+  if (!profile) return '';
+  const lines: string[] = [];
+  if (profile.register) {
+    lines.push(`Register: ${profile.register}.`);
+  }
+  if (profile.politeParticle) {
+    const particleLabel =
+      profile.politeParticle === 'khrap'
+        ? 'ครับ'
+        : profile.politeParticle === 'kha'
+        ? 'ค่ะ'
+        : 'none';
+    lines.push(`Polite particle: ${particleLabel}.`);
+  }
+  const glossary = Object.entries(profile.customGlossary ?? {})
+    .slice(0, 24)
+    .map(([source, target]) => {
+      const cleanSource = String(source).slice(0, 48);
+      const cleanTarget = String(target).slice(0, 48);
+      return `"${cleanSource}" -> "${cleanTarget}"`;
+    })
+    .filter((line) => line.length > 8);
+  if (glossary.length > 0) {
+    lines.push(`Preferred glossary: ${glossary.join('; ')}.`);
+  }
+  return lines.join('\n');
+}
+
+export function applyPartnerProfileToInstruction(
+  instruction: string,
+  profile?: PartnerProfile | null
+): string {
+  const block = formatLivePartnerProfilePromptBlock(profile);
+  return block ? `${instruction}\n${block}` : instruction;
 }
 
 /**
@@ -60,19 +102,22 @@ export function buildLiveLlmTurnPrompts(params: LiveLlmTurnPromptParams): {
   systemInstruction: string;
   turnPrompt: string;
 } {
-  const systemInstruction = buildSonioxToGeminiLiveSystemInstruction({
-    partnerLang: params.partnerLang,
-    tone: params.tone,
-    enSpeakerGender: params.enSpeakerGender,
-    thSpeakerGender: params.thSpeakerGender,
-    enSpeakerName: params.enSpeakerName,
-    thSpeakerName: params.thSpeakerName,
-    speakerMemory: params.speakerMemory,
-    scenePreset: params.scenePreset,
-    outputMode: 'text',
-    directionLock: params.directionLock,
-    ...(params.gatheringMode ? { gatheringMode: true } : {}),
-  });
+  const systemInstruction = applyPartnerProfileToInstruction(
+    buildSonioxToGeminiLiveSystemInstruction({
+      partnerLang: params.partnerLang,
+      tone: params.tone,
+      enSpeakerGender: params.enSpeakerGender,
+      thSpeakerGender: params.thSpeakerGender,
+      enSpeakerName: params.enSpeakerName,
+      thSpeakerName: params.thSpeakerName,
+      speakerMemory: params.speakerMemory,
+      scenePreset: params.scenePreset,
+      outputMode: 'text',
+      directionLock: params.directionLock,
+      ...(params.gatheringMode ? { gatheringMode: true } : {}),
+    }),
+    params.partnerProfile
+  );
   const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({
     text: params.text,
     sourceLang: params.sourceLang,

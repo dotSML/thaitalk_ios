@@ -287,7 +287,7 @@ public struct PartnerBottomDockView: View {
         let micDisabled = isManualBusyElsewhere || isManualTranslating
 
         return HStack(spacing: 10) {
-            if isRecordingHere || isConnectingHere {
+            if isRecordingHere || isConnectingHere || isManualTranslating {
                 Button(action: {
                     resetHoldGesture()
                     onCancelManual()

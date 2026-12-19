@@ -12,11 +12,14 @@ data:
   KHUU_DATA_DIR: "/app/data"
   VAPID_KEYS_PATH: "/app/data/.vapid-keys.json"
   ALLOWED_WS_ORIGINS: "https://khuu.sml.ee"
-  DISABLE_CLIENT_DEV_CONFIG: "0"
+  # Production hardening (BE-3): clients cannot override server model/echo/TTS/timeout settings.
+  DISABLE_CLIENT_DEV_CONFIG: "1"
+  # Default deny Walkie member tokens on AI/live routes; set to "1" only as a temporary rollout bridge.
+  ALLOW_WALKIE_TOKEN_FOR_AI: "0"
   APP_URL: "https://khuu.sml.ee"
-  SONIOX_WS_URL: "wss://stt-rt.soniox.com/transcribe-websocket"
+  # Removed intentionally (BE-3): leave the Soniox WS URL and transcription fallback
+  # model overrides unset so EU/Global regional hedging and in-code Hydrogen fallback stay active.
   KHUU_TRANSLATION_MODEL: "gemini-3.5-flash-lite"
-  KHUU_TRANSCRIBE_FALLBACK_MODEL: "gemini-3.5-flash-lite"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -54,6 +57,8 @@ spec:
               mountPath: /app/data
       containers:
         - name: khuu
+          # D6: manual kubectl apply only. Prefer pinning an immutable `sha-<short>` or semver tag
+          # produced by the image workflow (e.g. docker.io/stenml/khuu:sha-abc1234) for each rollout.
           image: docker.io/stenml/khuu:latest
           imagePullPolicy: Always
           envFrom:

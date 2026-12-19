@@ -5,9 +5,11 @@ import test from 'node:test';
 import express from 'express';
 import { registerApiRoutes } from './apiRoutes.ts';
 import { securityHeadersMiddleware } from './httpSecurity.ts';
+import { WalkieStore } from './walkieStore.ts';
 
 async function withTestServer(
-  run: (baseUrl: string) => Promise<void>
+  run: (baseUrl: string) => Promise<void>,
+  options?: { isProduction?: boolean; walkieStore?: WalkieStore }
 ): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
@@ -17,7 +19,8 @@ async function withTestServer(
 
   registerApiRoutes(app, {
     rootDir: path.resolve(import.meta.dirname, '..'),
-    isProduction: false,
+    isProduction: options?.isProduction ?? false,
+    walkieStore: options?.walkieStore,
   });
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
@@ -484,4 +487,282 @@ test('POST /api/tts aborts guardrail-violating commentary before synthesis and r
     });
     assert.equal(declinedRes.status, 422);
   });
+});
+
+test('production server without KHUU_API_TOKEN fails closed: health 200, ready 503 with reason, protected routes 503', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevLifecycle = process.env.npm_lifecycle_event;
+  const prevToken = process.env.KHUU_API_TOKEN;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.npm_lifecycle_event;
+    delete process.env.KHUU_API_TOKEN;
+
+    await withTestServer(
+      async (baseUrl) => {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        assert.equal(((await healthRes.json()) as { ok?: boolean }).ok, true);
+
+        const readyRes = await fetch(`${baseUrl}/api/ready`);
+        assert.equal(readyRes.status, 503);
+        const readyBody = (await readyRes.json()) as {
+          ok?: boolean;
+          reason?: string;
+        };
+        assert.equal(readyBody.ok, false);
+        assert.match(readyBody.reason ?? '', /KHUU_API_TOKEN|auth/i);
+
+        const protectedRequests: Array<[string, string, unknown?]> = [
+          ['GET', '/api/live-capabilities'],
+          ['POST', '/api/translate', { text: 'hello', sourceLang: 'en', targetLang: 'th' }],
+          ['POST', '/api/voice-turn', { audioBase64: 'AAAA' }],
+          ['POST', '/api/tts', { text: 'hello', targetLang: 'th' }],
+          ['POST', '/api/phonetic-enrich', { thaiText: 'สวัสดี' }],
+          ['POST', '/api/push/send', { endpoint: 'x', title: 't', body: 'b', roomCode: 'ABCDEF' }],
+        ];
+        for (const [method, route, body] of protectedRequests) {
+          const res = await fetch(`${baseUrl}${route}`, {
+            method,
+            headers:
+              body === undefined ? undefined : { 'Content-Type': 'application/json' },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          assert.equal(res.status, 503, `${method} ${route}`);
+          const parsed = (await res.json()) as { error?: string };
+          assert.match(parsed.error ?? '', /auth not configured/i, `${method} ${route}`);
+        }
+
+        const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: 'anything' }),
+        });
+        assert.equal(sessionRes.status, 503);
+
+        const unknownRes = await fetch(`${baseUrl}/api/unknown-route`);
+        assert.equal(unknownRes.status, 404);
+        assert.match(unknownRes.headers.get('content-type') ?? '', /application\/json/);
+      },
+      { isProduction: true }
+    );
+
+    process.env.KHUU_API_TOKEN = 'production-ready-token';
+    await withTestServer(
+      async (baseUrl) => {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        const readyRes = await fetch(`${baseUrl}/api/ready`);
+        assert.equal(readyRes.status, 200);
+        const capRes = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { Authorization: 'Bearer production-ready-token' },
+        });
+        assert.equal(capRes.status, 200);
+      },
+      { isProduction: true }
+    );
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevLifecycle === undefined) delete process.env.npm_lifecycle_event;
+    else process.env.npm_lifecycle_event = prevLifecycle;
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie member tokens are rejected on AI routes by default and accepted only when ALLOW_WALKIE_TOKEN_FOR_AI=1', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  const prevFlag = process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+  const store = new WalkieStore(':memory:');
+  const created = store.createRoom({
+    deviceId: 'dev_walkie_matrix01',
+    displayName: 'Alex',
+    lang: 'en',
+  });
+  process.env.KHUU_API_TOKEN = 'api-token-for-walkie-matrix';
+  delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  try {
+    await withTestServer(
+      async (baseUrl) => {
+        const capDefault = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { 'X-Walkie-Token': created.memberToken },
+        });
+        assert.equal(capDefault.status, 401);
+
+        const translateDefault = await fetch(`${baseUrl}/api/translate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': created.memberToken,
+          },
+          body: JSON.stringify({ text: 'hello', sourceLang: 'en', targetLang: 'th' }),
+        });
+        assert.equal(translateDefault.status, 401);
+
+        const capApi = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { Authorization: 'Bearer api-token-for-walkie-matrix' },
+        });
+        assert.equal(capApi.status, 200);
+
+        process.env.ALLOW_WALKIE_TOKEN_FOR_AI = '1';
+        const capLegacy = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { 'X-Walkie-Token': created.memberToken },
+        });
+        assert.equal(capLegacy.status, 200);
+        const capLegacyAgain = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { 'X-Walkie-Token': created.memberToken },
+        });
+        assert.equal(capLegacyAgain.status, 200);
+        assert.ok(warnings.length <= 1);
+
+        // Walkie token accepted on AI route passes auth; empty input hits 400 validation.
+        const translateLegacy = await fetch(`${baseUrl}/api/translate`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': created.memberToken,
+          },
+          body: JSON.stringify({ text: '   ', sourceLang: 'en', targetLang: 'th' }),
+        });
+        assert.equal(translateLegacy.status, 400);
+
+        // /api/push/send never accepts Walkie member tokens, even with the legacy flag on.
+        const pushLegacy = await fetch(`${baseUrl}/api/push/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': created.memberToken,
+          },
+          body: JSON.stringify({
+            endpoint: 'https://fcm.googleapis.com/fcm/send/walkie-legacy',
+            title: 'Test',
+            body: 'Hello',
+            roomCode: created.room.roomCode,
+          }),
+        });
+        assert.equal(pushLegacy.status, 401);
+      },
+      { walkieStore: store }
+    );
+  } finally {
+    console.warn = originalWarn;
+    store.close();
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+    if (prevFlag === undefined) delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+    else process.env.ALLOW_WALKIE_TOKEN_FOR_AI = prevFlag;
+  }
+});
+
+test('POST /api/push/send rejects unregistered endpoints and only uses server-stored subscriptions', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  const prevFlag = process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+  process.env.KHUU_API_TOKEN = 'push-send-api-token';
+  delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+  const store = new WalkieStore(':memory:');
+  const created = store.createRoom({
+    deviceId: 'dev_push_owner01',
+    displayName: 'Alex',
+    lang: 'en',
+  });
+  const registeredEndpoint = 'https://fcm.googleapis.com/fcm/send/registered-device-123456';
+  store.upsertMember({
+    roomCode: created.room.roomCode,
+    slot: 'creator',
+    pushEnabled: true,
+    pushEndpoint: registeredEndpoint,
+    pushP256dh: 'stored-p256dh-key',
+    pushAuth: 'stored-auth-key',
+  });
+  try {
+    await withTestServer(
+      async (baseUrl) => {
+        const payload = {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/foreign-device-999999',
+          title: 'Test',
+          body: 'Hello',
+          roomCode: created.room.roomCode,
+        };
+        const unauth = await fetch(`${baseUrl}/api/push/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(unauth.status, 401);
+
+        const walkieOnly = await fetch(`${baseUrl}/api/push/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': created.memberToken,
+          },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(walkieOnly.status, 401);
+
+        const foreign = await fetch(`${baseUrl}/api/push/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer push-send-api-token',
+          },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(foreign.status, 403);
+        const foreignBody = (await foreign.json()) as { ok?: boolean; error?: string };
+        assert.equal(foreignBody.ok, false);
+        assert.match(foreignBody.error ?? '', /not registered/i);
+
+        const wrongRoom = await fetch(`${baseUrl}/api/push/send`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer push-send-api-token',
+          },
+          body: JSON.stringify({ ...payload, endpoint: registeredEndpoint, roomCode: 'ZZZZZZ' }),
+        });
+        assert.equal(wrongRoom.status, 403);
+      },
+      { walkieStore: store }
+    );
+  } finally {
+    store.close();
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+    if (prevFlag === undefined) delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
+    else process.env.ALLOW_WALKIE_TOKEN_FOR_AI = prevFlag;
+  }
+});
+
+test('POST /api/auth/session is rate-limited per IP with 429 and Retry-After', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'session-login-rate-token';
+  try {
+    await withTestServer(async (baseUrl) => {
+      let sawRateLimit = false;
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const res = await fetch(`${baseUrl}/api/auth/session`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: 'wrong-token' }),
+        });
+        if (res.status === 429) {
+          sawRateLimit = true;
+          assert.ok(Number(res.headers.get('retry-after')) >= 1);
+          break;
+        }
+        assert.equal(res.status, 401);
+      }
+      assert.equal(sawRateLimit, true);
+    });
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
 });

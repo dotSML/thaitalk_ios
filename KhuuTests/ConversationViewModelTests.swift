@@ -256,6 +256,7 @@ final class ConversationViewModelTests: XCTestCase {
 
     private func makeEnv(
         manualFallbackDelayMs: UInt64 = 12_000,
+        manualHardDeadlineMs: UInt64? = nil,
         micPermissionProvider: (@Sendable () async -> Bool)? = nil
     ) -> Env {
         let suiteName = "ee.personal.khuu.tests.conv.\(UUID().uuidString)"
@@ -277,6 +278,7 @@ final class ConversationViewModelTests: XCTestCase {
             keychain: keychain,
             wireAudioRouteCallbacks: false,
             manualFallbackDelayMs: manualFallbackDelayMs,
+            manualHardDeadlineMs: manualHardDeadlineMs,
             micPermissionProvider: micPermissionProvider ?? { true }
         )
         vm.settings.autoPlayAudio = false
@@ -949,6 +951,71 @@ final class ConversationViewModelTests: XCTestCase {
         ))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
+    }
+
+    func testManualPartialOutputWithoutTurnCompleteStillHitsHardDeadline() async {
+        let env = makeEnv(manualFallbackDelayMs: 20, manualHardDeadlineMs: 80)
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
+            liveModel: .gemini4Hydrogen,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish",
+            engineSubMode: "register_polished",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(10))
+
+        // Partial output arrives after the fallback timer fired but without incoming audio/TTS
+        // playback and without turnComplete. It must not hang the session forever.
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(160))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertNotNil(vm.errorMessage)
+    }
+
+    func testApplyCapabilitiesDoesNotClearAuthOrErrorState() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.handleUnauthorized()
+        XCTAssertTrue(vm.authUnauthorized)
+
+        let caps = LiveCapabilities(
+            providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false),
+            defaultModel: .sonioxDirect,
+            models: [
+                LiveCapabilitiesModel(
+                    id: .sonioxDirect,
+                    provider: .soniox,
+                    pipeline: .sonioxDirect,
+                    available: true,
+                    supportsGathering: false,
+                    supportsTtsSelection: true
+                ),
+            ],
+            defaultTts: .sonioxTtsRtV2,
+            ttsBackends: [
+                LiveCapabilitiesTtsBackend(id: .sonioxTtsRtV2, provider: "soniox", available: true),
+            ]
+        )
+        vm.applyCapabilities(caps)
+        XCTAssertTrue(vm.authUnauthorized)
     }
 
     func testStreamingVolatileCaptionsFlushPeriodicallyBeforeTurnComplete() async {

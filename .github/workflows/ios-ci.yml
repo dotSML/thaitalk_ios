@@ -114,9 +114,9 @@ jobs:
           else
             VERSION="${BASE_VERSION}"
             TAG="v${BASE_VERSION}-build.${GITHUB_RUN_NUMBER}"
-            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
-              SHOULD_PUBLISH="true"
-            elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+            # Main-branch pushes build and upload the IPA artifact only. Publishing a
+            # GitHub Release / SideStore feed requires a v* tag or an explicit dispatch.
+            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
               SHOULD_PUBLISH="true"
             else
               SHOULD_PUBLISH="false"
@@ -245,9 +245,73 @@ jobs:
           path: dist/Khuu.ipa
           retention-days: 7
 
+  verify-linux:
+    name: Contracts, Scripts & Backend Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Validate iOS contracts, backend contracts & Linux scripts
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_contracts.py
+          python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
+          python3 backend/scripts/ci/check_contracts.py
+          python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v
+          bash -n scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
+          shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
+          python3 -c '
+          import glob, json, yaml
+          files = ["project.yml"] + sorted(glob.glob(".github/workflows/*.yml")) + sorted(glob.glob("backend/infra/k8s/*.yaml"))
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  list(yaml.safe_load_all(fh))
+              print(f"[OK] {path}")
+          with open("backend/firebase-blueprint.json", "r", encoding="utf-8") as fh:
+              json.load(fh)
+          print("[OK] backend/firebase-blueprint.json")
+          '
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Lint backend
+        working-directory: backend
+        run: npm run lint
+
+      - name: Test backend
+        working-directory: backend
+        run: npm test
+
+      - name: Build backend production web bundle
+        working-directory: backend
+        env:
+          VITE_WALKIE_BACKEND: server
+        run: npm run build
+
   publish-release:
     name: Publish GitHub Release & SideStore source.json
-    needs: build-and-test
+    needs: [build-and-test, verify-linux]
     if: needs.build-and-test.outputs.should_publish == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10

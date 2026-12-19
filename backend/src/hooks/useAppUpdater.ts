@@ -7,7 +7,7 @@ import {
 import { fetchWithTimeout } from '../utils/requestResilience';
 
 const CURRENT_RELEASE: ReleaseInfo = {
-  version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.9.4',
+  version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.9.69',
   buildId: typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev',
   builtAt: typeof __APP_BUILT_AT__ !== 'undefined' ? __APP_BUILT_AT__ : undefined,
 };

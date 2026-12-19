@@ -58,6 +58,7 @@ import {
 } from './httpSecurity.ts';
 import type {
   LiveBargeInEvent,
+  LiveDevConfigUpdateResult,
   LiveGuardrailEvent,
   LiveInputTranscriptMeta,
   LiveTurnCompleteMeta,
@@ -579,7 +580,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
       url.searchParams.get('mem') ?? ''
     ),
     gatheringMode: url.searchParams.get('gathering') === '1',
-    gatheringAutoClone: url.searchParams.get('autoClone') !== '0',
+    // Voice cloning requires explicit client opt-in (`autoClone=1`); never default-on.
+    gatheringAutoClone: url.searchParams.get('autoClone') === '1',
     textOnly: url.searchParams.get('textOnly') === '1',
     awaitInit: url.searchParams.get('awaitInit') === '1',
   };
@@ -962,6 +964,17 @@ async function handleClientConnection(
     return safeWsSend(clientWs, JSON.stringify(payload));
   };
 
+  const sendDevConfigAck = (
+    ack: LiveDevConfigUpdateResult | void | null | undefined
+  ) => {
+    if (!ack) return;
+    sendJson({
+      type: 'devConfigAck',
+      appliedDevConfig: ack.appliedDevConfig,
+      pendingRestartKeys: ack.pendingRestartKeys,
+    });
+  };
+
   const closeBridge = () => {
     const bridge = activeBridge;
     activeBridge = null;
@@ -1181,9 +1194,11 @@ async function handleClientConnection(
       if (result.genderUpdate) {
         params.enSpeakerGender = result.genderUpdate.enSpeakerGender;
         params.thSpeakerGender = result.genderUpdate.thSpeakerGender;
-        activeBridge?.onGenderUpdate(
-          result.genderUpdate.enSpeakerGender,
-          result.genderUpdate.thSpeakerGender
+        sendDevConfigAck(
+          activeBridge?.onGenderUpdate(
+            result.genderUpdate.enSpeakerGender,
+            result.genderUpdate.thSpeakerGender
+          )
         );
         return;
       }
@@ -1199,7 +1214,7 @@ async function handleClientConnection(
       }
       if (result.toneUpdate) {
         params.tone = result.toneUpdate;
-        activeBridge?.onToneUpdate(result.toneUpdate);
+        sendDevConfigAck(activeBridge?.onToneUpdate(result.toneUpdate));
         return;
       }
       if (result.memoryUpdate) {
@@ -1215,7 +1230,7 @@ async function handleClientConnection(
         if (result.memoryUpdate.pausePacing) {
           params.pausePacing = result.memoryUpdate.pausePacing;
         }
-        activeBridge?.updateMemory?.(result.memoryUpdate);
+        sendDevConfigAck(activeBridge?.updateMemory?.(result.memoryUpdate));
         return;
       }
       if (result.ambientUpdate) {
@@ -1266,7 +1281,9 @@ async function handleClientConnection(
       }
       if (result.partnerProfileUpdate !== undefined) {
         params.partnerProfile = result.partnerProfileUpdate ?? undefined;
-        activeBridge.updatePartnerProfile?.(result.partnerProfileUpdate);
+        sendDevConfigAck(
+          activeBridge.updatePartnerProfile?.(result.partnerProfileUpdate)
+        );
         return;
       }
       if (result.playbackProgress) {

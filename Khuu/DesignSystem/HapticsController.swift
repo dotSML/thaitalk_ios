@@ -15,17 +15,45 @@ public enum KhuuHapticCue: Sendable, Hashable {
     case connectionWarning
 }
 
+/// Tracks which CoreHaptics engine is currently running by identity so stopped/reset
+/// callbacks from a stale engine can never clear a newer engine's running state.
+internal final class HapticEngineRunningTracker: @unchecked Sendable {
+    private let runningIdLock = OSAllocatedUnfairLock<ObjectIdentifier?>(initialState: nil)
+
+    func markRunning(_ engine: AnyObject) {
+        let id = ObjectIdentifier(engine)
+        runningIdLock.withLock { $0 = id }
+    }
+
+    func markStopped(_ engine: AnyObject) {
+        markStopped(id: ObjectIdentifier(engine))
+    }
+
+    func markStopped(id: ObjectIdentifier) {
+        runningIdLock.withLock { current in
+            if current == id {
+                current = nil
+            }
+        }
+    }
+
+    func isRunning(_ engine: AnyObject) -> Bool {
+        let id = ObjectIdentifier(engine)
+        return runningIdLock.withLock { $0 == id }
+    }
+
+    func reset() {
+        runningIdLock.withLock { $0 = nil }
+    }
+}
+
 /// CoreHaptics engine with tactile voice-lifecycle cues and UIKit fallback.
 /// Defers engine startup until first cue or explicit foreground resume.
 @MainActor
 public final class HapticsController {
     public var isEnabled: Bool = true
     private var engine: CHHapticEngine?
-    private let engineRunningLock = OSAllocatedUnfairLock(initialState: false)
-    private var isEngineRunning: Bool {
-        get { engineRunningLock.withLock { $0 } }
-        set { engineRunningLock.withLock { $0 = newValue } }
-    }
+    private let runningTracker = HapticEngineRunningTracker()
     private let supportsHaptics: Bool
     private var lastPlayedAtMs: [KhuuHapticCue: Double] = [:]
 
@@ -49,13 +77,13 @@ public final class HapticsController {
         if engine == nil {
             createEngineIfNeeded()
         }
-        guard let engine, !isEngineRunning else { return }
+        guard let engine, !runningTracker.isRunning(engine) else { return }
         do {
             try engine.start()
-            isEngineRunning = true
+            runningTracker.markRunning(engine)
         } catch {
+            runningTracker.markStopped(engine)
             self.engine = nil
-            self.isEngineRunning = false
         }
     }
 
@@ -80,17 +108,17 @@ public final class HapticsController {
         }
 
         do {
-            if !isEngineRunning {
+            if !runningTracker.isRunning(engine) {
                 try engine.start()
-                isEngineRunning = true
+                runningTracker.markRunning(engine)
             }
             let pattern = try buildPattern(for: cue)
             let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
             // Recreate cleanly on next cue after CoreHaptics / mediaserverd failure.
+            runningTracker.markStopped(engine)
             self.engine = nil
-            self.isEngineRunning = false
             playFallbackUIKit(cue)
         }
     }
@@ -100,13 +128,14 @@ public final class HapticsController {
         do {
             let eng = try CHHapticEngine(audioSession: AVAudioSession.sharedInstance())
             let engId = ObjectIdentifier(eng)
-            let runningFlag = engineRunningLock
+            let tracker = runningTracker
             eng.playsHapticsOnly = true
             eng.isAutoShutdownEnabled = true
-            // Update the running flag synchronously on the CoreHaptics callback queue so a
-            // synchronous PTT-down haptic never observes a stale `true` before the MainActor hops.
+            // Update the running identity synchronously on the CoreHaptics callback queue so a
+            // synchronous PTT-down haptic never observes a stale `true` before the MainActor hops,
+            // and a stale engine callback can never clear a newer engine's running state.
             eng.stoppedHandler = { [weak self] reason in
-                runningFlag.withLock { $0 = false }
+                tracker.markStopped(id: engId)
                 Task { @MainActor [weak self] in
                     guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
                     if reason != .idleTimeout {
@@ -115,17 +144,17 @@ public final class HapticsController {
                 }
             }
             eng.resetHandler = { [weak self] in
-                runningFlag.withLock { $0 = false }
+                tracker.markStopped(id: engId)
                 Task { @MainActor [weak self] in
                     guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
                     self.engine = nil
                 }
             }
             self.engine = eng
-            self.isEngineRunning = false
+            tracker.reset()
         } catch {
             self.engine = nil
-            self.isEngineRunning = false
+            runningTracker.reset()
         }
     }
 

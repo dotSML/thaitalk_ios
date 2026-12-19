@@ -2,6 +2,29 @@ import Foundation
 import Security
 import os
 
+/// Serializes keychain reads/mutations per store account so duplicate recovery
+/// never races another writer in the same process (Security calls remain synchronous).
+private final class KeychainAccountLockRegistry: @unchecked Sendable {
+    private let tableLock = NSLock()
+    private var locks: [String: NSLock] = [:]
+
+    func withLock<T>(for account: String, _ body: () throws -> T) rethrows -> T {
+        let accountLock: NSLock
+        tableLock.lock()
+        if let existing = locks[account] {
+            accountLock = existing
+        } else {
+            let created = NSLock()
+            locks[account] = created
+            accountLock = created
+        }
+        tableLock.unlock()
+        accountLock.lock()
+        defer { accountLock.unlock() }
+        return try body()
+    }
+}
+
 /// Injection seam for `KeychainStore` so tests can run deterministically even when
 /// unsigned Simulator builds return `errSecMissingEntitlement` from Security.framework.
 internal protocol KeychainBacking: Sendable {
@@ -44,32 +67,52 @@ private struct SecurityKeychainBacking: KeychainBacking {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return
+        func updateItem() -> OSStatus {
+            SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
         }
-        if updateStatus == errSecItemNotFound {
+        func addItem() -> OSStatus {
             var addQuery = query
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             addQuery[kSecValueData as String] = data
-            var addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            if addStatus == errSecDuplicateItem {
-                // A concurrent writer inserted the item after our SecItemUpdate probe.
-                let deleteStatus = SecItemDelete(query as CFDictionary)
-                if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
-                    Self.logger.error("Keychain duplicate recovery delete failed (OSStatus \(deleteStatus)) for account \(account, privacy: .public)")
-                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(deleteStatus))
-                }
-                addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            }
-            guard addStatus == errSecSuccess else {
-                Self.logger.error("Keychain add failed (OSStatus \(addStatus)) for account \(account, privacy: .public)")
-                throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
-            }
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        func failure(_ status: OSStatus) -> NSError {
+            NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+
+        let updateStatus = updateItem()
+        if updateStatus == errSecSuccess {
             return
         }
-        Self.logger.error("Keychain update failed (OSStatus \(updateStatus)) for account \(account, privacy: .public)")
-        throw NSError(domain: NSOSStatusErrorDomain, code: Int(updateStatus))
+        guard updateStatus == errSecItemNotFound else {
+            Self.logger.error("Keychain update failed (OSStatus \(updateStatus)) for account \(account, privacy: .public)")
+            throw failure(updateStatus)
+        }
+        let addStatus = addItem()
+        if addStatus == errSecSuccess {
+            return
+        }
+        if addStatus == errSecDuplicateItem {
+            // A concurrent writer inserted the item after our update probe. Retry update in place
+            // instead of deleting (which could lose a concurrent secret on a failed re-add).
+            let retryUpdate = updateItem()
+            if retryUpdate == errSecSuccess {
+                return
+            }
+            if retryUpdate == errSecItemNotFound {
+                // Item was deleted concurrently; a single retry add is safe.
+                let retryAdd = addItem()
+                if retryAdd == errSecSuccess {
+                    return
+                }
+                Self.logger.error("Keychain add retry failed (OSStatus \(retryAdd)) for account \(account, privacy: .public)")
+                throw failure(retryAdd)
+            }
+            Self.logger.error("Keychain duplicate recovery update failed (OSStatus \(retryUpdate)) for account \(account, privacy: .public)")
+            throw failure(retryUpdate)
+        }
+        Self.logger.error("Keychain add failed (OSStatus \(addStatus)) for account \(account, privacy: .public)")
+        throw failure(addStatus)
     }
 
     func delete(service: String, account: String) {
@@ -147,6 +190,7 @@ public final class KeychainStore: Sendable {
 
     private let service: String
     private let backend: any KeychainBacking
+    private let accountLocks = KeychainAccountLockRegistry()
 
     public init(service: String = "ee.personal.khuu") {
         self.service = service
@@ -174,16 +218,25 @@ public final class KeychainStore: Sendable {
     }
 
     public func readData(for key: SecretKey) -> Data? {
-        backend.readData(service: service, account: key.account)
+        let account = key.account
+        return accountLocks.withLock(for: account) {
+            backend.readData(service: service, account: account)
+        }
     }
 
     /// Atomically updates an existing Keychain entry via `SecItemUpdate`, falling back to `SecItemAdd`
     /// only on `errSecItemNotFound` so an existing secret is never deleted if writing fails.
     public func saveData(_ data: Data, for key: SecretKey) throws {
-        try backend.saveData(data, service: service, account: key.account)
+        let account = key.account
+        try accountLocks.withLock(for: account) {
+            try backend.saveData(data, service: service, account: account)
+        }
     }
 
     public func delete(for key: SecretKey) {
-        backend.delete(service: service, account: key.account)
+        let account = key.account
+        accountLocks.withLock(for: account) {
+            backend.delete(service: service, account: account)
+        }
     }
 }

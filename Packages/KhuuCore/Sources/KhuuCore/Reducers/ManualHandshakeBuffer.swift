@@ -5,6 +5,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
     private struct State {
         var mode: String?
         var isReady: Bool = false
+        var handshakeInProgress: Bool = false
         var bufferedFrames: [String] = []
         var bufferedBytes: Int = 0
     }
@@ -61,6 +62,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         lock.withLock { state in
             state.mode = mode
             state.isReady = false
+            state.handshakeInProgress = false
             state.bufferedFrames.removeAll(keepingCapacity: false)
             state.bufferedBytes = 0
         }
@@ -94,20 +96,41 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         }
     }
 
-    /// Delivers control + coalesced pre-ready audio while holding the lock so live frames
-    /// cannot overtake the handshake queue; only then flips `isReady = true`.
+    /// Delivers control + coalesced pre-ready audio while preventing live frames from
+    /// overtaking the handshake queue. Callbacks run outside the lock; any frames accepted
+    /// reentrantly/concurrently during callbacks are buffered and drained before ready.
     public func markReadyAndDrain(
         deliverControl: () -> Void,
         sendAudio: ([String]) -> Void
     ) {
+        var initialChunks: [String]?
         lock.withLock { state in
-            guard !state.isReady else { return }
-            deliverControl()
-            let chunks = Self.coalesceFrames(state.bufferedFrames)
+            guard !state.isReady, !state.handshakeInProgress else { return }
+            state.handshakeInProgress = true
+            initialChunks = Self.coalesceFrames(state.bufferedFrames)
             state.bufferedFrames.removeAll(keepingCapacity: false)
             state.bufferedBytes = 0
-            sendAudio(chunks)
-            state.isReady = true
+        }
+        guard let initialChunks else { return }
+
+        deliverControl()
+        sendAudio(initialChunks)
+
+        while true {
+            var nextChunks: [String]?
+            lock.withLock { state in
+                guard state.handshakeInProgress else { return }
+                if state.bufferedFrames.isEmpty {
+                    state.handshakeInProgress = false
+                    state.isReady = true
+                    return
+                }
+                nextChunks = Self.coalesceFrames(state.bufferedFrames)
+                state.bufferedFrames.removeAll(keepingCapacity: false)
+                state.bufferedBytes = 0
+            }
+            guard let nextChunks else { break }
+            sendAudio(nextChunks)
         }
     }
 }

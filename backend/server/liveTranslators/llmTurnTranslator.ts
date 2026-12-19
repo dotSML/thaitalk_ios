@@ -14,18 +14,17 @@ import {
 import {
   cleanLiveTranscript,
   deloopTranscript,
-  isInterpreterMetaCommentary,
 } from '../../src/utils/liveTranscriptLogic.ts';
 import { resolveNativeTtsModel } from '../../src/utils/requestResilience.ts';
-import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
 import {
   checkEntitySurvival,
   extractStreamingTtsChunk,
-  isInvalidLiveTranslationOutput,
-  isStaleContextParrotOutput,
   shouldBufferShortTurnOutput,
-  shouldReleaseLiveOpeningBuffer,
 } from '../../src/utils/sonioxLiveLogic.ts';
+import {
+  evaluateLiveOutputGate,
+  shouldReleaseLiveOutputBuffer,
+} from '../liveOutputGate.ts';
 import {
   resolveSonioxFastSpeakerGender,
   resolveSonioxTtsVoice,
@@ -39,6 +38,7 @@ import type {
   UnifiedStreamTextTranslationFn,
 } from '../liveBridgeTypes.ts';
 import {
+  TranslationGuardrailError,
   streamLiveTextTranslation,
   streamNativeSpeech,
 } from '../translationService.ts';
@@ -241,6 +241,7 @@ export function createLlmTurnTranslator(
     // Cache-stable systemInstruction (scenePreset + memory, NO dynamic recentContext)
     const { systemInstruction, turnPrompt } = buildLiveLlmTurnPrompts({
       partnerLang: host.params.partnerLang,
+      partnerProfile: host.getPartnerProfile(),
       tone: currentTone,
       enSpeakerGender: currentEnGender,
       thSpeakerGender: currentThGender,
@@ -324,6 +325,7 @@ export function createLlmTurnTranslator(
     let guardrailEmitted = false;
     let guardrailRejectionDetail: { reason: string; detail?: string } | null =
       null;
+    let streamGuardrailEventEmitted = false;
     let pendingTtsAppend = '';
 
     const emitGuardrailRejectionOnce = () => {
@@ -584,47 +586,44 @@ export function createLlmTurnTranslator(
           signal: activeTurn.streamAbort.signal,
           isAborted: () =>
             host.isClosedOrAborted() || activeTurn.streamAbort.signal.aborted,
+          sourceText: mtInputText,
+          targetLang,
+          partnerLang: host.params.partnerLang,
+          knownTerms: knownCopyThroughTerms,
+          turnId,
+          onGuardrailEvent: (event) => {
+            streamGuardrailEventEmitted = true;
+            if (!guardrailRejectionDetail) {
+              guardrailRejectionDetail = {
+                reason: event.reason ?? 'meta_commentary',
+                ...(event.detail ? { detail: event.detail } : {}),
+              };
+            }
+            emitGuardrailRejectionOnce();
+          },
           onTextDelta: (delta) => {
             if (!delta || host.isClosedOrAborted() || rejectedEarly) return;
             if (firstDeltaAt === null) {
               firstDeltaAt = Date.now();
             }
             accumulatedText += delta;
-            const streamingGuardrail = evaluateTranslationGuardrail({
-              sourceText: mtInputText,
+            const streamingVerdict = evaluateLiveOutputGate({
               outputText: accumulatedText,
+              sourceText: mtInputText,
               targetLang,
               sourceLang,
+              partnerLang: host.params.partnerLang,
+              isFinal: false,
+              knownTerms: knownCopyThroughTerms,
+              recentContext: recentContextSnapshot,
             });
-            if (!streamingGuardrail.ok) {
+            if (!streamingVerdict.ok) {
               guardrailRejectionDetail = {
-                reason: streamingGuardrail.reason ?? 'meta_commentary',
-                ...(streamingGuardrail.detail
-                  ? { detail: streamingGuardrail.detail }
+                reason: streamingVerdict.reason ?? 'meta_commentary',
+                ...(streamingVerdict.detail
+                  ? { detail: streamingVerdict.detail }
                   : {}),
               };
-            }
-            if (
-              isInterpreterMetaCommentary(
-                accumulatedText,
-                mtInputText,
-                host.params.partnerLang
-              ) ||
-              !streamingGuardrail.ok ||
-              isInvalidLiveTranslationOutput({
-                outputText: accumulatedText,
-                sourceText: mtInputText,
-                targetLang,
-                partnerLang: host.params.partnerLang,
-                isFinal: false,
-                knownTerms: knownCopyThroughTerms,
-              }) ||
-              isStaleContextParrotOutput({
-                outputText: accumulatedText,
-                sourceText: mtInputText,
-                recentContext: recentContextSnapshot,
-              })
-            ) {
               rejectedEarly = true;
               bufferedText = '';
               pendingTtsAppend = '';
@@ -646,11 +645,13 @@ export function createLlmTurnTranslator(
               bufferedText += delta;
               if (
                 !holdUntilTurnComplete &&
-                shouldReleaseLiveOpeningBuffer({
+                shouldReleaseLiveOutputBuffer({
                   outputText: accumulatedText,
                   sourceText: mtInputText,
                   targetLang,
+                  sourceLang,
                   partnerLang: host.params.partnerLang,
+                  knownTerms: knownCopyThroughTerms,
                   recentContext: recentContextSnapshot,
                 })
               ) {
@@ -685,7 +686,17 @@ export function createLlmTurnTranslator(
             host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
           }
         }
-        if (rejectedEarly) {
+        if (
+          rejectedEarly ||
+          streamGuardrailEventEmitted ||
+          textErr instanceof TranslationGuardrailError
+        ) {
+          if (!guardrailRejectionDetail && textErr instanceof TranslationGuardrailError) {
+            guardrailRejectionDetail = {
+              reason: textErr.reason ?? 'meta_commentary',
+              ...(textErr.detail ? { detail: textErr.detail } : {}),
+            };
+          }
           emitGuardrailRejectionOnce();
           console.warn(
             `[UnifiedLiveBridge] Rejected invalid/meta mid-stream output on turn ${turnId} (emitted=${activeTurn.emittedAnyOutput}).`
@@ -736,18 +747,22 @@ export function createLlmTurnTranslator(
         ? ''
         : deloopedOutput.text;
 
-      const finalGuardrail = finalText
-        ? evaluateTranslationGuardrail({
-            sourceText: mtInputText,
+      const finalVerdict = finalText
+        ? evaluateLiveOutputGate({
             outputText: finalText,
+            sourceText: mtInputText,
             targetLang,
             sourceLang,
+            partnerLang: host.params.partnerLang,
+            isFinal: true,
+            knownTerms: knownCopyThroughTerms,
+            recentContext: recentContextSnapshot,
           })
         : null;
-      if (finalGuardrail && !finalGuardrail.ok) {
+      if (finalVerdict && !finalVerdict.ok) {
         guardrailRejectionDetail = {
-          reason: finalGuardrail.reason ?? 'meta_commentary',
-          ...(finalGuardrail.detail ? { detail: finalGuardrail.detail } : {}),
+          reason: finalVerdict.reason ?? 'meta_commentary',
+          ...(finalVerdict.detail ? { detail: finalVerdict.detail } : {}),
         };
       }
 
@@ -755,25 +770,7 @@ export function createLlmTurnTranslator(
         rejectedEarly ||
         !streamResult.producedOutput ||
         !finalText ||
-        (finalGuardrail !== null && !finalGuardrail.ok) ||
-        isInterpreterMetaCommentary(
-          finalText,
-          mtInputText,
-          host.params.partnerLang
-        ) ||
-        isInvalidLiveTranslationOutput({
-          outputText: finalText,
-          sourceText: mtInputText,
-          targetLang,
-          partnerLang: host.params.partnerLang,
-          isFinal: true,
-          knownTerms: knownCopyThroughTerms,
-        }) ||
-        isStaleContextParrotOutput({
-          outputText: finalText,
-          sourceText: mtInputText,
-          recentContext: recentContextSnapshot,
-        });
+        (finalVerdict !== null && !finalVerdict.ok);
 
       if (invalidFinal) {
         if (activeTurn.emittedAnyOutput || ttsState.started) {

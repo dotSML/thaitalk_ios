@@ -8,10 +8,7 @@ import {
   parseTranslationResponse,
   resolveVoiceNameForGender,
 } from '../src/utils/translationLogic.ts';
-import {
-  evaluateTranslationGuardrail,
-  type TranslationGuardrailReason,
-} from '../src/utils/translationGuardrail.ts';
+import { evaluateLiveOutputGate } from './liveOutputGate.ts';
 import type { PartnerProfile } from '../src/utils/translationPrompts.ts';
 import type {
   AnthropicThinkingMode,
@@ -44,10 +41,10 @@ import { getGeminiBetaClient, getGeminiClient } from './geminiClient.ts';
 import { openOpenRouterTextStream } from './openrouterClient.ts';
 
 export class TranslationGuardrailError extends Error {
-  readonly reason: TranslationGuardrailReason;
+  readonly reason: string;
   readonly detail?: string;
 
-  constructor(reason: TranslationGuardrailReason, detail?: string) {
+  constructor(reason: string, detail?: string) {
     super(
       `Translation rejected by deterministic guardrail (${reason}${
         detail ? `: ${detail}` : ''
@@ -69,6 +66,11 @@ export const STRICT_TRANSLATION_RESPONSE_SCHEMA = {
     source_lang: { type: Type.STRING, enum: ['en', 'th', 'other'] },
     target_lang: { type: Type.STRING, enum: ['en', 'th'] },
     translation: { type: Type.STRING },
+    phonetic: { type: Type.STRING },
+    alternatives: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
   },
   required: ['status', 'source_lang', 'target_lang', 'translation'],
 } as const;
@@ -193,10 +195,17 @@ export async function generateNativeTranslation(params: {
   const envPrimaryModel = process.env.KHUU_TRANSLATION_MODEL?.trim();
   const primaryModel =
     params.primaryModel?.trim() || envPrimaryModel || 'gemini-3.5-flash-lite';
-  const fallbackModel =
+  const configuredFallbackModel =
     params.fallbackModel?.trim() ||
-    process.env.KHUU_TRANSLATION_FALLBACK_MODEL?.trim() ||
-    'gemini-3.5-flash-lite';
+    process.env.KHUU_TRANSLATION_FALLBACK_MODEL?.trim();
+  // Never default the REST fallback to the same model as the primary attempt:
+  // a same-model fallback only retries the identical request and cannot recover
+  // from model-specific outages/rate limits.
+  const fallbackModel =
+    configuredFallbackModel ||
+    (primaryModel === 'gemini-4-hydrogen'
+      ? 'gemini-3.5-flash-lite'
+      : 'gemini-4-hydrogen');
 
   const runTranslation = async (
     model: string,
@@ -228,11 +237,13 @@ export async function generateNativeTranslation(params: {
     );
     const parsed = parseSchemaLockedTranslationResponse(response.text ?? '');
     if (parsed.status === 'translated') {
-      const verdict = evaluateTranslationGuardrail({
+      const verdict = evaluateLiveOutputGate({
         sourceText: params.text,
         outputText: parsed.translation,
         targetLang: target,
         sourceLang: detected,
+        partnerLang: partnerLang,
+        isFinal: true,
       });
       if (!verdict.ok) {
         throw new TranslationGuardrailError(
@@ -455,9 +466,20 @@ export interface StreamLiveTextTranslationParams {
   chunkStallTimeoutMs?: number;
   isAborted?: () => boolean;
   signal?: AbortSignal;
-  /** Optional deterministic guardrail context; when provided, final output is verified. */
+  /** Optional deterministic guardrail context; when provided, output is verified. */
   sourceText?: string;
   targetLang?: LanguageCode;
+  partnerLang?: PartnerLanguage;
+  knownTerms?: string[];
+  turnId?: number;
+  onGuardrailEvent?: (event: {
+    turnId?: number;
+    targetLang?: LanguageCode;
+    reason: string;
+    detail?: string;
+    action: 'rejected';
+    atMs?: number;
+  }) => void;
   onTextDelta: (delta: string) => void;
   /** Optional Gemini client override for deterministic unit testing. */
   aiClient?: {
@@ -718,6 +740,35 @@ export async function streamLiveTextTranslation(
     let fullText = '';
     let firstDeltaAt: number | null = null;
     let receivedTextInAttempt = false;
+    const pendingDeltas: string[] = [];
+    const validateStreamedText = (isFinal: boolean) =>
+      evaluateLiveOutputGate({
+        outputText: fullText,
+        sourceText: params.sourceText ?? '',
+        ...(params.targetLang ? { targetLang: params.targetLang } : {}),
+        partnerLang:
+          params.partnerLang ?? (params.targetLang === 'et' ? 'et' : 'en'),
+        isFinal,
+        ...(params.knownTerms ? { knownTerms: params.knownTerms } : {}),
+        ...(params.recentContext ? { recentContext: params.recentContext } : {}),
+      });
+    const rejectStreamedText = (
+      verdict: { reason?: string; detail?: string }
+    ): never => {
+      pendingDeltas.length = 0;
+      params.onGuardrailEvent?.({
+        ...(typeof params.turnId === 'number' ? { turnId: params.turnId } : {}),
+        ...(params.targetLang ? { targetLang: params.targetLang } : {}),
+        reason: verdict.reason ?? 'meta_commentary',
+        ...(verdict.detail ? { detail: verdict.detail } : {}),
+        action: 'rejected',
+        atMs: Date.now(),
+      });
+      throw new TranslationGuardrailError(
+        verdict.reason ?? 'meta_commentary',
+        verdict.detail
+      );
+    };
     const iterator = stream[Symbol.asyncIterator]();
     let abortedOrFailed = false;
     try {
@@ -744,9 +795,20 @@ export async function streamLiveTextTranslation(
           receivedTextInAttempt = true;
           streamedAny = true;
           fullText += delta;
-          params.onTextDelta(delta);
+          pendingDeltas.push(delta);
         }
       }
+      // Hold all streamed deltas until the complete accumulated output passes validation.
+      if (fullText.trim()) {
+        const finalVerdict = validateStreamedText(true);
+        if (!finalVerdict.ok) {
+          rejectStreamedText(finalVerdict);
+        }
+      }
+      for (const delta of pendingDeltas) {
+        params.onTextDelta(delta);
+      }
+      pendingDeltas.length = 0;
       return {
         text: fullText,
         ttftMs:
@@ -779,19 +841,6 @@ export async function streamLiveTextTranslation(
     if (!trimmed) {
       throw new Error('Empty streaming translation response.');
     }
-    if (trimmed && params.targetLang) {
-      const verdict = evaluateTranslationGuardrail({
-        sourceText: params.sourceText ?? '',
-        outputText: trimmed,
-        targetLang: params.targetLang,
-      });
-      if (!verdict.ok) {
-        throw new TranslationGuardrailError(
-          verdict.reason ?? 'meta_commentary',
-          verdict.detail
-        );
-      }
-    }
     return {
       producedOutput: true,
       fullText: trimmed,
@@ -820,19 +869,6 @@ export async function streamLiveTextTranslation(
           attemptFirstChunkTimeoutMs: fallbackFirstChunkTimeoutMs,
         });
         const trimmedFallback = fallbackAttempt.text.trim();
-        if (trimmedFallback && params.targetLang) {
-          const verdict = evaluateTranslationGuardrail({
-            sourceText: params.sourceText ?? '',
-            outputText: trimmedFallback,
-            targetLang: params.targetLang,
-          });
-          if (!verdict.ok) {
-            throw new TranslationGuardrailError(
-              verdict.reason ?? 'meta_commentary',
-              verdict.detail
-            );
-          }
-        }
         return {
           producedOutput: trimmedFallback.length > 0,
           fullText: trimmedFallback,

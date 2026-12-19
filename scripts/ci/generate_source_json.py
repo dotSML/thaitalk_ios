@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import plistlib
+import re
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -193,6 +194,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", args.version):
+        print(f"ERROR: Invalid --version '{args.version}' (expected 1-3 numeric components, e.g. 1.9.69).", file=sys.stderr)
+        return 1
+    if not re.fullmatch(r"[0-9]+", args.build_version) or int(args.build_version) <= 0:
+        print(f"ERROR: Invalid --build-version '{args.build_version}' (expected a positive integer).", file=sys.stderr)
+        return 1
     if not args.ipa.is_file():
         print(f"ERROR: IPA file not found: {args.ipa}", file=sys.stderr)
         return 1

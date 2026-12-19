@@ -81,6 +81,14 @@ public struct LiveSessionStartOptions: Sendable {
     }
 }
 
+public enum LiveReconnectReason: Sendable, Equatable {
+    case userRequested
+    case watchdog
+    case serverConfigChanged
+    case sampleRateChanged
+    case networkChanged
+}
+
 /// Protocol seam allowing deterministic unit testing of `ConversationViewModel` without real sockets.
 public protocol LiveWebSocketProviding: AnyObject, Sendable {
     var onFrame: (@Sendable (ServerLiveFrame) -> Void)? { get set }
@@ -94,7 +102,14 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     func updateOptions(_ options: LiveSessionStartOptions)
     func reconnectNowIfWaiting()
     func forceReconnect()
+    func forceReconnect(reason: LiveReconnectReason)
     func send(_ frame: ClientLiveFrame)
+}
+
+public extension LiveWebSocketProviding {
+    func forceReconnect(reason: LiveReconnectReason) {
+        forceReconnect()
+    }
 }
 
 /// Native `URLSessionWebSocketTask` client for `/ws/live-translate` with Bearer auth,
@@ -132,6 +147,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var lastSocketInputSampleRate: Int = 0
         var lastServerErrorMessage: String?
         var inFlightSends: Int = 0
+        var handshakePending: Bool = false
         var pendingFrames: [OutgoingFrame] = []
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
@@ -220,6 +236,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
+            state.handshakePending = false
             state.pendingFrames.removeAll(keepingCapacity: false)
             let t = state.task
             let r = state.receiveLoopTask
@@ -253,6 +270,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
+            state.handshakePending = false
             state.pendingFrames.removeAll(keepingCapacity: false)
             let t = state.task
             let r = state.receiveLoopTask
@@ -298,6 +316,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     /// Tears down a potentially half-open socket (e.g. Wi-Fi <-> Cellular interface switch) and reconnects immediately.
     public func forceReconnect() {
+        forceReconnect(reason: .userRequested)
+    }
+
+    public func forceReconnect(reason: LiveReconnectReason) {
         let info: (
             LiveSessionStartOptions,
             UInt64,
@@ -308,15 +330,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             (@Sendable (Int) -> Void)?
         )? = lock.withLock { state in
             guard !state.isExplicitlyClosed,
-                  let fallback = state.lastOptions,
-                  fallback.turnMode == "auto" else {
+                  let fallback = state.lastOptions else {
                 return nil
             }
             let opts = state.optionsProvider?() ?? fallback
             let sampleRateChanged = state.lastSocketInputSampleRate != 0
                 && state.lastSocketInputSampleRate != opts.inputSampleRate
+            let bypassCooldown = reason == .serverConfigChanged
+                || reason == .sampleRateChanged
+                || reason == .networkChanged
             let nowUptime = ProcessInfo.processInfo.systemUptime
-            guard sampleRateChanged || WebSocketReconnectPolicy.shouldAllowForceReconnect(
+            guard bypassCooldown || sampleRateChanged || WebSocketReconnectPolicy.shouldAllowForceReconnect(
                 lastForceReconnectUptime: state.lastForceReconnectUptime,
                 nowUptime: nowUptime
             ) else { return nil }
@@ -335,6 +359,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             state.inFlightSends = 0
+            state.handshakePending = false
             state.pendingFrames.removeAll(keepingCapacity: false)
             state.reconnectAttempt = 1
             state.activeGeneration &+= 1
@@ -384,7 +409,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         task: URLSessionWebSocketTask,
         generation: UInt64
     ) -> (TaskBox, UInt64, String)? {
-        guard !state.pendingFrames.isEmpty,
+        guard !state.handshakePending,
+              !state.pendingFrames.isEmpty,
               state.inFlightSends < Self.maxInFlightSends else {
             return nil
         }
@@ -412,6 +438,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 ),
                 into: &state
             )
+            guard !state.handshakePending else { return nil }
             return Self.dequeueFrameLocked(
                 &state,
                 task: task,
@@ -432,7 +459,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     return
                 }
                 let next: (TaskBox, UInt64, String)? = self.lock.withLock { state in
-                    guard state.activeGeneration == generation else { return nil }
+                    guard state.activeGeneration == generation,
+                          state.task === box.task else { return nil }
                     state.inFlightSends = max(0, state.inFlightSends - 1)
                     guard !state.isExplicitlyClosed, let task = state.task else { return nil }
                     return Self.dequeueFrameLocked(
@@ -533,6 +561,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
+            state.handshakePending = true
             state.pendingFrames.removeAll(keepingCapacity: false)
             return (true, prev)
         }
@@ -544,7 +573,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
         wsTask.resume()
 
-        // Immediately send sessionInit directly on THIS wsTask (never via self.send) to avoid cross-generation injection.
+        // Enqueue sessionInit on THIS wsTask through the same serial send queue used for
+        // all subsequent frames so control/audio traffic cannot race ahead of the handshake.
         let initFrame = ClientLiveFrame.sessionInit(
             enSpeakerName: options.enSpeakerName,
             thSpeakerName: options.thSpeakerName,
@@ -557,11 +587,25 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             partnerProfile: options.partnerProfile
         )
         let taskBox = TaskBox(wsTask)
-        if let initText = try? initFrame.encodeJSON() {
-            wsTask.send(.string(initText)) { [weak self] err in
-                if let err {
-                    self?.handleSendError(err, task: taskBox.task, generation: generation)
+        let initText = try? initFrame.encodeJSON()
+        sendCallQueue.async { [weak self] in
+            guard let self else { return }
+            if let initText {
+                taskBox.task.send(.string(initText)) { [weak self] err in
+                    if let err {
+                        self?.handleSendError(err, task: taskBox.task, generation: generation)
+                    }
                 }
+            }
+            let next: (TaskBox, UInt64, String)? = self.lock.withLock { state in
+                guard state.activeGeneration == generation,
+                      !state.isExplicitlyClosed,
+                      state.task === taskBox.task else { return nil }
+                state.handshakePending = false
+                return Self.dequeueFrameLocked(&state, task: taskBox.task, generation: generation)
+            }
+            if let next {
+                self.transmit(next.2, box: next.0, generation: next.1)
             }
         }
 

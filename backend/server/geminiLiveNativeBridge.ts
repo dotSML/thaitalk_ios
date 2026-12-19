@@ -35,6 +35,13 @@ import type {
   LiveTurnLanguagePair,
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
+import {
+  decodedBase64ByteLength,
+  evaluateLiveOutputGate,
+  LIVE_AUDIO_HOLD_BUDGET_MS,
+  MAX_PENDING_BASE64_AUDIO_BYTES,
+  shouldReleaseLiveOutputBuffer,
+} from './liveOutputGate.ts';
 
 export interface GeminiLiveNativeSessionLike {
   sendRealtimeInput(params: {
@@ -68,10 +75,10 @@ export interface GeminiLiveNativeBridgeOptions
 }
 
 const GEMINI_LIVE_NATIVE_CONNECT_TIMEOUT_MS = 12_000;
-const GEMINI_LIVE_NATIVE_AUDIO_TARGET_WAIT_MS = 250;
 const GEMINI_LIVE_NATIVE_OUTPUT_FALLBACK_MS = 2000;
 const GEMINI_LIVE_NATIVE_INPUT_ONLY_SETTLE_MS = 1500;
 const GEMINI_LIVE_NATIVE_INTERRUPTED_SETTLE_MS = 500;
+const MAX_NATIVE_HELD_AUDIO_CHUNKS = 32;
 
 async function defaultOpenGeminiLiveNativeSession(
   params: OpenGeminiLiveNativeSessionParams
@@ -187,6 +194,11 @@ interface NativeTurn {
   sourceLang?: LanguageCode;
   targetLang?: LanguageCode;
   pendingAudio: string[];
+  pendingAudioBytes: number;
+  bufferedTranscriptChunks: string[];
+  openingBufferOpen: boolean;
+  outputValidated: boolean;
+  guardrailRejected: boolean;
   hasAudio: boolean;
   hasModelActivity: boolean;
   cancelled: boolean;
@@ -258,6 +270,7 @@ export async function connectGeminiLiveNativeBridge(
   let currentTurn: NativeTurn | null = null;
   let session: GeminiLiveNativeSessionLike | null = null;
   let manualActivityOpen = false;
+  let suppressOutputUntilTurnComplete = false;
   const initialDevConfig = { ...(params.devConfig ?? {}) };
   const pendingRestartKeys = new Set<string>();
   let currentTone: ToneRegister = params.tone;
@@ -265,6 +278,27 @@ export async function connectGeminiLiveNativeBridge(
   let currentThGender: SpeakerGender = params.thSpeakerGender;
 
   const isInactive = () => closed || isAborted();
+
+  const knownTerms = (): string[] =>
+    [
+      params.enSpeakerName,
+      params.thSpeakerName,
+      ...(params.speakerMemory?.vocabulary ?? []),
+      ...(params.sessionGlossary
+        ? params.sessionGlossary.split(/[,;\n]/).map((term) => term.trim())
+        : []),
+    ].filter(
+      (term): term is string => typeof term === 'string' && term.trim().length >= 2
+    );
+
+  const clearPendingAudio = (turn: NativeTurn) => {
+    turn.pendingAudio.length = 0;
+    turn.pendingAudioBytes = 0;
+    if (turn.audioTargetTimer) {
+      clearTimeout(turn.audioTargetTimer);
+      turn.audioTargetTimer = null;
+    }
+  };
 
   const clearTurnTimers = (turn: NativeTurn) => {
     if (turn.completionTimer) {
@@ -303,6 +337,11 @@ export async function connectGeminiLiveNativeBridge(
       provisionalInputText: '',
       outputText: '',
       pendingAudio: [],
+      pendingAudioBytes: 0,
+      bufferedTranscriptChunks: [],
+      openingBufferOpen: true,
+      outputValidated: false,
+      guardrailRejected: false,
       hasAudio: false,
       hasModelActivity: false,
       cancelled: false,
@@ -315,11 +354,115 @@ export async function connectGeminiLiveNativeBridge(
     return turn;
   };
 
+  const validateTurnOutput = (
+    turn: NativeTurn,
+    isFinal: boolean
+  ) => {
+    const langs = updateTurnLangs(turn);
+    return evaluateLiveOutputGate({
+      outputText: turn.outputText,
+      sourceText: turn.inputText || turn.provisionalInputText,
+      targetLang: langs.targetLang,
+      sourceLang: langs.sourceLang,
+      partnerLang: params.partnerLang,
+      isFinal,
+      knownTerms: knownTerms(),
+      recentContext: params.recentContext,
+    });
+  };
+
+  const emitGuardrailReject = (
+    turn: NativeTurn,
+    verdict: { reason?: string; detail?: string }
+  ) => {
+    const langs = updateTurnLangs(turn);
+    options.onGuardrailEvent?.({
+      turnId: turn.id,
+      targetLang: langs.targetLang,
+      reason: verdict.reason ?? 'meta_commentary',
+      ...(verdict.detail ? { detail: verdict.detail } : {}),
+      action: 'rejected',
+      atMs: Date.now(),
+    });
+  };
+
+  const flushBufferedTranscripts = (turn: NativeTurn) => {
+    if (turn.bufferedTranscriptChunks.length === 0) return;
+    const langs = updateTurnLangs(turn);
+    turn.openingBufferOpen = false;
+    const chunks = turn.bufferedTranscriptChunks.splice(0);
+    for (const chunk of chunks) {
+      if (isInactive() || turn.completed || turn.guardrailRejected) break;
+      options.onOutputTranscript(chunk, turn.id, langs);
+    }
+  };
+
   const clearInputOnlyTimer = (turn: NativeTurn) => {
     if (turn.inputOnlyTimer) {
       clearTimeout(turn.inputOnlyTimer);
       turn.inputOnlyTimer = null;
     }
+  };
+
+  const completeTurn = (turn: NativeTurn, empty: boolean) => {
+    if (turn.completed || isInactive()) return;
+    turn.completed = true;
+    clearPendingAudio(turn);
+    clearTurnTimers(turn);
+    if (currentTurn === turn) currentTurn = null;
+    const langs = updateTurnLangs(turn);
+    options.onTurnComplete(empty, turn.id, {
+      sourceLang: langs.sourceLang,
+      targetLang: langs.targetLang,
+    });
+  };
+
+  const finalizeTurn = (turn: NativeTurn, emptyDefault: boolean) => {
+    if (turn.completed || isInactive()) return;
+    let empty = emptyDefault || turn.guardrailRejected;
+    if (
+      !turn.guardrailRejected &&
+      !suppressOutputUntilTurnComplete &&
+      turn.outputText.trim()
+    ) {
+      const verdict = validateTurnOutput(turn, true);
+      if (!verdict.ok) {
+        turn.guardrailRejected = true;
+        emitGuardrailReject(turn, verdict);
+        clearPendingAudio(turn);
+        turn.bufferedTranscriptChunks = [];
+        empty = true;
+      } else {
+        turn.outputValidated = true;
+        if (turn.openingBufferOpen) flushBufferedTranscripts(turn);
+        flushPendingAudio(turn);
+        empty = false;
+      }
+    }
+    if (turn.guardrailRejected) {
+      clearPendingAudio(turn);
+      turn.bufferedTranscriptChunks = [];
+      empty = true;
+    }
+    if (empty && !turn.outputValidated) {
+      // Never emit audio whose matching transcript was never validated.
+      clearPendingAudio(turn);
+    }
+    completeTurn(turn, empty);
+  };
+
+  const rejectTurn = (
+    turn: NativeTurn,
+    verdict: { reason?: string; detail?: string }
+  ) => {
+    if (turn.completed || turn.guardrailRejected) return;
+    turn.guardrailRejected = true;
+    turn.cancelled = true;
+    turn.bufferedTranscriptChunks = [];
+    clearPendingAudio(turn);
+    emitGuardrailReject(turn, verdict);
+    suppressOutputUntilTurnComplete = true;
+    completeTurn(turn, true);
   };
 
   const scheduleFallbackCompletion = (turn: NativeTurn, delayMs: number) => {
@@ -328,21 +471,12 @@ export async function connectGeminiLiveNativeBridge(
     turn.completionTimer = setTimeout(() => {
       turn.completionTimer = null;
       if (isInactive() || turn.completed) return;
-      completeTurn(turn, !turn.hasModelActivity && !turn.hasAudio && !turn.outputText);
+      finalizeTurn(
+        turn,
+        !turn.hasModelActivity && !turn.hasAudio && !turn.outputText
+      );
     }, delayMs);
     turn.completionTimer.unref?.();
-  };
-
-  const completeTurn = (turn: NativeTurn, empty: boolean) => {
-    if (turn.completed || isInactive()) return;
-    turn.completed = true;
-    clearTurnTimers(turn);
-    if (currentTurn === turn) currentTurn = null;
-    const langs = updateTurnLangs(turn);
-    options.onTurnComplete(empty, turn.id, {
-      sourceLang: langs.sourceLang,
-      targetLang: langs.targetLang,
-    });
   };
 
   const armInputOnlySettle = (turn: NativeTurn) => {
@@ -358,7 +492,7 @@ export async function connectGeminiLiveNativeBridge(
 
   const ensureTurnForInput = (): NativeTurn => {
     if (currentTurn && (currentTurn.completed || currentTurn.cancelled)) {
-      completeTurn(currentTurn, false);
+      completeTurn(currentTurn, Boolean(currentTurn.guardrailRejected));
     }
     return currentTurn && !currentTurn.completed ? currentTurn : createTurn();
   };
@@ -380,6 +514,8 @@ export async function connectGeminiLiveNativeBridge(
       isInactive() ||
       turn.completed ||
       turn.cancelled ||
+      turn.guardrailRejected ||
+      !turn.outputValidated ||
       outputMuted ||
       !data
     ) {
@@ -390,22 +526,32 @@ export async function connectGeminiLiveNativeBridge(
     options.onTurnProgress?.(turn.id);
   };
 
-  const flushPendingAudio = (turn: NativeTurn, force = false) => {
-    if (turn.pendingAudio.length === 0) return;
-    const directionLocked =
-      params.direction !== 'auto' ? params.direction : null;
+  const flushPendingAudio = (turn: NativeTurn) => {
     if (
-      !force &&
-      !directionLocked &&
-      !turn.inputText &&
-      !turn.provisionalInputText &&
-      !turn.outputText
+      !turn.outputValidated ||
+      turn.guardrailRejected ||
+      turn.cancelled ||
+      turn.completed ||
+      turn.pendingAudio.length === 0
     ) {
       return;
     }
+    if (turn.audioTargetTimer) {
+      clearTimeout(turn.audioTargetTimer);
+      turn.audioTargetTimer = null;
+    }
     const langs = updateTurnLangs(turn);
     const queued = turn.pendingAudio.splice(0);
+    turn.pendingAudioBytes = 0;
     for (const chunk of queued) {
+      if (
+        !turn.outputValidated ||
+        turn.guardrailRejected ||
+        turn.cancelled ||
+        turn.completed
+      ) {
+        break;
+      }
       emitAudioChunk(turn, chunk, langs.targetLang);
     }
   };
@@ -415,32 +561,53 @@ export async function connectGeminiLiveNativeBridge(
       isInactive() ||
       turn.completed ||
       turn.cancelled ||
+      turn.guardrailRejected ||
       outputMuted ||
       !data
     ) {
       return;
     }
     markModelActivity(turn);
-    const hasTextHint = Boolean(
-      turn.inputText || turn.provisionalInputText || turn.outputText
-    );
-    if (params.direction === 'auto' && !hasTextHint) {
-      turn.pendingAudio.push(data);
-      if (turn.pendingAudio.length > 32) turn.pendingAudio.shift();
-      if (!turn.audioTargetTimer) {
-        turn.audioTargetTimer = setTimeout(() => {
-          turn.audioTargetTimer = null;
-          flushPendingAudio(turn, true);
-        }, GEMINI_LIVE_NATIVE_AUDIO_TARGET_WAIT_MS);
-        turn.audioTargetTimer.unref?.();
-      }
+    if (turn.outputValidated) {
+      const langs = updateTurnLangs(turn);
+      emitAudioChunk(turn, data, langs.targetLang);
       return;
     }
-    const langs = updateTurnLangs(turn);
-    emitAudioChunk(turn, data, langs.targetLang);
+    // Audio-first: hold until the matching output transcript validates, bounded
+    // by time and decoded bytes; drop rather than speak unvalidated audio.
+    turn.pendingAudio.push(data);
+    turn.pendingAudioBytes += decodedBase64ByteLength(data);
+    while (
+      turn.pendingAudio.length > MAX_NATIVE_HELD_AUDIO_CHUNKS ||
+      turn.pendingAudioBytes > MAX_PENDING_BASE64_AUDIO_BYTES
+    ) {
+      const removed = turn.pendingAudio.shift();
+      if (removed === undefined) {
+        turn.pendingAudioBytes = 0;
+        break;
+      }
+      turn.pendingAudioBytes = Math.max(
+        0,
+        turn.pendingAudioBytes - decodedBase64ByteLength(removed)
+      );
+    }
+    if (!turn.audioTargetTimer) {
+      turn.audioTargetTimer = setTimeout(() => {
+        turn.audioTargetTimer = null;
+        if (turn.outputValidated) {
+          flushPendingAudio(turn);
+        } else {
+          // Budget expired with no validated transcript: prefer dropping audio.
+          turn.pendingAudio.length = 0;
+          turn.pendingAudioBytes = 0;
+        }
+      }, LIVE_AUDIO_HOLD_BUDGET_MS);
+      turn.audioTargetTimer.unref?.();
+    }
   };
 
   const handleInterimInput = (text: string) => {
+    suppressOutputUntilTurnComplete = false;
     const turn = ensureTurnForInput();
     turn.provisionalInputText = text;
     clearInputOnlyTimer(turn);
@@ -454,6 +621,7 @@ export async function connectGeminiLiveNativeBridge(
 
   const handleFinalInput = (text: string) => {
     if (!text) return;
+    suppressOutputUntilTurnComplete = false;
     const turn = ensureTurnForInput();
     if (turn.provisionalInputText) {
       options.onInputTranscript('', turn.id, {
@@ -473,19 +641,51 @@ export async function connectGeminiLiveNativeBridge(
   };
 
   const handleOutputText = (text: string) => {
-    if (!text) return;
+    if (!text || suppressOutputUntilTurnComplete || isInactive()) return;
     const turn = ensureTurn();
+    if (turn.guardrailRejected || turn.completed || turn.cancelled) return;
     markModelActivity(turn);
     turn.outputText += text;
+    const verdict = validateTurnOutput(turn, false);
+    if (!verdict.ok) {
+      rejectTurn(turn, verdict);
+      return;
+    }
+    turn.outputValidated = true;
     const langs = updateTurnLangs(turn);
+    if (turn.openingBufferOpen) {
+      turn.bufferedTranscriptChunks.push(text);
+      if (
+        shouldReleaseLiveOutputBuffer({
+          outputText: turn.outputText,
+          sourceText: turn.inputText || turn.provisionalInputText,
+          targetLang: langs.targetLang,
+          sourceLang: langs.sourceLang,
+          partnerLang: params.partnerLang,
+          knownTerms: knownTerms(),
+          recentContext: params.recentContext,
+        })
+      ) {
+        flushBufferedTranscripts(turn);
+      }
+    } else {
+      options.onOutputTranscript(text, turn.id, langs);
+    }
     flushPendingAudio(turn);
-    options.onOutputTranscript(text, turn.id, langs);
     scheduleFallbackCompletion(turn, GEMINI_LIVE_NATIVE_OUTPUT_FALLBACK_MS);
   };
 
   const handleOutputAudio = (data: string) => {
-    if (!data) return;
+    if (
+      !data ||
+      suppressOutputUntilTurnComplete ||
+      isInactive() ||
+      outputMuted
+    ) {
+      return;
+    }
     const turn = ensureTurn();
+    if (turn.guardrailRejected || turn.completed || turn.cancelled) return;
     markModelActivity(turn);
     turn.hasModelActivity = true;
     enqueueOrEmitAudio(turn, data);
@@ -501,26 +701,40 @@ export async function connectGeminiLiveNativeBridge(
         : currentTurn;
     if (!target) return;
     target.cancelled = true;
-    target.pendingAudio.length = 0;
-    if (target.audioTargetTimer) {
-      clearTimeout(target.audioTargetTimer);
-      target.audioTargetTimer = null;
-    }
+    clearPendingAudio(target);
   };
 
   const handleServerMessage = (message: LiveServerMessage) => {
     if (isInactive()) return;
+    const goAwayMessage = message as LiveServerMessage & {
+      goAway?: unknown;
+    };
+    if (goAwayMessage.goAway) {
+      // Server requested graceful restart; close proactively so the client reconnects.
+      if (closed) return;
+      closed = true;
+      if (currentTurn) {
+        clearTurnTimers(currentTurn);
+        clearPendingAudio(currentTurn);
+        currentTurn = null;
+      }
+      const active = session;
+      session = null;
+      try {
+        active?.close();
+      } catch {
+        // ignore
+      }
+      options.onRuntimeClose(1000, 'Gemini Live 1 Full received GoAway.');
+      return;
+    }
     const content = message.serverContent;
     if (!content) return;
 
     if (content.interrupted) {
       if (currentTurn) {
         currentTurn.cancelled = true;
-        currentTurn.pendingAudio.length = 0;
-        if (currentTurn.audioTargetTimer) {
-          clearTimeout(currentTurn.audioTargetTimer);
-          currentTurn.audioTargetTimer = null;
-        }
+        clearPendingAudio(currentTurn);
         scheduleFallbackCompletion(
           currentTurn,
           GEMINI_LIVE_NATIVE_INTERRUPTED_SETTLE_MS
@@ -550,9 +764,12 @@ export async function connectGeminiLiveNativeBridge(
 
     if (content.turnComplete) {
       if (currentTurn && !currentTurn.completed) {
-        const empty = !currentTurn.hasModelActivity && !currentTurn.outputText;
-        completeTurn(currentTurn, empty);
+        finalizeTurn(
+          currentTurn,
+          !currentTurn.hasModelActivity && !currentTurn.outputText
+        );
       }
+      suppressOutputUntilTurnComplete = false;
       manualActivityOpen = false;
     }
   };
@@ -610,6 +827,7 @@ export async function connectGeminiLiveNativeBridge(
     model: GEMINI_LIVE_NATIVE_FULL_MODEL_ID,
     sendAudioBase64: (base64Pcm: string) => {
       if (closed || isAborted() || !session || !base64Pcm) return;
+      suppressOutputUntilTurnComplete = false;
       const data = resamplePcm16Base64ForDuplex(base64Pcm, inputSampleRate);
       if (!data) return;
       try {
@@ -631,23 +849,32 @@ export async function connectGeminiLiveNativeBridge(
       finishManualActivityIfOpen();
     },
     onToneUpdate: (nextTone: ToneRegister) => {
-      if (nextTone === currentTone) return;
-      currentTone = nextTone;
-      pendingRestartKeys.add('tone');
+      if (nextTone !== currentTone) {
+        currentTone = nextTone;
+        pendingRestartKeys.add('tone');
+      }
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     onGenderUpdate: (
       nextEnGender: SpeakerGender,
       nextThGender: SpeakerGender
     ) => {
-      if (nextEnGender === currentEnGender && nextThGender === currentThGender) {
-        return;
+      if (nextEnGender !== currentEnGender || nextThGender !== currentThGender) {
+        currentEnGender = nextEnGender;
+        currentThGender = nextThGender;
+        pendingRestartKeys.add('gender');
       }
-      currentEnGender = nextEnGender;
-      currentThGender = nextThGender;
-      pendingRestartKeys.add('gender');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     onVoiceOutputUpdate: (muted: boolean) => {
       outputMuted = Boolean(muted);
+      if (outputMuted && currentTurn) clearPendingAudio(currentTurn);
     },
     onContextSeed: (_turns: ContextMessage[]) => {
       // System instruction is setup-only for Bidi Live 1 sessions.
@@ -664,9 +891,17 @@ export async function connectGeminiLiveNativeBridge(
     },
     updatePartnerProfile: (_profile: PartnerProfile | null) => {
       pendingRestartKeys.add('partnerProfile');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     updateMemory: (_update: SanitizedMemoryUpdate) => {
       pendingRestartKeys.add('memory');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     updateAmbient: (_update: SanitizedAmbientUpdate) => {
       // Model handles noise internally.
@@ -693,6 +928,7 @@ export async function connectGeminiLiveNativeBridge(
       closed = true;
       if (currentTurn) {
         clearTurnTimers(currentTurn);
+        clearPendingAudio(currentTurn);
         currentTurn = null;
       }
       const active = session;

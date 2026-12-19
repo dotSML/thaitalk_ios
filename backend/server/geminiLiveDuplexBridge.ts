@@ -14,7 +14,6 @@ import {
   buildGeminiLiveDuplexInteractionConfig,
   buildGeminiLiveDuplexInterpretationInstruction,
   resamplePcm16Base64ForDuplex,
-  resolveDuplexDirectionTarget,
   resolveDuplexLanguagePair,
 } from '../src/utils/geminiLiveDuplexLogic.ts';
 import type {
@@ -29,6 +28,13 @@ import type {
   LiveTurnLanguagePair,
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
+import {
+  decodedBase64ByteLength,
+  evaluateLiveOutputGate,
+  LIVE_AUDIO_HOLD_BUDGET_MS,
+  MAX_PENDING_BASE64_AUDIO_BYTES,
+  shouldReleaseLiveOutputBuffer,
+} from './liveOutputGate.ts';
 
 export interface DuplexSessionLike {
   readonly interactionId?: string;
@@ -67,7 +73,7 @@ const DUPLEX_MAX_QUEUED_AUDIO_CHUNKS = 64;
 const DUPLEX_MODEL_TURN_QUIET_MS = 700;
 const DUPLEX_MODEL_TURN_HARD_QUIET_MS = 1000;
 const DUPLEX_INPUT_ONLY_SETTLE_MS = 1500;
-const DUPLEX_AUDIO_TARGET_WAIT_MS = 250;
+const MAX_DUPLEX_HELD_AUDIO_CHUNKS = 32;
 
 function toDuplexSession(
   connection: {
@@ -118,6 +124,11 @@ interface DuplexTurn {
   sourceLang?: LanguageCode;
   targetLang?: LanguageCode;
   pendingAudio: string[];
+  pendingAudioBytes: number;
+  bufferedTranscriptChunks: string[];
+  openingBufferOpen: boolean;
+  outputValidated: boolean;
+  guardrailRejected: boolean;
   audioStreamActive: boolean;
   audioStopped: boolean;
   hasModelActivity: boolean;
@@ -185,6 +196,8 @@ export async function connectGeminiLiveDuplexBridge(
   const modelTranscripts = new Map<string, TranscriptState>();
   const streamToTurnId = new Map<string, number>();
   const pendingAudioWhileReconnecting: string[] = [];
+  let pendingAudioWhileReconnectingBytes = 0;
+  let suppressOutputUntilUserInput = false;
   const initialDevConfig = { ...(params.devConfig ?? {}) };
   let currentTone: ToneRegister = params.tone;
   let currentEnGender: SpeakerGender = params.enSpeakerGender;
@@ -231,6 +244,11 @@ export async function connectGeminiLiveDuplexBridge(
       finalInputText: '',
       outputText: '',
       pendingAudio: [],
+      pendingAudioBytes: 0,
+      bufferedTranscriptChunks: [],
+      openingBufferOpen: true,
+      outputValidated: false,
+      guardrailRejected: false,
       audioStreamActive: false,
       audioStopped: false,
       hasModelActivity: false,
@@ -271,9 +289,71 @@ export async function connectGeminiLiveDuplexBridge(
     return turn;
   };
 
+  const knownTerms = (): string[] =>
+    [
+      params.enSpeakerName,
+      params.thSpeakerName,
+      ...(params.speakerMemory?.vocabulary ?? []),
+      ...(params.sessionGlossary
+        ? params.sessionGlossary.split(/[,;\n]/).map((term) => term.trim())
+        : []),
+    ].filter(
+      (term): term is string => typeof term === 'string' && term.trim().length >= 2
+    );
+
+  const clearPendingAudio = (turn: DuplexTurn) => {
+    turn.pendingAudio.length = 0;
+    turn.pendingAudioBytes = 0;
+    if (turn.audioTargetTimer) {
+      clearTimeout(turn.audioTargetTimer);
+      turn.audioTargetTimer = null;
+    }
+  };
+
+  const validateTurnOutput = (turn: DuplexTurn, isFinal: boolean) => {
+    const langs = updateTurnLangs(turn);
+    return evaluateLiveOutputGate({
+      outputText: turn.outputText,
+      sourceText: turn.inputText || turn.provisionalInputText,
+      targetLang: langs.targetLang,
+      sourceLang: langs.sourceLang,
+      partnerLang: params.partnerLang,
+      isFinal,
+      knownTerms: knownTerms(),
+      recentContext: params.recentContext,
+    });
+  };
+
+  const emitGuardrailReject = (
+    turn: DuplexTurn,
+    verdict: { reason?: string; detail?: string }
+  ) => {
+    const langs = updateTurnLangs(turn);
+    options.onGuardrailEvent?.({
+      turnId: turn.id,
+      targetLang: langs.targetLang,
+      reason: verdict.reason ?? 'meta_commentary',
+      ...(verdict.detail ? { detail: verdict.detail } : {}),
+      action: 'rejected',
+      atMs: Date.now(),
+    });
+  };
+
+  const flushBufferedTranscripts = (turn: DuplexTurn) => {
+    if (turn.bufferedTranscriptChunks.length === 0) return;
+    const langs = updateTurnLangs(turn);
+    turn.openingBufferOpen = false;
+    const chunks = turn.bufferedTranscriptChunks.splice(0);
+    for (const chunk of chunks) {
+      if (isInactive() || turn.completed || turn.guardrailRejected) break;
+      options.onOutputTranscript(chunk, turn.id, langs);
+    }
+  };
+
   const completeTurn = (turn: DuplexTurn, empty: boolean) => {
     if (turn.completed || isInactive()) return;
     turn.completed = true;
+    clearPendingAudio(turn);
     clearTurnTimers(turn);
     removeFromOpenInputQueue(turn.id);
     if (activeOutputTurnId === turn.id) activeOutputTurnId = null;
@@ -281,13 +361,60 @@ export async function connectGeminiLiveDuplexBridge(
       if (mappedTurnId === turn.id) streamToTurnId.delete(streamId);
     }
     const langs = updateTurnLangs(turn);
-    options.onTurnComplete(empty, turn.id, {
+    options.onTurnComplete(turn.guardrailRejected ? true : empty, turn.id, {
       sourceLang: langs.sourceLang,
       targetLang: langs.targetLang,
     });
     // Completed/cancelled turns are terminal for all later events; drop them so the map
     // does not retain one entry per conversation turn for the lifetime of a long session.
     turns.delete(turn.id);
+  };
+
+  const rejectTurn = (
+    turn: DuplexTurn,
+    verdict: { reason?: string; detail?: string }
+  ) => {
+    if (turn.completed || turn.guardrailRejected) return;
+    turn.guardrailRejected = true;
+    turn.bufferedTranscriptChunks = [];
+    clearPendingAudio(turn);
+    emitGuardrailReject(turn, verdict);
+    suppressOutputUntilUserInput = true;
+    completeTurn(turn, true);
+  };
+
+  const finalizeTurn = (turn: DuplexTurn, emptyDefault: boolean) => {
+    if (turn.completed || isInactive()) return;
+    let empty = emptyDefault || turn.guardrailRejected;
+    if (
+      !turn.guardrailRejected &&
+      !suppressOutputUntilUserInput &&
+      turn.outputText.trim()
+    ) {
+      const verdict = validateTurnOutput(turn, true);
+      if (!verdict.ok) {
+        turn.guardrailRejected = true;
+        turn.bufferedTranscriptChunks = [];
+        clearPendingAudio(turn);
+        emitGuardrailReject(turn, verdict);
+        empty = true;
+      } else {
+        turn.outputValidated = true;
+        if (turn.openingBufferOpen) flushBufferedTranscripts(turn);
+        flushPendingAudio(turn);
+        empty = false;
+      }
+    }
+    if (turn.guardrailRejected) {
+      clearPendingAudio(turn);
+      turn.bufferedTranscriptChunks = [];
+      empty = true;
+    }
+    if (empty && !turn.outputValidated) {
+      // Never emit audio whose matching transcript was never validated.
+      clearPendingAudio(turn);
+    }
+    completeTurn(turn, empty);
   };
 
   const scheduleCompletion = (turn: DuplexTurn, delayMs: number) => {
@@ -297,10 +424,10 @@ export async function connectGeminiLiveDuplexBridge(
       turn.completionTimer = null;
       if (isInactive() || turn.completed) return;
       if (!turn.hasModelActivity && !turn.modelTranscriptStopped) {
-        completeTurn(turn, true);
+        finalizeTurn(turn, true);
         return;
       }
-      completeTurn(turn, false);
+      finalizeTurn(turn, false);
     }, delayMs);
     turn.completionTimer.unref?.();
   };
@@ -331,7 +458,16 @@ export async function connectGeminiLiveDuplexBridge(
     base64Pcm: string,
     targetLang: LanguageCode
   ) => {
-    if (isInactive() || turn.completed || turn.cancelled || outputMuted) return;
+    if (
+      isInactive() ||
+      turn.completed ||
+      turn.cancelled ||
+      turn.guardrailRejected ||
+      !turn.outputValidated ||
+      outputMuted
+    ) {
+      return;
+    }
     if (!base64Pcm) return;
     options.onAudioChunk(base64Pcm, turn.id, targetLang);
     turn.hasAudio = true;
@@ -339,61 +475,91 @@ export async function connectGeminiLiveDuplexBridge(
     options.onTurnProgress?.(turn.id);
   };
 
-  const flushPendingAudio = (turn: DuplexTurn, force = false) => {
-    if (turn.pendingAudio.length === 0) return;
-    const langs = updateTurnLangs(turn);
-    // In Auto mode wait for a transcript hint unless the short wait expired.
-    const directionTarget = resolveDuplexDirectionTarget(
-      params.direction,
-      params.partnerLang
-    );
+  const flushPendingAudio = (turn: DuplexTurn) => {
     if (
-      !force &&
-      params.direction === 'auto' &&
-      !directionTarget &&
-      !turn.inputText &&
-      !turn.provisionalInputText &&
-      !turn.outputText
+      !turn.outputValidated ||
+      turn.guardrailRejected ||
+      turn.cancelled ||
+      turn.completed ||
+      turn.pendingAudio.length === 0
     ) {
       return;
     }
+    if (turn.audioTargetTimer) {
+      clearTimeout(turn.audioTargetTimer);
+      turn.audioTargetTimer = null;
+    }
+    const langs = updateTurnLangs(turn);
     const queued = turn.pendingAudio.splice(0);
+    turn.pendingAudioBytes = 0;
     for (const chunk of queued) {
+      if (
+        !turn.outputValidated ||
+        turn.guardrailRejected ||
+        turn.cancelled ||
+        turn.completed
+      ) {
+        break;
+      }
       emitAudioChunk(turn, chunk, langs.targetLang);
     }
   };
 
   const enqueueOrEmitAudio = (turn: DuplexTurn, base64Pcm: string) => {
-    if (isInactive() || turn.completed || turn.cancelled || outputMuted) return;
+    if (
+      isInactive() ||
+      turn.completed ||
+      turn.cancelled ||
+      turn.guardrailRejected ||
+      outputMuted
+    ) {
+      return;
+    }
     if (!base64Pcm) return;
     markModelActivity(turn);
     turn.audioStreamActive = true;
     turn.audioStopped = false;
-    const directionTarget = resolveDuplexDirectionTarget(
-      params.direction,
-      params.partnerLang
-    );
-    const hasTextHint = Boolean(
-      turn.inputText || turn.provisionalInputText || turn.outputText
-    );
-    if (params.direction === 'auto' && !directionTarget && !hasTextHint) {
-      turn.pendingAudio.push(base64Pcm);
-      if (turn.pendingAudio.length > 32) turn.pendingAudio.shift();
-      if (!turn.audioTargetTimer) {
-        turn.audioTargetTimer = setTimeout(() => {
-          turn.audioTargetTimer = null;
-          flushPendingAudio(turn, true);
-        }, DUPLEX_AUDIO_TARGET_WAIT_MS);
-        turn.audioTargetTimer.unref?.();
-      }
+    if (turn.outputValidated) {
+      const langs = updateTurnLangs(turn);
+      emitAudioChunk(turn, base64Pcm, langs.targetLang);
       return;
     }
-    const langs = updateTurnLangs(turn);
-    emitAudioChunk(turn, base64Pcm, langs.targetLang);
+    // Audio-first: hold audio until the matching output transcript validates,
+    // bounded by time and decoded bytes; drop instead of speaking unvalidated output.
+    turn.pendingAudio.push(base64Pcm);
+    turn.pendingAudioBytes += decodedBase64ByteLength(base64Pcm);
+    while (
+      turn.pendingAudio.length > MAX_DUPLEX_HELD_AUDIO_CHUNKS ||
+      turn.pendingAudioBytes > MAX_PENDING_BASE64_AUDIO_BYTES
+    ) {
+      const removed = turn.pendingAudio.shift();
+      if (removed === undefined) {
+        turn.pendingAudioBytes = 0;
+        break;
+      }
+      turn.pendingAudioBytes = Math.max(
+        0,
+        turn.pendingAudioBytes - decodedBase64ByteLength(removed)
+      );
+    }
+    if (!turn.audioTargetTimer) {
+      turn.audioTargetTimer = setTimeout(() => {
+        turn.audioTargetTimer = null;
+        if (turn.outputValidated) {
+          flushPendingAudio(turn);
+        } else {
+          // Budget expired without a validated transcript: drop unvalidated audio.
+          turn.pendingAudio.length = 0;
+          turn.pendingAudioBytes = 0;
+        }
+      }, LIVE_AUDIO_HOLD_BUDGET_MS);
+      turn.audioTargetTimer.unref?.();
+    }
   };
 
   const onUserTranscriptStart = (transcriptId: string) => {
     if (userTranscripts.has(transcriptId)) return;
+    suppressOutputUntilUserInput = false;
     const turn = createTurn();
     userTranscripts.set(transcriptId, {
       turnId: turn.id,
@@ -424,7 +590,6 @@ export async function connectGeminiLiveDuplexBridge(
       state.interimText += text;
       turn.provisionalInputText = state.interimText;
       const langs = updateTurnLangs(turn);
-      flushPendingAudio(turn);
       options.onInputTranscript(state.interimText, turn.id, {
         ...langs,
         provisional: true,
@@ -454,12 +619,12 @@ export async function connectGeminiLiveDuplexBridge(
         echoFiltered: true,
       });
     }
-    flushPendingAudio(turn);
     if (!turn.hasModelActivity) armInputOnlySettle(turn);
   };
 
   const onModelTranscriptStart = (transcriptId: string) => {
     if (modelTranscripts.has(transcriptId)) return;
+    if (suppressOutputUntilUserInput) return;
     const turn = bindModelTurn();
     markModelActivity(turn);
     modelTranscripts.set(transcriptId, {
@@ -474,6 +639,7 @@ export async function connectGeminiLiveDuplexBridge(
     text: string,
     isFinalDelta: boolean
   ) => {
+    if (suppressOutputUntilUserInput) return;
     let state = modelTranscripts.get(transcriptId);
     if (!state) {
       onModelTranscriptStart(transcriptId);
@@ -481,7 +647,7 @@ export async function connectGeminiLiveDuplexBridge(
       if (!state) return;
     }
     const turn = turns.get(state.turnId);
-    if (!turn || turn.completed) return;
+    if (!turn || turn.completed || turn.guardrailRejected) return;
     markModelActivity(turn);
     if (isFinalDelta) {
       state.finalText += text;
@@ -490,7 +656,15 @@ export async function connectGeminiLiveDuplexBridge(
       state.interimText += text;
     }
     updateTurnLangs(turn);
-    flushPendingAudio(turn);
+    if (isFinalDelta) {
+      const verdict = validateTurnOutput(turn, false);
+      if (!verdict.ok) {
+        rejectTurn(turn, verdict);
+        return;
+      }
+      turn.outputValidated = turn.outputText.trim().length > 0;
+      if (turn.outputValidated) flushPendingAudio(turn);
+    }
     scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
   };
 
@@ -498,17 +672,51 @@ export async function connectGeminiLiveDuplexBridge(
     const state = modelTranscripts.get(transcriptId);
     if (!state) return;
     modelTranscripts.delete(transcriptId);
+    if (suppressOutputUntilUserInput) return;
     const turn = turns.get(state.turnId);
-    if (!turn || turn.completed) return;
+    if (!turn || turn.completed || turn.guardrailRejected) return;
     markModelActivity(turn);
     const finalText = (state.finalText || state.interimText).trim();
     turn.modelTranscriptStopped = true;
-    const langs = updateTurnLangs(turn);
-    if (finalText) {
-      options.onOutputTranscript(finalText, turn.id, langs);
-    } else if (turn.hasAudio) {
-      // Audio-only output: settle without an empty output transcript.
+    if (!finalText) {
+      clearPendingAudio(turn);
+      if (!turn.hasAudio) {
+        scheduleCompletion(turn, DUPLEX_MODEL_TURN_QUIET_MS);
+      } else {
+        scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+      }
+      return;
     }
+    if (!state.finalText) {
+      turn.outputText = (turn.outputText + finalText).slice(0, 8000);
+    }
+    updateTurnLangs(turn);
+    const verdict = validateTurnOutput(turn, true);
+    if (!verdict.ok) {
+      rejectTurn(turn, verdict);
+      return;
+    }
+    turn.outputValidated = true;
+    const langs = updateTurnLangs(turn);
+    if (turn.openingBufferOpen) {
+      turn.bufferedTranscriptChunks.push(finalText);
+      if (
+        shouldReleaseLiveOutputBuffer({
+          outputText: turn.outputText,
+          sourceText: turn.inputText || turn.provisionalInputText,
+          targetLang: langs.targetLang,
+          sourceLang: langs.sourceLang,
+          partnerLang: params.partnerLang,
+          knownTerms: knownTerms(),
+          recentContext: params.recentContext,
+        })
+      ) {
+        flushBufferedTranscripts(turn);
+      }
+    } else {
+      options.onOutputTranscript(finalText, turn.id, langs);
+    }
+    flushPendingAudio(turn);
     if (!turn.hasAudio) {
       // Transcript-only turn: complete promptly once stopped.
       scheduleCompletion(turn, DUPLEX_MODEL_TURN_QUIET_MS);
@@ -543,6 +751,7 @@ export async function connectGeminiLiveDuplexBridge(
     eventType: 'output.audio.start' | 'output.audio.append' | 'output.audio.stop',
     event: Record<string, unknown>
   ) => {
+    if (suppressOutputUntilUserInput) return;
     const streamId =
       typeof event.stream_id === 'string' ? event.stream_id : '_default';
     if (eventType === 'output.audio.start') {
@@ -581,6 +790,16 @@ export async function connectGeminiLiveDuplexBridge(
     if (isInactive()) return;
     const eventType =
       typeof event.event_type === 'string' ? event.event_type : '';
+    if (
+      eventType === 'goAway' ||
+      eventType === 'interaction.go_away' ||
+      eventType === 'interaction.goaway' ||
+      'goAway' in event ||
+      'go_away' in event
+    ) {
+      scheduleReconnect('server requested goAway');
+      return;
+    }
     if (!eventType) return;
 
     switch (eventType) {
@@ -665,11 +884,7 @@ export async function connectGeminiLiveDuplexBridge(
         : undefined;
     if (!target) return;
     target.cancelled = true;
-    target.pendingAudio.length = 0;
-    if (target.audioTargetTimer) {
-      clearTimeout(target.audioTargetTimer);
-      target.audioTargetTimer = null;
-    }
+    clearPendingAudio(target);
     if (activeOutputTurnId === target.id) activeOutputTurnId = null;
     // Keep stream mappings until output.audio.stop so trailing chunks for the
     // cancelled turn are dropped instead of re-binding to a fresh turn.
@@ -732,6 +947,7 @@ export async function connectGeminiLiveDuplexBridge(
   const flushPendingAudioWhileReconnecting = () => {
     if (!session || pendingAudioWhileReconnecting.length === 0) return;
     const queued = pendingAudioWhileReconnecting.splice(0);
+    pendingAudioWhileReconnectingBytes = 0;
     for (const data of queued) {
       void Promise.resolve(
         session.send({ event_type: 'input.audio.append', data })
@@ -845,13 +1061,24 @@ export async function connectGeminiLiveDuplexBridge(
       if (closed || isAborted() || !base64Pcm) return;
       const data = resamplePcm16Base64ForDuplex(base64Pcm, inputSampleRate);
       if (!data) return;
+      suppressOutputUntilUserInput = false;
       if (!session || reconnecting) {
         pendingAudioWhileReconnecting.push(data);
-        if (
+        pendingAudioWhileReconnectingBytes += decodedBase64ByteLength(data);
+        while (
           pendingAudioWhileReconnecting.length >
-          DUPLEX_MAX_QUEUED_AUDIO_CHUNKS
+            DUPLEX_MAX_QUEUED_AUDIO_CHUNKS ||
+          pendingAudioWhileReconnectingBytes > MAX_PENDING_BASE64_AUDIO_BYTES
         ) {
-          pendingAudioWhileReconnecting.shift();
+          const removed = pendingAudioWhileReconnecting.shift();
+          if (removed === undefined) {
+            pendingAudioWhileReconnectingBytes = 0;
+            break;
+          }
+          pendingAudioWhileReconnectingBytes = Math.max(
+            0,
+            pendingAudioWhileReconnectingBytes - decodedBase64ByteLength(removed)
+          );
         }
         return;
       }
@@ -873,23 +1100,34 @@ export async function connectGeminiLiveDuplexBridge(
       // Duplex is continuous; client mic end does not close the interaction.
     },
     onToneUpdate: (nextTone: ToneRegister) => {
-      if (nextTone === currentTone) return;
-      currentTone = nextTone;
-      pendingRestartKeys.add('tone');
+      if (nextTone !== currentTone) {
+        currentTone = nextTone;
+        pendingRestartKeys.add('tone');
+      }
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     onGenderUpdate: (
       nextEnGender: SpeakerGender,
       nextThGender: SpeakerGender
     ) => {
-      if (nextEnGender === currentEnGender && nextThGender === currentThGender) {
-        return;
+      if (nextEnGender !== currentEnGender || nextThGender !== currentThGender) {
+        currentEnGender = nextEnGender;
+        currentThGender = nextThGender;
+        pendingRestartKeys.add('gender');
       }
-      currentEnGender = nextEnGender;
-      currentThGender = nextThGender;
-      pendingRestartKeys.add('gender');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     onVoiceOutputUpdate: (muted: boolean) => {
       outputMuted = Boolean(muted);
+      if (outputMuted) {
+        for (const turn of turns.values()) clearPendingAudio(turn);
+      }
     },
     onContextSeed: (_turns: ContextMessage[]) => {
       // Context seeding is setup-only on Live Interactions.
@@ -906,9 +1144,17 @@ export async function connectGeminiLiveDuplexBridge(
     },
     updatePartnerProfile: (_profile: PartnerProfile | null) => {
       pendingRestartKeys.add('partnerProfile');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     updateMemory: (_update: SanitizedMemoryUpdate) => {
       pendingRestartKeys.add('memory');
+      return {
+        appliedDevConfig: {},
+        pendingRestartKeys: Array.from(pendingRestartKeys),
+      };
     },
     updateAmbient: (_update: SanitizedAmbientUpdate) => {
       // Duplex handles noise filtering internally.

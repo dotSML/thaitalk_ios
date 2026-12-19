@@ -27,11 +27,24 @@ import {
 } from '../src/utils/walkieLogic.ts';
 
 const MAX_MESSAGES_PER_ROOM = 200;
+const MAX_CLIENT_CLOCK_PAST_MS = 24 * 60 * 60 * 1000;
+// BE-7 deferred: SQLite access currently runs synchronously on the event loop.
+// Offloading DatabaseSync to a dedicated worker_threads worker while preserving
+// the synchronous WalkieStore/WalkieHub API is tracked as a follow-up; keep
+// store methods small and avoid wrapping multi-statement operations differently.
 
 export interface WalkieMemberAuthContext {
   roomCode: string;
   slot: WalkieMemberSlot;
   deviceId: string;
+}
+
+export interface WalkiePushSubscription {
+  roomCode: string;
+  slot: WalkieMemberSlot;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
 }
 
 export interface WalkieRoomSnapshot {
@@ -148,6 +161,7 @@ interface MessageRow {
   tone: string;
   input_mode: string;
   client_created_at_ms: number;
+  server_created_at_ms: number;
   updated_at_ms: number;
 }
 
@@ -243,12 +257,46 @@ function mapMemberRow(row: MemberRow): WalkieRoomMember {
   };
 }
 
+/**
+ * Returns the client-facing member view: push credentials stay server-internal
+ * and are never serialized into REST/WS payloads.
+ */
+function toPublicMember(member: WalkieRoomMember): WalkieRoomMember {
+  return {
+    slot: member.slot,
+    uid: member.uid,
+    deviceId: member.deviceId,
+    displayName: member.displayName,
+    lang: member.lang,
+    uiLocale: member.uiLocale,
+    gender: member.gender,
+    status: member.status,
+    voiceAutoPlay: member.voiceAutoPlay,
+    pushEnabled: member.pushEnabled,
+    lastSeenAtMs: member.lastSeenAtMs,
+    updatedAtMs: member.updatedAtMs,
+  };
+}
+
+function clampClientCreatedAtMs(raw: unknown, serverNow: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return serverNow;
+  }
+  const floor = Math.floor(raw);
+  const earliest = serverNow - MAX_CLIENT_CLOCK_PAST_MS;
+  return Math.max(earliest, Math.min(serverNow, floor));
+}
+
 function mapMessageRow(row: MessageRow, room: RoomRow): WalkieMessage {
   const senderSlot: WalkieMemberSlot =
     row.sender_slot === 'partner' ? 'partner' : 'creator';
   const allowedUids = room.partner_device_id
     ? [room.creator_device_id, room.partner_device_id]
     : [room.creator_device_id];
+  const serverCreatedAtMs =
+    row.server_created_at_ms > 0
+      ? row.server_created_at_ms
+      : row.client_created_at_ms;
   return {
     id: row.id,
     senderUid: row.sender_device_id,
@@ -265,33 +313,24 @@ function mapMessageRow(row: MessageRow, room: RoomRow): WalkieMessage {
     tone: sanitizeTone(row.tone),
     inputMode: row.input_mode === 'text' ? 'text' : 'voice',
     clientCreatedAtMs: row.client_created_at_ms,
+    serverCreatedAtMs,
   };
 }
 
-export class WalkieStoreError extends Error {
-  readonly status: number;
-
-  constructor(status: number, message: string) {
-    super(message);
-    this.name = 'WalkieStoreError';
-    this.status = status;
-  }
+function tableHasColumn(
+  db: DatabaseSync,
+  table: string,
+  column: string
+): boolean {
+  const rows = db
+    .prepare(`PRAGMA table_info(${table})`)
+    .all() as Array<{ name?: unknown }>;
+  return rows.some((row) => row.name === column);
 }
 
-export class WalkieStore {
-  private readonly db: DatabaseSync;
-  private closed = false;
-
-  constructor(dbPath: string) {
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    }
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
-
+const SCHEMA_MIGRATIONS: Array<(db: DatabaseSync) => void> = [
+  (db) => {
+    db.exec(`
       CREATE TABLE IF NOT EXISTS walkie_rooms (
         room_code TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -351,6 +390,79 @@ export class WalkieStore {
       CREATE INDEX IF NOT EXISTS idx_walkie_messages_room_time
         ON walkie_messages(room_code, client_created_at_ms DESC);
     `);
+  },
+  (db) => {
+    // Additive migration: authoritative server timestamp for ordering/pruning.
+    // Existing rows remain untouched (server_created_at_ms = 0) and queries fall
+    // back to client_created_at_ms only for legacy rows.
+    if (!tableHasColumn(db, 'walkie_messages', 'server_created_at_ms')) {
+      db.exec(
+        'ALTER TABLE walkie_messages ADD COLUMN server_created_at_ms INTEGER NOT NULL DEFAULT 0'
+      );
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_walkie_messages_room_server_time
+        ON walkie_messages(room_code, server_created_at_ms DESC, id DESC);
+    `);
+  },
+];
+
+export class WalkieStoreError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'WalkieStoreError';
+    this.status = status;
+  }
+}
+
+export class WalkieStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+    `);
+    this.runMigrations();
+  }
+
+  /**
+   * Ordered additive migrations tracked via PRAGMA user_version. Each migration
+   * runs in its own write transaction and bumps user_version only on success.
+   */
+  private runMigrations(): void {
+    const row = this.db.prepare('PRAGMA user_version').get() as
+      | { user_version?: number }
+      | undefined;
+    const current =
+      typeof row?.user_version === 'number' && Number.isFinite(row.user_version)
+        ? row.user_version
+        : 0;
+    for (
+      let version = current;
+      version < SCHEMA_MIGRATIONS.length;
+      version += 1
+    ) {
+      const migration = SCHEMA_MIGRATIONS[version];
+      if (!migration) continue;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        migration(this.db);
+        this.db.exec(`PRAGMA user_version = ${version + 1}`);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
   }
 
   ping(): boolean {
@@ -476,21 +588,36 @@ export class WalkieStore {
     const uiLocale = sanitizeLang(input.uiLocale, lang);
     const gender = sanitizeGender(input.gender, 'neutral');
 
-    // If caller presents a valid existing member token for this room, resume seamlessly
+    // If caller presents a valid existing member token for this room, resume seamlessly.
+    // Rotating an existing partner token is only allowed when the caller proves
+    // possession of the current valid partner token; deviceId alone is never proof.
     if (input.memberToken?.trim()) {
       const verified = this.verifyMemberToken(input.memberToken);
       if (verified && verified.roomCode === cleanCode) {
-        this.upsertMember({
-          roomCode: cleanCode,
-          slot: verified.slot,
-          status: 'online',
-        });
+        let memberToken = input.memberToken.trim();
+        if (verified.slot === 'partner') {
+          memberToken = createOpaqueMemberToken();
+          const tokenHash = hashToken(memberToken);
+          this.db
+            .prepare(
+              `UPDATE walkie_members
+               SET token_hash = ?, status = 'online', last_seen_at_ms = ?, updated_at_ms = ?
+               WHERE room_code = ? AND slot = 'partner'`
+            )
+            .run(tokenHash, now, now, cleanCode);
+        } else {
+          this.upsertMember({
+            roomCode: cleanCode,
+            slot: verified.slot,
+            status: 'online',
+          });
+        }
         const snap = this.getRoomSnapshot(cleanCode);
         if (snap) {
           return {
             ...snap,
             slot: verified.slot,
-            memberToken: input.memberToken.trim(),
+            memberToken,
             deviceId: verified.deviceId,
           };
         }
@@ -510,15 +637,16 @@ export class WalkieStore {
         throw new WalkieStoreError(404, 'Room not found. Double-check the 6-character code.');
       }
 
-      if (room.partner_device_id && room.partner_device_id !== deviceId) {
+      if (room.partner_device_id) {
+        // Already paired: never rotate/overwrite the partner token based on deviceId alone.
         throw new WalkieStoreError(
           409,
           'This room already has two paired devices.'
         );
       }
 
-      if (room.creator_device_id === deviceId && !room.partner_device_id) {
-        // Second tab on same device without token: allocate a fresh partner device id only if needed
+      if (room.creator_device_id === deviceId) {
+        // Second tab on same device without token: allocate a fresh partner device id
         effectiveDeviceId = generateDeviceId();
       }
 
@@ -526,46 +654,34 @@ export class WalkieStore {
       memberToken = createOpaqueMemberToken();
       const tokenHash = hashToken(memberToken);
 
-      if (!room.partner_device_id) {
-        this.db
-          .prepare(
-            `UPDATE walkie_rooms
-             SET partner_device_id = ?, member_count = 2, updated_at_ms = ?
-             WHERE room_code = ?`
-          )
-          .run(effectiveDeviceId, now, cleanCode);
+      this.db
+        .prepare(
+          `UPDATE walkie_rooms
+           SET partner_device_id = ?, member_count = 2, updated_at_ms = ?
+           WHERE room_code = ?`
+        )
+        .run(effectiveDeviceId, now, cleanCode);
 
-        this.db
-          .prepare(
-            `INSERT INTO walkie_members (
-               room_code, slot, device_id, token_hash, display_name,
-               lang, ui_locale, gender, status, voice_auto_play,
-               push_enabled, push_endpoint, push_p256dh, push_auth,
-               last_seen_at_ms, updated_at_ms
-             ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, 0, '', '', '', ?, ?)`
-          )
-          .run(
-            cleanCode,
-            effectiveDeviceId,
-            tokenHash,
-            displayName,
-            lang,
-            uiLocale,
-            gender,
-            now,
-            now
-          );
-      } else {
-        // Same partner device rejoining: rotate token cleanly
-        this.db
-          .prepare(
-            `UPDATE walkie_members
-             SET token_hash = ?, display_name = ?, lang = ?, ui_locale = ?,
-                 gender = ?, status = 'online', last_seen_at_ms = ?, updated_at_ms = ?
-             WHERE room_code = ? AND slot = 'partner'`
-          )
-          .run(tokenHash, displayName, lang, uiLocale, gender, now, now, cleanCode);
-      }
+      this.db
+        .prepare(
+          `INSERT INTO walkie_members (
+             room_code, slot, device_id, token_hash, display_name,
+             lang, ui_locale, gender, status, voice_auto_play,
+             push_enabled, push_endpoint, push_p256dh, push_auth,
+             last_seen_at_ms, updated_at_ms
+           ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, 0, '', '', '', ?, ?)`
+        )
+        .run(
+          cleanCode,
+          effectiveDeviceId,
+          tokenHash,
+          displayName,
+          lang,
+          uiLocale,
+          gender,
+          now,
+          now
+        );
 
       this.db.exec('COMMIT');
     } catch (err) {
@@ -617,7 +733,7 @@ export class WalkieStore {
 
     const members: Partial<Record<WalkieMemberSlot, WalkieRoomMember>> = {};
     for (const m of memberRows) {
-      const mapped = mapMemberRow(m);
+      const mapped = toPublicMember(mapMemberRow(m));
       members[mapped.slot] = mapped;
     }
 
@@ -625,7 +741,10 @@ export class WalkieStore {
       .prepare(
         `SELECT * FROM walkie_messages
          WHERE room_code = ?
-         ORDER BY client_created_at_ms ASC, id ASC
+         ORDER BY CASE WHEN server_created_at_ms > 0
+                       THEN server_created_at_ms
+                       ELSE client_created_at_ms END ASC,
+                  id ASC
          LIMIT ?`
       )
       .all(roomRow.room_code, MAX_MESSAGES_PER_ROOM) as unknown as MessageRow[];
@@ -635,6 +754,59 @@ export class WalkieStore {
       members,
       messages: messageRows.map((m) => mapMessageRow(m, roomRow)),
     };
+  }
+
+  getMemberPushSubscription(
+    roomCode: string,
+    slot: WalkieMemberSlot
+  ): WalkiePushSubscription | null {
+    const cleanCode = normalizeRoomCode(roomCode);
+    if (!isValidRoomCode(cleanCode)) return null;
+    const row = this.db
+      .prepare('SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?')
+      .get(cleanCode, slot) as MemberRow | undefined;
+    if (!row || row.push_enabled !== 1) return null;
+    const endpoint = normalizeAllowedPushEndpoint(row.push_endpoint);
+    const p256dh = clampString(row.push_p256dh, 256);
+    const auth = clampString(row.push_auth, 128);
+    if (!endpoint || !p256dh || !auth) return null;
+    return {
+      roomCode: row.room_code,
+      slot,
+      endpoint,
+      p256dh,
+      auth,
+    };
+  }
+
+  findPushSubscriptionByEndpoint(
+    roomCode: string,
+    endpoint: string
+  ): WalkiePushSubscription | null {
+    const cleanCode = normalizeRoomCode(roomCode);
+    if (!isValidRoomCode(cleanCode)) return null;
+    const normalizedEndpoint = normalizeAllowedPushEndpoint(endpoint);
+    if (!normalizedEndpoint) return null;
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM walkie_members WHERE room_code = ? AND push_enabled = 1'
+      )
+      .all(cleanCode) as unknown as MemberRow[];
+    for (const row of rows) {
+      const storedEndpoint = normalizeAllowedPushEndpoint(row.push_endpoint);
+      if (storedEndpoint !== normalizedEndpoint) continue;
+      const p256dh = clampString(row.push_p256dh, 256);
+      const auth = clampString(row.push_auth, 128);
+      if (!p256dh || !auth) continue;
+      return {
+        roomCode: row.room_code,
+        slot: row.slot === 'partner' ? 'partner' : 'creator',
+        endpoint: storedEndpoint,
+        p256dh,
+        auth,
+      };
+    }
+    return null;
   }
 
   updateRoomMeta(
@@ -774,7 +946,7 @@ export class WalkieStore {
     if (!updated) {
       throw new WalkieStoreError(404, 'Room member slot not found.');
     }
-    return mapMemberRow(updated);
+    return toPublicMember(mapMemberRow(updated));
   }
 
   createMessage(input: CreateWalkieMessageInput): {
@@ -793,17 +965,18 @@ export class WalkieStore {
     }
 
     const now = Date.now();
-    const clientCreatedAtMs =
-      typeof input.clientCreatedAtMs === 'number' &&
-      Number.isFinite(input.clientCreatedAtMs) &&
-      input.clientCreatedAtMs > 0
-        ? Math.floor(input.clientCreatedAtMs)
-        : now;
+    // Server time is authoritative for ordering and pruning. Client timestamps are
+    // kept only as a clamped display field and can never influence retention order.
+    const serverCreatedAtMs = now;
+    const clientCreatedAtMs = clampClientCreatedAtMs(
+      input.clientCreatedAtMs,
+      serverCreatedAtMs
+    );
     const rawId = typeof input.id === 'string' ? input.id.trim() : '';
     const id =
       rawId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawId)
         ? rawId
-        : createReverseChronoMessageId(clientCreatedAtMs);
+        : createReverseChronoMessageId(serverCreatedAtMs);
     const senderName = clampString(input.senderName || 'Khuu', 60) || 'Khuu';
     const phonetic = clampString(input.phonetic || '', 1000);
     const sourceLang = sanitizeLang(input.sourceLang, 'en');
@@ -814,13 +987,24 @@ export class WalkieStore {
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const collision = this.db
+        .prepare('SELECT room_code FROM walkie_messages WHERE id = ?')
+        .get(id) as { room_code?: string } | undefined;
+      if (collision) {
+        throw new WalkieStoreError(
+          409,
+          'Message ID already exists. Retry with a new message ID.'
+        );
+      }
+
       this.db
         .prepare(
           `INSERT INTO walkie_messages (
              id, room_code, sender_slot, sender_device_id, sender_name,
              source_lang, target_lang, original_text, translated_text,
-             phonetic, tone, input_mode, client_created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             phonetic, tone, input_mode, client_created_at_ms,
+             server_created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -836,6 +1020,7 @@ export class WalkieStore {
           tone,
           inputMode,
           clientCreatedAtMs,
+          serverCreatedAtMs,
           now
         );
 
@@ -847,14 +1032,17 @@ export class WalkieStore {
         )
         .run(preview, input.senderSlot, now, room.room_code);
 
-      // Keep message history bounded at MAX_MESSAGES_PER_ROOM
+      // Keep message history bounded at MAX_MESSAGES_PER_ROOM by server time.
       this.db
         .prepare(
           `DELETE FROM walkie_messages
            WHERE room_code = ? AND id NOT IN (
              SELECT id FROM walkie_messages
              WHERE room_code = ?
-             ORDER BY client_created_at_ms DESC, id DESC
+             ORDER BY CASE WHEN server_created_at_ms > 0
+                           THEN server_created_at_ms
+                           ELSE client_created_at_ms END DESC,
+                      id DESC
              LIMIT ?
            )`
         )
@@ -863,6 +1051,14 @@ export class WalkieStore {
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
+      if (err instanceof WalkieStoreError) throw err;
+      const message = err instanceof Error ? err.message : '';
+      if (/UNIQUE constraint failed|PRIMARY KEY/i.test(message)) {
+        throw new WalkieStoreError(
+          409,
+          'Message ID already exists. Retry with a new message ID.'
+        );
+      }
       throw err;
     }
 
@@ -950,7 +1146,37 @@ export class WalkieStore {
     if (slot !== 'creator') {
       throw new WalkieStoreError(403, 'Only the room creator can delete a room.');
     }
-    const clean = normalizeRoomCode(roomCode);
-    this.db.prepare('DELETE FROM walkie_rooms WHERE room_code = ?').run(clean);
+    const room = this.getRoomRow(roomCode);
+    if (!room) {
+      throw new WalkieStoreError(404, 'Room not found.');
+    }
+    this.db
+      .prepare('DELETE FROM walkie_rooms WHERE room_code = ?')
+      .run(room.room_code);
+  }
+
+  /**
+   * Deletes rooms that have been inactive for longer than maxAgeMs.
+   * Returns the deleted room codes so callers can notify/close sockets.
+   */
+  deleteAbandonedRooms(
+    maxAgeMs: number,
+    nowMs: number = Date.now()
+  ): string[] {
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return [];
+    if (!Number.isFinite(nowMs)) return [];
+    const cutoff = Math.floor(nowMs - maxAgeMs);
+    if (!Number.isFinite(cutoff)) return [];
+    const rows = this.db
+      .prepare('SELECT room_code FROM walkie_rooms WHERE updated_at_ms < ?')
+      .all(cutoff) as Array<{ room_code?: unknown }>;
+    const codes = rows
+      .map((row) => row.room_code)
+      .filter((code): code is string => typeof code === 'string' && code.length > 0);
+    if (codes.length === 0) return [];
+    this.db
+      .prepare('DELETE FROM walkie_rooms WHERE updated_at_ms < ?')
+      .run(cutoff);
+    return codes;
   }
 }

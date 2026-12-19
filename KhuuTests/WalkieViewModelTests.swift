@@ -9,10 +9,14 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         var createdPartnerLanguage: PartnerLanguage?
         var updatedRoomPartnerLanguage: PartnerLanguage?
         var sendDelayMs: Int = 0
+        var sendDelayOverrides: [String: Int] = [:]
         var ttsGenders: [SpeakerGender] = []
         var postedMessageIds: [String] = []
+        var postedMemberTokens: [String] = []
         var baseURLString: String = "https://khuu.test"
         var lastJoinMemberToken: String? = nil
+        var createMemberToken: String? = "member-tok-1"
+        var joinMemberToken: String? = "member-tok-2"
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -21,10 +25,21 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     var updatedRoomPartnerLanguage: PartnerLanguage? { lock.withLockUnchecked { $0.updatedRoomPartnerLanguage } }
     var ttsGenders: [SpeakerGender] { lock.withLockUnchecked { $0.ttsGenders } }
     var postedMessageIds: [String] { lock.withLockUnchecked { $0.postedMessageIds } }
+    var postedMemberTokens: [String] { lock.withLockUnchecked { $0.postedMemberTokens } }
     var lastJoinMemberToken: String? { lock.withLockUnchecked { $0.lastJoinMemberToken } }
 
-    func setSendDelay(ms: Int) { lock.withLockUnchecked { $0.sendDelayMs = ms } }
+    func setSendDelay(ms: Int, forText text: String? = nil) {
+        lock.withLockUnchecked { state in
+            if let text {
+                state.sendDelayOverrides[text] = ms
+            } else {
+                state.sendDelayMs = ms
+            }
+        }
+    }
     func setBaseURL(_ url: String) { lock.withLockUnchecked { $0.baseURLString = url } }
+    func setCreateMemberToken(_ token: String?) { lock.withLockUnchecked { $0.createMemberToken = token } }
+    func setJoinMemberToken(_ token: String?) { lock.withLockUnchecked { $0.joinMemberToken = token } }
 
     func currentBaseURLString() -> String { lock.withLockUnchecked { $0.baseURLString } }
     func currentAPIToken() -> String { "tok" }
@@ -40,7 +55,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     }
 
     func translateText(_ request: TranslateRequestDTO, walkieToken: String?) async throws -> TranslateResponseDTO {
-        let delay = lock.withLockUnchecked { $0.sendDelayMs }
+        let delay = lock.withLockUnchecked { $0.sendDelayOverrides[request.text] ?? $0.sendDelayMs }
         if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
         return TranslateResponseDTO(translation: "tx:\(request.text)", phonetic: "p", alternatives: [])
     }
@@ -70,7 +85,10 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         tone: ToneRegister,
         partnerLanguage: PartnerLanguage
     ) async throws -> WalkieRoomResponseDTO {
-        lock.withLockUnchecked { $0.createdPartnerLanguage = partnerLanguage }
+        let createToken = lock.withLockUnchecked { state -> String? in
+            state.createdPartnerLanguage = partnerLanguage
+            return state.createMemberToken
+        }
         let room = WalkieRoom(
             roomCode: "KH7M4P",
             name: roomName.isEmpty ? "Room" : roomName,
@@ -94,7 +112,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
             slot: .creator,
             members: ["creator": creator],
             messages: [],
-            memberToken: "member-tok-1"
+            memberToken: createToken
         )
     }
 
@@ -107,9 +125,12 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         uiLocale: LanguageCode,
         gender: SpeakerGender
     ) async throws -> WalkieRoomResponseDTO {
-        lock.withLockUnchecked { $0.lastJoinMemberToken = memberToken }
+        let joinToken = lock.withLockUnchecked { state -> String? in
+            state.lastJoinMemberToken = memberToken
+            return state.joinMemberToken
+        }
         let room = WalkieRoom(roomCode: roomCode, name: "Joined", creatorUid: "other")
-        return WalkieRoomResponseDTO(room: room, slot: .partner, members: [:], messages: [], memberToken: "member-tok-2")
+        return WalkieRoomResponseDTO(room: room, slot: .partner, members: [:], messages: [], memberToken: joinToken)
     }
 
     func updateWalkieRoom(
@@ -164,7 +185,10 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         inputMode: String,
         id: String?
     ) async throws -> WalkieMessage {
-        lock.withLockUnchecked { $0.postedMessageIds.append(id ?? "") }
+        lock.withLockUnchecked { state in
+            state.postedMessageIds.append(id ?? "")
+            state.postedMemberTokens.append(memberToken)
+        }
         return WalkieMessage(
             id: id ?? "msg-\(UUID().uuidString)",
             senderUid: "u1",
@@ -193,6 +217,9 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
         var presences: [WalkieMemberStatus] = []
+        var connectedRoomCodes: [String] = []
+        var connectedMemberTokens: [String] = []
+        var disconnectCount: Int = 0
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -207,9 +234,17 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
     }
 
     var presences: [WalkieMemberStatus] { lock.withLockUnchecked { $0.presences } }
+    var connectedRoomCodes: [String] { lock.withLockUnchecked { $0.connectedRoomCodes } }
+    var connectedMemberTokens: [String] { lock.withLockUnchecked { $0.connectedMemberTokens } }
+    var disconnectCount: Int { lock.withLockUnchecked { $0.disconnectCount } }
 
-    func connect(roomCode: String, memberToken: String) {}
-    func disconnect() {}
+    func connect(roomCode: String, memberToken: String) {
+        lock.withLockUnchecked { state in
+            state.connectedRoomCodes.append(roomCode)
+            state.connectedMemberTokens.append(memberToken)
+        }
+    }
+    func disconnect() { lock.withLockUnchecked { $0.disconnectCount += 1 } }
     func reconnectNowIfNeeded(roomCode: String?, memberToken: String?) {}
     func forceReconnect() {}
     func sendPresence(_ status: WalkieMemberStatus) { lock.withLockUnchecked { $0.presences.append(status) } }
@@ -219,8 +254,11 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
 private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
     private struct State {
         var startCaptureCount: Int = 0
+        var stopCaptureCount: Int = 0
+        var playWavCallCount: Int = 0
         var autoCompletePlayback: Bool = true
         var lastPlaybackRate: Float? = nil
+        var lastPlaybackBus: AudioOutputBus? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -233,7 +271,10 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     var isVoiceProcessingActive: Bool { true }
     var isDualRouteChannelMapApplied: Bool { false }
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
+    var stopCaptureCount: Int { lock.withLockUnchecked { $0.stopCaptureCount } }
+    var playWavCallCount: Int { lock.withLockUnchecked { $0.playWavCallCount } }
     var lastPlaybackRate: Float? { lock.withLockUnchecked { $0.lastPlaybackRate } }
+    var lastPlaybackBus: AudioOutputBus? { lock.withLockUnchecked { $0.lastPlaybackBus } }
 
     func setAutoCompletePlayback(_ enabled: Bool) {
         lock.withLockUnchecked { $0.autoCompletePlayback = enabled }
@@ -252,7 +293,9 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     func startCapture(clearManualBuffer: Bool) {
         lock.withLockUnchecked { $0.startCaptureCount += 1 }
     }
-    func stopCapture() {}
+    func stopCapture() {
+        lock.withLockUnchecked { $0.stopCaptureCount += 1 }
+    }
     func stopAll() {}
     func startMicModeProbe() async throws {}
     func stopMicModeProbe() {}
@@ -261,6 +304,8 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         let shouldComplete = lock.withLockUnchecked { state -> Bool in
             state.lastPlaybackRate = playbackRate
+            state.lastPlaybackBus = bus
+            state.playWavCallCount += 1
             return state.autoCompletePlayback
         }
         if shouldComplete {
@@ -646,5 +691,355 @@ final class WalkieViewModelTests: XCTestCase {
         let otherKey = KeychainStore.SecretKey.walkieMemberToken(roomCode: "KH7M4P", serverScope: otherScope)
         XCTAssertEqual(env.keychain.readString(for: otherKey), "member-tok-2")
         XCTAssertEqual(env.keychain.readString(for: originalKey), "member-tok-1")
+    }
+
+    func testRoomSwitchMidSendResetsSessionAndOldCleanupDoesNotClobberNewSend() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        env.api.setSendDelay(ms: 120, forText: "old")
+        env.api.setSendDelay(ms: 180, forText: "fresh")
+
+        let oldTask = Task { @MainActor in
+            await vm.sendTextMessage("old", speakerMemory: SpeakerMemory())
+        }
+        var spins = 0
+        while !vm.isSending && spins < 100 {
+            try? await Task.sleep(for: .milliseconds(2))
+            spins += 1
+        }
+        XCTAssertTrue(vm.isSending)
+
+        // Deep-link/join switch while the old room has an in-flight send.
+        await vm.joinRoom(code: "NEW666")
+        XCTAssertEqual(vm.room?.roomCode, "NEW666")
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(env.ws.connectedRoomCodes.last, "NEW666")
+        XCTAssertEqual(env.ws.connectedMemberTokens.last, "member-tok-2")
+        XCTAssertGreaterThanOrEqual(env.ws.disconnectCount, 1)
+
+        let newTask = Task { @MainActor in
+            await vm.sendTextMessage("fresh", speakerMemory: SpeakerMemory())
+        }
+        spins = 0
+        while !vm.isSending && spins < 100 {
+            try? await Task.sleep(for: .milliseconds(2))
+            spins += 1
+        }
+        XCTAssertTrue(vm.isSending)
+
+        let oldSent = await oldTask.value
+        XCTAssertFalse(oldSent)
+        // Old send cleanup is token-scoped and must not clear the new room's in-flight send.
+        XCTAssertTrue(vm.isSending)
+        XCTAssertTrue(vm.messages.isEmpty)
+
+        let newSent = await newTask.value
+        XCTAssertTrue(newSent)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(vm.messages.map(\.originalText), ["fresh"])
+        XCTAssertEqual(env.api.postedMessageIds.count, 1)
+        XCTAssertEqual(env.api.postedMemberTokens, ["member-tok-2"])
+        XCTAssertEqual(vm.room?.roomCode, "NEW666")
+    }
+
+    func testRoomSwitchMidRecordingStopsCaptureAndNewRoomStartsClean() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertNotNil(vm.recordingStartedAt)
+        XCTAssertEqual(env.engine.startCaptureCount, 1)
+
+        await vm.joinRoom(code: "NEW666")
+
+        XCTAssertEqual(vm.room?.roomCode, "NEW666")
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertNil(vm.recordingStartedAt)
+        XCTAssertEqual(vm.audioLevel, 0)
+        XCTAssertFalse(vm.isVoiceDetected)
+        XCTAssertEqual(vm.connectionState, .disconnected)
+        XCTAssertEqual(env.engine.stopCaptureCount, 1)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+        XCTAssertGreaterThanOrEqual(env.ws.disconnectCount, 1)
+        XCTAssertEqual(env.ws.connectedRoomCodes.last, "NEW666")
+        XCTAssertEqual(env.ws.connectedMemberTokens.last, "member-tok-2")
+
+        // New room starts clean: a fresh PTT must not be blocked by leaked recording flags.
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertEqual(env.engine.startCaptureCount, 2)
+        vm.cancelVoiceRecording()
+        XCTAssertFalse(vm.isRecordingVoice)
+    }
+
+    func testRoomResponseWithoutMemberTokenSurfacesErrorAndDoesNotMarkRoomUsable() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        env.api.setJoinMemberToken(nil)
+        await vm.joinRoom(code: "BADTKN")
+        XCTAssertNil(vm.room)
+        XCTAssertNil(vm.savedRoomCode)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(env.ws.connectedRoomCodes.isEmpty)
+
+        env.api.setCreateMemberToken("   ")
+        await vm.createRoom()
+        XCTAssertNil(vm.room)
+        XCTAssertNil(vm.savedRoomCode)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertTrue(env.ws.connectedRoomCodes.isEmpty)
+    }
+
+    func testLeavingWalkieVisibilityCancelsPTTAndSendsOfflinePresence() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertEqual(env.ws.presences.map(\.rawValue), ["speaking"])
+
+        vm.isWalkieVisible = false // background or switching away from Walkie
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertEqual(env.engine.stopCaptureCount, 1)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+        XCTAssertEqual(env.ws.presences.map(\.rawValue), ["speaking", "offline"])
+
+        vm.isWalkieVisible = true
+        XCTAssertEqual(env.ws.presences.map(\.rawValue), ["speaking", "offline", "online"])
+
+        vm.isWalkieVisible = false
+        XCTAssertEqual(env.ws.presences.last?.rawValue, "offline")
+    }
+
+    func testPTTFinishAndCancelDeactivateAudioSession() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 0)
+        vm.cancelVoiceRecording()
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+        XCTAssertEqual(env.engine.stopCaptureCount, 1)
+        XCTAssertEqual(env.ws.presences.last?.rawValue, "online")
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        await vm.finishVoiceRecording(speakerMemory: SpeakerMemory())
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 2)
+        XCTAssertEqual(env.ws.presences.last?.rawValue, "online")
+    }
+
+    func testReplayDeactivatesAudioRouteWithoutBreakingActiveCapture() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        let msg = WalkieMessage(
+            id: "m-replay",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi",
+            translatedText: "สวัสดี",
+            clientCreatedAtMs: 1000
+        )
+
+        await vm.replayMessage(msg, slow: false)
+        var spins = 0
+        while vm.audioRouteDeactivationCount == 0 && spins < 100 {
+            try? await Task.sleep(for: .milliseconds(5))
+            spins += 1
+        }
+        XCTAssertEqual(env.engine.playWavCallCount, 1)
+        XCTAssertEqual(env.engine.lastPlaybackBus, AudioOutputBus.defaultBus)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+
+        env.engine.setAutoCompletePlayback(false)
+        await vm.replayMessage(msg, slow: true)
+        XCTAssertNotNil(vm.replayingMessageId)
+        XCTAssertEqual(env.engine.playWavCallCount, 2)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+        vm.stopReplay()
+        XCTAssertNil(vm.replayingMessageId)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 2)
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        let deactivationsBeforeStopReplay = vm.audioRouteDeactivationCount
+        vm.stopReplay()
+        // Stopping replay must not deactivate an active PTT capture.
+        XCTAssertEqual(vm.audioRouteDeactivationCount, deactivationsBeforeStopReplay)
+        XCTAssertTrue(vm.isRecordingVoice)
+        vm.cancelVoiceRecording()
+        XCTAssertEqual(vm.audioRouteDeactivationCount, deactivationsBeforeStopReplay + 1)
+    }
+
+    func testDualRouteOutputBusResolutionMatchesLiveRouting() {
+        var settings = UserSettings()
+        let splitTopology = DualRouteChannelTopology(
+            primarySpeakerChannels: [0],
+            secondaryEarbudChannels: [1],
+            totalOutputChannels: 2
+        )
+
+        settings.dualRouteOutputPolicy = .splitByLanguage
+        settings.dualRouteWearer = .partner
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .th,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .speakerOnly
+        )
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .et,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .et
+            ),
+            .earbudsOnly
+        )
+
+        settings.dualRouteWearer = .thai
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .th,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .speakerOnly
+        )
+
+        settings.dualRouteOutputPolicy = .both
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .defaultBus
+        )
+
+        settings.dualRouteOutputPolicy = .earbudsOnly
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .dualRouteWhisper,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+
+        settings.dualRouteOutputPolicy = .splitByLanguage
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .tabletopSpeakerphone,
+                topology: splitTopology,
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .defaultBus
+        )
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .dualRouteWhisper,
+                topology: DualRouteChannelTopology(),
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .defaultBus
+        )
+
+        settings.dualRouteWearer = .partner
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .en,
+                effectiveProfile: .sharedAirPods,
+                topology: DualRouteChannelTopology(),
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .th,
+                effectiveProfile: .sharedAirPods,
+                topology: DualRouteChannelTopology(),
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .speakerOnly
+        )
+        settings.dualRouteWearer = .thai
+        XCTAssertEqual(
+            WalkieViewModel.dualRouteOutputBus(
+                for: .th,
+                effectiveProfile: .sharedAirPods,
+                topology: DualRouteChannelTopology(),
+                settings: settings,
+                partnerLanguage: .en
+            ),
+            .earbudsOnly
+        )
     }
 }

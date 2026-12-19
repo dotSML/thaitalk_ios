@@ -12,8 +12,26 @@ on:
       - "backend/server.ts"
       - "backend/server/**"
       - "backend/src/**"
+      - "backend/public/**"
       - "backend/index.html"
+      - "backend/tsconfig.json"
       - "backend/vite.config.ts"
+      - "backend/firebase-applet-config.json"
+      - ".github/workflows/backend-image.yml"
+  pull_request:
+    paths:
+      - "backend/Dockerfile"
+      - "backend/.dockerignore"
+      - "backend/package.json"
+      - "backend/package-lock.json"
+      - "backend/server.ts"
+      - "backend/server/**"
+      - "backend/src/**"
+      - "backend/public/**"
+      - "backend/index.html"
+      - "backend/tsconfig.json"
+      - "backend/vite.config.ts"
+      - "backend/firebase-applet-config.json"
       - ".github/workflows/backend-image.yml"
   workflow_dispatch:
 
@@ -26,12 +44,41 @@ concurrency:
 
 jobs:
   docker:
-    name: Build & Push docker.io/stenml/khuu
+    name: Verify, Smoke-Test & Build docker.io/stenml/khuu
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Lint backend
+        working-directory: backend
+        run: npm run lint
+
+      - name: Test backend
+        working-directory: backend
+        run: npm test
+
+      - name: Build backend production web bundle
+        working-directory: backend
+        env:
+          VITE_WALKIE_BACKEND: server
+        run: npm run build
+
+      - name: Build image, run fail-closed/auth smoke checks
+        run: bash backend/scripts/ci/smoke_container.sh khuu-smoke:ci
 
       - name: Check Docker Hub credentials
         id: creds
@@ -49,7 +96,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Login to Docker Hub
-        if: steps.creds.outputs.can_push == 'true'
+        if: github.event_name != 'pull_request' && steps.creds.outputs.can_push == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME || 'stenml' }}
@@ -58,17 +105,21 @@ jobs:
       - name: Compute image tags
         id: tags
         run: |
+          set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
-          TAGS="docker.io/stenml/khuu:latest,docker.io/stenml/khuu:sha-${SHORT_SHA}"
+          TAGS="docker.io/stenml/khuu:sha-${SHORT_SHA}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             SEMVER="${GITHUB_REF#refs/tags/v}"
+            # Tag builds never move the mutable :latest tag.
             TAGS="${TAGS},docker.io/stenml/khuu:${SEMVER}"
+          else
+            TAGS="${TAGS},docker.io/stenml/khuu:latest"
           fi
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
-      - name: Build (and push when DOCKERHUB_TOKEN is set)
+      - name: Build (and push on branch/tag builds when credentials exist)
         uses: docker/build-push-action@v6
         with:
           context: backend
-          push: ${{ steps.creds.outputs.can_push == 'true' }}
+          push: ${{ github.event_name != 'pull_request' && steps.creds.outputs.can_push == 'true' }}
           tags: ${{ steps.tags.outputs.tags }}

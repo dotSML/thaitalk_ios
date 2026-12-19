@@ -189,3 +189,147 @@ test('Walkie REST + /ws/walkie supports host auth, partner QR join without globa
     else process.env.KHUU_API_TOKEN = prevToken;
   }
 });
+
+test('Walkie bridge redacts push credentials, requires current token for partner rotation, and deletes only for creator', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-bridge-hardening-token';
+  try {
+    await withWalkieServer(async ({ baseUrl, wsUrl }) => {
+      const createRes = await fetch(`${baseUrl}/api/walkie/rooms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer walkie-bridge-hardening-token',
+        },
+        body: JSON.stringify({
+          deviceId: 'dev_bridgehst1',
+          displayName: 'Alex',
+          lang: 'en',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const created = (await createRes.json()) as {
+        room: { roomCode: string };
+        memberToken: string;
+      };
+      const roomCode = created.room.roomCode;
+
+      const joinRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'dev_bridgeprt1',
+          displayName: 'May',
+          lang: 'th',
+        }),
+      });
+      assert.equal(joinRes.status, 200);
+      const joined = (await joinRes.json()) as { memberToken: string };
+
+      const endpoint = 'https://fcm.googleapis.com/fcm/send/bridge-push-endpoint-123456';
+      const patchRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/member`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Walkie-Token': joined.memberToken,
+        },
+        body: JSON.stringify({
+          pushEnabled: true,
+          pushEndpoint: endpoint,
+          pushP256dh: 'bridge-secret-p256dh',
+          pushAuth: 'bridge-secret-auth',
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchRaw = await patchRes.text();
+      assert.equal(patchRaw.includes('pushEndpoint'), false);
+      assert.equal(patchRaw.includes('pushP256dh'), false);
+      assert.equal(patchRaw.includes('pushAuth'), false);
+      assert.equal(patchRaw.includes('bridge-secret-p256dh'), false);
+
+      const snapshotRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        headers: { 'X-Walkie-Token': created.memberToken },
+      });
+      assert.equal(snapshotRes.status, 200);
+      const snapshotRaw = await snapshotRes.text();
+      assert.equal(snapshotRaw.includes('pushEndpoint'), false);
+      assert.equal(snapshotRaw.includes('pushP256dh'), false);
+      assert.equal(snapshotRaw.includes('pushAuth'), false);
+      assert.equal(snapshotRaw.includes('bridge-secret-p256dh'), false);
+
+      const snapshotEvent = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+          headers: { 'X-Walkie-Token': joined.memberToken },
+        });
+        ws.on('message', (raw) => {
+          const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          if (parsed.type === 'snapshot') {
+            ws.close();
+            resolve(parsed);
+          }
+        });
+        ws.on('error', reject);
+      });
+      const wsMembers = snapshotEvent.members as Record<string, Record<string, unknown>>;
+      for (const member of Object.values(wsMembers)) {
+        assert.equal('pushEndpoint' in member, false);
+        assert.equal('pushP256dh' in member, false);
+        assert.equal('pushAuth' in member, false);
+      }
+
+      // Rejoin with known deviceId but no token -> 409 (no rotation from deviceId alone).
+      const rejoinNoToken = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/join`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'dev_bridgeprt1',
+          displayName: 'May',
+          lang: 'th',
+        }),
+      });
+      assert.equal(rejoinNoToken.status, 409);
+
+      // Rejoin with valid current partner token rotates the token.
+      const rejoinWithToken = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/join`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Walkie-Token': joined.memberToken,
+        },
+        body: JSON.stringify({
+          deviceId: 'dev_bridgeprt1',
+          displayName: 'May',
+          lang: 'th',
+        }),
+      });
+      assert.equal(rejoinWithToken.status, 200);
+      const rotated = (await rejoinWithToken.json()) as { memberToken: string };
+      assert.notEqual(rotated.memberToken, joined.memberToken);
+
+      const oldTokenGet = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        headers: { 'X-Walkie-Token': joined.memberToken },
+      });
+      assert.equal(oldTokenGet.status, 401);
+
+      const partnerDelete = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        method: 'DELETE',
+        headers: { 'X-Walkie-Token': rotated.memberToken },
+      });
+      assert.equal(partnerDelete.status, 403);
+
+      const creatorDelete = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        method: 'DELETE',
+        headers: { 'X-Walkie-Token': created.memberToken },
+      });
+      assert.equal(creatorDelete.status, 200);
+
+      const afterDelete = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+        headers: { 'X-Walkie-Token': created.memberToken },
+      });
+      assert.equal(afterDelete.status, 401);
+    });
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});

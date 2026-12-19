@@ -90,7 +90,6 @@ public enum UncertainTextSegmenter {
             let needle = Array(item.span.text.utf16)
             var resolvedStart = -1
             var resolvedEnd = -1
-            var wasRelocated = false
 
             if clampedEnd > clampedStart,
                clampedEnd - clampedStart == needle.count,
@@ -118,7 +117,6 @@ public enum UncertainTextSegmenter {
                     if bestStart != -1 {
                         resolvedStart = bestStart
                         resolvedEnd = bestStart + needle.count
-                        wasRelocated = true
                     }
                 }
             }
@@ -132,23 +130,28 @@ public enum UncertainTextSegmenter {
                 nextId += 1
             }
             if resolvedEnd > effectiveStart {
-                let spanValue = wasRelocated
-                    ? UncertainSpan(
-                        start: resolvedStart,
-                        end: resolvedEnd,
+                // Always emit the effective (clamped, cursor-adjusted) span range so
+                // exact clamped matches and overlapping spans never surface raw
+                // out-of-range offsets to highlighters.
+                let clampedSpanStart = max(0, min(len, effectiveStart))
+                let clampedSpanEnd = max(clampedSpanStart, min(len, resolvedEnd))
+                if clampedSpanEnd > clampedSpanStart {
+                    let spanValue = UncertainSpan(
+                        start: clampedSpanStart,
+                        end: clampedSpanEnd,
                         text: item.span.text,
                         confidence: item.span.confidence,
                         isEntityOrNumber: item.span.isEntityOrNumber
                     )
-                    : item.span
-                segments.append(
-                    UncertainTextSegment(
-                        id: nextId,
-                        text: slice(effectiveStart, resolvedEnd),
-                        span: spanValue
+                    segments.append(
+                        UncertainTextSegment(
+                            id: nextId,
+                            text: slice(clampedSpanStart, clampedSpanEnd),
+                            span: spanValue
+                        )
                     )
-                )
-                nextId += 1
+                    nextId += 1
+                }
             }
             cursor = resolvedEnd
         }

@@ -65,7 +65,15 @@ public final class LiveActivityController {
     private var commandQueueTask: Task<Void, Never>?
     private var suppressedAutoRestartForSession: Bool = false
 
-    public init() {}
+    public init() {
+        KhuuLiveActivityActionBus.shared.onUnhandledAction = { [weak self] _ in
+            guard let self else {
+                await KhuuLiveActivityActionBus.endOrphanedActivities()
+                return
+            }
+            await self.handleUnhandledIntentCleanup()
+        }
+    }
 
     nonisolated private static func sanitizeActivityText(_ raw: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
@@ -181,6 +189,24 @@ public final class LiveActivityController {
     public func cleanupOrphanedActivities() {
         enqueueActivityCommand {
             await Self.endAllActivitiesOnBackground(finalState: nil)
+        }
+    }
+
+    /// Runs on the serialized ActivityKit command chain so an orphan cleanup can never race
+    /// a newly requested activity. Skips cleanup if the controller lifecycle advanced since
+    /// the intent was dispatched, and always preserves the currently tracked activity.
+    private func handleUnhandledIntentCleanup() async {
+        let expectedGeneration = startGeneration
+        enqueueActivityCommand { [weak self] in
+            guard let self else { return }
+            let snapshot: (shouldRun: Bool, keepId: String?) = await MainActor.run {
+                guard self.startGeneration == expectedGeneration, !self.isStarting else {
+                    return (false, nil)
+                }
+                return (true, self.activeActivityId)
+            }
+            guard snapshot.shouldRun else { return }
+            await Self.endOrphanedActivities(keeping: snapshot.keepId)
         }
     }
 
@@ -456,6 +482,12 @@ public final class LiveActivityController {
         for activity in activities {
             let content = finalState.map { ActivityContent(state: $0, staleDate: nil) }
             await activity.end(content, dismissalPolicy: .immediate)
+        }
+    }
+
+    private nonisolated static func endOrphanedActivities(keeping activityId: String?) async {
+        for activity in Activity<KhuuLiveActivityAttributes>.activities where activity.id != activityId {
+            await activity.end(nil, dismissalPolicy: .immediate)
         }
     }
 

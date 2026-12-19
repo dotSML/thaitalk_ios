@@ -16,7 +16,7 @@ export default defineConfig(({ command }) => {
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8')
   ) as { version?: string };
-  const appVersion = pkg.version || '1.9.4';
+  const appVersion = pkg.version || '1.9.69';
   const builtAt = new Date().toISOString();
   const buildId = command === 'build' ? createBuildId() : 'dev';
 

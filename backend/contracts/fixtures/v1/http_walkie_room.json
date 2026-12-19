@@ -9,7 +9,7 @@
     "memberCount": 2,
     "tone": "couple",
     "partnerLanguage": "en",
-    "lastMessagePreview": "คิดถึงนะ",
+    "lastMessagePreview": "\u0e04\u0e34\u0e14\u0e16\u0e36\u0e07\u0e19\u0e30",
     "lastMessageSenderUid": "creator",
     "createdAtMs": 1765860000000,
     "updatedAtMs": 1765860010000
@@ -25,9 +25,6 @@
     "status": "online",
     "voiceAutoPlay": true,
     "pushEnabled": false,
-    "pushEndpoint": "",
-    "pushP256dh": "",
-    "pushAuth": "",
     "lastSeenAtMs": 1765860010000,
     "updatedAtMs": 1765860010000
   },
@@ -38,11 +35,14 @@
     "senderName": "Alex",
     "roomCreatorUid": "dev_creator001",
     "roomPartnerUid": "dev_partner001",
-    "allowedUids": ["dev_creator001", "dev_partner001"],
+    "allowedUids": [
+      "dev_creator001",
+      "dev_partner001"
+    ],
     "sourceLang": "en",
     "targetLang": "th",
     "originalText": "I miss you",
-    "translatedText": "คิดถึงนะ",
+    "translatedText": "\u0e04\u0e34\u0e14\u0e16\u0e36\u0e07\u0e19\u0e30",
     "phonetic": "khit thueng na",
     "tone": "couple",
     "inputMode": "voice",

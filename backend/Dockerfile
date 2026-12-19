@@ -1,11 +1,11 @@
-FROM node:24-slim AS builder
+FROM node:24.15.0-slim AS builder
 
 WORKDIR /app
 
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY index.html tsconfig.json vite.config.ts ./
+COPY index.html tsconfig.json vite.config.ts firebase-applet-config.json ./
 COPY public ./public
 COPY src ./src
 COPY server.ts ./
@@ -14,7 +14,7 @@ COPY server ./server
 ENV VITE_WALKIE_BACKEND=server
 RUN npm run build
 
-FROM node:24-slim AS runtime
+FROM node:24.15.0-slim AS runtime
 
 WORKDIR /app
 
@@ -27,6 +27,7 @@ COPY server ./server
 COPY src/types ./src/types
 COPY src/utils ./src/utils
 COPY public ./public
+COPY firebase-applet-config.json ./
 
 RUN mkdir -p /app/data && chown -R node:node /app
 

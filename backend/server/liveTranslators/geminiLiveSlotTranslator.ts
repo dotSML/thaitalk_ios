@@ -24,18 +24,19 @@ import {
 import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
-  isInvalidLiveTranslationOutput,
-  isStaleContextParrotOutput,
   pickSonioxGeminiSlotForTurn,
   resolveSonioxGeminiSlotPlan,
   shouldAwaitGeminiPrewarmBeforeReady,
   shouldBufferShortTurnOutput,
-  shouldReleaseLiveOpeningBuffer,
   type SonioxGeminiSlotConfig,
   type SonioxGeminiSlotId,
 } from '../../src/utils/sonioxLiveLogic.ts';
-import { isInterpreterMetaCommentary } from '../../src/utils/translationLogic.ts';
-import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
+import {
+  decodedBase64ByteLength,
+  evaluateLiveOutputGate,
+  MAX_PENDING_BASE64_AUDIO_BYTES,
+  shouldReleaseLiveOutputBuffer,
+} from '../liveOutputGate.ts';
 import { getGeminiBetaClient } from '../geminiClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
@@ -48,10 +49,12 @@ import type {
   UnifiedStreamTextTranslationFn,
 } from '../liveBridgeTypes.ts';
 import {
+  TranslationGuardrailError,
   streamLiveTextTranslation,
   streamNativeSpeech,
   synthesizeNativeSpeech,
 } from '../translationService.ts';
+import { applyPartnerProfileToInstruction } from './liveTurnPrompts.ts';
 
 const GEMINI_LIVE_1_MODEL = 'gemini-live-1';
 const GEMINI_4_LIVE_LEGACY_FALLBACK_MODEL = 'gemini-4-live';
@@ -74,18 +77,21 @@ export async function openGeminiLiveTranslator(
   const ai = getGeminiBetaClient();
   const voiceName = params.slotConfig.voiceName;
 
-  const systemInstruction = buildSonioxToGeminiLiveSystemInstruction({
-    partnerLang: params.sessionParams.partnerLang,
-    tone: params.tone,
-    enSpeakerGender: params.enSpeakerGender,
-    thSpeakerGender: params.thSpeakerGender,
-    enSpeakerName: params.sessionParams.enSpeakerName,
-    thSpeakerName: params.sessionParams.thSpeakerName,
-    speakerMemory: params.speakerMemory ?? params.sessionParams.speakerMemory,
-    recentContext: params.recentContext,
-    scenePreset: params.scenePreset ?? params.sessionParams.scenePreset,
-    directionLock: params.slotConfig.directionLock,
-  });
+  const systemInstruction = applyPartnerProfileToInstruction(
+    buildSonioxToGeminiLiveSystemInstruction({
+      partnerLang: params.sessionParams.partnerLang,
+      tone: params.tone,
+      enSpeakerGender: params.enSpeakerGender,
+      thSpeakerGender: params.thSpeakerGender,
+      enSpeakerName: params.sessionParams.enSpeakerName,
+      thSpeakerName: params.sessionParams.thSpeakerName,
+      speakerMemory: params.speakerMemory ?? params.sessionParams.speakerMemory,
+      recentContext: params.recentContext,
+      scenePreset: params.scenePreset ?? params.sessionParams.scenePreset,
+      directionLock: params.slotConfig.directionLock,
+    }),
+    params.sessionParams.partnerProfile
+  );
 
   const config: LiveConnectConfig = {
     responseModalities: [Modality.AUDIO],
@@ -263,6 +269,7 @@ interface PendingGeminiTurn {
   openingBufferOpen: boolean;
   bufferedTranscripts: string[];
   bufferedAudioChunks: string[];
+  bufferedAudioBytes: number;
   emittedAnyOutput: boolean;
   rejectedMeta: boolean;
   hadSpeech: boolean;
@@ -501,6 +508,7 @@ export function createGeminiLiveSlotTranslator(
       }
       active.bufferedTranscripts = [];
       active.bufferedAudioChunks = [];
+      active.bufferedAudioBytes = 0;
     };
 
     if (content.outputTranscription?.text) {
@@ -510,46 +518,27 @@ export function createGeminiLiveSlotTranslator(
       active.producedOutput = true;
       active.outputText += content.outputTranscription.text;
       sawActivity = true;
-      const transcriptGuardrail = evaluateTranslationGuardrail({
-        sourceText: active.sourceText,
+      const transcriptGate = evaluateLiveOutputGate({
         outputText: active.outputText,
+        sourceText: active.sourceText,
         targetLang: active.targetLang,
+        partnerLang: host.params.partnerLang,
+        isFinal: false,
+        knownTerms: host.getKnownCopyThroughTerms(),
+        recentContext: active.recentContext,
       });
-      if (
-        isInterpreterMetaCommentary(
-          active.outputText,
-          active.sourceText,
-          host.params.partnerLang
-        ) ||
-        !transcriptGuardrail.ok ||
-        isInvalidLiveTranslationOutput({
-          outputText: active.outputText,
-          sourceText: active.sourceText,
+      if (!transcriptGate.ok) {
+        host.emitGuardrailEvent({
+          turnId: active.turnId,
           targetLang: active.targetLang,
-          partnerLang: host.params.partnerLang,
-          isFinal: false,
-          knownTerms: host.getKnownCopyThroughTerms(),
-        }) ||
-        isStaleContextParrotOutput({
-          outputText: active.outputText,
-          sourceText: active.sourceText,
-          recentContext: active.recentContext,
-        })
-      ) {
-        if (!transcriptGuardrail.ok) {
-          host.emitGuardrailEvent({
-            turnId: active.turnId,
-            targetLang: active.targetLang,
-            reason: transcriptGuardrail.reason ?? 'meta_commentary',
-            ...(transcriptGuardrail.detail
-              ? { detail: transcriptGuardrail.detail }
-              : {}),
-            action: 'rejected',
-          });
-        }
+          reason: transcriptGate.reason ?? 'meta_commentary',
+          ...(transcriptGate.detail ? { detail: transcriptGate.detail } : {}),
+          action: 'rejected',
+        });
         active.rejectedMeta = true;
         active.bufferedTranscripts = [];
         active.bufferedAudioChunks = [];
+        active.bufferedAudioBytes = 0;
         if (active.emittedAnyOutput) {
           host.markTurnAudioCancelled(active.turnId);
         }
@@ -570,11 +559,12 @@ export function createGeminiLiveSlotTranslator(
         active.bufferedTranscripts.push(content.outputTranscription.text);
         if (
           !active.holdUntilTurnComplete &&
-          shouldReleaseLiveOpeningBuffer({
+          shouldReleaseLiveOutputBuffer({
             outputText: active.outputText,
             sourceText: active.sourceText,
             targetLang: active.targetLang,
             partnerLang: host.params.partnerLang,
+            knownTerms: host.getKnownCopyThroughTerms(),
             recentContext: active.recentContext,
           })
         ) {
@@ -607,11 +597,16 @@ export function createGeminiLiveSlotTranslator(
           active.producedOutput = true;
           if (!isTextOnly) {
             if (active.openingBufferOpen) {
+              const nextBytes =
+                active.bufferedAudioBytes +
+                decodedBase64ByteLength(part.inlineData.data);
               if (
                 active.bufferedAudioChunks.length <
-                MAX_BUFFERED_GEMINI_AUDIO_CHUNKS
+                  MAX_BUFFERED_GEMINI_AUDIO_CHUNKS &&
+                nextBytes <= MAX_PENDING_BASE64_AUDIO_BYTES
               ) {
                 active.bufferedAudioChunks.push(part.inlineData.data);
+                active.bufferedAudioBytes = nextBytes;
               }
             } else {
               active.emittedAnyOutput = true;
@@ -624,51 +619,35 @@ export function createGeminiLiveSlotTranslator(
 
     if (content.turnComplete || content.interrupted) {
       const trimmedFinal = active.outputText.trim();
-      const finalGuardrail = trimmedFinal
-        ? evaluateTranslationGuardrail({
-            sourceText: active.sourceText,
-            outputText: active.outputText,
-            targetLang: active.targetLang,
-          })
-        : null;
-      const invalidFinal =
-        !active.rejectedMeta &&
-        (!trimmedFinal ||
-          (finalGuardrail !== null && !finalGuardrail.ok) ||
-          isInterpreterMetaCommentary(
-            active.outputText,
-            active.sourceText,
-            host.params.partnerLang
-          ) ||
-          isInvalidLiveTranslationOutput({
+      const finalGate = trimmedFinal
+        ? evaluateLiveOutputGate({
             outputText: active.outputText,
             sourceText: active.sourceText,
             targetLang: active.targetLang,
             partnerLang: host.params.partnerLang,
             isFinal: true,
             knownTerms: host.getKnownCopyThroughTerms(),
-          }) ||
-          isStaleContextParrotOutput({
-            outputText: active.outputText,
-            sourceText: active.sourceText,
             recentContext: active.recentContext,
-          }));
+          })
+        : null;
+      const invalidFinal =
+        !active.rejectedMeta &&
+        (!trimmedFinal || (finalGate !== null && !finalGate.ok));
 
       if (invalidFinal) {
-        if (finalGuardrail && !finalGuardrail.ok) {
+        if (finalGate && !finalGate.ok) {
           host.emitGuardrailEvent({
             turnId: active.turnId,
             targetLang: active.targetLang,
-            reason: finalGuardrail.reason ?? 'meta_commentary',
-            ...(finalGuardrail.detail
-              ? { detail: finalGuardrail.detail }
-              : {}),
+            reason: finalGate.reason ?? 'meta_commentary',
+            ...(finalGate.detail ? { detail: finalGate.detail } : {}),
             action: 'rejected',
           });
         }
         active.rejectedMeta = true;
         active.bufferedTranscripts = [];
         active.bufferedAudioChunks = [];
+        active.bufferedAudioBytes = 0;
         if (active.emittedAnyOutput) {
           host.markTurnAudioCancelled(active.turnId);
         }
@@ -679,6 +658,7 @@ export function createGeminiLiveSlotTranslator(
           (trimmedFinal.length >= 12 && active.audioDurationMs < 150)
         ) {
           active.bufferedAudioChunks = [];
+          active.bufferedAudioBytes = 0;
           active.hadSpeech = false;
           active.audioDurationMs = 0;
         }
@@ -882,6 +862,7 @@ export function createGeminiLiveSlotTranslator(
         openingBufferOpen: true,
         bufferedTranscripts: [],
         bufferedAudioChunks: [],
+        bufferedAudioBytes: 0,
         emittedAnyOutput: false,
         rejectedMeta: false,
         hadSpeech: false,
@@ -1004,24 +985,39 @@ export function createGeminiLiveSlotTranslator(
   }> => {
     const devCfg = host.getDevConfig();
     const devOverrides = host.getDevOverrides();
-    const systemInstruction = buildSonioxToGeminiLiveSystemInstruction({
-      partnerLang: host.params.partnerLang,
-      tone: host.getTone(),
-      enSpeakerGender: host.getEnSpeakerGender(),
-      thSpeakerGender: host.getThSpeakerGender(),
-      enSpeakerName: host.params.enSpeakerName,
-      thSpeakerName: host.params.thSpeakerName,
-      speakerMemory: host.getEffectiveSpeakerMemory(),
-      scenePreset: host.getScenePreset(),
-      outputMode: 'text',
-      directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
-    });
+    const knownTerms = host.getKnownCopyThroughTerms();
+    const systemInstruction = applyPartnerProfileToInstruction(
+      buildSonioxToGeminiLiveSystemInstruction({
+        partnerLang: host.params.partnerLang,
+        tone: host.getTone(),
+        enSpeakerGender: host.getEnSpeakerGender(),
+        thSpeakerGender: host.getThSpeakerGender(),
+        enSpeakerName: host.params.enSpeakerName,
+        thSpeakerName: host.params.thSpeakerName,
+        speakerMemory: host.getEffectiveSpeakerMemory(),
+        scenePreset: host.getScenePreset(),
+        outputMode: 'text',
+        directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
+      }),
+      host.getPartnerProfile()
+    );
     let emittedAnyOutput = false;
     let openingBufferOpen = true;
     let bufferedText = '';
     let accumulatedText = '';
     let rejectedEarly = false;
+    let streamGuardrailEventEmitted = false;
     const streamAbort = new AbortController();
+    const reportStreamRejection = (reason: string, detail?: string) => {
+      streamGuardrailEventEmitted = true;
+      host.emitGuardrailEvent({
+        turnId,
+        targetLang,
+        reason,
+        ...(detail ? { detail } : {}),
+        action: 'rejected',
+      });
+    };
 
     let res: Awaited<ReturnType<UnifiedStreamTextTranslationFn>>;
     try {
@@ -1044,46 +1040,34 @@ export function createGeminiLiveSlotTranslator(
         signal: streamAbort.signal,
         isAborted: () =>
           host.isClosedOrAborted() || streamAbort.signal.aborted,
+        sourceText,
+        targetLang,
+        partnerLang: host.params.partnerLang,
+        knownTerms,
+        turnId,
+        onGuardrailEvent: (event) => {
+          reportStreamRejection(
+            event.reason ?? 'meta_commentary',
+            event.detail
+          );
+        },
         onTextDelta: (delta) => {
           if (!delta || host.isClosedOrAborted() || rejectedEarly) return;
           accumulatedText += delta;
-          const streamingGuardrail = evaluateTranslationGuardrail({
-            sourceText,
+          const streamingGate = evaluateLiveOutputGate({
             outputText: accumulatedText,
+            sourceText,
             targetLang,
+            partnerLang: host.params.partnerLang,
+            isFinal: false,
+            knownTerms,
+            recentContext,
           });
-          if (
-            isInterpreterMetaCommentary(
-              accumulatedText,
-              sourceText,
-              host.params.partnerLang
-            ) ||
-            !streamingGuardrail.ok ||
-            isInvalidLiveTranslationOutput({
-              outputText: accumulatedText,
-              sourceText,
-              targetLang,
-              partnerLang: host.params.partnerLang,
-              isFinal: false,
-              knownTerms: host.getKnownCopyThroughTerms(),
-            }) ||
-            isStaleContextParrotOutput({
-              outputText: accumulatedText,
-              sourceText,
-              recentContext,
-            })
-          ) {
-            if (!streamingGuardrail.ok) {
-              host.emitGuardrailEvent({
-                turnId,
-                targetLang,
-                reason: streamingGuardrail.reason ?? 'meta_commentary',
-                ...(streamingGuardrail.detail
-                  ? { detail: streamingGuardrail.detail }
-                  : {}),
-                action: 'rejected',
-              });
-            }
+          if (!streamingGate.ok) {
+            reportStreamRejection(
+              streamingGate.reason ?? 'meta_commentary',
+              streamingGate.detail
+            );
             rejectedEarly = true;
             bufferedText = '';
             streamAbort.abort(
@@ -1095,11 +1079,12 @@ export function createGeminiLiveSlotTranslator(
             bufferedText += delta;
             if (
               !holdUntilTurnComplete &&
-              shouldReleaseLiveOpeningBuffer({
+              shouldReleaseLiveOutputBuffer({
                 outputText: accumulatedText,
                 sourceText,
                 targetLang,
                 partnerLang: host.params.partnerLang,
+                knownTerms,
                 recentContext,
               })
             ) {
@@ -1116,6 +1101,15 @@ export function createGeminiLiveSlotTranslator(
         },
       });
     } catch (err) {
+      if (err instanceof TranslationGuardrailError) {
+        if (!streamGuardrailEventEmitted) {
+          reportStreamRejection(
+            err.reason ?? 'meta_commentary',
+            err.detail
+          );
+        }
+        rejectedEarly = true;
+      }
       if (rejectedEarly) {
         return {
           producedOutput: false,
@@ -1137,44 +1131,26 @@ export function createGeminiLiveSlotTranslator(
     }
 
     const finalText = (res.fullText || accumulatedText).trim();
-    const finalGuardrail = finalText
-      ? evaluateTranslationGuardrail({
-          sourceText,
-          outputText: finalText,
-          targetLang,
-        })
-      : null;
-    if (
-      res.producedOutput &&
-      (!finalText ||
-        (finalGuardrail !== null && !finalGuardrail.ok) ||
-        isInterpreterMetaCommentary(
-          finalText,
-          sourceText,
-          host.params.partnerLang
-        ) ||
-        isInvalidLiveTranslationOutput({
+    const finalGate = finalText
+      ? evaluateLiveOutputGate({
           outputText: finalText,
           sourceText,
           targetLang,
           partnerLang: host.params.partnerLang,
           isFinal: true,
-          knownTerms: host.getKnownCopyThroughTerms(),
-        }) ||
-        isStaleContextParrotOutput({
-          outputText: finalText,
-          sourceText,
+          knownTerms,
           recentContext,
-        }))
+        })
+      : null;
+    if (
+      res.producedOutput &&
+      (!finalText || (finalGate !== null && !finalGate.ok))
     ) {
-      if (finalGuardrail && !finalGuardrail.ok) {
-        host.emitGuardrailEvent({
-          turnId,
-          targetLang,
-          reason: finalGuardrail.reason ?? 'meta_commentary',
-          ...(finalGuardrail.detail ? { detail: finalGuardrail.detail } : {}),
-          action: 'rejected',
-        });
+      if (finalGate && !finalGate.ok && !streamGuardrailEventEmitted) {
+        reportStreamRejection(
+          finalGate.reason ?? 'meta_commentary',
+          finalGate.detail
+        );
       }
       return {
         producedOutput: false,
@@ -1290,23 +1266,15 @@ export function createGeminiLiveSlotTranslator(
         if (
           !textRejectedAfterEmit &&
           fallback &&
-          !isInterpreterMetaCommentary(
-            fallback,
-            mtInputText,
-            host.params.partnerLang
-          ) &&
-          !isInvalidLiveTranslationOutput({
+          evaluateLiveOutputGate({
             outputText: fallback,
             sourceText: mtInputText,
             targetLang,
             partnerLang: host.params.partnerLang,
             isFinal: true,
-          }) &&
-          !isStaleContextParrotOutput({
-            outputText: fallback,
-            sourceText: mtInputText,
+            knownTerms: host.getKnownCopyThroughTerms(),
             recentContext: recentContextSnapshot,
-          })
+          }).ok
         ) {
           host.contextTracker.push({
             speaker: sourceLang,
@@ -1471,23 +1439,15 @@ export function createGeminiLiveSlotTranslator(
       const fallback = (turn.fallbackTranslation ?? '').trim();
       if (
         fallback &&
-        !isInterpreterMetaCommentary(
-          fallback,
-          mtInputText,
-          host.params.partnerLang
-        ) &&
-        !isInvalidLiveTranslationOutput({
+        evaluateLiveOutputGate({
           outputText: fallback,
           sourceText: mtInputText,
           targetLang,
           partnerLang: host.params.partnerLang,
           isFinal: true,
-        }) &&
-        !isStaleContextParrotOutput({
-          outputText: fallback,
-          sourceText: mtInputText,
+          knownTerms: host.getKnownCopyThroughTerms(),
           recentContext: recentContextSnapshot,
-        })
+        }).ok
       ) {
         host.emitOutputTranscript(fallback, turnId);
         producedOutput = true;
@@ -1821,6 +1781,9 @@ export function createGeminiLiveSlotTranslator(
     },
     onGenderUpdate: (nextEnGender, nextThGender) => {
       reconcileSlotsForPlan(buildSlotPlan(nextEnGender, nextThGender));
+    },
+    onPartnerProfileUpdate: () => {
+      rotateSlotsForConfigChange();
     },
     onVoiceOutputUpdate: (muted) => {
       if (muted) {

@@ -244,3 +244,80 @@ test('Gemini Transcribe Live 1 memory refresh rotates the underlying session at 
   assert.deepEqual(secondConfig.inputAudioTranscription.customVocabulary, ['second']);
   adapter.close();
 });
+
+test('Gemini Transcribe Live 1 replays messages delivered by the fresh session during rotation instead of dropping them', async () => {
+  const sessions: FakeRealtimeSession[] = [];
+  let openCount = 0;
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async (params) => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      openCount += 1;
+      if (openCount === 2) {
+        // Early message from the fresh session arrives while rotation is still unwinding.
+        emitServerContent(params.callbacks, {
+          inputTranscription: { text: 'During rotation', languageCode: 'en-US' },
+        });
+      }
+      return session;
+    },
+  });
+  const { handlers, messages } = makeHandlers();
+  adapter.start(handlers);
+  adapter.scheduleMemoryRefresh();
+  await new Promise((resolve) => setTimeout(resolve, 380));
+  assert.equal(sessions.length, 2);
+  assert.ok(
+    messages.some((msg) =>
+      Array.isArray(msg.tokens)
+        ? msg.tokens.some(
+            (token) =>
+              token.text === 'During rotation' && token.is_final === true
+          )
+        : false
+    ),
+    'Expected early fresh-session message to be queued and replayed after rotation'
+  );
+  adapter.close();
+});
+
+test('Gemini Transcribe Live 1 bounds deferred audio by decoded bytes across rotation/reconnect', async () => {
+  const sentBySession: FakeRealtimeSession[] = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async () => {
+      const session = makeFakeSession();
+      sentBySession.push(session);
+      return session;
+    },
+  });
+  const { handlers } = makeHandlers();
+  adapter.start(handlers);
+  // Simulate a slow reconnect/rotation window by terminating then sending many large frames
+  // before the reconnect timer fires.
+  adapter.terminateActiveSocket();
+  const large = Buffer.alloc(120_000, 1).toString('base64');
+  adapter.sendAudioBase64(large);
+  adapter.sendAudioBase64(large);
+  adapter.sendAudioBase64(large);
+  adapter.sendAudioBase64(large);
+  adapter.sendAudioBase64(large);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(sentBySession.length, 2);
+  const forwardBytes = sentBySession[1]!.sent.reduce((sum, entry) => {
+    const audio = entry.audio as { data?: string } | undefined;
+    return sum + (audio?.data ? Buffer.from(audio.data, 'base64').length : 0);
+  }, 0);
+  assert.ok(
+    forwardBytes <= 384_000,
+    `Expected deferred audio bytes bounded, got ${forwardBytes}`
+  );
+  adapter.close();
+});

@@ -130,7 +130,9 @@ public enum LiveTurnLanguageResolver {
             || (0xFB00...0xFB06).contains(v)
     }
 
-    private static func hasLetters(_ text: String) -> Bool {
+    /// True when `text` contains at least one Thai or Latin/Estonian letter scalar
+    /// (the same classification used by `detectPrimaryLanguage`).
+    public static func hasLetters(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             isThaiLetterScalar(scalar) || isLatinOrEstonianLetterScalar(scalar)
         }

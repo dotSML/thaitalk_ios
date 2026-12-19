@@ -10,6 +10,7 @@ import type { OpenAnthropicTextStreamParams } from './anthropicClient.ts';
 import type { OpenRouterTextStreamParams } from './openrouterClient.ts';
 import { pcmChunksToWavBase64 } from '../src/utils/audioCodec.ts';
 import {
+  STRICT_TRANSLATION_RESPONSE_SCHEMA,
   TranslationGuardrailError,
   buildNativeTtsStyle,
   generateNativeTranslation,
@@ -2061,6 +2062,13 @@ test('polishRegisterTranslation rejects guardrail-violating polish and empty pol
 
 test('streamLiveTextTranslation rejects guardrail-violating streamed output when guardrail context is provided', async () => {
   const deltas: string[] = [];
+  const guardrailEvents: Array<{
+    reason?: string;
+    detail?: string;
+    action?: string;
+    turnId?: number;
+    targetLang?: string;
+  }> = [];
   const aiClient = makeMockAiClient(async () =>
     createFakeStream([
       'ไม่เป็นไรนะ — This phrase carries a warm Thai ',
@@ -2075,6 +2083,8 @@ test('streamLiveTextTranslation rejects guardrail-violating streamed output when
         turnPrompt: '<source_utterance lang="en" target="th">Never mind, it\'s totally fine</source_utterance>',
         sourceText: "Never mind, it's totally fine",
         targetLang: 'th',
+        turnId: 7,
+        onGuardrailEvent: (event) => guardrailEvents.push(event),
         onTextDelta: (d) => deltas.push(d),
         aiClient,
       }),
@@ -2082,5 +2092,212 @@ test('streamLiveTextTranslation rejects guardrail-violating streamed output when
       err instanceof TranslationGuardrailError &&
       err.reason === 'length_ratio'
   );
-  assert.equal(deltas.join(''), 'ไม่เป็นไรนะ — This phrase carries a warm Thai nuance that softens the refusal.');
+  assert.deepEqual(deltas, []);
+  assert.equal(guardrailEvents.length, 1);
+  assert.equal(guardrailEvents[0]?.reason, 'length_ratio');
+  assert.equal(guardrailEvents[0]?.action, 'rejected');
+  assert.equal(guardrailEvents[0]?.turnId, 7);
+  assert.equal(guardrailEvents[0]?.targetLang, 'th');
+});
+
+test('streamLiveTextTranslation holds deltas until validation, rejects echo/parrot/meta without calling onTextDelta, and flushes valid deltas at end', async () => {
+  // Valid stream: deltas are held while streaming and flushed in order at completion.
+  const deltas: string[] = [];
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  const streamStarted = new Promise<void>((resolve) => {
+    const aiClient = makeMockAiClient(async () => {
+      resolve();
+      return (async function* () {
+        yield { text: 'สวัสดี' };
+        await secondGate;
+        yield { text: 'ครับ' };
+      })();
+    });
+    void streamLiveTextTranslation({
+      systemInstruction: 'BASE',
+      turnPrompt: 'Hello',
+      sourceText: 'Hello',
+      targetLang: 'th',
+      onTextDelta: (delta) => deltas.push(delta),
+      aiClient,
+    });
+  });
+  await streamStarted;
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(deltas, [], 'No delta may be emitted before the stream validates');
+  releaseSecond();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(deltas, ['สวัสดี', 'ครับ']);
+
+  // Echo trigger: same-language output is rejected before any delta callback.
+  const echoDeltas: string[] = [];
+  const echoEvents: Array<{ reason?: string }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Good morning',
+        sourceText: 'Good morning',
+        targetLang: 'en',
+        onGuardrailEvent: (event) => echoEvents.push(event),
+        onTextDelta: (delta) => echoDeltas.push(delta),
+        aiClient: makeMockAiClient(async () =>
+          createFakeStream(['Good morning'])
+        ),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError && err.reason === 'echo'
+  );
+  assert.deepEqual(echoDeltas, []);
+  assert.equal(echoEvents.length, 1);
+  assert.equal(echoEvents[0]?.reason, 'echo');
+
+  // Stale-context parrot trigger never reaches delta callback.
+  const parrotDeltas: string[] = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Good morning',
+        sourceText: 'See you soon',
+        targetLang: 'th',
+        recentContext: [
+          {
+            speaker: 'en',
+            originalText: 'Good morning',
+            translatedText: 'สวัสดีตอนเช้า',
+          },
+        ],
+        onTextDelta: (delta) => parrotDeltas.push(delta),
+        aiClient: makeMockAiClient(async () =>
+          createFakeStream(['สวัสดีตอนเช้า'])
+        ),
+      }),
+    (err: unknown) =>
+      err instanceof TranslationGuardrailError &&
+      err.reason === 'stale_context_parrot'
+  );
+  assert.deepEqual(parrotDeltas, []);
+
+  // Meta-commentary trigger is rejected without emitting any delta.
+  const metaDeltas: string[] = [];
+  const metaEvents: Array<{ reason?: string }> = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hello',
+        sourceText: 'Hello',
+        targetLang: 'th',
+        onGuardrailEvent: (event) => metaEvents.push(event),
+        onTextDelta: (delta) => metaDeltas.push(delta),
+        aiClient: makeMockAiClient(async () =>
+          createFakeStream([
+            '"Mino" is an affectionate term often used between couples in Thai.',
+          ])
+        ),
+      }),
+    (err: unknown) => err instanceof TranslationGuardrailError
+  );
+  assert.deepEqual(metaDeltas, []);
+  assert.ok(metaEvents.length === 1);
+});
+
+test('STRICT_TRANSLATION_RESPONSE_SCHEMA includes parsed phonetic/alternatives fields', () => {
+  const schema = STRICT_TRANSLATION_RESPONSE_SCHEMA as unknown as {
+    properties: Record<string, { type?: string; items?: { type?: string } }>;
+    required: string[];
+  };
+  assert.ok(schema.properties.phonetic);
+  assert.ok(schema.properties.alternatives);
+  assert.deepEqual(schema.required, [
+    'status',
+    'source_lang',
+    'target_lang',
+    'translation',
+  ]);
+});
+
+test('generateNativeTranslation defaults to a distinct REST fallback model and honors fallbackModel config', async () => {
+  const prevPrimary = process.env.KHUU_TRANSLATION_MODEL;
+  const prevFallback = process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+  delete process.env.KHUU_TRANSLATION_MODEL;
+  delete process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+  try {
+    const models: string[] = [];
+    const aiClient = {
+      models: {
+        generateContent: async (req: unknown) => {
+          const model = (req as { model: string }).model;
+          models.push(model);
+          if (models.length === 1) {
+            throw new Error('HTTP 503 UNAVAILABLE');
+          }
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'สวัสดีครับ',
+            }),
+          };
+        },
+      },
+    };
+    const res = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      aiClient,
+    });
+    assert.equal(res.translation, 'สวัสดีครับ');
+    assert.deepEqual(models, ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+
+    // Explicit fallbackModel config still overrides the default.
+    const configuredModels: string[] = [];
+    await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      fallbackModel: 'gemini-4-neon',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const model = (req as { model: string }).model;
+            configuredModels.push(model);
+            if (configuredModels.length === 1) {
+              throw new Error('HTTP 503 UNAVAILABLE');
+            }
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'en',
+                target_lang: 'th',
+                translation: 'สวัสดีครับ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.deepEqual(configuredModels, [
+      'gemini-3.5-flash-lite',
+      'gemini-4-neon',
+    ]);
+  } finally {
+    if (prevPrimary === undefined) delete process.env.KHUU_TRANSLATION_MODEL;
+    else process.env.KHUU_TRANSLATION_MODEL = prevPrimary;
+    if (prevFallback === undefined) {
+      delete process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+    } else {
+      process.env.KHUU_TRANSLATION_FALLBACK_MODEL = prevFallback;
+    }
+  }
 });

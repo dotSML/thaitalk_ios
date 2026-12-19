@@ -1,6 +1,11 @@
 # ThaiTalk / Khuu — Exhaustive Codebase Audit Report & Phase 2 Implementation Plan
 
-> **Audit Status:** Phase 0 Complete · Phase 1 Complete (139 / 139 files read in full) · Phase 2 Plan Ready — **Paused at Review Gate awaiting user approval before editing code**
+> **HISTORICAL DOCUMENT (superseded):** This is a snapshot of an earlier PWA/Live Companion
+> audit. Many referenced files (`server/routes/liveCompanion.ts`, `server/services/geminiControlPlane.ts`,
+> `server/sonioxLiveBridge.ts`, etc.) have since been removed or replaced. For current
+> architecture, findings, and remediation tracking see `.kilo2/plans/1797624126657-technical-surgery.md`.
+>
+> **Audit Status (historical):** Phase 0 Complete · Phase 1 Complete (139 / 139 files read in full) · Phase 2 Plan Ready — **Paused at Review Gate awaiting user approval before editing code**
 > **Constraints Confirmed by User:**
 > - **Review gate:** Pause after Phase 2 for approval before editing code
 > - **Git workflow:** Do not create git commits; leave all changes unstaged for review

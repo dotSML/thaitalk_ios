@@ -259,7 +259,7 @@ public struct FaceToFaceScreen: View {
             isYourTurn: vm.isYourTurn(for: lang),
             recordingElapsedSeconds: vm.recordingElapsedSeconds,
             isMicMuted: vm.isMicMuted,
-            isVoiceDetected: false,
+            isVoiceDetected: vm.isVoiceDetected,
             isSendingText: vm.isSendingText,
             audioMeterVM: vm,
             replayingTurnId: vm.replayingTurnId,

@@ -331,11 +331,14 @@ export function useServerWalkieRoom({
           const me = parsed.members[parsed.slot] ?? null;
           setMyMember(me);
           if (me) {
+            // Push endpoint keys are server-internal and omitted from snapshots.
+            // Keep locally known subscription details when present.
+            const storedPush = pushSubRef.current;
             pushSubRef.current = {
               enabled: me.pushEnabled,
-              endpoint: me.pushEndpoint,
-              p256dh: me.pushP256dh,
-              auth: me.pushAuth,
+              endpoint: me.pushEndpoint ?? storedPush.endpoint,
+              p256dh: me.pushP256dh ?? storedPush.p256dh,
+              auth: me.pushAuth ?? storedPush.auth,
             };
           }
           setPartnerMember(parsed.members[otherSlot] ?? null);

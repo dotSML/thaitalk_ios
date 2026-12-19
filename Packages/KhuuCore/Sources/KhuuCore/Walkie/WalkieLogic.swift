@@ -61,7 +61,6 @@ public struct WalkieSlotParams: Sendable, Equatable {
 public enum WalkieLogic {
     private static let roomCodeRegex = try! NSRegularExpression(pattern: "^[A-Z0-9]{6}$")
     private static let deviceIdRegex = try! NSRegularExpression(pattern: "^dev_[a-z0-9]{10}$")
-    private static let scriptLetterRegex = try! NSRegularExpression(pattern: "[A-Za-zÄÖÜÕäöüõŠŽšž\\u0E00-\\u0E7F]")
 
     private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
@@ -134,8 +133,8 @@ public enum WalkieLogic {
     ) -> (sourceLang: LanguageCode, targetLang: LanguageCode) {
         let nonThai: PartnerLanguage = partnerNonThaiLang == .et ? .et : .en
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty && matches(scriptLetterRegex, clean) {
-            let detected = LiveTranscriptLogic.detectPrimaryLanguage(clean, partnerLang: nonThai)
+        if !clean.isEmpty && LiveTurnLanguageResolver.hasLetters(clean) {
+            let detected = LiveTurnLanguageResolver.detectPrimaryLanguage(clean, partner: nonThai == .et ? .et : .en)
             if detected == .th {
                 return (.th, nonThai == .et ? .et : .en)
             }
@@ -218,10 +217,19 @@ public enum WalkieLogic {
         nowMs: Double = Date().timeIntervalSince1970 * 1000,
         nonce: String = UUID().uuidString
     ) -> String {
-        let safeMs = nowMs.isFinite && nowMs > 0 ? Int64(nowMs) : 0
+        let safeMs: Int64
+        if nowMs.isFinite && nowMs > 0 {
+            // Guard the Double -> Int64 conversion against values at/above 2^63 and
+            // other out-of-range finite doubles that would otherwise trap.
+            safeMs = nowMs >= Double(Int64.max) ? Int64.max : Int64(nowMs)
+        } else {
+            safeMs = 0
+        }
         let compactNonce = nonce
             .lowercased()
-            .filter { $0.isLetter || $0.isNumber }
+            .filter { scalar in
+                scalar.isASCII && (scalar.isLetter || scalar.isNumber)
+            }
             .prefix(16)
         let suffix = compactNonce.isEmpty ? "0000000000000000" : String(compactNonce)
         return "msg_c_\(safeMs)_\(suffix)"
@@ -273,6 +281,9 @@ public struct WalkieReconcileResult: Sendable, Equatable {
 /// Deterministic state machine for reconnecting Walkie rooms with out-of-order / duplicate
 /// remote frames and pending optimistic messages.
 public final class WalkieRoomReconciler {
+    /// Upper bound on pending optimistic messages retained between server snapshots.
+    public static let maxOptimisticCount = 32
+
     private var remote: [WalkieMessageRecord] = []
     private var optimistic: [WalkieMessageRecord] = []
     private var slot: String?
@@ -286,10 +297,22 @@ public final class WalkieRoomReconciler {
 
     public var currentSlot: String? { slot }
 
+    public var optimisticCount: Int { optimistic.count }
+
     private func currentMessages() -> [WalkieMessageRecord] { messages }
+
+    private func boundOptimistic() {
+        if optimistic.count > Self.maxOptimisticCount {
+            optimistic.removeFirst(optimistic.count - Self.maxOptimisticCount)
+        }
+    }
 
     public func receiveRemoteSnapshot(_ incoming: [WalkieMessageRecord]) -> WalkieReconcileResult {
         remote = incoming
+        // A server snapshot is authoritative: optimistic copies present in the snapshot
+        // are confirmed by `remote`, and absent optimistic entries are dropped instead of
+        // surviving indefinitely as ghost rows.
+        optimistic.removeAll()
         return WalkieReconcileResult(messages: currentMessages(), slot: slot, effects: ["merge_remote"])
     }
 
@@ -302,6 +325,7 @@ public final class WalkieRoomReconciler {
     public func receiveOptimistic(_ message: WalkieMessageRecord) -> WalkieReconcileResult {
         optimistic.removeAll { $0.id == message.id }
         optimistic.append(message)
+        boundOptimistic()
         return WalkieReconcileResult(messages: currentMessages(), slot: slot, effects: ["append_optimistic"])
     }
 
@@ -320,6 +344,7 @@ public final class WalkieRoomReconciler {
         slotParams: WalkieSlotParams
     ) -> WalkieReconcileResult {
         remote = snapshot
+        optimistic.removeAll()
         slot = WalkieLogic.resolveMyWalkieSlot(slotParams)
         reconnectCount += 1
         var effects = ["reconnect"]

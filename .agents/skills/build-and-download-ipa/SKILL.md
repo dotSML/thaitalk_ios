@@ -12,12 +12,13 @@ description: >-
 
 # Release, Build & Download Khuu IPA from `main`
 
-Runs the release flow: bumps the patch `MARKETING_VERSION` in `project.yml`
-(or uses an explicit `--version`), commits **everything** currently staged and
-unstaged on `main`, pushes to `origin/main`, waits for the push-triggered iOS
-workflow (`.github/workflows/ios-ci.yml`) to pass `KhuuTests` and publish the
-Release/SideStore feed, and downloads + SHA-256 verifies the exact IPA into
-`dist/Khuu.ipa`.
+Runs the release flow: bumps the patch `MARKETING_VERSION` in `project.yml` and
+the backend version in `backend/package.json` (or uses an explicit `--version`),
+commits **everything** currently staged and unstaged on `main`, pushes to
+`origin/main`, dispatches the publishing run of `.github/workflows/ios-ci.yml`
+(main pushes only build artifacts), waits for the Linux verification and macOS
+build/test jobs to pass, publishes the Release/SideStore feed, and downloads +
+SHA-256 verifies the exact IPA into `dist/Khuu.ipa`.
 
 ## Prerequisites
 
@@ -68,15 +69,18 @@ Release/SideStore feed, and downloads + SHA-256 verifies the exact IPA into
 
    What the script does automatically (default release mode):
    - Parses `MARKETING_VERSION` from `project.yml` and bumps the patch component
-     (e.g. `1.9.61` → `1.9.62`), or applies `--version`/`--no-bump`.
+     (e.g. `1.9.61` → `1.9.62`), syncing `backend/package.json` and
+     `backend/package-lock.json`, or applies `--version`/`--no-bump`.
    - Stages all local changes with `git add -A`, commits with
      `chore(release): v<new-version>`, and pushes `HEAD:main` to `origin`.
-   - Waits for the push-triggered `ios-ci.yml` run on the new commit; if the
-     workflow path filter did not create one, falls back to dispatching
-     `workflow_dispatch` on `main`.
-   - Downloads the exact release tag `v<MARKETING_VERSION>-build.<RUN_NUMBER>`
-     via `scripts/linux/install_local_ipa.sh` and verifies its SHA-256 against
-     `source.json`, saving it to `dist/Khuu.ipa`.
+   - Dispatches `ios-ci.yml` via `workflow_dispatch` with
+     `publish_release=true` for the new commit; main pushes alone only build and
+     upload the IPA artifact, and publishing is gated on the Linux contract /
+     backend verification job plus macOS build/test jobs.
+   - Waits for the dispatched run and downloads the exact release tag
+     `v<MARKETING_VERSION>-build.<RUN_NUMBER>` via
+     `scripts/linux/install_local_ipa.sh` (strict SHA-256 verification against
+     `source.json`), saving it to `dist/Khuu.ipa`.
 
 3. **Verify and report.**
    Confirm `dist/Khuu.ipa` exists and report:

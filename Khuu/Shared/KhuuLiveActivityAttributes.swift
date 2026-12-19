@@ -191,6 +191,9 @@ public final class KhuuLiveActivityActionBus {
     public static let shared = KhuuLiveActivityActionBus()
     /// Returns `true` only when an active in-process live session actually handled the action.
     public var onAction: ((KhuuLiveActivityAction) -> Bool)?
+    /// Installed by `LiveActivityController` so unhandled intents are cleaned up on the
+    /// controller's serialized ActivityKit command chain with generation checks.
+    public var onUnhandledAction: (@MainActor (KhuuLiveActivityAction) async -> Void)?
 
     private init() {}
 
@@ -200,9 +203,33 @@ public final class KhuuLiveActivityActionBus {
         return onAction(action)
     }
 
-    public static func endAllOrphanedActivities() async {
+    /// Routes a Live Activity intent through the in-process handler. Unhandled mute/replay
+    /// actions (and all stop actions) request orphan cleanup through the serialized hook
+    /// instead of ending every activity directly.
+    public func handleIntentAction(_ action: KhuuLiveActivityAction) async {
+        let handled = dispatch(action)
+        if handled && action != .stopLive {
+            return
+        }
+        if let onUnhandledAction {
+            await onUnhandledAction(action)
+        } else {
+            await Self.endOrphanedActivities()
+        }
+    }
+
+    /// Fallback used only when no controller hook is registered: end non-active orphaned
+    /// activities so a freshly created active Live Activity is never torn down.
+    public static func endOrphanedActivities() async {
         for activity in Activity<KhuuLiveActivityAttributes>.activities {
-            await activity.end(nil, dismissalPolicy: .immediate)
+            switch activity.activityState {
+            case .active:
+                continue
+            case .stale, .ended, .dismissed, .pending:
+                await activity.end(nil, dismissalPolicy: .immediate)
+            @unknown default:
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
         }
     }
 }
@@ -215,10 +242,7 @@ public struct ToggleKhuuLiveMuteIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        let handled = KhuuLiveActivityActionBus.shared.dispatch(.toggleMute)
-        if !handled {
-            await KhuuLiveActivityActionBus.endAllOrphanedActivities()
-        }
+        await KhuuLiveActivityActionBus.shared.handleIntentAction(.toggleMute)
         return .result()
     }
 }
@@ -231,10 +255,7 @@ public struct ReplayKhuuLastTurnIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        let handled = KhuuLiveActivityActionBus.shared.dispatch(.replayLast)
-        if !handled {
-            await KhuuLiveActivityActionBus.endAllOrphanedActivities()
-        }
+        await KhuuLiveActivityActionBus.shared.handleIntentAction(.replayLast)
         return .result()
     }
 }
@@ -247,9 +268,7 @@ public struct StopKhuuLiveSessionIntent: LiveActivityIntent {
 
     @MainActor
     public func perform() async throws -> some IntentResult {
-        _ = KhuuLiveActivityActionBus.shared.dispatch(.stopLive)
-        // Always dismiss any remaining/orphaned Lock Screen activities regardless of in-process handling.
-        await KhuuLiveActivityActionBus.endAllOrphanedActivities()
+        await KhuuLiveActivityActionBus.shared.handleIntentAction(.stopLive)
         return .result()
     }
 }

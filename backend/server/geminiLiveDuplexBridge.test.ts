@@ -106,6 +106,12 @@ interface Captured {
     targetLang?: LanguageCode;
   }>;
   telemetry: LiveTurnTelemetry[];
+  guardrail: Array<{
+    turnId?: number;
+    targetLang?: LanguageCode;
+    reason: string;
+    action: string;
+  }>;
   runtimeErrors: string[];
   closes: Array<{ code: number; reason: string }>;
 }
@@ -121,6 +127,7 @@ function makeOptions(
     audioChunks: [],
     turnCompletes: [],
     telemetry: [],
+    guardrail: [],
     runtimeErrors: [],
     closes: [],
   };
@@ -168,6 +175,13 @@ function makeOptions(
         targetLang: meta?.targetLang,
       }),
     onTurnTelemetry: (telemetry) => captured.telemetry.push(telemetry),
+    onGuardrailEvent: (event) =>
+      captured.guardrail.push({
+        turnId: event.turnId,
+        targetLang: event.targetLang,
+        reason: event.reason,
+        action: event.action,
+      }),
     onRuntimeError: (message) => captured.runtimeErrors.push(message),
     onRuntimeClose: (code, reason) => captured.closes.push({ code, reason }),
     openDuplexSession: async (params) => {
@@ -326,6 +340,19 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
     transcription_type: 'final',
   });
   first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  // Matching output transcript validates the turn before audio is released.
+  first.push({
+    event_type: 'output.transcript.start',
+    transcript_id: 'm1',
+    source: 'model',
+  });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm1',
+    text: 'สวัสดี',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
   first.push({ event_type: 'output.audio.start', stream_id: 's1' });
   first.push({
     event_type: 'output.audio.append',
@@ -346,7 +373,19 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
   await flush();
   assert.equal(captured.audioChunks.length, 1);
 
-  // A new output stream after the cancelled one plays on a fresh turn.
+  // A new validated output stream after the cancelled one plays on a fresh turn.
+  first.push({
+    event_type: 'output.transcript.start',
+    transcript_id: 'm2',
+    source: 'model',
+  });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm2',
+    text: 'ขอบคุณ',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
   first.push({ event_type: 'output.audio.start', stream_id: 's2' });
   first.push({
     event_type: 'output.audio.append',
@@ -356,6 +395,117 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(captured.audioChunks.length, 2);
   assert.notEqual(captured.audioChunks[1]?.turnId, firstTurnId);
+  controller.close();
+});
+
+test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with zero output/audio', async () => {
+  const first = new FakeDuplexSession('int_guard');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([first], opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  // Turn 1: meta-commentary transcript + audio -> zero output/audio + guardrail event.
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'u1', source: 'user' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u1',
+    text: 'Hello',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'm1', source: 'model' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm1',
+    text: 'Sure, I can help you translate that! This phrase carries a warm nuance.',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm1' });
+  first.push({ event_type: 'output.audio.start', stream_id: 's1' });
+  first.push({ event_type: 'output.audio.append', stream_id: 's1', data: 'QkFE' });
+  first.push({ event_type: 'output.audio.stop', stream_id: 's1' });
+  await flush();
+  assert.equal(captured.outputTranscripts.length, 0);
+  assert.equal(captured.audioChunks.length, 0);
+  assert.equal(captured.guardrail.length, 1);
+  assert.equal(captured.guardrail[0]?.action, 'rejected');
+
+  // Turn 2 (new user input clears rejection suppression): same-language echo rejected.
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'u2', source: 'user' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u2',
+    text: 'Good morning',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u2' });
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'm2', source: 'model' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm2',
+    text: 'Good morning',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
+  first.push({ event_type: 'output.audio.start', stream_id: 's2' });
+  first.push({ event_type: 'output.audio.append', stream_id: 's2', data: 'QkFE' });
+  first.push({ event_type: 'output.audio.stop', stream_id: 's2' });
+  await flush();
+  assert.equal(captured.outputTranscripts.length, 0);
+  assert.equal(captured.audioChunks.length, 0);
+  assert.equal(captured.guardrail.length, 2);
+  assert.equal(captured.guardrail[1]?.reason, 'echo');
+
+  // Turn 3: audio-only output without a transcript is dropped rather than spoken.
+  first.push({ event_type: 'output.transcript.start', transcript_id: 'u3', source: 'user' });
+  first.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u3',
+    text: 'Thank you',
+    transcription_type: 'final',
+  });
+  first.push({ event_type: 'output.transcript.stop', transcript_id: 'u3' });
+  first.push({ event_type: 'output.audio.start', stream_id: 's3' });
+  first.push({ event_type: 'output.audio.append', stream_id: 's3', data: 'T1JQ' });
+  first.push({ event_type: 'output.audio.stop', stream_id: 's3' });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(captured.audioChunks.length, 0);
+  controller.close();
+});
+
+test('Duplex bridge returns restart acks for config updates and reconnects on goAway', async () => {
+  const first = new FakeDuplexSession('int_cfg');
+  const second = new FakeDuplexSession('int_cfg');
+  const opened: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options, captured } = makeOptions([first, second], opened);
+  const controller = await connectGeminiLiveDuplexBridge(options);
+
+  const toneAck = controller.onToneUpdate('polite');
+  assert.ok(toneAck && 'pendingRestartKeys' in toneAck);
+  assert.ok(toneAck.pendingRestartKeys.includes('tone'));
+  const genderAck = controller.onGenderUpdate('female', 'male');
+  assert.ok(genderAck && 'pendingRestartKeys' in genderAck);
+  assert.ok(genderAck.pendingRestartKeys.includes('gender'));
+  const profileAck = controller.updatePartnerProfile?.({
+    politeParticle: 'khrap',
+    register: 'formal',
+    customGlossary: { Siam: 'สยาม' },
+  });
+  assert.ok(profileAck && 'pendingRestartKeys' in profileAck);
+  assert.ok(profileAck.pendingRestartKeys.includes('partnerProfile'));
+  const memoryAck = controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+  });
+  assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
+  assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
+
+  first.push({ goAway: { timeLeft: '10s' } });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1]?.interactionId, 'int_cfg');
+  assert.equal(captured.closes.length, 0);
   controller.close();
 });
 

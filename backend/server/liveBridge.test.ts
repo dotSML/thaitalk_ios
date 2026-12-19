@@ -49,8 +49,12 @@ function createMockController(model: string): {
       sendAudioBase64: (b64) => events.push(`audio:${b64.length}`),
       onActivityEnd: () => events.push('activityEnd'),
       onAudioStreamEnd: () => events.push('audioStreamEnd'),
-      onToneUpdate: (t) => events.push(`tone:${t}`),
-      onGenderUpdate: (en, th) => events.push(`gender:${en}/${th}`),
+      onToneUpdate: (t) => {
+        events.push(`tone:${t}`);
+      },
+      onGenderUpdate: (en, th) => {
+        events.push(`gender:${en}/${th}`);
+      },
       onVoiceOutputUpdate: (muted) => events.push(`muted:${muted}`),
       onContextSeed: (turns) => events.push(`seed:${turns.length}`),
       onCancelPlayback: (id) => events.push(`cancel:${id ?? 'all'}`),
@@ -897,7 +901,9 @@ test('liveBridge parses inputSampleRate/scene/pausePacing, forwards sessionInit/
   );
   const controller: SonioxLiveBridgeController = {
     ...baseMock.controller,
-    updateMemory: (u) => memoryUpdates.push(u as Record<string, unknown>),
+    updateMemory: (u) => {
+      memoryUpdates.push(u as Record<string, unknown>);
+    },
     updateAmbient: (u) => ambientUpdates.push(u as Record<string, unknown>),
   };
 
@@ -1253,7 +1259,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       liveModel: 'gemini-4-hydrogen',
       liveTts: 'gemini-3.8-tts',
       gatheringMode: true,
-      gatheringAutoClone: true,
+      gatheringAutoClone: false,
       enableSpeakerDiarization: true,
     });
     assert.deepEqual(captured[1], {
@@ -1274,7 +1280,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       liveModel: 'gemini-4-hydrogen',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: true,
-      gatheringAutoClone: true,
+      gatheringAutoClone: false,
       enableSpeakerDiarization: true,
     });
     assert.equal(directUpgraded.liveModel, 'gemini-4-hydrogen');
@@ -1282,7 +1288,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       liveModel: 'gemini-4-hydrogen',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: true,
-      gatheringAutoClone: true,
+      gatheringAutoClone: false,
       enableSpeakerDiarization: true,
     });
     assert.equal(nativeUpgraded.liveModel, 'gemini-4-hydrogen');
@@ -1290,7 +1296,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       liveModel: 'gemini-4-hydrogen',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: false,
-      gatheringAutoClone: true,
+      gatheringAutoClone: false,
       enableSpeakerDiarization: false,
     });
   } finally {
@@ -1826,6 +1832,111 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
   }
 });
 
+
+test('liveBridge sends devConfigAck for control updates whose bridge returns pendingRestartKeys', async () => {
+  const server = http.createServer();
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      const mock = createMockController('gemini-live-1-full');
+      const pending: string[] = [];
+      return {
+        ...mock.controller,
+        onToneUpdate: (tone) => {
+          mock.events.push(`tone:${tone}`);
+          pending.push('tone');
+          return {
+            appliedDevConfig: {},
+            pendingRestartKeys: [...pending],
+          };
+        },
+        onGenderUpdate: (en, th) => {
+          mock.events.push(`gender:${en}/${th}`);
+          pending.push('gender');
+          return {
+            appliedDevConfig: {},
+            pendingRestartKeys: [...pending],
+          };
+        },
+        updatePartnerProfile: (profile) => {
+          mock.events.push(`profile:${profile ? 'set' : 'clear'}`);
+          pending.push('partnerProfile');
+          return {
+            appliedDevConfig: {},
+            pendingRestartKeys: [...pending],
+          };
+        },
+        updateMemory: (update) => {
+          mock.events.push(`memory:${update.sessionGlossary ?? ''}`);
+          pending.push('memory');
+          return {
+            appliedDevConfig: {},
+            pendingRestartKeys: [...pending],
+          };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const frames = await new Promise<Array<Record<string, unknown>>>(
+      (resolve, reject) => {
+        const collected: Array<Record<string, unknown>> = [];
+        const acks: Array<Record<string, unknown>> = [];
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-live-1-full&direction=en-to-th&turnMode=auto`
+        );
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));
+        });
+        ws.on('message', (raw) => {
+          const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+            string,
+            unknown
+          >;
+          collected.push(parsed);
+          if (parsed.type === 'ready') {
+            ws.send(JSON.stringify({ type: 'toneUpdate', tone: 'polite' }));
+            ws.send(JSON.stringify({ type: 'genderUpdate', enSpeakerGender: 'female', thSpeakerGender: 'male' }));
+            ws.send(JSON.stringify({ type: 'partner_profile', partnerProfile: { politeParticle: 'khrap', register: 'formal', customGlossary: {} } }));
+            ws.send(JSON.stringify({ type: 'memoryUpdate', sessionGlossary: 'Siam' }));
+          }
+          if (parsed.type === 'devConfigAck') {
+            acks.push(parsed);
+            if (acks.length === 4) {
+              ws.close(1000);
+            }
+          }
+        });
+        ws.on('close', () => resolve(collected));
+        ws.on('error', reject);
+      }
+    );
+    const acks = frames.filter((f) => f.type === 'devConfigAck');
+    assert.equal(acks.length, 4);
+    assert.deepEqual(acks[0]?.pendingRestartKeys, ['tone']);
+    assert.deepEqual(acks[1]?.pendingRestartKeys, ['tone', 'gender']);
+    assert.deepEqual(acks[2]?.pendingRestartKeys, [
+      'tone',
+      'gender',
+      'partnerProfile',
+    ]);
+    assert.deepEqual(acks[3]?.pendingRestartKeys, [
+      'tone',
+      'gender',
+      'partnerProfile',
+      'memory',
+    ]);
+    for (const ack of acks) {
+      assert.deepEqual(ack.appliedDevConfig, {});
+    }
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
 
 test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate, contextSeed) and applies them after ready', async () => {
   const server = http.createServer();

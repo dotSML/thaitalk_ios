@@ -245,6 +245,9 @@ public final class LiveTurnBuffer: Sendable {
         }
     }
 
+    /// Refreshes `updatedAtMs` for an in-flight turn. Legacy `turnProgress` frames can
+    /// omit `turnId` (coerced to 0); when turn 0 itself is absent, `touchTurn(0)` refreshes
+    /// every buffered turn. Explicit turn IDs only touch that turn.
     public func touchTurn(_ turnId: Int = 0, nowMs: Double = Date().timeIntervalSince1970 * 1000) {
         lock.withLock { state in
             if var entry = state.turns.removeValue(forKey: turnId) {
@@ -340,6 +343,26 @@ public final class LiveTurnBuffer: Sendable {
         }
     }
 
+    /// Combines finalized input with any non-final provisional tail so draining/merging
+    /// never silently drops spoken text that only arrived as provisional. Returns the
+    /// combined text and the raw string its uncertain spans were measured against.
+    private static func combinedInputText(_ turn: LiveTurnSnapshot) -> (text: String, spanBase: String?) {
+        let rawInput = turn.input
+        let trimmedInput = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawProvisional = turn.provisionalInput ?? ""
+        let trimmedProvisional = rawProvisional.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedInput.isEmpty {
+            if trimmedProvisional.isEmpty { return ("", nil) }
+            return (trimmedProvisional, rawProvisional)
+        }
+        if trimmedProvisional.isEmpty { return (trimmedInput, rawInput) }
+        let separator = UncertainTextSegmenter.joinCommittedAndProvisional(
+            committed: trimmedInput,
+            provisional: trimmedProvisional
+        ).separator
+        return (trimmedInput + separator + trimmedProvisional, rawInput)
+    }
+
     public func completeTurnOrDrain(turnId: Int?, drainWhenMissing: Bool = false) -> LiveTurnSnapshot {
         lock.withLock { state in
             if let turnId {
@@ -363,10 +386,6 @@ public final class LiveTurnBuffer: Sendable {
             func trimmed(_ text: String) -> String {
                 text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let combinedInput = drained
-                .map { trimmed($0.input) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
             let combinedOutput = drained
                 .map { trimmed($0.output) }
                 .filter { !$0.isEmpty }
@@ -374,7 +393,9 @@ public final class LiveTurnBuffer: Sendable {
 
             if drained.count == 1 {
                 var only = drained[0]
-                only.input = combinedInput
+                let combined = Self.combinedInputText(only)
+                only.input = combined.text
+                only.provisionalInput = nil
                 only.output = combinedOutput
                 if only.sourceLang == nil || only.targetLang == nil {
                     only.sourceLang = nil
@@ -389,21 +410,44 @@ public final class LiveTurnBuffer: Sendable {
             for turn in drained {
                 let rawInput = turn.input
                 let trimmedInput = trimmed(rawInput)
-                guard !trimmedInput.isEmpty else { continue }
+                let rawProvisional = turn.provisionalInput ?? ""
+                let trimmedProvisional = trimmed(rawProvisional)
+                let combinedText: String
+                let spanBase: String
+                let trimmedBase: String
+                if trimmedInput.isEmpty {
+                    guard !trimmedProvisional.isEmpty else { continue }
+                    combinedText = trimmedProvisional
+                    spanBase = rawProvisional
+                    trimmedBase = trimmedProvisional
+                } else if trimmedProvisional.isEmpty {
+                    combinedText = trimmedInput
+                    spanBase = rawInput
+                    trimmedBase = trimmedInput
+                } else {
+                    let separator = UncertainTextSegmenter.joinCommittedAndProvisional(
+                        committed: trimmedInput,
+                        provisional: trimmedProvisional
+                    ).separator
+                    combinedText = trimmedInput + separator + trimmedProvisional
+                    spanBase = rawInput
+                    trimmedBase = trimmedInput
+                }
                 let leadingTrimUtf16: Int
-                if let firstNonWs = rawInput.range(of: trimmedInput) {
-                    leadingTrimUtf16 = rawInput.utf16.distance(from: rawInput.startIndex, to: firstNonWs.lowerBound)
+                if !trimmedBase.isEmpty, let firstNonWs = spanBase.range(of: trimmedBase) {
+                    leadingTrimUtf16 = spanBase.utf16.distance(from: spanBase.startIndex, to: firstNonWs.lowerBound)
                 } else {
                     leadingTrimUtf16 = 0
                 }
                 if !inputParts.isEmpty { utf16Cursor += 1 }
                 let segmentStart = utf16Cursor
-                let segmentLen = trimmedInput.utf16.count
-                inputParts.append(trimmedInput)
+                let segmentLen = combinedText.utf16.count
+                let spanLimit = trimmedBase.utf16.count
+                inputParts.append(combinedText)
                 if let spans = turn.uncertainSpans {
                     for span in spans {
-                        let clampedSpanStart = max(0, min(segmentLen, span.start))
-                        let clampedSpanEnd = max(clampedSpanStart, min(segmentLen, span.end))
+                        let clampedSpanStart = max(0, min(spanLimit, span.start))
+                        let clampedSpanEnd = max(clampedSpanStart, min(spanLimit, span.end))
                         let adjustedStart = max(0, clampedSpanStart - leadingTrimUtf16)
                         let adjustedEnd = max(adjustedStart, clampedSpanEnd - leadingTrimUtf16)
                         mergedSpans.append(
@@ -419,11 +463,19 @@ public final class LiveTurnBuffer: Sendable {
                 }
                 utf16Cursor += segmentLen
             }
+            let combinedInput = inputParts.joined(separator: " ")
 
             let confidences = drained.compactMap(\.avgConfidence).filter(\.isFinite)
             let avgConfidence = confidences.isEmpty ? nil : (confidences.reduce(0, +) / Double(confidences.count))
             let speakingRateWpm = drained.last(where: { $0.speakingRateWpm != nil })?.speakingRateWpm
-            let speakerTurn = drained.last(where: { $0.speakerId != nil || $0.speakerLabel != nil })
+            // Keep speaker metadata as one coherent tuple from the newest turn that
+            // carries speaker info instead of mixing id/label/color/status across turns.
+            let speakerTurn = drained.last { turn in
+                turn.speakerId != nil ||
+                    turn.speakerLabel != nil ||
+                    turn.speakerColorIndex != nil ||
+                    turn.speakerVoiceStatus != nil
+            }
             let updatedAtMs = drained.map(\.updatedAtMs).max() ?? Date().timeIntervalSince1970 * 1000
 
             return LiveTurnSnapshot(
@@ -436,10 +488,10 @@ public final class LiveTurnBuffer: Sendable {
                 avgConfidence: avgConfidence,
                 uncertainSpans: mergedSpans.isEmpty ? nil : mergedSpans,
                 speakingRateWpm: speakingRateWpm,
-                speakerId: speakerTurn?.speakerId ?? drained.last(where: { $0.speakerId != nil })?.speakerId,
-                speakerLabel: speakerTurn?.speakerLabel ?? drained.last(where: { $0.speakerLabel != nil })?.speakerLabel,
-                speakerColorIndex: speakerTurn?.speakerColorIndex ?? drained.last(where: { $0.speakerColorIndex != nil })?.speakerColorIndex,
-                speakerVoiceStatus: speakerTurn?.speakerVoiceStatus ?? drained.last(where: { $0.speakerVoiceStatus != nil })?.speakerVoiceStatus,
+                speakerId: speakerTurn?.speakerId,
+                speakerLabel: speakerTurn?.speakerLabel,
+                speakerColorIndex: speakerTurn?.speakerColorIndex,
+                speakerVoiceStatus: speakerTurn?.speakerVoiceStatus,
                 updatedAtMs: updatedAtMs
             )
         }

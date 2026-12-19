@@ -7,6 +7,7 @@ public enum KhuuAPIError: LocalizedError, Sendable, Equatable {
     case unauthorized(String? = nil)
     case httpStatus(Int, String)
     case decodingFailed
+    case responseTooLarge(Int)
     case transport(String)
 
     public var errorDescription: String? {
@@ -22,6 +23,8 @@ public enum KhuuAPIError: LocalizedError, Sendable, Equatable {
             return msg
         case .decodingFailed:
             return "Unexpected response format from translation server."
+        case .responseTooLarge:
+            return "Server response exceeded the allowed size limit."
         case .transport(let msg):
             return msg
         }
@@ -173,6 +176,41 @@ internal final class AuthStrippingRedirectDelegate: NSObject, URLSessionTaskDele
 public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "KhuuAPIClient")
 
+    private enum ResponseLimits {
+        /// JSON control/capability/translation responses.
+        static let standard = 2 * 1024 * 1024
+        /// TTS and voice-turn responses carry base64 audio payloads.
+        static let audio = 24 * 1024 * 1024
+    }
+
+    private static let maxServerErrorMessageBytes = 200
+
+    /// Accepts only short, plain-text server error messages; HTML/long/control-laden bodies
+    /// fall back to a generic status message instead of being reflected in the UI.
+    internal static func sanitizeServerMessage(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty, collapsed.utf8.count <= maxServerErrorMessageBytes else {
+            return nil
+        }
+        for scalar in collapsed.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return nil
+            }
+            if scalar == "<" || scalar == ">" {
+                return nil
+            }
+        }
+        let lowered = collapsed.lowercased()
+        if lowered.contains("&lt;") || lowered.contains("&gt;") || lowered.contains("&#") || lowered.contains("<!doctype") {
+            return nil
+        }
+        return collapsed
+    }
+
     private let keychain: KeychainStore
     private let session: URLSession
     private let ownsSession: Bool
@@ -234,14 +272,26 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
     }
 
     public func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
-        try await post(path: "/api/voice-turn", body: request, timeout: 42, walkieToken: walkieToken)
+        try await post(
+            path: "/api/voice-turn",
+            body: request,
+            timeout: 42,
+            walkieToken: walkieToken,
+            maxResponseBytes: ResponseLimits.audio
+        )
     }
 
     public func fetchTTSAudio(
         _ request: TTSRequestDTO,
         walkieToken: String?
     ) async throws -> (data: Data, mimeType: String?) {
-        let response: TTSResponseDTO = try await post(path: "/api/tts", body: request, timeout: 30, walkieToken: walkieToken)
+        let response: TTSResponseDTO = try await post(
+            path: "/api/tts",
+            body: request,
+            timeout: 30,
+            walkieToken: walkieToken,
+            maxResponseBytes: ResponseLimits.audio
+        )
         guard let data = Data(base64Encoded: response.audioBase64, options: .ignoreUnknownCharacters), !data.isEmpty else {
             throw KhuuAPIError.decodingFailed
         }
@@ -572,9 +622,17 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         path: String,
         body: B,
         timeout: TimeInterval,
-        walkieToken: String? = nil
+        walkieToken: String? = nil,
+        maxResponseBytes: Int = ResponseLimits.standard
     ) async throws -> T {
-        try await send(method: "POST", path: path, body: body, timeout: timeout, walkieToken: walkieToken)
+        try await send(
+            method: "POST",
+            path: path,
+            body: body,
+            timeout: timeout,
+            walkieToken: walkieToken,
+            maxResponseBytes: maxResponseBytes
+        )
     }
 
     private func send<B: Encodable, T: Decodable>(
@@ -582,7 +640,8 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         path: String,
         body: B,
         timeout: TimeInterval,
-        walkieToken: String? = nil
+        walkieToken: String? = nil,
+        maxResponseBytes: Int = ResponseLimits.standard
     ) async throws -> T {
         let url = try makeURL(percentEncodedPath: path)
         var req = URLRequest(url: url)
@@ -591,7 +650,7 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         applyAuthHeaders(&req, tokenOverride: nil, walkieToken: walkieToken, includeAuth: true)
         req.httpBody = try JSONEncoder().encode(body)
-        return try await execute(req)
+        return try await execute(req, maxResponseBytes: maxResponseBytes)
     }
 
     private struct ErrorPayload: Decodable {
@@ -601,29 +660,48 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
 
         var bestMessage: String? {
             for candidate in [error, message, detail] {
-                if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                    return trimmed
+                if let safe = KhuuAPIClient.sanitizeServerMessage(candidate) {
+                    return safe
                 }
             }
             return nil
         }
     }
 
-    private func executeRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func executeRaw(
+        _ request: URLRequest,
+        maxResponseBytes: Int = ResponseLimits.standard
+    ) async throws -> (Data, HTTPURLResponse) {
         let data: Data
-        let response: URLResponse
+        let http: HTTPURLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw KhuuAPIError.decodingFailed
+            }
+            if httpResponse.expectedContentLength > Int64(maxResponseBytes) {
+                throw KhuuAPIError.responseTooLarge(maxResponseBytes)
+            }
+            var collected = Data()
+            if httpResponse.expectedContentLength > 0 {
+                collected.reserveCapacity(min(maxResponseBytes, Int(httpResponse.expectedContentLength)))
+            }
+            for try await byte in bytes {
+                guard collected.count < maxResponseBytes else {
+                    throw KhuuAPIError.responseTooLarge(maxResponseBytes)
+                }
+                collected.append(byte)
+            }
+            data = collected
+            http = httpResponse
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
+        } catch let apiError as KhuuAPIError {
+            throw apiError
         } catch {
             throw KhuuAPIError.transport(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw KhuuAPIError.decodingFailed
         }
 
         let serverMessage: String? = (200...299).contains(http.statusCode)
@@ -662,8 +740,11 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         return (data, http)
     }
 
-    private func execute<T: Decodable>(_ request: URLRequest) async throws -> T {
-        let (data, _) = try await executeRaw(request)
+    private func execute<T: Decodable>(
+        _ request: URLRequest,
+        maxResponseBytes: Int = ResponseLimits.standard
+    ) async throws -> T {
+        let (data, _) = try await executeRaw(request, maxResponseBytes: maxResponseBytes)
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {

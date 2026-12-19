@@ -783,9 +783,9 @@ function useFirebaseWalkieRoom({
               myMemberExistsRef.current = true;
               pushSubRef.current = {
                 enabled: parsed.pushEnabled,
-                endpoint: parsed.pushEndpoint,
-                p256dh: parsed.pushP256dh,
-                auth: parsed.pushAuth,
+                endpoint: parsed.pushEndpoint ?? '',
+                p256dh: parsed.pushP256dh ?? '',
+                auth: parsed.pushAuth ?? '',
               };
               setMyMember(parsed);
             },
@@ -1223,11 +1223,14 @@ function useFirebaseWalkieRoom({
     }) => {
       const partner = partnerMemberRef.current;
       const currentRoom = roomRef.current;
+      const partnerEndpoint = partner?.pushEndpoint ?? '';
+      const partnerP256dh = partner?.pushP256dh ?? '';
+      const partnerAuth = partner?.pushAuth ?? '';
       if (
         !partner ||
         !currentRoom ||
         !partner.pushEnabled ||
-        !partner.pushEndpoint
+        !partnerEndpoint
       ) {
         return;
       }
@@ -1284,9 +1287,9 @@ function useFirebaseWalkieRoom({
       });
 
       const pushResult = await triggerRemotePushNotification({
-        endpoint: partner.pushEndpoint,
-        p256dh: partner.pushP256dh,
-        auth: partner.pushAuth,
+        endpoint: partnerEndpoint,
+        p256dh: partnerP256dh,
+        auth: partnerAuth,
         title: payload.title,
         body: payload.body,
         roomCode: payload.roomCode,

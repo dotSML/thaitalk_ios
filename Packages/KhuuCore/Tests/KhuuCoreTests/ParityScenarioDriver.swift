@@ -130,6 +130,7 @@ final class ParityScenarioDriver {
     private var speechGate: LiveSpeechGate?
     private var echoShield: AdaptiveEchoShield?
     private var turnBuffer: LiveTurnBuffer?
+    private var preRollBuffer: AudioPreRollRingBuffer?
 
     init(category: String, firstEvent: [String: Any]) {
         self.category = category
@@ -159,7 +160,8 @@ final class ParityScenarioDriver {
                 )
             )
         case "session_lifecycle":
-            lifecycle = LiveSessionLifecycleReducer()
+            let partner = jsonString(firstEvent["partnerLang"]).flatMap(PartnerLanguage.init(rawValue:)) ?? .en
+            lifecycle = LiveSessionLifecycleReducer(partnerLang: partner)
         case "gathering_registry":
             clockBox.nowMs = jsonDouble(firstEvent["initialClock"]) ?? 50_000
             let box = clockBox
@@ -186,6 +188,10 @@ final class ParityScenarioDriver {
             echoShield = AdaptiveEchoShield()
         case "live_turn_buffer":
             turnBuffer = LiveTurnBuffer()
+            preRollBuffer = AudioPreRollRingBuffer(
+                sampleRate: jsonDouble(firstEvent["preRollSampleRate"]) ?? 16_000,
+                maxDurationMs: jsonDouble(firstEvent["preRollMaxDurationMs"]) ?? 250
+            )
         default:
             break
         }
@@ -489,7 +495,8 @@ final class ParityScenarioDriver {
         let ev: LiveSessionLifecycleEvent
         switch type {
         case "start":
-            ev = .start(mode: jsonString(event["mode"]) ?? "idle")
+            let partner = jsonString(event["partnerLang"]).flatMap(PartnerLanguage.init(rawValue:))
+            ev = .start(mode: jsonString(event["mode"]) ?? "idle", partnerLang: partner)
         case "input":
             ev = .inputTranscript(turnId: jsonInt(event["turnId"]) ?? 0, text: jsonString(event["text"]) ?? "")
         case "interim":
@@ -646,6 +653,7 @@ final class ParityScenarioDriver {
             result = [
                 "pcmBytes": extracted.pcm.count,
                 "durationMs": extracted.durationMs,
+                "pcmBase64": extracted.pcm.base64EncodedString(),
             ] as [String: Any]
         case "ringClear":
             ring.clear()
@@ -966,7 +974,8 @@ final class ParityScenarioDriver {
             playbackRmsMin: jsonDouble(dict["playbackRmsMin"]),
             hangoverMs: jsonDouble(dict["hangoverMs"]),
             playbackHangoverMs: jsonDouble(dict["playbackHangoverMs"]),
-            preRollMs: jsonDouble(dict["preRollMs"])
+            preRollMs: jsonDouble(dict["preRollMs"]),
+            minOnsetMs: jsonDouble(dict["minOnsetMs"])
         )
     }
 
@@ -1064,6 +1073,8 @@ final class ParityScenarioDriver {
             }
         case "reset":
             shield.reset()
+        case "disarm":
+            shield.disarmPostPlaybackGate(playbackEndedAtMs: jsonDouble(event["playbackEndedAtMs"]))
         case "fullDuplex":
             result = AdaptiveEchoShield.isFullDuplexLiveSession(
                 turnMode: jsonString(event["turnMode"]) ?? "auto",
@@ -1135,7 +1146,8 @@ final class ParityScenarioDriver {
                     start: jsonInt(dict["start"]) ?? 0,
                     end: jsonInt(dict["end"]) ?? 0,
                     text: jsonString(dict["text"]) ?? "",
-                    confidence: jsonDouble(dict["confidence"]) ?? 0
+                    confidence: jsonDouble(dict["confidence"]) ?? 0,
+                    isEntityOrNumber: jsonBool(dict["isEntityOrNumber"])
                 )
             }
             let segments = UncertainTextSegmenter.segment(
@@ -1143,26 +1155,57 @@ final class ParityScenarioDriver {
                 spans: spans,
                 confidenceThreshold: 1.01
             )
+            var offset = 0
             result = segments.map { segment -> [String: Any] in
+                let start = offset
+                let end = start + segment.text.utf16.count
+                offset = end
                 let uncertain: Any
                 if let span = segment.span {
-                    uncertain = ["text": span.text, "confidence": span.confidence] as [String: Any]
+                    uncertain = [
+                        "start": span.start,
+                        "end": span.end,
+                        "text": span.text,
+                        "confidence": span.confidence,
+                        "isEntityOrNumber": optValue(span.isEntityOrNumber),
+                    ] as [String: Any]
                 } else {
                     uncertain = NSNull()
                 }
-                return ["text": segment.text, "uncertain": uncertain]
+                return [
+                    "text": segment.text,
+                    "start": start,
+                    "end": end,
+                    "uncertain": uncertain,
+                ]
             }
         } else if op == "join" {
             let joined = UncertainTextSegmenter.joinCommittedAndProvisional(
                 committed: jsonString(event["committed"]) ?? "",
                 provisional: jsonString(event["provisional"]) ?? ""
             )
-            result = joined.separator == " "
+            result = [
+                "separator": joined.separator,
+                "joined": joined.committed + joined.separator + joined.provisional,
+            ] as [String: Any]
         }
         return (["result": result], [])
     }
 
     // MARK: - live_turn_buffer
+
+    private func projectSpans(_ spans: [UncertainSpan]?) -> Any {
+        guard let spans, !spans.isEmpty else { return NSNull() }
+        return spans.map { span in
+            [
+                "start": span.start,
+                "end": span.end,
+                "text": span.text,
+                "confidence": span.confidence,
+                "isEntityOrNumber": optValue(span.isEntityOrNumber),
+            ] as [String: Any]
+        }
+    }
 
     private func projectBufferSnapshot(_ turn: LiveTurnSnapshot?) -> Any {
         guard let turn else { return NSNull() }
@@ -1171,18 +1214,42 @@ final class ParityScenarioDriver {
             "input": turn.input,
             "provisionalInput": optValue(turn.provisionalInput),
             "output": turn.output,
+            "committedText": turn.committedText,
+            "volatileTailText": turn.volatileTailText,
             "sourceLang": optValue(turn.sourceLang?.rawValue),
             "targetLang": optValue(turn.targetLang?.rawValue),
+            "avgConfidence": optValue(turn.avgConfidence),
+            "uncertainSpans": projectSpans(turn.uncertainSpans),
+            "speakingRateWpm": optValue(turn.speakingRateWpm),
+            "speakerId": optValue(turn.speakerId),
+            "speakerLabel": optValue(turn.speakerLabel),
+            "speakerColorIndex": optValue(turn.speakerColorIndex),
+            "speakerVoiceStatus": optValue(turn.speakerVoiceStatus?.rawValue),
         ] as [String: Any]
     }
 
-    private func projectCompletedBuffer(_ turn: LiveTurnSnapshot) -> [String: Any] {
+    private func projectPreRollBuffer(_ buffer: AudioPreRollRingBuffer) -> [String: Any] {
         [
-            "input": turn.input,
-            "output": turn.output,
-            "sourceLang": optValue(turn.sourceLang?.rawValue),
-            "targetLang": optValue(turn.targetLang?.rawValue),
+            "sampleRate": buffer.sampleRate,
+            "maxDurationMs": buffer.maxDurationMs,
+            "capacitySamples": buffer.capacitySamples,
+            "count": buffer.count,
+            "samples": buffer.snapshot().map { Double($0) },
         ]
+    }
+
+    private func parseInputSpans(_ value: Any?) -> [UncertainSpan]? {
+        guard let array = jsonArray(value) else { return nil }
+        return array.compactMap { item in
+            guard let dict = jsonDict(item) else { return nil }
+            return UncertainSpan(
+                start: jsonInt(dict["start"]) ?? 0,
+                end: jsonInt(dict["end"]) ?? 0,
+                text: jsonString(dict["text"]) ?? "",
+                confidence: jsonDouble(dict["confidence"]) ?? 0,
+                isEntityOrNumber: jsonBool(dict["isEntityOrNumber"])
+            )
+        }
     }
 
     private func language(_ value: Any?) -> LanguageCode? {
@@ -1192,6 +1259,7 @@ final class ParityScenarioDriver {
 
     private func applyTurnBuffer(_ event: [String: Any]) -> (snapshot: [String: Any], effects: [String]) {
         guard let buffer = turnBuffer else { return ([:], ["driver_missing_state"]) }
+        var preRoll = preRollBuffer ?? AudioPreRollRingBuffer()
         let op = jsonString(event["type"]) ?? ""
         let turnId = jsonInt(event["turnId"]) ?? 0
         var result: Any = NSNull()
@@ -1214,26 +1282,49 @@ final class ParityScenarioDriver {
                 targetLang: language(event["targetLang"]),
                 nowMs: jsonDouble(event["nowMs"]) ?? 0
             )
+        case "setInputMetadata":
+            buffer.setInputMetadata(
+                turnId: turnId,
+                meta: LiveTurnInputMetadata(
+                    avgConfidence: jsonDouble(event["avgConfidence"]),
+                    uncertainSpans: parseInputSpans(event["uncertainSpans"]),
+                    speakingRateWpm: jsonDouble(event["speakingRateWpm"]),
+                    speakerId: jsonString(event["speakerId"]),
+                    speakerLabel: jsonString(event["speakerLabel"]),
+                    speakerColorIndex: jsonInt(event["speakerColorIndex"]),
+                    speakerVoiceStatus: jsonString(event["speakerVoiceStatus"])
+                        .flatMap(GatheringSpeakerVoiceStatus.init(rawValue:))
+                ),
+                nowMs: jsonDouble(event["nowMs"]) ?? 0
+            )
         case "appendOutput":
             buffer.appendOutput(
                 text: jsonString(event["text"]) ?? "",
                 turnId: turnId,
                 nowMs: jsonDouble(event["nowMs"]) ?? 0,
                 sourceLang: language(event["sourceLang"]),
-                targetLang: language(event["targetLang"])
+                targetLang: language(event["targetLang"]),
+                isFinal: jsonBool(event["isFinal"]) ?? true
+            )
+        case "commitVolatile":
+            result = projectBufferSnapshot(
+                buffer.commitVolatileOutput(
+                    turnId: turnId,
+                    nowMs: jsonDouble(event["nowMs"]) ?? 0
+                )
             )
         case "touch":
             buffer.touchTurn(turnId, nowMs: jsonDouble(event["nowMs"]) ?? 0)
         case "complete":
             let completed = buffer.completeTurn(turnId)
-            result = projectCompletedBuffer(completed)
+            result = projectBufferSnapshot(completed)
             if !completed.input.isEmpty || !completed.output.isEmpty { effects.append("completed") }
         case "completeOrDrain":
             let completed = buffer.completeTurnOrDrain(
                 turnId: jsonInt(event["turnId"]),
                 drainWhenMissing: jsonBool(event["drainWhenMissing"]) ?? false
             )
-            result = projectCompletedBuffer(completed)
+            result = projectBufferSnapshot(completed)
             if !completed.input.isEmpty || !completed.output.isEmpty { effects.append("completed") }
         case "getPreview":
             result = projectBufferSnapshot(buffer.getPreview())
@@ -1260,9 +1351,19 @@ final class ParityScenarioDriver {
             result = buffer.hasPendingInputOnly(jsonInt(event["turnId"]))
         case "clear":
             buffer.clear()
+        case "preRollAppend":
+            let samples = (jsonArray(event["samples"]) ?? []).compactMap { jsonDouble($0) }.map { Float($0) }
+            preRoll.append(samples)
+            result = projectPreRollBuffer(preRoll)
+        case "preRollSnapshot":
+            result = projectPreRollBuffer(preRoll)
+        case "preRollClear":
+            preRoll.clear()
+            result = projectPreRollBuffer(preRoll)
         default:
             break
         }
+        preRollBuffer = preRoll
 
         let snapshot: [String: Any] = [
             "result": result,
@@ -1271,6 +1372,7 @@ final class ParityScenarioDriver {
             "hasAnyContent": buffer.hasAnyContent,
             "hasPendingInputOnly": buffer.hasPendingInputOnly(),
             "hasAnyOutput": buffer.hasAnyOutput,
+            "preRoll": projectPreRollBuffer(preRoll),
         ]
         return (snapshot, effects)
     }

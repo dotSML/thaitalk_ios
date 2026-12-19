@@ -64,8 +64,14 @@ public final class ConversationViewModel {
     private var ttsCacheBytes: Int = 0
     private static let maxTtsCacheBytes = 16 * 1024 * 1024
     private var activeManualFallbackTask: Task<Void, Never>?
+    private var manualCompletionDeadlineTask: Task<Void, Never>?
     private let manualFallbackDelayMs: UInt64
+    private let manualHardDeadlineMs: UInt64
     private var isManualFallbackInFlight = false
+    private var preferredAudioProfile: KhuuAudioProfile = .tabletopSpeakerphone
+    private var lastPersistedSettings: UserSettings?
+    private var isInterrupted = false
+    private let sessionOptionsSnapshot = KhuuStateLock<LiveSessionStartOptions?>(initialState: nil)
     private var recordingTimerTask: Task<Void, Never>?
     private var stalePruneTask: Task<Void, Never>?
     private var sessionGeneration: UInt64 = 0
@@ -112,6 +118,7 @@ public final class ConversationViewModel {
         toastCenter: ToastCenter? = nil,
         wireAudioRouteCallbacks: Bool = true,
         manualFallbackDelayMs: UInt64 = 12_000,
+        manualHardDeadlineMs: UInt64? = nil,
         micPermissionProvider: (@Sendable () async -> Bool)? = nil
     ) {
         self.api = api
@@ -127,6 +134,7 @@ public final class ConversationViewModel {
         self.offlineService = offlineService
         self.toastCenter = toastCenter
         self.manualFallbackDelayMs = manualFallbackDelayMs
+        self.manualHardDeadlineMs = manualHardDeadlineMs ?? max(20_000, manualFallbackDelayMs * 2)
         self.micPermissionProvider = micPermissionProvider
 
         self.settings = persistence.loadSettings()
@@ -135,10 +143,12 @@ public final class ConversationViewModel {
         self.devSettings = persistence.loadDevSettings()
         self.panesSwapped = persistence.loadPanesSwapped()
         self.sideBySide = persistence.loadSideBySide()
+        self.lastPersistedSettings = self.settings
 
         if let rawProfile = persistence.loadAudioProfileRaw(),
            let savedProfile = KhuuAudioProfile(rawValue: rawProfile) {
-            audioRoute.apply(profile: savedProfile)
+            self.preferredAudioProfile = savedProfile
+            audioRoute.setPreferredProfile(savedProfile)
         }
 
         audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
@@ -151,7 +161,6 @@ public final class ConversationViewModel {
         offlineService?.onSpeakingStateChanged = { [weak self] active in
             self?.audioEngine.setExternalSpeechActive(active)
         }
-        audioRoute.syncAutoCarAudioProfileIfNeeded()
         syncAudioConfig()
         KhuuCarPlayAppBridge.shared.update(snapshot: nil, recentTurns: turns, isSessionActive: false)
     }
@@ -197,8 +206,6 @@ public final class ConversationViewModel {
 
     public func applyCapabilities(_ caps: LiveCapabilities) {
         capabilities = caps
-        authUnauthorized = false
-        errorMessage = nil
         var settingsChanged = false
         if !caps.models.isEmpty {
             let current = caps.models.first(where: { $0.id == settings.liveModel })
@@ -224,6 +231,9 @@ public final class ConversationViewModel {
         do {
             let caps = try await api.fetchLiveCapabilities()
             applyCapabilities(caps)
+            if authUnauthorized {
+                authUnauthorized = false
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -251,12 +261,14 @@ public final class ConversationViewModel {
         onServerSettingsChanged?()
         guard isAutoLiveActive else { return }
         ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-        ws.forceReconnect()
+        ws.forceReconnect(reason: .serverConfigChanged)
     }
 
     // MARK: - Persistence & Settings Mutations
 
     public func persistSettings() {
+        let previous = lastPersistedSettings ?? settings
+        lastPersistedSettings = settings
         let wasLiveActivityEnabled = liveActivity?.isEnabled ?? false
         persistence.saveSettings(settings)
         audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
@@ -270,26 +282,52 @@ public final class ConversationViewModel {
         if !settings.carPlayLiveActivityEnabled {
             liveActivity?.end()
         }
-        syncAudioConfig()
-        if isAutoLiveActive {
-            ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.send(.toneUpdate(settings.defaultTone))
-            ws.send(.genderUpdate(enSpeakerGender: settings.enSpeakerGender, thSpeakerGender: settings.thSpeakerGender))
-            ws.send(.voiceOutputUpdate(muted: !settings.autoPlayAudio))
-            ws.send(
-                .memoryUpdate(
-                    speakerMemory: speakerMemory,
-                    sessionGlossary: settings.sessionGlossary,
-                    scenePreset: settings.scenePreset,
-                    pausePacing: settings.pausePacing
-                )
-            )
-            ws.send(.partnerProfile(settings.partnerProfile))
-            if !wasLiveActivityEnabled && settings.carPlayLiveActivityEnabled {
-                liveActivity?.start(snapshot: currentCarPlaySnapshot())
-            }
-            syncCarPlaySurfaces(immediate: true)
+        if previous.autoPlayAudio && !settings.autoPlayAudio {
+            audioEngine.flushLivePlayback()
+            stopReplay()
         }
+        syncAudioConfig()
+        guard isAutoLiveActive else { return }
+        let connectTimeChanged =
+            previous.liveModel != settings.liveModel ||
+            previous.liveTts != settings.liveTts ||
+            previous.liveStt != settings.liveStt ||
+            previous.enSpeakerName != settings.enSpeakerName ||
+            previous.thSpeakerName != settings.thSpeakerName
+        ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+        if connectTimeChanged {
+            ws.forceReconnect(reason: .serverConfigChanged)
+        } else {
+            if previous.defaultTone != settings.defaultTone {
+                ws.send(.toneUpdate(settings.defaultTone))
+            }
+            if previous.enSpeakerGender != settings.enSpeakerGender
+                || previous.thSpeakerGender != settings.thSpeakerGender {
+                ws.send(.genderUpdate(enSpeakerGender: settings.enSpeakerGender, thSpeakerGender: settings.thSpeakerGender))
+            }
+            if previous.autoPlayAudio != settings.autoPlayAudio {
+                ws.send(.voiceOutputUpdate(muted: !settings.autoPlayAudio))
+            }
+            if previous.sessionGlossary != settings.sessionGlossary
+                || previous.scenePreset != settings.scenePreset
+                || previous.pausePacing != settings.pausePacing {
+                ws.send(
+                    .memoryUpdate(
+                        speakerMemory: speakerMemory,
+                        sessionGlossary: settings.sessionGlossary,
+                        scenePreset: settings.scenePreset,
+                        pausePacing: settings.pausePacing
+                    )
+                )
+            }
+            if previous.partnerProfile != settings.partnerProfile {
+                ws.send(.partnerProfile(settings.partnerProfile))
+            }
+        }
+        if !wasLiveActivityEnabled && settings.carPlayLiveActivityEnabled {
+            liveActivity?.start(snapshot: currentCarPlaySnapshot())
+        }
+        syncCarPlaySurfaces(immediate: true)
     }
 
     public func persistSpeakerMemory() {
@@ -349,11 +387,25 @@ public final class ConversationViewModel {
         persistence.saveSideBySide(sideBySide)
     }
 
+    /// User-selected audio profile, even when capture is idle (AVAudioSession is activated lazily).
+    public var selectedAudioProfile: KhuuAudioProfile {
+        preferredAudioProfile
+    }
+
     public func applyAudioProfile(_ profile: KhuuAudioProfile) {
         runtimeEchoLeak = false
-        audioRoute.apply(profile: profile)
+        preferredAudioProfile = profile
         persistence.saveAudioProfileRaw(profile.rawValue)
+        audioRoute.setPreferredProfile(
+            profile,
+            intent: liveMode == "manual" ? .handheldDirectional : .tabletopFarField
+        )
         syncAudioConfig()
+    }
+
+    private var desiredCaptureProfile: KhuuAudioProfile {
+        if audioRoute.isCarAudioRoute { return audioRoute.activeProfile }
+        return preferredAudioProfile
     }
 
     public func presentSystemMicrophoneModes() async {
@@ -375,6 +427,9 @@ public final class ConversationViewModel {
 
     public func setGatheringMode(_ enabled: Bool) {
         let wasActive = isAutoLiveActive
+        if liveMode == "manual" {
+            stopLiveSession()
+        }
         settings.gatheringMode = enabled
         persistSettings()
         if wasActive {
@@ -447,7 +502,7 @@ public final class ConversationViewModel {
             syncAudioConfig()
             audioEngine.startCapture(clearManualBuffer: false)
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.forceReconnect()
+            ws.forceReconnect(reason: .sampleRateChanged)
             syncCarPlaySurfaces(immediate: true)
             return
         }
@@ -474,6 +529,8 @@ public final class ConversationViewModel {
     public func handleAudioInterruption(began: Bool, shouldResume: Bool) {
         if began {
             if isAutoLiveActive {
+                isInterrupted = true
+                ws.send(.cancelPlayback(turnId: nil))
                 wasAutoMutedByInterruption = !isMicMuted
                 capturePausedByInterruption = true
                 isMicMuted = true
@@ -491,13 +548,15 @@ public final class ConversationViewModel {
             }
         } else {
             guard isAutoLiveActive else {
+                isInterrupted = false
                 wasAutoMutedByInterruption = false
                 capturePausedByInterruption = false
                 return
             }
+            isInterrupted = false
             if shouldResume {
                 capturePausedByInterruption = false
-                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
                 audioEngine.startCapture(clearManualBuffer: false)
                 haptics?.restartEngineIfNeeded()
                 if wasAutoMutedByInterruption {
@@ -521,7 +580,7 @@ public final class ConversationViewModel {
     public func handleMediaServicesReset() {
         runtimeEchoLeak = false
         if isAutoLiveActive {
-            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+            audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
             syncAudioConfig()
             audioEngine.setMuted(isMicMuted)
             audioEngine.startCapture(clearManualBuffer: false)
@@ -563,7 +622,7 @@ public final class ConversationViewModel {
         } else {
             if capturePausedByInterruption {
                 capturePausedByInterruption = false
-                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
                 audioEngine.startCapture(clearManualBuffer: false)
                 haptics?.restartEngineIfNeeded()
             }
@@ -576,7 +635,7 @@ public final class ConversationViewModel {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
             // Covers both paused backoff retries and half-open sockets that survived an offline transition.
-            ws.forceReconnect()
+            ws.forceReconnect(reason: .networkChanged)
             syncCarPlaySurfaces(immediate: true)
         }
     }
@@ -584,7 +643,7 @@ public final class ConversationViewModel {
     public func handleNetworkInterfaceChanged() {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.forceReconnect()
+            ws.forceReconnect(reason: .networkChanged)
         }
     }
 
@@ -645,6 +704,7 @@ public final class ConversationViewModel {
         errorMessage = nil
         runtimeEchoLeak = false
         isMicMuted = false
+        isInterrupted = false
         wasAutoMutedByInterruption = false
         capturePausedByInterruption = false
         wasGateOpenLastFrame = false
@@ -663,7 +723,7 @@ public final class ConversationViewModel {
         updateLiveState(.connecting)
         activeManualSpeaker = nil
         handshakeBuffer.reset(mode: "auto")
-        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+        audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
         audioRoute.setHardwareInputMuted(false)
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
@@ -757,7 +817,7 @@ public final class ConversationViewModel {
         capturePausedByInterruption = false
         wasGateOpenLastFrame = false
         handshakeBuffer.reset(mode: "manual")
-        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .handheldDirectional)
+        audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .handheldDirectional)
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
 
@@ -798,6 +858,20 @@ public final class ConversationViewModel {
         updateVoiceDetected(false)
         haptics?.play(.walkiePTTUp)
 
+        // Hard completion deadline: runs independently of partial output so a server that
+        // streams some text and then stalls can never leave the session stuck translating.
+        manualCompletionDeadlineTask?.cancel()
+        let hardDeadlineMs = manualHardDeadlineMs
+        manualCompletionDeadlineTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(Int(hardDeadlineMs)))
+            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
+            guard self.liveMode == "manual", self.liveState == .translating else { return }
+            self.ws.disconnect()
+            self.errorMessage = "Translation did not complete. Tap to retry."
+            self.stopLiveSession(flushPlayback: true)
+        }
+
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -828,15 +902,18 @@ public final class ConversationViewModel {
 
             try? await Task.sleep(for: .milliseconds(Int(self.manualFallbackDelayMs)))
             guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
+            guard self.liveMode == "manual", self.liveState == .translating else { return }
             let hasStreamedOutput =
                 self.isPlayingLiveAudio ||
                 self.turnBuffer.getActiveTurns().contains { !$0.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if self.liveMode == "manual" && self.liveState == .translating && !hasStreamedOutput {
+            if !hasStreamedOutput {
                 // Disconnect WS before handing off to the REST fallback so late WS frames cannot
                 // cancel the fallback mid-flight and destroy buffered TTS.
                 self.ws.disconnect()
                 await self.runManualVoiceTurnFallback(speaker: speaker, wavBase64: capturedWav, expectedGen: expectedGen)
             }
+            // If partial output exists, leave the stream running; the hard deadline task above
+            // decides when to give up.
         }
     }
 
@@ -873,6 +950,8 @@ public final class ConversationViewModel {
         sessionGeneration &+= 1
         activeManualFallbackTask?.cancel()
         activeManualFallbackTask = nil
+        manualCompletionDeadlineTask?.cancel()
+        manualCompletionDeadlineTask = nil
         isManualFallbackInFlight = false
         recordingTimerTask?.cancel()
         recordingTimerTask = nil
@@ -931,6 +1010,7 @@ public final class ConversationViewModel {
         recordingElapsedSeconds = 0
         updateLiveState(.idle)
         isMicMuted = false
+        isInterrupted = false
         wasAutoMutedByInterruption = false
         capturePausedByInterruption = false
         updateAudioLevel(0)
@@ -947,12 +1027,20 @@ public final class ConversationViewModel {
     }
 
     private func resetTransientDiagnostics() {
+        diagnostics.aecActive = true
+        diagnostics.sampleRateHz = 16_000
+        diagnostics.isBluetoothRoute = false
+        diagnostics.narrowbandDetected = false
+        diagnostics.clippingRatio = 0
         diagnostics.isFullDuplex = false
         diagnostics.rtfShedding = false
         diagnostics.lastHealthEvent = nil
         diagnostics.sessionModel = nil
+        diagnostics.sttBackend = nil
         diagnostics.sttRegion = nil
         diagnostics.wsRttMs = nil
+        diagnostics.frameRms = 0
+        diagnostics.noiseFloor = 0.005
         diagnostics.pendingServerRestartKeys = []
         diagnostics.reconnectAttempts = 0
         diagnostics.playbackUnderrunCount = 0
@@ -961,6 +1049,10 @@ public final class ConversationViewModel {
         diagnostics.gateOpen = false
         diagnostics.shieldReason = nil
         diagnostics.micLowWarning = false
+        diagnostics.speechConfidence = 0
+        diagnostics.rejectedNoiseConfidence = 0
+        diagnostics.isAmbientNoisy = false
+        diagnostics.dualRouteSplitActive = false
         diagnostics.guardrailRejectCount = 0
         diagnostics.echoGateSuppressedMs = 0
         diagnostics.agentTextActive = false
@@ -1017,6 +1109,12 @@ public final class ConversationViewModel {
         pendingDeactivateSafetyTask = nil
         audioEngine.stopAll()
         audioRoute.deactivate()
+    }
+
+    private func markStandalonePlaybackIfNeeded() {
+        guard liveMode == nil else { return }
+        pendingDeactivateAfterPlayback = true
+        schedulePendingDeactivateSafetyTimer()
     }
 
     private func startRecordingTimer() {
@@ -1387,7 +1485,8 @@ public final class ConversationViewModel {
         if let offlineService,
            (settings.liveModel == .appleOffline
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
-            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
+            markStandalonePlaybackIfNeeded()
+            audioRoute.ensureActive(profile: desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
             offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
@@ -1419,7 +1518,8 @@ public final class ConversationViewModel {
             noteUnauthorizedIfNeeded(error)
             guard replayingTurnId == turn.id, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
-                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
+                markStandalonePlaybackIfNeeded()
+                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
                 offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
@@ -1459,7 +1559,8 @@ public final class ConversationViewModel {
         if let offlineService,
            (settings.liveModel == .appleOffline
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
-            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
+            markStandalonePlaybackIfNeeded()
+            audioRoute.ensureActive(profile: desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
             offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
@@ -1491,7 +1592,8 @@ public final class ConversationViewModel {
             noteUnauthorizedIfNeeded(error)
             guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
             if settings.offlineFallbackEnabled, let offlineService {
-                audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: audioRoute.activeCaptureIntent)
+                markStandalonePlaybackIfNeeded()
+                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
                 offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
@@ -1587,18 +1689,19 @@ public final class ConversationViewModel {
                         self.syncAudioConfig()
                     }
                     if self.isAutoLiveActive {
+                        self.ws.updateOptions(self.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
                         self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
                     }
+                }
+            },
+            onStateChanged: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.audioEngineLease != nil, self.liveMode != nil else { return }
+                    self.syncAudioConfig()
                 }
             }
         )
         audioEngineLease = audioEngine.acquireOwnership(.conversation, callbacks: callbacks)
-        audioEngine.setStateChangeListener { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.liveMode != nil || self.audioEngine.isVoiceProcessingActive else { return }
-                self.syncAudioConfig()
-            }
-        }
     }
 
     /// Releases the shared engine callback slots so another screen can take ownership safely.
@@ -1658,6 +1761,12 @@ public final class ConversationViewModel {
         ws.onDisconnected = { [weak self] reason in
             Task { @MainActor [weak self] in
                 self?.handleSocketDisconnected(reason: reason)
+            }
+        }
+        ws.optionsProvider = { [sessionOptionsSnapshot] in
+            sessionOptionsSnapshot.withLock { state in
+                let snapshot = state
+                return snapshot
             }
         }
 
@@ -1765,7 +1874,7 @@ public final class ConversationViewModel {
         noteServerFrameReceived()
 
         switch frame {
-        case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _):
+        case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _, _, _, _, _, _, _):
             diagnostics.sessionModel = model
             if model.hasPrefix("gemini-transcribe-live-1+") {
                 diagnostics.sttBackend = LiveSttBackend.geminiTranscribeLive1.rawValue
@@ -1867,7 +1976,10 @@ public final class ConversationViewModel {
             }
 
         case .outputTranscript(let text, let turnId, let sourceLang, let targetLang, let turnSeq, let segmentId):
-            if liveMode == "manual" {
+            // If a REST fallback is already in flight, let the late WS stream win and cancel it.
+            // Otherwise keep the manual fallback timer and hard-deadline watchdog armed so
+            // partial output alone can never leave the turn stuck.
+            if liveMode == "manual" && isManualFallbackInFlight {
                 activeManualFallbackTask?.cancel()
                 activeManualFallbackTask = nil
             }
@@ -1906,7 +2018,7 @@ public final class ConversationViewModel {
             }
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
-            if settings.autoPlayAudio && !base64Pcm24k.isEmpty {
+            if settings.autoPlayAudio && !base64Pcm24k.isEmpty && !isInterrupted {
                 audioEngine.setModelResponding(true)
                 let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
                 let bus = resolveDualRouteBus(for: resolvedTarget)
@@ -1915,6 +2027,7 @@ public final class ConversationViewModel {
             }
 
         case .turnProgress(let turnId):
+            audioEngine.noteModelProgress()
             turnBuffer.touchTurn(turnId)
 
         case .turnComplete(
@@ -1994,6 +2107,8 @@ public final class ConversationViewModel {
                 let expectedGen = sessionGeneration
                 activeManualFallbackTask?.cancel()
                 activeManualFallbackTask = nil
+                manualCompletionDeadlineTask?.cancel()
+                manualCompletionDeadlineTask = nil
                 if completed.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    completed.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    !isManualFallbackInFlight,
@@ -2085,7 +2200,7 @@ public final class ConversationViewModel {
             diagnostics.isStreamStalled = decision.stalled
         }
         if decision.shouldForceReconnect {
-            ws.forceReconnect()
+            ws.forceReconnect(reason: .watchdog)
         }
     }
 
@@ -2238,6 +2353,8 @@ public final class ConversationViewModel {
         }
         ws.disconnect()
         didTakeFallbackOwnership = true
+        manualCompletionDeadlineTask?.cancel()
+        manualCompletionDeadlineTask = nil
 
         let target = targetLanguage(for: speaker)
         let gender = speaker == .th ? settings.thSpeakerGender : settings.enSpeakerGender
@@ -2395,6 +2512,8 @@ public final class ConversationViewModel {
     private func runOfflineVoiceTurnFallback(speaker: LanguageCode, wavBase64: String?, expectedGen: UInt64) async {
         guard !isManualFallbackInFlight, sessionGeneration == expectedGen else { return }
         isManualFallbackInFlight = true
+        manualCompletionDeadlineTask?.cancel()
+        manualCompletionDeadlineTask = nil
         var startedOfflineReplay = false
         defer {
             isManualFallbackInFlight = false
@@ -2484,7 +2603,7 @@ public final class ConversationViewModel {
             effectiveTts = settings.liveTts
         }
         let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
-        return LiveSessionStartOptions(
+        let options = LiveSessionStartOptions(
             direction: direction,
             partnerLang: settings.partnerLanguage,
             turnMode: turnMode,
@@ -2509,9 +2628,12 @@ public final class ConversationViewModel {
             devConfig: effectiveServerDevConfig(),
             partnerProfile: settings.partnerProfile
         )
+        sessionOptionsSnapshot.withLock { $0 = options }
+        return options
     }
 
     public func syncAudioConfig() {
+        guard audioEngineLease != nil else { return }
         var cfg = AudioCaptureConfig()
         cfg.turnMode = liveMode ?? "auto"
         cfg.voiceOutputMuted = !settings.autoPlayAudio
@@ -2697,7 +2819,8 @@ public final class ConversationViewModel {
         playbackRate: Float = 1.0,
         bus: AudioOutputBus = .defaultBus
     ) {
-        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
+        markStandalonePlaybackIfNeeded()
+        audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
         audioEngine.playWavData(data, playbackRate: playbackRate, bus: bus) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }

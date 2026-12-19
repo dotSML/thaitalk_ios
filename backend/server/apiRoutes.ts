@@ -41,8 +41,11 @@ import {
   getTrustedClientIpFromRequest,
   isApiAuthConfigured,
   isAuthorizedApiRequest,
+  isLegacyWalkieTokenForAiAllowed,
+  isProductionAuthMisconfigured,
   verifyApiToken,
   verifyFirebaseBearerAuth,
+  warnLegacyWalkieTokenUse,
 } from './httpSecurity.ts';
 import type { WalkieStore } from './walkieStore.ts';
 import {
@@ -167,16 +170,31 @@ export function registerApiRoutes(
     walkieStore?: WalkieStore;
   }
 ): void {
+  const sessionLoginRateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 10,
+    windowMs: 60_000,
+  });
+
   const isAuthorizedForAiOrLive = (req: Request): boolean => {
     if (isAuthorizedApiRequest(req)) return true;
+    if (isProductionAuthMisconfigured()) return false;
+    if (!isLegacyWalkieTokenForAiAllowed()) return false;
     const walkieToken = extractWalkieMemberToken(req);
     if (walkieToken && options.walkieStore?.verifyMemberToken(walkieToken)) {
+      warnLegacyWalkieTokenUse('AI/live API');
       return true;
     }
     return false;
   };
 
   const enforceApiAuth = (req: Request, res: Response): boolean => {
+    if (isProductionAuthMisconfigured()) {
+      res.status(503).json({
+        error: 'Server auth not configured.',
+        authRequired: true,
+      });
+      return false;
+    }
     if (isAuthorizedForAiOrLive(req)) return true;
     res.status(401).json({
       error: 'Authentication required.',
@@ -199,6 +217,15 @@ export function registerApiRoutes(
       apple: true,
     };
     const walkieDb = options.walkieStore ? options.walkieStore.ping() : true;
+    if (isProductionAuthMisconfigured()) {
+      res.status(503).json({
+        ok: false,
+        reason: 'Server auth not configured: KHUU_API_TOKEN is required in production.',
+        providers,
+        walkieDb,
+      });
+      return;
+    }
     if (!walkieDb) {
       res.status(503).json({ ok: false, providers, walkieDb });
       return;
@@ -208,13 +235,35 @@ export function registerApiRoutes(
 
   app.get('/api/auth/status', (req, res) => {
     res.set('Cache-Control', 'no-store');
-    const authRequired = isApiAuthConfigured();
-    const authenticated = !authRequired || isAuthorizedApiRequest(req);
+    const configured = isApiAuthConfigured();
+    const misconfigured = isProductionAuthMisconfigured();
+    const authRequired = configured || misconfigured;
+    const authenticated = configured
+      ? isAuthorizedApiRequest(req)
+      : !misconfigured;
     res.json({ authRequired, authenticated });
   });
 
   app.post('/api/auth/session', (req, res) => {
     res.set('Cache-Control', 'no-store');
+    if (
+      !enforceLimiter(
+        sessionLoginRateLimiter,
+        getTrustedClientIpFromRequest(req),
+        res,
+        'Too many login attempts. Please wait a moment and try again.'
+      )
+    ) {
+      return;
+    }
+    if (isProductionAuthMisconfigured()) {
+      res.status(503).json({
+        ok: false,
+        error: 'Server auth not configured.',
+        authRequired: true,
+      });
+      return;
+    }
     if (!isApiAuthConfigured()) {
       res.json({ ok: true, authRequired: false, authenticated: true });
       return;
@@ -336,11 +385,18 @@ export function registerApiRoutes(
       return;
     }
 
-    const walkieToken = extractWalkieMemberToken(req);
-    const hasWalkieMemberAuth = Boolean(
-      walkieToken && options.walkieStore?.verifyMemberToken(walkieToken)
-    );
-    if (!hasWalkieMemberAuth) {
+    if (isProductionAuthMisconfigured()) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Server auth not configured.',
+      });
+    }
+
+    // Walkie member tokens are never accepted here: require configured API auth
+    // (Bearer/cookie) or a verified Firebase ID token.
+    const hasApiAuth =
+      isApiAuthConfigured() && isAuthorizedApiRequest(req);
+    if (!hasApiAuth) {
       const authResult = await verifyFirebaseBearerAuth(req, options.rootDir);
       if (!authResult.ok) {
         return res
@@ -352,8 +408,6 @@ export function registerApiRoutes(
     try {
       const {
         endpoint,
-        p256dh,
-        auth,
         title,
         body,
         roomCode,
@@ -364,8 +418,6 @@ export function registerApiRoutes(
 
       if (
         typeof endpoint !== 'string' ||
-        typeof p256dh !== 'string' ||
-        typeof auth !== 'string' ||
         typeof title !== 'string' ||
         typeof body !== 'string' ||
         typeof roomCode !== 'string'
@@ -373,10 +425,23 @@ export function registerApiRoutes(
         return res.status(400).json({ ok: false, error: 'Invalid push payload.' });
       }
 
+      // Never trust caller-supplied endpoint/keys: resolve the stored subscription
+      // for the supplied room and deliver using server-held credentials only.
+      const subscription = options.walkieStore?.findPushSubscriptionByEndpoint(
+        roomCode,
+        endpoint
+      );
+      if (!subscription) {
+        return res.status(403).json({
+          ok: false,
+          error: 'Push endpoint is not registered for this room.',
+        });
+      }
+
       if (
         !enforceLimiter(
           pushEndpointRateLimiter,
-          endpoint.slice(0, 128),
+          subscription.endpoint.slice(0, 128),
           res,
           'Too many notifications sent to this device. Please wait a moment.'
         )
@@ -388,16 +453,28 @@ export function registerApiRoutes(
         lang === 'th' ? 'th' : lang === 'et' ? 'et' : 'en';
 
       const result = await sendWalkiePushNotification({
-        endpoint,
-        p256dh,
-        auth,
+        endpoint: subscription.endpoint,
+        p256dh: subscription.p256dh,
+        auth: subscription.auth,
         title,
         body,
-        roomCode,
+        roomCode: subscription.roomCode,
         lang: cleanLang,
         tag: typeof tag === 'string' ? tag : 'khuu-msg',
         forceShow: Boolean(forceShow),
       });
+
+      if (result.expired) {
+        try {
+          options.walkieStore?.upsertMember({
+            roomCode: subscription.roomCode,
+            slot: subscription.slot,
+            pushEnabled: false,
+          });
+        } catch {
+          // Room/member may have been deleted concurrently
+        }
+      }
 
       if (!result.ok && !result.expired) {
         return res.status(400).json(result);

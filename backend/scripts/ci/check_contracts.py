@@ -48,7 +48,9 @@ REQUIRED_LIVE_MODELS = (
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "claude-haiku-5-5",
+    "gpt-6-luna-fast",
 )
+REQUIRED_LIVE_PROVIDERS = ("soniox", "gemini", "anthropic", "openrouter", "apple")
 REQUIRED_WS_CLIENT_FRAME_TYPES = (
     "sessionInit",
     "playback_progress",
@@ -128,24 +130,57 @@ def validate_repo(repo_root: Path) -> list[str]:
     # 4. Validate zero-drift capabilities and protocol fixtures against sources
     caps = loaded["http_live_capabilities.json"]
     providers = caps.get("providers", {})
-    for provider in ("soniox", "gemini", "anthropic", "apple"):
-        if provider not in providers:
-            errors.append(f"http_live_capabilities.json missing provider: {provider}")
+    if not isinstance(providers, dict):
+        errors.append("http_live_capabilities.json missing providers object")
+        providers = {}
+    for provider in REQUIRED_LIVE_PROVIDERS:
+        if not isinstance(providers.get(provider), bool):
+            errors.append(f"http_live_capabilities.json providers.{provider} must be boolean")
     if caps.get("defaultModel") != "soniox_gemini_polish":
         errors.append("http_live_capabilities.json defaultModel must be soniox_gemini_polish")
     if caps.get("defaultTts") != "soniox-tts-rt-v2":
         errors.append("http_live_capabilities.json defaultTts must be soniox-tts-rt-v2")
+    tts_ids = {
+        t.get("id")
+        for t in (caps.get("ttsBackends") or [])
+        if isinstance(t, dict)
+    }
+    for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
+        if tts_id not in tts_ids:
+            errors.append(f"http_live_capabilities.json missing TTS backend: {tts_id}")
+    if caps.get("defaultStt") != "soniox-stt-rt-v6":
+        errors.append("http_live_capabilities.json defaultStt must be soniox-stt-rt-v6")
+    stt_ids = {
+        s.get("id")
+        for s in (caps.get("sttBackends") or [])
+        if isinstance(s, dict)
+    }
+    for stt_id in ("soniox-stt-rt-v6", "gemini-transcribe-live-1"):
+        if stt_id not in stt_ids:
+            errors.append(f"http_live_capabilities.json missing STT backend: {stt_id}")
     model_ids = {m.get("id") for m in caps.get("models", []) if isinstance(m, dict)}
     for model_id in REQUIRED_LIVE_MODELS:
         if model_id not in model_ids:
             errors.append(f"http_live_capabilities.json missing model: {model_id}")
         if f"'{model_id}'" not in source_map["src/utils/liveModels.ts"] and f'"{model_id}"' not in source_map["src/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing model catalog entry: {model_id}")
-    if "'apple'" not in source_map["src/types/translator.ts"] and '"apple"' not in source_map["src/utils/liveModels.ts"]:
-        errors.append("Backend missing apple provider support")
+    for provider in REQUIRED_LIVE_PROVIDERS:
+        if provider == "apple":
+            if "'apple'" not in source_map["src/types/translator.ts"] and '"apple"' not in source_map["src/utils/liveModels.ts"]:
+                errors.append("Backend missing apple provider support")
+        elif f"'{provider}'" not in source_map["src/utils/liveModels.ts"] and f'"{provider}"' not in source_map["src/utils/liveModels.ts"]:
+            errors.append(f"liveModels.ts missing provider support: {provider}")
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
         if f"'{tts_id}'" not in source_map["src/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing TTS backend: {tts_id}")
+    blueprint_path = repo_root / "firebase-blueprint.json"
+    if blueprint_path.is_file():
+        try:
+            blueprint = json.loads(blueprint_path.read_text(encoding="utf-8"))
+            if not isinstance(blueprint, dict):
+                errors.append("firebase-blueprint.json must contain a JSON object")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Invalid JSON in firebase-blueprint.json: {exc}")
 
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])
     client_types = {f.get("type") for f in client_frames if isinstance(f, dict)}

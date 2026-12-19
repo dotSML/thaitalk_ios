@@ -31,18 +31,25 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     public static let defaultServerURL = "https://khuu.sml.ee"
+    internal static let quarantineRetentionLimit = 5
 
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LocalPersistence")
     private static let deviceIdLock = OSAllocatedUnfairLock<Void>(initialState: ())
+
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
 
     private let defaults: UserDefaults
     private let storageDirectoryOverride: URL?
     private let cacheLock = OSAllocatedUnfairLock(initialState: Cache())
     private let storageQueue = DispatchQueue(label: "ee.personal.khuu.local-persistence.storage", qos: .utility)
+    private let storageQueueKey = DispatchSpecificKey<Bool>()
 
     public init(defaults: UserDefaults = .standard, storageDirectory: URL? = nil) {
         self.defaults = defaults
         self.storageDirectoryOverride = storageDirectory
+        storageQueue.setSpecific(key: storageQueueKey, value: true)
     }
 
     public func loadSettings() -> UserSettings {
@@ -261,7 +268,17 @@ public final class LocalPersistence: @unchecked Sendable {
     private func readProtectedCodable<T: Decodable>(_ type: T.Type, fileName: String) -> T? {
         guard let directory = storageDirectory else { return nil }
         let url = directory.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        pruneQuarantineFiles(for: url)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            Self.logger.error(
+                "Failed to read \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
@@ -281,10 +298,12 @@ public final class LocalPersistence: @unchecked Sendable {
             .appendingPathComponent("\(url.lastPathComponent).corrupt-\(UUID().uuidString)")
         do {
             try fm.moveItem(at: url, to: backup)
-            try? fm.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: backup.path
-            )
+            if !Self.applyFileProtection(to: backup) {
+                Self.logger.error(
+                    "Quarantined \(url.lastPathComponent, privacy: .public) but failed to set file protection"
+                )
+            }
+            pruneQuarantineFiles(for: url)
         } catch {
             Self.logger.error(
                 "Failed to quarantine \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -292,9 +311,53 @@ public final class LocalPersistence: @unchecked Sendable {
         }
     }
 
+    /// Keeps only the newest `quarantineRetentionLimit` quarantined copies for a file so repeated
+    /// corruption cannot grow without bound in Application Support.
+    private func pruneQuarantineFiles(
+        for url: URL,
+        keeping limit: Int = LocalPersistence.quarantineRetentionLimit
+    ) {
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        let prefix = "\(url.lastPathComponent).corrupt-"
+        let names: [String]
+        do {
+            names = try fm.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(prefix) }
+        } catch {
+            // Directory may not exist yet on first launch; nothing to prune.
+            return
+        }
+        let keep = max(0, limit)
+        guard names.count > keep else { return }
+        let sorted = names.sorted { lhs, rhs in
+            let lhsDate = (try? directory.appendingPathComponent(lhs)
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rhsDate = (try? directory.appendingPathComponent(rhs)
+                .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if lhsDate != rhsDate { return lhsDate > rhsDate }
+            return lhs > rhs
+        }
+        for name in sorted.dropFirst(keep) {
+            let stale = directory.appendingPathComponent(name)
+            do {
+                try fm.removeItem(at: stale)
+            } catch {
+                Self.logger.error(
+                    "Failed to prune quarantine file \(name, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
     private func persistCodableSync<T: Encodable>(_ value: T, fileName: String) -> Bool {
-        guard let directory = storageDirectory,
-              let data = try? JSONEncoder().encode(value) else {
+        guard let directory = storageDirectory else { return false }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(value)
+        } catch {
+            Self.logger.error(
+                "Failed to encode \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
             return false
         }
         let url = directory.appendingPathComponent(fileName)
@@ -302,51 +365,110 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     private func persistCodableAsync<T: Encodable>(_ value: T, fileName: String) {
-        guard let directory = storageDirectory,
-              let data = try? JSONEncoder().encode(value) else {
-            return
-        }
+        guard let directory = storageDirectory else { return }
         let url = directory.appendingPathComponent(fileName)
+        let boxed = UncheckedSendableBox(value: value)
         storageQueue.async {
-            _ = Self.writeProtectedAtomically(data, to: url, directory: directory)
+            let data: Data
+            do {
+                data = try JSONEncoder().encode(boxed.value)
+            } catch {
+                Self.logger.error(
+                    "Failed to encode \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                return
+            }
+            if !Self.writeProtectedAtomically(data, to: url, directory: directory) {
+                Self.logger.error("Failed to persist \(fileName, privacy: .public) asynchronously")
+            }
         }
     }
 
     /// Blocks until every queued async persistence write has completed.
-    /// Call on background/termination from the main actor only.
+    /// Call on background/termination from the main actor only. Safe if invoked on the storage queue itself.
     public func flushPendingWrites() {
+        if DispatchQueue.getSpecific(key: storageQueueKey) == true {
+            return
+        }
         storageQueue.sync {}
     }
 
     @discardableResult
     private static func writeProtectedAtomically(_ data: Data, to url: URL, directory: URL) -> Bool {
         let fm = FileManager.default
+        let protection = FileProtectionType.completeUntilFirstUserAuthentication
         do {
             try fm.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true,
-                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+                attributes: [.protectionKey: protection]
             )
-            try data.write(to: url, options: [.atomic])
-            try? fm.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path
-            )
-            try? fm.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: directory.path
-            )
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            var directoryURL = directory
-            try? directoryURL.setResourceValues(values)
-            var fileURL = url
-            try? fileURL.setResourceValues(values)
-            return true
         } catch {
-            logger.error("Failed to persist \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error(
+                "Failed to create storage directory \(directory.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
             return false
         }
+        do {
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            logger.error(
+                "Failed to persist \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return false
+        }
+        var finalized = true
+        if !applyFileProtection(to: url, protection: protection) { finalized = false }
+        if !applyFileProtection(to: directory, protection: protection) { finalized = false }
+        if !excludeFromBackup(directory) { finalized = false }
+        if !excludeFromBackup(url) { finalized = false }
+        if !finalized {
+            logger.error("Failed to finalize protection/backup exclusion for \(url.lastPathComponent, privacy: .public)")
+        }
+        return finalized
+    }
+
+    @discardableResult
+    private static func applyFileProtection(
+        to url: URL,
+        protection: FileProtectionType = .completeUntilFirstUserAuthentication
+    ) -> Bool {
+        var lastError: Error?
+        for _ in 0..<2 {
+            do {
+                try FileManager.default.setAttributes(
+                    [.protectionKey: protection],
+                    ofItemAtPath: url.path
+                )
+                return true
+            } catch {
+                lastError = error
+            }
+        }
+        logger.error(
+            "Failed to set file protection on \(url.lastPathComponent, privacy: .public): \(lastError?.localizedDescription ?? "unknown", privacy: .public)"
+        )
+        return false
+    }
+
+    @discardableResult
+    private static func excludeFromBackup(_ url: URL) -> Bool {
+        var lastError: Error?
+        for _ in 0..<2 {
+            do {
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                var mutableURL = url
+                try mutableURL.setResourceValues(values)
+                return true
+            } catch {
+                lastError = error
+            }
+        }
+        logger.error(
+            "Failed to exclude \(url.lastPathComponent, privacy: .public) from backup: \(lastError?.localizedDescription ?? "unknown", privacy: .public)"
+        )
+        return false
     }
 
     private func readCodable<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
@@ -355,8 +477,12 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     private func writeCodable<T: Encodable>(_ value: T, forKey key: String) {
-        if let data = try? JSONEncoder().encode(value) {
-            defaults.set(data, forKey: key)
+        do {
+            defaults.set(try JSONEncoder().encode(value), forKey: key)
+        } catch {
+            Self.logger.error(
+                "Failed to encode defaults key \(key, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
         }
     }
 }

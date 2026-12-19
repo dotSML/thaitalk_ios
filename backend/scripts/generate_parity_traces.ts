@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S npx tsx
 /**
  * Deterministic seeded cross-language golden trace generator.
  * Drives the real TypeScript reference state machines and writes JSONL traces
@@ -8,8 +8,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { LiveTurnBuffer } from '../src/utils/liveTurnBuffer.ts';
 import { SonioxLiveTurnAssembler } from '../src/utils/sonioxLiveLogic.ts';
+import type {
+  CompletedSonioxTurn,
+  SonioxAdditionalCompletedTurn,
+  SonioxAssembleResult,
+  SonioxStreamMessage,
+  SonioxStreamToken,
+} from '../src/utils/sonioxLiveLogic.ts';
+import type {
+  GatheringSpeakerProfile,
+  LearnedCorrection,
+  SpeakerMemory,
+} from '../src/types/translator.ts';
 import {
   SpokenOutputEchoTracker,
   SpokenAudioTurnSequencer,
@@ -17,11 +28,7 @@ import {
   classifySonioxTokenLane,
   isStrayThirdLanguageNoiseToken,
 } from '../src/utils/sonioxDuplexLogic.ts';
-import {
-  cleanLiveTranscript,
-  resolveLiveTurnLanguages,
-  detectPrimaryLanguage,
-} from '../src/utils/liveTranscriptLogic.ts';
+import { cleanLiveTranscript } from '../src/utils/liveTranscriptLogic.ts';
 import {
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
@@ -33,7 +40,6 @@ import {
   sanitizeSpeakerMemory,
   addVocabularyTerm,
   recordCorrection,
-  removeMemoryItem,
   extractLearnedVocabForAsr,
   buildSpeakerMemoryPromptBlock,
 } from '../src/utils/speakerMemoryLogic.ts';
@@ -70,16 +76,11 @@ import {
   formatWalkieActionError,
 } from '../src/utils/walkieLogic.ts';
 import {
-  LiveSpeechGate,
   coalescePcm16Base64Chunks,
   applyPcm16FadeOutBase64,
 } from '../src/utils/liveSpeechGate.ts';
 import { AdaptiveEchoShield, isFullDuplexLiveSession } from '../src/utils/echoShieldLogic.ts';
 import { evaluateTranslationGuardrail } from '../src/utils/translationGuardrail.ts';
-import {
-  segmentTextWithUncertainSpans,
-  needsSpaceBetweenCommittedAndProvisional,
-} from '../src/utils/faceToFaceLogic.ts';
 
 // ---------------------------------------------------------------------------
 // Seeded PRNG + output plumbing
@@ -133,10 +134,14 @@ type TraceLine = {
   expectedEffects: string[];
 };
 
-function writeCategory(category: string, lines: TraceLine[]): void {
-  fs.mkdirSync(OUT_DIR, { recursive: true });
-  const file = path.join(OUT_DIR, `${category}.jsonl`);
-  fs.writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n') + '\n', 'utf8');
+function serializeCategory(lines: TraceLine[]): string {
+  return lines.map((line) => JSON.stringify(line)).join('\n') + '\n';
+}
+
+function writeCategory(outDir: string, category: string, lines: TraceLine[]): void {
+  fs.mkdirSync(outDir, { recursive: true });
+  const file = path.join(outDir, `${category}.jsonl`);
+  fs.writeFileSync(file, serializeCategory(lines), 'utf8');
 }
 
 function pushStep(
@@ -191,10 +196,1183 @@ function synthPcmEvent(fill: { seed: number; samples: number; period: number }):
 }
 
 // ---------------------------------------------------------------------------
+// Canonical cross-platform reference helpers (mirror KhuuCore Swift).
+// These cover areas where the Swift core fixed behavior or assembled a single
+// canonical algorithm; fixtures compare Swift against these exact semantics.
+// ---------------------------------------------------------------------------
+
+type CanonicalLang = 'en' | 'et' | 'th';
+type CanonicalPartner = 'en' | 'et';
+
+const THAI_GRAMMAR_MARKER = /(?:นะ|ครับ|ค่ะ|คะ|มั้ย|ไหม|ป่าว|เหรอ|หรือ|ยัง|แล้ว|อยู่|หน่อย|กัน|เลย|มาก|ไป|มา|ไม่|ได้|จะ|ให้|เอา|อยาก|ต้อง|ซื้อ|กิน|ดู|สั่ง|ส่ง|ชอบ|จอง|เจอ|ที่|ใช้|กำลัง|เพิ่ง)/;
+const EN_FUNCTION_WORD = /\b(?:i|you|we|they|he|she|it|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|us|get|want|to|for|with|from|this|that|what|where|when|why|how)\b/i;
+const ET_FUNCTION_WORD = /\b(?:ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)\b/i;
+const LOWERCASE_THE = /\bthe\b/;
+
+function normalizeCanonicalPartner(value: string | null | undefined): CanonicalPartner {
+  return value === 'et' ? 'et' : 'en';
+}
+
+function isThaiLetterCodePoint(cp: number): boolean {
+  return (cp >= 0x0e01 && cp <= 0x0e3a) || (cp >= 0x0e40 && cp <= 0x0e4e);
+}
+
+function isLatinOrEstonianLetterCodePoint(cp: number): boolean {
+  if (!/\p{Alphabetic}/u.test(String.fromCodePoint(cp))) return false;
+  return (
+    (cp >= 0x0041 && cp <= 0x005a) ||
+    (cp >= 0x0061 && cp <= 0x007a) ||
+    (cp >= 0x00c0 && cp <= 0x024f) ||
+    (cp >= 0x1d00 && cp <= 0x1d7f) ||
+    (cp >= 0x1e00 && cp <= 0x1eff) ||
+    (cp >= 0x2c60 && cp <= 0x2c7f) ||
+    (cp >= 0xa720 && cp <= 0xa7ff) ||
+    (cp >= 0xab30 && cp <= 0xab6f) ||
+    (cp >= 0xfb00 && cp <= 0xfb06)
+  );
+}
+
+function hasCanonicalLetters(text: string): boolean {
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (isThaiLetterCodePoint(cp) || isLatinOrEstonianLetterCodePoint(cp)) return true;
+  }
+  return false;
+}
+
+function detectCanonicalLanguage(text: string, partnerRaw: string): CanonicalLang {
+  const safePartner = normalizeCanonicalPartner(partnerRaw);
+  let thai = 0;
+  let latin = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (isThaiLetterCodePoint(cp)) thai += 1;
+    else if (isLatinOrEstonianLetterCodePoint(cp)) latin += 1;
+  }
+  if (thai === 0) return safePartner;
+  if (latin === 0) return 'th';
+  if (thai > latin) return 'th';
+  const hasPartnerFunctionWord =
+    EN_FUNCTION_WORD.test(text) ||
+    LOWERCASE_THE.test(text) ||
+    (safePartner === 'et' && ET_FUNCTION_WORD.test(text));
+  if (thai >= 2 && THAI_GRAMMAR_MARKER.test(text) && !hasPartnerFunctionWord) {
+    return 'th';
+  }
+  return safePartner;
+}
+
+function normalizeSpeakerCode(value: string | null | undefined): CanonicalLang | null {
+  if (value === 'en' || value === 'et' || value === 'th') return value;
+  return null;
+}
+
+function resolveCanonicalLanguages(
+  input: string,
+  output: string,
+  hintSource: string | null | undefined,
+  hintTarget: string | null | undefined,
+  partnerRaw: string,
+  speakerRaw: string | null | undefined
+): { sourceLang: CanonicalLang; targetLang: CanonicalLang } {
+  const safePartner = normalizeCanonicalPartner(partnerRaw);
+  const speaker = normalizeSpeakerCode(speakerRaw);
+  if (speaker) {
+    if (speaker === 'th') {
+      return { sourceLang: 'th', targetLang: safePartner };
+    }
+    return { sourceLang: speaker, targetLang: 'th' };
+  }
+  const hintS = normalizeSpeakerCode(hintSource);
+  const hintT = normalizeSpeakerCode(hintTarget);
+  if (hintS && hintT && (hintS === 'th') !== (hintT === 'th')) {
+    return {
+      sourceLang: hintS === 'th' ? 'th' : safePartner,
+      targetLang: hintT === 'th' ? 'th' : safePartner,
+    };
+  }
+  if (hintS && !hintT) {
+    const normSource: CanonicalLang = hintS === 'th' ? 'th' : safePartner;
+    return {
+      sourceLang: normSource,
+      targetLang: normSource === 'th' ? safePartner : 'th',
+    };
+  }
+  if (hintT && !hintS) {
+    const normTarget: CanonicalLang = hintT === 'th' ? 'th' : safePartner;
+    return {
+      sourceLang: normTarget === 'th' ? safePartner : 'th',
+      targetLang: normTarget,
+    };
+  }
+  if (hasCanonicalLetters(input)) {
+    const source = detectCanonicalLanguage(input, safePartner);
+    return {
+      sourceLang: source,
+      targetLang: source === 'th' ? safePartner : 'th',
+    };
+  }
+  if (hasCanonicalLetters(output)) {
+    const target = detectCanonicalLanguage(output, safePartner);
+    return {
+      sourceLang: target === 'th' ? safePartner : 'th',
+      targetLang: target,
+    };
+  }
+  return { sourceLang: safePartner, targetLang: 'th' };
+}
+
+function joinCanonicalCommittedProvisional(
+  committed: string,
+  provisional: string | null | undefined
+): { committed: string; separator: string; provisional: string; joined: string } {
+  const cleanProvisional = provisional ?? '';
+  if (!committed || !cleanProvisional) {
+    return {
+      committed,
+      separator: '',
+      provisional: cleanProvisional,
+      joined: committed + cleanProvisional,
+    };
+  }
+  if (/\s$/.test(committed) || /^\s/.test(cleanProvisional)) {
+    return { committed, separator: '', provisional: cleanProvisional, joined: committed + cleanProvisional };
+  }
+  if (/^[.,!?;:)\]}'"”’]/.test(cleanProvisional)) {
+    return { committed, separator: '', provisional: cleanProvisional, joined: committed + cleanProvisional };
+  }
+  if (/[\u0E00-\u0E7F]$/.test(committed) && /^[\u0E00-\u0E7F]/.test(cleanProvisional)) {
+    return { committed, separator: '', provisional: cleanProvisional, joined: committed + cleanProvisional };
+  }
+  return {
+    committed,
+    separator: ' ',
+    provisional: cleanProvisional,
+    joined: `${committed} ${cleanProvisional}`,
+  };
+}
+
+interface CanonicalSegmentSpan {
+  start: number;
+  end: number;
+  text: string;
+  confidence: number;
+  isEntityOrNumber?: boolean;
+}
+
+interface CanonicalSegment {
+  text: string;
+  start: number;
+  end: number;
+  span: CanonicalSegmentSpan | null;
+}
+
+function canonicalSegmentText(
+  text: string,
+  spans: CanonicalSegmentSpan[] | null | undefined,
+  confidenceThreshold = 0.75
+): CanonicalSegment[] {
+  if (!text) return [];
+  const full = (): CanonicalSegment[] => [{ text, start: 0, end: text.length, span: null }];
+  if (!spans || spans.length === 0) return full();
+  const threshold = Number.isFinite(confidenceThreshold)
+    ? Math.max(0, Math.min(1, confidenceThreshold))
+    : 0.75;
+  const uncertainSpans = spans.filter((span) => span.confidence < threshold);
+  if (uncertainSpans.length === 0) return full();
+
+  const len = text.length;
+  const normalized: Array<{
+    rawStart: number;
+    rawEnd: number;
+    span: CanonicalSegmentSpan;
+    order: number;
+  }> = [];
+  uncertainSpans.forEach((span, order) => {
+    if (!span.text) return;
+    if (span.end <= span.start) return;
+    normalized.push({ rawStart: span.start, rawEnd: span.end, span, order });
+  });
+  if (normalized.length === 0) return full();
+  normalized.sort((a, b) => {
+    if (a.rawStart !== b.rawStart) return a.rawStart - b.rawStart;
+    if (a.span.confidence !== b.span.confidence) return a.span.confidence - b.span.confidence;
+    if (a.rawEnd !== b.rawEnd) return b.rawEnd - a.rawEnd;
+    return a.order - b.order;
+  });
+
+  const matchesAt = (start: number, needle: string): boolean => {
+    if (start < 0 || start > len || needle.length > len - start) return false;
+    return text.slice(start, start + needle.length) === needle;
+  };
+
+  const segments: CanonicalSegment[] = [];
+  let cursor = 0;
+  for (const item of normalized) {
+    const clampedStart = Math.max(0, Math.min(len, item.rawStart));
+    const clampedEnd = Math.max(0, Math.min(len, item.rawEnd));
+    const needle = item.span.text;
+    let resolvedStart = -1;
+    let resolvedEnd = -1;
+    if (
+      clampedEnd > clampedStart &&
+      clampedEnd - clampedStart === needle.length &&
+      matchesAt(clampedStart, needle)
+    ) {
+      resolvedStart = clampedStart;
+      resolvedEnd = clampedEnd;
+    } else {
+      const driftAnchor = clampedStart;
+      const minStart = Math.max(cursor, driftAnchor - 32);
+      const maxStart = Math.min(len - needle.length, driftAnchor + 32);
+      let bestStart = -1;
+      let bestDist = Number.MAX_SAFE_INTEGER;
+      if (minStart <= maxStart) {
+        for (let idx = minStart; idx <= maxStart; idx += 1) {
+          if (matchesAt(idx, needle)) {
+            const dist = Math.abs(idx - driftAnchor);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestStart = idx;
+            }
+          }
+        }
+      }
+      if (bestStart !== -1) {
+        resolvedStart = bestStart;
+        resolvedEnd = bestStart + needle.length;
+      }
+    }
+    if (resolvedStart === -1 || resolvedEnd <= cursor) continue;
+    const effectiveStart = Math.max(cursor, resolvedStart);
+    if (effectiveStart > cursor) {
+      segments.push({
+        text: text.slice(cursor, effectiveStart),
+        start: cursor,
+        end: effectiveStart,
+        span: null,
+      });
+    }
+    if (resolvedEnd > effectiveStart) {
+      const spanStart = Math.max(0, Math.min(len, effectiveStart));
+      const spanEnd = Math.max(spanStart, Math.min(len, resolvedEnd));
+      if (spanEnd > spanStart) {
+        const spanValue: CanonicalSegmentSpan = {
+          start: spanStart,
+          end: spanEnd,
+          text: item.span.text,
+          confidence: item.span.confidence,
+        };
+        if (item.span.isEntityOrNumber !== undefined) {
+          spanValue.isEntityOrNumber = item.span.isEntityOrNumber;
+        }
+        segments.push({
+          text: text.slice(spanStart, spanEnd),
+          start: spanStart,
+          end: spanEnd,
+          span: spanValue,
+        });
+      }
+    }
+    cursor = resolvedEnd;
+  }
+  if (cursor < len) {
+    segments.push({
+      text: text.slice(cursor),
+      start: cursor,
+      end: len,
+      span: null,
+    });
+  }
+  if (segments.length === 0) return full();
+  return segments;
+}
+
+function projectCanonicalSegment(segment: CanonicalSegment): Record<string, unknown> {
+  const uncertain: unknown = segment.span
+    ? {
+        start: segment.span.start,
+        end: segment.span.end,
+        text: segment.span.text,
+        confidence: segment.span.confidence,
+        isEntityOrNumber: segment.span.isEntityOrNumber ?? null,
+      }
+    : null;
+  return {
+    text: segment.text,
+    start: segment.start,
+    end: segment.end,
+    uncertain,
+  };
+}
+
+interface CanonicalTurnRecord {
+  turnId: number;
+  input: string;
+  provisionalInput?: string;
+  committedText: string;
+  volatileTailText: string;
+  sourceLang?: CanonicalLang;
+  targetLang?: CanonicalLang;
+  avgConfidence?: number;
+  uncertainSpans?: CanonicalSegmentSpan[];
+  speakingRateWpm?: number;
+  speakerId?: string;
+  speakerLabel?: string;
+  speakerColorIndex?: number;
+  speakerVoiceStatus?: string;
+  updatedAtMs: number;
+}
+
+function canonicalTurnOutput(turn: CanonicalTurnRecord): string {
+  return turn.committedText + turn.volatileTailText;
+}
+
+function cloneCanonicalTurn(turn: CanonicalTurnRecord): CanonicalTurnRecord {
+  const clone: CanonicalTurnRecord = {
+    turnId: turn.turnId,
+    input: turn.input,
+    committedText: turn.committedText,
+    volatileTailText: turn.volatileTailText,
+    updatedAtMs: turn.updatedAtMs,
+  };
+  if (turn.provisionalInput !== undefined) clone.provisionalInput = turn.provisionalInput;
+  if (turn.sourceLang !== undefined) clone.sourceLang = turn.sourceLang;
+  if (turn.targetLang !== undefined) clone.targetLang = turn.targetLang;
+  if (turn.avgConfidence !== undefined) clone.avgConfidence = turn.avgConfidence;
+  if (turn.uncertainSpans !== undefined) {
+    clone.uncertainSpans = turn.uncertainSpans.map((span) => ({ ...span }));
+  }
+  if (turn.speakingRateWpm !== undefined) clone.speakingRateWpm = turn.speakingRateWpm;
+  if (turn.speakerId !== undefined) clone.speakerId = turn.speakerId;
+  if (turn.speakerLabel !== undefined) clone.speakerLabel = turn.speakerLabel;
+  if (turn.speakerColorIndex !== undefined) clone.speakerColorIndex = turn.speakerColorIndex;
+  if (turn.speakerVoiceStatus !== undefined) clone.speakerVoiceStatus = turn.speakerVoiceStatus;
+  return clone;
+}
+
+function projectCanonicalTurn(turn: CanonicalTurnRecord | null | undefined): unknown {
+  if (!turn) return null;
+  return {
+    turnId: turn.turnId,
+    input: turn.input,
+    provisionalInput: turn.provisionalInput ?? null,
+    output: canonicalTurnOutput(turn),
+    committedText: turn.committedText,
+    volatileTailText: turn.volatileTailText,
+    sourceLang: turn.sourceLang ?? null,
+    targetLang: turn.targetLang ?? null,
+    avgConfidence: turn.avgConfidence ?? null,
+    uncertainSpans:
+      turn.uncertainSpans && turn.uncertainSpans.length > 0
+        ? turn.uncertainSpans.map((span) => ({
+            start: span.start,
+            end: span.end,
+            text: span.text,
+            confidence: span.confidence,
+            isEntityOrNumber: span.isEntityOrNumber ?? null,
+          }))
+        : null,
+    speakingRateWpm: turn.speakingRateWpm ?? null,
+    speakerId: turn.speakerId ?? null,
+    speakerLabel: turn.speakerLabel ?? null,
+    speakerColorIndex: turn.speakerColorIndex ?? null,
+    speakerVoiceStatus: turn.speakerVoiceStatus ?? null,
+  };
+}
+
+class CanonicalLiveTurnBuffer {
+  private static readonly maxBufferedTurns = 8;
+  private turns = new Map<number, CanonicalTurnRecord>();
+  private order: number[] = [];
+
+  private getOrCreate(turnId: number, nowMs: number): CanonicalTurnRecord {
+    const existing = this.turns.get(turnId);
+    if (existing) {
+      existing.updatedAtMs = nowMs;
+      return existing;
+    }
+    const created: CanonicalTurnRecord = {
+      turnId,
+      input: '',
+      committedText: '',
+      volatileTailText: '',
+      updatedAtMs: nowMs,
+    };
+    this.turns.set(turnId, created);
+    this.order.push(turnId);
+    while (this.order.length > CanonicalLiveTurnBuffer.maxBufferedTurns) {
+      const oldest = this.order.shift();
+      if (oldest !== undefined) this.turns.delete(oldest);
+    }
+    return created;
+  }
+
+  appendInput(
+    text: string,
+    turnId = 0,
+    nowMs = Date.now(),
+    langs?: { sourceLang?: string | null; targetLang?: string | null }
+  ): void {
+    const entry = this.getOrCreate(turnId, nowMs);
+    if (text.length > 0) {
+      entry.input += text;
+      entry.provisionalInput = undefined;
+    }
+    if (langs?.sourceLang && langs?.targetLang) {
+      entry.sourceLang = normalizeSpeakerCode(langs.sourceLang) ?? undefined;
+      entry.targetLang = normalizeSpeakerCode(langs.targetLang) ?? undefined;
+    }
+  }
+
+  setProvisionalInput(
+    turnId = 0,
+    text = '',
+    langs?: { sourceLang?: string | null; targetLang?: string | null },
+    nowMs = Date.now()
+  ): void {
+    const entry = this.getOrCreate(turnId, nowMs);
+    entry.provisionalInput = text.length > 0 ? text : undefined;
+    if (langs?.sourceLang && langs?.targetLang) {
+      entry.sourceLang = normalizeSpeakerCode(langs.sourceLang) ?? undefined;
+      entry.targetLang = normalizeSpeakerCode(langs.targetLang) ?? undefined;
+    }
+  }
+
+  setInputMetadata(
+    turnId: number,
+    meta: {
+      avgConfidence?: number | null;
+      uncertainSpans?: CanonicalSegmentSpan[] | null;
+      speakingRateWpm?: number | null;
+      speakerId?: string | null;
+      speakerLabel?: string | null;
+      speakerColorIndex?: number | null;
+      speakerVoiceStatus?: string | null;
+    },
+    nowMs = Date.now()
+  ): void {
+    const entry = this.getOrCreate(turnId, nowMs);
+    if (typeof meta.avgConfidence === 'number' && Number.isFinite(meta.avgConfidence)) {
+      entry.avgConfidence = meta.avgConfidence;
+    }
+    if (Array.isArray(meta.uncertainSpans)) {
+      entry.uncertainSpans =
+        meta.uncertainSpans.length > 0 ? meta.uncertainSpans.map((span) => ({ ...span })) : undefined;
+    }
+    if (typeof meta.speakingRateWpm === 'number' && Number.isFinite(meta.speakingRateWpm)) {
+      entry.speakingRateWpm = meta.speakingRateWpm;
+    }
+    if (typeof meta.speakerId === 'string' && meta.speakerId.trim().length > 0) {
+      entry.speakerId = meta.speakerId.trim();
+    }
+    if (typeof meta.speakerLabel === 'string' && meta.speakerLabel.trim().length > 0) {
+      entry.speakerLabel = meta.speakerLabel.trim();
+    }
+    if (typeof meta.speakerColorIndex === 'number' && meta.speakerColorIndex >= 0) {
+      entry.speakerColorIndex = meta.speakerColorIndex;
+    }
+    if (
+      meta.speakerVoiceStatus === 'preset' ||
+      meta.speakerVoiceStatus === 'cloning' ||
+      meta.speakerVoiceStatus === 'cloned' ||
+      meta.speakerVoiceStatus === 'failed'
+    ) {
+      entry.speakerVoiceStatus = meta.speakerVoiceStatus;
+    }
+  }
+
+  appendOutput(
+    text: string,
+    turnId = 0,
+    nowMs = Date.now(),
+    langs?: { sourceLang?: string | null; targetLang?: string | null },
+    isFinal = true
+  ): void {
+    const entry = this.getOrCreate(turnId, nowMs);
+    if (isFinal) {
+      entry.committedText += entry.volatileTailText + text;
+      entry.volatileTailText = '';
+    } else {
+      entry.volatileTailText += text;
+    }
+    if (langs?.sourceLang && langs?.targetLang) {
+      entry.sourceLang = normalizeSpeakerCode(langs.sourceLang) ?? undefined;
+      entry.targetLang = normalizeSpeakerCode(langs.targetLang) ?? undefined;
+    }
+  }
+
+  commitVolatileOutput(turnId = 0, nowMs = Date.now()): CanonicalTurnRecord | undefined {
+    const entry = this.turns.get(turnId);
+    if (!entry) return undefined;
+    entry.committedText += entry.volatileTailText;
+    entry.volatileTailText = '';
+    entry.updatedAtMs = nowMs;
+    return cloneCanonicalTurn(entry);
+  }
+
+  touchTurn(turnId = 0, nowMs = Date.now()): void {
+    const entry = this.turns.get(turnId);
+    if (entry) {
+      entry.updatedAtMs = nowMs;
+    } else if (turnId === 0) {
+      for (const id of this.order) {
+        const item = this.turns.get(id);
+        if (item) item.updatedAtMs = nowMs;
+      }
+    }
+  }
+
+  getTurn(turnId = 0): CanonicalTurnRecord | undefined {
+    const entry = this.turns.get(turnId);
+    return entry ? cloneCanonicalTurn(entry) : undefined;
+  }
+
+  hasAnyContent(): boolean {
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (!entry) continue;
+      if (
+        entry.input.trim().length > 0 ||
+        (entry.provisionalInput ?? '').trim().length > 0 ||
+        canonicalTurnOutput(entry).trim().length > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasPendingInputOnly(turnId?: number): boolean {
+    if (turnId !== undefined) {
+      const entry = this.turns.get(turnId);
+      if (!entry) return false;
+      return (
+        (entry.input.trim().length > 0 || (entry.provisionalInput ?? '').trim().length > 0) &&
+        canonicalTurnOutput(entry).trim().length === 0
+      );
+    }
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (!entry) continue;
+      if (
+        (entry.input.trim().length > 0 || (entry.provisionalInput ?? '').trim().length > 0) &&
+        canonicalTurnOutput(entry).trim().length === 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasAnyOutput(): boolean {
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (entry && canonicalTurnOutput(entry).trim().length > 0) return true;
+    }
+    return false;
+  }
+
+  discardTurn(turnId = 0): void {
+    this.turns.delete(turnId);
+    this.order = this.order.filter((id) => id !== turnId);
+  }
+
+  expireStaleInputOnly(turnId: number): boolean {
+    const entry = this.turns.get(turnId);
+    if (!entry || canonicalTurnOutput(entry).trim().length > 0) return false;
+    this.turns.delete(turnId);
+    this.order = this.order.filter((id) => id !== turnId);
+    return true;
+  }
+
+  completeTurn(turnId = 0): CanonicalTurnRecord {
+    const entry = this.turns.get(turnId);
+    if (!entry) {
+      return {
+        turnId,
+        input: '',
+        committedText: '',
+        volatileTailText: '',
+        updatedAtMs: 0,
+      };
+    }
+    this.turns.delete(turnId);
+    this.order = this.order.filter((id) => id !== turnId);
+    return cloneCanonicalTurn(entry);
+  }
+
+  private static combinedInput(turn: CanonicalTurnRecord): {
+    text: string;
+    spanBase: string;
+    trimmedBase: string;
+  } {
+    const rawInput = turn.input;
+    const trimmedInput = rawInput.trim();
+    const rawProvisional = turn.provisionalInput ?? '';
+    const trimmedProvisional = rawProvisional.trim();
+    if (trimmedInput.length === 0) {
+      if (trimmedProvisional.length === 0) {
+        return { text: '', spanBase: '', trimmedBase: '' };
+      }
+      return { text: trimmedProvisional, spanBase: rawProvisional, trimmedBase: trimmedProvisional };
+    }
+    if (trimmedProvisional.length === 0) {
+      return { text: trimmedInput, spanBase: rawInput, trimmedBase: trimmedInput };
+    }
+    const separator = joinCanonicalCommittedProvisional(trimmedInput, trimmedProvisional).separator;
+    return {
+      text: trimmedInput + separator + trimmedProvisional,
+      spanBase: rawInput,
+      trimmedBase: trimmedInput,
+    };
+  }
+
+  completeTurnOrDrain(turnId?: number, drainWhenMissing = false): CanonicalTurnRecord {
+    if (typeof turnId === 'number' && Number.isFinite(turnId)) {
+      if (this.turns.has(turnId)) {
+        const done = this.completeTurn(turnId);
+        return done;
+      }
+      if (!drainWhenMissing) {
+        return {
+          turnId,
+          input: '',
+          committedText: '',
+          volatileTailText: '',
+          updatedAtMs: 0,
+        };
+      }
+    }
+
+    const drained: CanonicalTurnRecord[] = [];
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (entry) drained.push(entry);
+    }
+    this.order = [];
+    this.turns.clear();
+
+    if (drained.length === 0) {
+      return {
+        turnId: turnId ?? 0,
+        input: '',
+        committedText: '',
+        volatileTailText: '',
+        updatedAtMs: 0,
+      };
+    }
+
+    const combinedOutput = drained
+      .map((turn) => canonicalTurnOutput(turn).trim())
+      .filter((text) => text.length > 0)
+      .join(' ');
+
+    if (drained.length === 1) {
+      const only = drained[0];
+      if (!only) {
+        return { turnId: turnId ?? 0, input: '', committedText: '', volatileTailText: '', updatedAtMs: 0 };
+      }
+      const combined = CanonicalLiveTurnBuffer.combinedInput(only);
+      const snapshot = cloneCanonicalTurn(only);
+      snapshot.input = combined.text;
+      snapshot.provisionalInput = undefined;
+      snapshot.committedText = combinedOutput;
+      snapshot.volatileTailText = '';
+      if (!snapshot.sourceLang || !snapshot.targetLang) {
+        snapshot.sourceLang = undefined;
+        snapshot.targetLang = undefined;
+      }
+      return snapshot;
+    }
+
+    const mergedSpans: CanonicalSegmentSpan[] = [];
+    let utf16Cursor = 0;
+    const inputParts: string[] = [];
+    for (const turn of drained) {
+      const rawInput = turn.input;
+      const trimmedInput = rawInput.trim();
+      const rawProvisional = turn.provisionalInput ?? '';
+      const trimmedProvisional = rawProvisional.trim();
+      let combinedText: string;
+      let spanBase: string;
+      let trimmedBase: string;
+      if (trimmedInput.length === 0) {
+        if (trimmedProvisional.length === 0) continue;
+        combinedText = trimmedProvisional;
+        spanBase = rawProvisional;
+        trimmedBase = trimmedProvisional;
+      } else if (trimmedProvisional.length === 0) {
+        combinedText = trimmedInput;
+        spanBase = rawInput;
+        trimmedBase = trimmedInput;
+      } else {
+        const separator = joinCanonicalCommittedProvisional(trimmedInput, trimmedProvisional).separator;
+        combinedText = trimmedInput + separator + trimmedProvisional;
+        spanBase = rawInput;
+        trimmedBase = trimmedInput;
+      }
+      const foundIndex = trimmedBase.length > 0 ? spanBase.indexOf(trimmedBase) : -1;
+      const leadingTrimUtf16 = foundIndex >= 0 ? foundIndex : 0;
+      if (inputParts.length > 0) utf16Cursor += 1;
+      const segmentStart = utf16Cursor;
+      const segmentLen = combinedText.length;
+      const spanLimit = trimmedBase.length;
+      inputParts.push(combinedText);
+      if (turn.uncertainSpans) {
+        for (const span of turn.uncertainSpans) {
+          const clampedStart = Math.max(0, Math.min(spanLimit, span.start));
+          const clampedEnd = Math.max(clampedStart, Math.min(spanLimit, span.end));
+          const adjustedStart = Math.max(0, clampedStart - leadingTrimUtf16);
+          const adjustedEnd = Math.max(adjustedStart, clampedEnd - leadingTrimUtf16);
+          const merged: CanonicalSegmentSpan = {
+            start: segmentStart + adjustedStart,
+            end: segmentStart + adjustedEnd,
+            text: span.text,
+            confidence: span.confidence,
+          };
+          if (span.isEntityOrNumber !== undefined) {
+            merged.isEntityOrNumber = span.isEntityOrNumber;
+          }
+          mergedSpans.push(merged);
+        }
+      }
+      utf16Cursor += segmentLen;
+    }
+    const combinedInput = inputParts.join(' ');
+    const confidences = drained
+      .map((turn) => turn.avgConfidence)
+      .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+    const avgConfidence =
+      confidences.length > 0 ? confidences.reduce((sum, value) => sum + value, 0) / confidences.length : undefined;
+    let speakingRateWpm: number | undefined;
+    for (let i = drained.length - 1; i >= 0; i -= 1) {
+      const turn = drained[i];
+      if (turn?.speakingRateWpm !== undefined) {
+        speakingRateWpm = turn.speakingRateWpm;
+        break;
+      }
+    }
+    let speakerTurn: CanonicalTurnRecord | undefined;
+    for (let i = drained.length - 1; i >= 0; i -= 1) {
+      const turn = drained[i];
+      if (
+        turn &&
+        (turn.speakerId !== undefined ||
+          turn.speakerLabel !== undefined ||
+          turn.speakerColorIndex !== undefined ||
+          turn.speakerVoiceStatus !== undefined)
+      ) {
+        speakerTurn = turn;
+        break;
+      }
+    }
+    const updatedAtMs = Math.max(...drained.map((turn) => turn.updatedAtMs));
+    const lastTurn = drained[drained.length - 1];
+    const result: CanonicalTurnRecord = {
+      turnId: turnId ?? lastTurn?.turnId ?? 0,
+      input: combinedInput,
+      committedText: combinedOutput,
+      volatileTailText: '',
+      updatedAtMs,
+    };
+    if (avgConfidence !== undefined) result.avgConfidence = avgConfidence;
+    if (mergedSpans.length > 0) result.uncertainSpans = mergedSpans;
+    if (speakingRateWpm !== undefined) result.speakingRateWpm = speakingRateWpm;
+    if (speakerTurn?.speakerId !== undefined) result.speakerId = speakerTurn.speakerId;
+    if (speakerTurn?.speakerLabel !== undefined) result.speakerLabel = speakerTurn.speakerLabel;
+    if (speakerTurn?.speakerColorIndex !== undefined) result.speakerColorIndex = speakerTurn.speakerColorIndex;
+    if (speakerTurn?.speakerVoiceStatus !== undefined) result.speakerVoiceStatus = speakerTurn.speakerVoiceStatus;
+    return result;
+  }
+
+  pruneStaleTurnIds(nowMs = Date.now(), maxAgeMs = 25_000): number[] {
+    const pruned: number[] = [];
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (!entry) continue;
+      if (canonicalTurnOutput(entry).trim().length === 0 && nowMs - entry.updatedAtMs >= maxAgeMs) {
+        this.turns.delete(id);
+        pruned.push(id);
+      }
+    }
+    if (pruned.length > 0) {
+      const set = new Set(pruned);
+      this.order = this.order.filter((id) => !set.has(id));
+    }
+    return pruned;
+  }
+
+  pruneStaleTurns(nowMs = Date.now(), maxAgeMs = 25_000): number {
+    return this.pruneStaleTurnIds(nowMs, maxAgeMs).length;
+  }
+
+  interruptTurn(turnId?: number, clearInput = false): void {
+    const targetId = turnId ?? this.order[0];
+    if (targetId === undefined) return;
+    const entry = this.turns.get(targetId);
+    if (!entry) return;
+    entry.committedText = '';
+    entry.volatileTailText = '';
+    if (clearInput) {
+      entry.input = '';
+      entry.provisionalInput = undefined;
+    }
+    if (
+      entry.input.trim().length === 0 &&
+      (entry.provisionalInput ?? '').trim().length === 0 &&
+      canonicalTurnOutput(entry).trim().length === 0
+    ) {
+      this.turns.delete(targetId);
+      this.order = this.order.filter((id) => id !== targetId);
+    }
+  }
+
+  getPreview(): CanonicalTurnRecord | undefined {
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (entry && canonicalTurnOutput(entry).trim().length > 0) return cloneCanonicalTurn(entry);
+    }
+    let latestWithInput: CanonicalTurnRecord | undefined;
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (
+        entry &&
+        (entry.input.trim().length > 0 || (entry.provisionalInput ?? '').trim().length > 0)
+      ) {
+        latestWithInput = entry;
+      }
+    }
+    return latestWithInput ? cloneCanonicalTurn(latestWithInput) : undefined;
+  }
+
+  getActiveTurns(): CanonicalTurnRecord[] {
+    const out: CanonicalTurnRecord[] = [];
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (!entry) continue;
+      if (
+        entry.input.trim().length > 0 ||
+        (entry.provisionalInput ?? '').trim().length > 0 ||
+        canonicalTurnOutput(entry).trim().length > 0
+      ) {
+        out.push(cloneCanonicalTurn(entry));
+      }
+    }
+    return out;
+  }
+
+  drainAll(): CanonicalTurnRecord[] {
+    const items: CanonicalTurnRecord[] = [];
+    for (const id of this.order) {
+      const entry = this.turns.get(id);
+      if (entry) items.push(cloneCanonicalTurn(entry));
+    }
+    this.order = [];
+    this.turns.clear();
+    return items;
+  }
+
+  clear(): void {
+    this.order = [];
+    this.turns.clear();
+  }
+}
+
+interface CanonicalGateConfig {
+  idleRmsMin?: number;
+  idleFloorMult?: number;
+  playbackRmsMin?: number;
+  hangoverMs?: number;
+  playbackHangoverMs?: number;
+  preRollMs?: number;
+  minOnsetMs?: number;
+}
+
+interface CanonicalGateFrameInput {
+  pcmBase64: string;
+  silenceBase64: string;
+  samplesLength: number;
+  frameRms: number;
+  noiseFloor: number;
+  isProcessorSpeech: boolean;
+  isRejectedNoise: boolean;
+  playbackActive: boolean;
+  nowMs: number;
+  frameDurationMs?: number;
+  sampleRate: number;
+  whisperSafe: boolean;
+  aecConfirmedOn: boolean;
+  coalescePreRoll: boolean;
+  applyBoundaryFade: boolean;
+  config?: CanonicalGateConfig;
+}
+
+interface CanonicalGateFrameResult {
+  framesToSend: string[];
+  gateOpen: boolean;
+  hasSpeechInTurn: boolean;
+}
+
+interface CanonicalPreRollEntry {
+  pcmBase64: string;
+  samples: number;
+  sentAsSilence: boolean;
+}
+
+class CanonicalLiveSpeechGate {
+  private config: CanonicalGateConfig = {};
+  private preRoll: CanonicalPreRollEntry[] = [];
+  private preRollSamples = 0;
+  private pendingSilenceSkipSamples = 0;
+  private hangoverRemainingMs = 0;
+  private consecutiveSoftMs = 0;
+  private gateOpen = false;
+  private hasSpeechInTurn = false;
+  private lastFrameActiveSpeech = false;
+  private lastGateOpenAtMs = 0;
+  private wasPlaybackActive = false;
+  private readonly maxPlaybackPreRollSamples16k = Math.round((16000 * 100) / 1000);
+
+  constructor(initialConfig?: CanonicalGateConfig) {
+    if (initialConfig) this.updateConfig(initialConfig);
+  }
+
+  updateConfig(config?: CanonicalGateConfig): void {
+    const next: CanonicalGateConfig = {};
+    if (config) {
+      if (typeof config.idleRmsMin === 'number' && Number.isFinite(config.idleRmsMin) && config.idleRmsMin >= 0) {
+        next.idleRmsMin = config.idleRmsMin;
+      }
+      if (typeof config.idleFloorMult === 'number' && Number.isFinite(config.idleFloorMult) && config.idleFloorMult > 0) {
+        next.idleFloorMult = config.idleFloorMult;
+      }
+      if (typeof config.playbackRmsMin === 'number' && Number.isFinite(config.playbackRmsMin) && config.playbackRmsMin >= 0) {
+        next.playbackRmsMin = config.playbackRmsMin;
+      }
+      if (typeof config.hangoverMs === 'number' && Number.isFinite(config.hangoverMs) && config.hangoverMs >= 0) {
+        next.hangoverMs = config.hangoverMs;
+      }
+      if (
+        typeof config.playbackHangoverMs === 'number' &&
+        Number.isFinite(config.playbackHangoverMs) &&
+        config.playbackHangoverMs >= 0
+      ) {
+        next.playbackHangoverMs = config.playbackHangoverMs;
+      }
+      if (typeof config.preRollMs === 'number' && Number.isFinite(config.preRollMs) && config.preRollMs >= 0) {
+        next.preRollMs = config.preRollMs;
+      }
+      if (typeof config.minOnsetMs === 'number' && Number.isFinite(config.minOnsetMs) && config.minOnsetMs >= 0) {
+        next.minOnsetMs = config.minOnsetMs;
+      }
+    }
+    this.config = next;
+    if (next.preRollMs === 0) {
+      this.preRoll = [];
+      this.preRollSamples = 0;
+    }
+  }
+
+  reset(): void {
+    this.preRoll = [];
+    this.preRollSamples = 0;
+    this.pendingSilenceSkipSamples = 0;
+    this.hangoverRemainingMs = 0;
+    this.consecutiveSoftMs = 0;
+    this.gateOpen = false;
+    this.hasSpeechInTurn = false;
+    this.lastFrameActiveSpeech = false;
+    this.lastGateOpenAtMs = 0;
+    this.wasPlaybackActive = false;
+  }
+
+  onShielded(): void {
+    this.preRoll = [];
+    this.preRollSamples = 0;
+    this.pendingSilenceSkipSamples = 0;
+    this.hangoverRemainingMs = 0;
+    this.consecutiveSoftMs = 0;
+    this.gateOpen = false;
+    this.lastFrameActiveSpeech = false;
+    this.wasPlaybackActive = false;
+  }
+
+  onTurnCompleted(): void {
+    this.hasSpeechInTurn = this.lastFrameActiveSpeech;
+  }
+
+  isGateOpen(): boolean {
+    return this.gateOpen;
+  }
+
+  hasSentSpeechSinceTurnReset(): boolean {
+    return this.hasSpeechInTurn;
+  }
+
+  hasRecentSpeechActivity(nowMs: number, windowMs = 5000): boolean {
+    if (this.hasSpeechInTurn || this.gateOpen) return true;
+    if (this.lastGateOpenAtMs <= 0) return false;
+    return nowMs - this.lastGateOpenAtMs <= windowMs;
+  }
+
+  evaluateFrame(input: CanonicalGateFrameInput): CanonicalGateFrameResult {
+    const pickNonNeg = (a?: number, b?: number): number | undefined => {
+      if (typeof a === 'number' && Number.isFinite(a) && a >= 0) return a;
+      if (typeof b === 'number' && Number.isFinite(b) && b >= 0) return b;
+      return undefined;
+    };
+    const pickPos = (a?: number, b?: number): number | undefined => {
+      if (typeof a === 'number' && Number.isFinite(a) && a > 0) return a;
+      if (typeof b === 'number' && Number.isFinite(b) && b > 0) return b;
+      return undefined;
+    };
+
+    const overrideIdleRmsMin = pickNonNeg(input.config?.idleRmsMin, this.config.idleRmsMin);
+    const overrideIdleFloorMult = pickPos(input.config?.idleFloorMult, this.config.idleFloorMult);
+    const overridePlaybackRmsMin = pickNonNeg(input.config?.playbackRmsMin, this.config.playbackRmsMin);
+    const effectiveHangoverMs = pickNonNeg(input.config?.hangoverMs, this.config.hangoverMs) ?? 1900;
+    const effectivePlaybackHangoverMs = pickNonNeg(input.config?.playbackHangoverMs, this.config.playbackHangoverMs) ?? 700;
+    const effectivePreRollMs = pickNonNeg(input.config?.preRollMs, this.config.preRollMs) ?? 400;
+    const effectiveMinOnsetMs = pickNonNeg(input.config?.minOnsetMs, this.config.minOnsetMs) ?? 40;
+
+    const safeNowMs = Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+    const frameRms = Number.isFinite(input.frameRms) ? input.frameRms : 0;
+    const safeSampleRate = Number.isFinite(input.sampleRate) && input.sampleRate > 0 ? input.sampleRate : 16000;
+    const safeSamples = Math.max(80, input.samplesLength > 0 ? input.samplesLength : 320);
+    const hasExplicitDuration =
+      typeof input.frameDurationMs === 'number' && Number.isFinite(input.frameDurationMs) && input.frameDurationMs > 0;
+    const computedFrameDurationMs = (safeSamples / safeSampleRate) * 1000;
+    const frameStepMs = hasExplicitDuration ? input.frameDurationMs ?? computedFrameDurationMs : computedFrameDurationMs;
+    const onsetStepMs = frameStepMs;
+    const hangoverStepMs = frameStepMs;
+
+    const minFloor = input.whisperSafe || overrideIdleRmsMin !== undefined ? 0.0002 : 0.0015;
+    const safeFloor = Number.isFinite(input.noiseFloor) ? Math.max(minFloor, input.noiseFloor) : 0.004;
+    const playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.004 : 0.022);
+    const playbackFloorMult = input.whisperSafe && input.aecConfirmedOn ? 1.8 : 3.5;
+    const idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0015 : 0.0055);
+    const idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65);
+    const activeThreshold = input.playbackActive
+      ? Math.max(playbackRmsMin, safeFloor * playbackFloorMult)
+      : Math.max(idleRmsMin, safeFloor * idleFloorMult);
+    const preRollScale = safeSampleRate / 16000;
+    const maxIdlePreRollSamples = Math.round(((16000 * effectivePreRollMs) / 1000) * preRollScale);
+    const maxPlaybackPreRollSamples = Math.min(
+      maxIdlePreRollSamples,
+      Math.round(this.maxPlaybackPreRollSamples16k * preRollScale)
+    );
+    const wasOpenAtStart = this.gateOpen;
+
+    if (input.playbackActive && !this.wasPlaybackActive) {
+      this.consecutiveSoftMs = 0;
+      while (this.preRoll.length > 0 && this.preRollSamples > maxPlaybackPreRollSamples) {
+        const removed = this.preRoll.shift();
+        if (removed) this.preRollSamples = Math.max(0, this.preRollSamples - removed.samples);
+      }
+      if (this.gateOpen) {
+        const isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold;
+        if (isLoudBargeIn) {
+          this.hangoverRemainingMs = Math.min(this.hangoverRemainingMs, effectivePlaybackHangoverMs);
+        } else {
+          this.hangoverRemainingMs = 0;
+          this.gateOpen = false;
+        }
+      }
+    }
+    this.wasPlaybackActive = input.playbackActive;
+
+    if (input.isRejectedNoise) {
+      this.consecutiveSoftMs = 0;
+    } else if (frameRms >= activeThreshold) {
+      this.consecutiveSoftMs = Math.min(500, this.consecutiveSoftMs + onsetStepMs);
+    } else {
+      this.consecutiveSoftMs = 0;
+    }
+
+    let activeSpeechDetected: boolean;
+    if (input.playbackActive) {
+      activeSpeechDetected = this.gateOpen
+        ? !input.isRejectedNoise && frameRms >= activeThreshold
+        : this.consecutiveSoftMs >= 80;
+    } else {
+      activeSpeechDetected = (!input.isRejectedNoise && input.isProcessorSpeech) || this.consecutiveSoftMs >= effectiveMinOnsetMs;
+    }
+
+    if (activeSpeechDetected) {
+      const wasClosed = !this.gateOpen;
+      this.gateOpen = true;
+      this.hasSpeechInTurn = true;
+      this.lastFrameActiveSpeech = true;
+      this.lastGateOpenAtMs = safeNowMs;
+      this.hangoverRemainingMs = input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs;
+      if (wasClosed && this.preRoll.length > 0) {
+        const flushed = this.preRoll.map((entry) => entry.pcmBase64);
+        for (const entry of this.preRoll) {
+          if (entry.sentAsSilence) this.pendingSilenceSkipSamples += entry.samples;
+        }
+        this.preRoll = [];
+        this.preRollSamples = 0;
+        flushed.push(input.pcmBase64);
+        const frames = input.coalescePreRoll ? coalescePcm16Base64Chunks(flushed) : flushed;
+        return { framesToSend: frames, gateOpen: true, hasSpeechInTurn: true };
+      }
+      return { framesToSend: [input.pcmBase64], gateOpen: true, hasSpeechInTurn: true };
+    }
+
+    if (this.hangoverRemainingMs > 0) {
+      this.hangoverRemainingMs = Math.max(0, this.hangoverRemainingMs - hangoverStepMs);
+      if (this.hangoverRemainingMs > 0) {
+        this.gateOpen = true;
+        this.lastGateOpenAtMs = safeNowMs;
+        return { framesToSend: [input.pcmBase64], gateOpen: true, hasSpeechInTurn: this.hasSpeechInTurn };
+      }
+    }
+
+    this.lastFrameActiveSpeech = false;
+    const preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples;
+    this.gateOpen = false;
+    const willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade;
+    if (willApplyBoundaryFade) {
+      const faded = applyPcm16FadeOutBase64(input.pcmBase64, 15, safeSampleRate);
+      return { framesToSend: [faded], gateOpen: false, hasSpeechInTurn: this.hasSpeechInTurn };
+    }
+
+    const skipIdleSilence = this.pendingSilenceSkipSamples > 0;
+    if (skipIdleSilence) {
+      this.pendingSilenceSkipSamples = Math.max(0, this.pendingSilenceSkipSamples - safeSamples);
+    }
+    if (preRollLimitSamples <= 0) {
+      this.preRoll = [];
+      this.preRollSamples = 0;
+    } else {
+      this.preRoll.push({
+        pcmBase64: input.pcmBase64,
+        samples: safeSamples,
+        sentAsSilence: !skipIdleSilence,
+      });
+      this.preRollSamples += safeSamples;
+      while (this.preRoll.length > 1) {
+        const oldest = this.preRoll[0];
+        if (!oldest || this.preRollSamples - oldest.samples < preRollLimitSamples) break;
+        const removed = this.preRoll.shift();
+        if (removed) this.preRollSamples -= removed.samples;
+      }
+    }
+    if (skipIdleSilence) {
+      return { framesToSend: [], gateOpen: false, hasSpeechInTurn: this.hasSpeechInTurn };
+    }
+    return { framesToSend: [input.silenceBase64], gateOpen: false, hasSpeechInTurn: this.hasSpeechInTurn };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 1. soniox_assembler
 // ---------------------------------------------------------------------------
 
-function projectCompletedTurn(turn: any): unknown {
+function projectCompletedTurn(turn: CompletedSonioxTurn | null | undefined): unknown {
   if (!turn) return null;
   return {
     text: turn.text,
@@ -205,7 +1383,7 @@ function projectCompletedTurn(turn: any): unknown {
   };
 }
 
-function projectAssembleResult(res: any): unknown {
+function projectAssembleResult(res: SonioxAssembleResult | null | undefined): unknown {
   if (!res) return null;
   return {
     inputDelta: res.inputDelta,
@@ -214,13 +1392,15 @@ function projectAssembleResult(res: any): unknown {
     postCompleteLangHint: res.postCompleteLangHint ?? null,
     postCompleteSpeaker: res.postCompleteSpeaker ?? null,
     completedTurn: projectCompletedTurn(res.completedTurn),
-    additionalCompletedTurns: (res.additionalCompletedTurns ?? []).map((item: any) => ({
-      inputDelta: item.inputDelta,
-      completedTurn: projectCompletedTurn(item.completedTurn),
-      activeSpeechText: item.activeSpeechText ?? null,
-      activeSpeechLangHint: item.activeSpeechLangHint ?? null,
-      activeSpeechSpeaker: item.activeSpeechSpeaker ?? null,
-    })),
+    additionalCompletedTurns: (res.additionalCompletedTurns ?? []).map(
+      (item: SonioxAdditionalCompletedTurn) => ({
+        inputDelta: item.inputDelta,
+        completedTurn: projectCompletedTurn(item.completedTurn),
+        activeSpeechText: item.activeSpeechText ?? null,
+        activeSpeechLangHint: item.activeSpeechLangHint ?? null,
+        activeSpeechSpeaker: item.activeSpeechSpeaker ?? null,
+      })
+    ),
     receivedFinalizeAck: Boolean(res.receivedFinalizeAck),
     hasActiveSpeechTokens: Boolean(res.hasActiveSpeechTokens),
     activeSpeechText: res.activeSpeechText ?? null,
@@ -232,7 +1412,7 @@ function projectAssembleResult(res: any): unknown {
   };
 }
 
-function effectsAssembleResult(res: any): string[] {
+function effectsAssembleResult(res: SonioxAssembleResult | null | undefined): string[] {
   if (!res) return [];
   const effects: string[] = [];
   if (res.error) effects.push('emit_error');
@@ -270,13 +1450,13 @@ const ASSEMBLER_TEXT_POOL = [
 const ASSEMBLER_LANGS = ['', 'th', 'en', 'et', 'es'];
 const ASSEMBLER_SPEAKERS = ['', '1', '2'];
 
-function makeAssemblerToken(rng: Rng, allowBoundary: boolean): any {
+function makeAssemblerToken(rng: Rng, allowBoundary: boolean): SonioxStreamToken {
   const roll = rng();
   if (allowBoundary && roll < 0.12) return { text: '<end>', is_final: true };
   if (allowBoundary && roll < 0.22) return { text: '<fin>', is_final: true };
   const text = pick(rng, ASSEMBLER_TEXT_POOL);
   const isTranslation = chance(rng, 0.15);
-  const token: any = {
+  const token: SonioxStreamToken = {
     text: isTranslation ? pick(rng, ['Hola', 'สวัสดี', 'Hello', ' ', 'Tere']) : text,
     is_final: chance(rng, 0.55),
   };
@@ -315,7 +1495,7 @@ function generateAssemblerTraces(): TraceLine[] {
 
     const steps = randInt(rng, 4, 7);
     for (let step = 0; step < steps; step++) {
-      const event: any = {
+      const event: Record<string, unknown> = {
         type: 'assemblerStep',
         turnMode,
         partnerLang,
@@ -335,8 +1515,8 @@ function generateAssemblerTraces(): TraceLine[] {
       if (step === 0) nextSplit = initialSplit;
       else if (chance(rng, 0.15)) nextSplit = chance(rng, 0.5);
       if (nextSplit !== undefined) event.splitOnSpeakerChange = nextSplit;
-      let commandTurn: any = null;
-      let result: any = null;
+      let commandTurn: CompletedSonioxTurn | null = null;
+      let result: SonioxAssembleResult | null = null;
 
       if (event.before === 'markPendingFlush') assembler.markPendingFlush();
       if (event.before === 'clearProvisional') assembler.clearProvisional();
@@ -350,11 +1530,11 @@ function generateAssemblerTraces(): TraceLine[] {
       if (step < steps - 1 || chance(rng, 0.5)) {
         // Occasionally emit a message; keep the last step often a frame.
         const tokenCount = chance(rng, 0.15) ? 0 : randInt(rng, 1, 3);
-        const tokens: any[] = [];
+        const tokens: SonioxStreamToken[] = [];
         for (let t = 0; t < tokenCount; t++) {
           tokens.push(makeAssemblerToken(rng, step > 0));
         }
-        const message: any = { tokens };
+        const message: SonioxStreamMessage = { tokens };
         if (chance(rng, 0.15)) message.final_audio_proc_ms = randInt(rng, 1, 500);
         if (chance(rng, 0.15)) message.total_audio_proc_ms = randInt(rng, 1, 900);
         if (chance(rng, 0.05)) {
@@ -385,6 +1565,38 @@ function generateAssemblerTraces(): TraceLine[] {
 // ---------------------------------------------------------------------------
 // 2. duplex_echo_sequencer
 // ---------------------------------------------------------------------------
+
+type EchoLane = 'th' | 'partner' | 'all';
+
+interface DuplexEvent {
+  type: string;
+  trackerPartnerLang: string;
+  initialClock: number;
+  op?: string;
+  deltaMs?: number;
+  turnId?: number;
+  lane?: EchoLane;
+  text?: string;
+  durationMs?: number;
+  remainingMs?: number;
+  hardwareTailMs?: number;
+  startsInMs?: number;
+  now?: number;
+  hadProvisionalActivity?: boolean;
+  sinceMs?: number;
+  untilMs?: number;
+  avgConfidence?: number;
+  confidenceIsCalibrated?: boolean;
+  tailMs?: number;
+  dropMinScore?: number;
+  empty?: boolean | null;
+  chunk?: string;
+  prevOutputText?: string;
+  nextInputText?: string;
+  elapsedMs?: number;
+  token?: SonioxStreamToken;
+  partnerLang?: 'en' | 'et';
+}
 
 function serializeLane(lane: string | null): string | null {
   return lane ?? null;
@@ -444,7 +1656,7 @@ function generateDuplexTraces(): TraceLine[] {
         'sequencer',
         'stateless',
       ]);
-      const event: any = {
+      const event: DuplexEvent = {
         type: kind,
         trackerPartnerLang,
         initialClock: 10_000,
@@ -593,18 +1805,19 @@ function generateDuplexTraces(): TraceLine[] {
           event.elapsedMs = randInt(rng, 0, 9000);
           result = detectEchoOscillation(event.prevOutputText, event.nextInputText, event.elapsedMs);
         } else {
-          const token: any = {
+          const token: SonioxStreamToken = {
             text: pick(rng, ['สวัสดี', 'Hello', 'Starbucks', 'Tere', ' ', '500', 'Bonjour']),
             language: pick(rng, ['', 'th', 'en', 'et', 'fr']),
           };
           if (chance(rng, 0.5)) token.confidence = round1(rng() * 0.8 + 0.1);
           if (chance(rng, 0.3)) token.source_language = pick(rng, ['', 'th', 'en', 'et']);
           event.token = token;
-          event.partnerLang = chance(rng, 0.7) ? 'en' : 'et';
+          const partnerLang: 'en' | 'et' = chance(rng, 0.7) ? 'en' : 'et';
+          event.partnerLang = partnerLang;
           if (op === 'classifyToken') {
-            result = serializeLane(classifySonioxTokenLane(token, event.partnerLang));
+            result = serializeLane(classifySonioxTokenLane(token, partnerLang));
           } else {
-            result = isStrayThirdLanguageNoiseToken(token, event.partnerLang);
+            result = isStrayThirdLanguageNoiseToken(token, partnerLang);
           }
         }
       }
@@ -636,19 +1849,28 @@ type CommittedTurn = {
 };
 
 class TsLifecycleReducer {
-  private buffer = new LiveTurnBuffer();
+  private buffer = new CanonicalLiveTurnBuffer();
   private mode = 'idle';
+  private partnerLang: CanonicalPartner;
   private committed: CommittedTurn[] = [];
   private pendingPhonetics = new Set<number>();
   private latePhoneticsDropped = 0;
 
-  apply(event: any): { snapshot: unknown; effects: string[] } {
+  constructor(partnerLang = 'en') {
+    this.partnerLang = normalizeCanonicalPartner(partnerLang);
+  }
+
+  apply(event: Record<string, unknown>): { snapshot: unknown; effects: string[] } {
     const effects: string[] = [];
-    switch (event.type) {
+    const type = typeof event.type === 'string' ? event.type : '';
+    switch (type) {
       case 'start': {
-        if (event.mode === 'auto' || event.mode === 'manual') {
-          this.mode = event.mode;
-          this.buffer = new LiveTurnBuffer();
+        const mode = typeof event.mode === 'string' ? event.mode : 'idle';
+        const partner = typeof event.partnerLang === 'string' ? normalizeCanonicalPartner(event.partnerLang) : null;
+        if (mode === 'auto' || mode === 'manual') {
+          this.mode = mode;
+          if (partner) this.partnerLang = partner;
+          this.buffer = new CanonicalLiveTurnBuffer();
           this.committed = [];
           this.pendingPhonetics = new Set();
           this.latePhoneticsDropped = 0;
@@ -661,15 +1883,23 @@ class TsLifecycleReducer {
       case 'input': {
         if (this.mode === 'idle') effects.push('ignore_idle');
         else {
-          this.buffer.appendInput(event.text, event.turnId, 0);
-          effects.push(event.text ? 'input_appended' : 'noop');
+          const turnId = typeof event.turnId === 'number' ? event.turnId : 0;
+          const text = typeof event.text === 'string' ? event.text : '';
+          if (text.length > 0 || this.buffer.getTurn(turnId) !== undefined) {
+            this.buffer.appendInput(text, turnId, 0);
+          }
+          effects.push(text.length > 0 ? 'input_appended' : 'noop');
         }
         break;
       }
       case 'interim': {
         if (this.mode === 'idle') effects.push('ignore_idle');
         else {
-          this.buffer.setProvisionalInput(event.turnId, event.text);
+          const turnId = typeof event.turnId === 'number' ? event.turnId : 0;
+          const text = typeof event.text === 'string' ? event.text : '';
+          if (text.length > 0 || this.buffer.getTurn(turnId) !== undefined) {
+            this.buffer.setProvisionalInput(turnId, text, undefined, 0);
+          }
           effects.push('interim_updated');
         }
         break;
@@ -677,8 +1907,12 @@ class TsLifecycleReducer {
       case 'output': {
         if (this.mode === 'idle') effects.push('ignore_idle');
         else {
-          this.buffer.appendOutput(event.text, event.turnId, 0);
-          effects.push(event.text ? 'output_appended' : 'noop');
+          const turnId = typeof event.turnId === 'number' ? event.turnId : 0;
+          const text = typeof event.text === 'string' ? event.text : '';
+          if (text.length > 0 || this.buffer.getTurn(turnId) !== undefined) {
+            this.buffer.appendOutput(text, turnId, 0);
+          }
+          effects.push(text.length > 0 ? 'output_appended' : 'noop');
         }
         break;
       }
@@ -686,26 +1920,23 @@ class TsLifecycleReducer {
         if (this.mode === 'idle') {
           effects.push('ignore_idle');
         } else {
-          const completed = this.buffer.completeTurnOrDrain(
-            event.turnId ?? undefined,
-            false
-          );
+          const turnIdArg = typeof event.turnId === 'number' ? event.turnId : undefined;
+          const completed = this.buffer.completeTurnOrDrain(turnIdArg, false);
+          const completedOutput = completed.committedText + completed.volatileTailText;
           const cleanInput = cleanLiveTranscript(completed.input);
-          const cleanOutput = cleanLiveTranscript(completed.output);
+          const cleanOutput = cleanLiveTranscript(completedOutput);
           if (!cleanOutput) {
             effects.push('drop_empty');
           } else {
-            const resolved = resolveLiveTurnLanguages(
-              event.speaker ?? 'auto',
+            const resolved = resolveCanonicalLanguages(
               cleanInput,
               cleanOutput,
-              'en',
-              {
-                sourceLang: event.sourceLang ?? completed.sourceLang,
-                targetLang: event.targetLang ?? completed.targetLang,
-              }
+              typeof event.sourceLang === 'string' ? event.sourceLang : completed.sourceLang ?? null,
+              typeof event.targetLang === 'string' ? event.targetLang : completed.targetLang ?? null,
+              this.partnerLang,
+              typeof event.speaker === 'string' ? event.speaker : null
             );
-            const id = event.turnId ?? 0;
+            const id = completed.turnId;
             this.committed.push({
               turnId: id,
               originalText: cleanInput || '(Spoken turn)',
@@ -724,10 +1955,12 @@ class TsLifecycleReducer {
         break;
       }
       case 'phoneticCompleted': {
-        if (this.pendingPhonetics.has(event.turnId)) {
-          this.pendingPhonetics.delete(event.turnId);
-          const turn = this.committed.find((item) => item.turnId === event.turnId);
-          if (turn) turn.phonetic = event.phonetic;
+        const turnId = typeof event.turnId === 'number' ? event.turnId : 0;
+        const phonetic = typeof event.phonetic === 'string' ? event.phonetic : '';
+        if (this.pendingPhonetics.has(turnId)) {
+          this.pendingPhonetics.delete(turnId);
+          const turn = this.committed.find((item) => item.turnId === turnId);
+          if (turn) turn.phonetic = phonetic;
           effects.push('phonetic_applied');
         } else {
           this.latePhoneticsDropped += 1;
@@ -740,7 +1973,7 @@ class TsLifecycleReducer {
           effects.push('noop');
         } else {
           const cancelled = this.pendingPhonetics.size;
-          this.buffer = new LiveTurnBuffer();
+          this.buffer = new CanonicalLiveTurnBuffer();
           this.pendingPhonetics.clear();
           this.mode = 'idle';
           effects.push('clear_interim', `cancel_phonetic:${cancelled}`, 'became_idle');
@@ -753,7 +1986,7 @@ class TsLifecycleReducer {
         } else {
           const activeCount = this.buffer.getActiveTurns().length;
           const cancelled = this.pendingPhonetics.size;
-          this.buffer = new LiveTurnBuffer();
+          this.buffer = new CanonicalLiveTurnBuffer();
           this.pendingPhonetics.clear();
           this.mode = 'idle';
           effects.push(`discard_buffered:${activeCount}`, `cancel_phonetic:${cancelled}`, 'stop_live');
@@ -771,7 +2004,7 @@ class TsLifecycleReducer {
         turnId: turn.turnId,
         input: turn.input,
         provisionalInput: turn.provisionalInput ?? null,
-        output: turn.output,
+        output: canonicalTurnOutput(turn),
       })),
       committed: this.committed.map((turn) => ({ ...turn })),
       pendingPhonetics: Array.from(this.pendingPhonetics).sort((a, b) => a - b),
@@ -804,52 +2037,110 @@ const LIFECYCLE_OUTPUTS = [
 function generateSessionLifecycleTraces(): TraceLine[] {
   const lines: TraceLine[] = [];
   const category = 'session_lifecycle';
+  const lifecycleInputs = [
+    'Hello there',
+    'Where is the station?',
+    'สวัสดีครับ',
+    'ไป Starbucks กันมั้ย',
+    'Tere hommikust',
+    '<noise>',
+    'How much is this?',
+  ];
+  const lifecycleOutputs = [
+    'สวัสดีครับ',
+    'Hello there',
+    'สถานีอยู่ที่ไหน',
+    'Do you want to go to Starbucks?',
+    'Tere hommikust',
+    'ราคาเท่าไหร่',
+    'Tere',
+  ];
   for (let i = 0; i < SCENARIO_COUNT; i++) {
     const seed = 3000 + i * 29;
     const rng = makeRng(seed);
     const id = scenarioId(category, i);
-    const reducer = new TsLifecycleReducer();
+    const scenarioPartner = pick(rng, ['en', 'et'] as const);
+    const reducer = new TsLifecycleReducer(scenarioPartner);
     let activeTurn = 1;
     let nextTurn = 1;
 
-    const steps = randInt(rng, 5, 8);
+    const steps = randInt(rng, 6, 9);
     for (let step = 0; step < steps; step++) {
-      const event: any = {};
-      const op = pick(rng, [
-        'start',
-        'input',
-        'interim',
-        'output',
-        'complete',
-        'complete',
-        'phoneticCompleted',
-        'becameIdle',
-        'stop',
-      ]);
-      event.type = op;
-      if (op === 'start') {
-        event.mode = pick(rng, ['auto', 'manual', 'auto', 'manual', 'bogus']);
-        activeTurn = nextTurn;
-      } else if (op === 'input') {
+      // Scenario partner is carried on every event so the Swift driver can
+      // initialize the reducer from the first event; scenario always begins with
+      // a start event and reaches a committing complete sequence.
+      const event: Record<string, unknown> = { partnerLang: scenarioPartner };
+      let op: string;
+      if (step === 0) {
+        op = 'start';
+        event.mode = pick(rng, ['auto', 'manual'] as const);
+      } else if (step === 1) {
+        op = 'input';
         event.turnId = activeTurn;
-        event.text = pick(rng, LIFECYCLE_INPUTS);
-      } else if (op === 'interim') {
+        event.text = pick(rng, lifecycleInputs);
+      } else if (step === 2) {
+        const useInterim = chance(rng, 0.6);
+        if (useInterim) {
+          op = 'interim';
+          event.text = pick(rng, ['', ' partial', ' hello', 'ครับ']);
+        } else {
+          op = 'output';
+          event.text = pick(rng, lifecycleOutputs);
+        }
         event.turnId = activeTurn;
-        event.text = pick(rng, ['', ' partial', 'คำว่า', ' hello', ' приготов']);
-      } else if (op === 'output') {
+      } else if (step === 3) {
+        op = 'output';
         event.turnId = activeTurn;
-        event.text = pick(rng, LIFECYCLE_OUTPUTS);
-      } else if (op === 'complete') {
-        event.turnId = chance(rng, 0.85) ? activeTurn : null;
+        event.text = pick(rng, lifecycleOutputs);
+      } else if (step === 4) {
+        op = 'complete';
+        event.turnId = chance(rng, 0.65) ? activeTurn : null;
         if (chance(rng, 0.6)) event.sourceLang = pick(rng, [null, 'en', 'th', 'et']);
         if (chance(rng, 0.6)) event.targetLang = pick(rng, [null, 'en', 'th', 'et']);
         if (chance(rng, 0.5)) event.speaker = pick(rng, [null, 'auto', 'en', 'th', 'et']);
         activeTurn = ++nextTurn;
-      } else if (op === 'phoneticCompleted') {
-        event.turnId = chance(rng, 0.75) ? activeTurn - 1 : randInt(rng, 1, activeTurn);
-        if (event.turnId < 1) event.turnId = 1;
-        event.phonetic = pick(rng, ['สวัดดี', 'สะ-หวัด-ดี', 'khop-khun']);
+      } else {
+        op = pick(rng, [
+          'start',
+          'input',
+          'interim',
+          'output',
+          'complete',
+          'complete',
+          'phoneticCompleted',
+          'becameIdle',
+          'stop',
+        ]);
+        if (op === 'start') {
+          event.mode = pick(rng, ['auto', 'manual', 'auto', 'manual', 'bogus']);
+          if (chance(rng, 0.5)) {
+            event.partnerLang = chance(rng, 0.7) ? scenarioPartner : pick(rng, ['en', 'et']);
+          } else {
+            delete event.partnerLang;
+          }
+          activeTurn = nextTurn;
+        } else if (op === 'input') {
+          event.turnId = activeTurn;
+          event.text = pick(rng, LIFECYCLE_INPUTS);
+        } else if (op === 'interim') {
+          event.turnId = activeTurn;
+          event.text = pick(rng, ['', ' partial', 'คำว่า', ' hello', ' приготов']);
+        } else if (op === 'output') {
+          event.turnId = activeTurn;
+          event.text = pick(rng, LIFECYCLE_OUTPUTS);
+        } else if (op === 'complete') {
+          event.turnId = chance(rng, 0.85) ? activeTurn : null;
+          if (chance(rng, 0.6)) event.sourceLang = pick(rng, [null, 'en', 'th', 'et']);
+          if (chance(rng, 0.6)) event.targetLang = pick(rng, [null, 'en', 'th', 'et']);
+          if (chance(rng, 0.5)) event.speaker = pick(rng, [null, 'auto', 'en', 'th', 'et']);
+          activeTurn = ++nextTurn;
+        } else if (op === 'phoneticCompleted') {
+          event.turnId = chance(rng, 0.75) ? activeTurn - 1 : randInt(rng, 1, activeTurn);
+          if (typeof event.turnId === 'number' && event.turnId < 1) event.turnId = 1;
+          event.phonetic = pick(rng, ['สวัดดี', 'สะ-หวัด-ดี', 'khop-khun']);
+        }
       }
+      event.type = op;
 
       const { snapshot, effects } = reducer.apply(event);
       pushStep(lines, category, id, seed, step, event, snapshot, effects);
@@ -862,7 +2153,9 @@ function generateSessionLifecycleTraces(): TraceLine[] {
 // 4. gathering_registry
 // ---------------------------------------------------------------------------
 
-function projectProfile(p: any): unknown {
+type PcmFillSpec = { seed: number; samples: number; period: number };
+
+function projectProfile(p: GatheringSpeakerProfile): unknown {
   return {
     speakerId: p.speakerId,
     label: p.label,
@@ -920,7 +2213,7 @@ function generateGatheringTraces(): TraceLine[] {
         'ringClear',
         'reset',
       ]);
-      const event: any = {
+      const event: Record<string, unknown> = {
         type: op,
         initialClock: 50_000,
         ringMaxDurationMs: 5000,
@@ -930,22 +2223,20 @@ function generateGatheringTraces(): TraceLine[] {
       const effects: string[] = [];
 
       if (op === 'ensure') {
-        event.speakerId = pick(rng, speakerIds);
-        result = projectProfile(registry.ensureSpeaker(event.speakerId));
+        const speakerId = pick(rng, speakerIds);
+        event.speakerId = speakerId;
+        result = projectProfile(registry.ensureSpeaker(speakerId));
       } else if (op === 'record') {
-        event.speakerId = pick(rng, speakerIds);
-        const fill = pick(rng, pcmSpecs);
-        event.pcmFill = fill;
-        event.sampleRate = chance(rng, 0.8) ? 8000 : 16000;
+        const speakerId = pick(rng, speakerIds);
+        const fill: PcmFillSpec = pick(rng, pcmSpecs);
+        const sampleRate = chance(rng, 0.8) ? 8000 : 16000;
         clock += randInt(rng, 200, 900);
+        event.speakerId = speakerId;
+        event.pcmFill = fill;
+        event.sampleRate = sampleRate;
         event.nowMs = clock;
         const pcm = synthPcmEvent(fill);
-        const rec = registry.recordSpeakerSpeech(
-          event.speakerId,
-          pcm,
-          event.sampleRate,
-          event.nowMs
-        );
+        const rec = registry.recordSpeakerSpeech(speakerId, pcm, sampleRate, clock);
         result = {
           profile: projectProfile(rec.profile),
           changed: rec.changed,
@@ -955,55 +2246,73 @@ function generateGatheringTraces(): TraceLine[] {
         if (rec.changed) effects.push('speaker_changed');
         if (rec.readyForClone) effects.push('ready_for_clone');
       } else if (op === 'update') {
-        event.speakerId = pick(rng, speakerIds);
-        if (chance(rng, 0.7)) event.customName = pick(rng, ['', '  ', 'May', 'Guest — Two']);
-        if (chance(rng, 0.7)) event.gender = pick(rng, ['male', 'female', 'neutral']);
-        const update: any = {};
-        if (event.customName !== undefined) update.customName = event.customName;
-        if (event.gender !== undefined) update.gender = event.gender;
-        result = projectProfile(registry.applyUserUpdate(event.speakerId, update));
+        const speakerId = pick(rng, speakerIds);
+        event.speakerId = speakerId;
+        const customName = chance(rng, 0.7) ? pick(rng, ['', '  ', 'May', 'Guest — Two']) : undefined;
+        const gender = chance(rng, 0.7) ? pick(rng, ['male', 'female', 'neutral'] as const) : undefined;
+        if (customName !== undefined) event.customName = customName;
+        if (gender !== undefined) event.gender = gender;
+        const update: Parameters<GatheringSpeakerRegistry['applyUserUpdate']>[1] = {};
+        if (customName !== undefined) update.customName = customName;
+        if (gender !== undefined) update.gender = gender;
+        result = projectProfile(registry.applyUserUpdate(speakerId, update));
       } else if (op === 'markCloning') {
-        event.speakerId = pick(rng, speakerIds);
-        result = registry.markCloning(event.speakerId);
+        const speakerId = pick(rng, speakerIds);
+        event.speakerId = speakerId;
+        result = registry.markCloning(speakerId);
         if (result) effects.push('cloning_started');
       } else if (op === 'markCloned') {
-        event.speakerId = pick(rng, speakerIds);
-        event.clonedVoiceId = pick(rng, ['', 'voice_123', '  voice_abc  ']);
-        result = registry.markCloned(event.speakerId, event.clonedVoiceId);
+        const speakerId = pick(rng, speakerIds);
+        const clonedVoiceId = pick(rng, ['', 'voice_123', '  voice_abc  ']);
+        event.speakerId = speakerId;
+        event.clonedVoiceId = clonedVoiceId;
+        result = registry.markCloned(speakerId, clonedVoiceId);
         if (result) effects.push('cloned');
       } else if (op === 'markCloneFailed') {
-        event.speakerId = pick(rng, speakerIds);
-        result = registry.markCloneFailed(event.speakerId);
+        const speakerId = pick(rng, speakerIds);
+        event.speakerId = speakerId;
+        result = registry.markCloneFailed(speakerId);
         if (result) effects.push('clone_failed');
       } else if (op === 'resolveEffective') {
-        if (chance(rng, 0.6)) event.rawSpeaker = pick(rng, speakerIds);
+        const rawSpeaker = chance(rng, 0.6) ? pick(rng, speakerIds) : undefined;
+        if (rawSpeaker !== undefined) event.rawSpeaker = rawSpeaker;
         clock += randInt(rng, 0, 9000);
         event.nowMs = clock;
-        result = registry.resolveEffectiveSpeakerId(event.rawSpeaker, event.nowMs);
+        result = registry.resolveEffectiveSpeakerId(rawSpeaker, clock);
       } else if (op === 'setCloneMinSpeechMs') {
-        event.ms = randInt(rng, 200, 6000);
-        registry.setCloneMinSpeechMs(event.ms);
+        const ms = randInt(rng, 200, 6000);
+        event.ms = ms;
+        registry.setCloneMinSpeechMs(ms);
         result = null;
       } else if (op === 'estimatePitch') {
-        const fill = pick(rng, pcmSpecs);
+        const fill: PcmFillSpec = pick(rng, pcmSpecs);
+        const sampleRate = chance(rng, 0.8) ? 8000 : 16000;
         event.pcmFill = fill;
-        event.sampleRate = chance(rng, 0.8) ? 8000 : 16000;
-        result = estimateSpeakerPitchHz(synthPcmEvent(fill), event.sampleRate);
+        event.sampleRate = sampleRate;
+        result = estimateSpeakerPitchHz(synthPcmEvent(fill), sampleRate);
         if (result !== null) effects.push('pitch_estimated');
       } else if (op === 'inferGender') {
-        event.pitchHz = chance(rng, 0.2) ? null : round1(rng() * 300);
-        result = inferGenderFromPitchHz(event.pitchHz);
+        const pitchHz = chance(rng, 0.2) ? null : round1(rng() * 300);
+        event.pitchHz = pitchHz;
+        result = inferGenderFromPitchHz(pitchHz);
       } else if (op === 'ringPush') {
-        const fill = pick(rng, pcmSpecs);
+        const fill: PcmFillSpec = pick(rng, pcmSpecs);
+        const playbackActive = chance(rng, 0.25);
         event.pcmFill = fill;
-        event.playbackActive = chance(rng, 0.25);
-        ring.pushPcm(synthPcmEvent(fill), { playbackActive: event.playbackActive });
+        event.playbackActive = playbackActive;
+        ring.pushPcm(synthPcmEvent(fill), { playbackActive });
         result = null;
       } else if (op === 'ringExtract') {
-        event.startMs = randInt(rng, 0, 4000);
-        event.endMs = event.startMs + randInt(rng, -50, 3000);
-        const extracted = ring.extractCleanRange(event.startMs, event.endMs);
-        result = { pcmBytes: extracted.pcm.byteLength, durationMs: extracted.durationMs };
+        const startMs = randInt(rng, 0, 4000);
+        const endMs = startMs + randInt(rng, -50, 3000);
+        event.startMs = startMs;
+        event.endMs = endMs;
+        const extracted = ring.extractCleanRange(startMs, endMs);
+        result = {
+          pcmBytes: extracted.pcm.byteLength,
+          durationMs: extracted.durationMs,
+          pcmBase64: Buffer.from(extracted.pcm).toString('base64'),
+        };
       } else if (op === 'ringClear') {
         ring.clear();
         result = null;
@@ -1033,15 +2342,27 @@ function generateGatheringTraces(): TraceLine[] {
 // 5. speaker_memory
 // ---------------------------------------------------------------------------
 
-function projectMemory(memory: any): unknown {
+function projectMemory(memory: SpeakerMemory): unknown {
   return {
     vocabulary: [...memory.vocabulary],
-    corrections: memory.corrections.map((c: any) => ({
+    corrections: memory.corrections.map((c: LearnedCorrection) => ({
       heard: c.heard,
       meant: c.meant,
       lang: c.lang,
     })),
   };
+}
+
+interface RawCorrectionInput {
+  id?: string;
+  heard?: string;
+  meant?: string;
+  lang?: string;
+}
+
+interface RawMemoryInput {
+  vocabulary?: string[];
+  corrections?: RawCorrectionInput[];
 }
 
 function generateSpeakerMemoryTraces(): TraceLine[] {
@@ -1066,16 +2387,16 @@ function generateSpeakerMemoryTraces(): TraceLine[] {
         'extractAsr',
         'promptBlock',
       ]);
-      const event: any = { type: op };
+      const event: Record<string, unknown> = { type: op };
       let result: unknown = null;
       if (op === 'sanitize') {
-        const raw: any = {};
+        const raw: RawMemoryInput = {};
         if (chance(rng, 0.9)) {
           raw.vocabulary = Array.from({ length: randInt(rng, 0, 5) }, () => pick(rng, terms));
         }
         if (chance(rng, 0.9)) {
           raw.corrections = Array.from({ length: randInt(rng, 0, 3) }, () => {
-            const item: any = {};
+            const item: RawCorrectionInput = {};
             if (chance(rng, 0.5)) item.id = pick(rng, ['', 'corr-x ', '  custom-id  ']);
             if (chance(rng, 0.9)) item.heard = pick(rng, terms);
             if (chance(rng, 0.9)) item.meant = pick(rng, terms);
@@ -1086,24 +2407,34 @@ function generateSpeakerMemoryTraces(): TraceLine[] {
         event.raw = raw;
         memory = sanitizeSpeakerMemory(raw);
       } else if (op === 'addVocab') {
-        event.term = pick(rng, terms);
-        memory = addVocabularyTerm(memory, event.term);
+        const term = pick(rng, terms);
+        event.term = term;
+        memory = addVocabularyTerm(memory, term);
       } else if (op === 'recordCorrection') {
-        event.heard = pick(rng, terms);
-        event.meant = pick(rng, terms);
-        event.lang = pick(rng, ['en', 'th', 'et']);
-        memory = recordCorrection(memory, {
-          heard: event.heard,
-          meant: event.meant,
-          lang: event.lang,
-        });
+        const heard = pick(rng, terms);
+        const meant = pick(rng, terms);
+        const lang = pick(rng, ['en', 'th', 'et'] as const);
+        event.heard = heard;
+        event.meant = meant;
+        event.lang = lang;
+        memory = recordCorrection(memory, { heard, meant, lang });
       } else if (op === 'removeVocab') {
-        event.value = pick(rng, terms);
-        memory = removeMemoryItem(memory, { kind: 'vocabulary', value: event.value });
+        const rawValue = pick(rng, terms);
+        const value = chance(rng, 0.25) ? rawValue.toUpperCase() : rawValue;
+        event.value = value;
+        const target = value.trim().toLowerCase();
+        memory = {
+          ...memory,
+          vocabulary: memory.vocabulary.filter(
+            (v) => v.trim().toLowerCase() !== target
+          ),
+        };
       } else if (op === 'extractAsr') {
-        event.direction = pick(rng, ['auto', 'en-th', 'th-en']);
-        event.partnerLang = pick(rng, ['en', 'et']);
-        result = extractLearnedVocabForAsr(memory, event.direction, event.partnerLang);
+        const direction = pick(rng, ['auto', 'en-to-th', 'th-to-en'] as const);
+        const partnerLang = pick(rng, ['en', 'et'] as const);
+        event.direction = direction;
+        event.partnerLang = partnerLang;
+        result = extractLearnedVocabForAsr(memory, direction, partnerLang);
       } else {
         result = buildSpeakerMemoryPromptBlock(memory);
       }
@@ -1163,14 +2494,16 @@ function generateManualResilienceTraces(): TraceLine[] {
     const steps = randInt(rng, 5, 8);
     for (let step = 0; step < steps; step++) {
       const op = pick(rng, ops);
-      const event: any = { type: op, maxDurationMs: maxDuration };
+      const event: Record<string, unknown> = { type: op, maxDurationMs: maxDuration };
       let result: unknown = null;
       const effects: string[] = [];
 
       if (op === 'bufPush') {
-        event.base64 = pick(rng, MANUAL_B64);
-        event.frameDurationMs = pick(rng, [0, -5, 20, 120, 450, 900]);
-        const out = buffer.push(event.base64, event.frameDurationMs);
+        const base64 = pick(rng, MANUAL_B64);
+        const frameDurationMs = pick(rng, [0, -5, 20, 120, 450, 900]);
+        event.base64 = base64;
+        event.frameDurationMs = frameDurationMs;
+        const out = buffer.push(base64, frameDurationMs);
         result = out;
         effects.push(out.accepted ? 'accepted' : out.overflowed ? 'overflowed' : 'rejected');
       } else if (op === 'bufDrain') {
@@ -1182,34 +2515,49 @@ function generateManualResilienceTraces(): TraceLine[] {
         buffer.clear();
         result = null;
       } else if (op === 'frameDuration') {
-        event.sampleCount = pick(rng, [-10, 0, 160, 320, 800, 1024]);
-        event.sampleRate = pick(rng, [0, 8000, 16000, 24000]);
-        result = computePcm16FrameDurationMs(event.sampleCount, event.sampleRate);
+        const sampleCount = pick(rng, [-10, 0, 160, 320, 800, 1024]);
+        const sampleRate = pick(rng, [0, 8000, 16000, 24000]);
+        event.sampleCount = sampleCount;
+        event.sampleRate = sampleRate;
+        result = computePcm16FrameDurationMs(sampleCount, sampleRate);
       } else if (op === 'readyAction') {
-        event.pendingFinishAfterReady = chance(rng, 0.7);
-        event.drainingOrStartingMic = chance(rng, 0.3);
-        event.queuedFramesCount = pick(rng, [-1, 0, 1, 5]);
+        const pendingFinishAfterReady = chance(rng, 0.7);
+        const drainingOrStartingMic = chance(rng, 0.3);
+        const queuedFramesCount = pick(rng, [-1, 0, 1, 5]);
+        event.pendingFinishAfterReady = pendingFinishAfterReady;
+        event.drainingOrStartingMic = drainingOrStartingMic;
+        event.queuedFramesCount = queuedFramesCount;
         result = resolveManualReadyAction({
-          pendingFinishAfterReady: event.pendingFinishAfterReady,
-          drainingOrStartingMic: event.drainingOrStartingMic,
-          queuedFramesCount: event.queuedFramesCount,
+          pendingFinishAfterReady,
+          drainingOrStartingMic,
+          queuedFramesCount,
         });
       } else if (op === 'switchLocal') {
-        event.turnMode = pick(rng, ['auto', 'manual']);
-        event.manualStop = chance(rng, 0.4);
-        event.finishingTurn = chance(rng, 0.3);
-        event.micPipelineActive = chance(rng, 0.7);
-        result = shouldSwitchManualTurnToLocalCapture(event);
+        const turnMode = pick(rng, ['auto', 'manual'] as const);
+        const manualStop = chance(rng, 0.4);
+        const finishingTurn = chance(rng, 0.3);
+        const micPipelineActive = chance(rng, 0.7);
+        event.turnMode = turnMode;
+        event.manualStop = manualStop;
+        event.finishingTurn = finishingTurn;
+        event.micPipelineActive = micPipelineActive;
+        result = shouldSwitchManualTurnToLocalCapture({
+          turnMode,
+          manualStop,
+          finishingTurn,
+          micPipelineActive,
+        });
       } else if (op === 'micDenied') {
-        event.err = pick(rng, [
+        const err: unknown = pick(rng, [
           null,
           { name: 'NotAllowedError', message: '' },
           { name: 'Other', message: 'Permission denied by user' },
           { name: 'AbortError', message: 'busy' },
         ]);
-        result = isMicPermissionDeniedError(event.err ?? null);
+        event.err = err;
+        result = isMicPermissionDeniedError(err);
       } else if (op === 'shouldRetry') {
-        event.err = pick(rng, [
+        const err: unknown = pick(rng, [
           null,
           { name: '', message: '' },
           { name: 'NotAllowedError', message: '' },
@@ -1218,18 +2566,20 @@ function generateManualResilienceTraces(): TraceLine[] {
           { name: 'RequestTimeoutError', message: 'timeout' },
           { name: 'WeirdError', message: 'x' },
         ]);
-        result = shouldRetryGetUserMediaError(event.err ?? null);
+        event.err = err;
+        result = shouldRetryGetUserMediaError(err);
       } else if (op === 'formatMicError') {
-        event.err = pick(rng, [
+        const err: unknown = pick(rng, [
           null,
           { name: 'NotAllowedError', message: '' },
           { name: 'NotFoundError', message: '' },
           { name: 'RequestTimeoutError', message: '' },
           { name: 'AbortError', message: '' },
         ]);
-        result = formatMicStartErrorMessage(event.err ?? null);
+        event.err = err;
+        result = formatMicStartErrorMessage(err);
       } else if (op === 'hasLiveTrack') {
-        event.tracks = pick(rng, [
+        const trackOptions: Array<Parameters<typeof hasLiveUnmutedAudioTrack>[0]> = [
           null,
           [],
           [{ readyState: 'ended', enabled: true, muted: false }],
@@ -1237,33 +2587,68 @@ function generateManualResilienceTraces(): TraceLine[] {
           [{ readyState: 'live', enabled: true, muted: true }],
           [{ readyState: 'live', enabled: true, muted: false }],
           [{ readyState: 'ended' }, { readyState: 'live', enabled: true }],
-        ]);
-        result = hasLiveUnmutedAudioTrack(event.tracks);
+        ];
+        const tracks = pick(rng, trackOptions);
+        event.tracks = tracks;
+        result = hasLiveUnmutedAudioTrack(tracks);
       } else if (op === 'shouldRecreate') {
-        event.state = pick(rng, [null, '', 'running', 'suspended', 'closed', 'interrupted']);
-        event.previousTurnStalled = chance(rng, 0.3);
-        event.wasBackgrounded = chance(rng, 0.2);
-        result = shouldRecreateAudioContext(event);
+        const state = pick(rng, [null, '', 'running', 'suspended', 'closed', 'interrupted'] as const);
+        const previousTurnStalled = chance(rng, 0.3);
+        const wasBackgrounded = chance(rng, 0.2);
+        event.state = state;
+        event.previousTurnStalled = previousTurnStalled;
+        event.wasBackgrounded = wasBackgrounded;
+        result = shouldRecreateAudioContext({
+          state: state as Parameters<typeof shouldRecreateAudioContext>[0]['state'],
+          previousTurnStalled,
+          wasBackgrounded,
+        });
       } else if (op === 'shouldRecreatePostMic') {
-        event.state = pick(rng, [null, '', 'running', 'suspended', 'closed', 'interrupted']);
-        result = shouldRecreateAudioContextPostMic(event.state);
+        const state = pick(rng, [null, '', 'running', 'suspended', 'closed', 'interrupted'] as const);
+        event.state = state;
+        result = shouldRecreateAudioContextPostMic(
+          state as Parameters<typeof shouldRecreateAudioContextPostMic>[0]
+        );
       } else if (op === 'shouldFallbackScript') {
-        event.framesReceived = pick(rng, [-1, 0, 1, 12]);
-        event.isWorkletMode = chance(rng, 0.6);
-        result = shouldFallbackToScriptProcessor(event);
+        const framesReceived = pick(rng, [-1, 0, 1, 12]);
+        const isWorkletMode = chance(rng, 0.6);
+        event.framesReceived = framesReceived;
+        event.isWorkletMode = isWorkletMode;
+        result = shouldFallbackToScriptProcessor({ framesReceived, isWorkletMode });
       } else if (op === 'shouldMarkSuspect') {
-        event.turnMode = pick(rng, ['auto', 'manual']);
-        event.framesReceived = pick(rng, [-1, 0, 5, 19, 20, 25]);
-        event.nonZeroFrames = pick(rng, [-1, 0, 1, 10]);
-        result = shouldMarkAudioContextSuspectOnTurnEnd(event);
+        const turnMode = pick(rng, ['auto', 'manual'] as const);
+        const framesReceived = pick(rng, [-1, 0, 5, 19, 20, 25]);
+        const nonZeroFrames = pick(rng, [-1, 0, 1, 10]);
+        event.turnMode = turnMode;
+        event.framesReceived = framesReceived;
+        event.nonZeroFrames = nonZeroFrames;
+        result = shouldMarkAudioContextSuspectOnTurnEnd({
+          turnMode,
+          framesReceived,
+          nonZeroFrames,
+        });
       } else if (op === 'shouldKeepFrame') {
-        event.turnMode = pick(rng, ['auto', 'manual']);
-        event.manualStop = chance(rng, 0.5);
-        result = shouldKeepManualAudioFrame(event);
+        const turnMode = pick(rng, ['auto', 'manual'] as const);
+        const manualStop = chance(rng, 0.5);
+        event.turnMode = turnMode;
+        event.manualStop = manualStop;
+        result = shouldKeepManualAudioFrame({ turnMode, manualStop });
       } else if (op === 'canRescue') {
-        event.speaker = pick(rng, ['auto', 'en', 'th']);
-        event.inputAudioBase64 = pick(rng, [null, '', 'short', 'x'.repeat(63), 'x'.repeat(64), 'x'.repeat(80)]);
-        result = canRescueManualTurnWithAudio(event);
+        const speaker = pick(rng, ['auto', 'en', 'th']);
+        const inputAudioBase64 = pick(rng, [
+          null,
+          '',
+          'short',
+          'x'.repeat(63),
+          'x'.repeat(64),
+          'x'.repeat(80),
+        ]);
+        event.speaker = speaker;
+        event.inputAudioBase64 = inputAudioBase64;
+        result = canRescueManualTurnWithAudio({
+          speaker,
+          inputAudioBase64: inputAudioBase64 ?? undefined,
+        });
       }
 
       const snapshot = {
@@ -1286,6 +2671,15 @@ function generateManualResilienceTraces(): TraceLine[] {
 // ---------------------------------------------------------------------------
 
 type WalkieRecord = { id: string; clientCreatedAtMs: number; text: string };
+type WalkieSlotParams = {
+  myUid: string;
+  myDeviceId: string;
+  creatorUid: string;
+  partnerUid: string;
+  creatorDeviceId?: string;
+  partnerDeviceId?: string;
+  savedSlotHint?: 'creator' | 'partner' | null;
+};
 
 function projectRecords(messages: WalkieRecord[]): unknown[] {
   return messages.map((m) => ({ id: m.id, clientCreatedAtMs: m.clientCreatedAtMs, text: m.text }));
@@ -1294,6 +2688,7 @@ function projectRecords(messages: WalkieRecord[]): unknown[] {
 class TsWalkieReconciler {
   private remote: WalkieRecord[] = [];
   private optimistic: WalkieRecord[] = [];
+  private static readonly maxOptimisticCount = 32;
   slot: string | null = null;
   reconnectCount = 0;
 
@@ -1301,8 +2696,17 @@ class TsWalkieReconciler {
     return mergeWalkieMessages(this.remote, this.optimistic);
   }
 
+  private boundOptimistic(): void {
+    if (this.optimistic.length > TsWalkieReconciler.maxOptimisticCount) {
+      this.optimistic = this.optimistic.slice(
+        this.optimistic.length - TsWalkieReconciler.maxOptimisticCount
+      );
+    }
+  }
+
   receiveRemoteSnapshot(incoming: WalkieRecord[]): string[] {
     this.remote = incoming.map((m) => ({ ...m }));
+    this.optimistic = [];
     return ['merge_remote'];
   }
   receiveRealtime(message: WalkieRecord): string[] {
@@ -1313,6 +2717,7 @@ class TsWalkieReconciler {
   receiveOptimistic(message: WalkieRecord): string[] {
     this.optimistic = this.optimistic.filter((m) => m.id !== message.id);
     this.optimistic.push({ ...message });
+    this.boundOptimistic();
     return ['append_optimistic'];
   }
   acknowledge(id: string): string[] {
@@ -1320,8 +2725,9 @@ class TsWalkieReconciler {
     this.optimistic = this.optimistic.filter((m) => m.id !== id);
     return before === this.optimistic.length ? ['noop'] : ['acknowledged'];
   }
-  reconnect(snapshot: WalkieRecord[], slotParams: any): string[] {
+  reconnect(snapshot: WalkieRecord[], slotParams: WalkieSlotParams): string[] {
     this.remote = snapshot.map((m) => ({ ...m }));
+    this.optimistic = [];
     this.slot = resolveMyWalkieSlot(slotParams) ?? null;
     this.reconnectCount += 1;
     return ['reconnect', this.slot ? `slot_${this.slot}` : 'slot_unresolved'];
@@ -1340,6 +2746,9 @@ class TsWalkieReconciler {
     };
   }
 }
+
+type WalkieLanguage = 'en' | 'th' | 'et';
+type WalkiePartner = 'en' | 'et';
 
 function randRecord(rng: Rng): WalkieRecord {
   const id = pick(rng, ['m1', 'm2', 'm3', 'msg_a', 'msg_b', 'mz']);
@@ -1386,7 +2795,7 @@ function generateWalkieTraces(): TraceLine[] {
     const steps = randInt(rng, 5, 8);
     for (let step = 0; step < steps; step++) {
       const op = pick(rng, ops);
-      const event: any = { type: op };
+      const event: Record<string, unknown> = { type: op };
       let result: unknown = null;
       let effects: string[] = [];
 
@@ -1404,18 +2813,19 @@ function generateWalkieTraces(): TraceLine[] {
         event.message = message;
         effects = reconciler.receiveOptimistic(message);
       } else if (op === 'ack') {
-        event.id = pick(rng, ['m1', 'm2', 'm3', 'msg_a', 'msg_b', 'mz']);
-        effects = reconciler.acknowledge(event.id);
+        const targetId = pick(rng, ['m1', 'm2', 'm3', 'msg_a', 'msg_b', 'mz']);
+        event.id = targetId;
+        effects = reconciler.acknowledge(targetId);
       } else if (op === 'reconnect') {
         const snapshot = Array.from({ length: randInt(rng, 0, 3) }, () => randRecord(rng));
-        const slotParams = {
+        const slotParams: WalkieSlotParams = {
           myUid: pick(rng, ['', 'u1', 'u2']),
           myDeviceId: pick(rng, ['', 'dev_aaaaaaaaaa', 'dev_bbbbbbbbbb']),
           creatorUid: pick(rng, ['', 'u1', 'u2']),
           partnerUid: pick(rng, ['', 'u1', 'u2', 'u3']),
           creatorDeviceId: pick(rng, [undefined, '', 'dev_aaaaaaaaaa']),
           partnerDeviceId: pick(rng, [undefined, '', 'dev_bbbbbbbbbb']),
-          savedSlotHint: pick(rng, [undefined, null, 'creator', 'partner']),
+          savedSlotHint: pick(rng, [undefined, null, 'creator', 'partner'] as const),
         };
         event.snapshot = snapshot;
         event.slotParams = slotParams;
@@ -1423,13 +2833,15 @@ function generateWalkieTraces(): TraceLine[] {
       } else if (op === 'reset') {
         effects = reconciler.reset();
       } else if (op === 'normalizeRoom') {
-        event.raw = pick(rng, [' ab-cd 123 ', 'abc123', 'ZZZZZZ', '!!', 'a-b-c-d-e-f-g']);
-        result = normalizeRoomCode(event.raw);
+        const raw = pick(rng, [' ab-cd 123 ', 'abc123', 'ZZZZZZ', '!!', 'a-b-c-d-e-f-g']);
+        event.raw = raw;
+        result = normalizeRoomCode(raw);
       } else if (op === 'isValidRoom') {
-        event.code = pick(rng, ['ABCDEF', 'abc123', 'ABCDE', 'ABCDEFG', 'AB CDEF', '234567']);
-        result = isValidRoomCode(event.code);
+        const code = pick(rng, ['ABCDEF', 'abc123', 'ABCDE', 'ABCDEFG', 'AB CDEF', '234567']);
+        event.code = code;
+        result = isValidRoomCode(code);
       } else if (op === 'deepLink') {
-        event.search = pick(rng, [
+        const search = pick(rng, [
           '?mode=walkie&room=ABCDEF',
           '?mode=WALKIE&room=ab-cd-ef',
           'room=ABCDEF',
@@ -1437,17 +2849,26 @@ function generateWalkieTraces(): TraceLine[] {
           '?mode=other&room=ABCDEF',
           '?mode=other&room=ZZ',
         ]);
-        result = parseWalkieDeepLink(event.search);
+        event.search = search;
+        result = parseWalkieDeepLink(search);
       } else if (op === 'inviteUrl') {
-        event.origin = pick(rng, ['https://khuu.example.com', 'https://khuu.example.com/', 'https://x.test///']);
-        event.roomCode = pick(rng, ['abcdef', 'AB-CD-EF', '']);
-        result = buildWalkieInviteUrl(event.origin, event.roomCode);
+        const origin = pick(rng, [
+          'https://khuu.example.com',
+          'https://khuu.example.com/',
+          'https://x.test///',
+        ]);
+        const roomCode = pick(rng, ['abcdef', 'AB-CD-EF', '']);
+        event.origin = origin;
+        event.roomCode = roomCode;
+        result = buildWalkieInviteUrl(origin, roomCode);
       } else if (op === 'walkieLanguages') {
-        event.myLang = pick(rng, ['en', 'th', 'et']);
-        event.partnerNonThaiLang = pick(rng, ['en', 'et']);
-        result = resolveWalkieLanguages(event.myLang, event.partnerNonThaiLang);
+        const myLang: WalkieLanguage = pick(rng, ['en', 'th', 'et'] as const);
+        const partnerNonThaiLang: WalkiePartner = pick(rng, ['en', 'et'] as const);
+        event.myLang = myLang;
+        event.partnerNonThaiLang = partnerNonThaiLang;
+        result = resolveWalkieLanguages(myLang, partnerNonThaiLang);
       } else if (op === 'textDirection') {
-        event.text = pick(rng, [
+        const text = pick(rng, [
           '',
           'Hello there',
           'สวัสดีครับ',
@@ -1457,40 +2878,59 @@ function generateWalkieTraces(): TraceLine[] {
           '12345',
           'Hello สวัสดี',
         ]);
-        event.myLang = pick(rng, ['en', 'th', 'et']);
-        event.partnerNonThaiLang = pick(rng, ['en', 'et']);
-        result = resolveWalkieTextDirection(event);
+        const myLang: WalkieLanguage = pick(rng, ['en', 'th', 'et'] as const);
+        const partnerNonThaiLang: WalkiePartner = pick(rng, ['en', 'et'] as const);
+        event.text = text;
+        event.myLang = myLang;
+        event.partnerNonThaiLang = partnerNonThaiLang;
+        result = resolveWalkieTextDirection({ text, myLang, partnerNonThaiLang });
       } else if (op === 'autoDirection') {
-        event.myLang = pick(rng, ['en', 'th', 'et']);
-        event.partnerMemberLang = pick(rng, [null, 'en', 'th', 'et']);
-        result = shouldUseAutoLiveDirectionForWalkie(event.myLang, event.partnerMemberLang);
+        const myLang: WalkieLanguage = pick(rng, ['en', 'th', 'et'] as const);
+        const partnerMemberLang = pick(rng, [null, 'en', 'th', 'et'] as const);
+        event.myLang = myLang;
+        event.partnerMemberLang = partnerMemberLang;
+        result = shouldUseAutoLiveDirectionForWalkie(myLang, partnerMemberLang);
       } else if (op === 'sendOnRelease') {
-        event.pressDurationMs = pick(rng, [-1, 0, 250, 499, 500, 900]);
-        event.wasAlreadyRecordingOnPress = chance(rng, 0.3);
-        result = shouldSendWalkieOnRelease(event.pressDurationMs, event.wasAlreadyRecordingOnPress);
+        const pressDurationMs = pick(rng, [-1, 0, 250, 499, 500, 900]);
+        const wasAlreadyRecordingOnPress = chance(rng, 0.3);
+        event.pressDurationMs = pressDurationMs;
+        event.wasAlreadyRecordingOnPress = wasAlreadyRecordingOnPress;
+        result = shouldSendWalkieOnRelease(pressDurationMs, wasAlreadyRecordingOnPress);
       } else if (op === 'partnerOnline') {
-        event.lastSeenMs = pick(rng, [null, 0, 100_000, 200_000]);
-        event.nowMs = 200_000;
-        event.thresholdMs = pick(rng, [100_000, 150_000]);
-        result = isPartnerOnlineRecently(event.lastSeenMs, event.nowMs, event.thresholdMs);
+        const lastSeenMs = pick(rng, [null, 0, 100_000, 200_000]);
+        const nowMs = 200_000;
+        const thresholdMs = pick(rng, [100_000, 150_000]);
+        event.lastSeenMs = lastSeenMs;
+        event.nowMs = nowMs;
+        event.thresholdMs = thresholdMs;
+        result = isPartnerOnlineRecently(lastSeenMs, nowMs, thresholdMs);
       } else if (op === 'deviceIdValid') {
-        event.id = pick(rng, ['dev_abcdefghij', 'dev_ABCdefghij', 'dev_short', 'xxx_abcdefghij']);
-        result = isValidDeviceId(event.id);
+        const deviceId = pick(rng, [
+          'dev_abcdefghij',
+          'dev_ABCdefghij',
+          'dev_short',
+          'xxx_abcdefghij',
+        ]);
+        event.id = deviceId;
+        result = isValidDeviceId(deviceId);
       } else if (op === 'allowedUids') {
-        event.creatorUid = pick(rng, ['', 'u1', ' u1 ']);
-        event.partnerUid = pick(rng, ['', 'u1', 'u2', ' u2 ']);
-        result = buildRoomAllowedUids(event.creatorUid, event.partnerUid);
+        const creatorUid = pick(rng, ['', 'u1', ' u1 ']);
+        const partnerUid = pick(rng, ['', 'u1', 'u2', ' u2 ']);
+        event.creatorUid = creatorUid;
+        event.partnerUid = partnerUid;
+        result = buildRoomAllowedUids(creatorUid, partnerUid);
       } else if (op === 'slots') {
-        event.slotParams = {
+        const slotParams: WalkieSlotParams = {
           myUid: pick(rng, ['', 'u1', 'u2', 'u3']),
           myDeviceId: pick(rng, ['', 'dev_aaaaaaaaaa', 'dev_bbbbbbbbbb', 'dev_cccccccccc']),
           creatorUid: pick(rng, ['', 'u1', 'u2']),
           partnerUid: pick(rng, ['', 'u1', 'u2']),
           creatorDeviceId: pick(rng, [undefined, '', 'dev_aaaaaaaaaa']),
           partnerDeviceId: pick(rng, [undefined, '', 'dev_bbbbbbbbbb']),
-          savedSlotHint: pick(rng, [undefined, null, 'creator', 'partner']),
+          savedSlotHint: pick(rng, [undefined, null, 'creator', 'partner'] as const),
         };
-        result = resolveMyWalkieSlot(event.slotParams);
+        event.slotParams = slotParams;
+        result = resolveMyWalkieSlot(slotParams);
       } else if (op === 'mergeMessages') {
         const remote = Array.from({ length: randInt(rng, 0, 3) }, () => randRecord(rng));
         const optimistic = Array.from({ length: randInt(rng, 0, 3) }, () => randRecord(rng));
@@ -1498,7 +2938,7 @@ function generateWalkieTraces(): TraceLine[] {
         event.optimistic = optimistic;
         result = projectRecords(mergeWalkieMessages(remote, optimistic));
       } else if (op === 'actionError') {
-        event.message = pick(rng, [
+        const message = pick(rng, [
           '',
           'plain failure',
           '{"error":"permission denied"}',
@@ -1506,8 +2946,10 @@ function generateWalkieTraces(): TraceLine[] {
           'missing or insufficient permissions',
           'permission-denied',
         ]);
-        event.fallback = 'Could not send';
-        result = formatWalkieActionError(event.message ? new Error(event.message) : null, event.fallback);
+        const fallback = 'Could not send';
+        event.message = message;
+        event.fallback = fallback;
+        result = formatWalkieActionError(message ? new Error(message) : null, fallback);
       }
 
       const snap = reconciler.snapshot();
@@ -1547,42 +2989,39 @@ function generateSpeechGateTraces(): TraceLine[] {
     const seed = 8000 + i * 47;
     const rng = makeRng(seed);
     const id = scenarioId(category, i);
-    const gate = new LiveSpeechGate();
+    const gate = new CanonicalLiveSpeechGate();
     let clock = 100_000;
 
     const steps = randInt(rng, 5, 9);
-    let forcePreRollClear = false;
     for (let step = 0; step < steps; step++) {
-      const op = forcePreRollClear
-        ? pick(rng, ['reset', 'shielded'] as const)
-        : pick(rng, [
-            'frame',
-            'frame',
-            'frame',
-            'frame',
-            'frame',
-            'config',
-            'reset',
-            'shielded',
-            'turnCompleted',
-            'coalesce',
-            'fade',
-          ] as const);
-      forcePreRollClear = false;
-      const event: any = { type: op, initialClock: 100_000 };
+      const op = pick(rng, [
+        'frame',
+        'frame',
+        'frame',
+        'frame',
+        'frame',
+        'config',
+        'reset',
+        'shielded',
+        'turnCompleted',
+        'coalesce',
+        'fade',
+      ] as const);
+      const event: Record<string, unknown> = { type: op, initialClock: 100_000 };
       let result: unknown = null;
       const effects: string[] = [];
 
       if (op === 'config') {
-        const cfg: any = {};
+        const cfg: CanonicalGateConfig = {};
         if (chance(rng, 0.7)) cfg.idleRmsMin = round1(rng() * 0.02);
         if (chance(rng, 0.7)) cfg.idleFloorMult = round1(rng() * 2.5 + 0.5);
         if (chance(rng, 0.7)) cfg.playbackRmsMin = round1(rng() * 0.05);
         if (chance(rng, 0.7)) cfg.hangoverMs = randInt(rng, 0, 2500);
         if (chance(rng, 0.7)) cfg.playbackHangoverMs = randInt(rng, 0, 1500);
         if (chance(rng, 0.7)) cfg.preRollMs = pick(rng, [0, 100, 250, 400, 600]);
+        if (chance(rng, 0.4)) cfg.minOnsetMs = pick(rng, [0, 20, 40, 80, 120]);
         event.config = chance(rng, 0.15) ? null : cfg;
-        gate.updateConfig(event.config ?? undefined);
+        gate.updateConfig(event.config === null ? undefined : cfg);
       } else if (op === 'reset') {
         gate.reset();
       } else if (op === 'shielded') {
@@ -1591,20 +3030,24 @@ function generateSpeechGateTraces(): TraceLine[] {
         gate.onTurnCompleted();
       } else if (op === 'coalesce') {
         const count = randInt(rng, 1, 4);
-        event.chunks = Array.from({ length: count }, () => pick(rng, pcmPool));
+        const chunks = Array.from({ length: count }, () => pick(rng, pcmPool));
+        event.chunks = chunks;
         event.maxBytes = pick(rng, [2, 40, 6400]);
-        result = coalescePcm16Base64Chunks(event.chunks, event.maxBytes);
+        result = coalescePcm16Base64Chunks(chunks, Number(event.maxBytes));
         effects.push(`coalesced:${(result as string[]).length}`);
       } else if (op === 'fade') {
-        event.base64 = pick(rng, pcmPool);
-        event.fadeMs = pick(rng, [0, 5, 15, 30]);
-        event.sampleRate = pick(rng, [8000, 16000, 24000]);
-        result = applyPcm16FadeOutBase64(event.base64, event.fadeMs, event.sampleRate);
+        const base64 = pick(rng, pcmPool);
+        const fadeMs = pick(rng, [0, 5, 15, 30]);
+        const sampleRate = pick(rng, [8000, 16000, 24000]);
+        event.base64 = base64;
+        event.fadeMs = fadeMs;
+        event.sampleRate = sampleRate;
+        result = applyPcm16FadeOutBase64(base64, fadeMs, sampleRate);
         effects.push('faded');
       } else {
         clock += randInt(rng, 15, 600);
         const rejectedNoise = chance(rng, 0.15);
-        const frameInput: any = {
+        const frameInput: CanonicalGateFrameInput = {
           pcmBase64: pick(rng, pcmPool),
           silenceBase64: pick(rng, silencePool),
           samplesLength: pick(rng, [160, 320, 480, 640]),
@@ -1614,54 +3057,30 @@ function generateSpeechGateTraces(): TraceLine[] {
           isRejectedNoise: rejectedNoise,
           playbackActive: chance(rng, 0.35),
           nowMs: clock,
-          frameDurationMs: pick(rng, [undefined, 10, 20, 40]),
           sampleRate: pick(rng, [8000, 16000, 24000]),
           whisperSafe: chance(rng, 0.4),
           aecConfirmedOn: chance(rng, 0.5),
           coalescePreRoll: chance(rng, 0.5),
           applyBoundaryFade: chance(rng, 0.5),
         };
+        const duration = pick(rng, [undefined, 10, 20, 40]);
+        if (duration !== undefined) frameInput.frameDurationMs = duration;
         if (chance(rng, 0.4)) {
-          const cfg: any = {};
+          const cfg: CanonicalGateConfig = {};
           if (chance(rng, 0.5)) cfg.idleRmsMin = round1(rng() * 0.01);
           if (chance(rng, 0.5)) cfg.hangoverMs = randInt(rng, 0, 1000);
           if (chance(rng, 0.5)) cfg.preRollMs = pick(rng, [0, 100, 400]);
+          if (chance(rng, 0.4)) cfg.minOnsetMs = pick(rng, [0, 20, 40, 80]);
           frameInput.config = cfg;
         }
         event.input = frameInput;
-        const res = gate.evaluateFrame({
-          pcmBase64: frameInput.pcmBase64,
-          silenceBase64: frameInput.silenceBase64,
-          samples16kLength: frameInput.samplesLength,
-          frameRms: frameInput.frameRms,
-          noiseFloor: frameInput.noiseFloor,
-          isProcessorSpeech: frameInput.isProcessorSpeech,
-          isRejectedNoise: frameInput.isRejectedNoise,
-          playbackActive: frameInput.playbackActive,
-          now: frameInput.nowMs,
-          frameDurationMs: frameInput.frameDurationMs,
-          sampleRate: frameInput.sampleRate,
-          whisperSafe: frameInput.whisperSafe,
-          aecConfirmedOn: frameInput.aecConfirmedOn,
-          coalescePreRoll: frameInput.coalescePreRoll,
-          applyBoundaryFade: frameInput.applyBoundaryFade,
-          config: frameInput.config,
-        });
+        const res = gate.evaluateFrame(frameInput);
         result = {
           framesToSend: res.framesToSend,
           gateOpen: res.gateOpen,
           hasSpeechInTurn: res.hasSpeechInTurn,
         };
         effects.push(`emit_frames:${res.framesToSend.length}`, res.gateOpen ? 'gate_open' : 'gate_closed');
-        if (
-          !res.gateOpen &&
-          res.framesToSend[0] !== frameInput.silenceBase64 &&
-          res.framesToSend[0] !== frameInput.pcmBase64
-        ) {
-          // Boundary fade emitted: clear pre-roll on the next step so the TS pre-roll
-          // append quirk can never re-flush an already-sent closing frame.
-          forcePreRollClear = true;
-        }
       }
 
       const snapshot = {
@@ -1691,58 +3110,113 @@ function generateEchoShieldTraces(): TraceLine[] {
     let clock = 10_000;
     let playbackEndedAt = 0;
     let externalEndedAt = 0;
+    let lastObservedPlaybackEndedAt = 0;
 
     const steps = randInt(rng, 5, 9);
     for (let step = 0; step < steps; step++) {
-      const op = pick(rng, ['evaluate', 'evaluate', 'evaluate', 'evaluate', 'config', 'reset', 'fullDuplex']);
-      const event: any = { type: op, initialClock: 10_000 };
+      const op = pick(rng, [
+        'evaluate',
+        'evaluate',
+        'evaluate',
+        'evaluate',
+        'config',
+        'reset',
+        'fullDuplex',
+        'disarm',
+      ]);
+      const event: Record<string, unknown> = { type: op, initialClock: 10_000 };
       let result: unknown = null;
       const effects: string[] = [];
 
       if (op === 'config') {
-        const cfg: any = {};
+        const cfg: { decayMinMs?: number; decayMaxMs?: number } = {};
         if (chance(rng, 0.8)) cfg.decayMinMs = randInt(rng, 0, 1200);
         if (chance(rng, 0.8)) cfg.decayMaxMs = randInt(rng, 0, 1600);
         event.config = chance(rng, 0.15) ? null : cfg;
-        shield.updateConfig(event.config ?? undefined);
+        shield.updateConfig(event.config === null ? undefined : cfg);
       } else if (op === 'reset') {
         shield.reset();
+        lastObservedPlaybackEndedAt = 0;
       } else if (op === 'fullDuplex') {
-        event.turnMode = pick(rng, ['auto', 'manual']);
-        event.sessionModel = pick(rng, ['soniox-gemini-polish', 'soniox-sts-v6', 'gemini-live', 'apple-offline']);
-        event.aecStatus = pick(rng, ['on', 'off', 'unknown']);
-        event.runtimeEchoLeak = chance(rng, 0.25);
-        event.duplexMode = pick(rng, ['auto', 'full-duplex', 'half-duplex']);
-        result = isFullDuplexLiveSession(event.turnMode, event.sessionModel, {
-          aecStatus: event.aecStatus,
-          runtimeEchoLeak: event.runtimeEchoLeak,
-          duplexMode: event.duplexMode,
+        const turnMode = pick(rng, ['auto', 'manual'] as const);
+        const sessionModel = pick(rng, [
+          'soniox-gemini-polish',
+          'soniox-sts-v6',
+          'gemini-live',
+          'apple-offline',
+        ]);
+        const aecStatus = pick(rng, ['on', 'off', 'unknown'] as const);
+        const runtimeEchoLeak = chance(rng, 0.25);
+        const duplexMode = pick(rng, ['auto', 'full-duplex', 'half-duplex'] as const);
+        event.turnMode = turnMode;
+        event.sessionModel = sessionModel;
+        event.aecStatus = aecStatus;
+        event.runtimeEchoLeak = runtimeEchoLeak;
+        event.duplexMode = duplexMode;
+        result = isFullDuplexLiveSession(turnMode, sessionModel, {
+          aecStatus,
+          runtimeEchoLeak,
+          duplexMode,
         });
-      } else {
+      } else if (op === 'disarm') {
+        const rawObserved = chance(rng, 0.5)
+          ? pick(rng, [0, clock - randInt(rng, 0, 2000), clock + randInt(rng, 0, 500)])
+          : null;
+        event.playbackEndedAtMs = rawObserved;
+        const internals = shield as unknown as {
+          quietMsAfterPlayback: number;
+          wasShielded: boolean;
+          clearedPlaybackEndedAt: number;
+        };
+        const observed = rawObserved ?? lastObservedPlaybackEndedAt;
+        internals.quietMsAfterPlayback = 0;
+        internals.wasShielded = false;
+        internals.clearedPlaybackEndedAt = Math.max(
+          internals.clearedPlaybackEndedAt,
+          Number.isFinite(observed) ? observed : 0
+        );
+      } else if (op === 'evaluate') {
         clock += randInt(rng, 20, 120);
         if (chance(rng, 0.15)) playbackEndedAt = clock - randInt(rng, 0, 1500);
         if (chance(rng, 0.12)) externalEndedAt = clock - randInt(rng, 0, 1500);
         const fullDuplex = chance(rng, 0.3);
-        const input: any = {
+        const turnMode = pick(rng, ['auto', 'auto', 'auto', 'manual'] as const);
+        const voiceOutputMuted = chance(rng, 0.3);
+        const modelResponding = chance(rng, 0.3);
+        const modelRespondingAtMs = clock - randInt(rng, 0, 5000);
+        const activeLiveSourcesCount = pick(rng, [0, 0, 0, 1, 2]);
+        const isExternalPlaybackActive = chance(rng, 0.25);
+        const forcedHoldUntilMs = chance(rng, 0.25) ? clock + randInt(rng, 0, 400) : 0;
+        const frameRms = round1(rng() * 0.08 * 1000) / 1000;
+        const noiseFloor = round1(rng() * 0.03 * 1000) / 1000;
+        const frameDurationMs = pick(rng, [10, 20, 20, 40]);
+        const externalPlaybackEndedAtMs = fullDuplex ? externalEndedAt : 0;
+        const input = {
           nowMs: clock,
-          turnMode: pick(rng, ['auto', 'auto', 'auto', 'manual']),
-          voiceOutputMuted: chance(rng, 0.3),
-          modelResponding: chance(rng, 0.3),
-          modelRespondingAtMs: clock - randInt(rng, 0, 5000),
-          activeLiveSourcesCount: pick(rng, [0, 0, 0, 1, 2]),
-          isExternalPlaybackActive: chance(rng, 0.25),
+          turnMode,
+          voiceOutputMuted,
+          modelResponding,
+          modelRespondingAtMs,
+          activeLiveSourcesCount,
+          isExternalPlaybackActive,
           playbackEndedAtMs: playbackEndedAt,
-          forcedHoldUntilMs: chance(rng, 0.25) ? clock + randInt(rng, 0, 400) : 0,
-          frameRms: round1(rng() * 0.08 * 1000) / 1000,
-          noiseFloor: round1(rng() * 0.03 * 1000) / 1000,
-          frameDurationMs: pick(rng, [10, 20, 20, 40]),
+          forcedHoldUntilMs,
+          frameRms,
+          noiseFloor,
+          frameDurationMs,
           fullDuplex,
           // Non-full-duplex uses playbackEndedAtMs only in TS; the iOS shell also honors
           // externalPlaybackEndedAtMs there, so keep the unused field neutral to avoid
           // intentionally diverging stale timestamps.
-          externalPlaybackEndedAtMs: fullDuplex ? externalEndedAt : 0,
+          externalPlaybackEndedAtMs,
         };
         event.input = input;
+        const observedPlaybackEndedAt = fullDuplex
+          ? externalPlaybackEndedAtMs
+          : Math.max(playbackEndedAt, externalPlaybackEndedAtMs);
+        if (Number.isFinite(observedPlaybackEndedAt) && observedPlaybackEndedAt > 0) {
+          lastObservedPlaybackEndedAt = observedPlaybackEndedAt;
+        }
         const decision = shield.evaluate({
           now: input.nowMs,
           turnMode: input.turnMode,
@@ -1856,22 +3330,33 @@ function generateGuardrailTraces(): TraceLine[] {
         sourceText = pick(rng, GUARD_TH);
         outputText = pick(rng, GUARD_EN);
       }
-      const event: any = { type: 'evaluate', sourceText, outputText, targetLang };
-      if (mode === 'empty') event.outputText = pick(rng, ['', '   ']);
-      else if (mode === 'long') event.outputText = `${outputText} ${pick(rng, GUARD_TH)} ${pick(rng, GUARD_EN)} ${pick(rng, GUARD_EN)}`;
-      else if (mode === 'meta') event.outputText = pick(rng, GUARD_META_SAMPLES);
-      else if (mode === 'thai-in-latin') event.outputText = `${pick(rng, GUARD_EN)} ${pick(rng, GUARD_TH)}`;
-      else if (mode === 'latin-in-thai') event.outputText = `${pick(rng, GUARD_TH)} Starbucks 2026`;
-      else if (mode === 'loop') event.outputText = pick(rng, ['hello hello hello', 'สวัสดีสวัสดีสวัสดี', 'ขอบคุณ ขอบคุณ ขอบคุณ']);
+      let finalSource = sourceText;
+      let finalOutput = outputText;
+      if (mode === 'empty') finalOutput = pick(rng, ['', '   ']);
+      else if (mode === 'long') finalOutput = `${outputText} ${pick(rng, GUARD_TH)} ${pick(rng, GUARD_EN)} ${pick(rng, GUARD_EN)}`;
+      else if (mode === 'meta') finalOutput = pick(rng, GUARD_META_SAMPLES);
+      else if (mode === 'thai-in-latin') finalOutput = `${pick(rng, GUARD_EN)} ${pick(rng, GUARD_TH)}`;
+      else if (mode === 'latin-in-thai') finalOutput = `${pick(rng, GUARD_TH)} Starbucks 2026`;
+      else if (mode === 'loop') finalOutput = pick(rng, ['hello hello hello', 'สวัสดีสวัสดีสวัสดี', 'ขอบคุณ ขอบคุณ ขอบคุณ']);
       else if (mode === 'random') {
         const a = pick(rng, [...GUARD_EN, ...GUARD_TH, ...GUARD_ET]);
         const b = pick(rng, [...GUARD_EN, ...GUARD_TH, ...GUARD_ET]);
-        event.sourceText = a;
-        event.outputText = chance(rng, 0.2) ? '' : `${b} ${chance(rng, 0.4) ? pick(rng, GUARD_META_SAMPLES) : ''}`.trim();
+        finalSource = a;
+        finalOutput = chance(rng, 0.2) ? '' : `${b} ${chance(rng, 0.4) ? pick(rng, GUARD_META_SAMPLES) : ''}`.trim();
       } else if (mode === 'paren') {
-        event.outputText = `${pick(rng, GUARD_TH)} (${pick(rng, GUARD_EN)})`;
+        finalOutput = `${pick(rng, GUARD_TH)} (${pick(rng, GUARD_EN)})`;
       }
-      const res = evaluateTranslationGuardrail(event);
+      const event: Record<string, unknown> = {
+        type: 'evaluate',
+        sourceText: finalSource,
+        outputText: finalOutput,
+        targetLang,
+      };
+      const res = evaluateTranslationGuardrail({
+        sourceText: finalSource,
+        outputText: finalOutput,
+        targetLang,
+      });
       const snapshot = { ok: res.ok, reason: res.reason ?? null };
       pushStep(
         lines,
@@ -1905,34 +3390,69 @@ const UNCERTAIN_TEXTS = [
   'no spaces here',
 ];
 
-function makeSpansForText(rng: Rng, text: string): any[] {
+interface GeneratedUncertainSpan {
+  start: number;
+  end: number;
+  text: string;
+  confidence: number;
+  isEntityOrNumber?: boolean;
+}
+
+function makeSpansForText(rng: Rng, text: string): GeneratedUncertainSpan[] {
   const spanCount = randInt(rng, 0, 3);
-  const spans: any[] = [];
+  const spans: GeneratedUncertainSpan[] = [];
   const candidates = text.match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
   for (let i = 0; i < spanCount; i++) {
     let start: number;
     let end: number;
     let exact: string;
-    if (candidates.length > 0 && chance(rng, 0.8)) {
+    if (candidates.length > 0 && chance(rng, 0.85)) {
       const word = pick(rng, candidates);
       const idx = text.indexOf(word);
       start = idx >= 0 ? idx : 0;
       end = Math.min(text.length, start + word.length);
-      exact = text.slice(start, end);
-      if (chance(rng, 0.15)) {
+      if (chance(rng, 0.2)) {
         start = Math.max(0, start - 1);
       }
+      // Exercise clamped exact-match spans: negative raw start at text start and
+      // raw end past text length at the end.
+      if (start === 0 && chance(rng, 0.35)) {
+        start = -randInt(rng, 1, 3);
+      }
+      if (end === text.length && chance(rng, 0.35)) {
+        end = text.length + randInt(rng, 1, 4);
+      }
+      const clampedStart = Math.max(0, Math.min(text.length, start));
+      const clampedEnd = Math.max(clampedStart, Math.min(text.length, end));
+      exact = text.slice(clampedStart, clampedEnd) || word;
     } else {
-      start = randInt(rng, 0, Math.max(0, text.length - 1));
-      end = Math.min(text.length, start + randInt(rng, 1, Math.min(5, Math.max(1, text.length - start))));
-      exact = text.slice(start, end);
+      start = randInt(rng, -3, Math.max(0, text.length - 1));
+      end = start + randInt(rng, 1, 6);
+      if (chance(rng, 0.2)) end = text.length + randInt(rng, 1, 4);
+      const clampedStart = Math.max(0, Math.min(text.length, start));
+      const clampedEnd = Math.max(clampedStart, Math.min(text.length, Math.max(end, start + 1)));
+      exact = text.slice(clampedStart, clampedEnd);
+      if (!exact) exact = text.slice(0, Math.min(text.length, 1));
     }
-    spans.push({
+    // Occasionally create an overlapping span targeting the previous span's tail.
+    if (spans.length > 0 && chance(rng, 0.3)) {
+      const prev = spans[spans.length - 1];
+      if (prev) {
+        start = Math.max(-2, prev.start + randInt(rng, 0, 2));
+        end = Math.max(start + 1, prev.end + randInt(rng, 1, 3));
+        const clampedStart = Math.max(0, Math.min(text.length, start));
+        const clampedEnd = Math.max(clampedStart, Math.min(text.length, end));
+        exact = text.slice(clampedStart, clampedEnd) || prev.text;
+      }
+    }
+    const span: GeneratedUncertainSpan = {
       start,
       end,
       text: exact,
       confidence: pick(rng, [0.3, 0.5, 0.6, 0.7, 0.9]),
-    });
+    };
+    if (chance(rng, 0.3)) span.isEntityOrNumber = chance(rng, 0.5);
+    spans.push(span);
   }
   return spans;
 }
@@ -1948,24 +3468,28 @@ function generateUncertainTextTraces(): TraceLine[] {
     const id = scenarioId(category, i);
     const steps = randInt(rng, 3, 5);
     for (let step = 0; step < steps; step++) {
-      const op = pick(rng, ['segment', 'segment', 'segment', 'join']);
+      const op = pick(rng, ['segment', 'segment', 'segment', 'join'] as const);
       if (op === 'segment') {
         const text = pick(rng, UNCERTAIN_TEXTS);
         const spans = makeSpansForText(rng, text);
-        const event: any = { type: 'segment', text, spans };
-        const segs = segmentTextWithUncertainSpans(text, spans).map((seg: any) => ({
-          text: seg.text,
-          uncertain: seg.uncertain
-            ? { text: seg.uncertain.text, confidence: seg.uncertain.confidence }
-            : null,
-        }));
+        const event: Record<string, unknown> = { type: 'segment', text, spans };
+        const segs = canonicalSegmentText(text, spans, 1.01).map(projectCanonicalSegment);
         pushStep(lines, category, id, seed, step, event, { result: segs }, []);
       } else {
         const committed = pick(rng, committedPool);
         const provisional = pick(rng, provisionalPool);
-        const event: any = { type: 'join', committed, provisional };
-        const needsSpace = needsSpaceBetweenCommittedAndProvisional(committed, provisional);
-        pushStep(lines, category, id, seed, step, event, { result: needsSpace }, []);
+        const event: Record<string, unknown> = { type: 'join', committed, provisional };
+        const joined = joinCanonicalCommittedProvisional(committed, provisional);
+        pushStep(
+          lines,
+          category,
+          id,
+          seed,
+          step,
+          event,
+          { result: { separator: joined.separator, joined: joined.joined } },
+          []
+        );
       }
     }
   }
@@ -1976,25 +3500,26 @@ function generateUncertainTextTraces(): TraceLine[] {
 // 12. live_turn_buffer
 // ---------------------------------------------------------------------------
 
-function projectBufferSnapshot(t: any): unknown {
-  if (!t) return null;
-  return {
-    turnId: t.turnId,
-    input: t.input,
-    provisionalInput: t.provisionalInput ?? null,
-    output: t.output,
-    sourceLang: t.sourceLang ?? null,
-    targetLang: t.targetLang ?? null,
-  };
+function projectBufferSnapshot(t: CanonicalTurnRecord | null | undefined): unknown {
+  return projectCanonicalTurn(t);
 }
 
-function projectCompleted(r: any): unknown {
-  if (!r) return null;
+function projectCompleted(t: CanonicalTurnRecord | null | undefined): unknown {
+  return projectCanonicalTurn(t);
+}
+
+function projectPreRoll(
+  sampleRate: number,
+  maxDurationMs: number,
+  capacitySamples: number,
+  samples: number[]
+): unknown {
   return {
-    input: r.input ?? '',
-    output: r.output ?? '',
-    sourceLang: r.sourceLang ?? null,
-    targetLang: r.targetLang ?? null,
+    sampleRate,
+    maxDurationMs,
+    capacitySamples,
+    count: samples.length,
+    samples: [...samples],
   };
 }
 
@@ -2003,19 +3528,37 @@ function generateTurnBufferTraces(): TraceLine[] {
   const category = 'live_turn_buffer';
   const texts = ['', 'Hello', ' there', 'สวัสดี', 'ครับ', 'Tere', '  ', 'abc'];
   const outputs = ['', 'Hi', 'สวัสดีครับ', 'Tere!', 'ok', '  '];
-  const langPool = [undefined, 'en', 'th', 'et'];
+  const langPool = [undefined, 'en', 'th', 'et'] as const;
+  const samplePool = [-2, -1, -0.5, 0, 0.25, 0.5, 1, 1.5, 2.25];
+  const voiceStatuses = ['preset', 'cloning', 'cloned', 'failed', 'future_status'];
+  const spanTexts = ['Hel', 'Hello', ' world', 'สวัสดี', 'Tere'];
   for (let i = 0; i < SCENARIO_COUNT; i++) {
     const seed = 12_000 + i * 67;
     const rng = makeRng(seed);
     const id = scenarioId(category, i);
-    const buf = new LiveTurnBuffer();
+    const buf = new CanonicalLiveTurnBuffer();
     let clock = 1000;
+    const preRollSampleRate = pick(rng, [8000, 16000, 24000]);
+    const preRollMaxDurationMs = pick(rng, [100, 125, 250]);
+    const preRollCapacity = Math.round((preRollSampleRate * preRollMaxDurationMs) / 1000);
+    let preRollSamples: number[] = [];
+    const preRollSnapshot = (): unknown =>
+      projectPreRoll(preRollSampleRate, preRollMaxDurationMs, preRollCapacity, preRollSamples);
+    const preRollAppend = (values: number[]): void => {
+      if (values.length === 0 || preRollCapacity <= 0) return;
+      preRollSamples.push(...values);
+      const overflow = preRollSamples.length - preRollCapacity;
+      if (overflow > 0) preRollSamples.splice(0, overflow);
+    };
     const ops = [
       'appendInput',
       'appendInput',
       'setProvisional',
+      'setInputMetadata',
+      'setInputMetadata',
       'appendOutput',
       'appendOutput',
+      'commitVolatile',
       'touch',
       'complete',
       'completeOrDrain',
@@ -2029,107 +3572,210 @@ function generateTurnBufferTraces(): TraceLine[] {
       'hasPendingInputOnly',
       'state',
       'clear',
+      'preRollAppend',
+      'preRollAppend',
+      'preRollSnapshot',
+      'preRollClear',
     ] as const;
-    const steps = randInt(rng, 5, 9);
+    const steps = randInt(rng, 5, 10);
     for (let step = 0; step < steps; step++) {
       const op = pick(rng, ops);
-      const event: any = { type: op };
+      const event: Record<string, unknown> = {
+        type: op,
+        preRollSampleRate,
+        preRollMaxDurationMs,
+      };
       const turnId = randInt(rng, 0, 3);
       let result: unknown = null;
       const effects: string[] = [];
       clock += randInt(rng, 0, 5000);
 
       if (op === 'appendInput') {
-        event.text = pick(rng, texts);
+        const text = pick(rng, texts);
+        event.text = text;
         event.turnId = turnId;
         event.nowMs = clock;
         const src = pick(rng, langPool);
         const tgt = pick(rng, langPool);
         if (src !== undefined) event.sourceLang = src;
         if (tgt !== undefined) event.targetLang = tgt;
-        buf.appendInput(event.text, event.turnId, event.nowMs, {
-          sourceLang: event.sourceLang,
-          targetLang: event.targetLang,
+        buf.appendInput(text, turnId, clock, {
+          sourceLang: event.sourceLang as string | undefined,
+          targetLang: event.targetLang as string | undefined,
         });
       } else if (op === 'setProvisional') {
-        event.text = pick(rng, texts);
+        const text = pick(rng, texts);
+        event.text = text;
         event.turnId = turnId;
         event.nowMs = clock;
         const src = pick(rng, langPool);
         const tgt = pick(rng, langPool);
         if (src !== undefined) event.sourceLang = src;
         if (tgt !== undefined) event.targetLang = tgt;
-        buf.setProvisionalInput(event.turnId, event.text, {
-          sourceLang: event.sourceLang,
-          targetLang: event.targetLang,
-        }, event.nowMs);
+        buf.setProvisionalInput(
+          turnId,
+          text,
+          {
+            sourceLang: event.sourceLang as string | undefined,
+            targetLang: event.targetLang as string | undefined,
+          },
+          clock
+        );
+      } else if (op === 'setInputMetadata') {
+        event.turnId = turnId;
+        event.nowMs = clock;
+        const meta: {
+          avgConfidence?: number;
+          uncertainSpans?: CanonicalSegmentSpan[];
+          speakingRateWpm?: number;
+          speakerId?: string;
+          speakerLabel?: string;
+          speakerColorIndex?: number;
+          speakerVoiceStatus?: string;
+        } = {};
+        if (chance(rng, 0.7)) {
+          const avg = round1(rng() * 100) / 100;
+          event.avgConfidence = avg;
+          meta.avgConfidence = avg;
+        }
+        if (chance(rng, 0.7)) {
+          const spanCount = randInt(rng, 0, 2);
+          const spans: CanonicalSegmentSpan[] = Array.from({ length: spanCount }, () => {
+            const start = randInt(rng, -2, 5);
+            const end = start + randInt(rng, 1, 4);
+            const span: CanonicalSegmentSpan = {
+              start,
+              end,
+              text: pick(rng, spanTexts),
+              confidence: round1(rng() * 100) / 100,
+            };
+            if (chance(rng, 0.5)) span.isEntityOrNumber = chance(rng, 0.5);
+            return span;
+          });
+          event.uncertainSpans = spans;
+          meta.uncertainSpans = spans;
+        }
+        if (chance(rng, 0.6)) {
+          const wpm = randInt(rng, 60, 220);
+          event.speakingRateWpm = wpm;
+          meta.speakingRateWpm = wpm;
+        }
+        if (chance(rng, 0.7)) {
+          const speakerId = pick(rng, ['', '  ', 'spk_1', 'spk_2']);
+          event.speakerId = speakerId;
+          meta.speakerId = speakerId;
+        }
+        if (chance(rng, 0.7)) {
+          const speakerLabel = pick(rng, ['', '  ', 'May', 'Guest 1']);
+          event.speakerLabel = speakerLabel;
+          meta.speakerLabel = speakerLabel;
+        }
+        if (chance(rng, 0.7)) {
+          const color = pick(rng, [-1, 0, 1, 3]);
+          event.speakerColorIndex = color;
+          meta.speakerColorIndex = color;
+        }
+        if (chance(rng, 0.7)) {
+          const status = pick(rng, voiceStatuses);
+          event.speakerVoiceStatus = status;
+          meta.speakerVoiceStatus = status;
+        }
+        buf.setInputMetadata(turnId, meta, clock);
       } else if (op === 'appendOutput') {
-        event.text = pick(rng, outputs);
+        const text = pick(rng, outputs);
+        const isFinal = chance(rng, 0.6);
+        event.text = text;
         event.turnId = turnId;
         event.nowMs = clock;
+        event.isFinal = isFinal;
         const src = pick(rng, langPool);
         const tgt = pick(rng, langPool);
         if (src !== undefined) event.sourceLang = src;
         if (tgt !== undefined) event.targetLang = tgt;
-        buf.appendOutput(event.text, event.turnId, event.nowMs, {
-          sourceLang: event.sourceLang,
-          targetLang: event.targetLang,
-        });
+        buf.appendOutput(
+          text,
+          turnId,
+          clock,
+          {
+            sourceLang: event.sourceLang as string | undefined,
+            targetLang: event.targetLang as string | undefined,
+          },
+          isFinal
+        );
+      } else if (op === 'commitVolatile') {
+        event.turnId = turnId;
+        event.nowMs = clock;
+        result = projectCanonicalTurn(buf.commitVolatileOutput(turnId, clock));
       } else if (op === 'touch') {
         event.turnId = turnId;
         event.nowMs = clock;
-        buf.touchTurn(event.turnId, event.nowMs);
+        buf.touchTurn(turnId, clock);
       } else if (op === 'complete') {
         event.turnId = turnId;
-        const r = buf.completeTurn(event.turnId);
+        const r = buf.completeTurn(turnId);
         result = projectCompleted(r);
-        if (r.input || r.output) effects.push('completed');
+        if (r.input || canonicalTurnOutput(r)) effects.push('completed');
       } else if (op === 'completeOrDrain') {
-        const idArg = chance(rng, 0.75) ? turnId : null;
+        const idArg = chance(rng, 0.75) ? turnId : undefined;
         const drainWhenMissing = chance(rng, 0.5);
-        event.turnId = idArg;
+        event.turnId = idArg ?? null;
         event.drainWhenMissing = drainWhenMissing;
-        const r = buf.completeTurnOrDrain(idArg ?? undefined, drainWhenMissing);
+        const r = buf.completeTurnOrDrain(idArg, drainWhenMissing);
         result = projectCompleted(r);
-        if (r.input || r.output) effects.push('completed');
+        if (r.input || canonicalTurnOutput(r)) effects.push('completed');
       } else if (op === 'getPreview') {
         result = projectBufferSnapshot(buf.getPreview());
       } else if (op === 'getActiveTurns') {
-        result = buf.getActiveTurns().map(projectBufferSnapshot);
+        result = buf.getActiveTurns().map((turn) => projectBufferSnapshot(turn));
       } else if (op === 'drainAll') {
-        result = buf.drainAll().map(projectBufferSnapshot);
+        result = buf.drainAll().map((turn) => projectBufferSnapshot(turn));
       } else if (op === 'prune') {
         event.nowMs = clock + randInt(rng, 0, 40_000);
         event.maxAgeMs = pick(rng, [5000, 25_000, 100_000]);
-        const ids = buf.pruneStaleTurnIds(event.nowMs, event.maxAgeMs);
+        const nowMs = Number(event.nowMs);
+        const maxAgeMs = Number(event.maxAgeMs);
+        const ids = buf.pruneStaleTurnIds(nowMs, maxAgeMs);
         result = ids;
         if (ids.length > 0) effects.push(`pruned:${ids.length}`);
       } else if (op === 'interrupt') {
-        event.turnId = chance(rng, 0.5) ? turnId : null;
-        event.clearInput = chance(rng, 0.5);
-        buf.interruptTurn(event.turnId ?? undefined, event.clearInput);
+        const idArg = chance(rng, 0.5) ? turnId : undefined;
+        const clearInput = chance(rng, 0.5);
+        event.turnId = idArg ?? null;
+        event.clearInput = clearInput;
+        buf.interruptTurn(idArg, clearInput);
       } else if (op === 'discard') {
         event.turnId = turnId;
-        buf.discardTurn(event.turnId);
+        buf.discardTurn(turnId);
       } else if (op === 'expireStaleInputOnly') {
         event.turnId = turnId;
-        result = buf.expireStaleInputOnly(event.turnId);
+        result = buf.expireStaleInputOnly(turnId);
         if (result === true) effects.push('expired');
       } else if (op === 'hasPendingInputOnly') {
-        const arg = chance(rng, 0.6) ? turnId : null;
-        event.turnId = arg;
-        result = buf.hasPendingInputOnly(arg ?? undefined);
+        const arg = chance(rng, 0.6) ? turnId : undefined;
+        event.turnId = arg ?? null;
+        result = buf.hasPendingInputOnly(arg);
       } else if (op === 'clear') {
         buf.clear();
+      } else if (op === 'preRollAppend') {
+        const samples = Array.from({ length: randInt(rng, 1, 6) }, () => pick(rng, samplePool));
+        event.samples = samples;
+        preRollAppend(samples);
+        result = preRollSnapshot();
+      } else if (op === 'preRollSnapshot') {
+        result = preRollSnapshot();
+      } else if (op === 'preRollClear') {
+        preRollSamples = [];
+        result = preRollSnapshot();
       }
 
       const snapshot = {
         result,
         preview: projectBufferSnapshot(buf.getPreview()),
-        active: buf.getActiveTurns().map(projectBufferSnapshot),
+        active: buf.getActiveTurns().map((turn) => projectBufferSnapshot(turn)),
         hasAnyContent: buf.hasAnyContent(),
         hasPendingInputOnly: buf.hasPendingInputOnly(),
         hasAnyOutput: buf.hasAnyOutput(),
+        preRoll: preRollSnapshot(),
       };
       pushStep(lines, category, id, seed, step, event, snapshot, effects);
     }
@@ -2170,35 +3816,54 @@ function generateLanguageResolverTraces(): TraceLine[] {
     const id = scenarioId(category, i);
     const steps = randInt(rng, 4, 7);
     for (let step = 0; step < steps; step++) {
-      const op = pick(rng, ['resolve', 'resolve', 'resolve', 'detect']);
+      const op = pick(rng, ['resolve', 'resolve', 'resolve', 'detect'] as const);
       if (op === 'resolve') {
-        const partnerLang = pick(rng, ['en', 'et']);
-        const event: any = {
+        const partnerLang = pick(rng, ['en', 'et'] as const);
+        const speaker = pick(rng, ['auto', 'auto', 'en', 'et', 'th'] as const);
+        const inputText = pick(rng, LANG_TEXTS);
+        const outputText = pick(rng, LANG_TEXTS);
+        const event: Record<string, unknown> = {
           type: 'resolve',
-          speaker: pick(rng, ['auto', 'auto', 'en', 'et', 'th']),
-          inputText: pick(rng, LANG_TEXTS),
-          outputText: pick(rng, LANG_TEXTS),
+          speaker,
+          inputText,
+          outputText,
           partnerLang,
         };
-        if (chance(rng, 0.45)) {
+        let hintSource: string | null = null;
+        let hintTarget: string | null = null;
+        const hintMode = pick(rng, [
+          'none',
+          'both',
+          'both',
+          'sourceOnly',
+          'targetOnly',
+          'nonThaiPair',
+        ] as const);
+        if (hintMode === 'both') {
           if (chance(rng, 0.5)) {
-            event.hintSourceLang = 'th';
-            event.hintTargetLang = partnerLang;
+            hintSource = 'th';
+            hintTarget = partnerLang;
           } else {
-            event.hintSourceLang = partnerLang;
-            event.hintTargetLang = 'th';
+            hintSource = partnerLang;
+            hintTarget = 'th';
           }
+        } else if (hintMode === 'sourceOnly') {
+          hintSource = pick(rng, ['th', partnerLang, 'en', 'et']);
+        } else if (hintMode === 'targetOnly') {
+          hintTarget = pick(rng, ['th', partnerLang, 'en', 'et']);
+        } else if (hintMode === 'nonThaiPair') {
+          hintSource = pick(rng, ['en', 'et']);
+          hintTarget = pick(rng, ['en', 'et']);
         }
-        const hint =
-          event.hintSourceLang || event.hintTargetLang
-            ? { sourceLang: event.hintSourceLang, targetLang: event.hintTargetLang }
-            : undefined;
-        const res = resolveLiveTurnLanguages(
-          event.speaker,
-          event.inputText,
-          event.outputText,
-          event.partnerLang,
-          hint
+        if (hintSource !== null) event.hintSourceLang = hintSource;
+        if (hintTarget !== null) event.hintTargetLang = hintTarget;
+        const res = resolveCanonicalLanguages(
+          inputText,
+          outputText,
+          hintSource,
+          hintTarget,
+          partnerLang,
+          speaker
         );
         pushStep(
           lines,
@@ -2211,12 +3876,14 @@ function generateLanguageResolverTraces(): TraceLine[] {
           []
         );
       } else {
-        const event: any = {
+        const text = pick(rng, LANG_TEXTS);
+        const partnerLang = pick(rng, ['en', 'et'] as const);
+        const event: Record<string, unknown> = {
           type: 'detect',
-          text: pick(rng, LANG_TEXTS),
-          partnerLang: pick(rng, ['en', 'et']),
+          text,
+          partnerLang,
         };
-        const detected = detectPrimaryLanguage(event.text, event.partnerLang);
+        const detected = detectCanonicalLanguage(text, partnerLang);
         pushStep(
           lines,
           category,
@@ -2253,18 +3920,63 @@ const categories: Array<[string, () => TraceLine[]]> = [
   ['live_turn_language', generateLanguageResolverTraces],
 ];
 
+const args = process.argv.slice(2);
+let checkOnly = false;
+let outDir = OUT_DIR;
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index];
+  if (arg === '--check') {
+    checkOnly = true;
+  } else if (arg === '--out') {
+    const next = args[index + 1];
+    if (!next) throw new Error('--out requires a directory argument');
+    outDir = path.resolve(process.cwd(), next);
+    index += 1;
+  } else if (arg?.startsWith('--out=')) {
+    outDir = path.resolve(process.cwd(), arg.slice('--out='.length));
+  } else {
+    throw new Error(`Unknown argument: ${String(arg)}`);
+  }
+}
+
+const generated = categories.map(([name, gen]) => ({ name, lines: gen() }));
 let totalLines = 0;
 const scenarioIds = new Set<string>();
-for (const [name, gen] of categories) {
-  const lines = gen();
+for (const { lines } of generated) {
   for (const line of lines) scenarioIds.add(line.scenarioId);
   totalLines += lines.length;
-  writeCategory(name, lines);
-  console.log(`[parity] ${name}: ${lines.length} steps`);
 }
 if (scenarioIds.size < 500) {
   throw new Error(`Expected at least 500 scenarios, generated ${scenarioIds.size}`);
 }
-console.log(
-  `[parity] wrote ${totalLines} steps / ${scenarioIds.size} scenarios to ${OUT_DIR}`
-);
+
+if (checkOnly) {
+  const drift: string[] = [];
+  for (const { name, lines } of generated) {
+    const file = path.join(outDir, `${name}.jsonl`);
+    const expected = serializeCategory(lines);
+    if (!fs.existsSync(file)) {
+      drift.push(`${name}.jsonl: missing (run npm run parity:generate)`);
+      continue;
+    }
+    const actual = fs.readFileSync(file, 'utf8');
+    if (actual !== expected) {
+      drift.push(`${name}.jsonl: stale (run npm run parity:generate)`);
+    }
+  }
+  if (drift.length > 0) {
+    console.error('[parity] drift detected:\n' + drift.map((item) => `  - ${item}`).join('\n'));
+    process.exit(1);
+  }
+  console.log(
+    `[parity] drift check passed: ${totalLines} steps / ${scenarioIds.size} scenarios match ${outDir}`
+  );
+} else {
+  for (const { name, lines } of generated) {
+    writeCategory(outDir, name, lines);
+    console.log(`[parity] ${name}: ${lines.length} steps`);
+  }
+  console.log(
+    `[parity] wrote ${totalLines} steps / ${scenarioIds.size} scenarios to ${outDir}`
+  );
+}

@@ -14,6 +14,8 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
     private var liveTemplate: CPInformationTemplate?
     private var historyTemplate: CPListTemplate?
     private var bridgeObserverId: UUID?
+    private var lastAppliedLiveContent: KhuuCarPlayLiveContent?
+    private var lastAppliedHistorySummaries: [KhuuCarPlayTurnSummary]?
 
     // MARK: - CPTemplateApplicationSceneDelegate
 
@@ -67,17 +69,17 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         self.interfaceController = interfaceController
 
         let initial = KhuuCarPlayAppBridge.shared.state
-        let live = KhuuCarPlayTemplateBuilder.makeLiveTemplate(
-            content: KhuuCarPlayContentBuilder.liveContent(
-                snapshot: initial.snapshot,
-                isSessionActive: initial.isSessionActive
-            )
+        let initialLiveContent = KhuuCarPlayContentBuilder.liveContent(
+            snapshot: initial.snapshot,
+            isSessionActive: initial.isSessionActive
         )
+        let live = KhuuCarPlayTemplateBuilder.makeLiveTemplate(content: initialLiveContent)
         live.tabTitle = "Live"
         live.tabImage = UIImage(systemName: "waveform")
 
+        let initialSummaries = KhuuCarPlayContentBuilder.historySummaries(from: initial.recentTurns)
         let history = KhuuCarPlayTemplateBuilder.makeHistoryTemplate(
-            summaries: KhuuCarPlayContentBuilder.historySummaries(from: initial.recentTurns),
+            summaries: initialSummaries,
             onSelect: { [weak self] summary in
                 self?.pushHistoryDetail(summary)
             }
@@ -88,6 +90,8 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         let tabBar = CPTabBarTemplate(templates: [live, history])
         self.liveTemplate = live
         self.historyTemplate = history
+        lastAppliedLiveContent = initialLiveContent
+        lastAppliedHistorySummaries = initialSummaries
 
         interfaceController.setRootTemplate(tabBar, animated: true, completion: nil)
 
@@ -105,23 +109,33 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         interfaceController = nil
         liveTemplate = nil
         historyTemplate = nil
+        lastAppliedLiveContent = nil
+        lastAppliedHistorySummaries = nil
     }
 
     private func apply(_ state: KhuuCarPlayAppState) {
         guard let liveTemplate, let historyTemplate else { return }
 
+        // Keep the live card and history list on independent change checks so partial
+        // transcript updates never rebuild the history template.
         let content = KhuuCarPlayContentBuilder.liveContent(
             snapshot: state.snapshot,
             isSessionActive: state.isSessionActive
         )
-        KhuuCarPlayTemplateBuilder.apply(content, to: liveTemplate)
+        if content != lastAppliedLiveContent {
+            lastAppliedLiveContent = content
+            KhuuCarPlayTemplateBuilder.apply(content, to: liveTemplate)
+        }
 
         let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
-        historyTemplate.updateSections([
-            KhuuCarPlayTemplateBuilder.makeHistorySection(summaries: summaries) { [weak self] summary in
-                self?.pushHistoryDetail(summary)
-            }
-        ])
+        if summaries != lastAppliedHistorySummaries {
+            lastAppliedHistorySummaries = summaries
+            historyTemplate.updateSections([
+                KhuuCarPlayTemplateBuilder.makeHistorySection(summaries: summaries) { [weak self] summary in
+                    self?.pushHistoryDetail(summary)
+                }
+            ])
+        }
     }
 
     private func pushHistoryDetail(_ summary: KhuuCarPlayTurnSummary) {

@@ -1,6 +1,5 @@
 import KhuuCore
 import SwiftUI
-import Translation
 
 /// Live engine, preset, TTS, scene context, glossary, Gathering, and Developer settings sheet.
 public struct LiveSettingsSheet: View {
@@ -44,14 +43,7 @@ public struct LiveSettingsSheet: View {
     ]
 
     public var body: some View {
-        if let offlineService {
-            sheetContent
-                .translationTask(offlineService.translationConfiguration) { session in
-                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
-                }
-        } else {
-            sheetContent
-        }
+        sheetContent
     }
 
     private var sheetContent: some View {

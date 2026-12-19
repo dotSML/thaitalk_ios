@@ -173,6 +173,9 @@ public final class LiveSpeechGate: Sendable {
         lock.withLock { state in
             state.preRoll.removeAll()
             state.preRollSamples = 0
+            // Debts from a flushed pre-roll must not skip silence frames after the
+            // shield reset boundary (the upstream clock restarts cleanly here).
+            state.pendingSilenceSkipSamples = 0
             state.hangoverRemainingMs = 0
             state.consecutiveSoftMs = 0
             state.gateOpen = false
@@ -270,10 +273,15 @@ public final class LiveSpeechGate: Sendable {
             let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
             let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
             let hasExplicitDuration = input.frameDurationMs.map { $0.isFinite && $0 > 0 } ?? false
-            let onsetStepMs = hasExplicitDuration ? (input.frameDurationMs ?? 20.0) : 20.0
-            let hangoverStepMs = hasExplicitDuration
-                ? (input.frameDurationMs ?? 20.0)
-                : (Double(safeSamples) / safeSampleRate) * 1000.0
+            // Derive the fallback step from the actual frame sample span so non-16k
+            // capture (8k narrowband BT / 24k) accumulates onset and hangover time
+            // with the same real-time duration as explicit frame durations.
+            let computedFrameDurationMs = (Double(safeSamples) / safeSampleRate) * 1000.0
+            let frameStepMs = hasExplicitDuration
+                ? (input.frameDurationMs ?? computedFrameDurationMs)
+                : computedFrameDurationMs
+            let onsetStepMs = frameStepMs
+            let hangoverStepMs = frameStepMs
 
             let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil) ? 0.0002 : 0.0015
             let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : 0.004
@@ -371,8 +379,6 @@ public final class LiveSpeechGate: Sendable {
                 )
             }
 
-            state.lastFrameActiveSpeech = false
-
             if state.hangoverRemainingMs > 0 {
                 state.hangoverRemainingMs = max(0, state.hangoverRemainingMs - hangoverStepMs)
                 if state.hangoverRemainingMs > 0 {
@@ -388,6 +394,10 @@ public final class LiveSpeechGate: Sendable {
                 }
             }
 
+            // Only clear active-frame speech after hangover frames have been emitted:
+            // a turnComplete arriving during hangover must preserve hasSpeechInTurn
+            // instead of treating emitted hangover audio as silence.
+            state.lastFrameActiveSpeech = false
             let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
             state.gateOpen = false
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade

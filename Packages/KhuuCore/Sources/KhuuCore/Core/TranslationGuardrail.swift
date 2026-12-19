@@ -1,10 +1,4 @@
 import Foundation
-#if canImport(NaturalLanguage)
-import NaturalLanguage
-#endif
-#if canImport(Compression)
-import Compression
-#endif
 
 public enum TranslationGuardrailReason: String, Sendable, Equatable {
     case emptyOutput = "empty_output"
@@ -169,7 +163,7 @@ public enum TranslationGuardrail {
         // higher zlib ratios than Latin; keep the ceiling calibrated per target.
         let utf8Bytes = output.utf8.count
         let maxCompressionRatio = target == "th" ? 3.3 : 2.4
-        if utf8Bytes > 80, let compressed = zlibCompressedByteCount(Data(output.utf8)),
+        if utf8Bytes > 80, let compressed = deterministicCompressedByteCount(Data(output.utf8)),
            compressed > 0, Double(utf8Bytes) / Double(compressed) > maxCompressionRatio {
             return TranslationGuardrailResult(ok: false, reason: .repetitionLoop, detail: String(format: "compression ratio %.2f>%.1f", Double(utf8Bytes) / Double(compressed), maxCompressionRatio))
         }
@@ -188,43 +182,99 @@ public enum TranslationGuardrail {
         !evaluate(sourceText: sourceText, outputText: outputText, targetLang: targetLang).ok
     }
 
-    /// `NLTokenizer(unit: .word)` with Thai language set for unspaced Thai text.
+    /// Deterministic cross-platform tokenizer approximating Thai word segmentation
+    /// without relying on NaturalLanguage (which is unavailable on Linux and varies by OS
+    /// dictionary version). Groups non-Thai word runs and breaks Thai runs before each
+    /// base consonant not already attached to a leading vowel.
     public static func thaiWordTokens(_ text: String) -> [String] {
-        #if canImport(NaturalLanguage)
-        let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.setLanguage(.thai)
-        tokenizer.string = text
         var tokens: [String] = []
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let token = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !token.isEmpty { tokens.append(token) }
-            return true
+        var current = ""
+        var currentIsThai = false
+
+        func flush() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { tokens.append(trimmed) }
+            current = ""
+            currentIsThai = false
         }
+
+        let scalars = Array(text.unicodeScalars)
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            let value = scalar.value
+            let whitespace = scalar.properties.isWhitespace
+            if whitespace {
+                flush()
+                index += 1
+                continue
+            }
+            if value >= 0x0E00 && value <= 0x0E7F {
+                let isBaseConsonant = value >= 0x0E01 && value <= 0x0E2E
+                let isLeadingVowel = value >= 0x0E40 && value <= 0x0E44
+                let isCombiningOrVowelMark =
+                    (value >= 0x0E30 && value <= 0x0E3A) ||
+                    (value >= 0x0E45 && value <= 0x0E4E) ||
+                    value == 0x0E2F
+                if isCombiningOrVowelMark {
+                    if current.isEmpty || !currentIsThai {
+                        flush()
+                        currentIsThai = true
+                    }
+                    current.unicodeScalars.append(scalar)
+                    index += 1
+                    continue
+                }
+                if isBaseConsonant {
+                    let previous = index > 0 ? scalars[index - 1] : nil
+                    let previousIsLeadingVowel = previous.map { $0.value >= 0x0E40 && $0.value <= 0x0E44 } ?? false
+                    if !previousIsLeadingVowel && !current.isEmpty {
+                        flush()
+                    }
+                    currentIsThai = true
+                    current.unicodeScalars.append(scalar)
+                    index += 1
+                    continue
+                }
+                if isLeadingVowel {
+                    if currentIsThai && !current.isEmpty {
+                        let last = current.unicodeScalars.last?.value ?? 0
+                        let lastIsLeadingVowel = last >= 0x0E40 && last <= 0x0E44
+                        if !lastIsLeadingVowel { flush() }
+                    }
+                    currentIsThai = true
+                    current.unicodeScalars.append(scalar)
+                    index += 1
+                    continue
+                }
+                // Thai punctuation / digits: keep attached to the current Thai run token.
+                if currentIsThai {
+                    current.unicodeScalars.append(scalar)
+                } else {
+                    flush()
+                    current = String(scalar)
+                }
+                index += 1
+                continue
+            }
+            // Latin, digits, punctuation: group word characters, split on separators.
+            if scalar.properties.isAlphabetic || scalar.properties.numericType != nil {
+                if currentIsThai { flush() }
+                current.unicodeScalars.append(scalar)
+            } else {
+                flush()
+            }
+            index += 1
+        }
+        flush()
         return tokens
-        #else
-        return text
-            .split(whereSeparator: \.isWhitespace)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        #endif
     }
 
-    /// Constrains `NLLanguageRecognizer` to Thai and English for script/dialect detection.
+    /// Deterministic script-ratio language hint used on every platform (no
+    /// `NLLanguageRecognizer` dependency).
     public static func constrainedLanguage(of text: String) -> LanguageCode? {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        #if canImport(NaturalLanguage)
-        let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = [.thai, .english]
-        recognizer.processString(text)
-        switch recognizer.dominantLanguage {
-        case .thai?: return .th
-        case .english?: return .en
-        default:
-            return scriptLanguage(of: text)
-        }
-        #else
         return scriptLanguage(of: text)
-        #endif
     }
 
     private static func scriptLanguage(of text: String) -> LanguageCode? {
@@ -323,29 +373,65 @@ public enum TranslationGuardrail {
         return false
     }
 
-    private static func zlibCompressedByteCount(_ data: Data) -> Int? {
-        #if canImport(Compression)
-        let capacity = max(128, data.count + 128)
-        var destination = [UInt8](repeating: 0, count: capacity)
-        let written = destination.withUnsafeMutableBufferPointer { dst in
-            data.withUnsafeBytes { src -> Int in
-                guard let dstBase = dst.baseAddress,
-                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else {
-                    return 0
+    /// Deterministic cross-platform compressed-size estimate (greedy LZ77 with a
+    /// gzip-style framing overhead). Replaces platform-gated zlib so Apple and Linux
+    /// produce identical guardrail decisions; threshold calibration matches Node's
+    /// gzip-based TS guardrail on representative Thai/Latin outputs.
+    private static func deterministicCompressedByteCount(_ data: Data) -> Int? {
+        guard !data.isEmpty else { return nil }
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        var compressed = 18 // gzip header + trailer overhead
+        var hashTable: [Int: Int] = [:]
+        var index = 0
+
+        func key(at position: Int) -> Int? {
+            guard position >= 0, position + 3 <= count else { return nil }
+            return (Int(bytes[position]) << 16) | (Int(bytes[position + 1]) << 8) | Int(bytes[position + 2])
+        }
+
+        while index < count {
+            var matchLength = 0
+            var matchDistance = 0
+            if let currentKey = key(at: index),
+               let previous = hashTable[currentKey],
+               index - previous <= 32_768,
+               previous < index {
+                let maxLength = min(258, count - index)
+                var length = 0
+                while length < maxLength && bytes[previous + length] == bytes[index + length] {
+                    length += 1
                 }
-                return compression_encode_buffer(
-                    dstBase,
-                    capacity,
-                    srcBase,
-                    data.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
+                if length >= 3 {
+                    matchLength = length
+                    matchDistance = index - previous
+                }
+            }
+            if matchLength >= 3 {
+                // Literal/match token overhead approximating deflate fixed-Huffman bytes.
+                var tokenCost = 2
+                if matchLength > 10 { tokenCost += 1 }
+                if matchLength > 30 { tokenCost += 1 }
+                if matchDistance > 256 { tokenCost += 1 }
+                if matchDistance > 4_096 { tokenCost += 1 }
+                compressed += tokenCost
+                let end = index + matchLength
+                var update = index
+                while update < end {
+                    if let nextKey = key(at: update) {
+                        hashTable[nextKey] = update
+                    }
+                    update += 1
+                }
+                index = end
+            } else {
+                compressed += 1
+                if let currentKey = key(at: index) {
+                    hashTable[currentKey] = index
+                }
+                index += 1
             }
         }
-        return written > 0 ? written : nil
-        #else
-        return nil
-        #endif
+        return max(1, compressed)
     }
 }

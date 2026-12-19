@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Release flow: bumps MARKETING_VERSION in project.yml, commits all local changes,
-# pushes to origin/main, waits for the push-triggered GitHub Actions iOS build,
-# and downloads + SHA-256 verifies dist/Khuu.ipa.
+# Release flow: bumps MARKETING_VERSION in project.yml and backend/package.json,
+# commits all local changes, pushes to origin/main, dispatches the publishing
+# ios-ci.yml run, and downloads + SHA-256 verifies dist/Khuu.ipa.
 set -euo pipefail
 
 export PATH="${HOME}/.local/bin:${PATH}"
@@ -24,10 +24,12 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Default release flow:
-  1. Bumps patch MARKETING_VERSION in project.yml (unless --no-bump/--version).
+  1. Bumps patch MARKETING_VERSION in project.yml and backend/package.json
+     (unless --no-bump/--version).
   2. Stages and commits ALL local changes to '${BRANCH}'.
-  3. Pushes '${BRANCH}' to origin so GitHub Actions ios-ci.yml builds it.
-  4. Waits for the push-triggered workflow run, then downloads + SHA-256 verifies
+  3. Pushes '${BRANCH}' to origin, then dispatches ios-ci.yml with
+     publish_release=true for the new commit.
+  4. Waits for the dispatched workflow run, then downloads + SHA-256 verifies
      the resulting IPA into:
        ${OUT_DIR}/Khuu.ipa
 
@@ -164,6 +166,31 @@ open(path, "w", encoding="utf-8").write(updated)
 PY
 }
 
+set_backend_version() {
+  local repo_root="$1"
+  local version="$2"
+  python3 - "${repo_root}/backend/package.json" "${repo_root}/backend/package-lock.json" "${version}" <<'PY'
+import json, pathlib, sys
+
+pkg_path = pathlib.Path(sys.argv[1])
+lock_path = pathlib.Path(sys.argv[2])
+version = sys.argv[3]
+
+if pkg_path.is_file():
+    doc = json.loads(pkg_path.read_text(encoding="utf-8"))
+    doc["version"] = version
+    pkg_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+if lock_path.is_file():
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    lock["version"] = version
+    packages = lock.get("packages")
+    if isinstance(packages, dict) and isinstance(packages.get(""), dict):
+        packages[""]["version"] = version
+    lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
 if [[ "${RELEASE_MODE}" == "true" ]]; then
   CURRENT_BRANCH="$(git -C "${REPO_ROOT}" symbolic-ref --quiet --short HEAD || true)"
   if [[ "${CURRENT_BRANCH}" != "${BRANCH}" ]]; then
@@ -191,7 +218,7 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
     echo "[DRY-RUN] Would stage ALL local changes: git add -A"
     echo "[DRY-RUN] Would commit with message: chore(release): v${NEW_VERSION}"
     echo "[DRY-RUN] Would push: git push origin HEAD:${BRANCH}"
-    echo "[DRY-RUN] Would wait for the push-triggered ${WORKFLOW_FILE} run on the new ${BRANCH} commit and download dist/Khuu.ipa."
+    echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true) and download dist/Khuu.ipa."
     exit 0
   fi
 
@@ -204,7 +231,8 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
 
   if [[ "${NO_BUMP}" != "true" ]]; then
     set_marketing_version "${REPO_ROOT}/project.yml" "${NEW_VERSION}"
-    echo "==> Bumped MARKETING_VERSION to ${NEW_VERSION}."
+    set_backend_version "${REPO_ROOT}" "${NEW_VERSION}"
+    echo "==> Bumped MARKETING_VERSION and backend version to ${NEW_VERSION}."
   fi
 
   git -C "${REPO_ROOT}" add -A
@@ -273,30 +301,9 @@ elif mode == "max_id":
 RUN_ID=""
 RUN_NUMBER=""
 RUN_STATUS=""
-RUN_CONCLUSION=""
 
 if [[ "${RELEASE_MODE}" == "true" ]]; then
-  echo "==> Waiting for push-triggered ${WORKFLOW_FILE} run on ${SHORT_SHA}..."
-  PUSH_MATCH=""
-  for _ in $(seq 1 30); do
-    RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
-    PUSH_MATCH="$(find_run any_sha)"
-    if [[ -n "${PUSH_MATCH}" ]]; then
-      break
-    fi
-    sleep 2
-  done
-  if [[ -n "${PUSH_MATCH}" ]]; then
-    read -r RUN_ID RUN_NUMBER RUN_STATUS RUN_CONCLUSION <<< "${PUSH_MATCH}"
-    echo "==> Found ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS}, conclusion=${RUN_CONCLUSION:-n/a}) for ${SHORT_SHA}."
-    if [[ "${RUN_STATUS}" == "completed" && "${RUN_CONCLUSION}" != "success" ]]; then
-      echo "==> Previous run for ${SHORT_SHA} did not succeed (${RUN_CONCLUSION}); will dispatch a fresh run."
-      RUN_ID=""
-      RUN_NUMBER=""
-      RUN_STATUS=""
-      RUN_CONCLUSION=""
-    fi
-  fi
+  echo "==> Main pushes only build artifacts now; a workflow_dispatch publishing run will be triggered for ${SHORT_SHA}."
 else
   ACTIVE_MATCH="$(find_run active)"
   if [[ -n "${ACTIVE_MATCH}" ]]; then

@@ -6,10 +6,13 @@ public struct TurnSignatureRegistry: Sendable, Equatable {
     public let maxEntries: Int
 
     public init(maxEntries: Int = 256) {
-        self.maxEntries = maxEntries
+        // Clamp negative caps to 0 so registration is a safe no-op instead of an
+        // infinite/empty eviction trap. 0 disables storage.
+        self.maxEntries = max(0, maxEntries)
     }
 
     public mutating func register(key: String, signature: String) -> Bool {
+        guard maxEntries > 0 else { return false }
         if let existing = signatures[key], existing == signature {
             return false
         }

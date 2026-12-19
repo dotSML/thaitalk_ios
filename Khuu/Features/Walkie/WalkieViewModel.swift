@@ -22,8 +22,21 @@ public final class WalkieViewModel {
 
     public var isWalkieVisible: Bool = false {
         didSet {
-            if oldValue && !isWalkieVisible {
-                cancelVoiceRecording()
+            guard oldValue != isWalkieVisible else { return }
+            if isWalkieVisible {
+                if didSendOfflinePresenceForVisibilityLoss,
+                   room != nil || activeMemberToken != nil {
+                    didSendOfflinePresenceForVisibilityLoss = false
+                    ws.sendPresence(.online)
+                }
+            } else {
+                cancelVoiceRecording(sendPresence: false)
+                if room != nil || activeMemberToken != nil {
+                    ws.sendPresence(.offline)
+                    didSendOfflinePresenceForVisibilityLoss = true
+                } else {
+                    didSendOfflinePresenceForVisibilityLoss = false
+                }
             }
         }
     }
@@ -50,6 +63,7 @@ public final class WalkieViewModel {
     private var audioEngineLease: AudioEngineOwnershipLease?
     private let audioRoute: AudioRouteController
     private let persistence: LocalPersistence
+    private var preferredAudioProfile: KhuuAudioProfile = .tabletopSpeakerphone
     private let keychain: KeychainStore
     private let haptics: HapticsController?
     private let networkMonitor: NetworkMonitor?
@@ -63,7 +77,12 @@ public final class WalkieViewModel {
     private var replayGeneration: UInt64 = 0
     private var isStartingRecording: Bool = false
     private var recordingGeneration: UInt64 = 0
+    private var sendGeneration: UInt64 = 0
+    private var activeSendToken: UInt64? = nil
     private var isCyclingTone: Bool = false
+    private var didActivateAudioRouteForWalkie: Bool = false
+    private var didSendOfflinePresenceForVisibilityLoss: Bool = false
+    internal private(set) var audioRouteDeactivationCount: Int = 0
     private var langSyncTask: Task<Void, Never>?
     private var genderSyncTask: Task<Void, Never>?
     private var voiceAutoPlaySyncTask: Task<Void, Never>?
@@ -115,6 +134,10 @@ public final class WalkieViewModel {
         self.voiceAutoPlay = persistence.loadWalkieAutoPlay()
         self.savedRoomCode = persistence.loadSavedWalkieRoom(serverScope: initialServerScope)
         self.deviceId = persistence.loadOrCreateDeviceId(keychain: keychain)
+        if let rawProfile = persistence.loadAudioProfileRaw(),
+           let savedProfile = KhuuAudioProfile(rawValue: rawProfile) {
+            self.preferredAudioProfile = savedProfile
+        }
 
         wireWebSocket()
     }
@@ -274,6 +297,7 @@ public final class WalkieViewModel {
         }
         let serverScope = currentServerScope
 
+        let requestSession = roomSessionId
         do {
             let res = try await api.createWalkieRoom(
                 deviceId: deviceId,
@@ -285,7 +309,7 @@ public final class WalkieViewModel {
                 tone: tone,
                 partnerLanguage: resolvedPartnerLang
             )
-            guard currentServerScope == serverScope else { return }
+            guard currentServerScope == serverScope, roomSessionId == requestSession else { return }
             applyRoomResponse(res, serverScope: serverScope)
             Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
@@ -310,6 +334,7 @@ public final class WalkieViewModel {
         defer { isJoiningRoom = false }
 
         let serverScope = currentServerScope
+        let requestSession = roomSessionId
         let tokenKey = Self.tokenKey(roomCode: code, serverScope: serverScope)
 
         do {
@@ -323,7 +348,7 @@ public final class WalkieViewModel {
                 uiLocale: myLang,
                 gender: myGender
             )
-            guard currentServerScope == serverScope else { return }
+            guard currentServerScope == serverScope, roomSessionId == requestSession else { return }
             applyRoomResponse(res, serverScope: serverScope)
             Task { [weak self] in _ = await self?.requestNotificationPermission() }
         } catch is CancellationError {
@@ -359,7 +384,7 @@ public final class WalkieViewModel {
 
     public func leaveRoom(forgetSaved: Bool = false) {
         let codeToForget = forgetSaved ? room?.roomCode : nil
-        resetRoomStateLocally(forgetCode: codeToForget)
+        teardownRoomSession(forgetCode: codeToForget, disconnectWebSocket: false)
         ws.sendPresence(.offline)
         ws.disconnect()
     }
@@ -367,7 +392,7 @@ public final class WalkieViewModel {
     /// Gracefully flushes `.offline` presence over WebSocket briefly before disconnecting.
     public func leaveRoomAsync(forgetSaved: Bool = false) async {
         let codeToForget = forgetSaved ? room?.roomCode : nil
-        resetRoomStateLocally(forgetCode: codeToForget)
+        teardownRoomSession(forgetCode: codeToForget, disconnectWebSocket: false)
         let sessionAfterReset = roomSessionId
         await ws.sendPresenceAndWait(.offline, timeoutMs: 250)
         // Only disconnect if the user didn't already enter a new room during the brief flush.
@@ -376,10 +401,27 @@ public final class WalkieViewModel {
         }
     }
 
-    private func resetRoomStateLocally(forgetCode: String?) {
+    /// Idempotent room-session teardown: cancels timers/tasks, invalidates in-flight work,
+    /// stops capture/replay, releases engine leases/audio activation, clears per-room caches,
+    /// resets transient state and (optionally) disconnects the room WebSocket.
+    private func teardownRoomSession(forgetCode: String?, disconnectWebSocket: Bool = true) {
         roomSessionId &+= 1
         wsBoundSessionId = 0
         recordingGeneration &+= 1
+        sendGeneration &+= 1
+        activeSendToken = nil
+
+        let wasStarting = isStartingRecording
+        let wasCapturing = isRecordingVoice
+        isStartingRecording = false
+        isRecordingVoice = false
+        recordingStartedAt = nil
+        isSending = false
+        isCyclingTone = false
+        audioLevel = 0
+        isVoiceDetected = false
+        connectionState = .disconnected
+
         langSyncTask?.cancel()
         langSyncTask = nil
         genderSyncTask?.cancel()
@@ -388,25 +430,20 @@ public final class WalkieViewModel {
         voiceAutoPlaySyncTask = nil
         recordingCapTask?.cancel()
         recordingCapTask = nil
-        isStartingRecording = false
-        isCyclingTone = false
 
-        if isRecordingVoice {
-            isRecordingVoice = false
+        if wasCapturing || wasStarting {
             audioEngine.stopCapture()
         }
         audioEngine.clearManualCaptureBuffer()
         releaseAudioEngineOwnership()
-        stopReplay()
-        recordingStartedAt = nil
-        isSending = false
-        audioLevel = 0
-        isVoiceDetected = false
+        stopReplay(deactivateAudioRoute: false)
         UIApplication.shared.isIdleTimerDisabled = false
+        maybeDeactivateAudioSessionIfIdle()
 
         clearWavCache()
         lastAutoPlayedMessageId = nil
         clearWalkieNotifications()
+        didSendOfflinePresenceForVisibilityLoss = false
 
         let scope = roomServerScope ?? currentServerScope
         if let code = forgetCode {
@@ -420,6 +457,10 @@ public final class WalkieViewModel {
         messages = []
         activeMemberToken = nil
         roomServerScope = nil
+
+        if disconnectWebSocket {
+            ws.disconnect()
+        }
     }
 
     @discardableResult
@@ -446,13 +487,19 @@ public final class WalkieViewModel {
         guard !trimmed.isEmpty, !isSending, let room, let token = activeMemberToken else { return false }
         let expectedSession = roomSessionId
 
+        sendGeneration &+= 1
+        let sendToken = sendGeneration
+        activeSendToken = sendToken
         isSending = true
         errorMessage = nil
         ws.sendPresence(.translating)
         defer {
-            if roomSessionId == expectedSession {
+            if activeSendToken == sendToken {
+                activeSendToken = nil
                 isSending = false
-                ws.sendPresence(.online)
+                if roomSessionId == expectedSession {
+                    sendIdlePresence()
+                }
             }
         }
 
@@ -540,8 +587,8 @@ public final class WalkieViewModel {
         }
 
         errorMessage = nil
-        stopReplay()
-        audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .handheldDirectional)
+        stopReplay(deactivateAudioRoute: false)
+        activateWalkieAudioSession(intent: .handheldDirectional)
 
         var cfg = AudioCaptureConfig()
         cfg.turnMode = "manual"
@@ -585,6 +632,10 @@ public final class WalkieViewModel {
     }
 
     public func cancelVoiceRecording() {
+        cancelVoiceRecording(sendPresence: true)
+    }
+
+    private func cancelVoiceRecording(sendPresence: Bool) {
         recordingGeneration &+= 1
         recordingCapTask?.cancel()
         recordingCapTask = nil
@@ -598,6 +649,7 @@ public final class WalkieViewModel {
                 audioLevel = 0
                 isVoiceDetected = false
                 UIApplication.shared.isIdleTimerDisabled = false
+                maybeDeactivateAudioSessionIfIdle()
             }
             return
         }
@@ -609,7 +661,10 @@ public final class WalkieViewModel {
         audioEngine.stopCapture()
         audioEngine.clearManualCaptureBuffer()
         releaseAudioEngineOwnership()
-        ws.sendPresence(.online)
+        maybeDeactivateAudioSessionIfIdle()
+        if sendPresence {
+            sendIdlePresence()
+        }
     }
 
     public func finishVoiceRecording(speakerMemory: SpeakerMemory) async {
@@ -617,6 +672,7 @@ public final class WalkieViewModel {
         recordingCapTask = nil
         guard isRecordingVoice, let room, let token = activeMemberToken else { return }
         let expectedSession = roomSessionId
+        let expectedLease = audioEngineLease
         isRecordingVoice = false
         recordingStartedAt = nil
         audioLevel = 0
@@ -626,25 +682,31 @@ public final class WalkieViewModel {
 
         // Close the async state gap: block overlapping PTT starts / text sends / auto-play
         // BEFORE suspending on the audio queue drain.
+        sendGeneration &+= 1
+        let sendToken = sendGeneration
+        activeSendToken = sendToken
         isSending = true
         errorMessage = nil
         ws.sendPresence(.translating)
+        defer {
+            if activeSendToken == sendToken {
+                activeSendToken = nil
+                isSending = false
+                if roomSessionId == expectedSession {
+                    sendIdlePresence()
+                }
+            }
+        }
 
         // Drain audioQueue + dspQueue cleanly so the final words are never clipped before WAV export.
         let wavBase64 = await audioEngine.stopCaptureAndExportManualWavBase64()
-        releaseAudioEngineOwnership()
+        if let lease = expectedLease, audioEngineLease == lease {
+            audioEngineLease = nil
+            audioEngine.releaseOwnership(lease)
+        }
         guard roomSessionId == expectedSession else { return }
-        guard let wavBase64 else {
-            isSending = false
-            ws.sendPresence(.online)
-            return
-        }
-        defer {
-            if roomSessionId == expectedSession {
-                isSending = false
-                ws.sendPresence(.online)
-            }
-        }
+        maybeDeactivateAudioSessionIfIdle()
+        guard let wavBase64 else { return }
 
         let target = WalkieMessageStore.targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
         do {
@@ -719,6 +781,7 @@ public final class WalkieViewModel {
         let expectedSession = roomSessionId
         let gender = senderGender(for: message)
         let cacheKey = "\(message.targetLang.rawValue)|\(message.tone.rawValue)|\(gender.rawValue)|\(text)"
+        let bus = resolveDualRouteBus(for: message.targetLang)
 
         replayGeneration &+= 1
         let expectedReplay = replayGeneration
@@ -726,18 +789,18 @@ public final class WalkieViewModel {
         replayingSlow = slow
 
         if let cached = fetchWavCache(key: cacheKey) {
-            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
-            audioEngine.playWavData(cached, playbackRate: slow ? 0.72 : 1.0) { [weak self] in
-                Task { @MainActor [weak self] in
-                    if self?.replayingMessageId == message.id && self?.replayGeneration == expectedReplay {
-                        self?.replayingMessageId = nil
-                        self?.replayingSlow = false
-                    }
-                }
-            }
+            playReplayWav(
+                cached,
+                message: message,
+                slow: slow,
+                expectedSession: expectedSession,
+                expectedReplay: expectedReplay,
+                bus: bus
+            )
             return
         }
 
+        let walkieToken = activeMemberToken
         do {
             let wav = try await api.fetchTTS(
                 TTSRequestDTO(
@@ -747,7 +810,7 @@ public final class WalkieViewModel {
                     voiceGender: gender,
                     slow: false
                 ),
-                walkieToken: activeMemberToken
+                walkieToken: walkieToken
             )
             guard roomSessionId == expectedSession,
                   replayingMessageId == message.id,
@@ -755,15 +818,14 @@ public final class WalkieViewModel {
                 return
             }
             storeWavCache(key: cacheKey, data: wav)
-            audioRoute.ensureActive(profile: audioRoute.activeProfile, intent: .tabletopFarField)
-            audioEngine.playWavData(wav, playbackRate: slow ? 0.72 : 1.0) { [weak self] in
-                Task { @MainActor [weak self] in
-                    if self?.replayingMessageId == message.id && self?.replayGeneration == expectedReplay {
-                        self?.replayingMessageId = nil
-                        self?.replayingSlow = false
-                    }
-                }
-            }
+            playReplayWav(
+                wav,
+                message: message,
+                slow: slow,
+                expectedSession: expectedSession,
+                expectedReplay: expectedReplay,
+                bus: bus
+            )
         } catch is CancellationError {
             if replayingMessageId == message.id && replayGeneration == expectedReplay {
                 replayingMessageId = nil
@@ -975,8 +1037,7 @@ public final class WalkieViewModel {
     public func handleServerSettingsChanged() {
         let scope = currentServerScope
         if room != nil, roomServerScope != scope {
-            resetRoomStateLocally(forgetCode: nil)
-            ws.disconnect()
+            teardownRoomSession(forgetCode: nil, disconnectWebSocket: true)
         }
         savedRoomCode = persistence.loadSavedWalkieRoom(serverScope: scope)
         guard let room, let token = activeMemberToken else { return }
@@ -1008,10 +1069,108 @@ public final class WalkieViewModel {
     }
 
     public func stopReplay() {
+        stopReplay(deactivateAudioRoute: true)
+    }
+
+    private func stopReplay(deactivateAudioRoute: Bool) {
         replayGeneration &+= 1
         audioEngine.stopReplay()
         replayingMessageId = nil
         replayingSlow = false
+        if deactivateAudioRoute {
+            maybeDeactivateAudioSessionIfIdle()
+        }
+    }
+
+    private func playReplayWav(
+        _ wav: Data,
+        message: WalkieMessage,
+        slow: Bool,
+        expectedSession: UInt64,
+        expectedReplay: UInt64,
+        bus: AudioOutputBus
+    ) {
+        activateWalkieAudioSession(intent: .tabletopFarField)
+        audioEngine.playWavData(wav, playbackRate: slow ? 0.72 : 1.0, bus: bus) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.roomSessionId == expectedSession,
+                   self.replayingMessageId == message.id,
+                   self.replayGeneration == expectedReplay {
+                    self.replayingMessageId = nil
+                    self.replayingSlow = false
+                    self.maybeDeactivateAudioSessionIfIdle()
+                }
+            }
+        }
+    }
+
+    private func activateWalkieAudioSession(intent: AudioCaptureIntent) {
+        let profile = audioRoute.isCarAudioRoute ? audioRoute.activeProfile : preferredAudioProfile
+        audioRoute.ensureActive(profile: profile, intent: intent)
+        didActivateAudioRouteForWalkie = true
+    }
+
+    private func maybeDeactivateAudioSessionIfIdle() {
+        guard didActivateAudioRouteForWalkie,
+              !isRecordingVoice,
+              !isStartingRecording,
+              audioEngineLease == nil,
+              replayingMessageId == nil else { return }
+        didActivateAudioRouteForWalkie = false
+        audioRoute.deactivate()
+        audioRouteDeactivationCount &+= 1
+    }
+
+    private func sendIdlePresence() {
+        guard room != nil || activeMemberToken != nil else { return }
+        if isWalkieVisible {
+            ws.sendPresence(.online)
+        } else {
+            ws.sendPresence(.offline)
+        }
+    }
+
+    internal static func dualRouteOutputBus(
+        for targetLang: LanguageCode?,
+        effectiveProfile: KhuuAudioProfile,
+        topology: DualRouteChannelTopology,
+        settings: UserSettings,
+        partnerLanguage: PartnerLanguage
+    ) -> AudioOutputBus {
+        if effectiveProfile == .sharedAirPods {
+            return SharedAirPodsSplitRouting.outputBus(
+                forTargetLanguage: targetLang,
+                leftEarbudWearer: settings.dualRouteWearer,
+                partnerLanguage: partnerLanguage
+            )
+        }
+        guard effectiveProfile == .dualRouteWhisper,
+              topology.supportsIndependentSplit else {
+            return .defaultBus
+        }
+        switch settings.dualRouteOutputPolicy {
+        case .both:
+            return .defaultBus
+        case .earbudsOnly:
+            return .earbudsOnly
+        case .splitByLanguage:
+            guard let targetLang else { return .earbudsOnly }
+            let wearerLang: LanguageCode = settings.dualRouteWearer == .thai ? .th : (partnerLanguage == .et ? .et : .en)
+            return targetLang == wearerLang ? .earbudsOnly : .speakerOnly
+        }
+    }
+
+    private func resolveDualRouteBus(for targetLang: LanguageCode?) -> AudioOutputBus {
+        let settings = persistence.loadSettings()
+        let partnerLanguage = room?.partnerLanguage ?? settings.partnerLanguage
+        return Self.dualRouteOutputBus(
+            for: targetLang,
+            effectiveProfile: audioRoute.effectiveProfile,
+            topology: audioRoute.dualRouteTopology,
+            settings: settings,
+            partnerLanguage: partnerLanguage
+        )
     }
 
     private func releaseAudioEngineOwnership() {
@@ -1073,20 +1232,19 @@ public final class WalkieViewModel {
     // MARK: - Internal Helpers
 
     private func applyRoomResponse(_ res: WalkieRoomResponseDTO, serverScope: String) {
-        roomSessionId &+= 1
-        wsBoundSessionId = roomSessionId
-        langSyncTask?.cancel()
-        langSyncTask = nil
-        genderSyncTask?.cancel()
-        genderSyncTask = nil
-        voiceAutoPlaySyncTask?.cancel()
-        voiceAutoPlaySyncTask = nil
-        recordingCapTask?.cancel()
-        recordingCapTask = nil
-        stopReplay()
-        clearWavCache()
-        lastAutoPlayedMessageId = nil
+        let key = Self.tokenKey(roomCode: res.room.roomCode, serverScope: serverScope)
+        let token = res.memberToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
+        // Never apply a new room on top of capture/lease/send state left over from the old room.
+        teardownRoomSession(forgetCode: nil, disconnectWebSocket: true)
+
+        guard !token.isEmpty else {
+            errorMessage = "The server did not return a room credential. Please rejoin the room."
+            return
+        }
+
+        wsBoundSessionId = roomSessionId
+        errorMessage = nil
         room = res.room
         roomServerScope = serverScope
         mySlot = res.slot
@@ -1095,21 +1253,14 @@ public final class WalkieViewModel {
         savedRoomCode = res.room.roomCode
         persistence.saveWalkieRoom(res.room.roomCode, serverScope: serverScope)
 
-        let key = Self.tokenKey(roomCode: res.room.roomCode, serverScope: serverScope)
-        if let token = res.memberToken, !token.isEmpty {
-            activeMemberToken = token
-            do {
-                try keychain.saveString(token, for: key)
-            } catch {
-                errorMessage = "Connected, but the room credential could not be saved securely. You may need to rejoin after relaunch."
-            }
-        } else {
-            activeMemberToken = keychain.readString(for: key)
+        activeMemberToken = token
+        do {
+            try keychain.saveString(token, for: key)
+        } catch {
+            errorMessage = "Connected, but the room credential could not be saved securely. You may need to rejoin after relaunch."
         }
 
-        if let token = activeMemberToken {
-            ws.connect(roomCode: res.room.roomCode, memberToken: token)
-        }
+        ws.connect(roomCode: res.room.roomCode, memberToken: token)
     }
 
     private func wireWebSocket() {

@@ -45,9 +45,12 @@ export interface WalkieRoomMember {
   status: WalkieMemberStatus;
   voiceAutoPlay: boolean;
   pushEnabled: boolean;
-  pushEndpoint: string;
-  pushP256dh: string;
-  pushAuth: string;
+  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
+  pushEndpoint?: string;
+  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
+  pushP256dh?: string;
+  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
+  pushAuth?: string;
   lastSeenAtMs: number;
   updatedAtMs: number;
 }
@@ -67,5 +70,8 @@ export interface WalkieMessage {
   phonetic: string;
   tone: ToneRegister;
   inputMode: 'voice' | 'text';
+  /** Clamped client display timestamp; never used for server ordering/pruning. */
   clientCreatedAtMs: number;
+  /** Authoritative server timestamp used for ordering/pruning. */
+  serverCreatedAtMs?: number;
 }

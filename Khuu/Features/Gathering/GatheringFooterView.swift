@@ -196,7 +196,7 @@ public struct GatheringFooterView: View {
         let busyElsewhere = vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang
 
         HStack(spacing: 6) {
-            if isRecording || isConnecting {
+            if isRecording || isConnecting || isTranslating {
                 Button {
                     vm.cancelManualTurn()
                 } label: {

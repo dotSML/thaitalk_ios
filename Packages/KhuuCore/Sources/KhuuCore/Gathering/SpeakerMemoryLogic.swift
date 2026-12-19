@@ -39,6 +39,7 @@ public enum SpeakerMemoryLogic {
         "tere", "aitäh", "jah", "ei",
     ]
 
+    private static let linebreakRun = try! NSRegularExpression(pattern: "[\\r\\n\\t]+")
     private static let whitespaceRun = try! NSRegularExpression(pattern: "\\s+")
     private static let digitsOnly = try! NSRegularExpression(pattern: "^\\d+$")
 
@@ -54,10 +55,20 @@ public enum SpeakerMemoryLogic {
 
     public static func cleanShortTerm(_ raw: String, maxLen: Int = maxVocabTermLen) -> String {
         var out = raw
-        out = SonioxDuplexText.replaceAll(try! NSRegularExpression(pattern: "[\\r\\n\\t]+"), out, " ")
+        out = SonioxDuplexText.replaceAll(linebreakRun, out, " ")
         out = SonioxDuplexText.replaceAll(whitespaceRun, out, " ")
         out = out.trimmingCharacters(in: .whitespacesAndNewlines)
         return utf16Prefix(out, maxLen)
+    }
+
+    private static func stableCorrectionId(lang: LanguageCode, heard: String, meant: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let material = "\(lang.rawValue)|\(heard.lowercased())|\(meant.lowercased())"
+        for byte in material.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return "corr-\(String(hash, radix: 16))"
     }
 
     private static func isUsefulVocabTerm(_ term: String) -> Bool {
@@ -127,7 +138,7 @@ public enum SpeakerMemoryLogic {
             return memory
         }
         let nextCorrection = LearnedCorrection(
-            id: "corr-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(4).lowercased())",
+            id: stableCorrectionId(lang: lang, heard: heard, meant: meant),
             heard: heard,
             meant: meant,
             lang: lang
@@ -145,8 +156,11 @@ public enum SpeakerMemoryLogic {
     }
 
     public static func removeVocabulary(_ memory: SpeakerMemory, _ value: String) -> SpeakerMemory {
+        let target = cleanShortTerm(value, maxLen: maxVocabTermLen).lowercased()
         var next = memory
-        next.vocabulary = memory.vocabulary.filter { $0 != value }
+        next.vocabulary = memory.vocabulary.filter {
+            cleanShortTerm($0, maxLen: maxVocabTermLen).lowercased() != target
+        }
         return next
     }
 

@@ -72,6 +72,28 @@ class CheckContractsTests(unittest.TestCase):
             errors = validate_repo(copy_root)
             self.assertTrue(any("defaultModel" in err for err in errors))
 
+    def test_detects_missing_openrouter_provider_in_capabilities(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            data.get("providers", {}).pop("openrouter", None)
+            fixture.write_text(json.dumps(data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("openrouter" in err for err in errors))
+
+    def test_detects_missing_default_stt_in_capabilities(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            self._copy_backend_subset(copy_root)
+            fixture = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            data["defaultStt"] = "soniox-stt-wrong"
+            fixture.write_text(json.dumps(data), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(any("defaultStt" in err for err in errors))
+
     def test_detects_missing_backend_guardrail_reason(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = Path(tmp) / "repo"

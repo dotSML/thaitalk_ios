@@ -20,13 +20,51 @@ export function isApiAuthConfigured(): boolean {
   return typeof raw === 'string' && raw.trim().length > 0;
 }
 
+/**
+ * In production a blank KHUU_API_TOKEN is a misconfiguration: protected API routes
+ * return 503 and protected WebSocket upgrades are rejected (fail closed). Development
+ * keeps the legacy unauthenticated behavior unless a token is configured.
+ */
+export function isProductionAuthMisconfigured(): boolean {
+  return isServerProduction() && !isApiAuthConfigured();
+}
+
+const LEGACY_WALKIE_TOKEN_WARN_INTERVAL_MS = 60_000;
+const lastLegacyWalkieWarnByContext = new Map<string, number>();
+
+/**
+ * Opt-in legacy rollout flag: when set to "1", Walkie member tokens are still
+ * accepted on AI/live routes (with a throttled warning). Default is deny.
+ */
+export function isLegacyWalkieTokenForAiAllowed(): boolean {
+  return process.env.ALLOW_WALKIE_TOKEN_FOR_AI === '1';
+}
+
+/**
+ * Logs a throttled warning when the deprecated Walkie-token bridge is used so
+ * operators can see remaining old clients before removing the flag.
+ */
+export function warnLegacyWalkieTokenUse(
+  context: string,
+  nowMs: number = Date.now()
+): void {
+  const key = context.slice(0, 64);
+  const last = lastLegacyWalkieWarnByContext.get(key) ?? 0;
+  if (nowMs - last < LEGACY_WALKIE_TOKEN_WARN_INTERVAL_MS) return;
+  lastLegacyWalkieWarnByContext.set(key, nowMs);
+  console.warn(
+    `[Khuu Security] Walkie member token accepted on ${key} via deprecated ALLOW_WALKIE_TOKEN_FOR_AI=1. ` +
+      'Migrate clients to send KHUU_API_TOKEN Bearer auth and unset the flag.'
+  );
+}
+
 function sha256Buffer(value: string): Buffer {
   return crypto.createHash('sha256').update(value, 'utf8').digest();
 }
 
 export function verifyApiToken(candidate: string | null | undefined): boolean {
   const configured = process.env.KHUU_API_TOKEN?.trim();
-  if (!configured) return true;
+  if (!configured) return !isServerProduction();
   if (typeof candidate !== 'string') return false;
   const trimmed = candidate.trim();
   if (!trimmed) return false;
@@ -116,7 +154,7 @@ export function verifySessionCookie(
   cookieHeader: string | string[] | undefined
 ): boolean {
   const configured = process.env.KHUU_API_TOKEN?.trim();
-  if (!configured) return true;
+  if (!configured) return !isServerProduction();
   const cookies = parseCookieHeader(cookieHeader);
   const candidate = cookies[SESSION_COOKIE_NAME];
   if (!candidate) return false;
@@ -152,7 +190,7 @@ export function extractWalkieMemberToken(
 export function isAuthorizedApiRequest(
   req: Pick<http.IncomingMessage, 'headers'>
 ): boolean {
-  if (!isApiAuthConfigured()) return true;
+  if (!isApiAuthConfigured()) return !isServerProduction();
   const bearer = extractBearerToken(req);
   if (bearer && verifyApiToken(bearer)) {
     return true;
@@ -165,6 +203,13 @@ export function requireApiAuth(
   res: Response,
   next: NextFunction
 ): void {
+  if (isProductionAuthMisconfigured()) {
+    res.status(503).json({
+      error: 'Server auth not configured.',
+      authRequired: true,
+    });
+    return;
+  }
   if (isAuthorizedApiRequest(req)) {
     next();
     return;
@@ -222,7 +267,7 @@ export function createResponseAbortController(res: Response): {
 }
 
 export function securityHeadersMiddleware(
-  _req: Request,
+  req: Request,
   res: Response,
   next: NextFunction
 ): void {
@@ -230,6 +275,15 @@ export function securityHeadersMiddleware(
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Permissions-Policy', 'geolocation=(), payment=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; frame-ancestors 'self'"
+  );
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  if (req.secure || (typeof proto === 'string' && proto.split(',')[0]?.trim() === 'https')) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 }
 
@@ -394,6 +448,19 @@ export async function verifyFirebaseIdToken(
   }
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
     return { ok: false, status: 401, error: 'Authentication token issued in the future.' };
+  }
+  if (payload.auth_time !== undefined) {
+    if (
+      typeof payload.auth_time !== 'number' ||
+      !Number.isFinite(payload.auth_time) ||
+      payload.auth_time > nowSec + 300
+    ) {
+      return { ok: false, status: 401, error: 'Authentication token has an invalid auth_time.' };
+    }
+    const MAX_AUTH_AGE_SEC = 7 * 24 * 60 * 60;
+    if (nowSec - payload.auth_time > MAX_AUTH_AGE_SEC) {
+      return { ok: false, status: 401, error: 'Authentication session is too old. Sign in again.' };
+    }
   }
   if (payload.email_verified !== true) {
     return { ok: false, status: 403, error: 'Verified Google account required.' };

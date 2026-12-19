@@ -153,18 +153,24 @@ export interface SonioxLiveBridgeController {
   sendAudioBase64: (base64Pcm16k: string) => void;
   onActivityEnd: () => void;
   onAudioStreamEnd: () => void;
-  onToneUpdate: (tone: ToneRegister) => void;
+  onToneUpdate: (
+    tone: ToneRegister
+  ) => LiveDevConfigUpdateResult | void;
   onGenderUpdate: (
     enSpeakerGender: SpeakerGender,
     thSpeakerGender: SpeakerGender
-  ) => void;
+  ) => LiveDevConfigUpdateResult | void;
   onVoiceOutputUpdate: (muted: boolean) => void;
   onContextSeed: (turns: ContextMessage[]) => void;
   onCancelPlayback: (turnId?: number) => void;
   onPlaybackState: (event: ClientPlaybackStateEvent) => void;
   onPlaybackProgress?: (event: LivePlaybackProgressEvent) => void;
-  updatePartnerProfile?: (profile: PartnerProfile | null) => void;
-  updateMemory?: (update: SanitizedMemoryUpdate) => void;
+  updatePartnerProfile?: (
+    profile: PartnerProfile | null
+  ) => LiveDevConfigUpdateResult | void;
+  updateMemory?: (
+    update: SanitizedMemoryUpdate
+  ) => LiveDevConfigUpdateResult | void;
   updateAmbient?: (update: SanitizedAmbientUpdate) => void;
   updateGatheringSpeaker?: (update: SanitizedGatheringSpeakerUpdate) => void;
   updateDevConfig?: (

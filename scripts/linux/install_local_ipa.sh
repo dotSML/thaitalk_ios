@@ -11,37 +11,50 @@ CANONICAL_SIDESTORE_URL="https://dotSML.github.io/thaitalk_ios/source.json"
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [RELEASE_TAG]
+Usage: $(basename "$0") [RELEASE_TAG] [--allow-unverified]
 
-Downloads unsigned Khuu.ipa (and verifies SHA-256 against source.json) into:
+Downloads unsigned Khuu.ipa and verifies its SHA-256 against source.json into:
   ${OUT_DIR}/Khuu.ipa
+Verification is mandatory unless --allow-unverified is explicitly passed.
 
 Environment overrides:
   KHUU_GH_REPO   GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
 
 Options:
-  -h, --help     Show this help message
+  --allow-unverified  Continue even if source.json or python3 is unavailable or
+                      has no matching sha256 entry (prints a loud warning)
+  -h, --help          Show this help message
 EOF
 }
 
 TAG=""
-case "${1:-}" in
-  -h|--help)
-    usage
-    exit 0
-    ;;
-  "")
-    TAG=""
-    ;;
-  -*)
-    echo "ERROR: Unknown option '${1}'." >&2
-    usage >&2
-    exit 1
-    ;;
-  *)
-    TAG="${1}"
-    ;;
-esac
+ALLOW_UNVERIFIED="false"
+while [[ $# -gt 0 ]]; do
+  case "${1}" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --allow-unverified)
+      ALLOW_UNVERIFIED="true"
+      shift
+      ;;
+    -*)
+      echo "ERROR: Unknown option '${1}'." >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [[ -n "${TAG}" ]]; then
+        echo "ERROR: Unexpected extra argument '${1}'." >&2
+        usage >&2
+        exit 1
+      fi
+      TAG="${1}"
+      shift
+      ;;
+  esac
+done
 
 if ! command -v gh >/dev/null 2>&1; then
   echo "ERROR: GitHub CLI (gh) is required." >&2
@@ -73,6 +86,7 @@ fi
 
 ACTUAL_SHA="$(sha256sum "${TMP_IPA}" | awk '{print $1}')"
 
+VERIFIED="false"
 if [[ -s "${TMP_SOURCE}" ]] && command -v python3 >/dev/null 2>&1; then
   EXPECTED_SHA="$(python3 -c '
 import json, sys
@@ -84,9 +98,10 @@ if not apps:
 versions = apps[0].get("versions", [])
 if tag:
     for v in versions:
-        if f"/{tag}/" in str(v.get("downloadURL", "")):
+        if f"/{tag}/" in str(v.get("downloadURL", "")) or v.get("version") == tag.lstrip("v"):
             print(v.get("sha256", ""))
             sys.exit(0)
+    sys.exit(0)
 if versions:
     print(versions[0].get("sha256", ""))
 ' "${TMP_SOURCE}" "${TAG}")"
@@ -99,11 +114,19 @@ if versions:
       exit 1
     fi
     echo "==> SHA-256 verified against source.json: ${ACTUAL_SHA}"
-  else
-    echo "[WARN] source.json did not contain a sha256 entry for verification; continuing."
+    VERIFIED="true"
   fi
-else
-  echo "[WARN] source.json not found on release; skipping SHA-256 manifest verification."
+fi
+
+if [[ "${VERIFIED}" != "true" ]]; then
+  if [[ "${ALLOW_UNVERIFIED}" == "true" ]]; then
+    echo "[WARN] SHA-256 manifest verification unavailable or no matching entry; continuing because --allow-unverified was passed."
+  else
+    echo "ERROR: Could not verify Khuu.ipa SHA-256 against source.json." >&2
+    echo "       Ensure the release includes source.json with a matching SHA-256 and python3 is installed," >&2
+    echo "       or re-run with --allow-unverified to accept the download unverified." >&2
+    exit 1
+  fi
 fi
 
 mkdir -p "${OUT_DIR}"

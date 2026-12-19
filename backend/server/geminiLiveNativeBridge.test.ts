@@ -52,6 +52,13 @@ interface Captured {
     targetLang?: LanguageCode;
   }>;
   telemetry: LiveTurnTelemetry[];
+  guardrail: Array<{
+    turnId?: number;
+    targetLang?: LanguageCode;
+    reason: string;
+    detail?: string;
+    action: string;
+  }>;
   errors: string[];
   closes: Array<{ code: number; reason: string }>;
 }
@@ -67,6 +74,7 @@ function makeOptions(
     audio: [],
     completes: [],
     telemetry: [],
+    guardrail: [],
     errors: [],
     closes: [],
   };
@@ -114,6 +122,14 @@ function makeOptions(
         targetLang: meta?.targetLang,
       }),
     onTurnTelemetry: (telemetry) => captured.telemetry.push(telemetry),
+    onGuardrailEvent: (event) =>
+      captured.guardrail.push({
+        turnId: event.turnId,
+        targetLang: event.targetLang,
+        reason: event.reason,
+        detail: event.detail,
+        action: event.action,
+      }),
     onRuntimeError: (message) => captured.errors.push(message),
     onRuntimeClose: (code, reason) => captured.closes.push({ code, reason }),
     openGeminiLiveNativeSession: async (params) => {
@@ -213,7 +229,7 @@ test('Live 1 Full bridge config, audio forwarding, transcripts, audio, and turn 
   assert.equal(session.closed, true);
 });
 
-test('Live 1 Full bridge buffers early auto-mode audio until language is known and resamples 8 kHz input', async () => {
+test('Live 1 Full bridge holds audio until matching output transcript validates, drops unvalidated audio, and resamples 8 kHz input', async () => {
   const session = makeFakeSession();
   const opened: OpenGeminiLiveNativeSessionParams[] = [];
   const { options, captured } = makeOptions(session, opened, {
@@ -234,7 +250,7 @@ test('Live 1 Full bridge buffers early auto-mode audio until language is known a
   assert.equal(forwarded.length, 8);
   assert.equal(forwarded.readInt16LE(4), 2000);
 
-  // Output audio arrives before input transcript: target language is unresolved.
+  // Output audio arrives before input/output transcript: held, never emitted unvalidated.
   emit(openedParams.callbacks, {
     modelTurn: { parts: [{ inlineData: { data: 'RUFSTFk=' } }] },
   });
@@ -242,9 +258,114 @@ test('Live 1 Full bridge buffers early auto-mode audio until language is known a
   emit(openedParams.callbacks, {
     inputTranscription: { text: 'Hello there' },
   });
+  assert.equal(captured.audio.length, 0);
+
+  // Matching validated output transcript releases the held audio for the turn.
+  emit(openedParams.callbacks, {
+    outputTranscription: { text: 'สวัสดีครับ' },
+  });
   assert.equal(captured.audio.length, 1);
   assert.equal(captured.audio[0]?.targetLang, 'th');
+  assert.ok(
+    captured.output.some((item) => item.text === 'สวัสดีครับ')
+  );
+
+  // Audio arriving with no transcript is dropped after the bounded hold budget.
+  emit(openedParams.callbacks, { turnComplete: true });
+  emit(openedParams.callbacks, {
+    modelTurn: { parts: [{ inlineData: { data: 'T1JPVw==' } }] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 520));
+  assert.equal(captured.audio.length, 1);
   controller.close();
+});
+
+test('Live 1 Full bridge rejects meta-commentary, echo, and guardrail-violating output with zero text/audio', async () => {
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened, {
+    direction: 'en-to-th',
+  });
+  const controller = await connectGeminiLiveNativeBridge(options);
+  const openedParams = opened[0]!;
+
+  emit(openedParams.callbacks, {
+    inputTranscription: { text: 'Hello' },
+  });
+  emit(openedParams.callbacks, {
+    outputTranscription: {
+      text: 'Sure, I can help you translate that! This phrase carries a warm nuance.',
+    },
+    modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+    turnComplete: true,
+  });
+  assert.equal(captured.output.length, 0);
+  assert.equal(captured.audio.length, 0);
+  assert.equal(captured.guardrail.length, 1);
+  assert.equal(captured.guardrail[0]?.action, 'rejected');
+  assert.equal(captured.completes.at(-1)?.empty, true);
+
+  // Same-language echo of the source speech is rejected (no echo audio/text).
+  emit(openedParams.callbacks, {
+    inputTranscription: { text: 'Good morning' },
+  });
+  emit(openedParams.callbacks, {
+    outputTranscription: { text: 'Good morning' },
+    modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+    turnComplete: true,
+  });
+  assert.equal(captured.output.length, 0);
+  assert.equal(captured.audio.length, 0);
+  assert.equal(captured.guardrail.length, 2);
+  assert.equal(captured.guardrail[1]?.reason, 'echo');
+
+  // Long guardrail-violating Thai output is rejected with no leaked output.
+  emit(openedParams.callbacks, {
+    inputTranscription: { text: 'Hi' },
+  });
+  emit(openedParams.callbacks, {
+    outputTranscription: {
+      text: 'สวัสดีครับ '.repeat(4) + 'This phrase carries a warm Thai nuance and explanation.',
+    },
+    modelTurn: { parts: [{ inlineData: { data: 'QkFE' } }] },
+    turnComplete: true,
+  });
+  assert.equal(captured.output.length, 0);
+  assert.equal(captured.audio.length, 0);
+  assert.equal(captured.guardrail.length, 3);
+  controller.close();
+});
+
+test('Live 1 Full bridge returns config restart acks and closes proactively on goAway', async () => {
+  const session = makeFakeSession();
+  const opened: OpenGeminiLiveNativeSessionParams[] = [];
+  const { options, captured } = makeOptions(session, opened);
+  const controller = await connectGeminiLiveNativeBridge(options);
+
+  const toneAck = controller.onToneUpdate('polite');
+  assert.ok(toneAck && 'pendingRestartKeys' in toneAck);
+  assert.ok(toneAck.pendingRestartKeys.includes('tone'));
+  const genderAck = controller.onGenderUpdate('female', 'male');
+  assert.ok(genderAck && 'pendingRestartKeys' in genderAck);
+  assert.ok(genderAck.pendingRestartKeys.includes('gender'));
+  const profileAck = controller.updatePartnerProfile?.({
+    politeParticle: 'khrap',
+    register: 'formal',
+    customGlossary: { Siam: 'สยาม' },
+  });
+  assert.ok(profileAck && 'pendingRestartKeys' in profileAck);
+  assert.ok(profileAck.pendingRestartKeys.includes('partnerProfile'));
+  const memoryAck = controller.updateMemory?.({
+    speakerMemory: { vocabulary: ['Siam'], corrections: [] },
+  });
+  assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
+  assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
+
+  opened[0]!.callbacks.onmessage({
+    goAway: { timeLeft: '10s' },
+  } as unknown as import('@google/genai').LiveServerMessage);
+  assert.equal(session.closed, true);
+  assert.equal(captured.closes.length, 1);
 });
 
 test('Live 1 Full bridge manual mode sends activityStart/activityEnd around each turn', async () => {
@@ -289,6 +410,9 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   // Normal model turn, then client cancels playback; remaining audio is dropped.
   emit(openedParams.callbacks, {
     interimInputTranscription: { text: 'Hello' },
+  });
+  emit(openedParams.callbacks, {
+    outputTranscription: { text: 'สวัสดีครับ' },
   });
   emit(openedParams.callbacks, {
     modelTurn: { parts: [{ inlineData: { data: 'T25F' } }] },

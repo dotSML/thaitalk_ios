@@ -22,6 +22,10 @@ public struct PartnerProfileCardView: View {
     public let onSwapGenders: () -> Void
     public let onSwapSides: () -> Void
     public let onOpenLiveSettings: () -> Void
+    /// Preferred voice-output toggle path (ConversationViewModel.toggleVoiceOutput) so turning
+    /// voice off flushes live playback and stops any active replay. Falls back to the binding +
+    /// persistence callback when the owner has not wired this hook yet.
+    public let onToggleVoiceOutput: (() -> Void)?
     public let onPersistSettings: () -> Void
     public let onPersistMemory: () -> Void
     public let onClose: () -> Void
@@ -50,6 +54,7 @@ public struct PartnerProfileCardView: View {
         onSwapGenders: @escaping () -> Void,
         onSwapSides: @escaping () -> Void,
         onOpenLiveSettings: @escaping () -> Void,
+        onToggleVoiceOutput: (() -> Void)? = nil,
         onPersistSettings: @escaping () -> Void,
         onPersistMemory: @escaping () -> Void,
         onClose: @escaping () -> Void
@@ -69,6 +74,7 @@ public struct PartnerProfileCardView: View {
         self.onSwapGenders = onSwapGenders
         self.onSwapSides = onSwapSides
         self.onOpenLiveSettings = onOpenLiveSettings
+        self.onToggleVoiceOutput = onToggleVoiceOutput
         self.onPersistSettings = onPersistSettings
         self.onPersistMemory = onPersistMemory
         self.onClose = onClose
@@ -214,8 +220,12 @@ public struct PartnerProfileCardView: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        autoPlayAudio.toggle()
-                        onPersistSettings()
+                        if let onToggleVoiceOutput {
+                            onToggleVoiceOutput()
+                        } else {
+                            autoPlayAudio.toggle()
+                            onPersistSettings()
+                        }
                     } label: {
                         Label(
                             autoPlayAudio ? copy.voiceOn : copy.textOnly,

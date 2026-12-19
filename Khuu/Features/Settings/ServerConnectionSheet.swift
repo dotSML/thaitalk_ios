@@ -1,7 +1,110 @@
 import KhuuCore
 import SwiftUI
-import Translation
 import UIKit
+import Darwin
+
+/// Cleartext HTTP/WS server URL policy (D5): only local/private-network hosts may use HTTP;
+/// public cleartext endpoints are rejected in Server & Audio settings.
+internal enum ServerCleartextPolicy {
+    static let rejectionMessage = "Cleartext HTTP is only allowed for localhost, loopback, private LAN, link-local, or .local addresses. Use HTTPS for public servers."
+
+    nonisolated static func violation(for rawURL: String) -> String? {
+        guard let normalized = KhuuURLBuilder.normalizeBaseURLString(rawURL, allowBareHost: true),
+              let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased() else {
+            return nil
+        }
+        guard scheme == "http" || scheme == "ws" else { return nil }
+        guard let host = components.host, isAllowedCleartextHost(host) else {
+            return rejectionMessage
+        }
+        return nil
+    }
+
+    nonisolated static func isAllowedCleartextHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return true
+        }
+        if host.hasSuffix(".local") {
+            return true
+        }
+        if let octets = parseIPv4(host) {
+            return isAllowedPrivateOrLinkLocalIPv4(octets)
+        }
+        let ipv6 = host.hasPrefix("[") && host.hasSuffix("]")
+            ? String(host.dropFirst().dropLast())
+            : host
+        if ipv6.contains(":") {
+            return isAllowedPrivateOrLinkLocalIPv6(ipv6)
+        }
+        return false
+    }
+
+    nonisolated private static func parseIPv4(_ host: String) -> [UInt8]? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [UInt8] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty,
+                  part.count <= 3,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = UInt8(part) else {
+                return nil
+            }
+            octets.append(value)
+        }
+        return octets
+    }
+
+    nonisolated private static func isAllowedPrivateOrLinkLocalIPv4(_ octets: [UInt8]) -> Bool {
+        guard octets.count == 4 else { return false }
+        switch (octets[0], octets[1]) {
+        case (127, _):
+            return true // loopback 127.0.0.0/8 (includes 127.0.0.1)
+        case (10, _):
+            return true // private 10.0.0.0/8
+        case (172, 16...31):
+            return true // private 172.16.0.0/12
+        case (192, 168):
+            return true // private 192.168.0.0/16
+        case (169, 254):
+            return true // link-local 169.254.0.0/16
+        default:
+            return false
+        }
+    }
+
+    nonisolated private static func isAllowedPrivateOrLinkLocalIPv6(_ host: String) -> Bool {
+        let withoutZone = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, withoutZone, &address) == 1 else { return false }
+        let bytes = withUnsafeBytes(of: address) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        // ::1 loopback
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+            return true
+        }
+        // fe80::/10 link-local
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 {
+            return true
+        }
+        // fc00::/7 unique local (ULA)
+        if (bytes[0] & 0xfe) == 0xfc {
+            return true
+        }
+        // IPv4-mapped ::ffff:a.b.c.d
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+            return isAllowedPrivateOrLinkLocalIPv4(Array(bytes[12..<16]))
+        }
+        return false
+    }
+}
 
 /// Server URL, Keychain Bearer API token ("Khuu Access"), iOS 26.2 audio route profile, and live provider status badges.
 public struct ServerConnectionSheet: View {
@@ -34,14 +137,21 @@ public struct ServerConnectionSheet: View {
         return String(format: "%.1f kHz", Double(hz) / 1000.0)
     }
 
-    private var isCleartextTokenTransmission: Bool {
-        let token = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty,
-              let normalized = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true),
+    private var cleartextPolicyMessage: String? {
+        ServerCleartextPolicy.violation(for: baseURLDraft)
+    }
+
+    private var isCleartextDraft: Bool {
+        guard let normalized = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true),
               let scheme = URLComponents(string: normalized)?.scheme?.lowercased() else {
             return false
         }
         return scheme == "http"
+    }
+
+    private var isCleartextTokenTransmission: Bool {
+        let token = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !token.isEmpty && isCleartextDraft && cleartextPolicyMessage == nil
     }
 
     private var hasUnsavedCredentialDrafts: Bool {
@@ -70,14 +180,7 @@ public struct ServerConnectionSheet: View {
     }
 
     public var body: some View {
-        if let offlineService {
-            sheetContent
-                .translationTask(offlineService.translationConfiguration) { session in
-                    await offlineService.handleTranslationTaskSession(SendableTranslationSession(session))
-                }
-        } else {
-            sheetContent
-        }
+        sheetContent
     }
 
     private var sheetContent: some View {
@@ -108,11 +211,21 @@ public struct ServerConnectionSheet: View {
                 }
 
                 Section("Khuu Backend Server") {
-                    if isCleartextTokenTransmission {
+                    if let policyMessage = cleartextPolicyMessage {
+                        KhuuAlertBanner(
+                            tone: .error,
+                            icon: "lock.slash.fill",
+                            message: policyMessage
+                        )
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                    } else if isCleartextDraft {
                         KhuuAlertBanner(
                             tone: .warning,
                             icon: "lock.open.fill",
-                            message: "Bearer token will be sent over cleartext HTTP. Use HTTPS unless this is a trusted local network."
+                            message: isCleartextTokenTransmission
+                                ? "Local cleartext HTTP: the Bearer token will be sent unencrypted. Use HTTPS unless this is a trusted local network."
+                                : "Local cleartext HTTP: traffic is not encrypted. Use HTTPS when possible."
                         )
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
@@ -194,7 +307,7 @@ public struct ServerConnectionSheet: View {
 
                 Section("Audio Routing Profile (iOS 26.2)") {
                     Picker("Profile", selection: Binding(
-                        get: { vm.audioRoute.activeProfile },
+                        get: { vm.selectedAudioProfile },
                         set: { vm.applyAudioProfile($0) }
                     )) {
                         ForEach(KhuuAudioProfile.allCases) { profile in
@@ -202,7 +315,7 @@ public struct ServerConnectionSheet: View {
                         }
                     }
 
-                    if vm.audioRoute.activeProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
+                    if vm.selectedAudioProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
                         LabeledContent("CarPlay Audio") {
                             if vm.audioRoute.isCarAudioRoute {
                                 Text(vm.audioRoute.carPortName ?? "Connected")
@@ -225,7 +338,7 @@ public struct ServerConnectionSheet: View {
                             vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
                         }
 
-                    if vm.audioRoute.activeProfile == .dualRouteWhisper {
+                    if vm.selectedAudioProfile == .dualRouteWhisper {
                         Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
                             ForEach(DualRouteOutputPolicy.allCases) { policy in
                                 Text(policy.displayName).tag(policy)
@@ -254,7 +367,7 @@ public struct ServerConnectionSheet: View {
                         )
                     }
 
-                    if vm.audioRoute.activeProfile == .sharedAirPods {
+                    if vm.selectedAudioProfile == .sharedAirPods {
                         Picker("Left AirPod Wearer", selection: $vm.settings.dualRouteWearer) {
                             Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
                             Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
@@ -430,7 +543,17 @@ public struct ServerConnectionSheet: View {
             statusMessage = KhuuAPIError.invalidBaseURL.localizedDescription
             return
         }
+        if let policyMessage = ServerCleartextPolicy.violation(for: normalizedURL) {
+            statusSuccess = false
+            statusMessage = policyMessage
+            return
+        }
         let tokenToCheck = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tokenToCheck.isEmpty else {
+            statusSuccess = false
+            statusMessage = "Enter the server API access token (KHUU_API_TOKEN) to continue."
+            return
+        }
 
         isTesting = true
         defer { isTesting = false }

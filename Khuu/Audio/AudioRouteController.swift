@@ -226,10 +226,21 @@ public struct CarAudioAutoSwitchTransition: Sendable, Equatable {
     }
 }
 
+/// Opaque token proving an audio activity (capture, playback, PTT, replay) is still active.
+/// Callers that begin an activity must end it so the controller can deactivate an idle session.
+public struct AudioRouteActivityToken: Hashable, Sendable {
+    public let id: UInt64
+
+    public init(id: UInt64) {
+        self.id = id
+    }
+}
+
 /// Manages `AVAudioSession` across Tabletop Speakerphone, Bluetooth Headset, CarPlay / Car Audio, and iOS 26.2 DualRoute.
 @MainActor
 @Observable
 public final class AudioRouteController {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioRouteController")
     private struct RouteSignature: Equatable {
         let inputPortName: String
         let outputPortSummary: String
@@ -266,6 +277,8 @@ public final class AudioRouteController {
     public private(set) var outputLatencyMs: Int = 120
     public private(set) var fallbackNotice: String?
     public private(set) var lastError: String?
+    /// True while this controller has successfully configured and activated `AVAudioSession`.
+    public private(set) var isSessionActive: Bool = false
     /// True for external/wireless output routes where hardware AEC can lose its reference signal.
     public private(set) var isExternalPlaybackRoute: Bool = false
     /// When true, AdaptiveEchoShield automatically widens its post-playback capture gate.
@@ -297,7 +310,8 @@ public final class AudioRouteController {
 
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
-    private var isSessionDesiredActive = false
+    /// True when an active audio flow wants the session active; false while idle or after failure/deactivate.
+    public private(set) var isSessionDesiredActive = false
     private var isMicModeProbeActive = false
     private var micModeProbeGeneration: UInt64 = 0
     private var stopMicModeProbeHandler: (@MainActor () -> Void)?
@@ -311,6 +325,8 @@ public final class AudioRouteController {
     private var sharedAirPodsRecheckTask: Task<Void, Never>?
     private var sharedAirPodsRecheckGeneration: UInt64 = 0
     private var isSharedAirPodsSessionConfigured = false
+    private var activeActivityTokens: Set<UInt64> = []
+    private var nextActivityTokenId: UInt64 = 0
 
     public init() {
         refreshRouteSnapshot()
@@ -372,10 +388,75 @@ public final class AudioRouteController {
             : .noHeadphoneOutput
     }
 
+    /// True while any caller-held activity token or the mic-mode probe is active.
+    public var hasActiveAudioActivity: Bool {
+        !activeActivityTokens.isEmpty || isMicModeProbeActive
+    }
+
+    /// Number of active caller-held activity tokens (useful for diagnostics/tests).
+    public var activeAudioActivityCount: Int {
+        activeActivityTokens.count
+    }
+
+    /// Registers an active audio activity (capture, PTT, replay). Callers should call
+    /// `ensureActive(profile:intent:)` when starting capture/playback and release the token
+    /// via `endAudioActivity(_:)` when done so an idle session can be deactivated.
+    @discardableResult
+    public func beginAudioActivity() -> AudioRouteActivityToken {
+        nextActivityTokenId &+= 1
+        let token = AudioRouteActivityToken(id: nextActivityTokenId)
+        activeActivityTokens.insert(token.id)
+        return token
+    }
+
+    /// Ends a previously begun activity. Idempotent: ending an unknown/already-ended token is a no-op.
+    /// When `deactivateIfIdle` is true (default) and no activities remain, deactivates the session.
+    public func endAudioActivity(
+        _ token: AudioRouteActivityToken,
+        deactivateIfIdle: Bool = true
+    ) {
+        guard activeActivityTokens.remove(token.id) != nil else { return }
+        if deactivateIfIdle && activeActivityTokens.isEmpty && !isMicModeProbeActive && !isPreparingMicrophoneMode {
+            deactivate()
+        }
+    }
+
+    /// Deactivates the session only when no explicit activity or mic-mode probe is active.
+    public func releaseActivityIfIdle() {
+        guard activeActivityTokens.isEmpty, !isMicModeProbeActive, !isPreparingMicrophoneMode else { return }
+        deactivate()
+    }
+
+    /// Updates the user's preferred profile without activating `AVAudioSession` when idle.
+    /// If audio is currently active (or a session is desired active), re-applies immediately.
+    public func setPreferredProfile(_ profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+        if isSessionDesiredActive || isSessionActive || !activeActivityTokens.isEmpty || isMicModeProbeActive {
+            ensureActive(profile: profile, intent: intent)
+            return
+        }
+        guard activeProfile != profile || activeCaptureIntent != intent else { return }
+        if !isApplyingAutoCarSwitch {
+            if isCarAudioAvailable && profile != .carAudio {
+                userOverrodeInCarSession = true
+                savedPreCarProfile = nil
+            } else if profile == .carAudio {
+                userOverrodeInCarSession = false
+            }
+        }
+        activeProfile = profile
+        activeCaptureIntent = intent
+        effectiveProfile = profile
+        fallbackNotice = nil
+        lastError = nil
+        refreshRouteSnapshot()
+        onRouteDidChange?()
+    }
+
     /// Ensures the requested audio profile is active without redundantly reconfiguring
     /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
     public func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
         if isSessionConfiguredForEffectiveProfile,
+           isSessionActive,
            activeProfile == profile,
            activeCaptureIntent == intent,
            !isMicModeProbeActive,
@@ -400,6 +481,7 @@ public final class AudioRouteController {
             }
         }
         isSessionConfiguredForEffectiveProfile = false
+        isSessionActive = false
         isSessionDesiredActive = true
         activeProfile = profile
         activeCaptureIntent = intent
@@ -490,8 +572,18 @@ public final class AudioRouteController {
                 }
             }
             isSessionConfiguredForEffectiveProfile = true
+            isSessionActive = true
         } catch {
             lastError = "Audio session error: \(error.localizedDescription)"
+            // Do not leave stale desired-active state behind: a failed apply must not cause
+            // later route/active notifications to auto-reapply or keep an idle session alive.
+            cancelSharedAirPodsRechecks()
+            isSharedAirPodsSessionConfigured = false
+            isDualRouteActive = false
+            isSessionDesiredActive = false
+            isSessionConfiguredForEffectiveProfile = false
+            isSessionActive = false
+            attemptSessionDeactivation(session: session, context: "apply failure")
         }
 
         lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
@@ -499,13 +591,39 @@ public final class AudioRouteController {
         onRouteDidChange?()
     }
 
+    /// Robust, idempotent teardown: cancels mic-mode probe and Shared AirPods recheck tasks,
+    /// resets desired/configured session state, and deactivates the hardware session if it was active.
     public func deactivate() {
         stopMicrophoneModeProbe()
         cancelSharedAirPodsRechecks()
+        activeActivityTokens.removeAll(keepingCapacity: false)
+        let shouldDeactivateHardware = isSessionActive
+            || isSessionDesiredActive
+            || isSessionConfiguredForEffectiveProfile
         isSharedAirPodsSessionConfigured = false
+        isDualRouteActive = false
+        isSharedAirPodsStereoReady = false
         isSessionDesiredActive = false
         isSessionConfiguredForEffectiveProfile = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        isSessionActive = false
+        isApplyingAutoCarSwitch = false
+        fallbackNotice = nil
+        lastError = nil
+        if shouldDeactivateHardware {
+            attemptSessionDeactivation(session: AVAudioSession.sharedInstance(), context: "deactivate")
+        }
+        refreshRouteSnapshot()
+    }
+
+    private func attemptSessionDeactivation(session: AVAudioSession, context: String) {
+        do {
+            try session.setActive(false, options: [.notifyOthersOnDeactivation])
+        } catch {
+            // Passing `false`/already-inactive sessions can throw; log for diagnostics instead of swallowing.
+            Self.logger.debug(
+                "Audio session deactivation during \(context, privacy: .public) skipped/failed: \(error.localizedDescription, privacy: .public)"
+            )
+        }
     }
 
     public func setHardwareInputMuted(_ muted: Bool) {
@@ -873,8 +991,22 @@ public final class AudioRouteController {
         }
         let switchedToCar = target == .carAudio
         let portLabel = carPortName
+        let isAudioActive = isSessionDesiredActive
+            || isSessionActive
+            || !activeActivityTokens.isEmpty
+            || isMicModeProbeActive
         isApplyingAutoCarSwitch = true
-        apply(profile: target, intent: activeCaptureIntent)
+        if isAudioActive {
+            apply(profile: target, intent: activeCaptureIntent)
+        } else {
+            // Update the preferred profile without activating AVAudioSession while idle.
+            activeProfile = target
+            effectiveProfile = target
+            fallbackNotice = nil
+            lastError = nil
+            refreshRouteSnapshot()
+            onRouteDidChange?()
+        }
         isApplyingAutoCarSwitch = false
         onAutoCarProfileChanged?(switchedToCar, portLabel)
         return true
@@ -922,6 +1054,7 @@ public final class AudioRouteController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isSessionConfiguredForEffectiveProfile = false
+                    self.isSessionActive = false
                     if self.isSessionDesiredActive {
                         self.apply(profile: self.activeProfile, intent: self.activeCaptureIntent)
                     } else {
@@ -1063,6 +1196,7 @@ public final class AudioRouteController {
         switch type {
         case .began:
             isSessionConfiguredForEffectiveProfile = false
+            isSessionActive = false
             onInterruptionChanged?(true, false)
         case .ended:
             let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)

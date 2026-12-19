@@ -571,6 +571,100 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     public var engine: String?
     public var engineSubMode: String?
     public var timestamp: Double?
+
+    public init(
+        turnId: Int? = nil,
+        sttBackend: String? = nil,
+        sttRegion: String? = nil,
+        sttLagMs: Double? = nil,
+        turnDurationMs: Double? = nil,
+        rawAvgConfidence: Double? = nil,
+        calibratedConfidence: Double? = nil,
+        mtModel: String? = nil,
+        mtUsedFallback: Bool? = nil,
+        mtTtftMs: Double? = nil,
+        mtDurationMs: Double? = nil,
+        ttsFirstAudioMs: Double? = nil,
+        e2eMs: Double? = nil,
+        rtf: Double? = nil,
+        rollingMedianRtf: Double? = nil,
+        shedLoad: Bool? = nil,
+        queueDepth: Int? = nil,
+        dropReason: String? = nil,
+        guardrailRejectCount: Int? = nil,
+        firstAudioLatencyMs: Double? = nil,
+        engine: String? = nil,
+        engineSubMode: String? = nil,
+        timestamp: Double? = nil
+    ) {
+        self.turnId = turnId
+        self.sttBackend = sttBackend
+        self.sttRegion = sttRegion
+        self.sttLagMs = sttLagMs
+        self.turnDurationMs = turnDurationMs
+        self.rawAvgConfidence = rawAvgConfidence
+        self.calibratedConfidence = calibratedConfidence
+        self.mtModel = mtModel
+        self.mtUsedFallback = mtUsedFallback
+        self.mtTtftMs = mtTtftMs
+        self.mtDurationMs = mtDurationMs
+        self.ttsFirstAudioMs = ttsFirstAudioMs
+        self.e2eMs = e2eMs
+        self.rtf = rtf
+        self.rollingMedianRtf = rollingMedianRtf
+        self.shedLoad = shedLoad
+        self.queueDepth = queueDepth
+        self.dropReason = dropReason
+        self.guardrailRejectCount = guardrailRejectCount
+        self.firstAudioLatencyMs = firstAudioLatencyMs
+        self.engine = engine
+        self.engineSubMode = engineSubMode
+        self.timestamp = timestamp
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case turnId, sttBackend, sttRegion, sttLagMs, turnDurationMs
+        case rawAvgConfidence, calibratedConfidence, mtModel, mtUsedFallback
+        case mtTtftMs, mtDurationMs, ttsFirstAudioMs, e2eMs, rtf, rollingMedianRtf
+        case shedLoad, queueDepth, dropReason, guardrailRejectCount
+        case firstAudioLatencyMs, engine, engineSubMode, timestamp
+    }
+
+    private static func lossy<T: Decodable>(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        _ key: CodingKeys
+    ) -> T? {
+        try? container.decode(T.self, forKey: key)
+    }
+
+    /// Per-field tolerant decoding: one malformed telemetry value becomes `nil`
+    /// instead of rejecting the whole `turnComplete` frame.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        turnId = Self.lossy(c, .turnId)
+        sttBackend = Self.lossy(c, .sttBackend)
+        sttRegion = Self.lossy(c, .sttRegion)
+        sttLagMs = Self.lossy(c, .sttLagMs)
+        turnDurationMs = Self.lossy(c, .turnDurationMs)
+        rawAvgConfidence = Self.lossy(c, .rawAvgConfidence)
+        calibratedConfidence = Self.lossy(c, .calibratedConfidence)
+        mtModel = Self.lossy(c, .mtModel)
+        mtUsedFallback = Self.lossy(c, .mtUsedFallback)
+        mtTtftMs = Self.lossy(c, .mtTtftMs)
+        mtDurationMs = Self.lossy(c, .mtDurationMs)
+        ttsFirstAudioMs = Self.lossy(c, .ttsFirstAudioMs)
+        e2eMs = Self.lossy(c, .e2eMs)
+        rtf = Self.lossy(c, .rtf)
+        rollingMedianRtf = Self.lossy(c, .rollingMedianRtf)
+        shedLoad = Self.lossy(c, .shedLoad)
+        queueDepth = Self.lossy(c, .queueDepth)
+        dropReason = Self.lossy(c, .dropReason)
+        guardrailRejectCount = Self.lossy(c, .guardrailRejectCount)
+        firstAudioLatencyMs = Self.lossy(c, .firstAudioLatencyMs)
+        engine = Self.lossy(c, .engine)
+        engineSubMode = Self.lossy(c, .engineSubMode)
+        timestamp = Self.lossy(c, .timestamp)
+    }
 }
 
 public enum LiveStreamState: String, Codable, Sendable {

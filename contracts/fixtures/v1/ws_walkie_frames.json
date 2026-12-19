@@ -48,9 +48,6 @@
         "status": "speaking",
         "voiceAutoPlay": true,
         "pushEnabled": false,
-        "pushEndpoint": "",
-        "pushP256dh": "",
-        "pushAuth": "",
         "lastSeenAtMs": 1765860020000,
         "updatedAtMs": 1765860020000
       }
@@ -64,11 +61,14 @@
         "senderName": "Alex",
         "roomCreatorUid": "dev_creator001",
         "roomPartnerUid": "dev_partner001",
-        "allowedUids": ["dev_creator001", "dev_partner001"],
+        "allowedUids": [
+          "dev_creator001",
+          "dev_partner001"
+        ],
         "sourceLang": "en",
         "targetLang": "th",
         "originalText": "See you soon",
-        "translatedText": "แล้วเจอกันนะ",
+        "translatedText": "\u0e41\u0e25\u0e49\u0e27\u0e40\u0e08\u0e2d\u0e01\u0e31\u0e19\u0e19\u0e30",
         "phonetic": "laeo choe kan na",
         "tone": "couple",
         "inputMode": "voice",
@@ -84,19 +84,29 @@
         "senderName": "Alex",
         "roomCreatorUid": "dev_creator001",
         "roomPartnerUid": "dev_partner001",
-        "allowedUids": ["dev_creator001", "dev_partner001"],
+        "allowedUids": [
+          "dev_creator001",
+          "dev_partner001"
+        ],
         "sourceLang": "en",
         "targetLang": "th",
         "originalText": "See you at 7",
-        "translatedText": "เจอกันทุ่มนึงนะ",
+        "translatedText": "\u0e40\u0e08\u0e2d\u0e01\u0e31\u0e19\u0e17\u0e38\u0e48\u0e21\u0e19\u0e36\u0e07\u0e19\u0e30",
         "phonetic": "choe kan thum nueng na",
         "tone": "couple",
         "inputMode": "voice",
         "clientCreatedAtMs": 1765860025000
       }
     },
-    { "type": "messagesCleared" },
-    { "type": "pong" },
-    { "type": "error", "error": "Walkie room unavailable." }
+    {
+      "type": "messagesCleared"
+    },
+    {
+      "type": "pong"
+    },
+    {
+      "type": "error",
+      "error": "Walkie room unavailable."
+    }
   ]
 }

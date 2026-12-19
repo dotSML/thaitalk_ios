@@ -91,8 +91,31 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     private var nextSlotId: UInt64 = 0
     private var pendingTranslation: PendingWaiter<String, Error>?
     private var inFlightTranslation: PendingWaiter<String, Error>?
+    private var pendingTranslationSource: LanguageCode?
+    private var pendingTranslationTarget: LanguageCode?
     private var pendingDownload: PendingWaiter<Bool, Never>?
     private var inFlightDownload: PendingWaiter<Bool, Never>?
+
+    internal enum PendingWorkKind: Equatable {
+        case translation
+        case download
+        case none
+    }
+
+    internal nonisolated static func makeCancellableTimeoutTask(
+        delayMs: Int,
+        onTimeout: @escaping @MainActor @Sendable () -> Void
+    ) -> Task<Void, Never> {
+        Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            onTimeout()
+        }
+    }
 
     public override init() {
         super.init()
@@ -221,12 +244,15 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 }
                 displacePendingDownload()
                 let waiter = PendingWaiter<Bool, Never>(id: slotId, continuation: continuation)
-                waiter.setTimeoutTask(Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(120))
+                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: 120_000) { [weak self] in
                     self?.completePendingDownload(slotId: slotId, installed: false)
                 })
                 pendingDownload = waiter
-                triggerTranslationTask(source: .en, target: .th)
+                // If a time-sensitive translation is already queued, preserve its direction so
+                // the shared host serves it first with the correct session configuration.
+                let source = pendingTranslationSource ?? .en
+                let target = pendingTranslationTarget ?? .th
+                triggerTranslationTask(source: source, target: target)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -261,6 +287,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     private func completePendingTranslation(slotId: UInt64, result: Result<String, Error>) {
         if let current = pendingTranslation, current.id == slotId {
             pendingTranslation = nil
+            pendingTranslationSource = nil
+            pendingTranslationTarget = nil
             current.settle(result)
             return
         }
@@ -273,6 +301,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     private func displacePendingTranslation() {
         if let pending = pendingTranslation {
             pendingTranslation = nil
+            pendingTranslationSource = nil
+            pendingTranslationTarget = nil
             pending.settle(.failure(CancellationError()))
         }
         if let inFlight = inFlightTranslation {
@@ -294,6 +324,51 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
             || inFlightTranslation != nil
             || pendingDownload != nil
             || inFlightDownload != nil
+    }
+
+    internal var pendingWorkSnapshotForTesting: (translation: Bool, download: Bool) {
+        (
+            pendingTranslation != nil || inFlightTranslation != nil,
+            pendingDownload != nil || inFlightDownload != nil
+        )
+    }
+
+    /// Priority decision for the shared `.translationTask` host: serve time-sensitive
+    /// translation requests before pack downloads when both are pending.
+    internal var nextPendingSlotForTesting: PendingWorkKind {
+        if pendingTranslation != nil { return .translation }
+        if pendingDownload != nil { return .download }
+        return .none
+    }
+
+    internal func enqueuePendingTranslationForTesting(text: String) -> Task<String, Error> {
+        nextSlotId &+= 1
+        let slotId = nextSlotId
+        return Task { @MainActor [weak self] in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                guard let self else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let waiter = PendingWaiter<String, Error>(id: slotId, text: text, continuation: continuation)
+                self.pendingTranslation = waiter
+            }
+        }
+    }
+
+    internal func enqueuePendingDownloadForTesting() -> Task<Bool, Never> {
+        nextSlotId &+= 1
+        let slotId = nextSlotId
+        return Task { @MainActor [weak self] in
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                guard let self else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let waiter = PendingWaiter<Bool, Never>(id: slotId, continuation: continuation)
+                self.pendingDownload = waiter
+            }
+        }
     }
 
     public func translateText(
@@ -356,8 +431,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                 }
                 displacePendingTranslation()
                 let waiter = PendingWaiter<String, Error>(id: slotId, text: clean, continuation: continuation)
-                waiter.setTimeoutTask(Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(25))
+                waiter.setTimeoutTask(Self.makeCancellableTimeoutTask(delayMs: 25_000) { [weak self] in
                     self?.completePendingTranslation(
                         slotId: slotId,
                         result: .failure(
@@ -370,6 +444,8 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
                     )
                 })
                 pendingTranslation = waiter
+                pendingTranslationSource = sourceLang
+                pendingTranslationTarget = targetLang
                 triggerTranslationTask(source: sourceLang, target: targetLang)
             }
         } onCancel: {
@@ -379,55 +455,71 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
 
-    /// Invoked by `RootContentView`'s `.translationTask(offlineService.translationConfiguration)`.
-    internal nonisolated func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
-        let session = box.session
+    /// Handles a translation request slot against an injected translate operation.
+    internal nonisolated func processPendingTranslation(
+        using translate: @escaping @Sendable (String) async throws -> String
+    ) async {
+        let translationSlot: (String, PendingWaiter<String, Error>)? = await MainActor.run {
+            guard let item = self.pendingTranslation else { return nil }
+            self.pendingTranslation = nil
+            self.pendingTranslationSource = nil
+            self.pendingTranslationTarget = nil
+            self.inFlightTranslation = item
+            return (item.text ?? "", item)
+        }
+        guard let (text, item) = translationSlot else { return }
+        do {
+            let translated = try await translate(text)
+            await refreshPackStatus()
+            await MainActor.run {
+                if self.inFlightTranslation === item { self.inFlightTranslation = nil }
+                item.settle(.success(translated))
+            }
+        } catch {
+            await MainActor.run {
+                if self.inFlightTranslation === item { self.inFlightTranslation = nil }
+                item.settle(.failure(error))
+            }
+        }
+    }
 
+    /// Handles a pack download slot against an injected prepare operation.
+    internal nonisolated func processPendingDownload(
+        using prepare: @escaping @Sendable () async throws -> Void
+    ) async {
         let downloadSlot: PendingWaiter<Bool, Never>? = await MainActor.run {
             guard let item = self.pendingDownload else { return nil }
             self.pendingDownload = nil
             self.inFlightDownload = item
             return item
         }
-        if let item = downloadSlot {
-            do {
-                try await session.prepareTranslation()
-                await refreshPackStatus()
-                let installed = await MainActor.run { self.packStatus == .installed }
-                await MainActor.run {
-                    if self.inFlightDownload === item { self.inFlightDownload = nil }
-                    item.settle(.success(installed))
-                }
-            } catch {
-                await refreshPackStatus()
-                await MainActor.run {
-                    if self.inFlightDownload === item { self.inFlightDownload = nil }
-                    item.settle(.success(false))
-                }
+        guard let item = downloadSlot else { return }
+        do {
+            try await prepare()
+            await refreshPackStatus()
+            let installed = await MainActor.run { self.packStatus == .installed }
+            await MainActor.run {
+                if self.inFlightDownload === item { self.inFlightDownload = nil }
+                item.settle(.success(installed))
             }
-            return
+        } catch {
+            await refreshPackStatus()
+            await MainActor.run {
+                if self.inFlightDownload === item { self.inFlightDownload = nil }
+                item.settle(.success(false))
+            }
         }
+    }
 
-        let translationSlot: (String, PendingWaiter<String, Error>)? = await MainActor.run {
-            guard let item = self.pendingTranslation else { return nil }
-            self.pendingTranslation = nil
-            self.inFlightTranslation = item
-            return (item.text ?? "", item)
+    /// Invoked by `RootContentView`'s `.translationTask(offlineService.translationConfiguration)`.
+    internal nonisolated func handleTranslationTaskSession(_ box: SendableTranslationSession) async {
+        // Translation requests are time-sensitive and win priority; a pending pack download
+        // is then served in the same session so concurrent download/translation work never starves.
+        await processPendingTranslation { text in
+            try await box.session.translate(text).targetText
         }
-        if let (text, item) = translationSlot {
-            do {
-                let response = try await session.translate(text)
-                await refreshPackStatus()
-                await MainActor.run {
-                    if self.inFlightTranslation === item { self.inFlightTranslation = nil }
-                    item.settle(.success(response.targetText))
-                }
-            } catch {
-                await MainActor.run {
-                    if self.inFlightTranslation === item { self.inFlightTranslation = nil }
-                    item.settle(.failure(error))
-                }
-            }
+        await processPendingDownload {
+            try await box.session.prepareTranslation()
         }
     }
 

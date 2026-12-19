@@ -27,7 +27,7 @@ export function getServerReleaseInfo(
           fs.readFileSync(versionManifestPath, 'utf8')
         ) as { version?: string; buildId?: string; builtAt?: string };
         const info: ServerReleaseInfo = {
-          version: parsed.version || '1.9.4',
+          version: parsed.version || '1.9.69',
           buildId: parsed.buildId || 'prod',
           builtAt: parsed.builtAt || new Date().toISOString(),
         };
@@ -44,7 +44,7 @@ export function getServerReleaseInfo(
       fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8')
     ) as { version?: string };
     const info: ServerReleaseInfo = {
-      version: pkg.version || '1.9.4',
+      version: pkg.version || '1.9.69',
       buildId: isProduction ? 'prod' : 'dev',
       builtAt: new Date().toISOString(),
     };
@@ -54,7 +54,7 @@ export function getServerReleaseInfo(
     return info;
   } catch {
     return {
-      version: '1.9.4',
+      version: '1.9.69',
       buildId: isProduction ? 'prod' : 'dev',
       builtAt: new Date().toISOString(),
     };
@@ -110,7 +110,7 @@ function getOrCreateGeminiClient(version: GeminiApiVersion): GoogleGenAI {
     ...(version === 'default' ? {} : { apiVersion: version }),
     httpOptions: {
       headers: {
-        'User-Agent': 'khuu-server/1.9.4',
+        'User-Agent': 'khuu-server/1.9.69',
       },
     },
   });

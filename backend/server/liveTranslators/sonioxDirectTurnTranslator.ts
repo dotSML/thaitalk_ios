@@ -42,6 +42,7 @@ import {
   synthesizeNativeSpeech,
 } from '../translationService.ts';
 import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
+import { applyPartnerProfileToInstruction } from './liveTurnPrompts.ts';
 
 const FALLBACK_HTTP_TTS_TIMEOUT_MS = 10_500;
 
@@ -795,18 +796,21 @@ export function createSonioxDirectTurnTranslator(
       targetLang === 'th' ? 'to-th' : 'to-partner';
 
     try {
-      const systemInstruction = buildSonioxToGeminiLiveSystemInstruction({
-        partnerLang: host.params.partnerLang,
-        tone: currentTone,
-        enSpeakerGender: currentEnGender,
-        thSpeakerGender: currentThGender,
-        enSpeakerName: host.params.enSpeakerName,
-        thSpeakerName: host.params.thSpeakerName,
-        speakerMemory: host.getEffectiveSpeakerMemory(),
-        scenePreset: host.getScenePreset(),
-        outputMode: 'text',
-        directionLock,
-      });
+      const systemInstruction = applyPartnerProfileToInstruction(
+        buildSonioxToGeminiLiveSystemInstruction({
+          partnerLang: host.params.partnerLang,
+          tone: currentTone,
+          enSpeakerGender: currentEnGender,
+          thSpeakerGender: currentThGender,
+          enSpeakerName: host.params.enSpeakerName,
+          thSpeakerName: host.params.thSpeakerName,
+          speakerMemory: host.getEffectiveSpeakerMemory(),
+          scenePreset: host.getScenePreset(),
+          outputMode: 'text',
+          directionLock,
+        }),
+        host.getPartnerProfile()
+      );
       const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({
         text: state.sourceText,
         sourceLang,

@@ -485,7 +485,13 @@ public enum ServerLiveFrame: Sendable, Equatable {
         sttRegion: String?,
         engine: String? = nil,
         engineSubMode: String? = nil,
-        appliedDevConfig: ServerDevConfig? = nil
+        appliedDevConfig: ServerDevConfig? = nil,
+        direction: LiveDirection? = nil,
+        turnMode: String? = nil,
+        tone: ToneRegister? = nil,
+        proModel: LiveModelId? = nil,
+        proTts: LiveTtsBackend? = nil,
+        liveStt: LiveSttBackend? = nil
     )
     case inputTranscript(
         text: String,
@@ -565,12 +571,18 @@ public enum ServerLiveFrame: Sendable, Equatable {
             let p = try decoder.decode(ReadyPayload.self, from: data)
             return .ready(
                 model: p.model ?? "",
-                liveModel: p.liveModel.flatMap(LiveModelId.init(rawValue:)),
+                liveModel: p.liveModel.flatMap(Self.readyLiveModel),
                 liveTts: p.liveTts.flatMap(LiveTtsBackend.init(rawValue:)),
                 sttRegion: p.sttRegion,
                 engine: p.engine,
                 engineSubMode: p.engineSubMode,
-                appliedDevConfig: p.appliedDevConfig
+                appliedDevConfig: p.appliedDevConfig,
+                direction: p.direction.flatMap(LiveDirection.init(rawValue:)),
+                turnMode: p.turnMode,
+                tone: p.tone.flatMap(ToneRegister.init(rawValue:)),
+                proModel: p.proModel.flatMap(Self.readyLiveModel),
+                proTts: p.proTts.flatMap(LiveTtsBackend.init(rawValue:)),
+                liveStt: p.liveStt.flatMap(LiveSttBackend.init(rawValue:))
             )
         case "inputTranscript":
             let p = try decoder.decode(InputTranscriptPayload.self, from: data)
@@ -701,6 +713,21 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let liveTts: String?
         let sttRegion: String?
         let appliedDevConfig: ServerDevConfig?
+        let direction: String?
+        let turnMode: String?
+        let tone: String?
+        let proModel: String?
+        let proTts: String?
+        let liveStt: String?
+    }
+
+    /// Maps legacy persisted `gemini-4-live` ready frames to the canonical native
+    /// `gemini-live-1` model id; unknown future ids still decode to nil.
+    private static func readyLiveModel(_ raw: String) -> LiveModelId? {
+        if raw == LiveModelId.gemini4Live.rawValue {
+            return .geminiLive1
+        }
+        return LiveModelId(rawValue: raw)
     }
 
     private struct InputTranscriptPayload: Decodable {
@@ -778,6 +805,27 @@ public enum ServerLiveFrame: Sendable, Equatable {
             case turnSeq = "turn_seq"
             case segmentId = "segment_id"
         }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            empty = try c.decodeIfPresent(Bool.self, forKey: .empty)
+            turnId = try c.decodeIfPresent(Int.self, forKey: .turnId)
+            sourceLang = try c.decodeIfPresent(String.self, forKey: .sourceLang)
+            targetLang = try c.decodeIfPresent(String.self, forKey: .targetLang)
+            echoFiltered = try c.decodeIfPresent(Bool.self, forKey: .echoFiltered)
+            avgConfidence = try c.decodeIfPresent(Double.self, forKey: .avgConfidence)
+            uncertainSpans = try c.decodeIfPresent([UncertainSpan].self, forKey: .uncertainSpans)
+            speakingRateWpm = try c.decodeIfPresent(Double.self, forKey: .speakingRateWpm)
+            speakerId = try c.decodeIfPresent(String.self, forKey: .speakerId)
+            speakerLabel = try c.decodeIfPresent(String.self, forKey: .speakerLabel)
+            speakerColorIndex = try c.decodeIfPresent(Int.self, forKey: .speakerColorIndex)
+            speakerVoiceStatus = try c.decodeIfPresent(String.self, forKey: .speakerVoiceStatus)
+            // Malformed telemetry (wrong container or fields) degrades to nil/partial
+            // instead of rejecting the whole turnComplete frame.
+            telemetry = try? c.decode(LiveTurnTelemetry.self, forKey: .telemetry)
+            turnSeq = try c.decodeIfPresent(Int.self, forKey: .turnSeq)
+            segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+        }
     }
 
     private struct GuardrailEventPayload: Decodable {
@@ -805,6 +853,15 @@ public enum ServerLiveFrame: Sendable, Equatable {
 
     private struct DevTelemetryPayload: Decodable {
         let telemetry: LiveTurnTelemetry?
+
+        private enum CodingKeys: String, CodingKey {
+            case telemetry
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            telemetry = try? c.decode(LiveTurnTelemetry.self, forKey: .telemetry)
+        }
     }
 
     private struct DevConfigAckPayload: Decodable {
@@ -885,76 +942,82 @@ public enum WalkieServerEvent: Sendable, Equatable {
         return nil
     }
 
-    public static func decode(from data: Data) throws -> WalkieServerEvent {
-        let raw = try JSONDecoder().decode(RawWalkieEvent.self, from: data)
-        switch raw.type {
-        case "snapshot":
-            if let room = raw.room, let slot = raw.slot {
-                return .snapshot(
-                    room: room,
-                    slot: slot,
-                    members: raw.members ?? [:],
-                    messages: raw.messages ?? []
-                )
-            }
-            return .unknown("snapshot")
-        case "roomUpdated":
-            if let room = raw.room { return .roomUpdated(room) }
-            return .unknown("roomUpdated")
-        case "memberUpdated":
-            if let member = raw.member { return .memberUpdated(member) }
-            return .unknown("memberUpdated")
-        case "messageCreated":
-            if let message = raw.message {
-                return .messageCreated(message: message, room: raw.room)
-            }
-            return .unknown("messageCreated")
-        case "messageUpdated":
-            if let message = raw.message { return .messageUpdated(message) }
-            return .unknown("messageUpdated")
-        case "messagesCleared":
-            return .messagesCleared
-        case "pong":
-            return .pong
-        case "error":
-            return .error(firstNonEmpty(raw.error, raw.errorMessage) ?? "Walkie connection error.")
-        default:
-            return .unknown(raw.type)
-        }
+    private struct WalkieEventEnvelope: Decodable {
+        let type: String
     }
 
-    private struct RawWalkieEvent: Decodable {
-        let type: String
-        let room: WalkieRoom?
-        let slot: WalkieMemberSlot?
-        let members: [String: WalkieRoomMember]?
-        let member: WalkieRoomMember?
-        let messages: [WalkieMessage]?
-        let message: WalkieMessage?
-        let error: String?
-        let errorMessage: String?
-
-        private enum CodingKeys: String, CodingKey {
-            case type, room, slot, members, member, messages, message, error
+    public static func decode(from data: Data) throws -> WalkieServerEvent {
+        let envelope = try JSONDecoder().decode(WalkieEventEnvelope.self, from: data)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(codingPath: [], debugDescription: "Walkie event must be a JSON object")
+            )
         }
 
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            type = try c.decode(String.self, forKey: .type)
-            room = try c.decodeIfPresent(WalkieRoom.self, forKey: .room)
-            let rawSlot = try c.decodeIfPresent(String.self, forKey: .slot)
-            slot = rawSlot.flatMap(WalkieMemberSlot.init(rawValue:))
-            members = try c.decodeIfPresent([String: WalkieRoomMember].self, forKey: .members)
-            member = try c.decodeIfPresent(WalkieRoomMember.self, forKey: .member)
-            messages = try c.decodeIfPresent([WalkieMessage].self, forKey: .messages)
-            error = try c.decodeIfPresent(String.self, forKey: .error)
-            if type == "error" {
-                message = nil
-                errorMessage = try? c.decodeIfPresent(String.self, forKey: .message)
-            } else {
-                message = try c.decodeIfPresent(WalkieMessage.self, forKey: .message)
-                errorMessage = nil
+        func field<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
+            guard let raw = object[key], !(raw is NSNull) else { return nil }
+            guard let fieldData = try? JSONSerialization.data(
+                withJSONObject: raw,
+                options: [.fragmentsAllowed]
+            ) else {
+                return nil
             }
+            return try? JSONDecoder().decode(type, from: fieldData)
+        }
+
+        switch envelope.type {
+        case "snapshot":
+            guard let room = field(WalkieRoom.self, "room"),
+                  let rawSlot = object["slot"] as? String,
+                  let slot = WalkieMemberSlot(rawValue: rawSlot) else {
+                return .unknown("snapshot")
+            }
+            let members: [String: WalkieRoomMember] = field([String: WalkieRoomMember].self, "members") ?? [:]
+            let messages: [WalkieMessage] = field([WalkieMessage].self, "messages") ?? []
+            return .snapshot(room: room, slot: slot, members: members, messages: messages)
+
+        case "roomUpdated":
+            guard let room: WalkieRoom = field(WalkieRoom.self, "room") else {
+                return .unknown("roomUpdated")
+            }
+            return .roomUpdated(room)
+
+        case "memberUpdated":
+            guard let member: WalkieRoomMember = field(WalkieRoomMember.self, "member") else {
+                return .unknown("memberUpdated")
+            }
+            return .memberUpdated(member)
+
+        case "messageCreated":
+            guard let message: WalkieMessage = field(WalkieMessage.self, "message") else {
+                return .unknown("messageCreated")
+            }
+            return .messageCreated(
+                message: message,
+                room: field(WalkieRoom.self, "room")
+            )
+
+        case "messageUpdated":
+            guard let message: WalkieMessage = field(WalkieMessage.self, "message") else {
+                return .unknown("messageUpdated")
+            }
+            return .messageUpdated(message)
+
+        case "messagesCleared":
+            // Payload/unknown keys are never decoded for control events, so malformed
+            // unrelated fields cannot reject a valid cleared/pong frame.
+            return .messagesCleared
+
+        case "pong":
+            return .pong
+
+        case "error":
+            let error: String? = field(String.self, "error")
+            let message: String? = field(String.self, "message")
+            return .error(firstNonEmpty(error, message) ?? "Walkie connection error.")
+
+        default:
+            return .unknown(envelope.type)
         }
     }
 }
