@@ -12,6 +12,10 @@ import {
   resolveLoadShedLiveConfig,
 } from '../../src/utils/liveModels.ts';
 import {
+  DEFAULT_LIVE_STT,
+  parseLiveStt,
+} from '../../src/utils/liveSttModels.ts';
+import {
   cleanLiveTranscript,
   deloopTranscript,
 } from '../../src/utils/liveTranscriptLogic.ts';
@@ -1117,10 +1121,12 @@ export function createLlmTurnTranslator(
 
   return {
     get modelName() {
+      const stt = parseLiveStt(host.params.liveStt ?? DEFAULT_LIVE_STT);
       return buildLiveSessionModelName(
         modelSpec.id,
         host.getIsTextOnly(),
-        useSonioxPrimary ? 'soniox-tts-rt-v2' : 'gemini-3.8-tts'
+        useSonioxPrimary ? 'soniox-tts-rt-v2' : 'gemini-3.8-tts',
+        stt
       );
     },
     onSttConnected: () => {

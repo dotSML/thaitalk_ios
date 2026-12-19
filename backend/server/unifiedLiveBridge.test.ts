@@ -9471,3 +9471,41 @@ test('Soniox Gemini Polish default engine speaks direct Soniox translation when 
     await closeServer(server);
   }
 });
+
+test('Pro Live with Gemini Transcribe Live 1 reports the Gemini STT prefix in controller.model', async () => {
+  const openedModels: string[] = [];
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: '',
+      geminiApiKey: 'gm_test_valid',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        liveStt: 'gemini-transcribe-live-1',
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => true,
+      openGeminiTranscribeSession: async (params) => {
+        openedModels.push(params.model);
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        };
+      },
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.deepEqual(openedModels, ['gemini-transcribe-live-1']);
+    assert.equal(
+      controller.model,
+      'gemini-transcribe-live-1+gemini-4-helium+gemini-3.8-tts'
+    );
+  } finally {
+    controller?.close();
+  }
+});

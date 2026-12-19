@@ -438,6 +438,17 @@ final class ConversationViewModelTests: XCTestCase {
         ))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertNil(vm.diagnostics.sttBackend)
+
+        // Explicit ready.liveStt wins over a stale/default Soniox model prefix.
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: nil,
+            liveStt: .geminiTranscribeLive1
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.diagnostics.sttBackend, "gemini-transcribe-live-1")
     }
 
     func testStartAutoLivePassesSelectedGeminiSttAndForcesSonioxInGathering() async {

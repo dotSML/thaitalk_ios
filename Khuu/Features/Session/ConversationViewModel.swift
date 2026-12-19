@@ -1876,9 +1876,11 @@ public final class ConversationViewModel {
         noteServerFrameReceived()
 
         switch frame {
-        case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _, _, _, _, _, _, _):
+        case .ready(let model, let liveModel, _, let sttRegion, let engine, let engineSubMode, _, _, _, _, _, _, let liveStt):
             diagnostics.sessionModel = model
-            if model.hasPrefix("gemini-transcribe-live-1+") {
+            if let liveStt {
+                diagnostics.sttBackend = liveStt.rawValue
+            } else if model.hasPrefix("gemini-transcribe-live-1+") {
                 diagnostics.sttBackend = LiveSttBackend.geminiTranscribeLive1.rawValue
             } else if model.hasPrefix("soniox-stt-rt-v6+") {
                 diagnostics.sttBackend = LiveSttBackend.sonioxSttRtV6.rawValue
