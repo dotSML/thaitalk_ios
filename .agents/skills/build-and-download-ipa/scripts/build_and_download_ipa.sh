@@ -485,8 +485,7 @@ deploy_backend_image() {
     exit 1
   fi
   echo "==> Verifying backend health (${BACKEND_HEALTH_URL}) and readiness (${BACKEND_READY_URL})..."
-  local attempt=""
-  for attempt in $(seq 1 15); do
+  for _ in $(seq 1 15); do
     if curl -fsS --max-time 10 "${BACKEND_HEALTH_URL}" >/dev/null 2>&1 &&
       curl -fsS --max-time 10 "${BACKEND_READY_URL}" >/dev/null 2>&1; then
       echo "==> Backend health and readiness checks passed."
