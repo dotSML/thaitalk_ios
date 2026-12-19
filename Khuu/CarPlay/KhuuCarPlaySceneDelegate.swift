@@ -18,6 +18,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
     private var lastAppliedLiveContent: KhuuCarPlayLiveContent?
     private var lastAppliedHistorySummaries: [KhuuCarPlayTurnSummary]?
     private var lastAppliedRecentTurns: [ConversationTurn]?
+    private var lastAppliedHistoryRevision: UInt64 = 0
 
     // MARK: - CPTemplateApplicationSceneDelegate
 
@@ -95,6 +96,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         lastAppliedLiveContent = initialLiveContent
         lastAppliedHistorySummaries = initialSummaries
         lastAppliedRecentTurns = initial.recentTurns
+        lastAppliedHistoryRevision = initial.historyRevision
 
         interfaceController.setRootTemplate(tabBar, animated: true, completion: nil)
 
@@ -115,6 +117,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         lastAppliedLiveContent = nil
         lastAppliedHistorySummaries = nil
         lastAppliedRecentTurns = nil
+        lastAppliedHistoryRevision = 0
     }
 
     private func apply(_ state: KhuuCarPlayAppState) {
@@ -133,8 +136,14 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
 
         // History only changes when a turn commits; avoid re-sanitizing the full recent
         // list on every streaming partial update while keeping the live card fast.
-        let recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
+        let recentTurnsChanged: Bool
+        if state.historyRevision != 0 || lastAppliedHistoryRevision != 0 {
+            recentTurnsChanged = state.historyRevision != lastAppliedHistoryRevision
+        } else {
+            recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
+        }
         if recentTurnsChanged {
+            lastAppliedHistoryRevision = state.historyRevision
             lastAppliedRecentTurns = state.recentTurns
             let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
             if summaries != lastAppliedHistorySummaries {

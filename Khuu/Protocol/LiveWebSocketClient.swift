@@ -87,6 +87,8 @@ public enum LiveReconnectReason: Sendable, Equatable {
     case serverConfigChanged
     case sampleRateChanged
     case networkChanged
+    /// Primary interface handover that is subject to the normal force-reconnect cooldown.
+    case interfaceChanged
 }
 
 /// Protocol seam allowing deterministic unit testing of `ConversationViewModel` without real sockets.
@@ -115,7 +117,9 @@ public extension LiveWebSocketProviding {
 /// Native `URLSessionWebSocketTask` client for `/ws/live-translate` with Bearer auth,
 /// immediate `sessionInit` handshake, 25s ping/10s pong watchdog, and bounded jittered reconnects.
 public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Sendable {
-    private static let maxReconnectAttempts = 5
+    /// Backoff saturates at 12 s around this attempt; Auto Live keeps retrying at that
+    /// cadence instead of terminating the session while the socket is still wanted.
+    private static let maxReconnectBackoffAttempt = 6
     private static let pingIntervalSeconds: Double = 25.0
     private static let pongTimeoutSeconds: Double = 10.0
     private static let maxInFlightSends = 8
@@ -865,9 +869,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 )
             }
 
+            // Auto Live keeps retrying at capped backoff until explicit disconnect or a
+            // non-retryable failure. Manual turns fail fast so the user can fall back to REST.
             guard let fallbackOpts = state.lastOptions,
-                  fallbackOpts.turnMode == "auto",
-                  state.reconnectAttempt < Self.maxReconnectAttempts else {
+                  fallbackOpts.turnMode == "auto" else {
                 return FailureDecision(
                     shouldReconnect: false,
                     attempt: state.reconnectAttempt,
@@ -879,7 +884,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 )
             }
 
-            state.reconnectAttempt += 1
+            state.reconnectAttempt = min(state.reconnectAttempt + 1, Self.maxReconnectBackoffAttempt)
             let nextOpts = state.optionsProvider?() ?? fallbackOpts
             state.lastOptions = nextOpts
             return FailureDecision(

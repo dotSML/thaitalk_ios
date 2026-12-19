@@ -658,7 +658,7 @@ public final class AudioRouteController {
 
         stopMicrophoneModeProbe()
         micModeProbeGeneration &+= 1
-        let expectedGen = micModeProbeGeneration
+        var expectedGen = micModeProbeGeneration
 
         switch AVAudioApplication.shared.recordPermission {
         case .denied:
@@ -680,9 +680,16 @@ public final class AudioRouteController {
         do {
             guard micModeProbeGeneration == expectedGen else { return }
             ensureActive(profile: activeProfile, intent: activeCaptureIntent)
+            // A cold ensureActive applies the profile, whose setup calls
+            // stopMicrophoneModeProbe() and advances the generation. Adopt that token
+            // instead of treating our own setup as a cancelled probe.
+            if micModeProbeGeneration != expectedGen {
+                expectedGen = micModeProbeGeneration
+            }
+            let probeGen = expectedGen
             if let startProbe {
                 try await startProbe()
-                guard micModeProbeGeneration == expectedGen else {
+                guard micModeProbeGeneration == probeGen else {
                     stopProbe?()
                     return
                 }
@@ -692,13 +699,13 @@ public final class AudioRouteController {
                 // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
                 micModeProbeCleanupTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(45))
-                    guard let self, !Task.isCancelled, self.micModeProbeGeneration == expectedGen else { return }
+                    guard let self, !Task.isCancelled, self.micModeProbeGeneration == probeGen else { return }
                     self.refreshRouteSnapshot()
                     self.stopMicrophoneModeProbe()
                 }
                 // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
                 try? await Task.sleep(for: .milliseconds(150))
-                guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else { return }
+                guard isMicModeProbeActive, micModeProbeGeneration == probeGen else { return }
             }
             AVCaptureDevice.showSystemUserInterface(.microphoneModes)
         } catch {

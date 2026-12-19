@@ -260,6 +260,7 @@ public final class AppContainer {
         nearbyDiscovery.resumeIfNeeded()
         walkieVM.isWalkieVisible = (screenMode == .walkie)
         walkieVM.reconnectNowIfNeeded()
+        conversationVM.reconnectLiveIfWaiting()
         if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" || walkieVM.isRecordingVoice {
             UIApplication.shared.isIdleTimerDisabled = true
         }

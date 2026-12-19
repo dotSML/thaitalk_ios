@@ -112,6 +112,9 @@ public struct AudioCaptureConfig: Sendable {
     public var outputBusGain: Double = 1.1
     public var ttsOnsetRampMs: Double = 200.0
     public var playbackFirstBurstCushionMs: Double = 110.0
+    /// Maximum queued live TTS playback ahead of real-time output. New chunks trigger a
+    /// catch-up flush once scheduled + pending audio exceeds this lead (0 disables the bound).
+    public var maxLivePlaybackLeadMs: Double = 4_000.0
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
     public var echoPostPlaybackGateMs: Double = AdaptiveEchoShield.postPlaybackGateDefaultMs
@@ -287,6 +290,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         var turnActive: Bool = false
         var rampSamplesApplied: Int = 0
         var activeBuffers: Int = 0
+        /// Unplayed samples already scheduled on the player node (decremented on completion).
+        var scheduledSamples: Int = 0
         var drainToken: UInt64 = 0
 
         mutating func resetForFlush() {
@@ -297,6 +302,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             turnActive = false
             rampSamplesApplied = 0
             activeBuffers = 0
+            scheduledSamples = 0
             drainToken &+= 1
         }
 
@@ -1726,6 +1732,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.pendingCaptureSamples.removeAll(keepingCapacity: true)
                 state.audioMeter.totalSamplesWindow = 0
                 state.audioMeter.clippedSamplesWindow = 0
+                state.audioMeter.noiseFloor = LiveAudioMeterState.defaultNoiseFloor
                 state.playbackUnderrunCount = 0
                 if clearManualBuffer {
                     state.manualCapturePCM.removeAll(keepingCapacity: false)
@@ -2120,7 +2127,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         frameRms: frameRms,
                         sampleCount: frame.count,
                         clippedSamples: encoded.clippedSamples,
-                        freezeNoiseFloor: playbackActiveNow
+                        freezeNoiseFloor: playbackActiveNow,
+                        isSpeech: true
                     )
                     let maxBytes = sampleRate * 2 * 60
                     if state.manualCapturePCM.count + encoded.pcm16Data.count <= maxBytes {
@@ -2348,17 +2356,6 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
         // under the same lock that guards the playback ring/lane buffers. Also refresh the
         // model-responding deadline so streaming audio keeps the lane alive.
-        let nowMs = currentMonotonicNowMs()
-        let playbackEndedAtMs = stateLock.withLockUnchecked { state -> Double in
-            let ended = state.playbackEndedAtMs
-            state.postPlaybackGateUntilMs = 0
-            if state.modelResponding {
-                state.modelRespondingAtMs = nowMs
-                state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
-            }
-            return ended
-        }
-        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
         do {
             _ = try ensureEnginePreparedOnQueue()
         } catch {
@@ -2381,6 +2378,35 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
         }
         _ = splitReady
+
+        // Bound the queued playback lead. If scheduled + pending audio already exceeds the
+        // cap, catch up to live edge by flushing the stale queue before accepting this chunk.
+        let shouldCatchUp = stateLock.withLockUnchecked { state -> Bool in
+            let maxLeadMs = state.config.maxLivePlaybackLeadMs
+            guard maxLeadMs.isFinite, maxLeadMs > 0 else { return false }
+            let lane = self.laneState(in: &state, for: targetKind)
+            let queuedSamples = lane.scheduledSamples + lane.pendingSamples
+            let maxLeadSamples = Int((maxLeadMs / 1000.0) * 24_000.0)
+            return maxLeadSamples > 0 && queuedSamples >= maxLeadSamples
+        }
+        if shouldCatchUp {
+            // Keep the logical playing state continuous; the freshly appended chunk below
+            // schedules a new burst immediately and emits the updated playback state.
+            performLivePlaybackFlushStopOnQueue(mixer: nil, restoringVolume: nil, emitState: false)
+            setModelResponding(true)
+        }
+
+        let nowMs = currentMonotonicNowMs()
+        let playbackEndedAtMs = stateLock.withLockUnchecked { state -> Double in
+            let ended = state.playbackEndedAtMs
+            state.postPlaybackGateUntilMs = 0
+            if state.modelResponding {
+                state.modelRespondingAtMs = nowMs
+                state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
+            }
+            return ended
+        }
+        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
 
         let samplesAdded = rawPCM16.count / 2
         let (shouldFlushNow, cushionMs) = stateLock.withLockUnchecked { state -> (Bool, Double) in
@@ -2550,6 +2576,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             guard lane.generation == burst.expectedGeneration else { return (false, false) }
             lane.rampSamplesApplied = rampApplied
             lane.activeBuffers += 1
+            lane.scheduledSamples += burst.sampleCount
             self.setLaneState(lane, in: &state, for: kind)
             // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output).
             return (true, kind != .earbud && !state.config.stereoEarbudSplitActive)
@@ -2573,6 +2600,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
 
         let expectedGen = burst.expectedGeneration
+        let scheduledSampleCount = burst.sampleCount
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             let nowMs = Self.monotonicNowMs()
@@ -2581,6 +2609,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 var lane = self.laneState(in: &state, for: kind)
                 guard lane.generation == expectedGen else { return nil }
                 lane.activeBuffers = max(0, lane.activeBuffers - 1)
+                lane.scheduledSamples = max(0, lane.scheduledSamples - scheduledSampleCount)
                 let drained = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
                 var laneEnded = false
                 var deferredDrain = false
@@ -2850,7 +2879,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func performLivePlaybackFlushStopOnQueue(
         mixer: AVAudioMixerNode?,
-        restoringVolume: Float?
+        restoringVolume: Float?,
+        emitState: Bool = true
     ) {
         cancelPendingFlushWorkItemsOnQueue()
         speakerPlayerNode?.stop()
@@ -2880,7 +2910,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
         }
-        if wasPlaying {
+        if wasPlaying && emitState {
             emitPlaybackState(
                 PlaybackStateEvent(
                     isPlaying: false,

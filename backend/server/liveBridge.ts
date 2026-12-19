@@ -1292,6 +1292,7 @@ async function handleClientConnection(
       }
       for (const payload of result.inputs) {
         if ('audio' in payload && payload.audio.data) {
+          markActivity();
           activeBridge.sendAudioBase64(payload.audio.data);
         } else if ('activityEnd' in payload) {
           activeBridge.onActivityEnd();

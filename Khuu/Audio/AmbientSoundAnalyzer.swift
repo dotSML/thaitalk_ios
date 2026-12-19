@@ -260,6 +260,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             state.tracker.reset()
             state.latest = .neutral
             state.lastResultAtMs = nil
+            state.latestNoiseFloor = LiveAudioMeterState.defaultNoiseFloor
             return wasNoisy ? state.onAmbientNoisyChanged : nil
         }
         notifyClear?(false)
@@ -272,6 +273,7 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             state.tracker.reset()
             state.latest = .neutral
             state.lastResultAtMs = nil
+            state.latestNoiseFloor = LiveAudioMeterState.defaultNoiseFloor
             return wasNoisy ? state.onAmbientNoisyChanged : nil
         }
         notifyClear?(false)

@@ -6,18 +6,32 @@ struct KhuuCarPlayAppState: Equatable, Sendable {
     let snapshot: CarPlaySurfaceSnapshot?
     let recentTurns: [ConversationTurn]
     let isSessionActive: Bool
+    /// Monotonic revision of `recentTurns`. Non-zero lets streaming updates compare history
+    /// in O(1) instead of deep-comparing the accumulated transcript array per partial token.
+    let historyRevision: UInt64
 
     init(
         snapshot: CarPlaySurfaceSnapshot? = nil,
         recentTurns: [ConversationTurn] = [],
-        isSessionActive: Bool = false
+        isSessionActive: Bool = false,
+        historyRevision: UInt64 = 0
     ) {
         self.snapshot = snapshot
         self.recentTurns = recentTurns
         self.isSessionActive = isSessionActive
+        self.historyRevision = historyRevision
     }
 
     static let idle = KhuuCarPlayAppState()
+
+    static func == (lhs: KhuuCarPlayAppState, rhs: KhuuCarPlayAppState) -> Bool {
+        guard lhs.isSessionActive == rhs.isSessionActive,
+              lhs.snapshot == rhs.snapshot else { return false }
+        if lhs.historyRevision != 0 || rhs.historyRevision != 0 {
+            return lhs.historyRevision == rhs.historyRevision
+        }
+        return lhs.recentTurns == rhs.recentTurns
+    }
 }
 
 /// In-process bridge between `ConversationViewModel` and the CarPlay scene delegate.
@@ -39,12 +53,14 @@ final class KhuuCarPlayAppBridge {
     func update(
         snapshot: CarPlaySurfaceSnapshot?,
         recentTurns: [ConversationTurn],
-        isSessionActive: Bool
+        isSessionActive: Bool,
+        historyRevision: UInt64 = 0
     ) {
         let next = KhuuCarPlayAppState(
             snapshot: snapshot,
             recentTurns: recentTurns,
-            isSessionActive: isSessionActive
+            isSessionActive: isSessionActive,
+            historyRevision: historyRevision
         )
         guard next != state else { return }
         state = next
@@ -64,9 +80,15 @@ final class KhuuCarPlayAppBridge {
 
     private func scheduleDelivery(for next: KhuuCarPlayAppState) {
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let historyUnchanged: Bool
+        if next.historyRevision != 0 || lastDeliveredState.historyRevision != 0 {
+            historyUnchanged = next.historyRevision == lastDeliveredState.historyRevision
+        } else {
+            historyUnchanged = next.recentTurns == lastDeliveredState.recentTurns
+        }
         let isStreamingPartial = next.isSessionActive
             && next.snapshot?.isStreamingPartial == true
-            && next.recentTurns == lastDeliveredState.recentTurns
+            && historyUnchanged
         if !isStreamingPartial || lastDeliveredAtMs == 0 || nowMs - lastDeliveredAtMs >= Self.minStreamingIntervalMs {
             trailingTask?.cancel()
             trailingTask = nil

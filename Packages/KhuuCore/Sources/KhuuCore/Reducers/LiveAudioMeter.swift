@@ -2,10 +2,12 @@
 /// Pure noise-floor + clipping window accumulator extracted from `LiveAudioEngine`.
 public struct LiveAudioMeterState: Sendable, Equatable {
     public var noiseFloor: Double
+
+    public static let defaultNoiseFloor: Double = 0.005
     public var totalSamplesWindow: Int = 0
     public var clippedSamplesWindow: Int = 0
 
-    public init(noiseFloor: Double = 0.005) {
+    public init(noiseFloor: Double = LiveAudioMeterState.defaultNoiseFloor) {
         self.noiseFloor = noiseFloor
     }
 

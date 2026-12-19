@@ -28,7 +28,6 @@ public final class NetworkMonitor {
         let satisfied: Bool
         let kind: NetworkInterfaceKind
         let primaryInterfaceName: String
-        let interfaceSignature: String
 
         init(path: NWPath) {
             satisfied = (path.status == .satisfied)
@@ -43,14 +42,13 @@ public final class NetworkMonitor {
             } else {
                 kind = .other
             }
-            let interfaces = path.availableInterfaces
-            primaryInterfaceName = (interfaces.first(where: {
+            // Only transport interfaces matter for handover detection. VPN/loopback/other
+            // virtual interfaces churn independently of reachability and must not trigger
+            // repeated live-session reconnects.
+            let interfaces = path.availableInterfaces.filter {
                 $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
-            }) ?? interfaces.first)?.name ?? ""
-            interfaceSignature = interfaces
-                .map { "\(Self.interfaceTypeLabel($0.type)):\($0.name)" }
-                .sorted()
-                .joined(separator: ",")
+            }
+            primaryInterfaceName = interfaces.first?.name ?? ""
         }
 
         private static func interfaceTypeLabel(_ type: NWInterface.InterfaceType) -> String {
@@ -95,13 +93,11 @@ public final class NetworkMonitor {
         let wasConnected = isConnected
         let prevKind = interfaceKind
         let prevPrimary = primaryInterfaceName
-        let prevSignature = lastInterfaceSignature
         let isFirstPath = !hasReceivedInitialPath
         hasReceivedInitialPath = true
         isConnected = snapshot.satisfied
         interfaceKind = snapshot.kind
         primaryInterfaceName = snapshot.primaryInterfaceName
-        lastInterfaceSignature = snapshot.interfaceSignature
 
         guard !isFirstPath else { return }
 
@@ -109,13 +105,10 @@ public final class NetworkMonitor {
             onBecameOnline?()
         } else if snapshot.satisfied &&
                     (prevKind != snapshot.kind ||
-                     prevPrimary != snapshot.primaryInterfaceName ||
-                     prevSignature != snapshot.interfaceSignature) {
+                     prevPrimary != snapshot.primaryInterfaceName) {
             onInterfaceChanged?(snapshot.kind)
         }
     }
-
-    private var lastInterfaceSignature: String = ""
 
     /// Waits briefly for the first NWPathMonitor snapshot, which is debounced, so cold-start
     /// actions do not misclassify the device as offline before any path has arrived.

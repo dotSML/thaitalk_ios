@@ -94,6 +94,9 @@ public final class ConversationViewModel {
     private var playbackProgressTask: Task<Void, Never>?
     private var carPlaySyncTask: Task<Void, Never>?
     private var lastCarPlaySurfaceSyncMs: Double = 0
+    /// Monotonic revision of `turns`; lets the CarPlay bridge skip deep history comparisons on
+    /// every streaming partial while still refreshing history on any transcript mutation.
+    private var carPlayHistoryRevision: UInt64 = 1
     /// Keep CarPlay/Live Activity mirroring within the phone screen's ~150 ms live-text cadence.
     private static let carPlaySurfaceSyncMinIntervalMs: Double = 120
     internal static let streamStallThresholdMs: Double = 6_000
@@ -101,6 +104,8 @@ public final class ConversationViewModel {
     private var turnSignatures = TurnSignatureRegistry()
     private var lastTurnCommitMonotonicMs: Double? = nil
     private var pendingDeactivateSafetyTask: Task<Void, Never>? = nil
+    private var pendingServerRestartTask: Task<Void, Never>? = nil
+    private var cancelledPlaybackTurnIds: Set<Int> = []
     private var isBackTranslationInFlight = false
     private var playbackProgressTracker = LivePlaybackProgressTracker()
     public private(set) var activePlaybackTargetLang: LanguageCode? = nil
@@ -164,7 +169,12 @@ public final class ConversationViewModel {
             self?.audioEngine.setExternalSpeechActive(active)
         }
         syncAudioConfig()
-        KhuuCarPlayAppBridge.shared.update(snapshot: nil, recentTurns: turns, isSessionActive: false)
+        KhuuCarPlayAppBridge.shared.update(
+            snapshot: nil,
+            recentTurns: turns,
+            isSessionActive: false,
+            historyRevision: carPlayHistoryRevision
+        )
     }
 
     public var partnerLangCode: LanguageCode {
@@ -442,6 +452,7 @@ public final class ConversationViewModel {
 
     public func clearConversation() {
         turns.removeAll()
+        carPlayHistoryRevision &+= 1
         viewingTurnIndexFromEnd = 0
         gatheringSpeakers.removeAll()
         turnBuffer.clear()
@@ -645,8 +656,17 @@ public final class ConversationViewModel {
     public func handleNetworkInterfaceChanged() {
         if isAutoLiveActive {
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-            ws.forceReconnect(reason: .networkChanged)
+            // Interface handovers are subject to the normal force-reconnect cooldown;
+            // only offline→online transitions bypass it to recover immediately.
+            ws.forceReconnect(reason: .interfaceChanged)
         }
+    }
+
+    /// Wakes an Auto Live socket that is sleeping in reconnect backoff (e.g. app foregrounding).
+    public func reconnectLiveIfWaiting() {
+        guard isAutoLiveActive else { return }
+        ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+        ws.reconnectNowIfWaiting()
     }
 
     public func replayLastIncomingTurn(slow: Bool = false) {
@@ -677,7 +697,10 @@ public final class ConversationViewModel {
                 await monitor.waitForInitialPath()
             }
             guard !Task.isCancelled, sessionGeneration == startGen else { return }
-            if !monitor.isConnected {
+            // Only treat offline as definitive once NWPathMonitor has delivered a snapshot.
+            // If the initial path is still unknown after the short wait, let the WebSocket
+            // retry path handle connectivity instead of aborting Auto Live start.
+            if monitor.hasReceivedInitialPath && !monitor.isConnected {
                 let msg: String
                 if settings.offlineFallbackEnabled && settings.partnerLanguage == .et {
                     msg = offlineEnThOnlyMessage
@@ -925,6 +948,7 @@ public final class ConversationViewModel {
     }
 
     public func interruptLivePlayback() {
+        recordCancelledPlaybackTurns(playbackProgressTracker.pendingTurnIds)
         audioEngine.flushLivePlayback()
         stopReplay()
         haptics?.play(.bargeInInterrupt)
@@ -932,6 +956,15 @@ public final class ConversationViewModel {
             ws.send(.cancelPlayback(turnId: nil))
             updateLiveState(isMicMuted ? .muted : .listening)
             syncCarPlaySurfaces(immediate: true)
+        }
+    }
+
+    private func recordCancelledPlaybackTurns(_ turnIds: [Int]) {
+        for id in turnIds where id > 0 {
+            cancelledPlaybackTurnIds.insert(id)
+        }
+        if cancelledPlaybackTurnIds.count > 32 {
+            cancelledPlaybackTurnIds.removeAll()
         }
     }
 
@@ -971,6 +1004,9 @@ public final class ConversationViewModel {
         playbackProgressTask = nil
         pendingDeactivateSafetyTask?.cancel()
         pendingDeactivateSafetyTask = nil
+        pendingServerRestartTask?.cancel()
+        pendingServerRestartTask = nil
+        cancelledPlaybackTurnIds.removeAll()
         playbackProgressTracker.reset()
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
@@ -1233,6 +1269,7 @@ public final class ConversationViewModel {
     private func updateBackTranslation(turnId: String, value: String) {
         guard let idx = turns.firstIndex(where: { $0.id == turnId }) else { return }
         turns[idx].backTranslation = value
+        carPlayHistoryRevision &+= 1
         persistence.saveTurns(turns)
     }
 
@@ -1399,6 +1436,7 @@ public final class ConversationViewModel {
                 turns[updatedIdx].phonetic = ""
                 turns[updatedIdx].alternatives = []
                 turns[updatedIdx].uncertainSpans = nil
+                carPlayHistoryRevision &+= 1
                 persistence.saveTurns(turns)
                 recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
                 return true
@@ -1436,6 +1474,7 @@ public final class ConversationViewModel {
             turns[updatedIdx].phonetic = res.phonetic
             turns[updatedIdx].alternatives = res.alternatives
             turns[updatedIdx].uncertainSpans = nil
+            carPlayHistoryRevision &+= 1
             persistence.saveTurns(turns)
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
@@ -1750,7 +1789,17 @@ public final class ConversationViewModel {
                 self.playbackProgressTask = nil
                 self.playbackProgressTracker.reset()
                 self.activePlaybackTargetLang = nil
+                self.cancelledPlaybackTurnIds.removeAll()
+                self.pendingServerRestartTask?.cancel()
+                self.pendingServerRestartTask = nil
+                // The new server session reuses turn IDs from 1 and discards old-session
+                // captions; stop/flush any old-session audio so it cannot play ahead of the
+                // new session or keep the echo shield gating live microphone input.
+                self.audioEngine.flushLivePlayback()
+                self.isPlayingLiveAudio = false
                 self.audioEngine.clearCapturedTurnAudio()
+                self.volatileDebounceTask?.cancel()
+                self.volatileDebounceTask = nil
                 self.runtimeEchoLeak = false
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
@@ -1972,7 +2021,13 @@ public final class ConversationViewModel {
                 turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
             }
             if let wpm { diagnostics.speakingRateWpm = wpm }
-            activeTurns = turnBuffer.getActiveTurns()
+            if provisional {
+                // Provisional input tokens can arrive at raw STT cadence; coalesce caption/UI
+                // publication to ~150 ms instead of re-rendering transcript surfaces per token.
+                scheduleVolatileCaptionFlush()
+            } else {
+                activeTurns = turnBuffer.getActiveTurns()
+            }
             if isAutoLiveActive {
                 syncCarPlaySurfaces(immediate: false)
             }
@@ -2020,6 +2075,9 @@ public final class ConversationViewModel {
             }
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
+            // Drop late audio for a cancelled/barged-in turn so it cannot re-enqueue stale TTS,
+            // re-latch modelResponding, or disarm the post-playback echo gate.
+            guard !cancelledPlaybackTurnIds.contains(turnId) else { return }
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty && !isInterrupted {
                 audioEngine.setModelResponding(true)
                 let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
@@ -2037,6 +2095,7 @@ public final class ConversationViewModel {
             let avgConf, let spans, _, let spkId, let spkLabel, let spkColor, let spkVoice, let telemetry,
             let turnSeq, let segmentId
         ):
+            cancelledPlaybackTurnIds.remove(turnId)
             lastTurnCommitMonotonicMs = nil
             playbackProgressTracker.markStreamCompleted(turnId: turnId)
             audioEngine.notifyTurnCompleted()
@@ -2130,6 +2189,7 @@ public final class ConversationViewModel {
 
         case .bargeIn(let turnId, _, _):
             guard devSettings.server.bargeInEnabled == true else { return }
+            recordCancelledPlaybackTurns(turnId.map { [$0] } ?? playbackProgressTracker.pendingTurnIds)
             audioEngine.flushLivePlayback()
             audioEngine.setForcedHold(ms: 150)
             turnBuffer.interruptTurn(turnId)
@@ -2161,6 +2221,23 @@ public final class ConversationViewModel {
 
         case .devConfigAck(let pendingKeys, _):
             diagnostics.pendingServerRestartKeys = pendingKeys
+            guard !pendingKeys.isEmpty, isAutoLiveActive else { return }
+            // Direct Gemini bridges treat setup-only changes (tone/gender/memory/glossary)
+            // as pending restart keys. Rebuild the socket/provider session so the new
+            // instruction applies instead of silently keeping stale setup until OFF/ON.
+            let expectedSession = sessionGeneration
+            pendingServerRestartTask?.cancel()
+            pendingServerRestartTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, let self,
+                      self.sessionGeneration == expectedSession,
+                      self.isAutoLiveActive,
+                      !self.diagnostics.pendingServerRestartKeys.isEmpty else { return }
+                self.pendingServerRestartTask = nil
+                self.diagnostics.pendingServerRestartKeys = []
+                self.ws.updateOptions(self.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+                self.ws.forceReconnect(reason: .serverConfigChanged)
+            }
 
         case .gatheringSpeaker(let profile):
             if let idx = gatheringSpeakers.firstIndex(where: { $0.speakerId == profile.speakerId }) {
@@ -2313,18 +2390,22 @@ public final class ConversationViewModel {
                 handshakeBuffer.reset(mode: "manual")
                 return
             }
-            // finishManualTurn() is draining WAV / waiting for fallback; don't race it.
-            if isManualFallbackInFlight || activeManualFallbackTask != nil {
+            // While the normal finish task is sleeping/waiting for partial output, a socket
+            // drop means no more output can arrive. Cancel that wait and hand the already
+            // captured WAV to REST fallback immediately instead of hanging until hard deadline.
+            if isManualFallbackInFlight {
                 return
             }
-            if !isManualFallbackInFlight, let speaker = activeManualSpeaker {
+            if let speaker = activeManualSpeaker {
                 let expectedGen = sessionGeneration
-                let wav = audioEngine.exportManualCaptureWavBase64()
-                if let wav {
+                if let wav = audioEngine.exportManualCaptureWavBase64() {
                     activeManualFallbackTask?.cancel()
                     activeManualFallbackTask = Task { [weak self] in
                         await self?.runManualVoiceTurnFallback(speaker: speaker, wavBase64: wav, expectedGen: expectedGen)
                     }
+                    return
+                }
+                if activeManualFallbackTask != nil {
                     return
                 }
             }
@@ -2452,6 +2533,7 @@ public final class ConversationViewModel {
                   self.turns[idx].phonetic.isEmpty else { return }
             // Do not let an in-flight phonetic enrichment overwrite a newer user correction/edit.
             self.turns[idx].phonetic = phonetic
+            self.carPlayHistoryRevision &+= 1
             self.persistence.saveTurns(self.turns)
             if self.isAutoLiveActive {
                 self.syncCarPlaySurfaces(immediate: true)
@@ -2483,7 +2565,13 @@ public final class ConversationViewModel {
         if turns.count > 50 {
             turns.removeFirst(turns.count - 50)
         }
+        carPlayHistoryRevision &+= 1
         persistence.saveTurns(turns)
+        // Automatic reconnect seeds the new server session from this snapshot; keep
+        // recentContext/speaker memory current at each commit so reconnects do not regress.
+        if liveMode == "auto" {
+            _ = buildSessionStartOptions(direction: .auto, turnMode: "auto")
+        }
         syncCarPlayAppBridge()
         return true
     }
@@ -2812,7 +2900,8 @@ public final class ConversationViewModel {
         KhuuCarPlayAppBridge.shared.update(
             snapshot: resolvedSnapshot,
             recentTurns: turns,
-            isSessionActive: active
+            isSessionActive: active,
+            historyRevision: carPlayHistoryRevision
         )
     }
 
