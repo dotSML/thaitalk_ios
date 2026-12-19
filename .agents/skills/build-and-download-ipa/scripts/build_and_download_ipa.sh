@@ -11,6 +11,14 @@ GH_REPO="${KHUU_GH_REPO:-dotSML/thaitalk_ios}"
 BRANCH="${KHUU_RELEASE_BRANCH:-main}"
 WORKFLOW_FILE="ios-ci.yml"
 OUT_DIR="${REPO_ROOT}/dist"
+BACKEND_DEPLOY_HOST="${KHUU_BACKEND_DEPLOY_HOST:-stenmladm@10.73.20.20}"
+BACKEND_NAMESPACE="${KHUU_BACKEND_NAMESPACE:-khuu}"
+BACKEND_DEPLOYMENT="${KHUU_BACKEND_DEPLOYMENT:-khuu}"
+BACKEND_CONTAINER="${KHUU_BACKEND_CONTAINER:-khuu}"
+BACKEND_IMAGE_REPO="${KHUU_BACKEND_IMAGE_REPO:-docker.io/stenml/khuu}"
+BACKEND_HEALTH_URL="${KHUU_BACKEND_HEALTH_URL:-https://khuu.sml.ee/api/health}"
+BACKEND_READY_URL="${KHUU_BACKEND_READY_URL:-https://khuu.sml.ee/api/ready}"
+BACKEND_UPDATE_STATUS="not checked"
 
 RELEASE_MODE="true"
 NO_BUMP="false"
@@ -32,14 +40,18 @@ Default release flow:
   4. Waits for the dispatched workflow run, then downloads + SHA-256 verifies
      the resulting IPA into:
        ${OUT_DIR}/Khuu.ipa
+  5. Checks whether the backend changed since the currently deployed image and,
+     if so, builds/pushes the immutable backend image and rolls out the
+     Kubernetes deployment (verified via rollout status + health/ready checks).
 
 Options:
   --version X.Y.Z   Use an explicit release version instead of bumping the patch
   --no-bump         Commit/push local changes without changing MARKETING_VERSION
-  --no-commit       Legacy build-only mode: do not bump, commit, or push; build
-                    the current origin/${BRANCH} instead
+  --no-commit       Legacy build-only mode: do not bump, commit, push, or deploy
+                    backend; build the current origin/${BRANCH} instead
   --no-publish      Build without publishing a GitHub Release/SideStore feed
-                    (implies --no-commit; dispatches workflow_dispatch artifact build)
+                    (implies --no-commit and skips backend deploy; dispatches
+                    workflow_dispatch artifact build)
   --reuse-latest    Reuse the latest succeeded ios-ci.yml run for the target commit
                     instead of dispatching a new build
   --dry-run         Print the release/build plan without committing, pushing,
@@ -47,8 +59,15 @@ Options:
   -h, --help        Show this help message
 
 Environment overrides:
-  KHUU_GH_REPO        GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
-  KHUU_RELEASE_BRANCH Release branch to commit/push and build (default: main)
+  KHUU_GH_REPO              GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
+  KHUU_RELEASE_BRANCH       Release branch to commit/push and build (default: main)
+  KHUU_BACKEND_DEPLOY_HOST  SSH target for kubectl (default: stenmladm@10.73.20.20)
+  KHUU_BACKEND_NAMESPACE    Kubernetes namespace (default: khuu)
+  KHUU_BACKEND_DEPLOYMENT   Kubernetes deployment (default: khuu)
+  KHUU_BACKEND_CONTAINER    Container name in deployment (default: khuu)
+  KHUU_BACKEND_IMAGE_REPO   Image repository (default: docker.io/stenml/khuu)
+  KHUU_BACKEND_HEALTH_URL   Post-rollout health URL (default: https://khuu.sml.ee/api/health)
+  KHUU_BACKEND_READY_URL    Post-rollout readiness URL (default: https://khuu.sml.ee/api/ready)
 EOF
 }
 
@@ -219,6 +238,7 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
     echo "[DRY-RUN] Would commit with message: chore(release): v${NEW_VERSION}"
     echo "[DRY-RUN] Would push: git push origin HEAD:${BRANCH}"
     echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true) and download dist/Khuu.ipa."
+    echo "[DRY-RUN] Would check the deployed backend image on ${BACKEND_DEPLOY_HOST}; if backend image inputs changed, would build/push ${BACKEND_IMAGE_REPO}:sha-<new-short> and roll out deployment/${BACKEND_DEPLOYMENT} in namespace ${BACKEND_NAMESPACE}."
     exit 0
   fi
 
@@ -298,6 +318,243 @@ elif mode == "max_id":
 ' "${mode}" "${MAIN_SHA}" <<< "${RUNS_JSON}"
 }
 
+get_deployed_backend_image() {
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+    "kubectl -n ${BACKEND_NAMESPACE} get deployment ${BACKEND_DEPLOYMENT} -o json" \
+    | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+containers = (
+    data.get("spec", {})
+    .get("template", {})
+    .get("spec", {})
+    .get("containers", [])
+)
+wanted = sys.argv[1]
+image = ""
+for container in containers:
+    if container.get("name") == wanted:
+        image = container.get("image", "")
+        break
+if not image and containers:
+    image = containers[0].get("image", "")
+print(image)
+' "${BACKEND_CONTAINER}"
+}
+
+resolve_deployed_backend_commit() {
+  local image="$1"
+  local tag="${image##*:}"
+  local short=""
+  local candidate=""
+  if [[ "${tag}" == sha-* ]]; then
+    short="${tag#sha-}"
+    if git -C "${REPO_ROOT}" rev-parse --verify --quiet "${short}^{commit}" >/dev/null; then
+      git -C "${REPO_ROOT}" rev-parse --verify "${short}^{commit}"
+      return 0
+    fi
+  fi
+  for candidate in "${tag}" "v${tag}"; do
+    if git -C "${REPO_ROOT}" rev-parse --verify --quiet "refs/tags/${candidate}^{commit}" >/dev/null; then
+      git -C "${REPO_ROOT}" rev-parse --verify "refs/tags/${candidate}^{commit}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+backend_requires_update() {
+  local base_commit="$1"
+  local target_commit="$2"
+  if [[ -z "${base_commit}" || -z "${target_commit}" ]]; then
+    return 0
+  fi
+  if [[ "${base_commit}" == "${target_commit}" ]]; then
+    return 1
+  fi
+  python3 - "${REPO_ROOT}" "${base_commit}" "${target_commit}" <<'PY'
+import json
+import subprocess
+import sys
+
+root, base, target = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", root, *args], text=True)
+
+try:
+    changed = [p for p in git("diff", "--name-only", base, target, "--", "backend").splitlines() if p]
+except subprocess.CalledProcessError:
+    sys.exit(0)
+
+image_exact_paths = {
+    "backend/Dockerfile",
+    "backend/.dockerignore",
+    "backend/package.json",
+    "backend/package-lock.json",
+    "backend/server.ts",
+    "backend/index.html",
+    "backend/tsconfig.json",
+    "backend/vite.config.ts",
+    "backend/firebase-applet-config.json",
+}
+image_prefixes = ("backend/server/", "backend/src/", "backend/public/")
+
+def affects_image(path):
+    return path in image_exact_paths or path.startswith(image_prefixes)
+
+changed = [path for path in changed if affects_image(path)]
+if not changed:
+    sys.exit(1)
+
+version_only_paths = {"backend/package.json", "backend/package-lock.json"}
+if any(path not in version_only_paths for path in changed):
+    sys.exit(0)
+
+def load(ref, path):
+    try:
+        return json.loads(git("show", f"{ref}:{path}"))
+    except Exception:
+        return None
+
+def without_version(document, path):
+    if not isinstance(document, dict):
+        return document
+    clone = json.loads(json.dumps(document))
+    clone.pop("version", None)
+    if path.endswith("package-lock.json"):
+        packages = clone.get("packages")
+        if isinstance(packages, dict):
+            root_package = packages.get("")
+            if isinstance(root_package, dict):
+                root_package.pop("version", None)
+    return clone
+
+for path in changed:
+    before = load(base, path)
+    after = load(target, path)
+    if before is None or after is None or without_version(before, path) != without_version(after, path):
+        sys.exit(0)
+
+sys.exit(1)
+PY
+}
+
+build_backend_image() {
+  local target_sha="$1"
+  local image_tag="$2"
+  local head_sha=""
+  local dirty=""
+  local temp_context=""
+  head_sha="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+  dirty="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)"
+  if [[ "${head_sha}" == "${target_sha}" && -z "${dirty}" ]]; then
+    echo "==> Building and smoke-testing ${image_tag} from ${REPO_ROOT}..."
+    bash "${REPO_ROOT}/backend/scripts/ci/smoke_container.sh" "${image_tag}"
+  else
+    temp_context="$(mktemp -d)"
+    echo "==> Building ${image_tag} from commit ${target_sha:0:7}..."
+    if ! git -C "${REPO_ROOT}" archive "${target_sha}" backend | tar -x -C "${temp_context}"; then
+      rm -rf "${temp_context}"
+      echo "ERROR: Failed to export backend sources from ${target_sha}." >&2
+      exit 1
+    fi
+    if ! docker build -t "${image_tag}" "${temp_context}/backend"; then
+      rm -rf "${temp_context}"
+      echo "ERROR: Failed to build backend image ${image_tag}." >&2
+      exit 1
+    fi
+    rm -rf "${temp_context}"
+  fi
+  echo "==> Pushing ${image_tag}..."
+  docker push "${image_tag}"
+  echo "==> Pushing ${BACKEND_IMAGE_REPO}:latest..."
+  docker tag "${image_tag}" "${BACKEND_IMAGE_REPO}:latest"
+  docker push "${BACKEND_IMAGE_REPO}:latest"
+}
+
+deploy_backend_image() {
+  local image_tag="$1"
+  local previous_image="$2"
+  local rollout_command=""
+  echo "==> Deploying ${image_tag} to ${BACKEND_DEPLOY_HOST} (${BACKEND_NAMESPACE}/${BACKEND_DEPLOYMENT})..."
+  rollout_command="kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${image_tag} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s"
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" "${rollout_command}"; then
+    echo "ERROR: Backend rollout failed for ${image_tag}. Previous image: ${previous_image}" >&2
+    echo "Rollback: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${previous_image}\"" >&2
+    exit 1
+  fi
+  echo "==> Verifying backend health (${BACKEND_HEALTH_URL}) and readiness (${BACKEND_READY_URL})..."
+  local attempt=""
+  for attempt in $(seq 1 15); do
+    if curl -fsS --max-time 10 "${BACKEND_HEALTH_URL}" >/dev/null 2>&1 &&
+      curl -fsS --max-time 10 "${BACKEND_READY_URL}" >/dev/null 2>&1; then
+      echo "==> Backend health and readiness checks passed."
+      return 0
+    fi
+    sleep 2
+  done
+  echo "ERROR: Backend image ${image_tag} rolled out, but health/readiness checks timed out." >&2
+  echo "Inspect: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} get pods,deploy -o wide\"" >&2
+  exit 1
+}
+
+release_backend_if_needed() {
+  local target_sha="$1"
+  local target_short="$2"
+  local required_cmd=""
+  local target_image="${BACKEND_IMAGE_REPO}:sha-${target_short}"
+  local deployed_image=""
+  local deployed_commit=""
+
+  for required_cmd in ssh docker curl; do
+    if ! command -v "${required_cmd}" >/dev/null 2>&1; then
+      echo "ERROR: Required backend deployment command '${required_cmd}' not found in PATH." >&2
+      exit 1
+    fi
+  done
+
+  echo "==> Checking whether backend needs updating..."
+  if ! deployed_image="$(get_deployed_backend_image)"; then
+    echo "ERROR: Failed to read deployed backend image from ${BACKEND_DEPLOY_HOST} (namespace ${BACKEND_NAMESPACE})." >&2
+    exit 1
+  fi
+  deployed_image="${deployed_image//$'\r'/}"
+  if [[ -z "${deployed_image}" ]]; then
+    echo "ERROR: Deployment ${BACKEND_NAMESPACE}/${BACKEND_DEPLOYMENT} has no container image." >&2
+    exit 1
+  fi
+  echo "    Deployed image: ${deployed_image}"
+
+  if [[ "${deployed_image}" == "${target_image}" ]]; then
+    BACKEND_UPDATE_STATUS="skipped (already deployed ${target_image})"
+    echo "==> Backend already runs ${target_image}; skipping backend build/deploy."
+    return 0
+  fi
+
+  if deployed_commit="$(resolve_deployed_backend_commit "${deployed_image}")"; then
+    echo "    Deployed commit: ${deployed_commit:0:7}"
+  else
+    deployed_commit=""
+    echo "    Deployed commit: unknown (will fail safe and deploy)"
+  fi
+
+  if ! backend_requires_update "${deployed_commit}" "${target_sha}"; then
+    BACKEND_UPDATE_STATUS="skipped (no image-affecting backend changes since ${deployed_image})"
+    echo "==> Backend image inputs are unchanged since ${deployed_image}; skipping backend build/deploy."
+    return 0
+  fi
+
+  echo "==> Backend image inputs changed; preparing ${target_image}..."
+  if docker manifest inspect "${target_image}" >/dev/null 2>&1; then
+    echo "==> Backend image ${target_image} is already published; reusing it."
+  else
+    build_backend_image "${target_sha}" "${target_image}"
+  fi
+  deploy_backend_image "${target_image}" "${deployed_image}"
+  BACKEND_UPDATE_STATUS="deployed ${target_image} (replaced ${deployed_image})"
+}
+
 RUN_ID=""
 RUN_NUMBER=""
 RUN_STATUS=""
@@ -369,6 +626,10 @@ for r in json.load(sys.stdin):
   echo "==> Created ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS})."
 fi
 
+if [[ "${RELEASE_MODE}" == "true" ]]; then
+  release_backend_if_needed "${MAIN_SHA}" "${SHORT_SHA}"
+fi
+
 if [[ "${RUN_STATUS}" != "completed" ]]; then
   echo "==> Watching run #${RUN_NUMBER} (ID ${RUN_ID}) until completion..."
   gh run watch "${RUN_ID}" -R "${GH_REPO}" --interval 15 --exit-status
@@ -396,4 +657,9 @@ else
   ls -lh "${OUT_DIR}/Khuu.ipa"
 fi
 
+if [[ "${RELEASE_MODE}" == "true" ]]; then
+  echo "==> Backend: ${BACKEND_UPDATE_STATUS}"
+else
+  echo "==> Backend: skipped (build-only mode)"
+fi
 echo "==> Done! Commit ${SHORT_SHA} | Run #${RUN_NUMBER} (${RUN_ID}) | Tag ${TAG} | IPA: ${OUT_DIR}/Khuu.ipa"
