@@ -1142,7 +1142,7 @@ public final class WalkieViewModel {
             return SharedAirPodsSplitRouting.outputBus(
                 forTargetLanguage: targetLang,
                 leftEarbudWearer: settings.dualRouteWearer,
-                partnerLanguage: partnerLanguage
+                partnerLanguage: partnerLanguage == .et ? .et : .en
             )
         }
         guard effectiveProfile == .dualRouteWhisper,
