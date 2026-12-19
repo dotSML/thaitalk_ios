@@ -79,7 +79,7 @@ test('resolveVariantSelection expands default/all, deduplicates, and reports inv
   assert.deepEqual(textDefault.errors, []);
   assert.deepEqual(
     textDefault.variants.map((v) => v.info.id),
-    ['polish:gemini-3.5-flash-lite', 'native:gemini-3.5-flash-lite', 'llm-tts:gemini-4-hydrogen']
+    ['polish:gemini-3.5-flash-lite', 'native:gemini-3.5-flash-lite', 'llm-tts:gemini-4-helium']
   );
   const textAll = resolveVariantSelection('text', ['all', 'native']);
   assert.equal(textAll.errors.length, 0);
@@ -181,7 +181,7 @@ test('runTextVariant polish reports the explicit model and translation', async (
 
 test('runTextVariant llm-tts streams production prompts with context/memory/glossary and returns telemetry fields', async () => {
   const { deps, streamCalls } = makeMockClient({ streamDeltas: ['สวัสดี', 'ครับ'] });
-  const variant = parseTextVariant('llm-tts:gemini-4-hydrogen').variant!;
+  const variant = parseTextVariant('llm-tts:gemini-4-helium').variant!;
   const evalCase = makeResolvedCase({
     sourceText: 'Send it on LINE.',
     speakerMemory: {
@@ -197,12 +197,12 @@ test('runTextVariant llm-tts streams production prompts with context/memory/glos
   assert.equal(attempt.error, undefined);
   assert.equal(attempt.outputText, 'สวัสดีครับ');
   assert.equal(attempt.status, 'translated');
-  assert.equal(attempt.modelUsed, 'gemini-4-hydrogen');
+  assert.equal(attempt.modelUsed, 'gemini-4-helium');
   assert.equal(attempt.usedFallback, false);
   assert.ok(typeof attempt.ttftMs === 'number');
   assert.equal(streamCalls.length, 1);
   const req = streamCalls[0]!;
-  assert.equal(req.model, 'gemini-4-hydrogen');
+  assert.equal(req.model, 'gemini-4-helium');
   const config = req.config as Record<string, unknown>;
   const systemInstruction = String(config.systemInstruction);
   assert.match(systemInstruction, /Ploy/);
@@ -217,7 +217,7 @@ test('runTextVariant llm-tts converts guardrail-violating streamed output into g
   const { deps } = makeMockClient({
     streamDeltas: ['Here is the translation: ', 'Hello'],
   });
-  const variant = parseTextVariant('llm-tts:gemini-4-hydrogen').variant!;
+  const variant = parseTextVariant('llm-tts:gemini-4-helium').variant!;
   const attempt = await runTextVariant({
     variant,
     evalCase: makeResolvedCase({

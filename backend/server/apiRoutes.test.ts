@@ -278,7 +278,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           experimental: true,
         },
         {
-          id: 'gemini-4-hydrogen',
+          id: 'gemini-4-helium',
           provider: 'gemini',
           pipeline: 'llm-tts',
           available: p.gemini,
@@ -347,7 +347,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       ]);
       assert.equal(body1.defaultProModel, 'soniox_gemini_polish');
       assert.deepEqual(body1.proModels, [
-        { id: 'gemini-4-hydrogen', provider: 'gemini', available: true },
+        { id: 'gemini-4-helium', provider: 'gemini', available: true },
         { id: 'gemini-4-neon', provider: 'gemini', available: true },
         { id: 'claude-haiku-5-5', provider: 'anthropic', available: false },
         { id: 'gpt-6-luna-fast', provider: 'openrouter', available: false },
@@ -385,7 +385,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       ]);
       assert.equal(body2.defaultProModel, 'soniox_gemini_polish');
       assert.deepEqual(body2.proModels, [
-        { id: 'gemini-4-hydrogen', provider: 'gemini', available: false },
+        { id: 'gemini-4-helium', provider: 'gemini', available: false },
         { id: 'gemini-4-neon', provider: 'gemini', available: false },
         { id: 'claude-haiku-5-5', provider: 'anthropic', available: true },
         { id: 'gpt-6-luna-fast', provider: 'openrouter', available: true },

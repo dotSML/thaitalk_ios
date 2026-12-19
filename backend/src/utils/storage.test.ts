@@ -107,7 +107,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
       'soniox-direct',
       'gemini-live-1',
       'gemini-live-duplex-1',
-      'gemini-4-hydrogen',
+      'gemini-4-helium',
       'gemini-4-neon',
       'claude-haiku-5-5',
       'gpt-6-luna-fast',
@@ -143,7 +143,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     assert.equal(parseLiveModel('gemini-live-1'), 'gemini-live-1');
     assert.equal(parseLiveModel('gemini-live-duplex-1'), 'gemini-live-duplex-1');
     assert.equal(parseLiveModel('gemini-4-live'), 'gemini-live-1');
-    assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+    assert.equal(parseLiveModel('gemini-4-helium'), 'gemini-4-helium');
     assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
     assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');
     assert.equal(parseLiveModel('gpt-6-luna-fast'), 'gpt-6-luna-fast');
@@ -158,7 +158,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     for (const ttsBackend of ['gemini-3.8-tts', 'soniox-tts-rt-v2'] as const) {
       saveUserSettings({
         ...DEFAULT_SETTINGS,
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: ttsBackend,
       });
       assert.equal(loadUserSettings().liveTts, ttsBackend);

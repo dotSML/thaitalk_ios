@@ -1308,7 +1308,7 @@ public final class ConversationViewModel {
                     speakerGender: gender,
                     contextHistory: recentContextMessages(limit: 8),
                     speakerMemory: speakerMemory,
-                    proMode: settings.liveModel == .gemini4Hydrogen || settings.liveModel == .gemini4Neon,
+                    proMode: settings.liveModel == .gemini4Helium || settings.liveModel == .gemini4Neon,
                     partnerProfile: settings.partnerProfile
                 )
             )
@@ -2374,7 +2374,7 @@ public final class ConversationViewModel {
                     contextHistory: recentContextMessages(limit: 8),
                     speakerMemory: speakerMemory,
                     includeAudio: settings.autoPlayAudio,
-                    proMode: settings.liveModel == .gemini4Hydrogen || settings.liveModel == .gemini4Neon,
+                    proMode: settings.liveModel == .gemini4Helium || settings.liveModel == .gemini4Neon,
                     partnerProfile: settings.partnerProfile
                 )
             )

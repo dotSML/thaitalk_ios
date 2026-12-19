@@ -68,8 +68,8 @@ test('resolveLiveModelParam resolves all canonical models, defaults cleanly when
     'gemini-live-1'
   );
   assert.equal(
-    resolveLiveModelParam({ liveModel: 'gemini-4-hydrogen' }),
-    'gemini-4-hydrogen'
+    resolveLiveModelParam({ liveModel: 'gemini-4-helium' }),
+    'gemini-4-helium'
   );
   assert.equal(
     resolveLiveModelParam({ liveModel: 'gemini-4-neon' }),
@@ -87,7 +87,7 @@ test('resolveLiveModelParam resolves all canonical models, defaults cleanly when
   // Explicit ?liveModel= canonical IDs and aliases take highest precedence
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveModel=soniox-direct&liveEngine=regular'
     ),
     'soniox-direct'
@@ -108,28 +108,28 @@ test('resolveLiveModelParam resolves all canonical models, defaults cleanly when
   );
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveModel=regular'
     ),
     'gemini_live_translate'
   );
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveModel=polish'
     ),
     'soniox_gemini_polish'
   );
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveModel=apple-offline'
     ),
     'apple_offline'
   );
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveModel=luna-fast'
     ),
     'gpt-6-luna-fast'
@@ -138,7 +138,7 @@ test('resolveLiveModelParam resolves all canonical models, defaults cleanly when
   // Legacy ?liveEngine=fast|regular|pro maps cleanly
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?liveEngine=fast'
     ),
     'soniox_sts_v6'
@@ -190,7 +190,7 @@ test('resolveLiveModelParam resolves all canonical models, defaults cleanly when
   // Standalone legacy ?proModel= overrides saved model
   assert.equal(
     resolveLiveModelParam(
-      { liveModel: 'gemini-4-hydrogen' },
+      { liveModel: 'gemini-4-helium' },
       '?proModel=gemini-4-neon'
     ),
     'gemini-4-neon'
@@ -228,7 +228,7 @@ test('resolveLiveTtsParam omits TTS for coupled native models, resolves both bac
   }
 
   // Models supporting TTS selection resolve saved or default TTS
-  assert.equal(resolveLiveTtsParam({}, 'gemini-4-hydrogen'), 'soniox-tts-rt-v2');
+  assert.equal(resolveLiveTtsParam({}, 'gemini-4-helium'), 'soniox-tts-rt-v2');
   assert.equal(resolveLiveTtsParam({}, 'soniox_gemini_polish'), 'soniox-tts-rt-v2');
   assert.equal(
     resolveLiveTtsParam({ liveTts: 'gemini-3.8-tts' }, 'soniox-direct'),
@@ -247,7 +247,7 @@ test('resolveLiveTtsParam omits TTS for coupled native models, resolves both bac
   assert.equal(
     resolveLiveTtsParam(
       { liveTts: 'gemini-3.8-tts' },
-      'gemini-4-hydrogen',
+      'gemini-4-helium',
       '?liveTts=soniox&proTts=gemini'
     ),
     'soniox-tts-rt-v2'
@@ -301,13 +301,13 @@ test('resolveLiveTtsParam omits TTS for coupled native models, resolves both bac
   assert.equal(
     resolveLiveTtsParam(
       { liveTts: 'soniox-tts-rt-v2' },
-      'gemini-4-hydrogen',
+      'gemini-4-helium',
       '?liveTts=bogus&proTts=nope'
     ),
     'soniox-tts-rt-v2'
   );
   assert.equal(
-    resolveLiveTtsParam({}, 'gemini-4-hydrogen', '?liveTts=bogus'),
+    resolveLiveTtsParam({}, 'gemini-4-helium', '?liveTts=bogus'),
     'soniox-tts-rt-v2'
   );
 });
@@ -317,7 +317,7 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
     'soniox_sts_v6',
     'soniox_gemini_polish',
     'soniox-direct',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     'gemini-4-neon',
     'claude-haiku-5-5',
     'gpt-6-luna-fast',
@@ -489,7 +489,7 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             liveTts: 'gemini-3.8-tts',
           },
           turnMode: 'manual',
@@ -504,14 +504,14 @@ test('buildLiveWebSocketUrl serializes unified liveModel & liveTts identically f
 });
 
 test('resolveLiveSttParam selects STT only for STT-based models, forces Soniox in Gathering, and serializes liveStt in the WS URL', () => {
-  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-hydrogen', false), 'gemini-transcribe-live-1');
-  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-hydrogen', true), 'soniox-stt-rt-v6');
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-helium', false), 'gemini-transcribe-live-1');
+  assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-4-helium', true), 'soniox-stt-rt-v6');
   assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-live-1', false), 'gemini-transcribe-live-1');
   assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'soniox_gemini_polish', false), undefined);
   assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini_live_translate', false), undefined);
   assert.equal(resolveLiveSttParam({ liveStt: 'gemini-transcribe-live-1' }, 'gemini-live-duplex-1', false), undefined);
   assert.equal(
-    resolveLiveSttParam({ liveStt: 'soniox-stt-rt-v6' }, 'gemini-4-hydrogen', false, '?liveStt=gemini'),
+    resolveLiveSttParam({ liveStt: 'soniox-stt-rt-v6' }, 'gemini-4-helium', false, '?liveStt=gemini'),
     'gemini-transcribe-live-1'
   );
   withMockWindowLocation(
@@ -526,7 +526,7 @@ test('resolveLiveSttParam selects STT only for STT-based models, forces Soniox i
       }));
       assert.equal(directUrl.searchParams.get('liveStt'), 'gemini-transcribe-live-1');
       const gatheringUrl = new URL(buildLiveWebSocketUrl({
-        params: { ...BASE_PARAMS, liveModel: 'gemini-4-hydrogen' as const, liveStt: 'gemini-transcribe-live-1' as const },
+        params: { ...BASE_PARAMS, liveModel: 'gemini-4-helium' as const, liveStt: 'gemini-transcribe-live-1' as const },
         turnMode: 'auto',
         tone: 'couple',
         ambientNoisy: false,
@@ -552,7 +552,7 @@ test('buildLiveWebSocketUrl forwards inputSampleRate, scene, and pausePacing que
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             scenePreset: 'dining',
             pausePacing: 'relaxed',
           },
@@ -877,7 +877,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringMode: true,
           },
           turnMode: 'auto',
@@ -885,7 +885,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
           ambientNoisy: false,
         })
       );
-      assert.equal(defaultAutoCloneUrl.searchParams.get('liveModel'), 'gemini-4-hydrogen');
+      assert.equal(defaultAutoCloneUrl.searchParams.get('liveModel'), 'gemini-4-helium');
       assert.equal(defaultAutoCloneUrl.searchParams.get('gathering'), '1');
       assert.equal(defaultAutoCloneUrl.searchParams.get('autoClone'), '1');
 
@@ -894,7 +894,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringMode: true,
             gatheringAutoClone: true,
           },
@@ -911,7 +911,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringMode: true,
             gatheringAutoClone: false,
           },
@@ -928,7 +928,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringMode: false,
             gatheringAutoClone: false,
           },
@@ -945,7 +945,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringAutoClone: false,
           },
           turnMode: 'auto',
@@ -961,7 +961,7 @@ test('buildLiveWebSocketUrl emits gathering=1 and autoClone=1|0 when gatheringMo
         buildLiveWebSocketUrl({
           params: {
             ...BASE_PARAMS,
-            liveModel: 'gemini-4-hydrogen',
+            liveModel: 'gemini-4-helium',
             gatheringMode: false,
             gatheringAutoClone: true,
           },

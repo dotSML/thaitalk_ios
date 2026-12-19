@@ -309,7 +309,7 @@ final class AdaptiveEchoShieldTests: XCTestCase {
     }
 
     func testFullDuplexSessionPolicy() {
-        XCTAssertTrue(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-hydrogen"))
+        XCTAssertTrue(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-helium"))
         XCTAssertTrue(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox_sts_v6"))
         XCTAssertFalse(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "gemini-4-live"))
         XCTAssertFalse(AdaptiveEchoShield.isFullDuplexLiveSession(turnMode: "auto", sessionModel: "soniox-direct", runtimeEchoLeak: true))

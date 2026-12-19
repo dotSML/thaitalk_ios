@@ -196,7 +196,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         supportsSttSelection: true,
       },
       {
-        id: 'gemini-4-hydrogen',
+        id: 'gemini-4-helium',
         provider: 'gemini',
         pipeline: 'llm-tts',
         available: true,
@@ -244,7 +244,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
     ],
     defaultProModel: 'soniox_gemini_polish',
     proModels: [
-      { id: 'gemini-4-hydrogen', provider: 'gemini', available: true },
+      { id: 'gemini-4-helium', provider: 'gemini', available: true },
       { id: 'gemini-4-neon', provider: 'gemini', available: true },
       { id: 'claude-haiku-5-5', provider: 'anthropic', available: false },
       { id: 'gpt-6-luna-fast', provider: 'openrouter', available: true },
@@ -278,9 +278,9 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
   // Legacy older-server payload synthesizes all models and 2 TTS backends from providers
   const legacyPayload = {
     providers: { soniox: true, gemini: false, anthropic: true },
-    defaultProModel: 'gemini-4-hydrogen',
+    defaultProModel: 'gemini-4-helium',
     proModels: [
-      { id: 'gemini-4-hydrogen', provider: 'gemini', available: false },
+      { id: 'gemini-4-helium', provider: 'gemini', available: false },
       { id: 'gemini-4-neon', provider: 'gemini', available: false },
       { id: 'claude-haiku-5-5', provider: 'anthropic', available: true },
     ],
@@ -295,7 +295,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
       openrouter: false,
       apple: false,
     },
-    defaultModel: 'gemini-4-hydrogen',
+    defaultModel: 'gemini-4-helium',
     models: [
       {
         id: 'soniox_sts_v6',
@@ -371,7 +371,7 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
         experimental: true,
       },
       {
-        id: 'gemini-4-hydrogen',
+        id: 'gemini-4-helium',
         provider: 'gemini',
         pipeline: 'llm-tts',
         available: false,
@@ -416,9 +416,9 @@ test('fetchLiveCapabilities fetches /api/live-capabilities with no-store and val
     sttBackends: [
       { id: 'soniox-stt-rt-v6', provider: 'soniox', available: true, supportsDiarization: true, supportsConfidence: true },
     ],
-    defaultProModel: 'gemini-4-hydrogen',
+    defaultProModel: 'gemini-4-helium',
     proModels: [
-      { id: 'gemini-4-hydrogen', provider: 'gemini', available: false },
+      { id: 'gemini-4-helium', provider: 'gemini', available: false },
       { id: 'gemini-4-neon', provider: 'gemini', available: false },
       { id: 'claude-haiku-5-5', provider: 'anthropic', available: true },
     ],
@@ -499,17 +499,17 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     {},
     {
       providers: { soniox: true, gemini: 'yes', anthropic: false },
-      defaultProModel: 'gemini-4-hydrogen',
-      proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: true }],
+      defaultProModel: 'gemini-4-helium',
+      proModels: [{ id: 'gemini-4-helium', provider: 'gemini', available: true }],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false, openrouter: 'yes' },
-      defaultProModel: 'gemini-4-hydrogen',
-      proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: true }],
+      defaultProModel: 'gemini-4-helium',
+      proModels: [{ id: 'gemini-4-helium', provider: 'gemini', available: true }],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultProModel: 'gemini-4-hydrogen',
+      defaultProModel: 'gemini-4-helium',
       proModels: [
         { id: 'gpt-6-luna-fast', provider: 'openrouter', available: 'true' },
       ],
@@ -517,22 +517,22 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     {
       providers: { soniox: true, gemini: true, anthropic: false },
       defaultProModel: 'unknown-model',
-      proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: true }],
+      proModels: [{ id: 'gemini-4-helium', provider: 'gemini', available: true }],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultProModel: 'gemini-4-hydrogen',
+      defaultProModel: 'gemini-4-helium',
       proModels: [],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultProModel: 'gemini-4-hydrogen',
-      proModels: [{ id: 'gemini-4-hydrogen', provider: 'openai', available: true }],
+      defaultProModel: 'gemini-4-helium',
+      proModels: [{ id: 'gemini-4-helium', provider: 'openai', available: true }],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultProModel: 'gemini-4-hydrogen',
-      proModels: [{ id: 'gemini-4-hydrogen', provider: 'gemini', available: 'true' }],
+      defaultProModel: 'gemini-4-helium',
+      proModels: [{ id: 'gemini-4-helium', provider: 'gemini', available: 'true' }],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
@@ -550,15 +550,15 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultModel: 'gemini-4-hydrogen',
+      defaultModel: 'gemini-4-helium',
       models: [],
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultModel: 'gemini-4-hydrogen',
+      defaultModel: 'gemini-4-helium',
       models: [
         {
-          id: 'gemini-4-hydrogen',
+          id: 'gemini-4-helium',
           provider: 'gemini',
           pipeline: 'bogus-pipeline',
           available: true,
@@ -569,10 +569,10 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultModel: 'gemini-4-hydrogen',
+      defaultModel: 'gemini-4-helium',
       models: [
         {
-          id: 'gemini-4-hydrogen',
+          id: 'gemini-4-helium',
           provider: 'gemini',
           pipeline: 'llm-tts',
           available: true,
@@ -584,10 +584,10 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultModel: 'gemini-4-hydrogen',
+      defaultModel: 'gemini-4-helium',
       models: [
         {
-          id: 'gemini-4-hydrogen',
+          id: 'gemini-4-helium',
           provider: 'gemini',
           pipeline: 'llm-tts',
           available: true,
@@ -599,10 +599,10 @@ test('fetchLiveCapabilities returns null cleanly on HTTP errors, bad JSON, abort
     },
     {
       providers: { soniox: true, gemini: true, anthropic: false },
-      defaultModel: 'gemini-4-hydrogen',
+      defaultModel: 'gemini-4-helium',
       models: [
         {
-          id: 'gemini-4-hydrogen',
+          id: 'gemini-4-helium',
           provider: 'gemini',
           pipeline: 'llm-tts',
           available: true,

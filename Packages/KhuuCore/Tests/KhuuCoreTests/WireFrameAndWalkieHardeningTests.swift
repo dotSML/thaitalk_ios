@@ -73,7 +73,7 @@ struct WireFrameAndWalkieHardeningTests {
     @Test("turnComplete tolerates malformed LiveTurnTelemetry fields per field")
     func telemetryTolerantPerFieldDecoding() throws {
         let json = """
-        {"type":"turnComplete","turnId":9,"sourceLang":"th","targetLang":"en","telemetry":{"turnId":9,"guardrailRejectCount":"bad","ttsFirstAudioMs":"nope","engine":"soniox_gemini_polish","queueDepth":4,"dropReason":17,"mtModel":"gemini-4-hydrogen"}}
+        {"type":"turnComplete","turnId":9,"sourceLang":"th","targetLang":"en","telemetry":{"turnId":9,"guardrailRejectCount":"bad","ttsFirstAudioMs":"nope","engine":"soniox_gemini_polish","queueDepth":4,"dropReason":17,"mtModel":"gemini-4-helium"}}
         """
         let frame = try ServerLiveFrame.decode(from: Data(json.utf8))
         guard case .turnComplete(
@@ -103,7 +103,7 @@ struct WireFrameAndWalkieHardeningTests {
         #expect(parsed.turnId == 9)
         #expect(parsed.engine == "soniox_gemini_polish")
         #expect(parsed.queueDepth == 4)
-        #expect(parsed.mtModel == "gemini-4-hydrogen")
+        #expect(parsed.mtModel == "gemini-4-helium")
         #expect(parsed.guardrailRejectCount == nil)
         #expect(parsed.ttsFirstAudioMs == nil)
         #expect(parsed.dropReason == nil)

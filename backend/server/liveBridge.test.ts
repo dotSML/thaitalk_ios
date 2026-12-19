@@ -410,7 +410,7 @@ test('liveBridge enforces pre-flight 1008 key checks across zero-drift and legac
       for (const query of [
         'liveModel=gemini_live_translate',
         'liveModel=gemini-4-live',
-        'liveModel=gemini-4-hydrogen',
+        'liveModel=gemini-4-helium',
         'liveModel=gemini-4-neon',
         'engine=regular',
       ]) {
@@ -831,13 +831,13 @@ test('liveBridge parses liveTts/proTts canonical IDs, aliases, and unknown value
     // 1. Canonical soniox-tts-rt-v2
     const sonioxCanonical = await openForReady(
       port,
-      'liveModel=gemini-4-hydrogen&liveTts=soniox-tts-rt-v2'
+      'liveModel=gemini-4-helium&liveTts=soniox-tts-rt-v2'
     );
     assert.equal(sonioxCanonical.liveTts, 'soniox-tts-rt-v2');
     assert.equal(sonioxCanonical.proTts, 'soniox-tts-rt-v2');
     assert.equal(
       sonioxCanonical.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen+soniox-tts-rt-v2'
+      'soniox-stt-rt-v6+gemini-4-helium+soniox-tts-rt-v2'
     );
     assert.equal(capturedParams[0]?.liveTts, 'soniox-tts-rt-v2');
 
@@ -856,7 +856,7 @@ test('liveBridge parses liveTts/proTts canonical IDs, aliases, and unknown value
     const unknownVal = 'elevenlabs/../../' + 'x'.repeat(80);
     const unknownReady = await openForReady(
       port,
-      `liveModel=gemini-4-hydrogen&liveTts=${encodeURIComponent(unknownVal)}`
+      `liveModel=gemini-4-helium&liveTts=${encodeURIComponent(unknownVal)}`
     );
     assert.equal(unknownReady.liveTts, 'soniox-tts-rt-v2');
     assert.equal(capturedParams[3]?.liveTts, 'soniox-tts-rt-v2');
@@ -897,7 +897,7 @@ test('liveBridge parses inputSampleRate/scene/pausePacing, forwards sessionInit/
   let emitDownstreamFrames: (() => void) | null = null;
 
   const baseMock = createMockController(
-    'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+    'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
   );
   const controller: SonioxLiveBridgeController = {
     ...baseMock.controller,
@@ -977,7 +977,7 @@ test('liveBridge parses inputSampleRate/scene/pausePacing, forwards sessionInit/
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&inputSampleRate=8000&scene=travel&pausePacing=relaxed&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&inputSampleRate=8000&scene=travel&pausePacing=relaxed&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(
@@ -1112,7 +1112,7 @@ test('liveBridge drops downstream audio under backpressure and emits throttled q
         opts.onTurnComplete(false, 1, { sourceLang: 'en', targetLang: 'th' });
       };
       return createMockController(
-        'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
       ).controller;
     },
   });
@@ -1123,7 +1123,7 @@ test('liveBridge drops downstream audio under backpressure and emits throttled q
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`
         );
         ws.on('message', (raw) => {
           const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
@@ -1178,15 +1178,15 @@ test('liveBridge parses ?ambientNoisy=1 into SonioxLiveSessionParams and default
     connectUnified: async (opts) => {
       capturedAmbient.push(opts.params.ambientNoisy);
       return createMockController(
-        'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
       ).controller;
     },
   });
   const port = await listenEphemeral(server);
 
   try {
-    await openForReady(port, 'liveModel=gemini-4-hydrogen&ambientNoisy=1');
-    await openForReady(port, 'liveModel=gemini-4-hydrogen');
+    await openForReady(port, 'liveModel=gemini-4-helium&ambientNoisy=1');
+    await openForReady(port, 'liveModel=gemini-4-helium');
     assert.deepEqual(capturedAmbient, [true, false]);
   } finally {
     cleanup();
@@ -1198,7 +1198,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
   const prevDiar = process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION;
   delete process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION;
 
-  // Part A: All keys available -> soniox-direct & gemini-4-live auto-upgrade to gemini-4-hydrogen
+  // Part A: All keys available -> soniox-direct & gemini-4-live auto-upgrade to gemini-4-helium
   const server = http.createServer();
   const captured: Array<{
     liveModel: string;
@@ -1234,7 +1234,7 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
   try {
     await openForReady(
       port,
-      'liveModel=gemini-4-hydrogen&liveTts=gemini-3.8-tts&gathering=1'
+      'liveModel=gemini-4-helium&liveTts=gemini-3.8-tts&gathering=1'
     );
     await openForReady(
       port,
@@ -1252,11 +1252,11 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       port,
       'liveModel=gemini-4-live&gathering=1'
     );
-    await openForReady(port, 'liveModel=gemini-4-hydrogen');
+    await openForReady(port, 'liveModel=gemini-4-helium');
 
     assert.equal(captured.length, 6);
     assert.deepEqual(captured[0], {
-      liveModel: 'gemini-4-hydrogen',
+      liveModel: 'gemini-4-helium',
       liveTts: 'gemini-3.8-tts',
       gatheringMode: true,
       gatheringAutoClone: false,
@@ -1277,23 +1277,23 @@ test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniform
       enableSpeakerDiarization: true,
     });
     assert.deepEqual(captured[3], {
-      liveModel: 'gemini-4-hydrogen',
+      liveModel: 'gemini-4-helium',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: true,
       gatheringAutoClone: false,
       enableSpeakerDiarization: true,
     });
-    assert.equal(directUpgraded.liveModel, 'gemini-4-hydrogen');
+    assert.equal(directUpgraded.liveModel, 'gemini-4-helium');
     assert.deepEqual(captured[4], {
-      liveModel: 'gemini-4-hydrogen',
+      liveModel: 'gemini-4-helium',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: true,
       gatheringAutoClone: false,
       enableSpeakerDiarization: true,
     });
-    assert.equal(nativeUpgraded.liveModel, 'gemini-4-hydrogen');
+    assert.equal(nativeUpgraded.liveModel, 'gemini-4-helium');
     assert.deepEqual(captured[5], {
-      liveModel: 'gemini-4-hydrogen',
+      liveModel: 'gemini-4-helium',
       liveTts: 'soniox-tts-rt-v2',
       gatheringMode: false,
       gatheringAutoClone: false,
@@ -1365,7 +1365,7 @@ test('liveBridge buffers pre-connect gatheringSpeakerUpdate before ready, routes
   let emitGatheringFrames: (() => void) | null = null;
 
   const baseMock = createMockController(
-    'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+    'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
   );
   const cleanup = attachLiveTranslateWebSocket(server, {
     getSonioxApiKey: () => 'sk_test_valid',
@@ -1433,7 +1433,7 @@ test('liveBridge buffers pre-connect gatheringSpeakerUpdate before ready, routes
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&partnerLang=et&gathering=1&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&partnerLang=et&gathering=1&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(
@@ -1542,7 +1542,7 @@ test('liveBridge sanitizes sessionInit.devConfig, echoes ready.sttRegion & ready
     connectUnified: async (opts) => {
       capturedDevConfig = opts.params.devConfig;
       const mock = createMockController(
-        'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
       );
       emitTelemetryTurns = () => {
         opts.onTurnTelemetry?.({
@@ -1561,7 +1561,7 @@ test('liveBridge sanitizes sessionInit.devConfig, echoes ready.sttRegion & ready
             turnId: 2,
             sttRegion: 'global',
             sttLagMs: 35,
-            mtModel: 'gemini-4-hydrogen',
+            mtModel: 'gemini-4-helium',
             mtTtftMs: 44,
             mtDurationMs: 120,
             e2eMs: 210,
@@ -1584,7 +1584,7 @@ test('liveBridge sanitizes sessionInit.devConfig, echoes ready.sttRegion & ready
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(
@@ -1647,7 +1647,7 @@ test('liveBridge sanitizes sessionInit.devConfig, echoes ready.sttRegion & ready
     assert.ok(completeFrame, 'Expected turnComplete frame');
     const completeTelemetry = completeFrame.telemetry as Record<string, unknown>;
     assert.equal(completeTelemetry?.mtTtftMs, 44);
-    assert.equal(completeTelemetry?.mtModel, 'gemini-4-hydrogen');
+    assert.equal(completeTelemetry?.mtModel, 'gemini-4-helium');
     assert.equal(completeTelemetry?.e2eMs, 210);
   } finally {
     cleanup();
@@ -1668,7 +1668,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
       capturedInitDevConfig = opts.params.devConfig;
       await new Promise((r) => setTimeout(r, 30));
       const mock = createMockController(
-        'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
       );
       return {
         ...mock.controller,
@@ -1706,7 +1706,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
         const collected: Array<Record<string, unknown>> = [];
         let ackCount = 0;
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));
@@ -1778,7 +1778,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(
@@ -1946,7 +1946,7 @@ test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate
     getGeminiApiKey: () => 'gm_test_valid',
     connectUnified: async () => {
       await new Promise((r) => setTimeout(r, 40));
-      const mock = createMockController('gemini-4-hydrogen');
+      const mock = createMockController('gemini-4-helium');
       bridgeEvents = mock.events;
       return mock.controller;
     },
@@ -1958,7 +1958,7 @@ test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-hydrogen&direction=auto&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(JSON.stringify({ type: 'sessionInit', enSpeakerName: 'Sten' }));

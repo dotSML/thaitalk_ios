@@ -103,7 +103,7 @@ test('streamLiveTextTranslation keeps systemInstruction cache-stable, renders le
 
   assert.equal(result.producedOutput, true);
   assert.equal(result.fullText, 'เดี๋ยวไปกินข้าวกันนะ');
-  assert.equal(result.model, 'gemini-4-hydrogen');
+  assert.equal(result.model, 'gemini-4-helium');
   assert.equal(result.usedFallback, false);
   assert.equal(typeof result.ttftMs, 'number');
   assert.ok((result.ttftMs ?? -1) >= 0);
@@ -111,7 +111,7 @@ test('streamLiveTextTranslation keeps systemInstruction cache-stable, renders le
   assert.ok(result.durationMs >= 0);
   assert.deepEqual(deltas, ['เดี๋ยวไป', 'กินข้าวกันนะ']);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[0]?.model, 'gemini-4-helium');
   assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
   // systemInstruction MUST remain strictly cache-stable (never appending recentContext)
   assert.equal(calls[0]?.systemInstruction, 'BASE_INSTRUCTION');
@@ -142,7 +142,7 @@ test('streamLiveTextTranslation keeps systemInstruction cache-stable, renders le
   assert.equal(calls[1]?.contents, prebuiltPrompt);
 });
 
-test('streamLiveTextTranslation falls back from gemini-4-hydrogen (LOW) to gemini-3.5-flash-lite (MINIMAL) on 529 OVERLOADED and empty primary', async () => {
+test('streamLiveTextTranslation falls back from gemini-4-helium (LOW) to gemini-3.5-flash-lite (MINIMAL) on 529 OVERLOADED and empty primary', async () => {
   const calls: StreamCallRecord[] = [];
   const deltas: string[] = [];
 
@@ -175,7 +175,7 @@ test('streamLiveTextTranslation falls back from gemini-4-hydrogen (LOW) to gemin
   assert.equal(typeof result.durationMs, 'number');
   assert.deepEqual(deltas, ['สวัสดีนะ']);
   assert.equal(calls.length, 2);
-  assert.equal(calls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[0]?.model, 'gemini-4-helium');
   assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
   assert.equal(calls[1]?.model, 'gemini-3.5-flash-lite');
   assert.equal(calls[1]?.thinkingLevel, ThinkingLevel.MINIMAL);
@@ -202,7 +202,7 @@ test('streamLiveTextTranslation never falls back when signal.aborted is set or o
       }),
     /Client cancelled/
   );
-  assert.deepEqual(abortCalls, ['gemini-4-hydrogen']);
+  assert.deepEqual(abortCalls, ['gemini-4-helium']);
 
   // Case 1b: signal aborts during stream iteration before any text -> empty primary throws, must NOT fall back
   const streamAbortCalls: string[] = [];
@@ -226,7 +226,7 @@ test('streamLiveTextTranslation never falls back when signal.aborted is set or o
       }),
     /Empty streaming translation response/
   );
-  assert.deepEqual(streamAbortCalls, ['gemini-4-hydrogen']);
+  assert.deepEqual(streamAbortCalls, ['gemini-4-helium']);
 
   // Case 2: 403 API_KEY_INVALID -> must NOT fall back to secondary model
   const authCalls: string[] = [];
@@ -245,7 +245,7 @@ test('streamLiveTextTranslation never falls back when signal.aborted is set or o
       }),
     /403 PERMISSION_DENIED/
   );
-  assert.deepEqual(authCalls, ['gemini-4-hydrogen']);
+  assert.deepEqual(authCalls, ['gemini-4-helium']);
 });
 
 test('mapGeminiError maps HTTP 529 and OVERLOADED errors to 503 busy response', () => {
@@ -385,7 +385,7 @@ test('streamLiveTextTranslation streams OpenRouter GPT 6 Luna Fast with priority
     primaryModel: 'openai/gpt-6-luna',
     openrouterServiceTier: 'priority',
     fallbackProvider: 'gemini',
-    fallbackModel: 'gemini-4-hydrogen',
+    fallbackModel: 'gemini-4-helium',
     fallbackThinkingLevel: 'low',
     onTextDelta: () => {},
     openrouterStreamOpener: async () => {
@@ -393,14 +393,14 @@ test('streamLiveTextTranslation streams OpenRouter GPT 6 Luna Fast with priority
     },
     aiClient: makeMockAiClient(async (req) => {
       fallbackCalls += 1;
-      assert.equal(req.model, 'gemini-4-hydrogen');
+      assert.equal(req.model, 'gemini-4-helium');
       return createFakeStream(['ฝันดีนะ']);
     }),
   });
   assert.equal(fallbackCalls, 1);
   assert.equal(fallbackResult.producedOutput, true);
   assert.equal(fallbackResult.fullText, 'ฝันดีนะ');
-  assert.equal(fallbackResult.model, 'gemini-4-hydrogen');
+  assert.equal(fallbackResult.model, 'gemini-4-helium');
   assert.equal(fallbackResult.usedFallback, true);
 
   // Billing/auth/request errors never fall back
@@ -418,7 +418,7 @@ test('streamLiveTextTranslation streams OpenRouter GPT 6 Luna Fast with priority
           primaryProvider: 'openrouter',
           primaryModel: 'openai/gpt-6-luna',
           fallbackProvider: 'gemini',
-          fallbackModel: 'gemini-4-hydrogen',
+          fallbackModel: 'gemini-4-helium',
           onTextDelta: () => {},
           openrouterStreamOpener: async () => {
             throw new Error(errText);
@@ -434,7 +434,7 @@ test('streamLiveTextTranslation streams OpenRouter GPT 6 Luna Fast with priority
   }
 });
 
-test('streamLiveTextTranslation supports Neon->Hydrogen fallback with string thinking levels and separate fallback timeouts', async () => {
+test('streamLiveTextTranslation supports Neon->Helium fallback with string thinking levels and separate fallback timeouts', async () => {
   const calls: StreamCallRecord[] = [];
   const deltas: string[] = [];
 
@@ -465,7 +465,7 @@ test('streamLiveTextTranslation supports Neon->Hydrogen fallback with string thi
         primaryModel: 'gemini-4-neon',
         primaryThinkingLevel: 'low',
         fallbackProvider: 'gemini',
-        fallbackModel: 'gemini-4-hydrogen',
+        fallbackModel: 'gemini-4-helium',
         fallbackThinkingLevel: 'low',
         openTimeoutMs: 500,
         firstChunkTimeoutMs: 500,
@@ -474,19 +474,19 @@ test('streamLiveTextTranslation supports Neon->Hydrogen fallback with string thi
         onTextDelta: (d) => deltas.push(d),
         aiClient,
       }),
-    /Live text translation stream \(gemini-4-hydrogen\) stalled/
+    /Live text translation stream \(gemini-4-helium\) stalled/
   );
 
   assert.equal(calls.length, 2);
   assert.equal(calls[0]?.model, 'gemini-4-neon');
   assert.equal(calls[0]?.thinkingLevel, ThinkingLevel.LOW);
-  assert.equal(calls[1]?.model, 'gemini-4-hydrogen');
+  assert.equal(calls[1]?.model, 'gemini-4-helium');
   assert.equal(calls[1]?.thinkingLevel, ThinkingLevel.LOW);
   assert.equal(deltas.join(''), '');
 });
 
-test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback, honors fallbackProvider: null, and blocks fallback on 400/401/403 or post-first-delta', async () => {
-  // 1. Haiku 529 before first delta -> falls back to Gemini 4 Hydrogen
+test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, honors fallbackProvider: null, and blocks fallback on 400/401/403 or post-first-delta', async () => {
+  // 1. Haiku 529 before first delta -> falls back to Gemini 4 Helium
   const geminiCalls: string[] = [];
   const deltas1: string[] = [];
   const fallbackRes = await streamLiveTextTranslation({
@@ -495,7 +495,7 @@ test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback
     primaryProvider: 'anthropic',
     primaryModel: 'claude-haiku-5-5',
     fallbackProvider: 'gemini',
-    fallbackModel: 'gemini-4-hydrogen',
+    fallbackModel: 'gemini-4-helium',
     fallbackThinkingLevel: 'low',
     onTextDelta: (d) => deltas1.push(d),
     anthropicStreamOpener: async () => {
@@ -508,10 +508,10 @@ test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback
   });
   assert.equal(fallbackRes.producedOutput, true);
   assert.equal(fallbackRes.fullText, 'ฝันดีนะ');
-  assert.equal(fallbackRes.model, 'gemini-4-hydrogen');
+  assert.equal(fallbackRes.model, 'gemini-4-helium');
   assert.equal(fallbackRes.usedFallback, true);
   assert.deepEqual(deltas1, ['ฝันดีนะ']);
-  assert.deepEqual(geminiCalls, ['gemini-4-hydrogen']);
+  assert.deepEqual(geminiCalls, ['gemini-4-helium']);
 
   // 2. fallbackProvider: null -> never falls back to gemini-3.5-flash-lite even on 529
   let unexpectedGeminiCalls = 0;
@@ -551,7 +551,7 @@ test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback
           primaryProvider: 'anthropic',
           primaryModel: 'claude-haiku-5-5',
           fallbackProvider: 'gemini',
-          fallbackModel: 'gemini-4-hydrogen',
+          fallbackModel: 'gemini-4-helium',
           onTextDelta: () => {},
           anthropicStreamOpener: async () => {
             throw new Error(errText);
@@ -576,7 +576,7 @@ test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback
         primaryProvider: 'anthropic',
         primaryModel: 'claude-haiku-5-5',
         fallbackProvider: 'gemini',
-        fallbackModel: 'gemini-4-hydrogen',
+        fallbackModel: 'gemini-4-helium',
         onTextDelta: () => {},
         anthropicStreamOpener: async () =>
           (async function* () {
@@ -593,8 +593,8 @@ test('streamLiveTextTranslation supports Haiku->Hydrogen cross-provider fallback
   assert.equal(postDeltaFbCalls, 0);
 });
 
-test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydrogen (MINIMAL) and gemini-4-hydrogen (LOW) -> MINIMAL with graceful fallback', async () => {
-  // 1. gemini-4-neon with shedLoad=true -> steps to gemini-4-hydrogen (MINIMAL), and on 529 falls back to gemini-3.5-flash-lite (MINIMAL)
+test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-helium (MINIMAL) and gemini-4-helium (LOW) -> MINIMAL with graceful fallback', async () => {
+  // 1. gemini-4-neon with shedLoad=true -> steps to gemini-4-helium (MINIMAL), and on 529 falls back to gemini-3.5-flash-lite (MINIMAL)
   const neonCalls: StreamCallRecord[] = [];
   const neonClient = makeMockAiClient(async (req) => {
     neonCalls.push({
@@ -618,7 +618,7 @@ test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydroge
     primaryModel: 'gemini-4-neon',
     primaryThinkingLevel: 'low',
     fallbackProvider: 'gemini',
-    fallbackModel: 'gemini-4-hydrogen',
+    fallbackModel: 'gemini-4-helium',
     fallbackThinkingLevel: 'low',
     shedLoad: true,
     onTextDelta: () => {},
@@ -626,7 +626,7 @@ test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydroge
   });
 
   assert.equal(neonCalls.length, 2);
-  assert.equal(neonCalls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(neonCalls[0]?.model, 'gemini-4-helium');
   assert.equal(neonCalls[0]?.thinkingLevel, ThinkingLevel.MINIMAL);
   assert.equal(neonCalls[0]?.systemInstruction, 'SYS_SCENE_DINING');
   assert.equal(neonCalls[1]?.model, 'gemini-3.5-flash-lite');
@@ -635,7 +635,7 @@ test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydroge
   assert.equal(neonRes.usedFallback, true);
   assert.equal(neonRes.fullText, 'ไปกันเถอะ');
 
-  // 2. gemini-4-hydrogen (LOW) with shedLoad=true -> stays on gemini-4-hydrogen at MINIMAL thinking
+  // 2. gemini-4-helium (LOW) with shedLoad=true -> stays on gemini-4-helium at MINIMAL thinking
   const hydroCalls: StreamCallRecord[] = [];
   const hydroClient = makeMockAiClient(async (req) => {
     hydroCalls.push({
@@ -652,7 +652,7 @@ test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydroge
     systemInstruction: 'SYS_BASE',
     turnPrompt: '[Translate English -> Thai]\n<utterance>Thanks</utterance>',
     primaryProvider: 'gemini',
-    primaryModel: 'gemini-4-hydrogen',
+    primaryModel: 'gemini-4-helium',
     primaryThinkingLevel: 'low',
     shedLoad: true,
     onTextDelta: () => {},
@@ -660,9 +660,9 @@ test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-hydroge
   });
 
   assert.equal(hydroCalls.length, 1);
-  assert.equal(hydroCalls[0]?.model, 'gemini-4-hydrogen');
+  assert.equal(hydroCalls[0]?.model, 'gemini-4-helium');
   assert.equal(hydroCalls[0]?.thinkingLevel, ThinkingLevel.MINIMAL);
-  assert.equal(hydroRes.model, 'gemini-4-hydrogen');
+  assert.equal(hydroRes.model, 'gemini-4-helium');
   assert.equal(hydroRes.usedFallback, false);
 
   // 3. claude-haiku-5-5 with shedLoad=true -> remains claude-haiku-5-5 with thinking disabled
@@ -2256,7 +2256,7 @@ test('generateNativeTranslation defaults to a distinct REST fallback model and h
       aiClient,
     });
     assert.equal(res.translation, 'สวัสดีครับ');
-    assert.deepEqual(models, ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']);
+    assert.deepEqual(models, ['gemini-3.5-flash-lite', 'gemini-4-helium']);
 
     // Explicit fallbackModel config still overrides the default.
     const configuredModels: string[] = [];

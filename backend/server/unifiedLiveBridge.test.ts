@@ -57,7 +57,7 @@ function makeBaseParams(
     turnMode: 'auto',
     tone: 'couple',
     textOnly: false,
-    liveModel: 'gemini-4-hydrogen',
+    liveModel: 'gemini-4-helium',
     liveTts: 'gemini-3.8-tts',
     enSpeakerGender: 'male',
     thSpeakerGender: 'female',
@@ -107,7 +107,7 @@ function makeNonSilentPcmBase64(pcmBytes = 3200): string {
   return buf.toString('base64');
 }
 
-test('Pro Live streams gemini-4-hydrogen (LOW, 4-turn context, directionLock) into primary streaming Gemini 3.8 TTS with zero Soniox TTS WS connections', async () => {
+test('Pro Live streams gemini-4-helium (LOW, 4-turn context, directionLock) into primary streaming Gemini 3.8 TTS with zero Soniox TTS WS connections', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -206,7 +206,7 @@ test('Pro Live streams gemini-4-hydrogen (LOW, 4-turn context, directionLock) in
 
     assert.equal(
       controller.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+      'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
     );
     assert.equal(sonioxTtsConnections, 0, 'Must NOT prewarm Soniox TTS WS at startup');
     assert.ok(sttStartPayload, 'Expected Soniox STT start payload');
@@ -233,7 +233,7 @@ test('Pro Live streams gemini-4-hydrogen (LOW, 4-turn context, directionLock) in
 
     assert.equal(completes[0]?.empty, false);
     assert.equal(streamCalls.length, 1);
-    assert.equal(streamCalls[0]?.primaryModel, 'gemini-4-hydrogen');
+    assert.equal(streamCalls[0]?.primaryModel, 'gemini-4-helium');
     assert.equal(streamCalls[0]?.primaryThinkingLevel, ThinkingLevel.LOW);
     assert.equal(streamCalls[0]?.fallbackModel, 'gemini-3.5-flash-lite');
     assert.equal(streamCalls[0]?.fallbackThinkingLevel, ThinkingLevel.MINIMAL);
@@ -509,7 +509,7 @@ test('Pro Live catches meta-commentary pre-emit & mid-stream without calling TTS
   }
 });
 
-test('Pro Live suppresses audio on cancel/mute mid-Hydrogen and mid-Gemini-TTS, isolates parallel lanes, and never prewarms Soniox TTS on unmute', async () => {
+test('Pro Live suppresses audio on cancel/mute mid-Helium and mid-Gemini-TTS, isolates parallel lanes, and never prewarms Soniox TTS on unmute', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -655,7 +655,7 @@ test('Pro Live suppresses audio on cancel/mute mid-Hydrogen and mid-Gemini-TTS, 
     assert.ok(activeDirections.includes('en->th'));
     assert.ok(activeDirections.includes('th->en'));
 
-    // Cancel playback globally while BOTH turns are still in the Hydrogen phase ->
+    // Cancel playback globally while BOTH turns are still in the Helium phase ->
     // neither turn may call Gemini TTS or open Soniox TTS, yet both text captions complete!
     controller.onCancelPlayback();
     releaseTurn1!();
@@ -673,12 +673,12 @@ test('Pro Live suppresses audio on cancel/mute mid-Hydrogen and mid-Gemini-TTS, 
     controller.onVoiceOutputUpdate(true);
     assert.equal(
       controller.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+      'soniox-stt-rt-v6+gemini-4-helium-text'
     );
     controller.onVoiceOutputUpdate(false);
     assert.equal(
       controller.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+      'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
     );
     assert.equal(sonioxTtsConnections, 0);
 
@@ -873,7 +873,7 @@ test('Pro Live fails over EU 401 -> Global on STT+TTS, preserves transient over 
   }
 });
 
-test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted onCancelPlayback(turnId), and mutes mid-stream on onVoiceOutputUpdate(true)', async () => {
+test('Pro Live drops Auto Live speaker echo before Helium, isolates targeted onCancelPlayback(turnId), and mutes mid-stream on onVoiceOutputUpdate(true)', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -901,7 +901,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
   const port = await listenEphemeral(server);
   let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
   try {
-    let hydrogenCalls = 0;
+    let heliumCalls = 0;
     let releaseMutedTurn: (() => void) | null = null;
     let releaseTurnA: (() => void) | null = null;
     let releaseTurnB: (() => void) | null = null;
@@ -927,7 +927,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
       sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
       ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
       streamTextTranslation: async (p) => {
-        hydrogenCalls += 1;
+        heliumCalls += 1;
         const utt = extractUtterance(p.turnPrompt);
         if (utt.includes('Very delicious')) {
           p.onTextDelta('อร่อยมาก');
@@ -976,10 +976,10 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
     await waitForCondition(() => completes.length === 1, 2_000, 'Turn 1 complete');
     const turn1 = completes[0];
     assert.ok(turn1);
-    assert.equal(hydrogenCalls, 1);
+    assert.equal(heliumCalls, 1);
     assert.ok((audioByTurn.get(turn1.turnId) ?? 0) >= 1);
 
-    // Client reports playback started -> leaked speaker echo "อร่อยมาก" must be dropped BEFORE Hydrogen!
+    // Client reports playback started -> leaked speaker echo "อร่อยมาก" must be dropped BEFORE Helium!
     controller.onPlaybackState({
       state: 'started',
       turnId: turn1.turnId,
@@ -995,7 +995,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
       })
     );
     await new Promise((r) => setTimeout(r, 150));
-    assert.equal(hydrogenCalls, 1, 'Speaker echo must be dropped without calling Hydrogen');
+    assert.equal(heliumCalls, 1, 'Speaker echo must be dropped without calling Helium');
 
     // End playback, then dispatch concurrent EN (turnA) + TH (turnB) turns and cancel ONLY turnA by turnId:
     // turnA audio must be suppressed while concurrent turnB still plays audio!
@@ -1016,7 +1016,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
     await waitForCondition(
       () => releaseTurnA !== null && releaseTurnB !== null,
       2_000,
-      'concurrent turns enter Hydrogen'
+      'concurrent turns enter Helium'
     );
     const turnAId = inputTurnIds.get('turnA');
     const turnBId = inputTurnIds.get('turnB');
@@ -1031,7 +1031,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
       'Concurrent turnB must still emit audio when onCancelPlayback targets turnA'
     );
 
-    // Next turn muted mid-Hydrogen-stream via onVoiceOutputUpdate(true)
+    // Next turn muted mid-Helium-stream via onVoiceOutputUpdate(true)
     requireWs(sttWs, 'STT').send(
       JSON.stringify({
         tokens: [
@@ -1040,7 +1040,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
         ],
       })
     );
-    await waitForCondition(() => releaseMutedTurn !== null, 2_000, 'Turn 4 enters Hydrogen');
+    await waitForCondition(() => releaseMutedTurn !== null, 2_000, 'Turn 4 enters Helium');
     controller.onVoiceOutputUpdate(true);
     releaseMutedTurn!();
 
@@ -1057,7 +1057,7 @@ test('Pro Live drops Auto Live speaker echo before Hydrogen, isolates targeted o
   }
 });
 
-test('Pro Live routes gemini-4-neon with dynamic controller.model, Neon timeouts, and Hydrogen fallback', async () => {
+test('Pro Live routes gemini-4-neon with dynamic controller.model, Neon timeouts, and Helium fallback', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -1137,7 +1137,7 @@ test('Pro Live routes gemini-4-neon with dynamic controller.model, Neon timeouts
     assert.equal(streamCalls[0]?.primaryModel, 'gemini-4-neon');
     assert.equal(streamCalls[0]?.primaryThinkingLevel, ThinkingLevel.LOW);
     assert.equal(streamCalls[0]?.fallbackProvider, 'gemini');
-    assert.equal(streamCalls[0]?.fallbackModel, 'gemini-4-hydrogen');
+    assert.equal(streamCalls[0]?.fallbackModel, 'gemini-4-helium');
     assert.equal(streamCalls[0]?.fallbackThinkingLevel, ThinkingLevel.LOW);
     assert.equal(streamCalls[0]?.openTimeoutMs, 11500);
     assert.equal(streamCalls[0]?.firstChunkTimeoutMs, 13500);
@@ -1361,7 +1361,7 @@ test('Pro Live Haiku 5.5 uses lazy Soniox tts-rt-v2 without GEMINI_API_KEY, fall
     await waitForCondition(() => completesB.length === 1, 2_000, 'Turn 1');
     assert.equal(completesB[0]?.empty, false);
     assert.equal(streamCallsB[0]?.fallbackProvider, 'gemini');
-    assert.equal(streamCallsB[0]?.fallbackModel, 'gemini-4-hydrogen');
+    assert.equal(streamCallsB[0]?.fallbackModel, 'gemini-4-helium');
     assert.equal(runtimeErrorsB.length, 0);
     assert.ok(audioB.length >= 1, 'Expected lazy Soniox TTS fallback audio after revoked Gemini key');
     assert.equal(sonioxTtsConnections, prevTtsConns + 1);
@@ -1493,7 +1493,7 @@ test('Pro Live GPT 6 Luna Fast dispatches OpenRouter priority tier, Gemini fallb
     assert.equal(streamCalls[0]?.openrouterServiceTier, 'priority');
     assert.equal(streamCalls[0]?.maxOutputTokens, 1024);
     assert.equal(streamCalls[0]?.fallbackProvider, 'gemini');
-    assert.equal(streamCalls[0]?.fallbackModel, 'gemini-4-hydrogen');
+    assert.equal(streamCalls[0]?.fallbackModel, 'gemini-4-helium');
 
     sendPhrase('One more thing');
     await waitForCondition(
@@ -1848,7 +1848,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms WS, pipelines Thai combinin
       params: makeBaseParams({
         direction: 'auto',
         turnMode: 'auto',
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: 'soniox-tts-rt-v2',
         textOnly: false,
       }),
@@ -1935,7 +1935,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms WS, pipelines Thai combinin
 
     assert.equal(
       controller.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen+soniox-tts-rt-v2'
+      'soniox-stt-rt-v6+gemini-4-helium+soniox-tts-rt-v2'
     );
     await waitForCondition(
       () => sonioxTtsConnections === 1,
@@ -2267,7 +2267,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
       },
     });
 
-    assert.equal(controller.model, 'soniox-stt-rt-v6+gemini-4-hydrogen-text');
+    assert.equal(controller.model, 'soniox-stt-rt-v6+gemini-4-helium-text');
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(sonioxTtsConnections, 0, 'Must NOT prewarm Soniox TTS while textOnly=true');
 
@@ -2275,7 +2275,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
     controller.onVoiceOutputUpdate(false);
     assert.equal(
       controller.model,
-      'soniox-stt-rt-v6+gemini-4-hydrogen+soniox-tts-rt-v2'
+      'soniox-stt-rt-v6+gemini-4-helium+soniox-tts-rt-v2'
     );
     await waitForCondition(
       () => sonioxTtsConnections === 1,
@@ -2355,7 +2355,7 @@ test('Pro Live with proTts=soniox-tts-rt-v2 prewarms on unmute from textOnly and
       'mute turn held'
     );
     controller.onVoiceOutputUpdate(true);
-    assert.equal(controller.model, 'soniox-stt-rt-v6+gemini-4-hydrogen-text');
+    assert.equal(controller.model, 'soniox-stt-rt-v6+gemini-4-helium-text');
     await waitForCondition(
       () => completes.length === 4 && cancelledStreamIds.length === 3,
       2_000,
@@ -2564,7 +2564,7 @@ test('Pro Live decouples TTS from per-lane MT queue while preserving strict turn
           return {
             producedOutput: true,
             fullText: 'เทิร์นแรกเสียงช้า',
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-4-helium',
             usedFallback: false,
             ttftMs: 5,
             durationMs: 10,
@@ -2577,7 +2577,7 @@ test('Pro Live decouples TTS from per-lane MT queue while preserving strict turn
         return {
           producedOutput: true,
           fullText: 'เทิร์นสองเร็วมาก',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -2739,7 +2739,7 @@ test('Pro Live enforces reverse queue shedding (MAX_PENDING_TURNS_PER_LANE=3), r
         return {
           producedOutput: true,
           fullText: 'เทิร์นสี่ล่าสุด',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 20,
@@ -2859,7 +2859,7 @@ test('Pro Live enforces reverse queue shedding (MAX_PENDING_TURNS_PER_LANE=3), r
         return {
           producedOutput: true,
           fullText: 'เร็วทันเวลาแล้ว',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 80,
           durationMs: 200,
@@ -2943,7 +2943,7 @@ test('Pro Live detects deaf-ASR output-gap stall despite pongs, emits asr_stall,
         return {
           producedOutput: true,
           fullText: 'กลับมาทำงานแล้วนะ',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -3078,7 +3078,7 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
           return {
             producedOutput: true,
             fullText: 'ไปกินข้าวเย็นด้วยกันนะ',
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-4-helium',
             usedFallback: false,
             ttftMs: 5,
             durationMs: 10,
@@ -3088,7 +3088,7 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
         return {
           producedOutput: true,
           fullText: 'รอเดี๋ยวนะครับ',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -3204,7 +3204,7 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
         return {
           producedOutput: true,
           fullText: 'อร่อยมากเลยนะ',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -3340,7 +3340,7 @@ test('Pro Live handles provisional throttling, calibrated confidence/spans/WPM, 
           return {
             producedOutput: true,
             fullText: raw,
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-4-helium',
             usedFallback: false,
             ttftMs: 5,
             durationMs: 10,
@@ -3350,7 +3350,7 @@ test('Pro Live handles provisional throttling, calibrated confidence/spans/WPM, 
         return {
           producedOutput: true,
           fullText: 'ขอบคุณมากนะ',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -3565,7 +3565,7 @@ test('Pro Live configures sampleRate/scene/glossary/pausePacing/diarization, pre
         return {
           producedOutput: true,
           fullText: text,
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -3845,7 +3845,7 @@ test('Pro Live preserves drifted uncertainSpans end-to-end when cleanLiveTranscr
         return {
           producedOutput: true,
           fullText: 'เจอกันที่สตาร์บัคส์',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 5,
           durationMs: 10,
@@ -8192,7 +8192,7 @@ test('Cross-matrix: gemini-4-live uses streaming streamNativeSpeech for silent-t
       },
     });
 
-    assert.equal(textOnlyController.model, 'soniox-stt-rt-v6+gemini-4-hydrogen-text');
+    assert.equal(textOnlyController.model, 'soniox-stt-rt-v6+gemini-4-helium-text');
     assert.equal(openGeminiCalls, 0);
     assert.deepEqual(factoryUrls, [stt.wsUrl]);
 
@@ -8316,7 +8316,7 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
       params: makeBaseParams({
         direction: 'auto',
         turnMode: 'auto',
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: 'gemini-3.8-tts',
         devConfig: { bargeInEnabled: true },
       }),
@@ -8340,7 +8340,7 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
         return {
           producedOutput: true,
           fullText: reply,
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           usedFallback: false,
           ttftMs: 55,
           durationMs: 140,
@@ -8406,7 +8406,7 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
     await waitForCondition(() => completes.length === 2, 2_000, 'Turn 2');
     const tel = completes[1]?.meta?.telemetry;
     assert.ok(tel, 'Expected telemetry on completed turn');
-    assert.equal(tel.mtModel, 'gemini-4-hydrogen');
+    assert.equal(tel.mtModel, 'gemini-4-helium');
     assert.equal(tel.mtTtftMs, 55);
     assert.equal(tel.mtDurationMs, 140);
     assert.equal(tel.sttRegion, 'eu');
@@ -8539,7 +8539,7 @@ test('DevConfig: LLM & TTS overrides (geminiThinkingLevel, geminiTemperature, ma
       params: makeBaseParams({
         direction: 'en-to-th',
         turnMode: 'auto',
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: 'gemini-3.8-tts',
         recentContext: [
           {
@@ -8625,7 +8625,7 @@ test('DevConfig: LLM & TTS overrides (geminiThinkingLevel, geminiTemperature, ma
       systemInstruction: 'Translate.',
       turnPrompt: '<utterance>Hello</utterance>',
       primaryProvider: 'gemini',
-      primaryModel: 'gemini-4-hydrogen',
+      primaryModel: 'gemini-4-helium',
       temperature: 0.4,
       onTextDelta: () => {},
       aiClient: {
@@ -8706,7 +8706,7 @@ test('DevConfig: echoGuardEnabled=false & bargeInEnabled=false bypass echo/barge
       params: makeBaseParams({
         direction: 'auto',
         turnMode: 'auto',
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: 'gemini-3.8-tts',
         devConfig: { bargeInEnabled: true },
       }),
@@ -9121,7 +9121,7 @@ test('Default Auto Live keeps barge-in disabled and queues overlapping speaker T
       params: makeBaseParams({
         direction: 'auto',
         turnMode: 'auto',
-        liveModel: 'gemini-4-hydrogen',
+        liveModel: 'gemini-4-helium',
         liveTts: 'gemini-3.8-tts',
       }),
       isAborted: () => false,

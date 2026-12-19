@@ -98,7 +98,7 @@ test('judgeTranslation calls Gemini with strict JSON schema config and builds pa
     evalCase,
     candidateText: 'สวัสดี',
     provider: 'gemini',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-4-helium',
     deps: {
       aiClient: {
         models: {
@@ -112,13 +112,13 @@ test('judgeTranslation calls Gemini with strict JSON schema config and builds pa
   });
   assert.equal(captured.length, 1);
   const req = captured[0]!;
-  assert.equal(req.model, 'gemini-4-hydrogen');
+  assert.equal(req.model, 'gemini-4-helium');
   const config = req.config as Record<string, unknown>;
   assert.equal(config.responseMimeType, 'application/json');
   assert.equal(config.temperature, 0);
   assert.equal(typeof config.systemInstruction, 'string');
   assert.ok(config.responseSchema);
-  assert.equal(result.model, 'gemini-4-hydrogen');
+  assert.equal(result.model, 'gemini-4-helium');
   assert.equal(result.passed, true);
 
   nextText = JSON.stringify({
@@ -134,7 +134,7 @@ test('judgeTranslation calls Gemini with strict JSON schema config and builds pa
     evalCase,
     candidateText: 'ผิด',
     provider: 'gemini',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-4-helium',
     deps: {
       aiClient: {
         models: {

@@ -67,7 +67,7 @@ class CheckContractsTests(unittest.TestCase):
             self._copy_backend_subset(copy_root)
             fixture = copy_root / "contracts" / "fixtures" / "v1" / "http_live_capabilities.json"
             data = json.loads(fixture.read_text(encoding="utf-8"))
-            data["defaultModel"] = "gemini-4-hydrogen"
+            data["defaultModel"] = "gemini-4-helium"
             fixture.write_text(json.dumps(data), encoding="utf-8")
             errors = validate_repo(copy_root)
             self.assertTrue(any("defaultModel" in err for err in errors))

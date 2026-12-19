@@ -41,7 +41,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
       'gemini-live-1',
       'gemini-live-1-full',
       'gemini-live-duplex-1',
-      'gemini-4-hydrogen',
+      'gemini-4-helium',
       'gemini-4-neon',
       'claude-haiku-5-5',
       'gpt-6-luna-fast',
@@ -49,7 +49,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   );
   assert.deepEqual(
     LIVE_LLM_MODELS.map((m) => m.id),
-    ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-haiku-5-5', 'gpt-6-luna-fast']
+    ['gemini-4-helium', 'gemini-4-neon', 'claude-haiku-5-5', 'gpt-6-luna-fast']
   );
   assert.equal(LIVE_MODEL_MAP.size, LIVE_MODELS.length);
 
@@ -95,7 +95,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(sonioxDirect.supportsGathering, false);
   assert.equal(sonioxDirect.supportsToneAndMemory, false);
   assert.deepEqual(sonioxDirect.requiredProviders, ['soniox']);
-  assert.equal(sonioxDirect.fallbackModelId, 'gemini-4-hydrogen');
+  assert.equal(sonioxDirect.fallbackModelId, 'gemini-4-helium');
   assert.equal(sonioxDirect.fallbackProvider, 'gemini');
 
   const geminiLive = getLiveModelSpec('gemini-live-1');
@@ -133,28 +133,28 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(duplex.experimental, true);
   assert.deepEqual(duplex.requiredProviders, ['gemini']);
 
-  const hydrogen = getLiveModelSpec('gemini-4-hydrogen');
-  assert.equal(hydrogen.apiModelId, 'gemini-4-hydrogen');
-  assert.equal(hydrogen.provider, 'gemini');
-  assert.equal(hydrogen.providerLabel, 'Gemini 4');
-  assert.equal(hydrogen.shortLabel, 'Hydrogen');
-  assert.equal(hydrogen.fullLabel, 'Gemini 4 Hydrogen');
-  assert.equal(hydrogen.tier, 'balanced');
-  assert.equal(hydrogen.pipeline, 'llm-tts');
-  assert.equal(hydrogen.supportsTtsSelection, true);
-  assert.equal(hydrogen.supportsGathering, true);
-  assert.equal(hydrogen.supportsToneAndMemory, true);
-  assert.deepEqual(hydrogen.requiredProviders, ['gemini']);
-  assert.equal(hydrogen.geminiThinkingLevel, 'low');
-  assert.equal(hydrogen.anthropicThinkingMode, undefined);
-  assert.equal(hydrogen.openTimeoutMs, 9500);
-  assert.equal(hydrogen.firstChunkTimeoutMs, 10000);
-  assert.equal(hydrogen.chunkStallTimeoutMs, 7500);
-  assert.equal(hydrogen.fallbackModelId, 'gemini-3.5-flash-lite');
-  assert.equal(hydrogen.fallbackProvider, 'gemini');
-  assert.equal(hydrogen.fallbackThinkingLevel, 'minimal');
-  assert.equal(hydrogen.fallbackOpenTimeoutMs, 8500);
-  assert.equal(hydrogen.fallbackFirstChunkTimeoutMs, 9000);
+  const helium = getLiveModelSpec('gemini-4-helium');
+  assert.equal(helium.apiModelId, 'gemini-4-helium');
+  assert.equal(helium.provider, 'gemini');
+  assert.equal(helium.providerLabel, 'Gemini 4');
+  assert.equal(helium.shortLabel, 'Helium');
+  assert.equal(helium.fullLabel, 'Gemini 4 Helium');
+  assert.equal(helium.tier, 'balanced');
+  assert.equal(helium.pipeline, 'llm-tts');
+  assert.equal(helium.supportsTtsSelection, true);
+  assert.equal(helium.supportsGathering, true);
+  assert.equal(helium.supportsToneAndMemory, true);
+  assert.deepEqual(helium.requiredProviders, ['gemini']);
+  assert.equal(helium.geminiThinkingLevel, 'low');
+  assert.equal(helium.anthropicThinkingMode, undefined);
+  assert.equal(helium.openTimeoutMs, 9500);
+  assert.equal(helium.firstChunkTimeoutMs, 10000);
+  assert.equal(helium.chunkStallTimeoutMs, 7500);
+  assert.equal(helium.fallbackModelId, 'gemini-3.5-flash-lite');
+  assert.equal(helium.fallbackProvider, 'gemini');
+  assert.equal(helium.fallbackThinkingLevel, 'minimal');
+  assert.equal(helium.fallbackOpenTimeoutMs, 8500);
+  assert.equal(helium.fallbackFirstChunkTimeoutMs, 9000);
 
   const neon = getLiveModelSpec('gemini-4-neon');
   assert.equal(neon.apiModelId, 'gemini-4-neon');
@@ -173,7 +173,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(neon.openTimeoutMs, 11500);
   assert.equal(neon.firstChunkTimeoutMs, 13500);
   assert.equal(neon.chunkStallTimeoutMs, 8000);
-  assert.equal(neon.fallbackModelId, 'gemini-4-hydrogen');
+  assert.equal(neon.fallbackModelId, 'gemini-4-helium');
   assert.equal(neon.fallbackProvider, 'gemini');
   assert.equal(neon.fallbackThinkingLevel, 'low');
   assert.equal(neon.fallbackOpenTimeoutMs, 9500);
@@ -197,7 +197,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(haiku.openTimeoutMs, 9500);
   assert.equal(haiku.firstChunkTimeoutMs, 10000);
   assert.equal(haiku.chunkStallTimeoutMs, 7500);
-  assert.equal(haiku.fallbackModelId, 'gemini-4-hydrogen');
+  assert.equal(haiku.fallbackModelId, 'gemini-4-helium');
   assert.equal(haiku.fallbackProvider, 'gemini');
   assert.equal(haiku.fallbackThinkingLevel, 'low');
   assert.equal(haiku.fallbackOpenTimeoutMs, 9500);
@@ -222,7 +222,7 @@ test('LIVE_MODELS catalog contains the zero-drift engines + legacy compatibility
   assert.equal(luna.openTimeoutMs, 9500);
   assert.equal(luna.firstChunkTimeoutMs, 10000);
   assert.equal(luna.chunkStallTimeoutMs, 7500);
-  assert.equal(luna.fallbackModelId, 'gemini-4-hydrogen');
+  assert.equal(luna.fallbackModelId, 'gemini-4-helium');
   assert.equal(luna.fallbackProvider, 'gemini');
   assert.equal(luna.fallbackThinkingLevel, 'low');
   assert.equal(luna.fallbackOpenTimeoutMs, 9500);
@@ -239,14 +239,14 @@ test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs',
   assert.equal(isLiveModelId('gemini-live-1-full'), true);
   assert.equal(isLiveModelId('gemini-live-duplex-1'), true);
   assert.equal(isLiveModelId('gemini-4-live'), false);
-  assert.equal(isLiveModelId('gemini-4-hydrogen'), true);
+  assert.equal(isLiveModelId('gemini-4-helium'), true);
   assert.equal(isLiveModelId('gemini-4-neon'), true);
   assert.equal(isLiveModelId('claude-haiku-5-5'), true);
   assert.equal(isLiveModelId('gpt-6-luna-fast'), true);
 
   assert.equal(isLiveLlmModelId('soniox-direct'), false);
   assert.equal(isLiveLlmModelId('gemini-4-live'), false);
-  assert.equal(isLiveLlmModelId('gemini-4-hydrogen'), true);
+  assert.equal(isLiveLlmModelId('gemini-4-helium'), true);
   assert.equal(isLiveLlmModelId('gemini-4-neon'), true);
   assert.equal(isLiveLlmModelId('claude-haiku-5-5'), true);
   assert.equal(isLiveLlmModelId('gpt-6-luna-fast'), true);
@@ -254,11 +254,11 @@ test('isLiveModelId and isLiveLlmModelId strictly validate exact canonical IDs',
   // Case/whitespace variants and friendly aliases are not raw canonical IDs
   for (const invalid of [
     'SONIOX-DIRECT',
-    'GEMINI-4-HYDROGEN',
+    'GEMINI-4-HELIUM',
     ' gemini-4-neon ',
     'fast',
     'regular',
-    'hydrogen',
+    'helium',
     'neon',
     'haiku',
     'claude',
@@ -291,7 +291,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('live1-full'), 'gemini-live-1-full');
   assert.equal(parseLiveModel('gemini-live-duplex-1'), 'gemini-live-duplex-1');
   assert.equal(parseLiveModel('gemini-4-live'), 'gemini-live-1');
-  assert.equal(parseLiveModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(parseLiveModel('gemini-4-helium'), 'gemini-4-helium');
   assert.equal(parseLiveModel('gemini-4-neon'), 'gemini-4-neon');
   assert.equal(parseLiveModel('claude-haiku-5-5'), 'claude-haiku-5-5');
   assert.equal(parseLiveModel('gpt-6-luna-fast'), 'gpt-6-luna-fast');
@@ -299,7 +299,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   // Case/whitespace normalization
   assert.equal(parseLiveModel('  SONIOX-DIRECT  '), 'soniox-direct');
   assert.equal(parseLiveModel('\tGemini-4-Live\n'), 'gemini-live-1');
-  assert.equal(parseLiveModel('  GEMINI-4-HYDROGEN  '), 'gemini-4-hydrogen');
+  assert.equal(parseLiveModel('  GEMINI-4-HELIUM  '), 'gemini-4-helium');
   assert.equal(parseLiveModel('\tGemini-4-Neon\n'), 'gemini-4-neon');
   assert.equal(parseLiveModel(' Claude-Haiku-5-5 '), 'claude-haiku-5-5');
   assert.equal(parseLiveModel(' GPT-6-Luna-Fast '), 'gpt-6-luna-fast');
@@ -317,7 +317,7 @@ test('parseLiveModel trims, lowercases, resolves canonical IDs and aliases, and 
   assert.equal(parseLiveModel('gemini-live-duplex'), 'gemini-live-duplex-1');
   assert.equal(parseLiveModel('duplex'), 'gemini-live-duplex-1');
   assert.equal(parseLiveModel('  Regular '), 'gemini_live_translate');
-  assert.equal(parseLiveModel('hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(parseLiveModel('helium'), 'gemini-4-helium');
   assert.equal(parseLiveModel('neon'), 'gemini-4-neon');
   assert.equal(parseLiveModel('haiku'), 'claude-haiku-5-5');
   assert.equal(parseLiveModel('claude'), 'claude-haiku-5-5');
@@ -391,7 +391,7 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
   );
   assert.equal(buildLiveSessionModelName('apple_offline', false), 'apple_offline');
 
-  // gemini-live-1 (native voice; textOnly uses hydrogen text)
+  // gemini-live-1 (native voice; textOnly uses helium text)
   assert.equal(
     buildLiveSessionModelName('gemini-live-1', false),
     'soniox-stt-rt-v6+gemini-live-1'
@@ -410,11 +410,11 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
   );
   assert.equal(
     buildLiveSessionModelName('gemini-live-1', true),
-    'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+    'soniox-stt-rt-v6+gemini-4-helium-text'
   );
   assert.equal(
     buildLiveSessionModelName('gemini-live-1', true, 'soniox-tts-rt-v2'),
-    'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+    'soniox-stt-rt-v6+gemini-4-helium-text'
   );
   assert.equal(
     buildLiveSessionModelName('gemini-live-duplex-1', false),
@@ -429,18 +429,18 @@ test('buildLiveSessionModelName preserves soniox-stt-rt-v6+ prefix invariant acr
     'gemini-live-1-full'
   );
   assert.equal(
-    buildLiveSessionModelName('gemini-4-hydrogen', false, 'gemini-3.8-tts', 'gemini-transcribe-live-1'),
-    'gemini-transcribe-live-1+gemini-4-hydrogen+gemini-3.8-tts'
+    buildLiveSessionModelName('gemini-4-helium', false, 'gemini-3.8-tts', 'gemini-transcribe-live-1'),
+    'gemini-transcribe-live-1+gemini-4-helium+gemini-3.8-tts'
   );
 
   // LLMs
   assert.equal(
-    buildLiveSessionModelName('gemini-4-hydrogen', false),
-    'soniox-stt-rt-v6+gemini-4-hydrogen+soniox-tts-rt-v2'
+    buildLiveSessionModelName('gemini-4-helium', false),
+    'soniox-stt-rt-v6+gemini-4-helium+soniox-tts-rt-v2'
   );
   assert.equal(
-    buildLiveSessionModelName('gemini-4-hydrogen', true),
-    'soniox-stt-rt-v6+gemini-4-hydrogen-text'
+    buildLiveSessionModelName('gemini-4-helium', true),
+    'soniox-stt-rt-v6+gemini-4-helium-text'
   );
   assert.equal(
     buildLiveSessionModelName('gemini-4-neon', false),
@@ -596,7 +596,7 @@ test('LIVE_PRESETS, getLivePresetSpec, and detectMatchingLivePreset map Fast / R
     null
   );
   assert.equal(
-    detectMatchingLivePreset('gemini-4-hydrogen', 'soniox-tts-rt-v2'),
+    detectMatchingLivePreset('gemini-4-helium', 'soniox-tts-rt-v2'),
     null
   );
   assert.equal(
@@ -617,20 +617,20 @@ test('LIVE_PRESETS, getLivePresetSpec, and detectMatchingLivePreset map Fast / R
   );
 });
 
-test('resolveLoadShedLiveConfig steps Neon -> Hydrogen minimal, Hydrogen low -> minimal, and leaves fast/non-LLM models un-shed', () => {
+test('resolveLoadShedLiveConfig steps Neon -> Helium minimal, Helium low -> minimal, and leaves fast/non-LLM models un-shed', () => {
   assert.deepEqual(
     resolveLoadShedLiveConfig(getLiveModelSpec('gemini-4-neon')),
     {
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'gemini-4-helium',
       provider: 'gemini',
       thinkingLevel: 'minimal',
       isShed: true,
     }
   );
   assert.deepEqual(
-    resolveLoadShedLiveConfig(getLiveModelSpec('gemini-4-hydrogen')),
+    resolveLoadShedLiveConfig(getLiveModelSpec('gemini-4-helium')),
     {
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'gemini-4-helium',
       provider: 'gemini',
       thinkingLevel: 'minimal',
       isShed: true,

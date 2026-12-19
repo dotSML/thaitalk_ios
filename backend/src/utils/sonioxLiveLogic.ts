@@ -3189,7 +3189,7 @@ const SCENE_PROMPT_GUIDANCE: Record<LiveScenePreset, string> = {
 /**
  * Builds a cache-stable system instruction for translating finalized Soniox `stt-rt-v6`
  * utterances—used both by `gemini-4-live` (voice-on single-hop spoken output) and
- * by streaming text translation (`gemini-4-hydrogen` / `gemini-4-neon` / `claude-haiku-5-5`).
+ * by streaming text translation (`gemini-4-helium` / `gemini-4-neon` / `claude-haiku-5-5`).
  *
  * Intentionally omits dynamic per-turn `recentContext` so provider prompt-prefix caching
  * hits across turns; pass `recentContext` into `buildSonioxToGeminiLiveTurnPrompt` instead.

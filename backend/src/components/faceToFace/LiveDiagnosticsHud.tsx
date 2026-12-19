@@ -31,7 +31,7 @@ function formatShortModel(raw: string | null | undefined): string {
     .replace('soniox-stt-rt-v6', 'snx')
     .replace('soniox-tts-rt-v2', 'snx-tts')
     .replace('gemini-3.8-tts', 'g3.8')
-    .replace('gemini-4-hydrogen', 'g4-H')
+    .replace('gemini-4-helium', 'g4-H')
     .replace('gemini-4-neon', 'g4-N')
     .replace('gemini-4-live', 'g4-live')
     .replace('claude-haiku-5-5', 'haiku5.5')

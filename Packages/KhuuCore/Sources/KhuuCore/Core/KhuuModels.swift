@@ -137,7 +137,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
     case geminiLiveDuplex1 = "gemini-live-duplex-1"
     /// Legacy persisted id accepted for migration only.
     case gemini4Live = "gemini-4-live"
-    case gemini4Hydrogen = "gemini-4-hydrogen"
+    case gemini4Helium = "gemini-4-helium"
     case gemini4Neon = "gemini-4-neon"
     case claudeHaiku55 = "claude-haiku-5-5"
     case gpt6LunaFast = "gpt-6-luna-fast"
@@ -155,7 +155,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .geminiLive1Full: return "Live 1 Full"
         case .geminiLiveDuplex1: return "Duplex 1"
         case .gemini4Live: return "Live"
-        case .gemini4Hydrogen: return "Hydrogen"
+        case .gemini4Helium: return "Helium"
         case .gemini4Neon: return "Neon"
         case .claudeHaiku55: return "Haiku 5.5"
         case .gpt6LunaFast: return "Luna Fast"
@@ -173,7 +173,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .geminiLive1Full: return "Gemini Live 1 Full"
         case .geminiLiveDuplex1: return "Gemini Live Duplex 1 (Beta)"
         case .gemini4Live: return "Gemini 4 Live"
-        case .gemini4Hydrogen: return "Gemini 4 Hydrogen"
+        case .gemini4Helium: return "Gemini 4 Helium"
         case .gemini4Neon: return "Gemini 4 Neon"
         case .claudeHaiku55: return "Claude Haiku 5.5"
         case .gpt6LunaFast: return "GPT 6 Luna Fast"
@@ -182,7 +182,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var supportsGathering: Bool {
         switch self {
-        case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: return true
+        case .sonioxStsV6, .sonioxGeminiPolish, .gemini4Helium, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: return true
         case .geminiLiveTranslate, .appleOffline, .sonioxDirect, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live: return false
         }
     }
@@ -196,7 +196,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var supportsSttSelection: Bool {
         switch self {
-        case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast, .geminiLive1, .gemini4Live: return true
+        case .gemini4Helium, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast, .geminiLive1, .gemini4Live: return true
         default: return false
         }
     }
@@ -212,7 +212,7 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         case .claudeHaiku55: return .anthropic
         case .gpt6LunaFast: return .openrouter
         case .appleOffline: return .apple
-        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return .gemini
+        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Helium, .gemini4Neon: return .gemini
         }
     }
 }
@@ -1365,7 +1365,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: provider = .soniox
                 case .claudeHaiku55: provider = .anthropic
                 case .gpt6LunaFast: provider = .openrouter
-                case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: provider = .gemini
+                case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Helium, .gemini4Neon: provider = .gemini
                 case .appleOffline: provider = .apple
                 }
             }
@@ -1381,7 +1381,7 @@ public struct LiveCapabilities: Codable, Sendable, Equatable {
                 case .geminiLive1, .gemini4Live: pipeline = .geminiLiveNative
                 case .geminiLive1Full: pipeline = .geminiLiveNativeFull
                 case .geminiLiveDuplex1: pipeline = .geminiLiveDuplex
-                case .gemini4Hydrogen, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: pipeline = .llmTts
+                case .gemini4Helium, .gemini4Neon, .claudeHaiku55, .gpt6LunaFast: pipeline = .llmTts
                 }
             }
             parsedModels.append(

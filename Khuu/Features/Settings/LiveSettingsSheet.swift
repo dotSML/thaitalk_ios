@@ -100,7 +100,7 @@ public struct LiveSettingsSheet: View {
                     Section {
                         KhuuAlertBanner(
                             tone: .info,
-                            message: ls.gatheringTranslatorNotice(LiveModelId.gemini4Hydrogen.shortLabel)
+                            message: ls.gatheringTranslatorNotice(LiveModelId.gemini4Helium.shortLabel)
                         )
                     }
                     .listRowInsets(EdgeInsets())
@@ -636,7 +636,7 @@ public struct LiveSettingsSheet: View {
     private func providerLabel(for model: LiveModelId) -> String {
         switch model {
         case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return "Soniox"
-        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Hydrogen, .gemini4Neon: return "Google Gemini"
+        case .geminiLiveTranslate, .geminiLive1, .geminiLive1Full, .geminiLiveDuplex1, .gemini4Live, .gemini4Helium, .gemini4Neon: return "Google Gemini"
         case .appleOffline: return "Apple On-Device"
         case .claudeHaiku55: return "Anthropic"
         case .gpt6LunaFast: return "OpenRouter"

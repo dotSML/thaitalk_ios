@@ -10,7 +10,7 @@ final class WebSocketLifecycleTests: XCTestCase {
             direction: .auto,
             partnerLang: .et,
             turnMode: "auto",
-            liveModel: .gemini4Hydrogen,
+            liveModel: .gemini4Helium,
             liveTts: .gemini38Tts,
             tone: .couple,
             enSpeakerGender: .male,
@@ -42,7 +42,7 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertEqual(liveURL.path, "/reverse-proxy/ws/live-translate")
         let query = liveURL.query ?? ""
         XCTAssertTrue(query.contains("partnerLang=et"))
-        XCTAssertTrue(query.contains("liveModel=gemini-4-hydrogen"))
+        XCTAssertTrue(query.contains("liveModel=gemini-4-helium"))
         XCTAssertTrue(query.contains("liveTts=gemini-3.8-tts"))
         XCTAssertTrue(query.contains("liveStt=soniox-stt-rt-v6"))
         XCTAssertTrue(query.contains("ambientNoisy=1"))

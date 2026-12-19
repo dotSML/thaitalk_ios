@@ -9,7 +9,7 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 | `00-namespace.yaml` | — | Creates `khuu` namespace |
 | `01-ddns.yaml` | `default` | `cloudflare-ddns-khuu-sml` keeping `khuu.sml.ee` (`PROXIED="false"`) pointed to the homelab public IP |
 | `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) and `.vapid-keys.json` |
-| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Hydrogen fallback stay active. |
+| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. |
 | `04-ingress.yaml` | `khuu` | Traefik (`kubernetesIngressNGINX`, `ingressClassName: nginx`) + `cert-manager` TLS (`khuu-sml-tls`) with 3600s WebSocket timeouts & 20 MiB upload cap |
 | `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` & VAPID keys). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
 

@@ -66,7 +66,7 @@ REQUIRED_LIVE_MODEL_IDS = (
     "gemini-live-1",
     "gemini-live-1-full",
     "gemini-live-duplex-1",
-    "gemini-4-hydrogen",
+    "gemini-4-helium",
     "gemini-4-neon",
     "claude-haiku-5-5",
     "gpt-6-luna-fast",

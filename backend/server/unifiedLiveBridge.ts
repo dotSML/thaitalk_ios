@@ -304,7 +304,7 @@ interface RecentSpokenOutput {
  * - Pluggable translator executors:
  *   - `soniox-direct` -> `SonioxDirectTurnTranslator`
  *   - `gemini-live-1` -> `GeminiLiveSlotTranslator`
- *   - `gemini-4-hydrogen` | `gemini-4-neon` | `claude-haiku-5-5` | `gpt-6-luna-fast` -> `LlmTurnTranslator`
+ *   - `gemini-4-helium` | `gemini-4-neon` | `claude-haiku-5-5` | `gpt-6-luna-fast` -> `LlmTurnTranslator`
  */
 export async function connectUnifiedLiveBridge(
   options: ConnectUnifiedLiveBridgeOptions

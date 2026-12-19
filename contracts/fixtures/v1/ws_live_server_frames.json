@@ -79,7 +79,7 @@
         "turnId": 1,
         "sttRegion": "eu",
         "sttLagMs": 180,
-        "mtModel": "gemini-4-hydrogen",
+        "mtModel": "gemini-4-helium",
         "mtTtftMs": 310,
         "ttsFirstAudioMs": 540,
         "e2eMs": 720,
