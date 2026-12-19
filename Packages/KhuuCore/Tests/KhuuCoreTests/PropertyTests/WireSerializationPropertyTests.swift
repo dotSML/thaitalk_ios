@@ -1,0 +1,1423 @@
+import Foundation
+import Testing
+@testable import KhuuCore
+
+@Suite("Wire serialization property and golden fixtures")
+struct WireSerializationPropertyTests {
+    private static let roundTripSeed: UInt64 = 0x5749_5245_0000_0001
+    private static let requestSeed: UInt64 = 0x5749_5245_0000_0002
+    private static let defensiveSeed: UInt64 = 0x5749_5245_0000_0003
+    private static let clientSeed: UInt64 = 0x5749_5245_0000_0004
+    private static let serverSeed: UInt64 = 0x5749_5245_0000_0005
+
+    private static let healthCodes: [LiveHealthEventCode] = [
+        .aecOff, .echoLeak, .narrowbandBt, .micClipping, .micLow, .speakingFast,
+        .asrStall, .rtfShedding, .queueBusy, .modelFallback, .ttsFallback,
+        .entityMismatch, .guardrailReject,
+    ]
+
+    // MARK: - Shared generators / assertions
+
+    static func jsonObject<T: Encodable>(_ value: T) throws -> Any {
+        let data = try JSONEncoder().encode(value)
+        return try JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func verifyEquatable<T: Codable & Equatable>(
+        _ value: T,
+        label: String,
+        seed: UInt64,
+        step: Int
+    ) -> String? {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(value)
+            let decoded = try JSONDecoder().decode(T.self, from: data)
+            if decoded != value {
+                return PropCheck.message(
+                    seed: seed,
+                    step: step,
+                    "\(label) round-trip mismatch original=\(PropGen.preview(value)) decoded=\(PropGen.preview(decoded))"
+                )
+            }
+            let data2 = try encoder.encode(decoded)
+            if data2 != data {
+                return PropCheck.message(
+                    seed: seed,
+                    step: step,
+                    "\(label) encoding not idempotent"
+                )
+            }
+            return nil
+        } catch {
+            return PropCheck.message(seed: seed, step: step, "\(label) threw \(error)")
+        }
+    }
+
+    private static func verifyEncodeStable<T: Codable>(
+        _ value: T,
+        label: String,
+        seed: UInt64,
+        step: Int
+    ) -> String? {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(value)
+            let decoded = try JSONDecoder().decode(T.self, from: data)
+            let data2 = try encoder.encode(decoded)
+            if data2 != data {
+                return PropCheck.message(
+                    seed: seed,
+                    step: step,
+                    "\(label) encode/decode is not stable first=\(String(decoding: data, as: UTF8.self)) second=\(String(decoding: data2, as: UTF8.self))"
+                )
+            }
+            return nil
+        } catch {
+            return PropCheck.message(seed: seed, step: step, "\(label) threw \(error)")
+        }
+    }
+
+    static func randomNonEmptyASCII(_ rng: inout SeededPRNG, maxLength: Int = 12) -> String {
+        for _ in 0..<4 {
+            let value = PropGen.randomASCII(&rng, maxLength: maxLength)
+            if !value.isEmpty { return value }
+        }
+        return "id"
+    }
+
+    private static func randomOptionalLang(_ rng: inout SeededPRNG) -> LanguageCode? {
+        guard rng.bool() else { return nil }
+        return rng.pick(LanguageCode.allCases)
+    }
+
+    private static func randomSpan(_ rng: inout SeededPRNG) -> UncertainSpan {
+        UncertainSpan(
+            start: rng.int(in: -10...200),
+            end: rng.int(in: -10...200),
+            text: PropGen.randomText(&rng, maxTokens: 4),
+            confidence: rng.double(in: 0...1),
+            isEntityOrNumber: rng.chance(1, outOf: 3) ? rng.bool() : nil
+        )
+    }
+
+    private static func randomPartnerProfile(_ rng: inout SeededPRNG) -> PartnerProfile {
+        var glossary: [String: String] = [:]
+        for index in 0..<rng.nextInt(4) {
+            glossary[PropGen.randomNonEmptyText(&rng, maxTokens: 2) + "\(index)"] = PropGen.randomText(&rng, maxTokens: 2)
+        }
+        return PartnerProfile(
+            politeParticle: rng.pick(ThaiPoliteParticle.allCases),
+            register: rng.pick(ThaiSpeechRegister.allCases),
+            customGlossary: glossary
+        )
+    }
+
+    private static func randomUserSettings(_ rng: inout SeededPRNG) -> UserSettings {
+        var settings = UserSettings()
+        settings.partnerLanguage = rng.pick(PartnerLanguage.allCases)
+        settings.enSpeakerName = PropGen.randomText(&rng, maxTokens: 4)
+        settings.thSpeakerName = PropGen.randomText(&rng, maxTokens: 4)
+        settings.enSpeakerGender = rng.pick(SpeakerGender.allCases)
+        settings.thSpeakerGender = rng.pick(SpeakerGender.allCases)
+        settings.defaultTone = rng.pick(ToneRegister.allCases)
+        settings.autoPlayAudio = rng.bool()
+        settings.showPhonetics = rng.bool()
+        settings.appearance = rng.pick(AppearancePref.allCases)
+        // gemini4Live is a migration-only alias canonicalized to geminiLive1 on decode.
+        settings.liveModel = rng.pick(LiveModelId.allCases.filter { $0 != .gemini4Live })
+        settings.liveTts = rng.pick(LiveTtsBackend.allCases)
+        settings.liveStt = rng.pick(LiveSttBackend.allCases)
+        settings.scenePreset = rng.pick(LiveScenePreset.allCases)
+        settings.sessionGlossary = PropGen.randomText(&rng, maxTokens: 3)
+        settings.pausePacing = rng.pick(LivePausePacing.allCases)
+        settings.gatheringMode = rng.bool()
+        settings.gatheringAutoClone = rng.bool()
+        settings.dualRouteOutputPolicy = rng.pick(DualRouteOutputPolicy.allCases)
+        settings.dualRouteWearer = rng.pick(DualRouteEarbudWearer.allCases)
+        settings.hapticsEnabled = rng.bool()
+        settings.nowPlayingEnabled = rng.bool()
+        settings.offlineFallbackEnabled = rng.bool()
+        settings.autoCarAudioProfile = rng.bool()
+        settings.carPlayLiveActivityEnabled = rng.bool()
+        settings.partnerProfile = randomPartnerProfile(&rng)
+        return settings
+    }
+
+    private static func randomConversationTurn(_ rng: inout SeededPRNG) -> ConversationTurn {
+        let spans: [UncertainSpan]? = rng.chance(1, outOf: 2) ? (0..<rng.nextInt(3)).map { _ in randomSpan(&rng) } : nil
+        let statuses: [GatheringSpeakerVoiceStatus] = [.preset, .cloning, .cloned, .failed]
+        return ConversationTurn(
+            id: randomNonEmptyASCII(&rng),
+            speaker: rng.pick(LanguageCode.allCases),
+            sourceLang: rng.pick(LanguageCode.allCases),
+            targetLang: rng.pick(LanguageCode.allCases),
+            originalText: PropGen.randomText(&rng, maxTokens: 4),
+            translatedText: PropGen.randomText(&rng, maxTokens: 4),
+            phonetic: PropGen.randomText(&rng, maxTokens: 3),
+            alternatives: (0..<rng.nextInt(4)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+            tone: rng.pick(ToneRegister.allCases),
+            timestamp: PropGen.randomTimestamp(&rng),
+            uncertainSpans: spans,
+            avgConfidence: rng.bool() ? rng.double(in: 0...1) : nil,
+            speakerId: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            speakerLabel: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            speakerColorIndex: rng.bool() ? rng.int(in: -1...8) : nil,
+            speakerVoiceStatus: rng.bool() ? rng.pick(statuses) : nil,
+            isGatheringTurn: rng.bool() ? rng.bool() : nil,
+            turnSeq: rng.bool() ? rng.int(in: 0...10_000) : nil,
+            segmentId: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            backTranslation: PropGen.randomOptionalString(&rng, maxTokens: 3)
+        )
+    }
+
+    private static func randomGatheringProfile(_ rng: inout SeededPRNG) -> GatheringSpeakerProfile {
+        let statuses: [GatheringSpeakerVoiceStatus] = [.preset, .cloning, .cloned, .failed]
+        return GatheringSpeakerProfile(
+            speakerId: PropGen.randomNonEmptyText(&rng, maxTokens: 2),
+            label: PropGen.randomText(&rng, maxTokens: 3),
+            customName: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            gender: rng.pick(SpeakerGender.allCases),
+            estimatedPitchHz: rng.bool() ? rng.double(in: 75...340) : nil,
+            geminiVoiceName: rng.pick(GatheringVoices.geminiNeutral),
+            sonioxVoiceName: rng.pick(GatheringVoices.sonioxNeutral),
+            clonedVoiceId: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            voiceStatus: rng.pick(statuses),
+            colorIndex: rng.int(in: 0...5),
+            speechDurationMs: rng.double(in: 0...60_000)
+        )
+    }
+
+    static func randomWalkieRoom(_ rng: inout SeededPRNG) -> WalkieRoom {
+        WalkieRoom(
+            roomCode: PropGen.randomRoomCode(&rng),
+            name: PropGen.randomText(&rng, maxTokens: 3),
+            creatorUid: randomNonEmptyASCII(&rng, maxLength: 8),
+            partnerUid: PropGen.randomASCII(&rng, maxLength: 8),
+            creatorDeviceId: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            partnerDeviceId: PropGen.randomOptionalString(&rng, maxTokens: 2),
+            memberCount: rng.int(in: 0...4),
+            tone: rng.pick(ToneRegister.allCases),
+            partnerLanguage: rng.pick(PartnerLanguage.allCases),
+            lastMessagePreview: PropGen.randomText(&rng, maxTokens: 3),
+            lastMessageSenderUid: PropGen.randomASCII(&rng, maxLength: 8),
+            createdAtMs: PropGen.randomTimestamp(&rng),
+            updatedAtMs: PropGen.randomTimestamp(&rng)
+        )
+    }
+
+    static func randomWalkieMember(_ rng: inout SeededPRNG) -> WalkieRoomMember {
+        let statuses: [WalkieMemberStatus] = [.online, .speaking, .translating, .offline]
+        return WalkieRoomMember(
+            slot: rng.pick([.creator, .partner]),
+            uid: randomNonEmptyASCII(&rng, maxLength: 8),
+            deviceId: PropGen.randomASCII(&rng, maxLength: 8),
+            displayName: PropGen.randomText(&rng, maxTokens: 3),
+            lang: rng.pick(LanguageCode.allCases),
+            uiLocale: rng.pick(LanguageCode.allCases),
+            gender: rng.pick(SpeakerGender.allCases),
+            status: rng.pick(statuses),
+            voiceAutoPlay: rng.bool(),
+            pushEnabled: rng.bool(),
+            pushEndpoint: PropGen.randomText(&rng, maxTokens: 3),
+            pushP256dh: PropGen.randomText(&rng, maxTokens: 3),
+            pushAuth: PropGen.randomText(&rng, maxTokens: 3),
+            lastSeenAtMs: PropGen.randomTimestamp(&rng),
+            updatedAtMs: PropGen.randomTimestamp(&rng)
+        )
+    }
+
+    static func randomWalkieMessage(_ rng: inout SeededPRNG) -> WalkieMessage {
+        WalkieMessage(
+            id: randomNonEmptyASCII(&rng),
+            senderUid: PropGen.randomASCII(&rng, maxLength: 8),
+            senderSlot: rng.pick([.creator, .partner]),
+            senderName: PropGen.randomText(&rng, maxTokens: 3),
+            roomCreatorUid: PropGen.randomASCII(&rng, maxLength: 8),
+            roomPartnerUid: PropGen.randomASCII(&rng, maxLength: 8),
+            allowedUids: (0..<rng.nextInt(4)).map { _ in PropGen.randomASCII(&rng, maxLength: 6) },
+            sourceLang: rng.pick(LanguageCode.allCases),
+            targetLang: rng.pick(LanguageCode.allCases),
+            originalText: PropGen.randomText(&rng, maxTokens: 3),
+            translatedText: PropGen.randomText(&rng, maxTokens: 3),
+            phonetic: PropGen.randomText(&rng, maxTokens: 2),
+            tone: rng.pick(ToneRegister.allCases),
+            inputMode: rng.pick(["text", "voice", "auto", "weird"]),
+            clientCreatedAtMs: PropGen.randomTimestamp(&rng)
+        )
+    }
+
+    private static func randomTelemetry(_ rng: inout SeededPRNG) -> LiveTurnTelemetry {
+        var telemetry = LiveTurnTelemetry()
+        telemetry.turnId = rng.bool() ? rng.int(in: 0...100) : nil
+        telemetry.sttBackend = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.sttRegion = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.sttLagMs = rng.bool() ? rng.double(in: 0...2000) : nil
+        telemetry.turnDurationMs = rng.bool() ? rng.double(in: 0...5000) : nil
+        telemetry.rawAvgConfidence = rng.bool() ? rng.double(in: 0...1) : nil
+        telemetry.calibratedConfidence = rng.bool() ? rng.double(in: 0...1) : nil
+        telemetry.mtModel = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.mtUsedFallback = rng.bool() ? rng.bool() : nil
+        telemetry.mtTtftMs = rng.bool() ? rng.double(in: 0...1000) : nil
+        telemetry.mtDurationMs = rng.bool() ? rng.double(in: 0...3000) : nil
+        telemetry.ttsFirstAudioMs = rng.bool() ? rng.double(in: 0...1000) : nil
+        telemetry.e2eMs = rng.bool() ? rng.double(in: 0...8000) : nil
+        telemetry.rtf = rng.bool() ? rng.double(in: 0...2) : nil
+        telemetry.rollingMedianRtf = rng.bool() ? rng.double(in: 0...2) : nil
+        telemetry.shedLoad = rng.bool() ? rng.bool() : nil
+        telemetry.queueDepth = rng.bool() ? rng.int(in: 0...20) : nil
+        telemetry.dropReason = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.guardrailRejectCount = rng.bool() ? rng.int(in: 0...10) : nil
+        telemetry.firstAudioLatencyMs = rng.bool() ? rng.double(in: 0...1500) : nil
+        telemetry.engine = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.engineSubMode = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        telemetry.timestamp = rng.bool() ? PropGen.randomTimestamp(&rng) : nil
+        return telemetry
+    }
+
+    private static func randomServerDevConfig(_ rng: inout SeededPRNG) -> ServerDevConfig {
+        var config = ServerDevConfig()
+        config.maxEndpointDelayMs = rng.bool() ? rng.int(in: 0...5000) : nil
+        config.sonioxRegion = rng.bool() ? rng.pick(["auto", "eu", "global", "weird"]) : nil
+        config.geminiThinkingLevel = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        config.geminiLiveTranslateModel = PropGen.randomOptionalString(&rng, maxTokens: 2)
+        config.echoGuardEnabled = rng.bool() ? rng.bool() : nil
+        config.bargeInEnabled = rng.bool() ? rng.bool() : nil
+        config.emitTurnTelemetry = rng.bool() ? rng.bool() : nil
+        return config
+    }
+
+    private static func randomLiveCapabilities(_ rng: inout SeededPRNG) -> LiveCapabilities {
+        let providers = LiveCapabilitiesProviders(
+            soniox: rng.bool(),
+            gemini: rng.bool(),
+            anthropic: rng.bool(),
+            openrouter: rng.bool(),
+            apple: rng.bool()
+        )
+        let modelPool = LiveModelId.allCases.filter { $0 != .gemini4Live }
+        let models: [LiveCapabilitiesModel] = (0..<rng.nextInt(4)).map { _ in
+            LiveCapabilitiesModel(
+                id: rng.pick(modelPool),
+                provider: rng.pick([.soniox, .gemini, .anthropic, .openrouter, .apple]),
+                pipeline: rng.pick([
+                    .sonioxDirect, .sonioxGeminiPolish, .geminiLiveNative, .geminiLiveNativeFull,
+                    .geminiLiveTranslate, .geminiLiveDuplex, .llmTts, .appleOffline,
+                ]),
+                available: rng.bool(),
+                supportsGathering: rng.bool(),
+                supportsTtsSelection: rng.bool(),
+                supportsSttSelection: rng.bool(),
+                experimental: rng.bool()
+            )
+        }
+        let ttsBackends: [LiveCapabilitiesTtsBackend] = (0..<rng.nextInt(3)).map { _ in
+            LiveCapabilitiesTtsBackend(
+                id: rng.pick(LiveTtsBackend.allCases),
+                provider: PropGen.randomText(&rng, maxTokens: 2),
+                available: rng.bool()
+            )
+        }
+        let sttBackends: [LiveCapabilitiesSttBackend] = (0..<rng.int(in: 1...2)).map { _ in
+            LiveCapabilitiesSttBackend(
+                id: rng.pick(LiveSttBackend.allCases),
+                provider: PropGen.randomText(&rng, maxTokens: 2),
+                available: rng.bool(),
+                supportsDiarization: rng.bool() ? rng.bool() : nil,
+                supportsConfidence: rng.bool() ? rng.bool() : nil
+            )
+        }
+        let proModels: [LiveCapabilitiesProModel]? = rng.bool()
+            ? (0..<rng.nextInt(3)).map { _ in
+                LiveCapabilitiesProModel(
+                    id: rng.pick(modelPool),
+                    provider: PropGen.randomText(&rng, maxTokens: 2),
+                    available: rng.bool()
+                )
+            }
+            : nil
+        return LiveCapabilities(
+            providers: providers,
+            defaultModel: rng.pick(modelPool),
+            models: models,
+            defaultTts: rng.pick(LiveTtsBackend.allCases),
+            ttsBackends: ttsBackends,
+            defaultProModel: rng.bool() ? rng.pick(modelPool) : nil,
+            proModels: proModels,
+            devConfigEnabled: rng.bool() ? rng.bool() : nil,
+            defaultStt: rng.pick(LiveSttBackend.allCases),
+            sttBackends: sttBackends
+        )
+    }
+
+    // MARK: - Codable round-trip properties
+
+    @Test("All core Codable models round-trip encode/decode/idempotent-encode over 1600 seeded inputs")
+    func codableRoundTripProperties() {
+        let seed = Self.roundTripSeed
+        var rng = SeededPRNG(seed: seed)
+        var failure: String?
+
+        for step in 0..<1_600 {
+            let kind = step % 16
+            let problem: String?
+            switch kind {
+            case 0:
+                problem = Self.verifyEquatable(Self.randomUserSettings(&rng), label: "UserSettings", seed: seed, step: step)
+            case 1:
+                problem = Self.verifyEquatable(Self.randomConversationTurn(&rng), label: "ConversationTurn", seed: seed, step: step)
+            case 2:
+                problem = Self.verifyEquatable(Self.randomSpan(&rng), label: "UncertainSpan", seed: seed, step: step)
+            case 3:
+                problem = Self.verifyEquatable(Self.randomGatheringProfile(&rng), label: "GatheringSpeakerProfile", seed: seed, step: step)
+            case 4:
+                problem = Self.verifyEquatable(Self.randomPartnerProfile(&rng), label: "PartnerProfile", seed: seed, step: step)
+            case 5:
+                problem = Self.verifyEquatable(Self.randomWalkieRoom(&rng), label: "WalkieRoom", seed: seed, step: step)
+            case 6:
+                problem = Self.verifyEquatable(Self.randomWalkieMember(&rng), label: "WalkieRoomMember", seed: seed, step: step)
+            case 7:
+                problem = Self.verifyEquatable(Self.randomWalkieMessage(&rng), label: "WalkieMessage", seed: seed, step: step)
+            case 8:
+                var members: [String: WalkieRoomMember] = [:]
+                for index in 0..<rng.nextInt(4) {
+                    members["member-\(index)"] = Self.randomWalkieMember(&rng)
+                }
+                let dto = WalkieRoomResponseDTO(
+                    room: Self.randomWalkieRoom(&rng),
+                    slot: rng.pick([.creator, .partner]),
+                    members: members,
+                    messages: (0..<rng.nextInt(4)).map { _ in Self.randomWalkieMessage(&rng) },
+                    memberToken: PropGen.randomOptionalString(&rng, maxTokens: 2),
+                    deviceId: PropGen.randomOptionalString(&rng, maxTokens: 2)
+                )
+                problem = Self.verifyEquatable(dto, label: "WalkieRoomResponseDTO", seed: seed, step: step)
+            case 9:
+                let memory = SpeakerMemory(
+                    vocabulary: (0..<rng.nextInt(5)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+                    corrections: (0..<rng.nextInt(4)).map { _ in
+                        LearnedCorrection(
+                            id: Self.randomNonEmptyASCII(&rng),
+                            heard: PropGen.randomText(&rng, maxTokens: 2),
+                            meant: PropGen.randomText(&rng, maxTokens: 2),
+                            lang: rng.pick(LanguageCode.allCases)
+                        )
+                    }
+                )
+                problem = Self.verifyEquatable(memory, label: "SpeakerMemory", seed: seed, step: step)
+            case 10:
+                problem = Self.verifyEquatable(Self.randomTelemetry(&rng), label: "LiveTurnTelemetry", seed: seed, step: step)
+            case 11:
+                let event = LiveHealthEvent(
+                    code: rng.pick(Self.healthCodes),
+                    severity: rng.pick(["info", "warning", "error"]),
+                    message: PropGen.randomOptionalString(&rng, maxTokens: 2),
+                    detail: PropGen.randomOptionalString(&rng, maxTokens: 2),
+                    atMs: rng.bool() ? PropGen.randomTimestamp(&rng) : nil
+                )
+                problem = Self.verifyEquatable(event, label: "LiveHealthEvent", seed: seed, step: step)
+            case 12:
+                let response = TranslateResponseDTO(
+                    translation: PropGen.randomText(&rng, maxTokens: 3),
+                    phonetic: PropGen.randomText(&rng, maxTokens: 2),
+                    alternatives: (0..<rng.nextInt(3)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+                    detectedSourceLang: Self.randomOptionalLang(&rng),
+                    targetLang: Self.randomOptionalLang(&rng),
+                    status: PropGen.randomOptionalString(&rng, maxTokens: 2)
+                )
+                problem = Self.verifyEquatable(response, label: "TranslateResponseDTO", seed: seed, step: step)
+            case 13:
+                let response = VoiceTurnResponseDTO(
+                    transcript: PropGen.randomText(&rng, maxTokens: 3),
+                    translation: PropGen.randomText(&rng, maxTokens: 3),
+                    phonetic: PropGen.randomText(&rng, maxTokens: 2),
+                    alternatives: (0..<rng.nextInt(3)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+                    detectedSourceLang: Self.randomOptionalLang(&rng),
+                    targetLang: Self.randomOptionalLang(&rng),
+                    audioBase64: PropGen.randomOptionalString(&rng, maxTokens: 2),
+                    audioMimeType: PropGen.randomOptionalString(&rng, maxTokens: 2)
+                )
+                problem = Self.verifyEquatable(response, label: "VoiceTurnResponseDTO", seed: seed, step: step)
+            case 14:
+                problem = Self.verifyEquatable(Self.randomLiveCapabilities(&rng), label: "LiveCapabilities", seed: seed, step: step)
+            default:
+                var settings = DevSettingsState()
+                settings.enabled = rng.bool()
+                settings.showHud = rng.bool()
+                settings.server = Self.randomServerDevConfig(&rng)
+                problem = Self.verifyEquatable(settings, label: "DevSettingsState", seed: seed, step: step)
+            }
+
+            if let problem {
+                failure = problem
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    @Test("Request DTOs encode/decode/encode stably for seeded payloads")
+    func requestDTOEncodeStabilityProperties() {
+        let seed = Self.requestSeed
+        var rng = SeededPRNG(seed: seed)
+        let langs: [LanguageCode?] = [nil, .en, .et, .th]
+        let partners = PartnerLanguage.allCases
+        let tones = ToneRegister.allCases
+        let genders = SpeakerGender.allCases
+        var failure: String?
+
+        for step in 0..<800 {
+            let context: [ContextMessage] = (0..<rng.nextInt(4)).map { _ in
+                ContextMessage(
+                    speaker: rng.pick(LanguageCode.allCases),
+                    originalText: PropGen.randomText(&rng, maxTokens: 3),
+                    translatedText: PropGen.randomText(&rng, maxTokens: 3),
+                    speakerLabel: PropGen.randomOptionalString(&rng, maxTokens: 2)
+                )
+            }
+            let memory: SpeakerMemory? = rng.bool()
+                ? SpeakerMemory(
+                    vocabulary: (0..<rng.nextInt(3)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+                    corrections: []
+                )
+                : nil
+            let profile: PartnerProfile? = rng.bool() ? Self.randomPartnerProfile(&rng) : nil
+            let problem: String?
+            switch step % 4 {
+            case 0:
+                let dto = TranslateRequestDTO(
+                    text: PropGen.randomText(&rng, maxTokens: 4),
+                    sourceLang: rng.pick(langs),
+                    targetLang: rng.pick(langs),
+                    partnerLanguage: rng.pick(partners),
+                    tone: rng.pick(tones),
+                    speakerGender: rng.pick(genders),
+                    contextHistory: context,
+                    speakerMemory: memory,
+                    proMode: rng.bool(),
+                    partnerProfile: profile
+                )
+                problem = Self.verifyEncodeStable(dto, label: "TranslateRequestDTO", seed: seed, step: step)
+            case 1:
+                let dto = VoiceTurnRequestDTO(
+                    audioBase64: PropGen.randomText(&rng, maxTokens: 3),
+                    mimeType: rng.pick(["audio/wav", "audio/pcm", ""]),
+                    sourceLang: rng.pick(["en", "th", "et", "auto"]),
+                    targetLang: rng.pick(LanguageCode.allCases),
+                    partnerLanguage: rng.pick(partners),
+                    tone: rng.pick(tones),
+                    speakerGender: rng.pick(genders),
+                    enSpeakerName: PropGen.randomText(&rng, maxTokens: 2),
+                    thSpeakerName: PropGen.randomText(&rng, maxTokens: 2),
+                    ambientNoisy: rng.bool(),
+                    contextHistory: context,
+                    speakerMemory: memory,
+                    includeAudio: rng.bool(),
+                    proMode: rng.bool(),
+                    partnerProfile: profile
+                )
+                problem = Self.verifyEncodeStable(dto, label: "VoiceTurnRequestDTO", seed: seed, step: step)
+            case 2:
+                let dto = TTSRequestDTO(
+                    text: PropGen.randomText(&rng, maxTokens: 4),
+                    targetLang: rng.pick(LanguageCode.allCases),
+                    tone: rng.pick(tones),
+                    voiceGender: rng.pick(genders),
+                    slow: rng.bool()
+                )
+                problem = Self.verifyEncodeStable(dto, label: "TTSRequestDTO", seed: seed, step: step)
+            default:
+                let dto = PhoneticEnrichRequestDTO(
+                    thaiText: PropGen.randomText(&rng, maxTokens: 4),
+                    partnerLanguage: rng.pick(partners)
+                )
+                problem = Self.verifyEncodeStable(dto, label: "PhoneticEnrichRequestDTO", seed: seed, step: step)
+            }
+            if let problem {
+                failure = problem
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    @Test("UserSettings legacy gemini-4-live alias round-trips to canonical gemini-live-1")
+    func legacyModelAliasRoundTrip() throws {
+        var settings = UserSettings()
+        settings.liveModel = .gemini4Live
+        let data = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: data)
+        #expect(decoded.liveModel == .geminiLive1)
+        let encoded = try PropCheck.canonicalJSON(decoded)
+        #expect(encoded.contains("\"gemini-live-1\""))
+        #expect(!encoded.contains("\"gemini-4-live\""))
+    }
+
+    // MARK: - Defensive decoding properties
+
+    private static func randomJSONValue(_ rng: inout SeededPRNG, depth: Int = 0) -> Any {
+        switch rng.nextInt(depth >= 2 ? 5 : 7) {
+        case 0: return NSNull()
+        case 1: return rng.bool()
+        case 2: return rng.int(in: -500...500)
+        case 3: return rng.double(in: -100...100)
+        case 4: return rng.pick(["", "en", "th", "et", "unknown", "null", "{}", "true", PropGen.randomTokenString(&rng, maxTokens: 2)])
+        case 5: return (0..<rng.nextInt(3)).map { _ in randomJSONValue(&rng, depth: depth + 1) }
+        default: return ["k": randomJSONValue(&rng, depth: depth + 1)]
+        }
+    }
+
+    private static func randomJSONDict(
+        _ rng: inout SeededPRNG,
+        keys: [String]
+    ) -> [String: Any] {
+        var dict: [String: Any] = [:]
+        for key in keys where rng.chance(3, outOf: 4) {
+            dict[key] = randomJSONValue(&rng)
+        }
+        return dict
+    }
+
+    private static let userSettingsKeys = [
+        "partnerLanguage", "enSpeakerName", "thSpeakerName", "enSpeakerGender", "thSpeakerGender",
+        "defaultTone", "autoPlayAudio", "showPhonetics", "appearance", "darkMode", "liveModel",
+        "liveTts", "liveStt", "scenePreset", "sessionGlossary", "pausePacing", "gatheringMode",
+        "gatheringAutoClone", "dualRouteOutputPolicy", "dualRouteWearer", "hapticsEnabled",
+        "nowPlayingEnabled", "offlineFallbackEnabled", "autoCarAudioProfile",
+        "carPlayLiveActivityEnabled", "partnerProfile",
+    ]
+
+    private static let conversationTurnKeys = [
+        "id", "speaker", "sourceLang", "targetLang", "originalText", "translatedText", "phonetic",
+        "alternatives", "tone", "timestamp", "uncertainSpans", "avgConfidence", "speakerId",
+        "speakerLabel", "speakerColorIndex", "speakerVoiceStatus", "isGatheringTurn", "turnSeq",
+        "segmentId", "backTranslation",
+    ]
+
+    private static let spanKeys = ["start", "end", "text", "confidence", "isEntityOrNumber"]
+
+    @Test("Tolerant DTO decoders survive arbitrary malformed field shapes and stay stable")
+    func defensiveDecodingProperties() throws {
+        let seed = Self.defensiveSeed
+        var rng = SeededPRNG(seed: seed)
+        var failure: String?
+
+        for step in 0..<700 {
+            var problems: [String] = []
+            if step % 3 == 0 {
+                let dict = Self.randomJSONDict(&rng, keys: Self.userSettingsKeys)
+                let data = try JSONSerialization.data(withJSONObject: dict)
+                do {
+                    let decoded = try JSONDecoder().decode(UserSettings.self, from: data)
+                    if decoded.liveModel == .gemini4Live {
+                        problems.append("liveModel leaked legacy alias")
+                    }
+                    let redecoded = try JSONDecoder().decode(UserSettings.self, from: JSONEncoder().encode(decoded))
+                    if redecoded != decoded {
+                        problems.append("UserSettings decode/encode not stable")
+                    }
+                } catch {
+                    problems.append("UserSettings threw \(error)")
+                }
+            } else if step % 3 == 1 {
+                let dict = Self.randomJSONDict(&rng, keys: Self.conversationTurnKeys)
+                let data = try JSONSerialization.data(withJSONObject: dict)
+                do {
+                    let decoded = try JSONDecoder().decode(ConversationTurn.self, from: data)
+                    if decoded.id.isEmpty { problems.append("ConversationTurn id empty") }
+                    if !decoded.timestamp.isFinite { problems.append("ConversationTurn timestamp nonfinite") }
+                    if let confidence = decoded.avgConfidence, !confidence.isFinite {
+                        problems.append("ConversationTurn confidence nonfinite")
+                    }
+                    let redecoded = try JSONDecoder().decode(ConversationTurn.self, from: JSONEncoder().encode(decoded))
+                    if redecoded != decoded {
+                        problems.append("ConversationTurn decode/encode not stable")
+                    }
+                } catch {
+                    problems.append("ConversationTurn threw \(error)")
+                }
+            } else {
+                let dict = Self.randomJSONDict(&rng, keys: Self.spanKeys)
+                let data = try JSONSerialization.data(withJSONObject: dict)
+                do {
+                    let decoded = try JSONDecoder().decode(UncertainSpan.self, from: data)
+                    if !decoded.confidence.isFinite {
+                        problems.append("UncertainSpan confidence nonfinite")
+                    }
+                    let redecoded = try JSONDecoder().decode(UncertainSpan.self, from: JSONEncoder().encode(decoded))
+                    if redecoded != decoded {
+                        problems.append("UncertainSpan decode/encode not stable")
+                    }
+                } catch {
+                    problems.append("UncertainSpan threw \(error)")
+                }
+            }
+
+            // Strict decoders may throw on malformed shapes, but unknown event types must
+            // still classify as .unknown without trapping.
+            let unknownType = "future_\(rng.int(in: 0...99))"
+            let unknownFrameData = try JSONSerialization.data(withJSONObject: ["type": unknownType, "payload": Self.randomJSONValue(&rng)])
+            if case .unknown(let type) = try ServerLiveFrame.decode(from: unknownFrameData) {
+                if type != unknownType { problems.append("server unknown type altered to \(type)") }
+            } else {
+                problems.append("server unknown type not returned as .unknown")
+            }
+            let unknownWalkieData = try JSONSerialization.data(withJSONObject: ["type": unknownType, "payload": Self.randomJSONValue(&rng)])
+            if case .unknown(let type) = try WalkieServerEvent.decode(from: unknownWalkieData) {
+                if type != unknownType { problems.append("walkie unknown type altered to \(type)") }
+            } else {
+                problems.append("walkie unknown type not returned as .unknown")
+            }
+            // Random garbage bytes must throw DecodingError, never crash.
+            let garbage = Data((0..<rng.int(in: 0...32)).map { _ in UInt8(rng.nextInt(256)) })
+            do {
+                _ = try ServerLiveFrame.decode(from: garbage)
+            } catch is DecodingError {
+                // expected for malformed JSON
+            } catch {
+                problems.append("server garbage threw non-DecodingError \(error)")
+            }
+            do {
+                _ = try WalkieServerEvent.decode(from: garbage)
+            } catch is DecodingError {
+                // expected
+            } catch {
+                problems.append("walkie garbage threw non-DecodingError \(error)")
+            }
+
+            if !problems.isEmpty {
+                failure = PropCheck.message(seed: seed, step: step, problems.joined(separator: "; "))
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    // MARK: - Client frame encoding properties
+
+    private static func randomBase64ish(_ rng: inout SeededPRNG) -> String {
+        switch rng.nextInt(8) {
+        case 0: return ""
+        case 1: return "a\"b\\c\nd\u{0001}"
+        case 2: return "😀สวัสดี+/="
+        default: return PropGen.randomTokenString(&rng, maxTokens: 6)
+        }
+    }
+
+    private static func makeClientFrame(_ rng: inout SeededPRNG) -> (frame: ClientLiveFrame, expected: Any) {
+        let stringA = PropGen.randomText(&rng, maxTokens: 4)
+        let stringB = PropGen.randomText(&rng, maxTokens: 4)
+        switch rng.nextInt(18) {
+        case 0:
+            return (.ping, ["type": "ping"])
+        case 1:
+            return (.activityStart, ["type": "activityStart"])
+        case 2:
+            return (.activityEnd, ["type": "activityEnd"])
+        case 3:
+            return (.audioStreamEnd, ["type": "audioStreamEnd"])
+        case 4:
+            let memory = SpeakerMemory(
+                vocabulary: (0..<rng.nextInt(3)).map { _ in PropGen.randomText(&rng, maxTokens: 2) },
+                corrections: []
+            )
+            let context = (0..<rng.nextInt(3)).map { _ in
+                ContextMessage(
+                    speaker: rng.pick(LanguageCode.allCases),
+                    originalText: PropGen.randomText(&rng, maxTokens: 2),
+                    translatedText: PropGen.randomText(&rng, maxTokens: 2),
+                    speakerLabel: PropGen.randomOptionalString(&rng, maxTokens: 1)
+                )
+            }
+            let scene = rng.pick(LiveScenePreset.allCases)
+            let pacing = rng.pick(LivePausePacing.allCases)
+            let glossary = PropGen.randomText(&rng, maxTokens: 3)
+            let dev: ServerDevConfig? = rng.chance(1, outOf: 3) ? Self.randomServerDevConfig(&rng) : nil
+            let profile: PartnerProfile? = rng.chance(1, outOf: 3) ? Self.randomPartnerProfile(&rng) : nil
+            let frame = ClientLiveFrame.sessionInit(
+                enSpeakerName: stringA,
+                thSpeakerName: stringB,
+                speakerMemory: memory,
+                recentContext: context,
+                scenePreset: scene,
+                sessionGlossary: glossary,
+                pausePacing: pacing,
+                devConfig: dev,
+                partnerProfile: profile
+            )
+            var expected: [String: Any] = [
+                "type": "sessionInit",
+                "enSpeakerName": stringA,
+                "thSpeakerName": stringB,
+                "speakerMemory": try! Self.jsonObject(memory),
+                "recentContext": try! Self.jsonObject(context),
+                "scenePreset": scene.rawValue,
+                "sessionGlossary": glossary,
+                "pausePacing": pacing.rawValue,
+            ]
+            if let dev, !dev.isEmpty { expected["devConfig"] = try! Self.jsonObject(dev) }
+            if let profile { expected["partnerProfile"] = try! Self.jsonObject(profile) }
+            return (frame, expected)
+        case 5:
+            let value = Self.randomBase64ish(&rng)
+            return (.audio(base64Pcm: value), ["audio": value])
+        case 6:
+            let tone = rng.pick(ToneRegister.allCases)
+            return (.toneUpdate(tone), ["type": "toneUpdate", "tone": tone.rawValue])
+        case 7:
+            let en = rng.pick(SpeakerGender.allCases)
+            let th = rng.pick(SpeakerGender.allCases)
+            return (
+                .genderUpdate(enSpeakerGender: en, thSpeakerGender: th),
+                ["type": "genderUpdate", "enSpeakerGender": en.rawValue, "thSpeakerGender": th.rawValue]
+            )
+        case 8:
+            let muted = rng.bool()
+            return (.voiceOutputUpdate(muted: muted), ["type": "voiceOutputUpdate", "muted": muted])
+        case 9:
+            let turns = (0..<rng.nextInt(3)).map { _ in
+                ContextMessage(
+                    speaker: rng.pick(LanguageCode.allCases),
+                    originalText: PropGen.randomText(&rng, maxTokens: 2),
+                    translatedText: PropGen.randomText(&rng, maxTokens: 2),
+                    speakerLabel: PropGen.randomOptionalString(&rng, maxTokens: 1)
+                )
+            }
+            return (.contextSeed(turns), ["type": "contextSeed", "turns": try! Self.jsonObject(turns)])
+        case 10:
+            let memory: SpeakerMemory? = rng.bool()
+                ? SpeakerMemory(vocabulary: [PropGen.randomText(&rng, maxTokens: 2)], corrections: [])
+                : nil
+            let glossary: String? = rng.bool() ? PropGen.randomText(&rng, maxTokens: 2) : nil
+            let scene: LiveScenePreset? = rng.bool() ? rng.pick(LiveScenePreset.allCases) : nil
+            let pacing: LivePausePacing? = rng.bool() ? rng.pick(LivePausePacing.allCases) : nil
+            let frame = ClientLiveFrame.memoryUpdate(
+                speakerMemory: memory,
+                sessionGlossary: glossary,
+                scenePreset: scene,
+                pausePacing: pacing
+            )
+            var expected: [String: Any] = ["type": "memoryUpdate"]
+            if let memory { expected["speakerMemory"] = try! Self.jsonObject(memory) }
+            if let glossary { expected["sessionGlossary"] = glossary }
+            if let scene { expected["scenePreset"] = scene.rawValue }
+            if let pacing { expected["pausePacing"] = pacing.rawValue }
+            return (frame, expected)
+        case 11:
+            let noisy: Bool? = rng.bool() ? rng.bool() : nil
+            let aec: Bool? = rng.bool() ? rng.bool() : nil
+            let frame = ClientLiveFrame.ambientUpdate(ambientNoisy: noisy, aecActive: aec)
+            var expected: [String: Any] = ["type": "ambientUpdate"]
+            if let noisy { expected["ambientNoisy"] = noisy }
+            if let aec { expected["aecActive"] = aec }
+            return (frame, expected)
+        case 12:
+            let custom: String? = rng.bool() ? PropGen.randomText(&rng, maxTokens: 2) : nil
+            let gender: SpeakerGender? = rng.bool() ? rng.pick(SpeakerGender.allCases) : nil
+            let frame = ClientLiveFrame.gatheringSpeakerUpdate(speakerId: stringA, customName: custom, gender: gender)
+            var expected: [String: Any] = ["type": "gatheringSpeakerUpdate", "speakerId": stringA]
+            if let custom { expected["customName"] = custom }
+            if let gender { expected["gender"] = gender.rawValue }
+            return (frame, expected)
+        case 13:
+            let config: ServerDevConfig? = rng.bool() ? Self.randomServerDevConfig(&rng) : nil
+            let resolved = config ?? ServerDevConfig()
+            let frame = ClientLiveFrame.devConfigUpdate(config)
+            return (
+                frame,
+                ["type": "devConfigUpdate", "devConfig": try! Self.jsonObject(resolved)]
+            )
+        case 14:
+            let turnId: Int? = rng.bool() ? rng.int(in: -5...100) : nil
+            let frame = ClientLiveFrame.cancelPlayback(turnId: turnId)
+            var expected: [String: Any] = ["type": "cancelPlayback"]
+            if let turnId { expected["turnId"] = turnId }
+            return (frame, expected)
+        case 15:
+            let turnId: Int? = rng.bool() ? rng.int(in: 0...100) : nil
+            let remaining: Int? = rng.bool() ? rng.int(in: 0...5000) : nil
+            let tail: Int? = rng.bool() ? rng.int(in: 0...600) : nil
+            let startsIn: Int? = rng.bool() ? rng.int(in: 0...500) : nil
+            let frame = ClientLiveFrame.playbackState(
+                state: stringA,
+                turnId: turnId,
+                remainingMs: remaining,
+                hardwareTailMs: tail,
+                startsInMs: startsIn
+            )
+            var expected: [String: Any] = ["type": "playbackState", "state": stringA]
+            if let turnId { expected["turnId"] = turnId }
+            if let remaining { expected["remainingMs"] = remaining }
+            if let tail { expected["hardwareTailMs"] = tail }
+            if let startsIn { expected["startsInMs"] = startsIn }
+            return (frame, expected)
+        case 16:
+            let turnId: Int? = rng.bool() ? rng.int(in: 0...100) : nil
+            let played: Int? = rng.bool() ? rng.int(in: 0...5000) : nil
+            let duration: Int? = rng.bool() ? rng.int(in: 0...5000) : nil
+            let text: String? = rng.bool() ? PropGen.randomText(&rng, maxTokens: 3) : nil
+            let index: Int? = rng.bool() ? rng.int(in: 0...100) : nil
+            let ended = rng.bool()
+            let frame = ClientLiveFrame.playbackProgress(
+                turnId: turnId,
+                playedMs: played,
+                durationMs: duration,
+                text: text,
+                characterIndex: index,
+                audioEnded: ended
+            )
+            var expected: [String: Any] = ["type": "playback_progress", "audioEnded": ended]
+            if let turnId { expected["turnId"] = turnId }
+            if let played { expected["playedMs"] = played }
+            if let duration { expected["durationMs"] = duration }
+            if let text { expected["text"] = text }
+            if let index { expected["characterIndex"] = index }
+            return (frame, expected)
+        default:
+            let profile: PartnerProfile? = rng.bool() ? Self.randomPartnerProfile(&rng) : nil
+            let frame = ClientLiveFrame.partnerProfile(profile)
+            let expected: [String: Any] = [
+                "type": "partner_profile",
+                "partnerProfile": profile.map { try! Self.jsonObject($0) } ?? NSNull(),
+            ]
+            return (frame, expected)
+        }
+    }
+
+    @Test("ClientLiveFrame encodeJSON produces exact expected JSON semantics for 900 seeded frames")
+    func clientFrameEncodingProperties() throws {
+        let seed = Self.clientSeed
+        var rng = SeededPRNG(seed: seed)
+        var failure: String?
+
+        for step in 0..<900 {
+            let (frame, expected) = Self.makeClientFrame(&rng)
+            do {
+                let json = try frame.encodeJSON()
+                let actualData = Data(json.utf8)
+                let actualObject = try JSONSerialization.jsonObject(with: actualData)
+                let expectedData = try JSONSerialization.data(withJSONObject: expected)
+                let actualCanonical = try PropCheck.canonicalJSON(from: actualData)
+                let expectedCanonical = try PropCheck.canonicalJSON(from: expectedData)
+                if actualCanonical != expectedCanonical {
+                    failure = PropCheck.message(
+                        seed: seed,
+                        step: step,
+                        "frame=\(PropGen.preview(frame)) actual=\(actualCanonical) expected=\(expectedCanonical)"
+                    )
+                    break
+                }
+                if !(actualObject is [String: Any]) {
+                    failure = PropCheck.message(seed: seed, step: step, "encoded JSON is not an object")
+                    break
+                }
+            } catch {
+                failure = PropCheck.message(seed: seed, step: step, "encode/parse threw \(error) frame=\(PropGen.preview(frame))")
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    // MARK: - Server frame decoding properties
+
+    private static func firstNonEmpty(_ candidates: String?...) -> String? {
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func randomOptionalStringPair(_ rng: inout SeededPRNG) -> (present: Bool, value: String?) {
+        switch rng.nextInt(4) {
+        case 0: return (false, nil)
+        case 1: return (true, "")
+        case 2: return (true, "   ")
+        default: return (true, PropGen.randomText(&rng, maxTokens: 3))
+        }
+    }
+
+    private static func makeServerReady(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "ready"]
+        let model: String? = rng.chance(3, outOf: 4) ? PropGen.randomText(&rng, maxTokens: 3) : nil
+        if let model { payload["model"] = model }
+        let liveRaw: String? = rng.chance(3, outOf: 4)
+            ? rng.pick(LiveModelId.allCases.map(\.rawValue) + ["bogus-model"])
+            : nil
+        if let liveRaw { payload["liveModel"] = liveRaw }
+        let ttsRaw: String? = rng.chance(3, outOf: 4)
+            ? rng.pick(LiveTtsBackend.allCases.map(\.rawValue) + ["bogus-tts"])
+            : nil
+        if let ttsRaw { payload["liveTts"] = ttsRaw }
+        let region: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let region { payload["sttRegion"] = region }
+        let engine: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let engine { payload["engine"] = engine }
+        let subMode: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let subMode { payload["engineSubMode"] = subMode }
+        let config: ServerDevConfig? = rng.chance(1, outOf: 2) ? Self.randomServerDevConfig(&rng) : nil
+        if let config { payload["appliedDevConfig"] = try Self.jsonObject(config) }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .ready(
+            model: model ?? "",
+            liveModel: liveRaw.flatMap { raw in
+                raw == LiveModelId.gemini4Live.rawValue
+                    ? .geminiLive1
+                    : LiveModelId(rawValue: raw)
+            },
+            liveTts: ttsRaw.flatMap(LiveTtsBackend.init(rawValue:)),
+            sttRegion: region,
+            engine: engine,
+            engineSubMode: subMode,
+            appliedDevConfig: config
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerInputTranscript(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "inputTranscript"]
+        let text: String? = rng.chance(3, outOf: 4) ? PropGen.randomText(&rng, maxTokens: 4) : nil
+        if let text { payload["text"] = text }
+        let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: -2...10_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        func langField(_ key: String) -> LanguageCode? {
+            guard rng.chance(3, outOf: 4) else { return nil }
+            let raw = rng.pick(["en", "th", "et", "xx", ""])
+            payload[key] = raw
+            return LanguageCode(rawValue: raw)
+        }
+        let sourceLang = langField("sourceLang")
+        let targetLang = langField("targetLang")
+        let provisional: Bool? = rng.chance(2, outOf: 3) ? rng.bool() : nil
+        if let provisional { payload["provisional"] = provisional }
+        let avgConfidence: Double? = rng.chance(2, outOf: 3) ? rng.double(in: 0...1) : nil
+        if let avgConfidence { payload["avgConfidence"] = avgConfidence }
+        let spans: [UncertainSpan]? = rng.chance(1, outOf: 2)
+            ? (0..<rng.nextInt(3)).map { _ in randomSpan(&rng) }
+            : nil
+        if let spans { payload["uncertainSpans"] = try Self.jsonObject(spans) }
+        let wpm: Double? = rng.chance(1, outOf: 2) ? rng.double(in: 0...300) : nil
+        if let wpm { payload["speakingRateWpm"] = wpm }
+        let echoFiltered: Bool? = rng.chance(1, outOf: 2) ? rng.bool() : nil
+        if let echoFiltered { payload["echoFiltered"] = echoFiltered }
+        let speakerId: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let speakerId { payload["speakerId"] = speakerId }
+        let speakerLabel: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let speakerLabel { payload["speakerLabel"] = speakerLabel }
+        let color: Int? = rng.chance(1, outOf: 2) ? rng.int(in: -1...8) : nil
+        if let color { payload["speakerColorIndex"] = color }
+        var expectedStatus: GatheringSpeakerVoiceStatus?
+        if rng.chance(2, outOf: 3) {
+            let raw = rng.pick(["preset", "cloning", "cloned", "failed", "bogus"])
+            payload["speakerVoiceStatus"] = raw
+            expectedStatus = GatheringSpeakerVoiceStatus(rawValue: raw)
+        }
+        let turnSeq: Int? = rng.chance(1, outOf: 2) ? rng.int(in: 0...5000) : nil
+        if let turnSeq { payload["turn_seq"] = turnSeq }
+        let segmentId: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let segmentId { payload["segment_id"] = segmentId }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .inputTranscript(
+            text: text ?? "",
+            turnId: turnId ?? 0,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            provisional: provisional ?? false,
+            avgConfidence: avgConfidence,
+            uncertainSpans: spans,
+            speakingRateWpm: wpm,
+            echoFiltered: echoFiltered ?? false,
+            speakerId: speakerId,
+            speakerLabel: speakerLabel,
+            speakerColorIndex: color,
+            speakerVoiceStatus: expectedStatus,
+            turnSeq: turnSeq,
+            segmentId: segmentId
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerOutputTranscript(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "outputTranscript"]
+        let text: String? = rng.chance(3, outOf: 4) ? PropGen.randomText(&rng, maxTokens: 4) : nil
+        if let text { payload["text"] = text }
+        let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: 0...10_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        func langField(_ key: String) -> LanguageCode? {
+            guard rng.chance(3, outOf: 4) else { return nil }
+            let raw = rng.pick(["en", "th", "et", "xx"])
+            payload[key] = raw
+            return LanguageCode(rawValue: raw)
+        }
+        let sourceLang = langField("sourceLang")
+        let targetLang = langField("targetLang")
+        let turnSeq: Int? = rng.chance(1, outOf: 2) ? rng.int(in: 0...5000) : nil
+        if let turnSeq { payload["turn_seq"] = turnSeq }
+        let segmentId: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let segmentId { payload["segment_id"] = segmentId }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .outputTranscript(
+            text: text ?? "",
+            turnId: turnId ?? 0,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            turnSeq: turnSeq,
+            segmentId: segmentId
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerAudio(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "audio"]
+        let audio: String? = rng.chance(3, outOf: 4) ? Self.randomBase64ish(&rng) : nil
+        if let audio { payload["audio"] = audio }
+        let turnId: Int? = rng.chance(3, outOf: 4) ? rng.int(in: 0...10_000) : nil
+        if let turnId { payload["turnId"] = turnId }
+        var expectedLang: LanguageCode?
+        if rng.chance(2, outOf: 3) {
+            let raw = rng.pick(["en", "th", "et", "xx"])
+            payload["targetLang"] = raw
+            expectedLang = LanguageCode(rawValue: raw)
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .audio(base64Pcm24k: audio ?? "", turnId: turnId ?? 0, targetLang: expectedLang)
+        return (data, expected)
+    }
+
+    private static func makeServerHealth(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "health"]
+        let rawCode: String? = rng.chance(4, outOf: 5)
+            ? rng.pick(Self.healthCodes.map(\.rawValue) + ["bogus_code"])
+            : nil
+        if let rawCode { payload["code"] = rawCode }
+        let severity: String? = rng.chance(2, outOf: 3) ? rng.pick(["info", "warning", "error"]) : nil
+        if let severity { payload["severity"] = severity }
+        let message: String? = rng.chance(2, outOf: 3) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let message { payload["message"] = message }
+        let detail: String? = rng.chance(1, outOf: 2) ? PropGen.randomText(&rng, maxTokens: 2) : nil
+        if let detail { payload["detail"] = detail }
+        let atMs = Double(rng.int(in: 0...1_700_000_000)) * 1000.0
+        payload["atMs"] = atMs
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame
+        if let rawCode, let code = LiveHealthEventCode(rawValue: rawCode) {
+            expected = .health(
+                LiveHealthEvent(
+                    code: code,
+                    severity: severity ?? "info",
+                    message: message,
+                    detail: detail,
+                    atMs: atMs
+                )
+            )
+        } else {
+            expected = .unknown("health")
+        }
+        return (data, expected)
+    }
+
+    private static func makeServerError(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "error"]
+        let errorValue = Self.randomOptionalStringPair(&rng)
+        if errorValue.present, let value = errorValue.value { payload["error"] = value }
+        let messageValue = Self.randomOptionalStringPair(&rng)
+        if messageValue.present, let value = messageValue.value { payload["message"] = value }
+        let fatal: Bool? = rng.chance(1, outOf: 2) ? rng.bool() : nil
+        if let fatal { payload["fatal"] = fatal }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .error(
+            message: Self.firstNonEmpty(errorValue.value, messageValue.value) ?? "Live voice connection interrupted.",
+            fatal: fatal ?? false
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerDevConfigAck(
+        _ rng: inout SeededPRNG
+    ) throws -> (data: Data, expected: ServerLiveFrame) {
+        var payload: [String: Any] = ["type": "devConfigAck"]
+        let keys: [String]? = rng.chance(2, outOf: 3)
+            ? (0..<rng.nextInt(4)).map { _ in PropGen.randomText(&rng, maxTokens: 2) }
+            : nil
+        if let keys { payload["pendingRestartKeys"] = keys }
+        let config: ServerDevConfig? = rng.chance(1, outOf: 2) ? Self.randomServerDevConfig(&rng) : nil
+        if let config { payload["appliedDevConfig"] = try Self.jsonObject(config) }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let expected: ServerLiveFrame = .devConfigAck(
+            pendingRestartKeys: keys ?? [],
+            appliedDevConfig: config
+        )
+        return (data, expected)
+    }
+
+    private static func makeServerUnknown(_ rng: inout SeededPRNG) throws -> (data: Data, expected: ServerLiveFrame) {
+        let type = "future_\(rng.int(in: 0...999))"
+        let data = try JSONSerialization.data(withJSONObject: ["type": type, "extra": Self.randomJSONValue(&rng)])
+        return (data, .unknown(type))
+    }
+
+    @Test("ServerLiveFrame decodes 900 seeded wire payloads to exact frame values")
+    func serverFrameDecodingProperties() throws {
+        let seed = Self.serverSeed
+        var rng = SeededPRNG(seed: seed)
+        let variants = 8
+        var failure: String?
+
+        for step in 0..<900 {
+            let (data, expected): (Data, ServerLiveFrame)
+            switch step % variants {
+            case 0: (data, expected) = try Self.makeServerReady(&rng)
+            case 1: (data, expected) = try Self.makeServerInputTranscript(&rng)
+            case 2: (data, expected) = try Self.makeServerOutputTranscript(&rng)
+            case 3: (data, expected) = try Self.makeServerAudio(&rng)
+            case 4: (data, expected) = try Self.makeServerHealth(&rng)
+            case 5: (data, expected) = try Self.makeServerError(&rng)
+            case 6: (data, expected) = try Self.makeServerDevConfigAck(&rng)
+            default: (data, expected) = try Self.makeServerUnknown(&rng)
+            }
+            do {
+                let decoded = try ServerLiveFrame.decode(from: data)
+                if decoded != expected {
+                    failure = PropCheck.message(
+                        seed: seed,
+                        step: step,
+                        "payload=\(String(decoding: data, as: UTF8.self)) decoded=\(PropGen.preview(decoded)) expected=\(PropGen.preview(expected))"
+                    )
+                    break
+                }
+            } catch {
+                failure = PropCheck.message(
+                    seed: seed,
+                    step: step,
+                    "decode threw \(error) payload=\(String(decoding: data, as: UTF8.self))"
+                )
+                break
+            }
+        }
+        PropCheck.expectNoFailure(failure)
+    }
+
+    // MARK: - Golden fixture tests
+
+    @Test("Golden ClientLiveFrame JSON fixtures")
+    func goldenClientFrames() throws {
+        #expect(try ClientLiveFrame.ping.encodeJSON() == #"{"type":"ping"}"#)
+        #expect(try ClientLiveFrame.activityStart.encodeJSON() == #"{"type":"activityStart"}"#)
+        #expect(try ClientLiveFrame.activityEnd.encodeJSON() == #"{"type":"activityEnd"}"#)
+        #expect(try ClientLiveFrame.audioStreamEnd.encodeJSON() == #"{"type":"audioStreamEnd"}"#)
+        #expect(try ClientLiveFrame.partnerProfile(nil).encodeJSON() == #"{"type":"partner_profile","partnerProfile":null}"#)
+        #expect(try ClientLiveFrame.audio(base64Pcm: "AAAA").encodeJSON() == #"{"audio":"AAAA"}"#)
+
+        let sessionInit = ClientLiveFrame.sessionInit(
+            enSpeakerName: "Alex",
+            thSpeakerName: "May",
+            speakerMemory: SpeakerMemory(vocabulary: ["Khao Soi"], corrections: []),
+            recentContext: [ContextMessage(speaker: .en, originalText: "Hi", translatedText: "สวัสดี")],
+            scenePreset: .dining,
+            sessionGlossary: "tom yum",
+            pausePacing: .relaxed,
+            devConfig: nil,
+            partnerProfile: nil
+        )
+        let expectedSessionInit = #"{"enSpeakerName":"Alex","pausePacing":"relaxed","recentContext":[{"originalText":"Hi","speaker":"en","translatedText":"สวัสดี"}],"scenePreset":"dining","sessionGlossary":"tom yum","speakerMemory":{"corrections":[],"vocabulary":["Khao Soi"]},"thSpeakerName":"May","type":"sessionInit"}"#
+        #expect(
+            try PropCheck.canonicalJSONString(sessionInit.encodeJSON())
+                == PropCheck.canonicalJSONString(expectedSessionInit)
+        )
+
+        let progress = ClientLiveFrame.playbackProgress(
+            turnId: 4,
+            playedMs: 420,
+            durationMs: 1800,
+            text: nil,
+            characterIndex: 12,
+            audioEnded: false
+        )
+        let expectedProgress = #"{"audioEnded":false,"characterIndex":12,"durationMs":1800,"playedMs":420,"turnId":4,"type":"playback_progress"}"#
+        #expect(
+            try PropCheck.canonicalJSONString(progress.encodeJSON())
+                == PropCheck.canonicalJSONString(expectedProgress)
+        )
+
+        #expect(
+            try PropCheck.canonicalJSONString(ClientLiveFrame.devConfigUpdate(nil).encodeJSON())
+                == PropCheck.canonicalJSONString(#"{"devConfig":{},"type":"devConfigUpdate"}"#)
+        )
+
+        // Audio fast path must escape quotes/backslashes/control characters safely.
+        let tricky = "a\"b\\c\nd"
+        let trickyData = Data(try ClientLiveFrame.audio(base64Pcm: tricky).encodeJSON().utf8)
+        let object = try #require(JSONSerialization.jsonObject(with: trickyData) as? [String: Any])
+        #expect(object["audio"] as? String == tricky)
+        #expect(object.count == 1)
+    }
+
+    @Test("Golden ServerLiveFrame decoding fixtures and Codable model serialization")
+    func goldenServerAndModelFixtures() throws {
+        var config = ServerDevConfig()
+        config.sonioxRegion = "eu"
+
+        let readyJSON = #"{"type":"ready","model":"soniox-helium","liveModel":"gemini-4-helium","liveTts":"gemini-3.8-tts","sttRegion":"eu","engine":"v2","engineSubMode":"duplex","appliedDevConfig":{"sonioxRegion":"eu"}}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(readyJSON.utf8))
+                == .ready(
+                    model: "soniox-helium",
+                    liveModel: .gemini4Helium,
+                    liveTts: .gemini38Tts,
+                    sttRegion: "eu",
+                    engine: "v2",
+                    engineSubMode: "duplex",
+                    appliedDevConfig: config
+                )
+        )
+
+        let inputJSON = #"{"type":"inputTranscript","text":"ขอบคุณครับ","turnId":3,"sourceLang":"th","targetLang":"en","provisional":false,"avgConfidence":0.75,"uncertainSpans":[{"start":0,"end":6,"text":"ขอบคุณ","confidence":0.5}],"speakingRateWpm":140,"echoFiltered":true,"speakerId":"spk_1","speakerLabel":"May","speakerColorIndex":1,"speakerVoiceStatus":"cloned","turn_seq":8,"segment_id":"seg-1"}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(inputJSON.utf8))
+                == .inputTranscript(
+                    text: "ขอบคุณครับ",
+                    turnId: 3,
+                    sourceLang: .th,
+                    targetLang: .en,
+                    provisional: false,
+                    avgConfidence: 0.75,
+                    uncertainSpans: [UncertainSpan(start: 0, end: 6, text: "ขอบคุณ", confidence: 0.5)],
+                    speakingRateWpm: 140,
+                    echoFiltered: true,
+                    speakerId: "spk_1",
+                    speakerLabel: "May",
+                    speakerColorIndex: 1,
+                    speakerVoiceStatus: .cloned,
+                    turnSeq: 8,
+                    segmentId: "seg-1"
+                )
+        )
+
+        let completeJSON = #"{"type":"turnComplete","empty":false,"turnId":3,"sourceLang":"en","targetLang":"th","echoFiltered":false,"telemetry":{"turnId":3,"e2eMs":812.5}}"#
+        var telemetry = LiveTurnTelemetry()
+        telemetry.turnId = 3
+        telemetry.e2eMs = 812.5
+        #expect(
+            try ServerLiveFrame.decode(from: Data(completeJSON.utf8))
+                == .turnComplete(
+                    empty: false,
+                    turnId: 3,
+                    sourceLang: .en,
+                    targetLang: .th,
+                    echoFiltered: false,
+                    avgConfidence: nil,
+                    uncertainSpans: nil,
+                    speakingRateWpm: nil,
+                    speakerId: nil,
+                    speakerLabel: nil,
+                    speakerColorIndex: nil,
+                    speakerVoiceStatus: nil,
+                    telemetry: telemetry,
+                    turnSeq: nil,
+                    segmentId: nil
+                )
+        )
+
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"guardrail_event","turnId":4,"atMs":1234}"#.utf8))
+                == .guardrailEvent(
+                    turnId: 4,
+                    reason: "meta_commentary",
+                    detail: nil,
+                    action: "rejected",
+                    targetLang: nil,
+                    atMs: 1234
+                )
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"bargeIn","turnId":4,"sourceLang":"en","text":"Wait"}"#.utf8))
+                == .bargeIn(turnId: 4, sourceLang: .en, text: "Wait")
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"health","code":"aec_off","message":"AEC off","atMs":500}"#.utf8))
+                == .health(LiveHealthEvent(code: .aecOff, severity: "info", message: "AEC off", detail: nil, atMs: 500))
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"health","code":"future_health","atMs":500}"#.utf8))
+                == .unknown("health")
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"devTelemetry"}"#.utf8))
+                == .devTelemetry(LiveTurnTelemetry())
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"devConfigAck","pendingRestartKeys":["a","b"],"appliedDevConfig":{"sonioxRegion":"eu"}}"#.utf8))
+                == .devConfigAck(pendingRestartKeys: ["a", "b"], appliedDevConfig: config)
+        )
+        let speakerJSON = #"{"type":"gatheringSpeaker","speaker":{"speakerId":"spk_1","label":"Speaker 1","customName":"Somchai","gender":"male","estimatedPitchHz":120.5,"geminiVoiceName":"Puck","sonioxVoiceName":"Adrian","clonedVoiceId":"clone-1","voiceStatus":"cloned","colorIndex":2,"speechDurationMs":4500}}"#
+        #expect(
+            try ServerLiveFrame.decode(from: Data(speakerJSON.utf8))
+                == .gatheringSpeaker(
+                    GatheringSpeakerProfile(
+                        speakerId: "spk_1",
+                        label: "Speaker 1",
+                        customName: "Somchai",
+                        gender: .male,
+                        estimatedPitchHz: 120.5,
+                        geminiVoiceName: "Puck",
+                        sonioxVoiceName: "Adrian",
+                        clonedVoiceId: "clone-1",
+                        voiceStatus: .cloned,
+                        colorIndex: 2,
+                        speechDurationMs: 4500
+                    )
+                )
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"gatheringSpeaker"}"#.utf8))
+                == .unknown("gatheringSpeaker")
+        )
+        #expect(
+            try ServerLiveFrame.decode(from: Data(#"{"type":"error","error":"   ","message":"boom","fatal":true}"#.utf8))
+                == .error(message: "boom", fatal: true)
+        )
+        #expect(try ServerLiveFrame.decode(from: Data(#"{"type":"pong"}"#.utf8)) == .pong)
+        #expect(try ServerLiveFrame.decode(from: Data(#"{"type":"futureFrame"}"#.utf8)) == .unknown("futureFrame"))
+
+        // Golden Codable model serialization.
+        let response = TranslateResponseDTO(
+            translation: "สวัสดี",
+            phonetic: "sà-wàt",
+            alternatives: ["หวัดดี"],
+            detectedSourceLang: .en,
+            targetLang: .th,
+            status: "noop_same_language"
+        )
+        let responseJSON = #"{"alternatives":["หวัดดี"],"detectedSourceLang":"en","phonetic":"sà-wàt","status":"noop_same_language","targetLang":"th","translation":"สวัสดี"}"#
+        #expect(try PropCheck.canonicalJSON(response) == PropCheck.canonicalJSONString(responseJSON))
+
+        let profile = PartnerProfile(
+            politeParticle: .khrap,
+            register: .formal,
+            customGlossary: ["Khao Soi": "ข้าวซอย"]
+        )
+        let profileJSON = #"{"customGlossary":{"Khao Soi":"ข้าวซอย"},"politeParticle":"khrap","register":"formal"}"#
+        #expect(try PropCheck.canonicalJSON(profile) == PropCheck.canonicalJSONString(profileJSON))
+
+        // Golden tolerant decode fixture.
+        let tolerantTurn = try JSONDecoder().decode(
+            ConversationTurn.self,
+            from: Data(#"{"id":"t1","speaker":"bad","sourceLang":"th","targetLang":"bad","originalText":"สวัสดี","translatedText":17,"tone":"unknown","timestamp":"yesterday"}"#.utf8)
+        )
+        #expect(tolerantTurn.id == "t1")
+        #expect(tolerantTurn.sourceLang == .th)
+        #expect(tolerantTurn.targetLang == .en)
+        #expect(tolerantTurn.speaker == .th)
+        #expect(tolerantTurn.tone == .couple)
+        #expect(tolerantTurn.originalText == "สวัสดี")
+        #expect(tolerantTurn.translatedText == "")
+    }
+}
