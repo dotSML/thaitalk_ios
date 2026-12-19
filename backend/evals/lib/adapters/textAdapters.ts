@@ -142,7 +142,7 @@ export function parseTextVariant(rawId: string): {
     return parseTextVariant(`${id}:${DEFAULT_TEXT_MODEL}`);
   }
   if (id === 'llm-tts') {
-    return parseTextVariant('llm-tts:gemini-4-hydrogen');
+    return parseTextVariant('llm-tts:gemini-4-helium');
   }
   if (LIVEMODELS_BY_ID.has(id as LiveModelId)) {
     const spec = LIVEMODELS_BY_ID.get(id as LiveModelId)!;

@@ -94,7 +94,7 @@ export function applyPartnerProfileToInstruction(
 
 /**
  * Single source of truth for the cache-stable `systemInstruction` and per-turn
- * `turnPrompt` used by LLM live-turn translators (`gemini-4-hydrogen`,
+ * `turnPrompt` used by LLM live-turn translators (`gemini-4-helium`,
  * `gemini-4-neon`, `claude-haiku-5-5`, `gpt-6-luna-fast`). Shared by the production translator
  * and the offline evaluation harness so prompt changes stay in lockstep.
  */

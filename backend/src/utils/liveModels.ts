@@ -172,7 +172,7 @@ const SONIOX_DIRECT_SPEC: LiveModelSpec = Object.freeze({
   openTimeoutMs: 6500,
   firstChunkTimeoutMs: 6500,
   chunkStallTimeoutMs: 5000,
-  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackModelId: 'gemini-4-helium',
   fallbackProvider: 'gemini',
   fallbackThinkingLevel: 'minimal',
   fallbackOpenTimeoutMs: 8500,
@@ -245,13 +245,13 @@ const GEMINI_LIVE_DUPLEX_1_SPEC: LiveModelSpec = Object.freeze({
   fallbackProvider: null,
 });
 
-const GEMINI_4_HYDROGEN_SPEC: LiveLlmModelSpec = Object.freeze({
-  id: 'gemini-4-hydrogen',
-  apiModelId: 'gemini-4-hydrogen',
+const GEMINI_4_HELIUM_SPEC: LiveLlmModelSpec = Object.freeze({
+  id: 'gemini-4-helium',
+  apiModelId: 'gemini-4-helium',
   provider: 'gemini',
   providerLabel: 'Gemini 4',
-  shortLabel: 'Hydrogen',
-  fullLabel: 'Gemini 4 Hydrogen',
+  shortLabel: 'Helium',
+  fullLabel: 'Gemini 4 Helium',
   tier: 'balanced',
   pipeline: 'llm-tts',
   supportsTtsSelection: true,
@@ -288,7 +288,7 @@ const GEMINI_4_NEON_SPEC: LiveLlmModelSpec = Object.freeze({
   openTimeoutMs: 11500,
   firstChunkTimeoutMs: 13500,
   chunkStallTimeoutMs: 8000,
-  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackModelId: 'gemini-4-helium',
   fallbackProvider: 'gemini',
   fallbackThinkingLevel: 'low',
   fallbackOpenTimeoutMs: 9500,
@@ -314,7 +314,7 @@ const CLAUDE_HAIKU_5_5_SPEC: LiveLlmModelSpec = Object.freeze({
   openTimeoutMs: 9500,
   firstChunkTimeoutMs: 10000,
   chunkStallTimeoutMs: 7500,
-  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackModelId: 'gemini-4-helium',
   fallbackProvider: 'gemini',
   fallbackThinkingLevel: 'low',
   fallbackOpenTimeoutMs: 9500,
@@ -342,7 +342,7 @@ const GPT_6_LUNA_FAST_SPEC: LiveLlmModelSpec = Object.freeze({
   openTimeoutMs: 9500,
   firstChunkTimeoutMs: 10000,
   chunkStallTimeoutMs: 7500,
-  fallbackModelId: 'gemini-4-hydrogen',
+  fallbackModelId: 'gemini-4-helium',
   fallbackProvider: 'gemini',
   fallbackThinkingLevel: 'low',
   fallbackOpenTimeoutMs: 9500,
@@ -358,14 +358,14 @@ export const LIVE_MODELS: readonly LiveModelSpec[] = Object.freeze([
   GEMINI_LIVE_1_SPEC,
   GEMINI_LIVE_1_FULL_SPEC,
   GEMINI_LIVE_DUPLEX_1_SPEC,
-  GEMINI_4_HYDROGEN_SPEC,
+  GEMINI_4_HELIUM_SPEC,
   GEMINI_4_NEON_SPEC,
   CLAUDE_HAIKU_5_5_SPEC,
   GPT_6_LUNA_FAST_SPEC,
 ]);
 
 export const LIVE_LLM_MODELS: readonly LiveLlmModelSpec[] = Object.freeze([
-  GEMINI_4_HYDROGEN_SPEC,
+  GEMINI_4_HELIUM_SPEC,
   GEMINI_4_NEON_SPEC,
   CLAUDE_HAIKU_5_5_SPEC,
   GPT_6_LUNA_FAST_SPEC,
@@ -415,7 +415,7 @@ const LIVE_MODEL_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['apple-offline', 'apple_offline'],
   ['offline', 'apple_offline'],
   ['soniox-direct', 'soniox-direct'],
-  ['hydrogen', 'gemini-4-hydrogen'],
+  ['helium', 'gemini-4-helium'],
   ['neon', 'gemini-4-neon'],
   ['haiku', 'claude-haiku-5-5'],
   ['claude', 'claude-haiku-5-5'],
@@ -458,8 +458,8 @@ export interface LiveLoadShedConfig {
 /**
  * Resolves the lower-latency MT model/thinking configuration used for `median RTF <= 1`
  * load shedding when a live lane builds queue backlog or exceeds real-time latency:
- * - `gemini-4-neon` -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
- * - `gemini-4-hydrogen` (`low`) -> steps down to `gemini-4-hydrogen` (`minimal` thinking)
+ * - `gemini-4-neon` -> steps down to `gemini-4-helium` (`minimal` thinking)
+ * - `gemini-4-helium` (`low`) -> steps down to `gemini-4-helium` (`minimal` thinking)
  * - `claude-haiku-5-5` -> stays on `claude-haiku-5-5` (already fast / thinking disabled)
  * - `gpt-6-luna-fast` -> stays on `openai/gpt-6-luna` priority tier
  * - Non-LLM models -> pass through unchanged with `isShed: false`
@@ -477,15 +477,15 @@ export function resolveLoadShedLiveConfig(
   }
   if (spec.id === 'gemini-4-neon') {
     return {
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'gemini-4-helium',
       provider: 'gemini',
       thinkingLevel: 'minimal',
       isShed: true,
     };
   }
-  if (spec.id === 'gemini-4-hydrogen') {
+  if (spec.id === 'gemini-4-helium') {
     return {
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'gemini-4-helium',
       provider: 'gemini',
       thinkingLevel: 'minimal',
       isShed: true,
@@ -638,7 +638,7 @@ export function buildLiveSessionModelName(
   if (spec.id === 'gemini-live-1') {
     const sttModel = getLiveSttSessionPrefix(parseLiveStt(sttBackend));
     return textOnly
-      ? `${sttModel}+gemini-4-hydrogen-text`
+      ? `${sttModel}+gemini-4-helium-text`
       : `${sttModel}+gemini-live-1`;
   }
   const resolvedTts = parseLiveTts(ttsBackend);

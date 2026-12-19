@@ -1239,7 +1239,7 @@ export function createGeminiLiveSlotTranslator(
           });
           host.setFinalOutputText(turnId, res.fullText, false);
           host.attachTurnTelemetry(turnId, {
-            mtModel: res.model ?? 'gemini-4-hydrogen',
+            mtModel: res.model ?? 'gemini-4-helium',
             mtUsedFallback: false,
             ...(typeof res.ttftMs === 'number' && Number.isFinite(res.ttftMs)
               ? { mtTtftMs: Math.round(res.ttftMs) }
@@ -1411,7 +1411,7 @@ export function createGeminiLiveSlotTranslator(
           producedOutput = true;
           producedText = fallbackRes.fullText;
           telemetryUsedFallback = true;
-          telemetryModel = fallbackRes.model ?? 'gemini-4-hydrogen';
+          telemetryModel = fallbackRes.model ?? 'gemini-4-helium';
           if (
             typeof fallbackRes.ttftMs === 'number' &&
             Number.isFinite(fallbackRes.ttftMs)

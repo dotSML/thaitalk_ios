@@ -1265,12 +1265,12 @@ struct WireSerializationPropertyTests {
         var config = ServerDevConfig()
         config.sonioxRegion = "eu"
 
-        let readyJSON = #"{"type":"ready","model":"soniox-hydrogen","liveModel":"gemini-4-hydrogen","liveTts":"gemini-3.8-tts","sttRegion":"eu","engine":"v2","engineSubMode":"duplex","appliedDevConfig":{"sonioxRegion":"eu"}}"#
+        let readyJSON = #"{"type":"ready","model":"soniox-helium","liveModel":"gemini-4-helium","liveTts":"gemini-3.8-tts","sttRegion":"eu","engine":"v2","engineSubMode":"duplex","appliedDevConfig":{"sonioxRegion":"eu"}}"#
         #expect(
             try ServerLiveFrame.decode(from: Data(readyJSON.utf8))
                 == .ready(
-                    model: "soniox-hydrogen",
-                    liveModel: .gemini4Hydrogen,
+                    model: "soniox-helium",
+                    liveModel: .gemini4Helium,
                     liveTts: .gemini38Tts,
                     sttRegion: "eu",
                     engine: "v2",

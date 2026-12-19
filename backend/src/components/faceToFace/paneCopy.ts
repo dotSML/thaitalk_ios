@@ -180,7 +180,7 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'Gemini Live 1 Full — ส่งเสียงเข้า Live 1 โดยตรง ให้โมเดลถอดเสียง แปล และพูดในขั้นตอนเดียว ไม่ใช้ STT แยก',
           'gemini-live-duplex-1':
             'Gemini Live Duplex 1 (เบต้า) — แปลเสียงต่อเนื่องแบบ full-duplex โหมดอัตโนมัติเท่านั้น (ทดลอง)',
-          'gemini-4-hydrogen':
+          'gemini-4-helium':
             'Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน',
           'gemini-4-neon':
             'เข้าใจสำนวนและน้ำเสียงละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย',
@@ -425,7 +425,7 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
             'Gemini Live 1 Full — tooraudio otse Live 1-le: mudel teeb kõnetuvastuse, tõlke ja kõne ühe vooga, ilma eraldi STT-ta',
           'gemini-live-duplex-1':
             'Gemini Live Duplex 1 (beeta) — pidev kahesuunaline tõlge ainult automaatrežiimis (katseline)',
-          'gemini-4-hydrogen':
+          'gemini-4-helium':
             'Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga',
           'gemini-4-neon':
             'Sügavam nüanss ja väljendid — veidi rahulikum vastus',
@@ -667,7 +667,7 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           'Gemini Live 1 Full — raw audio-in: Live 1 handles speech recognition, translation and speech in one pass, with no separate STT',
         'gemini-live-duplex-1':
           'Gemini Live Duplex 1 (Beta) — continuous full-duplex translation, Auto mode only (experimental)',
-        'gemini-4-hydrogen':
+        'gemini-4-helium':
           'Fast & accurate Gemini 4 — great default with full tone & memory',
         'gemini-4-neon':
           'Richer nuance, idioms & tone — slightly slower response',

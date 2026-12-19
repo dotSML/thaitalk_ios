@@ -252,16 +252,16 @@ test('isFullDuplexLiveSession recognizes Regular, Fast, and Pro Soniox-backed au
     isFullDuplexLiveSession('auto', 'soniox-stt-rt-v6+soniox-direct-text'),
     true
   );
-  // Pro Live (Soniox STT + Gemini 4 Hydrogen/Neon & Claude Haiku 5.5 + Gemini 3.8 TTS / Soniox fallback / text)
+  // Pro Live (Soniox STT + Gemini 4 Helium/Neon & Claude Haiku 5.5 + Gemini 3.8 TTS / Soniox fallback / text)
   assert.equal(
     isFullDuplexLiveSession(
       'auto',
-      'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+      'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
     ),
     true
   );
   assert.equal(
-    isFullDuplexLiveSession('auto', 'soniox-stt-rt-v6+gemini-4-hydrogen-text'),
+    isFullDuplexLiveSession('auto', 'soniox-stt-rt-v6+gemini-4-helium-text'),
     true
   );
   assert.equal(
@@ -298,7 +298,7 @@ test('isFullDuplexLiveSession recognizes Regular, Fast, and Pro Soniox-backed au
   assert.equal(
     isFullDuplexLiveSession(
       'manual',
-      'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts'
+      'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
     ),
     false
   );
@@ -314,7 +314,7 @@ test('isFullDuplexLiveSession recognizes Regular, Fast, and Pro Soniox-backed au
 });
 
 test('isFullDuplexLiveSession disables full-duplex when AEC is confirmed off or runtime echo leak is detected', () => {
-  const model = 'soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts';
+  const model = 'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts';
   assert.equal(isFullDuplexLiveSession('auto', model, { aecStatus: 'on' }), true);
   assert.equal(
     isFullDuplexLiveSession('auto', model, { aecStatus: 'unknown' }),
@@ -449,7 +449,7 @@ test('AdaptiveEchoShield.updateConfig adjusts decayMinMs/decayMaxMs live and isF
     false
   );
   assert.equal(
-    isFullDuplexLiveSession('auto', 'soniox-stt-rt-v6+gemini-4-hydrogen', {
+    isFullDuplexLiveSession('auto', 'soniox-stt-rt-v6+gemini-4-helium', {
       aecStatus: 'on',
       duplexMode: 'half-duplex',
     }),

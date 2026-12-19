@@ -47,7 +47,7 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities {
         LiveCapabilities(
             providers: LiveCapabilitiesProviders(),
-            defaultModel: .gemini4Hydrogen,
+            defaultModel: .gemini4Helium,
             models: [],
             defaultTts: .gemini38Tts,
             ttsBackends: []

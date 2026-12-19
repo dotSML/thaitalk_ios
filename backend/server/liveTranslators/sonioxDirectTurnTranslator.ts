@@ -203,7 +203,7 @@ export function createSonioxDirectTurnTranslator(
       const now = Date.now();
       host.attachTurnTelemetry(state.turnId, {
         mtModel: state.usedFallback
-          ? state.fallbackModel ?? 'gemini-4-hydrogen'
+          ? state.fallbackModel ?? 'gemini-4-helium'
           : 'soniox-direct',
         mtUsedFallback: Boolean(state.usedFallback),
         ...(state.fallbackTtftMs !== undefined
@@ -887,7 +887,7 @@ export function createSonioxDirectTurnTranslator(
       state.fallbackModel =
         typeof res.model === 'string' && res.model.trim()
           ? res.model
-          : 'gemini-4-hydrogen';
+          : 'gemini-4-helium';
       if (typeof res.ttftMs === 'number' && Number.isFinite(res.ttftMs)) {
         state.fallbackTtftMs = Math.round(res.ttftMs);
       }

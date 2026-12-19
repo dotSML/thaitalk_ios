@@ -123,20 +123,20 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
   try {
     const geminiLlm = await openForReady(
       port,
-      'liveModel=gemini-4-hydrogen&liveStt=gemini&liveTts=gemini-3.8-tts'
+      'liveModel=gemini-4-helium&liveStt=gemini&liveTts=gemini-3.8-tts'
     );
-    assert.equal(geminiLlm.liveModel, 'gemini-4-hydrogen');
+    assert.equal(geminiLlm.liveModel, 'gemini-4-helium');
     assert.equal(geminiLlm.liveTts, 'gemini-3.8-tts');
     assert.equal(geminiLlm.liveStt, 'gemini-transcribe-live-1');
     assert.equal(
       geminiLlm.model,
-      'gemini-transcribe-live-1+gemini-4-hydrogen+gemini-3.8-tts'
+      'gemini-transcribe-live-1+gemini-4-helium+gemini-3.8-tts'
     );
 
     // Missing Soniox STT falls back to Gemini STT and TTS.
     const fallback = await openForReady(
       port,
-      'liveModel=gemini-4-hydrogen&liveStt=soniox&liveTts=soniox-tts-rt-v2'
+      'liveModel=gemini-4-helium&liveStt=soniox&liveTts=soniox-tts-rt-v2'
     );
     assert.equal(fallback.liveStt, 'gemini-transcribe-live-1');
     assert.equal(fallback.liveTts, 'gemini-3.8-tts');
@@ -175,7 +175,7 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
 
     const gatheringNoSoniox = await openForClose(
       port,
-      'liveModel=gemini-4-hydrogen&gathering=1&liveStt=gemini'
+      'liveModel=gemini-4-helium&gathering=1&liveStt=gemini'
     );
     assert.equal(gatheringNoSoniox.code, 1008);
     assert.match(

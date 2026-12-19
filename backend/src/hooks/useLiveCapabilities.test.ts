@@ -172,7 +172,7 @@ test('resolveEffectiveLiveModel follows exact fallback order when saved model pr
   for (const geminiModel of [
     'gemini_live_translate',
     'gemini-4-live',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     'gemini-4-neon',
   ] as const) {
     const res = resolveEffectiveLiveModel(geminiModel, noGemini);
@@ -199,7 +199,7 @@ test('resolveEffectiveLiveModel follows exact fallback order when saved model pr
   for (const unavailableModel of [
     'gemini_live_translate',
     'gemini-4-live',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     'gemini-4-neon',
     'claude-haiku-5-5',
     'gpt-6-luna-fast',
@@ -240,7 +240,7 @@ test('resolveEffectiveLiveModel follows exact fallback order when saved model pr
     })),
   };
   assert.equal(
-    resolveEffectiveLiveModel('gemini-4-hydrogen', onlyGeminiLive).effectiveModel,
+    resolveEffectiveLiveModel('gemini-4-helium', onlyGeminiLive).effectiveModel,
     'gemini-live-1'
   );
 
@@ -263,12 +263,12 @@ test('resolveEffectiveLiveModel enforces Gathering LLM pool without clobbering s
     anthropic: true,
   });
 
-  // soniox-direct & gemini-4-live in Gathering -> fallback to DEFAULT_LIVE_MODEL (gemini-4-hydrogen)
+  // soniox-direct & gemini-4-live in Gathering -> fallback to DEFAULT_LIVE_MODEL (gemini-4-helium)
   for (const nonGatheringModel of ['soniox-direct', 'gemini-4-live'] as const) {
     const res = resolveEffectiveLiveModel(nonGatheringModel, allCaps, {
       gatheringMode: true,
     });
-    assert.equal(res.effectiveModel, 'gemini-4-hydrogen');
+    assert.equal(res.effectiveModel, 'gemini-4-helium');
     assert.equal(res.isGatheringFallback, true);
     assert.equal(res.isSavedModelUnavailable, false);
   }
@@ -364,7 +364,7 @@ test('resolveEffectiveLiveTts reports coupled native voice for gemini-4-live wit
 test('resolveEffectiveLiveTts resolves availability and fallbacks for selectable-TTS models', () => {
   // Null capabilities
   assert.deepEqual(
-    resolveEffectiveLiveTts('gemini-3.8-tts', 'gemini-4-hydrogen', null),
+    resolveEffectiveLiveTts('gemini-3.8-tts', 'gemini-4-helium', null),
     {
       effectiveTts: 'gemini-3.8-tts',
       isCoupledNative: false,
@@ -422,7 +422,7 @@ test('resolveEffectiveLiveTts resolves availability and fallbacks for selectable
   });
   const resFallbackGemini = resolveEffectiveLiveTts(
     'soniox-tts-rt-v2',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     noSoniox
   );
   assert.equal(resFallbackGemini.effectiveTts, 'gemini-3.8-tts');
@@ -437,7 +437,7 @@ test('resolveEffectiveLiveTts resolves availability and fallbacks for selectable
   });
   const resNone = resolveEffectiveLiveTts(
     'soniox-tts-rt-v2',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     none
   );
   assert.equal(resNone.effectiveTts, 'soniox-tts-rt-v2');
@@ -449,7 +449,7 @@ test('resolveEffectiveLiveTts resolves availability and fallbacks for selectable
 test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved choice, falls back when key missing, and forces Soniox in Gathering', () => {
   const all = makeCapabilities({ soniox: true, gemini: true, anthropic: true });
   assert.equal(
-    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', all)
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-helium', all)
       .effectiveStt,
     'gemini-transcribe-live-1'
   );
@@ -470,7 +470,7 @@ test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved
   // Gathering forces Soniox without changing saved preference.
   const forced = resolveEffectiveLiveStt(
     'gemini-transcribe-live-1',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     all,
     { gatheringMode: true }
   );
@@ -480,7 +480,7 @@ test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved
   // Gemini STT unavailable -> falls back to Soniox.
   const geminiOnly = makeCapabilities({ soniox: true, gemini: false, anthropic: false });
   assert.equal(
-    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', geminiOnly)
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-helium', geminiOnly)
       .effectiveStt,
     'soniox-stt-rt-v6'
   );
@@ -488,7 +488,7 @@ test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved
   const sonioxMissing = makeCapabilities({ soniox: false, gemini: true, anthropic: false });
   const fallback = resolveEffectiveLiveStt(
     'soniox-stt-rt-v6',
-    'gemini-4-hydrogen',
+    'gemini-4-helium',
     sonioxMissing
   );
   assert.equal(fallback.effectiveStt, 'gemini-transcribe-live-1');
@@ -496,7 +496,7 @@ test('resolveEffectiveLiveStt selects only for STT-based models, preserves saved
 
   // Null capabilities keeps saved choice.
   assert.equal(
-    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-hydrogen', null)
+    resolveEffectiveLiveStt('gemini-transcribe-live-1', 'gemini-4-helium', null)
       .effectiveStt,
     'gemini-transcribe-live-1'
   );

@@ -100,13 +100,13 @@ final class LiveWireFramesTests: XCTestCase {
     func testAll14ServerLiveFrameVariantsDecode() throws {
         // 1. ready
         let ready = try ServerLiveFrame.decode(from: Data("""
-        {"type":"ready","model":"soniox-hydrogen","liveModel":"gemini-4-hydrogen","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
+        {"type":"ready","model":"soniox-helium","liveModel":"gemini-4-helium","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
         """.utf8))
         guard case .ready(let model, let liveModel, let liveTts, let region, _, _, let appliedDevConfig, _, _, _, _, _, _) = ready else {
             return XCTFail("Expected ready")
         }
-        XCTAssertEqual(model, "soniox-hydrogen")
-        XCTAssertEqual(liveModel, .gemini4Hydrogen)
+        XCTAssertEqual(model, "soniox-helium")
+        XCTAssertEqual(liveModel, .gemini4Helium)
         XCTAssertEqual(liveTts, .gemini38Tts)
         XCTAssertEqual(region, "eu")
         XCTAssertNil(appliedDevConfig)
@@ -240,7 +240,7 @@ final class LiveWireFramesTests: XCTestCase {
           "defaultModel": "future-model-9",
           "models": [
             {"id": "future-model-9", "provider": "future", "pipeline": "future", "available": true},
-            {"id": "gemini-4-hydrogen", "provider": "gemini", "pipeline": "llm-tts", "available": true, "supportsGathering": true, "supportsTtsSelection": true}
+            {"id": "gemini-4-helium", "provider": "gemini", "pipeline": "llm-tts", "available": true, "supportsGathering": true, "supportsTtsSelection": true}
           ],
           "defaultTts": "future-tts-9",
           "ttsBackends": [
@@ -251,8 +251,8 @@ final class LiveWireFramesTests: XCTestCase {
         }
         """
         let caps = try JSONDecoder().decode(LiveCapabilities.self, from: Data(json.utf8))
-        XCTAssertEqual(caps.models.map(\.id), [.gemini4Hydrogen])
-        XCTAssertEqual(caps.defaultModel, .gemini4Hydrogen)
+        XCTAssertEqual(caps.models.map(\.id), [.gemini4Helium])
+        XCTAssertEqual(caps.defaultModel, .gemini4Helium)
         XCTAssertEqual(caps.ttsBackends.map(\.id), [.gemini38Tts])
         XCTAssertEqual(caps.defaultTts, .gemini38Tts)
         XCTAssertEqual(caps.devConfigEnabled, false)

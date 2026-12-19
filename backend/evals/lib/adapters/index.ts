@@ -24,7 +24,7 @@ export interface ResolvedVariantSpec {
 export const DEFAULT_TEXT_VARIANT_IDS = [
   'polish',
   'native',
-  'llm-tts:gemini-4-hydrogen',
+  'llm-tts:gemini-4-helium',
 ] as const;
 
 export const DEFAULT_LIVE_VARIANT_IDS: readonly LiveModelId[] = [

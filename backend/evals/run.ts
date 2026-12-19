@@ -91,7 +91,7 @@ Options:
   --judge                       Enable LLM-as-judge scoring
   --judge-model <id>            Judge model id (implies --judge). Default prefers
                                 claude-haiku-5-5 when ANTHROPIC_API_KEY is set,
-                                otherwise gemini-4-hydrogen.
+                                otherwise gemini-4-helium.
   --judge-provider gemini|anthropic
                                 Force judge provider (default: inferred from model id)
   --concurrency <n>             Parallel text-tier tasks (default: 1; live is always 1)
@@ -163,7 +163,7 @@ function printVariantList(tier: EvalTier): void {
   }
   if (tier === 'text') {
     console.log(
-      '\nAliases: `default` = polish, native, llm-tts:gemini-4-hydrogen; `all` = all native/polish + every llm-tts model.'
+      '\nAliases: `default` = polish, native, llm-tts:gemini-4-helium; `all` = all native/polish + every llm-tts model.'
     );
   } else {
     console.log(
@@ -339,7 +339,7 @@ async function main(): Promise<void> {
       judgeModelFlag ??
       (isAnthropicConfigured()
         ? getLiveModelSpec('claude-haiku-5-5').apiModelId
-        : 'gemini-4-hydrogen');
+        : 'gemini-4-helium');
     judgeProvider =
       judgeProviderFlag === 'gemini' || judgeProviderFlag === 'anthropic'
         ? judgeProviderFlag

@@ -82,7 +82,7 @@
       "experimental": true
     },
     {
-      "id": "gemini-4-hydrogen",
+      "id": "gemini-4-helium",
       "provider": "gemini",
       "pipeline": "llm-tts",
       "available": true,
@@ -134,7 +134,7 @@
   "defaultProModel": "soniox_gemini_polish",
   "proModels": [
     {
-      "id": "gemini-4-hydrogen",
+      "id": "gemini-4-helium",
       "provider": "gemini",
       "available": true
     },

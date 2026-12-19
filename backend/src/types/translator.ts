@@ -31,13 +31,13 @@ export type LiveModelId =
   | 'gemini-live-duplex-1'
   /** @deprecated Legacy alias for `gemini-live-1`; accepted on input only. */
   | 'gemini-4-live'
-  | 'gemini-4-hydrogen'
+  | 'gemini-4-helium'
   | 'gemini-4-neon'
   | 'claude-haiku-5-5'
   | 'gpt-6-luna-fast';
 
 export type LiveLlmModelId =
-  | 'gemini-4-hydrogen'
+  | 'gemini-4-helium'
   | 'gemini-4-neon'
   | 'claude-haiku-5-5'
   | 'gpt-6-luna-fast';

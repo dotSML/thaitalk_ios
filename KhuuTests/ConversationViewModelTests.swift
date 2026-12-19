@@ -38,7 +38,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     func fetchLiveCapabilities(baseURLOverride: String?, tokenOverride: String?) async throws -> LiveCapabilities {
         LiveCapabilities(
             providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false),
-            defaultModel: .gemini4Hydrogen,
+            defaultModel: .gemini4Helium,
             models: [],
             defaultTts: .gemini38Tts,
             ttsBackends: []
@@ -323,10 +323,10 @@ final class ConversationViewModelTests: XCTestCase {
         vm.handleNetworkBecameOnline()
         XCTAssertEqual(env.ws.forceReconnectCount, 1)
 
-        env.ws.onFrame?(.ready(model: "soniox-hydrogen", liveModel: .gemini4Hydrogen, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.liveState, .listening)
-        XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-hydrogen")
+        XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-helium")
         XCTAssertTrue(vm.diagnostics.isFullDuplex)
 
         // Interruption began -> visibly muted; ended with shouldResume=false -> stays visibly muted
@@ -474,7 +474,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         vm.stopLiveSession()
         vm.settings.gatheringMode = true
-        vm.settings.liveModel = .gemini4Hydrogen
+        vm.settings.liveModel = .gemini4Helium
         await vm.startAutoLive()
         XCTAssertEqual(env.ws.connectedOptions.last?.liveStt, .sonioxSttRtV6)
         XCTAssertEqual(env.ws.connectedOptions.last?.gatheringMode, true)
@@ -803,8 +803,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startManualTurn(for: .en)
         env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
-            liveModel: .gemini4Hydrogen,
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
             liveTts: .gemini38Tts,
             sttRegion: "eu",
             engine: "soniox_gemini_polish",
@@ -904,8 +904,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startManualTurn(for: .en)
         env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
-            liveModel: .gemini4Hydrogen,
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
             liveTts: .gemini38Tts,
             sttRegion: "eu",
             engine: "soniox_gemini_polish",
@@ -960,8 +960,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startManualTurn(for: .en)
         env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-hydrogen+gemini-3.8-tts",
-            liveModel: .gemini4Hydrogen,
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
             liveTts: .gemini38Tts,
             sttRegion: "eu",
             engine: "soniox_gemini_polish",
@@ -1094,7 +1094,7 @@ final class ConversationViewModelTests: XCTestCase {
                     supportsTtsSelection: true
                 ),
                 LiveCapabilitiesModel(
-                    id: .gemini4Hydrogen,
+                    id: .gemini4Helium,
                     provider: .gemini,
                     pipeline: .llmTts,
                     available: true,

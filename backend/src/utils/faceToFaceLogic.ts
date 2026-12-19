@@ -410,7 +410,7 @@ export function getNextToneRegister(current: ToneRegister): ToneRegister {
 }
 
 /**
- * Formats a concise active engine summary (e.g., `Hydrogen · Gemini 3.8`,
+ * Formats a concise active engine summary (e.g., `Helium · Gemini 3.8`,
  * `Soniox Direct`, `Soniox Direct · Gemini 3.8`, `Gemini 4 Live`) for
  * the Center Control Spine button, ProfileCard shortcut, and Gathering header.
  */

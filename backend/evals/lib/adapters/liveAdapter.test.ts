@@ -116,7 +116,7 @@ test('runLiveCase drives sessionInit/audio/activityEnd, captures transcripts + t
             telemetry: {
               turnId: 1,
               sttLagMs: 180,
-              mtModel: 'gemini-4-hydrogen',
+              mtModel: 'gemini-4-helium',
               mtTtftMs: 310,
               mtUsedFallback: false,
               e2eMs: 720,
@@ -162,7 +162,7 @@ test('runLiveCase drives sessionInit/audio/activityEnd, captures transcripts + t
     assert.equal(result.attempt.error, undefined);
     assert.equal(result.attempt.outputText, 'สวัสดีครับ');
     assert.equal(result.attempt.status, 'translated');
-    assert.equal(result.attempt.modelUsed, 'gemini-4-hydrogen');
+    assert.equal(result.attempt.modelUsed, 'gemini-4-helium');
     assert.equal(result.attempt.usedFallback, false);
     assert.equal(result.attempt.ttftMs, 310);
     assert.equal(result.inputTranscript, 'Hello');

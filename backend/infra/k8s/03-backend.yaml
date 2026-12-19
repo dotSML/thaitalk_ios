@@ -18,7 +18,7 @@ data:
   ALLOW_WALKIE_TOKEN_FOR_AI: "0"
   APP_URL: "https://khuu.sml.ee"
   # Removed intentionally (BE-3): leave the Soniox WS URL and transcription fallback
-  # model overrides unset so EU/Global regional hedging and in-code Hydrogen fallback stay active.
+  # model overrides unset so EU/Global regional hedging and in-code Helium fallback stay active.
   KHUU_TRANSLATION_MODEL: "gemini-3.5-flash-lite"
 ---
 apiVersion: apps/v1

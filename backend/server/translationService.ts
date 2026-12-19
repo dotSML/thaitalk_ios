@@ -203,9 +203,9 @@ export async function generateNativeTranslation(params: {
   // from model-specific outages/rate limits.
   const fallbackModel =
     configuredFallbackModel ||
-    (primaryModel === 'gemini-4-hydrogen'
+    (primaryModel === 'gemini-4-helium'
       ? 'gemini-3.5-flash-lite'
-      : 'gemini-4-hydrogen');
+      : 'gemini-4-helium');
 
   const runTranslation = async (
     model: string,
@@ -527,7 +527,7 @@ export async function streamLiveTextTranslation(
     params.openrouterStreamOpener ?? openOpenRouterTextStream;
 
   let primaryProvider: LiveLlmProvider = params.primaryProvider ?? 'gemini';
-  let primaryModel = params.primaryModel ?? 'gemini-4-hydrogen';
+  let primaryModel = params.primaryModel ?? 'gemini-4-helium';
   let primaryThinkingLevel = resolveGeminiThinkingLevel(
     params.primaryThinkingLevel,
     ThinkingLevel.LOW
@@ -567,8 +567,8 @@ export async function streamLiveTextTranslation(
       if (shed.anthropicThinkingMode) {
         effectiveAnthropicThinkingMode = shed.anthropicThinkingMode;
       }
-      // If shedding stepped Neon -> Hydrogen and fallback was also Hydrogen,
-      // step fallback down to Hydrogen's own fast fallback so retries still degrade gracefully.
+      // If shedding stepped Neon -> Helium and fallback was also Helium,
+      // step fallback down to Helium's own fast fallback so retries still degrade gracefully.
       if (
         shed.isShed &&
         fallbackProvider === primaryProvider &&
@@ -1805,7 +1805,7 @@ export async function transcribeVoiceAudio(params: {
       params.signal
     );
 
-  const transcribeWithHydrogen = async () => {
+  const transcribeWithHelium = async () => {
     if (
       process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL?.trim() ===
       'gemini-3.5-flash-lite'
@@ -1816,7 +1816,7 @@ export async function transcribeVoiceAudio(params: {
       return await withAbortableTimeout(
         (abortSignal) =>
           standardAi.models.generateContent({
-            model: 'gemini-4-hydrogen',
+            model: 'gemini-4-helium',
             contents: { parts: transcribeParts },
             config: {
               abortSignal,
@@ -1827,23 +1827,23 @@ export async function transcribeVoiceAudio(params: {
         'Speech transcription timed out.',
         params.signal
       );
-    } catch (hydrogenErr) {
+    } catch (heliumErr) {
       if (params.signal?.aborted) {
-        throw hydrogenErr;
+        throw heliumErr;
       }
       return transcribeWithFlashLite();
     }
   };
 
   // Estonian (including auto mode with Estonian partner) is handled directly by
-  // gemini-4-hydrogen multimodal audio because gemini-3.5-transcribe misidentifies
+  // gemini-4-helium multimodal audio because gemini-3.5-transcribe misidentifies
   // short Estonian utterances as Urdu/Finnish/Hungarian.
-  const shouldPreferHydrogen =
+  const shouldPreferHelium =
     params.sourceLang === 'et' || (isAuto && params.partnerLang === 'et');
   let transcribeRes;
-  let usedHydrogenTranscriber = shouldPreferHydrogen;
-  if (shouldPreferHydrogen) {
-    transcribeRes = await transcribeWithHydrogen();
+  let usedHeliumTranscriber = shouldPreferHelium;
+  if (shouldPreferHelium) {
+    transcribeRes = await transcribeWithHelium();
   } else {
     try {
       transcribeRes = await withAbortableTimeout(
@@ -1864,24 +1864,24 @@ export async function transcribeVoiceAudio(params: {
         throw transcribeErr;
       }
       console.warn(
-        'gemini-3.5-transcribe failed, falling back to gemini-4-hydrogen audio transcription:',
+        'gemini-3.5-transcribe failed, falling back to gemini-4-helium audio transcription:',
         transcribeErr instanceof Error ? transcribeErr.message : transcribeErr
       );
-      usedHydrogenTranscriber = true;
-      transcribeRes = await transcribeWithHydrogen();
+      usedHeliumTranscriber = true;
+      transcribeRes = await transcribeWithHelium();
     }
   }
 
   let transcript = cleanLiveTranscript(transcribeRes.text ?? '');
 
   // Self-healing retry: if gemini-3.5-transcribe returned empty audio or hallucinated
-  // a foreign script/phantom word in noise, re-verify with multimodal gemini-4-hydrogen.
+  // a foreign script/phantom word in noise, re-verify with multimodal gemini-4-helium.
   if (
-    !usedHydrogenTranscriber &&
+    !usedHeliumTranscriber &&
     !params.signal?.aborted &&
     (!transcript || isForeignOrNoiseHallucination(transcript, params.partnerLang))
   ) {
-    const retryRes = await transcribeWithHydrogen();
+    const retryRes = await transcribeWithHelium();
     transcript = cleanLiveTranscript(retryRes.text ?? '');
   }
 

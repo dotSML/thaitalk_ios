@@ -70,7 +70,7 @@ struct MutationHardeningCoreTests {
         for model in [
             LiveModelId.sonioxStsV6,
             .sonioxGeminiPolish,
-            .gemini4Hydrogen,
+            .gemini4Helium,
             .gemini4Neon,
             .claudeHaiku55,
             .gpt6LunaFast,

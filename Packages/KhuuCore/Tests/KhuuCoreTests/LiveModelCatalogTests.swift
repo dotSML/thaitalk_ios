@@ -11,7 +11,7 @@ final class LiveModelCatalogTests: XCTestCase {
         XCTAssertFalse(LiveModelId.geminiLive1Full.supportsSttSelection)
         XCTAssertFalse(LiveModelId.geminiLive1Full.supportsTtsSelection)
         XCTAssertFalse(LiveModelId.geminiLive1Full.supportsGathering)
-        XCTAssertTrue(LiveModelId.gemini4Hydrogen.supportsSttSelection)
+        XCTAssertTrue(LiveModelId.gemini4Helium.supportsSttSelection)
         XCTAssertFalse(LiveModelId.sonioxGeminiPolish.supportsSttSelection)
         XCTAssertFalse(LiveModelId.geminiLiveDuplex1.supportsSttSelection)
         XCTAssertFalse(LiveModelId.geminiLiveDuplex1.supportsTtsSelection)
@@ -44,7 +44,7 @@ final class LiveModelCatalogTests: XCTestCase {
           "defaultModel": "soniox_gemini_polish",
           "models": [
             {"id":"gemini-live-1","provider":"gemini","pipeline":"gemini-live-native","available":true,"supportsGathering":false,"supportsTtsSelection":false,"supportsSttSelection":true},
-            {"id":"gemini-4-hydrogen","provider":"gemini","pipeline":"llm-tts","available":true,"supportsGathering":true,"supportsTtsSelection":true,"supportsSttSelection":true}
+            {"id":"gemini-4-helium","provider":"gemini","pipeline":"llm-tts","available":true,"supportsGathering":true,"supportsTtsSelection":true,"supportsSttSelection":true}
           ],
           "defaultTts": "soniox-tts-rt-v2",
           "ttsBackends": [{"id":"soniox-tts-rt-v2","provider":"soniox","available":true}],

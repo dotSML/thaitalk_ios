@@ -21,7 +21,7 @@ npm run eval -- --list-variants --tier live
 npm run eval -- --tier text --variants default --out evals/reports/baseline-text.json
 
 # 4. Change a prompt / model / glossary, then run again and compare
-npm run eval -- --tier text --variants polish,native,llm-tts:gemini-4-hydrogen \
+npm run eval -- --tier text --variants polish,native,llm-tts:gemini-4-helium \
   --judge --baseline evals/reports/baseline-text.json \
   --out evals/reports/text-after.json
 
@@ -117,10 +117,10 @@ Text tier:
 
 - `native[:model]` — `generateNativeTranslation` (REST translate / fallback path; default model `gemini-3.5-flash-lite`).
 - `polish[:model]` — `polishRegisterTranslation` (register-polish stage; default model `gemini-3.5-flash-lite`).
-- `llm-tts:<liveModelId>` — production `buildLiveLlmTurnPrompts` + `streamLiveTextTranslation` for `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`.
-- Aliases: `default` = `polish`, `native`, `llm-tts:gemini-4-hydrogen`; `all` = native/polish + every `llm-tts` model.
+- `llm-tts:<liveModelId>` — production `buildLiveLlmTurnPrompts` + `streamLiveTextTranslation` for `gemini-4-helium`, `gemini-4-neon`, `claude-haiku-5-5`.
+- Aliases: `default` = `polish`, `native`, `llm-tts:gemini-4-helium`; `all` = native/polish + every `llm-tts` model.
 
-Live tier: any server-runnable `LiveModelId` (`soniox_gemini_polish`, `soniox_sts_v6`, `soniox-direct`, `gemini_live_translate`, `gemini-4-live`, `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`). Alias `default` = `soniox_gemini_polish`; `all` = all except `apple_offline`.
+Live tier: any server-runnable `LiveModelId` (`soniox_gemini_polish`, `soniox_sts_v6`, `soniox-direct`, `gemini_live_translate`, `gemini-4-live`, `gemini-4-helium`, `gemini-4-neon`, `claude-haiku-5-5`). Alias `default` = `soniox_gemini_polish`; `all` = all except `apple_offline`.
 
 ## Scoring
 
@@ -137,7 +137,7 @@ Deterministic checks (always on, per case):
 
 Optional LLM judge (`--judge`, or implied by `--judge-model` / `--judge-provider`):
 
-- Default model prefers cross-family `claude-haiku-5-5` when `ANTHROPIC_API_KEY` is configured, otherwise `gemini-4-hydrogen`; override with `--judge-model <apiModelId>` and `--judge-provider gemini|anthropic`.
+- Default model prefers cross-family `claude-haiku-5-5` when `ANTHROPIC_API_KEY` is configured, otherwise `gemini-4-helium`; override with `--judge-model <apiModelId>` and `--judge-provider gemini|anthropic`.
 - Schema-locked JSON with `temperature: 0`: `accuracy`, `naturalness`, `toneFit` (1–5), `meaningPreserved`, `criticalError`, `issues[]`, `rationale`. `passed = !criticalError && accuracy >= 4`.
 - Judge sees the full case context (tone, profile, glossary, memory, context, required/forbidden terms) and reference translations.
 - Malformed judge responses are recorded as `judgeError`, never as translation failures.

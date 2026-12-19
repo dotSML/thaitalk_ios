@@ -99,7 +99,7 @@ const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'duplex-1',
   'duplex1',
   'gemini-4-live',
-  'hydrogen',
+  'helium',
   'neon',
   'haiku',
   'claude',
@@ -269,12 +269,12 @@ function validateEngineProviderKeys(
 
   if (params.gatheringMode && !spec.supportsGathering) {
     effectiveLiveModel = geminiAvailable
-      ? 'gemini-4-hydrogen'
+      ? 'gemini-4-helium'
       : anthropicAvailable
       ? 'claude-haiku-5-5'
       : openrouterAvailable
       ? 'gpt-6-luna-fast'
-      : 'gemini-4-hydrogen';
+      : 'gemini-4-helium';
     spec = getLiveModelSpec(effectiveLiveModel);
   }
 
@@ -739,7 +739,7 @@ function mapSonioxBridgeError(err: unknown): {
 /**
  * Attaches the `/ws/live-translate` WebSocket gateway backed by the single
  * unified live bridge (`soniox-direct`, `gemini-live-1`, `gemini-live-duplex-1`,
- * `gemini-4-hydrogen`, `gemini-4-neon`, `claude-haiku-5-5`,
+ * `gemini-4-helium`, `gemini-4-neon`, `claude-haiku-5-5`,
  * `gpt-6-luna-fast`).
  */
 export function attachLiveTranslateWebSocket(

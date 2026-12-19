@@ -519,7 +519,7 @@ const LIVE_MODEL_QUERY_ALIASES: ReadonlyMap<string, LiveModelId> = new Map([
   ['apple_offline', 'apple_offline'],
   ['apple-offline', 'apple_offline'],
   ['offline', 'apple_offline'],
-  ['hydrogen', 'gemini-4-hydrogen'],
+  ['helium', 'gemini-4-helium'],
   ['neon', 'gemini-4-neon'],
   ['haiku', 'claude-haiku-5-5'],
   ['claude', 'claude-haiku-5-5'],

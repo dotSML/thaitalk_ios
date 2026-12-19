@@ -700,12 +700,12 @@ test('formatLiveSettingsSummary and formatLiveSettingsFull produce concise summa
     'GPT 6 Luna Fast · Soniox'
   );
   assert.equal(
-    formatLiveSettingsSummary('gemini-4-hydrogen', 'gemini-3.8-tts'),
-    'Hydrogen · Gemini 3.8'
+    formatLiveSettingsSummary('gemini-4-helium', 'gemini-3.8-tts'),
+    'Helium · Gemini 3.8'
   );
   assert.equal(
-    formatLiveSettingsSummary('gemini-4-hydrogen', 'soniox-tts-rt-v2'),
-    'Hydrogen · Soniox'
+    formatLiveSettingsSummary('gemini-4-helium', 'soniox-tts-rt-v2'),
+    'Helium · Soniox'
   );
   assert.equal(
     formatLiveSettingsSummary('gemini-4-neon', 'gemini-3.8-tts'),
@@ -737,8 +737,8 @@ test('formatLiveSettingsSummary and formatLiveSettingsFull produce concise summa
     'Gemini Live Duplex 1 (Beta)'
   );
   assert.equal(
-    formatLiveSettingsFull('gemini-4-hydrogen', 'gemini-3.8-tts'),
-    'Gemini 4 Hydrogen · Gemini 3.8'
+    formatLiveSettingsFull('gemini-4-helium', 'gemini-3.8-tts'),
+    'Gemini 4 Helium · Gemini 3.8'
   );
   assert.equal(
     formatLiveSettingsFull('soniox-direct', 'gemini-3.8-tts'),

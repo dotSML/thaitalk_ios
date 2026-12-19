@@ -85,7 +85,7 @@ function getModelActiveClasses(modelId: LiveModelId): string {
     case 'gemini-live-1-full':
     case 'gemini-live-duplex-1':
     case 'soniox_gemini_polish':
-    case 'gemini-4-hydrogen':
+    case 'gemini-4-helium':
     case 'gemini-4-neon':
     case 'claude-haiku-5-5':
     case 'gpt-6-luna-fast':

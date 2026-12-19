@@ -81,7 +81,7 @@ interface RtfSample {
 }
 
 /**
- * Streaming LLM turn translator for `gemini-4-hydrogen`, `gemini-4-neon`,
+ * Streaming LLM turn translator for `gemini-4-helium`, `gemini-4-neon`,
  * `claude-haiku-5-5`, and `gpt-6-luna-fast`:
  * - Cache-stable `systemInstruction` + 3-turn user-prompt `<context>`.
  * - Per-lane MT queues with reverse queue shedding (`MAX_PENDING_TURNS_PER_LANE = 3`).
