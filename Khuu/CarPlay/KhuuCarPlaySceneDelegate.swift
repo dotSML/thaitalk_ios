@@ -1,5 +1,6 @@
 import CarPlay
 import Foundation
+import KhuuCore
 import UIKit
 
 /// CarPlay template app scene for Khuu's live bilingual translation UI.
