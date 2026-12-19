@@ -141,7 +141,8 @@ private struct KhuuLiveActivityEntryView: View {
 
 /// High-contrast, zero-clutter carified Khuu card for iOS 26 CarPlay Dashboard & Apple Watch Smart Stack.
 /// CarPlay sizes the `.small` activity card in landscape (170×78, 240×78, or 240×100 pt), so the layout
-/// fills the whole card, gives the translation priority at a larger size, and adapts optional lines.
+/// fills the whole card, scales the translation up when phrases are short, and keeps supporting lines
+/// readable instead of clamping them to tiny fixed fonts.
 private struct CarPlayCompactLiveActivityView: View {
     let state: KhuuLiveActivityAttributes.ContentState
     let isStale: Bool
@@ -155,22 +156,23 @@ private struct CarPlayCompactLiveActivityView: View {
             let size = proxy.size
             let isWide = size.width >= 215
             let isTall = size.height >= 92
-            let horizontalPad: CGFloat = isWide ? 12 : 8
-            let verticalPad: CGFloat = 4
-            let headerHeight: CGFloat = 14
-            let sectionSpacing: CGFloat = 2
+            let horizontalPad: CGFloat = isWide ? 10 : 8
+            let verticalPad: CGFloat = 3
+            let headerFontSize: CGFloat = isWide ? 11 : 10.5
+            let headerHeight: CGFloat = (headerFontSize * 1.7).rounded(.up)
+            let sectionSpacing: CGFloat = 1
             let barWidth: CGFloat = isWide ? 4 : 3
             let barSpacing: CGFloat = isWide ? 8 : 6
             let textWidth = max(0, size.width - (horizontalPad * 2) - barWidth - barSpacing)
             let heroHeight = max(0, size.height - (verticalPad * 2) - headerHeight - sectionSpacing)
-            let preferredPrimarySize: CGFloat = isTall ? 18 : 17
-            // Two lines of NotoSansThai are ~1.511× the point size each; never choose a size taller than the card.
-            let heightLimitedSize = max(12, (heroHeight / 3.05).rounded(.down))
-            let primarySize = min(preferredPrimarySize, heightLimitedSize)
 
             VStack(alignment: .leading, spacing: sectionSpacing) {
-                compactHeader(accent: accent, showContextIcons: isWide)
-                    .frame(height: headerHeight)
+                compactHeader(
+                    accent: accent,
+                    fontSize: headerFontSize,
+                    showContextIcons: isWide
+                )
+                .frame(height: headerHeight)
 
                 if isStale {
                     KhuuStaleBannerContent(compact: true)
@@ -181,29 +183,8 @@ private struct CarPlayCompactLiveActivityView: View {
                             .fill(accent)
                             .frame(width: barWidth, height: heroHeight)
 
-                        ViewThatFits(in: .vertical) {
-                            compactHeroText(
-                                primarySize: primarySize,
-                                showPhonetic: true,
-                                showSecondary: true
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-
-                            compactHeroText(
-                                primarySize: primarySize,
-                                showPhonetic: true,
-                                showSecondary: false
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-
-                            compactHeroText(
-                                primarySize: primarySize,
-                                showPhonetic: false,
-                                showSecondary: false
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(width: textWidth, height: heroHeight, alignment: .topLeading)
+                        compactHero(isWide: isWide, isTall: isTall)
+                            .frame(width: textWidth, height: heroHeight, alignment: .topLeading)
                     }
                     .frame(width: size.width - (horizontalPad * 2), height: heroHeight, alignment: .topLeading)
                 }
@@ -214,17 +195,18 @@ private struct CarPlayCompactLiveActivityView: View {
         }
     }
 
-    private func compactHeader(accent: Color, showContextIcons: Bool) -> some View {
-        HStack(spacing: 4) {
+    private func compactHeader(accent: Color, fontSize: CGFloat, showContextIcons: Bool) -> some View {
+        let statusText = isStale ? "SESSION ENDED" : state.statusLabel.uppercased()
+        return HStack(spacing: 4) {
             Circle()
                 .fill(accent)
                 .frame(width: 7, height: 7)
 
-            Text(isStale ? "SESSION ENDED" : state.statusLabel.uppercased())
-                .font(.system(size: 10, weight: .heavy))
+            Text(statusText)
+                .font(KhuuWidgetType.font(for: statusText, size: fontSize, weight: .heavy))
                 .foregroundStyle(accent)
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
+                .minimumScaleFactor(0.85)
                 .layoutPriority(2)
 
             Spacer(minLength: 2)
@@ -233,25 +215,25 @@ private struct CarPlayCompactLiveActivityView: View {
                 if showContextIcons {
                     if state.isCarAudio {
                         Image(systemName: "car.fill")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: fontSize + 1, weight: .bold))
                             .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
                     } else if state.isGathering {
                         Image(systemName: "person.3.fill")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: fontSize + 1, weight: .bold))
                             .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.violetBright)
                     }
                 }
 
                 Image(systemName: state.toneSystemImage)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: fontSize + 1, weight: .bold))
                     .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.toneAccent(state.toneRaw))
             }
 
             Text(state.directionBadge)
-                .font(KhuuWidgetType.font(for: state.directionBadge, size: 10, weight: .bold))
-                .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.72 : 0.92))
+                .font(KhuuWidgetType.font(for: state.directionBadge, size: fontSize, weight: .bold))
+                .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.78 : 0.94))
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
+                .minimumScaleFactor(0.85)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1)
                 .background(Color.white.opacity(isLuminanceReduced ? 0.06 : 0.12), in: Capsule())
@@ -259,75 +241,73 @@ private struct CarPlayCompactLiveActivityView: View {
         }
     }
 
+    private func compactHero(isWide: Bool, isTall: Bool) -> some View {
+        let largeSize: CGFloat = isTall ? 28 : (isWide ? 25 : 23)
+        let mediumSize: CGFloat = isTall ? 24 : (isWide ? 21 : 19)
+        let smallSize: CGFloat = isTall ? 20 : (isWide ? 17 : 16.5)
+
+        // Keep every candidate as a direct ViewThatFits child (no conditionals at this level)
+        // so the widget can pick the largest readable typography that fits the card height.
+        return ViewThatFits(in: .vertical) {
+            compactHeroText(primarySize: largeSize, showPhonetic: true, showSecondary: true, fixedIdealHeight: true)
+            compactHeroText(primarySize: mediumSize, showPhonetic: true, showSecondary: true, fixedIdealHeight: true)
+            compactHeroText(primarySize: largeSize, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
+            compactHeroText(primarySize: mediumSize, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
+            compactHeroText(primarySize: largeSize, showPhonetic: true, showSecondary: false, fixedIdealHeight: true)
+            compactHeroText(primarySize: mediumSize, showPhonetic: true, showSecondary: false, fixedIdealHeight: true)
+            compactHeroText(primarySize: largeSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
+            compactHeroText(primarySize: mediumSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
+            compactHeroText(primarySize: smallSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: false)
+        }
+    }
+
     private func compactHeroText(
         primarySize: CGFloat,
         showPhonetic: Bool,
-        showSecondary: Bool
+        showSecondary: Bool,
+        fixedIdealHeight: Bool
     ) -> some View {
         let primaryColor: Color = (state.isMuted && !isLuminanceReduced)
             ? KhuuCarPalette.amberSoft
             : .white.opacity(isLuminanceReduced ? 0.85 : 1.0)
-        let supportingSize: CGFloat = primarySize >= 18 ? 11 : 10
-
-        return VStack(alignment: .leading, spacing: 1) {
+        let supportingSize = min(13, max(11, (primarySize * 0.48).rounded()))
+        let textStack = VStack(alignment: .leading, spacing: 1) {
             KhuuWidgetText(
                 state.primaryDisplayText,
                 size: primarySize,
                 weight: .bold,
                 color: primaryColor,
                 lineLimit: 2,
-                minimumScaleFactor: 0.6,
+                minimumScaleFactor: 0.72,
                 lineSpacing: 0
             )
+            .layoutPriority(2)
 
             if showPhonetic && !state.phoneticText.isEmpty {
-                KhuuCompactOptionalText(
-                    text: state.phoneticText,
-                    size: supportingSize,
-                    weight: .semibold,
-                    color: isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright
-                )
+                Text(state.phoneticText)
+                    .font(KhuuWidgetType.font(for: state.phoneticText, size: supportingSize, weight: .semibold))
+                    .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
 
             if showSecondary && !state.secondaryDisplayText.isEmpty {
-                KhuuCompactOptionalText(
-                    text: state.secondaryDisplayText,
-                    size: supportingSize,
-                    weight: .regular,
-                    color: KhuuCarPalette.mutedText
-                )
+                Text(state.secondaryDisplayText)
+                    .font(KhuuWidgetType.font(for: state.secondaryDisplayText, size: supportingSize, weight: .regular))
+                    .foregroundStyle(KhuuCarPalette.mutedText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
 
-/// Single-line supporting text that shrinks once and then hides rather than ending in an ellipsis.
-private struct KhuuCompactOptionalText: View {
-    let text: String
-    let size: CGFloat
-    let weight: Font.Weight
-    let color: Color
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            line(size: size)
-            line(size: size * 0.82)
-            EmptyView()
+        return Group {
+            if fixedIdealHeight {
+                textStack.fixedSize(horizontal: false, vertical: true)
+            } else {
+                textStack
+            }
         }
-    }
-
-    private func line(size: CGFloat) -> some View {
-        KhuuWidgetText(
-            text,
-            size: size,
-            weight: weight,
-            color: color,
-            lineLimit: 1,
-            minimumScaleFactor: 1.0,
-            lineSpacing: 0
-        )
-        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -442,11 +422,11 @@ private struct KhuuStaleBannerContent: View {
     let compact: Bool
 
     private var titleFont: Font {
-        compact ? Font.system(size: 12, weight: .semibold) : Font.subheadline.weight(.semibold)
+        compact ? Font.system(size: 13, weight: .semibold) : Font.subheadline.weight(.semibold)
     }
 
     private var subtitleFont: Font {
-        compact ? Font.system(size: 10) : Font.caption2
+        compact ? Font.system(size: 11) : Font.caption2
     }
 
     var body: some View {

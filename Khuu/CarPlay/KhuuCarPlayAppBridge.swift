@@ -31,7 +31,8 @@ final class KhuuCarPlayAppBridge {
     private var lastDeliveredState: KhuuCarPlayAppState = .idle
     private var lastDeliveredAtMs: Double = 0
     private var trailingTask: Task<Void, Never>?
-    private let minStreamingIntervalMs: Double = 500
+    /// Coalesce partial transcript bursts to ~6-7 Hz (near the phone screen's live cadence).
+    nonisolated static let minStreamingIntervalMs: Double = 150
 
     init() {}
 
@@ -66,14 +67,14 @@ final class KhuuCarPlayAppBridge {
         let isStreamingPartial = next.isSessionActive
             && next.snapshot?.isStreamingPartial == true
             && next.recentTurns == lastDeliveredState.recentTurns
-        if !isStreamingPartial || lastDeliveredAtMs == 0 || nowMs - lastDeliveredAtMs >= minStreamingIntervalMs {
+        if !isStreamingPartial || lastDeliveredAtMs == 0 || nowMs - lastDeliveredAtMs >= Self.minStreamingIntervalMs {
             trailingTask?.cancel()
             trailingTask = nil
             deliver(next, nowMs: nowMs)
             return
         }
         guard trailingTask == nil else { return }
-        let delayMs = max(40, minStreamingIntervalMs - (nowMs - lastDeliveredAtMs))
+        let delayMs = max(20, Self.minStreamingIntervalMs - (nowMs - lastDeliveredAtMs))
         trailingTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(delayMs)))
             guard !Task.isCancelled, let self else { return }

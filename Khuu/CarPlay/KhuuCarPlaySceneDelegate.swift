@@ -16,6 +16,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
     private var bridgeObserverId: UUID?
     private var lastAppliedLiveContent: KhuuCarPlayLiveContent?
     private var lastAppliedHistorySummaries: [KhuuCarPlayTurnSummary]?
+    private var lastAppliedRecentTurns: [ConversationTurn]?
 
     // MARK: - CPTemplateApplicationSceneDelegate
 
@@ -92,6 +93,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         self.historyTemplate = history
         lastAppliedLiveContent = initialLiveContent
         lastAppliedHistorySummaries = initialSummaries
+        lastAppliedRecentTurns = initial.recentTurns
 
         interfaceController.setRootTemplate(tabBar, animated: true, completion: nil)
 
@@ -111,6 +113,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         historyTemplate = nil
         lastAppliedLiveContent = nil
         lastAppliedHistorySummaries = nil
+        lastAppliedRecentTurns = nil
     }
 
     private func apply(_ state: KhuuCarPlayAppState) {
@@ -127,14 +130,20 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
             KhuuCarPlayTemplateBuilder.apply(content, to: liveTemplate)
         }
 
-        let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
-        if summaries != lastAppliedHistorySummaries {
-            lastAppliedHistorySummaries = summaries
-            historyTemplate.updateSections([
-                KhuuCarPlayTemplateBuilder.makeHistorySection(summaries: summaries) { [weak self] summary in
-                    self?.pushHistoryDetail(summary)
-                }
-            ])
+        // History only changes when a turn commits; avoid re-sanitizing the full recent
+        // list on every streaming partial update while keeping the live card fast.
+        let recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
+        if recentTurnsChanged {
+            lastAppliedRecentTurns = state.recentTurns
+            let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
+            if summaries != lastAppliedHistorySummaries {
+                lastAppliedHistorySummaries = summaries
+                historyTemplate.updateSections([
+                    KhuuCarPlayTemplateBuilder.makeHistorySection(summaries: summaries) { [weak self] summary in
+                        self?.pushHistoryDetail(summary)
+                    }
+                ])
+            }
         }
     }
 

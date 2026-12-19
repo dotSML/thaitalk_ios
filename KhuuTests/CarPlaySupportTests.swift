@@ -299,6 +299,12 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(gate.evaluate(state: laterPartial, immediate: false, nowMs: 1_700), .sendNow)
     }
 
+    func testLiveActivityGateAndCarPlayBridgeDefaultCadenceStayResponsive() {
+        let gate = LiveActivityUpdateGate()
+        XCTAssertLessThanOrEqual(gate.minPartialIntervalMs, 200)
+        XCTAssertLessThanOrEqual(KhuuCarPlayAppBridge.minStreamingIntervalMs, 200)
+    }
+
     func testNowPlayingCardRendererProducesCrispDefaultAndCustomScaledImages() {
         var settings = UserSettings()
         settings.showPhonetics = true

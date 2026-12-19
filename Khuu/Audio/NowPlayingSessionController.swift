@@ -56,8 +56,8 @@ public final class NowPlayingSessionController {
     private var cachedArtwork: MPMediaItemArtwork?
     private var lastArtworkRenderStartedAtMs: Double = 0
     internal private(set) var artworkRenderLaunchCount: Int = 0
-    private let minPartialArtworkIntervalMs: Double = 400
-    private let minPartialMetadataIntervalMs: Double = 250
+    private let minPartialArtworkIntervalMs: Double = 300
+    private let minPartialMetadataIntervalMs: Double = 180
     private var lastNowPlayingInfoWriteAtMs: Double = 0
     private var artworkRenderGeneration: UInt64 = 0
     private var artworkRenderTask: Task<Void, Never>?
@@ -109,7 +109,7 @@ public final class NowPlayingSessionController {
         }
 
         // Publish metadata immediately (reusing cached MPMediaItemArtwork while a fresh card renders off-MainActor),
-        // but throttle non-stop partial streaming writes to the assistant bus (~4 Hz max).
+        // but throttle non-stop partial streaming writes to the assistant bus (~6 Hz max).
         let shouldPublishMetadata: Bool
         if !snapshot.isStreamingPartial {
             shouldPublishMetadata = true
@@ -180,7 +180,7 @@ public final class NowPlayingSessionController {
         artworkRenderGeneration &+= 1
         let expectedGen = artworkRenderGeneration
         // Stamp launch time immediately so rapid 20-40 ms token streams render at a
-        // smooth 2.5 Hz cadence without spawning parallel 600x600 CoreGraphics bitmap storms.
+        // smooth ~3 Hz cadence without spawning parallel 600x600 CoreGraphics bitmap storms.
         lastArtworkRenderStartedAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
         artworkRenderTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }

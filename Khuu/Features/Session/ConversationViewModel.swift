@@ -94,6 +94,8 @@ public final class ConversationViewModel {
     private var playbackProgressTask: Task<Void, Never>?
     private var carPlaySyncTask: Task<Void, Never>?
     private var lastCarPlaySurfaceSyncMs: Double = 0
+    /// Keep CarPlay/Live Activity mirroring within the phone screen's ~150 ms live-text cadence.
+    private static let carPlaySurfaceSyncMinIntervalMs: Double = 120
     internal static let streamStallThresholdMs: Double = 6_000
     private var streamWatchdog = LiveStreamWatchdog()
     private var turnSignatures = TurnSignatureRegistry()
@@ -2782,11 +2784,12 @@ public final class ConversationViewModel {
     private func syncCarPlaySurfaces(immediate: Bool) {
         guard isAutoLiveActive else { return }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000
-        if !immediate && nowMs - lastCarPlaySurfaceSyncMs < 250 {
+        if !immediate && nowMs - lastCarPlaySurfaceSyncMs < Self.carPlaySurfaceSyncMinIntervalMs {
             // Coalesce rapid streaming partial transcript updates so CarPlay/NowPlaying/
-            // LiveActivity snapshot construction cannot backlog the MainActor in long sessions.
+            // LiveActivity snapshot construction cannot backlog the MainActor in long sessions,
+            // while still tracking the phone screen text closely during a live turn.
             if carPlaySyncTask == nil {
-                let delayMs = max(20, Int(250 - (nowMs - lastCarPlaySurfaceSyncMs)))
+                let delayMs = max(20, Int(Self.carPlaySurfaceSyncMinIntervalMs - (nowMs - lastCarPlaySurfaceSyncMs)))
                 carPlaySyncTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard !Task.isCancelled, let self, self.isAutoLiveActive else { return }

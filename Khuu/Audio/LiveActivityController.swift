@@ -14,7 +14,7 @@ public struct LiveActivityUpdateGate: Sendable {
         case deferTrailing(delayMs: Double)
     }
 
-    public init(minPartialIntervalMs: Double = 450) {
+    public init(minPartialIntervalMs: Double = 180) {
         self.minPartialIntervalMs = max(100, minPartialIntervalMs)
     }
 
@@ -57,9 +57,11 @@ public final class LiveActivityController {
     private var lastSubmittedState: KhuuLiveActivityAttributes.ContentState?
     private var lastSubmittedAtMs: Double = 0
     private let minPlayingAudioToggleIntervalMs: Double = 180
-    private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 450)
+    private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 180)
     private var pendingTrailingState: KhuuLiveActivityAttributes.ContentState?
     private var trailingTask: Task<Void, Never>?
+    private var pendingUpdate: (activityId: String, state: KhuuLiveActivityAttributes.ContentState, staleDate: Date)?
+    private var isUpdatePumpScheduled: Bool = false
     private var heartbeatTask: Task<Void, Never>?
     private var stateObserverTask: Task<Void, Never>?
     private var commandQueueTask: Task<Void, Never>?
@@ -153,9 +155,31 @@ public final class LiveActivityController {
         lastSubmittedState = state
         lastSubmittedAtMs = nowMs
         let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
-        enqueueActivityCommand {
-            await Self.updateActivityById(activityId, state: state, staleDate: staleDate)
+        pendingUpdate = (activityId: activityId, state: state, staleDate: staleDate)
+        guard !isUpdatePumpScheduled else { return }
+        isUpdatePumpScheduled = true
+        enqueueActivityCommand { [weak self] in
+            guard let self else { return }
+            await self.runStateUpdatePump()
         }
+    }
+
+    /// Drains only the newest pending state on the serialized ActivityKit command chain.
+    /// If ActivityKit delivers updates more slowly than the phone updates text, intermediate
+    /// transcript snapshots are dropped instead of queuing stale frames behind a slow update.
+    private func runStateUpdatePump() async {
+        while let next = takePendingUpdate() {
+            await Self.updateActivityById(next.activityId, state: next.state, staleDate: next.staleDate)
+        }
+    }
+
+    private func takePendingUpdate() -> (activityId: String, state: KhuuLiveActivityAttributes.ContentState, staleDate: Date)? {
+        if let pending = pendingUpdate {
+            pendingUpdate = nil
+            return pending
+        }
+        isUpdatePumpScheduled = false
+        return nil
     }
 
     private func scheduleTrailingStateFlush(
@@ -222,12 +246,14 @@ public final class LiveActivityController {
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil
+        pendingUpdate = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         stateObserverTask?.cancel()
         stateObserverTask = nil
         commandQueueTask?.cancel()
         commandQueueTask = nil
+        isUpdatePumpScheduled = false
         updateGate.reset()
         activeActivityId = nil
         Task {
@@ -250,6 +276,7 @@ public final class LiveActivityController {
         trailingTask = nil
         pendingTrailingState = nil
         pendingStartSnapshot = nil
+        pendingUpdate = nil
         updateGate.reset()
 
         let initialState = Self.makeContentState(from: snapshot)
@@ -259,10 +286,7 @@ public final class LiveActivityController {
         lastSubmittedAtMs = nowMs
 
         if let existingId = activeActivityId {
-            let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
-            enqueueActivityCommand {
-                await Self.updateActivityById(existingId, state: initialState, staleDate: staleDate)
-            }
+            sendStateNow(initialState, activityId: existingId, nowMs: nowMs)
             startStaleHeartbeat(activityId: existingId)
             return
         }
@@ -381,6 +405,7 @@ public final class LiveActivityController {
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil
+        pendingUpdate = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         stateObserverTask?.cancel()
