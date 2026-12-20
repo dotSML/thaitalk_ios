@@ -147,6 +147,19 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
   const activeScenePreset = parseScenePreset(settings.scenePreset);
   const activePausePacing = parsePausePacing(settings.pausePacing);
   const glossaryTermsCount = parseGlossaryTerms(settings.sessionGlossary).length;
+  const isSimultaneousSpeechDisabled =
+    effectiveModelSpec.provider !== 'soniox' || !settings.autoPlayAudio;
+  const simultaneousSpeechDisabledNotice =
+    effectiveModelSpec.provider !== 'soniox'
+      ? ls.simultaneousSonioxOnlyNotice
+      : !settings.autoPlayAudio
+      ? ls.voiceMutedNotice
+      : null;
+  const showSimultaneousDirectStreamNote =
+    !isSimultaneousSpeechDisabled &&
+    Boolean(settings.simultaneousSpeech) &&
+    (effectiveModelSpec.id === 'soniox_gemini_polish' ||
+      effectiveLiveTts === 'gemini-3.8-tts');
 
   const presetOptions = LIVE_PRESETS.map((preset) => {
     const presetModelSpec = getLiveModelSpec(preset.liveModel);
@@ -820,6 +833,79 @@ export const LiveSettingsPanel: React.FC<LiveSettingsPanelProps> = ({
               },
             ]}
           />
+        </div>
+
+        {/* Simultaneous Speech toggle (hot-updates mid-session) */}
+        <div className="space-y-1.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <span
+                className={`block text-[11px] font-medium text-slate-600 dark:text-slate-400 ${
+                  isThai ? 'thai-text' : ''
+                }`}
+              >
+                {ls.simultaneousSpeechLabel}
+              </span>
+              <p
+                className={`mt-0.5 text-[11px] leading-snug text-slate-500 dark:text-slate-400 ${
+                  isThai ? 'thai-text' : ''
+                }`}
+              >
+                {ls.simultaneousSpeechHint}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(settings.simultaneousSpeech)}
+              aria-label={ls.simultaneousSpeechLabel}
+              title={
+                simultaneousSpeechDisabledNotice ?? ls.simultaneousSpeechLabel
+              }
+              disabled={isSimultaneousSpeechDisabled}
+              onClick={() =>
+                onUpdateSettings({
+                  simultaneousSpeech: !settings.simultaneousSpeech,
+                })
+              }
+              data-testid="live-simultaneous-speech-toggle"
+              className={`min-h-[38px] px-3 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap shrink-0 ${
+                isSimultaneousSpeechDisabled
+                  ? 'opacity-50 cursor-not-allowed bg-slate-100 dark:bg-slate-900/60 text-slate-500 dark:text-slate-500 border-slate-200 dark:border-slate-800'
+                  : settings.simultaneousSpeech
+                  ? 'bg-emerald-600 text-white border-emerald-600 dark:bg-emerald-500 dark:border-emerald-500 shadow-xs cursor-pointer'
+                  : 'bg-white/90 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 border-slate-200/80 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer'
+              }`}
+            >
+              <span className={isThai ? 'thai-text' : ''}>
+                {settings.simultaneousSpeech
+                  ? copy.gathering.onLabel
+                  : copy.gathering.offLabel}
+              </span>
+            </button>
+          </div>
+          {simultaneousSpeechDisabledNotice && (
+            <p
+              role="status"
+              data-testid="live-simultaneous-speech-disabled-notice"
+              className={`text-[11px] leading-snug text-amber-800 dark:text-amber-300 ${
+                isThai ? 'thai-text' : ''
+              }`}
+            >
+              {simultaneousSpeechDisabledNotice}
+            </p>
+          )}
+          {showSimultaneousDirectStreamNote && (
+            <p
+              role="status"
+              data-testid="live-simultaneous-speech-direct-note"
+              className={`text-[11px] leading-snug text-emerald-800 dark:text-emerald-300 ${
+                isThai ? 'thai-text' : ''
+              }`}
+            >
+              {ls.simultaneousDirectStreamNotice}
+            </p>
+          )}
         </div>
       </section>
 

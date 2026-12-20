@@ -27,6 +27,10 @@ public struct PaneCopy: Sendable {
         public let voiceBuiltInHint: String
         public let voiceMutedNotice: String
         public let midSessionLockNotice: String
+        public let simultaneousSpeechLabel: String
+        public let simultaneousSpeechHint: String
+        public let simultaneousSonioxOnlyNotice: String
+        public let simultaneousPolishNotice: String
         public let gatheringTranslatorBadge: String
         public let gatheringTranslatorNotice: @Sendable (String) -> String
         public let sonioxMissingBanner: String
@@ -330,6 +334,10 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInHint: "ใช้เสียงในตัวของโมเดลเสียง Gemini โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น",
                 voiceMutedNotice: "เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว",
                 midSessionLockNotice: "หยุดแปลสดก่อนเพื่อเปลี่ยนระบบแปลหรือเสียงพูด — บริบท คำศัพท์ และจังหวะปรับได้ทันที",
+                simultaneousSpeechLabel: "พูดแปลพร้อมผู้พูด",
+                simultaneousSpeechHint: "เริ่มพูดคำแปลทีละช่วงด้วยเสียงสตรีม Soniox ทันทีขณะที่ผู้พูดยังพูดไม่จบประโยค",
+                simultaneousSonioxOnlyNotice: "โหมดพูดแปลพร้อมผู้พูดใช้ได้เฉพาะระบบแปล Soniox (ไว หรือ โปร)",
+                simultaneousPolishNotice: "โหมดพูดแปลพร้อมผู้พูดจะสตรีมเสียงตรงผ่าน Soniox แบบเรียลไทม์โดยไม่ต้องรอการขัดเกลาประโยคหลังจบเทิร์น",
                 gatheringTranslatorBadge: "เฉพาะ 2 คน",
                 gatheringTranslatorNotice: { effective in "โหมดวงสนทนาใช้โมเดล LLM — กำลังใช้ \(effective) โดยไม่เปลี่ยนการตั้งค่าโหมด 2 คนของคุณ" },
                 sonioxMissingBanner: "เซิร์ฟเวอร์นี้ยังไม่ได้ตั้งค่า Soniox สำหรับรับเสียงแปลสด — ต้องตั้งค่า SONIOX_API_KEY ก่อนเริ่มใช้งาน",
@@ -562,6 +570,10 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInHint: "Hääl on Gemini häälemudelisse sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles.",
                 voiceMutedNotice: "Ainult tekst on sees — hääleväljund on hetkel vaigistatud",
                 midSessionLockNotice: "Peata otsetõlge mudeli või hääle vahetamiseks. Olukord, terminid ja tempo uuenevad kohe.",
+                simultaneousSpeechLabel: "Sünkroonkõne",
+                simultaneousSpeechHint: "Alustab tõlke rääkimist Sonioxi voogedastushäälega juba ajal, mil kõneleja veel räägib.",
+                simultaneousSonioxOnlyNotice: "Sünkroonkõne vajab Sonioxi tõlkijat (Kiire või Pro).",
+                simultaneousPolishNotice: "Sünkroonkõne voogedastab otse Sonioxi reaalaja häälega, ootamata lause lõpu järel järeltöötlust.",
                 gatheringTranslatorBadge: "Ainult 2 inimest",
                 gatheringTranslatorNotice: { effective in "Seltskonnarežiim kasutab LLM-tõlkemudelit — kasutan \(effective) ja hoian sinu 2 inimese seade alles." },
                 sonioxMissingBanner: "Reaalajas kõnetuvastus (Soniox) pole selles serveris seadistatud. Otsetõlke alustamiseks on vaja SONIOX_API_KEY võtit.",
@@ -792,6 +804,10 @@ public struct PaneCopy: Sendable {
                 voiceBuiltInHint: "Voice is built into the Gemini voice model; your chosen voice stays saved for other translators.",
                 voiceMutedNotice: "Text Only is on — voice output is currently muted",
                 midSessionLockNotice: "Stop Live to switch translator or voice. Scene, terms & pacing update live.",
+                simultaneousSpeechLabel: "Simultaneous Speech",
+                simultaneousSpeechHint: "Starts speaking translated clauses with Soniox streaming voice while the speaker is still talking.",
+                simultaneousSonioxOnlyNotice: "Simultaneous Speech requires a Soniox translator (Fast or Pro).",
+                simultaneousPolishNotice: "Simultaneous Speech streams directly via Soniox real-time voice without waiting for post-turn sentence polish.",
                 gatheringTranslatorBadge: "2-person only",
                 gatheringTranslatorNotice: { effective in "Gathering uses an LLM translator — using \(effective) while preserving your 2-person setting." },
                 sonioxMissingBanner: "Live speech recognition (Soniox) is not configured on this server. Live sessions cannot start until SONIOX_API_KEY is set.",

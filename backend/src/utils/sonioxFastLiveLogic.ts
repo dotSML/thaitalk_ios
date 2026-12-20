@@ -5,6 +5,7 @@ import type {
 } from '../types/translator.ts';
 import {
   buildSonioxLiveStartConfig,
+  extractStreamingTtsChunk,
   isInvalidLiveTranslationOutput,
   type SonioxLiveConfigParams,
   type SonioxLiveStartPayload,
@@ -35,6 +36,13 @@ export const FAST_MANUAL_FINALIZE_MAX_SETTLE_MS = 600;
 export const FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS = 900;
 export const FAST_ECHO_SUPPRESS_WINDOW_MS = 450;
 export const FAST_IDLE_PENDING_STALE_MS = 2000;
+
+export const DEFAULT_SIMULTANEOUS_MIN_START_CHARS = 22;
+export const SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS = 8;
+const SIMULTANEOUS_CLAUSE_PUNCT_RE = /[.!?…,;:—–\n]/;
+const SIMULTANEOUS_THAI_COMBINING_MARK_RE =
+  /(?:\u0E33|[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/;
+const SIMULTANEOUS_COMPACT_CHAR_RE = /[\p{L}\p{M}\p{N}]/gu;
 
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 const THAI_SCRIPT_GLOBAL_RE = /[\u0E00-\u0E7F]/g;
@@ -468,6 +476,72 @@ export function hasTargetScriptForFastRelease(
 }
 
 /**
+ * Extracts the first clause/phrase of a finalized mid-utterance translation for
+ * Simultaneous Speech streaming TTS:
+ * - Releases early on a clause punctuation boundary (`,.!?…,;:—–\n`) once the
+ *   prefix has at least `SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS` letters/digits,
+ *   or on a complete short sentence ending in `.!?…`.
+ * - Otherwise delegates to `extractStreamingTtsChunk` with `minBreakChars`
+ *   (`simultaneousMinStartChars`) and a Thai-safe max of
+ *   `max(minStartChars + 12, 36)` so unspaced Thai never splits before combining
+ *   vowels/tone marks or leaves trailing leading vowels (`เ แ โ ใ ไ`).
+ */
+export function extractSimultaneousStartChunk(
+  pending: string,
+  targetLang: LanguageCode,
+  minStartChars = DEFAULT_SIMULTANEOUS_MIN_START_CHARS
+): { emit: string; remainder: string } {
+  if (!pending || !pending.trim()) {
+    return { emit: '', remainder: pending };
+  }
+  const safeMinStartChars = Math.max(
+    1,
+    Math.floor(
+      Number.isFinite(minStartChars) && minStartChars > 0
+        ? minStartChars
+        : DEFAULT_SIMULTANEOUS_MIN_START_CHARS
+    )
+  );
+
+  for (let i = 0; i < pending.length; i++) {
+    const ch = pending[i]!;
+    if (!SIMULTANEOUS_CLAUSE_PUNCT_RE.test(ch)) continue;
+    const isSentenceEnd =
+      ch === '.' || ch === '!' || ch === '?' || ch === '…';
+    // Never release on a decimal separator ("3.14") mid-number.
+    if (ch === '.' && /\d/.test(pending[i + 1] ?? '')) continue;
+
+    let cut = i + 1;
+    while (
+      cut < pending.length &&
+      SIMULTANEOUS_THAI_COMBINING_MARK_RE.test(pending[cut]!)
+    ) {
+      cut += 1;
+    }
+    while (cut < pending.length && pending[cut] === ' ') {
+      cut += 1;
+    }
+
+    const compactCount =
+      pending.slice(0, i).match(SIMULTANEOUS_COMPACT_CHAR_RE)?.length ?? 0;
+    if (
+      compactCount >= SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS ||
+      (isSentenceEnd && compactCount > 0)
+    ) {
+      return {
+        emit: pending.slice(0, cut),
+        remainder: pending.slice(cut),
+      };
+    }
+  }
+
+  return extractStreamingTtsChunk(pending, targetLang, {
+    minBreakChars: safeMinStartChars,
+    thaiMaxChars: Math.max(safeMinStartChars + 12, 36),
+  });
+}
+
+/**
  * Lightweight mid-stream validation for Fast Live: blocks leaked directives,
  * meta-commentary, third-language script hallucinations, and obvious wrong-language
  * drift without falsely rejecting leading loanwords or incomplete phrases.
@@ -577,6 +651,8 @@ export interface FastTranslationCoordinatorCallbacks {
     turnId: number,
     langs: { sourceLang: LanguageCode; targetLang: LanguageCode }
   ) => void;
+  /** Optional hook to abort an already-opened mid-utterance TTS stream when its turn is dropped as echo/hygiene. */
+  onCancelTurnTts?: (turnId: number) => void;
 }
 
 interface DispatchedFastTurnState {
@@ -600,6 +676,8 @@ interface FastLaneTranslationState {
   pendingTranslationUpdatedAt: number;
   hasActiveSpeech: boolean;
   activeUnheldTurnId: number | null;
+  activeTtsOpenedTurnId: number | null;
+  emittedTtsPrefixLen: number;
   emittedPreviewForPending: string;
   dispatched: DispatchedFastTurnState | null;
   suppressEchoUntilMs: number;
@@ -616,6 +694,8 @@ export interface FastTranslationCoordinatorOptions {
   manualFinalizeSettleMs?: number;
   manualFinalizeMaxSettleMs?: number;
   manualFinalizeWaitEmptyMs?: number;
+  simultaneousEnabled?: boolean;
+  simultaneousMinStartChars?: number;
 }
 
 /**
@@ -641,6 +721,8 @@ export class FastLiveTranslationCoordinator {
   private readonly manualFinalizeSettleMs: number;
   private readonly manualFinalizeMaxSettleMs: number;
   private readonly manualFinalizeWaitEmptyMs: number;
+  private simultaneousEnabled: boolean;
+  private simultaneousMinStartChars: number;
   private readonly lanes = new Map<SonioxLaneId, FastLaneTranslationState>();
 
   constructor(options: FastTranslationCoordinatorOptions) {
@@ -661,11 +743,20 @@ export class FastLiveTranslationCoordinator {
       options.manualFinalizeMaxSettleMs ?? FAST_MANUAL_FINALIZE_MAX_SETTLE_MS;
     this.manualFinalizeWaitEmptyMs =
       options.manualFinalizeWaitEmptyMs ?? FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS;
+    this.simultaneousEnabled = options.simultaneousEnabled === true;
+    this.simultaneousMinStartChars =
+      typeof options.simultaneousMinStartChars === 'number' &&
+      Number.isFinite(options.simultaneousMinStartChars) &&
+      options.simultaneousMinStartChars > 0
+        ? Math.max(1, Math.round(options.simultaneousMinStartChars))
+        : DEFAULT_SIMULTANEOUS_MIN_START_CHARS;
   }
 
   updateTuning(tuning: {
     trailingSettleMs?: number;
     maxSettleMs?: number;
+    simultaneousEnabled?: boolean;
+    simultaneousMinStartChars?: number;
   }): void {
     const hasTrailing =
       typeof tuning.trailingSettleMs === 'number' &&
@@ -686,6 +777,23 @@ export class FastLiveTranslationCoordinator {
         this.maxSettleMs = this.trailingSettleMs;
       }
     }
+    if (typeof tuning.simultaneousEnabled === 'boolean') {
+      this.simultaneousEnabled = tuning.simultaneousEnabled;
+    }
+    if (
+      typeof tuning.simultaneousMinStartChars === 'number' &&
+      Number.isFinite(tuning.simultaneousMinStartChars) &&
+      tuning.simultaneousMinStartChars > 0
+    ) {
+      this.simultaneousMinStartChars = Math.max(
+        1,
+        Math.round(tuning.simultaneousMinStartChars)
+      );
+    }
+  }
+
+  setSimultaneousEnabled(enabled: boolean): void {
+    this.simultaneousEnabled = enabled === true;
   }
 
   private getLane(laneId: SonioxLaneId): FastLaneTranslationState {
@@ -696,6 +804,8 @@ export class FastLiveTranslationCoordinator {
         pendingTranslationUpdatedAt: 0,
         hasActiveSpeech: false,
         activeUnheldTurnId: null,
+        activeTtsOpenedTurnId: null,
+        emittedTtsPrefixLen: 0,
         emittedPreviewForPending: '',
         dispatched: null,
         suppressEchoUntilMs: 0,
@@ -703,6 +813,45 @@ export class FastLiveTranslationCoordinator {
       this.lanes.set(laneId, state);
     }
     return state;
+  }
+
+  /**
+   * Streams mid-utterance translation clauses into `onStartTts` / `onAppendTts`
+   * while an unheld active turn is still open (never for echo-held turns where
+   * `activeUnheldTurnId === null`).
+   */
+  private maybeStreamSimultaneousForActiveLane(
+    lane: FastLaneTranslationState,
+    langs?: { sourceLang: LanguageCode; targetLang: LanguageCode }
+  ): void {
+    if (!this.simultaneousEnabled || lane.activeUnheldTurnId === null) return;
+    if (!langs) return;
+    const turnId = lane.activeUnheldTurnId;
+    if (lane.activeTtsOpenedTurnId !== turnId) {
+      const { emit, remainder } = extractSimultaneousStartChunk(
+        lane.pendingTranslation,
+        langs.targetLang,
+        this.simultaneousMinStartChars
+      );
+      if (!emit.trim()) return;
+      lane.activeTtsOpenedTurnId = turnId;
+      lane.emittedTtsPrefixLen = lane.pendingTranslation.length - remainder.length;
+      this.callbacks.onStartTts({
+        turnId,
+        sourceLang: langs.sourceLang,
+        targetLang: langs.targetLang,
+        initialText: emit,
+      });
+      if (remainder.length > 0) {
+        this.callbacks.onAppendTts(turnId, remainder);
+        lane.emittedTtsPrefixLen = lane.pendingTranslation.length;
+      }
+      return;
+    }
+    const newTail = lane.pendingTranslation.slice(lane.emittedTtsPrefixLen);
+    if (!newTail) return;
+    lane.emittedTtsPrefixLen = lane.pendingTranslation.length;
+    this.callbacks.onAppendTts(turnId, newTail);
   }
 
   private clearDispatchedTimers(d: DispatchedFastTurnState): void {
@@ -802,6 +951,8 @@ export class FastLiveTranslationCoordinator {
 
     if (lane.activeUnheldTurnId !== turnId) {
       lane.activeUnheldTurnId = turnId;
+      lane.activeTtsOpenedTurnId = null;
+      lane.emittedTtsPrefixLen = 0;
       lane.emittedPreviewForPending = '';
       if (
         lane.pendingTranslation.trim() &&
@@ -816,6 +967,7 @@ export class FastLiveTranslationCoordinator {
         lane.emittedPreviewForPending = flush;
         this.callbacks.onOutputTranscript(flush, turnId, langs);
       }
+      this.maybeStreamSimultaneousForActiveLane(lane, langs);
     }
   }
 
@@ -829,10 +981,16 @@ export class FastLiveTranslationCoordinator {
     if (lane.dispatched) {
       this.finalizeDispatchedTurn(laneId);
     }
+    if (lane.activeTtsOpenedTurnId !== null) {
+      const cancelledTurnId = lane.activeTtsOpenedTurnId;
+      this.callbacks.onCancelTurnTts?.(cancelledTurnId);
+    }
     lane.pendingTranslation = '';
     lane.pendingTranslationUpdatedAt = 0;
     lane.emittedPreviewForPending = '';
     lane.activeUnheldTurnId = null;
+    lane.activeTtsOpenedTurnId = null;
+    lane.emittedTtsPrefixLen = 0;
     lane.hasActiveSpeech = false;
     lane.suppressEchoUntilMs = this.now() + FAST_ECHO_SUPPRESS_WINDOW_MS;
   }
@@ -905,6 +1063,7 @@ export class FastLiveTranslationCoordinator {
     if (lane.activeUnheldTurnId !== null) {
       lane.emittedPreviewForPending += delta;
       this.callbacks.onOutputTranscript(delta, lane.activeUnheldTurnId, langs);
+      this.maybeStreamSimultaneousForActiveLane(lane, langs);
     }
   }
 
@@ -929,11 +1088,19 @@ export class FastLiveTranslationCoordinator {
     const accumulated = lane.pendingTranslation;
     const alreadyEmitted =
       lane.activeUnheldTurnId === turnId ? lane.emittedPreviewForPending : '';
+    const alreadyOpenedMidTurn =
+      lane.activeUnheldTurnId === turnId &&
+      lane.activeTtsOpenedTurnId === turnId;
+    const unemittedTtsDelta = alreadyOpenedMidTurn
+      ? accumulated.slice(lane.emittedTtsPrefixLen)
+      : '';
 
     lane.pendingTranslation = '';
     lane.pendingTranslationUpdatedAt = 0;
     lane.emittedPreviewForPending = '';
     lane.activeUnheldTurnId = null;
+    lane.activeTtsOpenedTurnId = null;
+    lane.emittedTtsPrefixLen = 0;
     lane.hasActiveSpeech = false;
     lane.suppressEchoUntilMs = 0;
 
@@ -949,7 +1116,7 @@ export class FastLiveTranslationCoordinator {
       targetLang,
       totalText: accumulated,
       emittedPreviewText: alreadyEmitted,
-      ttsOpened: false,
+      ttsOpened: alreadyOpenedMidTurn,
       ttsFinished: false,
       dispatchedAt: nowMs,
       firstTextAt: cleanAccumulated ? nowMs : 0,
@@ -971,6 +1138,13 @@ export class FastLiveTranslationCoordinator {
           targetLang,
         });
       }
+      if (alreadyOpenedMidTurn) {
+        if (unemittedTtsDelta) {
+          this.callbacks.onAppendTts(turnId, unemittedTtsDelta);
+        }
+        this.armTrailingSettle(laneId, dispatched);
+        return;
+      }
       dispatched.ttsOpened = true;
       this.callbacks.onStartTts({
         turnId,
@@ -978,6 +1152,14 @@ export class FastLiveTranslationCoordinator {
         targetLang,
         initialText: cleanAccumulated,
       });
+      this.armTrailingSettle(laneId, dispatched);
+      return;
+    }
+
+    if (alreadyOpenedMidTurn) {
+      if (unemittedTtsDelta) {
+        this.callbacks.onAppendTts(turnId, unemittedTtsDelta);
+      }
       this.armTrailingSettle(laneId, dispatched);
       return;
     }

@@ -122,6 +122,7 @@ export {
 const PROVISIONAL_EMIT_THROTTLE_MS = 100;
 const ECHO_OSCILLATION_RETENTION_MS = 10_000;
 const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
+const SIMULTANEOUS_ECHO_COOLDOWN_MS = 45_000;
 
 export function alignUncertainSpans(
   text: string,
@@ -353,10 +354,27 @@ export async function connectUnifiedLiveBridge(
   let currentPausePacing: LivePausePacing = params.pausePacing ?? 'normal';
   let currentAmbientNoisy = Boolean(params.ambientNoisy);
   let currentAecActive = true;
+  let currentSimultaneousSpeech = Boolean(params.simultaneousSpeech);
+  let currentOutputIsolated = Boolean(params.outputIsolated);
+  let simultaneousEchoHoldUntilAt = 0;
+  let simultaneousEchoResumeTimer: ReturnType<typeof setTimeout> | null = null;
   let currentPartnerProfile: PartnerProfile | undefined = params.partnerProfile;
   let guardrailRejectCount = 0;
+  const isSonioxDirectOrPolish =
+    modelSpec.pipeline === 'soniox-direct' ||
+    modelSpec.pipeline === 'soniox-gemini-polish';
+  const isSimultaneousSpeechActive = (now = Date.now()): boolean =>
+    currentSimultaneousSpeech &&
+    params.turnMode === 'auto' &&
+    !isTextOnly &&
+    isSonioxDirectOrPolish &&
+    (currentAecActive || currentOutputIsolated) &&
+    now >= simultaneousEchoHoldUntilAt;
   const agentTextSentCharsByTurn = new Map<number, number>();
   const agentTextEndedTurns = new Set<number>();
+  const clientProgressSeenTurns = new Set<number>();
+  const emittedAudioMsByTurn = new Map<number, number>();
+  const serverCompletedTurnIds = new Set<number>();
   const agentTextCleanupTimers = new Map<
     number,
     ReturnType<typeof setTimeout>
@@ -550,6 +568,9 @@ export async function connectUnifiedLiveBridge(
       markAgentTextEnded(turnId);
     }
     agentTextSentCharsByTurn.delete(turnId);
+    clientProgressSeenTurns.delete(turnId);
+    emittedAudioMsByTurn.delete(turnId);
+    serverCompletedTurnIds.delete(turnId);
     turnOutputTextById.delete(turnId);
   };
 
@@ -578,6 +599,9 @@ export async function connectUnifiedLiveBridge(
       return;
     }
     if (agentTextEndedTurns.has(turnId)) return;
+    if (!event.audioEnded) {
+      clientProgressSeenTurns.add(turnId);
+    }
     const authoritativeServerText = turnOutputTextById.get(turnId);
     const text =
       (typeof authoritativeServerText === 'string' && authoritativeServerText) ||
@@ -618,9 +642,18 @@ export async function connectUnifiedLiveBridge(
       }
     }
     if (event.audioEnded) {
+      if (!serverCompletedTurnIds.has(turnId) && isSimultaneousSpeechActive()) {
+        // Simultaneous Speech: the client may drain a clause's TTS buffer before the
+        // speaker has finished and the turn has completed. Keep the agent_text segment
+        // open so subsequent clauses in the same ongoing turn keep streaming deltas.
+        return;
+      }
       sendAgentText('', true);
       markAgentTextEnded(turnId);
       agentTextSentCharsByTurn.delete(turnId);
+      clientProgressSeenTurns.delete(turnId);
+      emittedAudioMsByTurn.delete(turnId);
+      serverCompletedTurnIds.delete(turnId);
       turnOutputTextById.delete(turnId);
       clearAgentTextTimer(turnId);
     }
@@ -923,6 +956,37 @@ export async function connectUnifiedLiveBridge(
       if (spokenText) {
         recordSpokenOutputForOscillation(turnId, spokenText, now);
       }
+      // Pre-seed agent_text ahead of the speaker on the very first emitted audio chunk
+      // (and on every chunk for Web clients that never send playback_progress ticks)
+      // so Soniox stt-rt-v6 echo suppression has the expected text before sound hits the mic.
+      if (!agentTextEndedTurns.has(turnId)) {
+        const emittedMs =
+          (emittedAudioMsByTurn.get(turnId) ?? 0) + chunkDurationMs;
+        emittedAudioMsByTurn.set(turnId, emittedMs);
+        const text = turnOutputTextById.get(turnId);
+        if (text) {
+          const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
+          if (sentChars === 0 || !clientProgressSeenTurns.has(turnId)) {
+            const estimatedDurationMs = Math.max(250, text.length * 55);
+            const targetChars = Math.min(
+              text.length,
+              Math.max(
+                sentChars,
+                Math.ceil(
+                  ((emittedMs + 500) / estimatedDurationMs) * text.length
+                )
+              )
+            );
+            if (targetChars > sentChars) {
+              const deltaSlice = text.slice(sentChars, targetChars);
+              if (deltaSlice) {
+                sendAgentText(deltaSlice, false);
+                agentTextSentCharsByTurn.set(turnId, targetChars);
+              }
+            }
+          }
+        }
+      }
     },
     emitComplete: (turnId, empty) => {
       const sourceLang = turnSourceLangById.get(turnId);
@@ -938,6 +1002,8 @@ export async function connectUnifiedLiveBridge(
       echoDroppedTurnIds.delete(turnId);
       clearProvisionalStateForTurn(turnId);
       cancelledAudioTurnIds.delete(turnId);
+      clientProgressSeenTurns.delete(turnId);
+      emittedAudioMsByTurn.delete(turnId);
       // Streaming TTS often finishes generating before the client finishes playing it.
       // Keep an open agent_text segment paced by playback_progress until audioEnded, then
       // clean up; a safety timer closes it if the client's audioEnded frame is lost.
@@ -1017,6 +1083,12 @@ export async function connectUnifiedLiveBridge(
   };
 
   const emitTurnComplete = (empty: boolean | undefined, turnId: number) => {
+    serverCompletedTurnIds.add(turnId);
+    while (serverCompletedTurnIds.size > 256) {
+      const oldest = serverCompletedTurnIds.values().next().value;
+      if (oldest === undefined) break;
+      serverCompletedTurnIds.delete(oldest);
+    }
     audioSequencer.complete(turnId, empty);
   };
 
@@ -1083,6 +1155,7 @@ export async function connectUnifiedLiveBridge(
     resolveSonioxVoiceOverride,
     getEffectiveSpeakerMemory,
     getKnownCopyThroughTerms,
+    isSimultaneousSpeechActive: () => isSimultaneousSpeechActive(),
     getGatheringSpeakerProfile: (speakerId) =>
       speakerRegistry?.getProfile(speakerId),
     hasActiveOrPendingClonedVoices: () =>
@@ -1161,6 +1234,34 @@ export async function connectUnifiedLiveBridge(
       : modelSpec.pipeline === 'gemini-live-native'
       ? createGeminiLiveSlotTranslator(host, options)
       : createLlmTurnTranslator(host, options);
+
+  const clearSimultaneousEchoHold = () => {
+    if (simultaneousEchoResumeTimer) {
+      clearTimeout(simultaneousEchoResumeTimer);
+      simultaneousEchoResumeTimer = null;
+    }
+    simultaneousEchoHoldUntilAt = 0;
+  };
+
+  const engageSimultaneousEchoHold = (now: number) => {
+    simultaneousEchoHoldUntilAt = now + SIMULTANEOUS_ECHO_COOLDOWN_MS;
+    if (simultaneousEchoResumeTimer) {
+      clearTimeout(simultaneousEchoResumeTimer);
+    }
+    simultaneousEchoResumeTimer = setTimeout(() => {
+      simultaneousEchoResumeTimer = null;
+      if (closed || isAborted()) return;
+      if (
+        simultaneousEchoHoldUntilAt > 0 &&
+        Date.now() >= simultaneousEchoHoldUntilAt
+      ) {
+        simultaneousEchoHoldUntilAt = 0;
+        translator.onDevConfigUpdate?.(devConfig, devConfig);
+      }
+    }, SIMULTANEOUS_ECHO_COOLDOWN_MS);
+    simultaneousEchoResumeTimer.unref?.();
+    translator.onDevConfigUpdate?.(devConfig, devConfig);
+  };
 
   const buildCurrentStartConfig = () => {
     const cfgParams: SonioxLiveConfigParams = {
@@ -1395,6 +1496,7 @@ export async function connectUnifiedLiveBridge(
             targetLang: langs.targetLang,
             echoFiltered: true,
           });
+          engageSimultaneousEchoHold(now);
           emitHealthEvent({
             code: 'echo_leak',
             severity: 'warn',
@@ -1646,15 +1748,27 @@ export async function connectUnifiedLiveBridge(
         // Confirmed-ASR barge-in: fire when finalized non-echo speech (>= minWords or
         // >= minChars, not matching active playback echo) arrives while TTS is active.
         const now = Date.now();
+        const speakingTurnId = audioSequencer.speakingTurnId;
+        const isOwnSpeakingTurn =
+          speakingTurnId !== null && turnId === speakingTurnId;
         if (
           devConfig.bargeInEnabled &&
           isPlaybackActiveNow(now) &&
-          !bargeInEmittedForTurnIds.has(turnId)
+          !bargeInEmittedForTurnIds.has(turnId) &&
+          !isOwnSpeakingTurn
         ) {
           const cleanCommitted = cleanLiveTranscript(committed);
+          const resolvedSourceLang =
+            langs?.sourceLang ??
+            detectPrimaryLanguage(cleanCommitted, params.partnerLang);
+          const sameLanguageContinuation =
+            speakingTurnId !== null &&
+            isSimultaneousSpeechActive(now) &&
+            resolvedSourceLang === turnSourceLangById.get(speakingTurnId);
           const { words, compactChars } =
             countConfirmedSpeechWordsAndChars(cleanCommitted);
           if (
+            !sameLanguageContinuation &&
             (words >= devConfig.bargeInMinWords ||
               compactChars >= devConfig.bargeInMinChars) &&
             !isForeignOrNoiseHallucination(cleanCommitted, params.partnerLang)
@@ -1673,12 +1787,9 @@ export async function connectUnifiedLiveBridge(
               : false;
             if (!matchesEcho) {
               bargeInEmittedForTurnIds.add(turnId);
-              const sourceLang =
-                langs?.sourceLang ??
-                detectPrimaryLanguage(cleanCommitted, params.partnerLang);
               options.onBargeIn?.({
                 turnId,
-                sourceLang,
+                sourceLang: resolvedSourceLang,
                 text: cleanCommitted,
               });
             }
@@ -1868,6 +1979,11 @@ export async function connectUnifiedLiveBridge(
 
   const cleanupAll = () => {
     clearFinalizeTimer();
+    if (simultaneousEchoResumeTimer) {
+      clearTimeout(simultaneousEchoResumeTimer);
+      simultaneousEchoResumeTimer = null;
+    }
+    simultaneousEchoHoldUntilAt = 0;
     clearAllProvisionalState();
     translator.dispose();
     laneRouter.dispose();
@@ -1890,6 +2006,9 @@ export async function connectUnifiedLiveBridge(
     turnMetaById.clear();
     turnTelemetryById.clear();
     turnOutputTextById.clear();
+    clientProgressSeenTurns.clear();
+    emittedAudioMsByTurn.clear();
+    serverCompletedTurnIds.clear();
     committedInputTextByTurnId.clear();
     bargeInEmittedForTurnIds.clear();
     echoDroppedTurnIds.clear();
@@ -2021,6 +2140,9 @@ export async function connectUnifiedLiveBridge(
       }
       agentTextSentCharsByTurn.clear();
       agentTextEndedTurns.clear();
+      clientProgressSeenTurns.clear();
+      emittedAudioMsByTurn.clear();
+      serverCompletedTurnIds.clear();
       translator.onCancelPlayback(turnId);
     },
     onPlaybackProgress: (event: LivePlaybackProgressEvent) => {
@@ -2082,10 +2204,30 @@ export async function connectUnifiedLiveBridge(
       if (closed) return;
       let needsSttRefresh = false;
       let needsTranslatorUpdate = false;
-      if (update.speakerMemory) {
-        currentSpeakerMemory = update.speakerMemory;
-        needsSttRefresh = true;
+      if (
+        typeof update.simultaneousSpeech === 'boolean' &&
+        update.simultaneousSpeech !== currentSimultaneousSpeech
+      ) {
+        currentSimultaneousSpeech = update.simultaneousSpeech;
+        // Hot-apply without recycling the STT WebSocket.
         needsTranslatorUpdate = true;
+        if (
+          currentSimultaneousSpeech &&
+          isSonioxDirectOrPolish &&
+          !isTextOnly
+        ) {
+          getOrCreateSonioxTtsClient().prewarm();
+        }
+      }
+      if (update.speakerMemory) {
+        const speakerMemoryChanged =
+          JSON.stringify(update.speakerMemory) !==
+          JSON.stringify(currentSpeakerMemory);
+        if (speakerMemoryChanged) {
+          currentSpeakerMemory = update.speakerMemory;
+          needsSttRefresh = true;
+          needsTranslatorUpdate = true;
+        }
       }
       if (
         update.sessionGlossary !== undefined &&
@@ -2114,18 +2256,35 @@ export async function connectUnifiedLiveBridge(
     },
     updateAmbient: (update: SanitizedAmbientUpdate) => {
       if (closed) return;
+      let simultaneousStateChanged = false;
       if (typeof update.ambientNoisy === 'boolean') {
         currentAmbientNoisy = update.ambientNoisy;
         sttSession.updateAmbientNoisy(currentAmbientNoisy);
       }
+      if (typeof update.outputIsolated === 'boolean') {
+        if (currentOutputIsolated !== update.outputIsolated) {
+          currentOutputIsolated = update.outputIsolated;
+          simultaneousStateChanged = true;
+        }
+        if (update.outputIsolated && simultaneousEchoHoldUntilAt > 0) {
+          clearSimultaneousEchoHold();
+          simultaneousStateChanged = true;
+        }
+      }
       if (typeof update.aecActive === 'boolean') {
         const changed = currentAecActive !== update.aecActive;
         currentAecActive = update.aecActive;
+        if (changed) {
+          simultaneousStateChanged = true;
+        }
         if (changed && !currentAecActive) {
           console.info(
             '[UnifiedLiveBridge] Client reported AEC inactive; maintaining strict server-side echo protection.'
           );
         }
+      }
+      if (simultaneousStateChanged) {
+        translator.onDevConfigUpdate?.(devConfig, devConfig);
       }
     },
     updateGatheringSpeaker: (update: SanitizedGatheringSpeakerUpdate) => {

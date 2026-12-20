@@ -6,6 +6,7 @@ import {
 } from '../../src/utils/liveModels.ts';
 import { resolveNativeTtsModel } from '../../src/utils/requestResilience.ts';
 import {
+  classifySonioxTokenLane,
   shouldUseLanguageLanes,
   type SonioxLaneId,
 } from '../../src/utils/sonioxDuplexLogic.ts';
@@ -66,9 +67,13 @@ interface DirectTurnRuntimeState {
   fallbackInFlight: boolean;
   completed: boolean;
   enqueuedAt?: number;
+  firstInputAt?: number;
   firstOutputAt?: number;
   ttsStartedAt?: number;
   firstAudioAt?: number;
+  streamedSimultaneous?: boolean;
+  gatheringSpeakerId?: string;
+  lane?: SonioxLaneId;
   usedFallback?: boolean;
   fallbackModel?: string;
   fallbackTtftMs?: number;
@@ -119,12 +124,17 @@ export function createSonioxDirectTurnTranslator(
 
   const useSonioxPrimary =
     requestedTts === 'soniox-tts-rt-v2' || !canAttemptGeminiTts();
+  const isSimultaneousActive = (): boolean =>
+    host.isSimultaneousSpeechActive?.() === true;
+  const shouldUseSonioxForTurn = (): boolean =>
+    useSonioxPrimary || isSimultaneousActive();
 
   const laneMode = shouldUseLanguageLanes({
     direction: host.params.direction,
     turnMode: host.params.turnMode,
   });
   let lastFastLane: SonioxLaneId = laneMode ? 'partner' : 'all';
+  const lastSpeakerByLane = new Map<SonioxLaneId, string>();
 
   const turnSourceTextById = new Map<number, string>();
   const turnStates = new Map<number, DirectTurnRuntimeState>();
@@ -160,6 +170,19 @@ export function createSonioxDirectTurnTranslator(
     return state;
   };
 
+  const cancelInFlightSonioxTtsForTurn = (
+    state: DirectTurnRuntimeState | undefined,
+    turnId: number
+  ): void => {
+    if (state) {
+      state.ttsSettled = true;
+    }
+    host.markTurnAudioCancelled(turnId);
+    host.audioSequencer.cancelTurn(turnId);
+    host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+    host.pruneCancelledTurnIds();
+  };
+
   const cleanupDroppedTurnState = (turnId?: number): void => {
     if (typeof turnId !== 'number') return;
     const state = turnStates.get(turnId);
@@ -169,6 +192,10 @@ export function createSonioxDirectTurnTranslator(
       state.ttsAbortController.abort();
       turnStates.delete(turnId);
     }
+    host.markTurnAudioCancelled(turnId);
+    host.audioSequencer.cancelTurn(turnId);
+    host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+    host.pruneCancelledTurnIds();
     turnSourceTextById.delete(turnId);
   };
 
@@ -186,6 +213,20 @@ export function createSonioxDirectTurnTranslator(
     !host.getDevConfig().fastPrefixGateEnabled ||
     hasTargetScriptForFastRelease(text, targetLang);
 
+  const isMidStreamInvalidForState = (
+    state: DirectTurnRuntimeState,
+    outputText: string
+  ): boolean =>
+    Boolean(
+      state.targetLang &&
+        isInvalidFastTranslationMidStream({
+          outputText,
+          sourceText: state.sourceText,
+          targetLang: state.targetLang,
+          partnerLang: host.params.partnerLang,
+        })
+    );
+
   const finalizeTurnNow = (
     state: DirectTurnRuntimeState,
     empty: boolean | undefined
@@ -201,6 +242,10 @@ export function createSonioxDirectTurnTranslator(
         state.hadAudibleAudio
       );
       const now = Date.now();
+      const mtTtftReference =
+        state.streamedSimultaneous && state.firstInputAt !== undefined
+          ? state.firstInputAt
+          : state.enqueuedAt;
       host.attachTurnTelemetry(state.turnId, {
         mtModel: state.usedFallback
           ? state.fallbackModel ?? 'gemini-4-helium'
@@ -208,8 +253,8 @@ export function createSonioxDirectTurnTranslator(
         mtUsedFallback: Boolean(state.usedFallback),
         ...(state.fallbackTtftMs !== undefined
           ? { mtTtftMs: state.fallbackTtftMs }
-          : state.enqueuedAt !== undefined && state.firstOutputAt !== undefined
-          ? { mtTtftMs: Math.max(0, state.firstOutputAt - state.enqueuedAt) }
+          : mtTtftReference !== undefined && state.firstOutputAt !== undefined
+          ? { mtTtftMs: Math.max(0, state.firstOutputAt - mtTtftReference) }
           : {}),
         ...(state.fallbackDurationMs !== undefined
           ? { mtDurationMs: state.fallbackDurationMs }
@@ -220,6 +265,12 @@ export function createSonioxDirectTurnTranslator(
         ...(state.enqueuedAt !== undefined
           ? { e2eMs: Math.max(0, now - state.enqueuedAt) }
           : {}),
+        simultaneousActive: state.streamedSimultaneous === true,
+        engineSubMode: state.streamedSimultaneous
+          ? 'simultaneous'
+          : isPolishMode
+          ? 'register_polished'
+          : 'fast_direct',
         timestamp: now,
       });
     }
@@ -348,6 +399,33 @@ export function createSonioxDirectTurnTranslator(
     }
   };
 
+  const resolveSonioxVoiceForState = (
+    state: DirectTurnRuntimeState
+  ): string => {
+    const profile =
+      state.gatheringSpeakerId && state.targetLang === 'th'
+        ? host.getGatheringSpeakerProfile(state.gatheringSpeakerId)
+        : undefined;
+    if (profile) {
+      if (profile.voiceStatus === 'cloned' && profile.clonedVoiceId) {
+        return profile.clonedVoiceId;
+      }
+      if (profile.sonioxVoiceName) {
+        return profile.sonioxVoiceName;
+      }
+    }
+    const override = state.targetLang
+      ? host.resolveSonioxVoiceOverride(state.targetLang)
+      : undefined;
+    if (override) return override;
+    const speakerGender = resolveSonioxFastSpeakerGender({
+      sourceLang: state.sourceLang ?? 'en',
+      enSpeakerGender: host.getEnSpeakerGender(),
+      thSpeakerGender: host.getThSpeakerGender(),
+    });
+    return resolveSonioxTtsVoice(speakerGender);
+  };
+
   const runSonioxSingleShotTts = async (
     state: DirectTurnRuntimeState,
     text: string,
@@ -361,14 +439,10 @@ export function createSonioxDirectTurnTranslator(
     ) {
       return { hadError: false, receivedAudio: false };
     }
-    const speakerGender = resolveSonioxFastSpeakerGender({
-      sourceLang: state.sourceLang,
-      enSpeakerGender: host.getEnSpeakerGender(),
-      thSpeakerGender: host.getThSpeakerGender(),
-    });
-    const voice =
-      host.resolveSonioxVoiceOverride(state.targetLang) ??
-      resolveSonioxTtsVoice(speakerGender);
+    const voice = resolveSonioxVoiceForState(state);
+    if (isSimultaneousActive()) {
+      state.streamedSimultaneous = true;
+    }
     if (state.ttsStartedAt === undefined) {
       state.ttsStartedAt = Date.now();
     }
@@ -558,25 +632,22 @@ export function createSonioxDirectTurnTranslator(
     }
     const cleanInitial = cleanLiveTranscript(initialText).trim();
     if (!cleanInitial) return;
+    const trailingSpace = !textEnd && /\s$/.test(initialText) ? ' ' : '';
 
     state.ttsStarted = true;
+    if (isSimultaneousActive()) {
+      state.streamedSimultaneous = true;
+    }
     if (state.ttsStartedAt === undefined) {
       state.ttsStartedAt = Date.now();
     }
-    const speakerGender = resolveSonioxFastSpeakerGender({
-      sourceLang: state.sourceLang,
-      enSpeakerGender: host.getEnSpeakerGender(),
-      thSpeakerGender: host.getThSpeakerGender(),
-    });
-    const voice =
-      host.resolveSonioxVoiceOverride(state.targetLang) ??
-      resolveSonioxTtsVoice(speakerGender);
+    const voice = resolveSonioxVoiceForState(state);
     const ttsClient = host.getOrCreateSonioxTtsClient();
     ttsClient.startStream({
       turnId: state.turnId,
       targetLang: state.targetLang,
       voice,
-      initialText: cleanInitial,
+      initialText: `${cleanInitial}${trailingSpace}`,
       textEnd,
       onAudio: (audioBase64) => {
         if (!canStreamVoiceForState(state)) return;
@@ -587,7 +658,9 @@ export function createSonioxDirectTurnTranslator(
         host.audioSequencer.pushAudio(state.turnId, audioBase64);
       },
       onDone: ({ hadError, receivedAudio }) => {
-        if (host.isClosedOrAborted() || state.completed) return;
+        if (host.isClosedOrAborted() || state.completed || state.ttsSettled) {
+          return;
+        }
         state.ttsSettled = true;
         state.ttsHadError = hadError;
         state.ttsReceivedAudio = receivedAudio;
@@ -660,8 +733,7 @@ export function createSonioxDirectTurnTranslator(
           action: 'rejected',
         });
         if (state.ttsStarted && !state.ttsSettled) {
-          host.getExistingSonioxTtsClient()?.cancelTurn(state.turnId);
-          state.ttsSettled = true;
+          cancelInFlightSonioxTtsForTurn(state, state.turnId);
         }
         finalizeTurnNow(state, true);
         return;
@@ -749,7 +821,7 @@ export function createSonioxDirectTurnTranslator(
         finalizeTurnNow(state, !state.emittedAnyOutput);
         return;
       }
-      if (useSonioxPrimary) {
+      if (shouldUseSonioxForTurn()) {
         startSonioxTtsStream(state, spokenText, true);
         maybeCompleteOrFallbackTts(state);
       } else {
@@ -915,7 +987,7 @@ export function createSonioxDirectTurnTranslator(
         return;
       }
 
-      if (useSonioxPrimary) {
+      if (shouldUseSonioxForTurn()) {
         const ttsResult = await runSonioxSingleShotTts(
           state,
           cleanFallback,
@@ -987,6 +1059,8 @@ export function createSonioxDirectTurnTranslator(
     manualFinalizeSettleMs: options.manualFinalizeSettleMs,
     manualFinalizeMaxSettleMs: options.manualFinalizeMaxSettleMs,
     manualFinalizeWaitEmptyMs: options.manualFinalizeWaitEmptyMs,
+    simultaneousEnabled: isSimultaneousActive(),
+    simultaneousMinStartChars: host.getDevConfig().simultaneousMinStartChars,
     callbacks: {
       onOutputTranscript: (delta, turnId, langs) => {
         if (host.isClosedOrAborted() || !delta) return;
@@ -1001,15 +1075,10 @@ export function createSonioxDirectTurnTranslator(
         state.rawSonioxOutput += delta;
 
         if (state.outputReleased) {
-          if (
-            state.targetLang &&
-            isInvalidFastTranslationMidStream({
-              outputText: state.rawSonioxOutput,
-              sourceText: state.sourceText,
-              targetLang: state.targetLang,
-              partnerLang: host.params.partnerLang,
-            })
-          ) {
+          if (isMidStreamInvalidForState(state, state.rawSonioxOutput)) {
+            if (state.ttsStarted) {
+              cancelInFlightSonioxTtsForTurn(state, turnId);
+            }
             return;
           }
           emitValidatedOutput(state, delta);
@@ -1021,14 +1090,10 @@ export function createSonioxDirectTurnTranslator(
         // prefixes (e.g. leading loanwords or same-language echoes) or unresolved langs.
         state.heldOutputPrefix += delta;
         if (!state.targetLang || !state.sourceLang) return;
-        if (
-          isInvalidFastTranslationMidStream({
-            outputText: state.heldOutputPrefix,
-            sourceText: state.sourceText,
-            targetLang: state.targetLang,
-            partnerLang: host.params.partnerLang,
-          })
-        ) {
+        if (isMidStreamInvalidForState(state, state.heldOutputPrefix)) {
+          if (state.ttsStarted) {
+            cancelInFlightSonioxTtsForTurn(state, turnId);
+          }
           return;
         }
         if (passesFastPrefixGate(state.heldOutputPrefix, state.targetLang)) {
@@ -1052,16 +1117,27 @@ export function createSonioxDirectTurnTranslator(
         host.emitTurnProgress(turnId);
 
         const cleanInitial = cleanLiveTranscript(initialText).trim();
+        if (!cleanInitial) return;
         if (
-          !cleanInitial ||
           isInvalidFastTranslationMidStream({
             outputText: cleanInitial,
             sourceText: state.sourceText,
             targetLang,
             partnerLang: host.params.partnerLang,
-          }) ||
-          !passesFastPrefixGate(cleanInitial, targetLang)
+          })
         ) {
+          return;
+        }
+        if (isPolishMode && !isSimultaneousActive()) {
+          return;
+        }
+        if (!shouldUseSonioxForTurn()) {
+          return;
+        }
+        if (!passesFastPrefixGate(cleanInitial, targetLang)) {
+          // Leading zero-target-script prefix (e.g. English proper noun before Thai
+          // script arrives): keep it buffered so onAppendTts can release the full prefix.
+          state.pendingTtsAppend += initialText;
           return;
         }
 
@@ -1072,20 +1148,15 @@ export function createSonioxDirectTurnTranslator(
           emitValidatedOutput(state, flush);
         }
 
-        if (isPolishMode) {
-          return;
-        }
-        if (useSonioxPrimary) {
-          startSonioxTtsStream(state, cleanInitial, false);
-        }
+        startSonioxTtsStream(state, initialText, false);
       },
       onAppendTts: (turnId, delta) => {
         if (host.isClosedOrAborted() || !delta) return;
         const state = turnStates.get(turnId);
         if (!state || state.completed || !state.targetLang) return;
-        if (isPolishMode) return;
+        if (!state.ttsStarted && isPolishMode && !isSimultaneousActive()) return;
 
-        if (!useSonioxPrimary) {
+        if (!state.ttsStarted && !shouldUseSonioxForTurn()) {
           if (!state.outputReleased && state.heldOutputPrefix) {
             const candidate = cleanLiveTranscript(state.rawSonioxOutput).trim();
             if (
@@ -1108,24 +1179,49 @@ export function createSonioxDirectTurnTranslator(
         }
 
         if (!state.ttsStarted) {
-          const candidate = cleanLiveTranscript(state.rawSonioxOutput).trim();
+          const combinedRaw = state.pendingTtsAppend
+            ? state.pendingTtsAppend + delta
+            : state.rawSonioxOutput;
+          const candidate = cleanLiveTranscript(combinedRaw).trim();
+          if (!candidate) {
+            state.pendingTtsAppend = combinedRaw;
+            return;
+          }
           if (
-            candidate &&
-            !isInvalidFastTranslationMidStream({
+            isInvalidFastTranslationMidStream({
               outputText: candidate,
               sourceText: state.sourceText,
               targetLang: state.targetLang,
               partnerLang: host.params.partnerLang,
-            }) &&
-            passesFastPrefixGate(candidate, state.targetLang)
+            })
           ) {
-            if (!state.outputReleased && state.heldOutputPrefix) {
-              const flush = state.heldOutputPrefix;
-              state.heldOutputPrefix = '';
-              state.outputReleased = true;
-              emitValidatedOutput(state, flush);
+            state.pendingTtsAppend = combinedRaw;
+            return;
+          }
+          if (!passesFastPrefixGate(candidate, state.targetLang)) {
+            state.pendingTtsAppend = combinedRaw;
+            return;
+          }
+          if (!state.outputReleased && state.heldOutputPrefix) {
+            const flush = state.heldOutputPrefix;
+            state.heldOutputPrefix = '';
+            state.outputReleased = true;
+            emitValidatedOutput(state, flush);
+          }
+          const devCfg = host.getDevConfig();
+          const { emit, remainder } = extractStreamingTtsChunk(
+            candidate,
+            state.targetLang,
+            {
+              minBreakChars: devCfg.streamingTtsMinBreakChars,
+              thaiMaxChars: devCfg.streamingTtsThaiMaxChars,
             }
-            startSonioxTtsStream(state, candidate, false);
+          );
+          const readyChunk = emit.trim() ? emit : candidate;
+          state.pendingTtsAppend = emit.trim() ? remainder : '';
+          startSonioxTtsStream(state, readyChunk, false);
+          if (state.ttsStarted && state.pendingTtsAppend) {
+            flushPendingSonioxTtsChunks(state, false);
           }
           return;
         }
@@ -1165,8 +1261,7 @@ export function createSonioxDirectTurnTranslator(
 
         if (isFinalInvalid) {
           if (state.ttsStarted && !state.ttsSettled) {
-            host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
-            state.ttsSettled = true;
+            cancelInFlightSonioxTtsForTurn(state, turnId);
           }
           if (isPolishMode) {
             host.emitGuardrailEvent({
@@ -1194,7 +1289,13 @@ export function createSonioxDirectTurnTranslator(
           emitValidatedOutput(state, flush);
         }
 
-        if (isPolishMode && sourceLang && targetLang) {
+        if (
+          isPolishMode &&
+          !isSimultaneousActive() &&
+          !state.ttsStarted &&
+          sourceLang &&
+          targetLang
+        ) {
           void runPolishAndSpeak(state, cleanFull, sourceLang, targetLang);
           return;
         }
@@ -1209,14 +1310,13 @@ export function createSonioxDirectTurnTranslator(
 
         if (!canStreamVoiceForState(state)) {
           if (state.ttsStarted && !state.ttsSettled) {
-            host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
-            state.ttsSettled = true;
+            cancelInFlightSonioxTtsForTurn(state, turnId);
           }
           finalizeTurnNow(state, !state.emittedAnyOutput);
           return;
         }
 
-        if (!useSonioxPrimary) {
+        if (!shouldUseSonioxForTurn() && !state.ttsStarted) {
           void runGeminiPrimaryTtsWithSonioxFallback(state, cleanFull);
           return;
         }
@@ -1248,8 +1348,38 @@ export function createSonioxDirectTurnTranslator(
         }
         finalizeTurnNow(state, true);
       },
+      onCancelTurnTts: (turnId) => {
+        const state = turnStates.get(turnId);
+        if (state) {
+          state.ttsSettled = true;
+        }
+        host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+        host.markTurnAudioCancelled(turnId);
+        host.audioSequencer.cancelTurn(turnId);
+        host.pruneCancelledTurnIds();
+      },
     },
   });
+
+  let lastSimultaneousActive = isSimultaneousActive();
+  const syncFastCoordinatorTuning = () => {
+    const simultaneousNow = isSimultaneousActive();
+    const devCfg = host.getDevConfig();
+    fastCoordinator.updateTuning({
+      ...resolveFastSettleTuning(),
+      simultaneousEnabled: simultaneousNow,
+      simultaneousMinStartChars: devCfg.simultaneousMinStartChars,
+    });
+    if (
+      simultaneousNow &&
+      !lastSimultaneousActive &&
+      !host.getIsTextOnly() &&
+      !host.isClosedOrAborted()
+    ) {
+      host.getOrCreateSonioxTtsClient().prewarm();
+    }
+    lastSimultaneousActive = simultaneousNow;
+  };
 
   return {
     get modelName() {
@@ -1260,7 +1390,7 @@ export function createSonioxDirectTurnTranslator(
       );
     },
     onSttConnected: () => {
-      if (useSonioxPrimary && !host.getIsTextOnly()) {
+      if ((useSonioxPrimary || isSimultaneousActive()) && !host.getIsTextOnly()) {
         host.getOrCreateSonioxTtsClient().prewarm();
       }
     },
@@ -1293,6 +1423,53 @@ export function createSonioxDirectTurnTranslator(
       for (const segment of segmented.segments) {
         if (host.isClosedOrAborted()) return;
 
+        // Record the dominant diarized speaker per active lane from finalized original
+        // tokens so mid-utterance simultaneous TTS can speak with the right gathering voice
+        // before turn-end dispatch populates task.gatheringSpeakerProfile.
+        const speakerWeightsByLane = new Map<SonioxLaneId, Map<string, number>>();
+        for (const tok of segment.originalTokens) {
+          if (tok.translation_status === 'translation') continue;
+          if (tok.is_final !== true) continue;
+          const speakerId =
+            typeof tok.speaker === 'string' ? tok.speaker.trim() : '';
+          if (!speakerId) continue;
+          const text = typeof tok.text === 'string' ? tok.text : '';
+          if (!text.trim() || text === '<end>' || text === '<fin>') continue;
+          let lane: SonioxLaneId | null;
+          if (laneMode) {
+            lane =
+              classifySonioxTokenLane(tok, host.params.partnerLang) ??
+              (segment.activeSpeechLanes.length === 1
+                ? segment.activeSpeechLanes[0] ?? null
+                : null);
+          } else {
+            lane = 'all';
+          }
+          if (!lane) continue;
+          let weights = speakerWeightsByLane.get(lane);
+          if (!weights) {
+            weights = new Map<string, number>();
+            speakerWeightsByLane.set(lane, weights);
+          }
+          weights.set(
+            speakerId,
+            (weights.get(speakerId) ?? 0) + Math.max(1, text.trim().length)
+          );
+        }
+        for (const [lane, weights] of speakerWeightsByLane) {
+          let dominantSpeaker: string | null = null;
+          let dominantWeight = -1;
+          for (const [speakerId, weight] of weights) {
+            if (weight > dominantWeight) {
+              dominantWeight = weight;
+              dominantSpeaker = speakerId;
+            }
+          }
+          if (dominantSpeaker) {
+            lastSpeakerByLane.set(lane, dominantSpeaker);
+          }
+        }
+
         // Seal any prior dispatched turn whenever new speech enters a lane (even echo-held)
         for (const speechLane of segment.activeSpeechLanes) {
           fastCoordinator.noteLaneSpeechActivity(speechLane);
@@ -1318,6 +1495,15 @@ export function createSonioxDirectTurnTranslator(
       if (langs) {
         host.setTurnLanguages(turnId, langs);
       }
+      const state = getOrCreateTurnState(turnId);
+      state.lane = resolvedLane;
+      if (state.firstInputAt === undefined) {
+        state.firstInputAt = Date.now();
+      }
+      const laneSpeaker = lastSpeakerByLane.get(resolvedLane);
+      if (laneSpeaker && !state.gatheringSpeakerId) {
+        state.gatheringSpeakerId = laneSpeaker;
+      }
       fastCoordinator.noteInputEmitted(resolvedLane, turnId, langs);
     },
     onEchoDropped: (lane, turnId) => {
@@ -1340,6 +1526,13 @@ export function createSonioxDirectTurnTranslator(
       state.targetLang = targetLang;
       state.sourceText = task.cleanedOriginal;
       state.enqueuedAt = task.enqueuedAt;
+      state.lane = resolvedLane;
+      if (task.gatheringSpeakerId) {
+        state.gatheringSpeakerId = task.gatheringSpeakerId;
+      } else if (!state.gatheringSpeakerId) {
+        const laneSpeaker = lastSpeakerByLane.get(resolvedLane);
+        if (laneSpeaker) state.gatheringSpeakerId = laneSpeaker;
+      }
 
       fastCoordinator.onTurnDispatched({
         laneId: resolvedLane,
@@ -1371,12 +1564,19 @@ export function createSonioxDirectTurnTranslator(
         host.getExistingSonioxTtsClient()?.cancelAll();
         host.pruneCancelledTurnIds();
         host.echoTracker.notePlaybackCancelled();
-      } else if (!host.isClosedOrAborted() && useSonioxPrimary) {
+      } else if (
+        !host.isClosedOrAborted() &&
+        (useSonioxPrimary || isSimultaneousActive())
+      ) {
         host.getOrCreateSonioxTtsClient().prewarm();
       }
+      syncFastCoordinatorTuning();
     },
     onDevConfigUpdate: () => {
-      fastCoordinator.updateTuning(resolveFastSettleTuning());
+      syncFastCoordinatorTuning();
+    },
+    onMemoryUpdate: () => {
+      syncFastCoordinatorTuning();
     },
     onCancelPlayback: (turnId) => {
       host.clearClientPlaybackDeadline();

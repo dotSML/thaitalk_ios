@@ -807,9 +807,13 @@ test('createSpeechFilterChain uses fixed 65 Hz (Q = 0.707) high-pass filter unto
 });
 
 test('createSpeechOutputBus supports dynamic gain and soft-limiter reconfiguration', () => {
+  let cancelScheduledCalls = 0;
   const gainNode = {
     gain: {
       value: 1,
+      cancelScheduledValues() {
+        cancelScheduledCalls += 1;
+      },
       setValueAtTime(val: number) {
         this.value = val;
       },
@@ -848,10 +852,16 @@ test('createSpeechOutputBus supports dynamic gain and soft-limiter reconfigurati
   assert.equal(limiterNode.threshold.value, -3);
   assert.equal(limiterNode.ratio.value, 12);
 
+  bus.setGain(1.05);
+  assert.equal(gainNode.gain.value, 1.05);
   bus.configure({ gain: 1.1, limiterThresholdDb: -1.5, limiterRatio: 6 });
   assert.equal(gainNode.gain.value, 1.1);
   assert.equal(limiterNode.threshold.value, -1.5);
   assert.equal(limiterNode.ratio.value, 6);
+  assert.ok(
+    cancelScheduledCalls >= 2,
+    'setGain/configure must cancel any stale ducking ramp before applying a new gain'
+  );
 });
 
 test('isConfirmedBargeInText triggers on >= 2 words or >= 6 non-punctuation chars and honors custom thresholds', () => {

@@ -177,6 +177,8 @@ interface ParsedLiveParams {
   sessionGlossary: string;
   pausePacing: LivePausePacing;
   ambientNoisy: boolean;
+  simultaneousSpeech: boolean;
+  outputIsolated: boolean;
   enSpeakerGender: SpeakerGender;
   thSpeakerGender: SpeakerGender;
   enSpeakerName: string;
@@ -571,6 +573,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     sessionGlossary: '',
     pausePacing,
     ambientNoisy: url.searchParams.get('ambientNoisy') === '1',
+    simultaneousSpeech: url.searchParams.get('simultaneous') === '1',
+    outputIsolated: false,
     enSpeakerGender: parseGender(url.searchParams.get('enGender')),
     thSpeakerGender: parseGender(url.searchParams.get('thGender')),
     enSpeakerName: (url.searchParams.get('enName') ?? '').trim().slice(0, 24),
@@ -1107,6 +1111,9 @@ async function handleClientConnection(
             params.sessionGlossary = sanitized.sessionGlossary;
           }
           if (sanitized.pausePacing) params.pausePacing = sanitized.pausePacing;
+          if (typeof sanitized.simultaneousSpeech === 'boolean') {
+            params.simultaneousSpeech = sanitized.simultaneousSpeech;
+          }
           if (sanitized.partnerProfile) {
             params.partnerProfile = sanitized.partnerProfile;
           }
@@ -1230,12 +1237,18 @@ async function handleClientConnection(
         if (result.memoryUpdate.pausePacing) {
           params.pausePacing = result.memoryUpdate.pausePacing;
         }
+        if (typeof result.memoryUpdate.simultaneousSpeech === 'boolean') {
+          params.simultaneousSpeech = result.memoryUpdate.simultaneousSpeech;
+        }
         sendDevConfigAck(activeBridge?.updateMemory?.(result.memoryUpdate));
         return;
       }
       if (result.ambientUpdate) {
         if (typeof result.ambientUpdate.ambientNoisy === 'boolean') {
           params.ambientNoisy = result.ambientUpdate.ambientNoisy;
+        }
+        if (typeof result.ambientUpdate.outputIsolated === 'boolean') {
+          params.outputIsolated = result.ambientUpdate.outputIsolated;
         }
         activeBridge?.updateAmbient?.(result.ambientUpdate);
         return;
@@ -1399,6 +1412,8 @@ async function handleClientConnection(
         sessionGlossary: params.sessionGlossary,
         pausePacing: params.pausePacing,
         ambientNoisy: params.ambientNoisy,
+        simultaneousSpeech: params.simultaneousSpeech,
+        outputIsolated: params.outputIsolated,
         enableSpeakerDiarization:
           params.gatheringMode ||
           process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION === '1',
@@ -1606,8 +1621,14 @@ async function handleClientConnection(
       const appliedDevConfig = isClientDevConfigEnabled()
         ? bridge.getAppliedDevConfig?.() ?? params.devConfig
         : undefined;
+      const supportsSimultaneousSubMode =
+        activeLiveModel === 'soniox_sts_v6' ||
+        activeLiveModel === 'soniox_gemini_polish' ||
+        activeLiveModel === 'soniox-direct';
       const engineSubMode =
-        activeLiveModel === 'soniox_gemini_polish'
+        params.simultaneousSpeech && supportsSimultaneousSubMode
+          ? 'simultaneous'
+          : activeLiveModel === 'soniox_gemini_polish'
           ? 'register_polished'
           : activeLiveModel === 'soniox_sts_v6'
           ? 'fast_direct'

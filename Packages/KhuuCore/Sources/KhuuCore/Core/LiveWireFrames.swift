@@ -262,7 +262,8 @@ public enum ClientLiveFrame: Sendable {
         sessionGlossary: String,
         pausePacing: LivePausePacing,
         devConfig: ServerDevConfig?,
-        partnerProfile: PartnerProfile? = nil
+        partnerProfile: PartnerProfile? = nil,
+        simultaneousSpeech: Bool? = nil
     )
     case audio(base64Pcm: String)
     case activityStart
@@ -276,9 +277,10 @@ public enum ClientLiveFrame: Sendable {
         speakerMemory: SpeakerMemory?,
         sessionGlossary: String?,
         scenePreset: LiveScenePreset?,
-        pausePacing: LivePausePacing?
+        pausePacing: LivePausePacing?,
+        simultaneousSpeech: Bool? = nil
     )
-    case ambientUpdate(ambientNoisy: Bool?, aecActive: Bool?)
+    case ambientUpdate(ambientNoisy: Bool?, aecActive: Bool?, outputIsolated: Bool? = nil)
     case gatheringSpeakerUpdate(speakerId: String, customName: String?, gender: SpeakerGender?)
     case devConfigUpdate(ServerDevConfig?)
     case cancelPlayback(turnId: Int?)
@@ -327,7 +329,7 @@ public enum ClientLiveFrame: Sendable {
         switch self {
         case .ping, .activityStart, .activityEnd, .audioStreamEnd, .audio:
             return ""
-        case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev, let partnerProfile):
+        case .sessionInit(let enName, let thName, let mem, let ctx, let scene, let glossary, let pacing, let dev, let partnerProfile, let simultaneousSpeech):
             data = try encoder.encode(
                 SessionInitPayload(
                     enSpeakerName: enName,
@@ -338,7 +340,8 @@ public enum ClientLiveFrame: Sendable {
                     sessionGlossary: glossary,
                     pausePacing: pacing,
                     devConfig: (dev?.isEmpty == false) ? dev : nil,
-                    partnerProfile: partnerProfile
+                    partnerProfile: partnerProfile,
+                    simultaneousSpeech: simultaneousSpeech
                 )
             )
         case .toneUpdate(let tone):
@@ -349,17 +352,24 @@ public enum ClientLiveFrame: Sendable {
             data = try encoder.encode(VoiceOutputUpdatePayload(muted: muted))
         case .contextSeed(let turns):
             data = try encoder.encode(ContextSeedPayload(turns: turns))
-        case .memoryUpdate(let mem, let glossary, let scene, let pacing):
+        case .memoryUpdate(let mem, let glossary, let scene, let pacing, let simultaneousSpeech):
             data = try encoder.encode(
                 MemoryUpdatePayload(
                     speakerMemory: mem,
                     sessionGlossary: glossary,
                     scenePreset: scene,
-                    pausePacing: pacing
+                    pausePacing: pacing,
+                    simultaneousSpeech: simultaneousSpeech
                 )
             )
-        case .ambientUpdate(let noisy, let aec):
-            data = try encoder.encode(AmbientUpdatePayload(ambientNoisy: noisy, aecActive: aec))
+        case .ambientUpdate(let noisy, let aec, let outputIsolated):
+            data = try encoder.encode(
+                AmbientUpdatePayload(
+                    ambientNoisy: noisy,
+                    aecActive: aec,
+                    outputIsolated: outputIsolated
+                )
+            )
         case .gatheringSpeakerUpdate(let spkId, let name, let gender):
             data = try encoder.encode(
                 GatheringSpeakerUpdatePayload(speakerId: spkId, customName: name, gender: gender)
@@ -408,6 +418,7 @@ public enum ClientLiveFrame: Sendable {
         let pausePacing: LivePausePacing
         let devConfig: ServerDevConfig?
         let partnerProfile: PartnerProfile?
+        let simultaneousSpeech: Bool?
     }
     private struct ToneUpdatePayload: Encodable {
         let type = "toneUpdate"
@@ -432,11 +443,13 @@ public enum ClientLiveFrame: Sendable {
         let sessionGlossary: String?
         let scenePreset: LiveScenePreset?
         let pausePacing: LivePausePacing?
+        let simultaneousSpeech: Bool?
     }
     private struct AmbientUpdatePayload: Encodable {
         let type = "ambientUpdate"
         let ambientNoisy: Bool?
         let aecActive: Bool?
+        let outputIsolated: Bool?
     }
     private struct GatheringSpeakerUpdatePayload: Encodable {
         let type = "gatheringSpeakerUpdate"

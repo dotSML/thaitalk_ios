@@ -46,6 +46,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   scenePreset: 'everyday',
   sessionGlossary: '',
   pausePacing: 'normal',
+  simultaneousSpeech: false,
   gatheringMode: false,
   gatheringAutoClone: true,
 };
@@ -380,6 +381,10 @@ export function loadUserSettings(): UserSettings {
     scenePreset: parseScenePreset(stored.scenePreset),
     sessionGlossary: sanitizeSessionGlossary(stored.sessionGlossary),
     pausePacing: parsePausePacing(stored.pausePacing),
+    simultaneousSpeech:
+      typeof stored.simultaneousSpeech === 'boolean'
+        ? stored.simultaneousSpeech
+        : false,
     gatheringMode:
       typeof stored.gatheringMode === 'boolean'
         ? stored.gatheringMode
@@ -410,6 +415,10 @@ export function saveUserSettings(settings: UserSettings): void {
     scenePreset: parseScenePreset(settings.scenePreset),
     sessionGlossary: sanitizeSessionGlossary(settings.sessionGlossary),
     pausePacing: parsePausePacing(settings.pausePacing),
+    simultaneousSpeech:
+      typeof settings.simultaneousSpeech === 'boolean'
+        ? settings.simultaneousSpeech
+        : DEFAULT_SETTINGS.simultaneousSpeech,
     gatheringMode:
       typeof settings.gatheringMode === 'boolean'
         ? settings.gatheringMode

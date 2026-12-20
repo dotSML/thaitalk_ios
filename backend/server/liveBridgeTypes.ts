@@ -81,6 +81,8 @@ export interface SonioxLiveSessionParams {
   enableSpeakerDiarization?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
+  simultaneousSpeech?: boolean;
+  outputIsolated?: boolean;
   enSpeakerGender: SpeakerGender;
   thSpeakerGender: SpeakerGender;
   enSpeakerName: string;
@@ -397,6 +399,8 @@ export interface LiveTranslatorHost {
   ) => SonioxTtsVoice | undefined;
   readonly getEffectiveSpeakerMemory: () => SpeakerMemory;
   readonly getKnownCopyThroughTerms: () => string[];
+  /** True when Simultaneous Speech is enabled, in auto turn mode, Soniox-direct/polish, echo-safe, and not in echo cooldown. */
+  readonly isSimultaneousSpeechActive?: () => boolean;
   readonly getGatheringSpeakerProfile: (
     speakerId: string
   ) => GatheringSpeakerProfile | undefined;

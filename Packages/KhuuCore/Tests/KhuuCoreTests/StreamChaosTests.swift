@@ -495,6 +495,7 @@ struct StreamChaosTests {
         let afterNaN = nanTracker.tick(nowMs: 100)
         #expect(afterNaN.count == 1)
         #expect(afterNaN[0].playedMs == 0)
+        nanTracker.markStreamCompleted(turnId: 2)
         let drainedPending = nanTracker.setPlaybackActive(false, nowMs: 100)
         #expect(
             drainedPending == [

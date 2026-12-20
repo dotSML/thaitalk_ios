@@ -742,6 +742,7 @@ public final class SpokenAudioTurnSequencer {
     private let callbacks: SpokenAudioTurnSequencerCallbacks
     private var current: Int?
     private var queued: [Int: QueuedSpokenTurn] = [:]
+    private var queuedChunkCount = 0
     private var orderSeq = 0
     private var advancing = false
 
@@ -767,6 +768,7 @@ public final class SpokenAudioTurnSequencer {
         }
         if queued[turnId]!.chunks.count < Self.maxQueuedChunksPerTurn {
             queued[turnId]!.chunks.append(chunk)
+            queuedChunkCount += 1
         }
     }
 
@@ -799,6 +801,7 @@ public final class SpokenAudioTurnSequencer {
             }
             guard let nextId else { return }
             let entry = queued.removeValue(forKey: nextId)!
+            queuedChunkCount = max(0, queuedChunkCount - entry.chunks.count)
             current = nextId
             for chunk in entry.chunks {
                 if current != nextId { break }
@@ -811,6 +814,23 @@ public final class SpokenAudioTurnSequencer {
         }
     }
 
+    /// Cancels only `turnId`'s spoken audio: if it is currently speaking, clears the current
+    /// slot and advances to the next queued turn; if it is queued, removes only that turn
+    /// without disturbing `current` or other queued turns. Mirrors
+    /// `SpokenAudioTurnSequencer.cancelTurn` in `backend/src/utils/sonioxDuplexLogic.ts`.
+    public func cancelTurn(turnId: Int) -> Bool {
+        if current == turnId {
+            current = nil
+            advance()
+            return true
+        }
+        if let entry = queued.removeValue(forKey: turnId) {
+            queuedChunkCount = max(0, queuedChunkCount - entry.chunks.count)
+            return true
+        }
+        return false
+    }
+
     public func cancelAll() -> [Int] {
         var cancelled: [Int] = []
         if let current {
@@ -819,6 +839,7 @@ public final class SpokenAudioTurnSequencer {
         }
         let pendingQueued = queued.sorted { $0.value.order < $1.value.order }
         queued.removeAll()
+        queuedChunkCount = 0
         for (id, entry) in pendingQueued {
             cancelled.append(id)
             if let completed = entry.completed {
@@ -831,5 +852,6 @@ public final class SpokenAudioTurnSequencer {
     public func reset() {
         current = nil
         queued.removeAll()
+        queuedChunkCount = 0
     }
 }

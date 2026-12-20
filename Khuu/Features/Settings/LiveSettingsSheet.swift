@@ -358,7 +358,7 @@ public struct LiveSettingsSheet: View {
                 }
 
                 // Context & Glossary (400 char cap, debounced persistence)
-                Section(ls.contextSectionLabel) {
+                Section {
                     Picker(copy.scenePresetLabel, selection: $vm.settings.scenePreset) {
                         ForEach(LiveScenePreset.allCases) { scene in
                             Text(copy.scenePresets[scene] ?? scene.label).tag(scene)
@@ -372,6 +372,10 @@ public struct LiveSettingsSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: vm.settings.pausePacing) { _, _ in vm.persistSettings() }
+
+                    Toggle(ls.simultaneousSpeechLabel, isOn: $vm.settings.simultaneousSpeech)
+                        .disabled(!canUseSimultaneousSpeech)
+                        .onChange(of: vm.settings.simultaneousSpeech) { _, _ in vm.persistSettings() }
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -397,6 +401,26 @@ public struct LiveSettingsSheet: View {
                                 }
                                 scheduleGlossaryPersist()
                             }
+                    }
+                } header: {
+                    Text(ls.contextSectionLabel)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(ls.simultaneousSpeechHint)
+                            .thaiTextIfNeeded(ls.simultaneousSpeechHint, lineSpacing: 3)
+                        if !vm.settings.liveModel.supportsSimultaneousSpeech {
+                            Text(ls.simultaneousSonioxOnlyNotice)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                                .thaiTextIfNeeded(ls.simultaneousSonioxOnlyNotice, lineSpacing: 3)
+                        } else if !vm.settings.autoPlayAudio {
+                            Text(ls.voiceMutedNotice)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                                .thaiTextIfNeeded(ls.voiceMutedNotice, lineSpacing: 3)
+                        }
+                        if showsSimultaneousPolishNotice {
+                            Text(ls.simultaneousPolishNotice)
+                                .thaiTextIfNeeded(ls.simultaneousPolishNotice, lineSpacing: 3)
+                        }
                     }
                 }
 
@@ -534,6 +558,16 @@ public struct LiveSettingsSheet: View {
     }
 
     private var isManualTurnMode: Bool { vm.liveMode == "manual" }
+
+    private var canUseSimultaneousSpeech: Bool {
+        vm.settings.liveModel.supportsSimultaneousSpeech && vm.settings.autoPlayAudio
+    }
+
+    private var showsSimultaneousPolishNotice: Bool {
+        vm.settings.simultaneousSpeech
+            && canUseSimultaneousSpeech
+            && (vm.settings.liveModel == .sonioxGeminiPolish || vm.settings.liveTts == .gemini38Tts)
+    }
 
     private var effectiveStt: LiveSttBackend {
         guard vm.settings.liveModel.supportsSttSelection else { return vm.settings.liveStt }

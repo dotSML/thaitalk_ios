@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_SIMULTANEOUS_MIN_START_CHARS,
   FAST_IDLE_PENDING_STALE_MS,
   FAST_MANUAL_FINALIZE_MAX_SETTLE_MS,
   FAST_MANUAL_FINALIZE_SETTLE_MS,
@@ -9,12 +10,14 @@ import {
   FAST_TRANSLATION_TRAILING_SETTLE_MS,
   FAST_TRANSLATION_WAIT_AFTER_END_MS,
   FastLiveTranslationCoordinator,
+  SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS,
   SONIOX_TTS_MODEL,
   SONIOX_TTS_SAMPLE_RATE,
   buildSonioxFastStartConfig,
   buildSonioxTtsCancelMessage,
   buildSonioxTtsStreamConfig,
   buildSonioxTtsTextChunk,
+  extractSimultaneousStartChunk,
   hasTargetScriptForFastRelease,
   isInvalidFastTranslationFinal,
   isInvalidFastTranslationMidStream,
@@ -25,13 +28,20 @@ import {
   splitSonioxFastFrameTokens,
 } from './sonioxFastLiveLogic.ts';
 
-function createCoordinatorHarness() {
+function createCoordinatorHarness(
+  opts: {
+    simultaneousEnabled?: boolean;
+    simultaneousMinStartChars?: number;
+  } = {}
+) {
   let nowMs = 1000;
   let nextTimerId = 1;
   const timers = new Map<number, { fireAt: number; fn: () => void }>();
   const events: Array<string> = [];
 
   const coordinator = new FastLiveTranslationCoordinator({
+    simultaneousEnabled: opts.simultaneousEnabled,
+    simultaneousMinStartChars: opts.simultaneousMinStartChars,
     now: () => nowMs,
     setTimer: (fn, ms) => {
       const id = nextTimerId++;
@@ -56,6 +66,9 @@ function createCoordinatorHarness() {
       },
       onTurnEmpty: (turnId) => {
         events.push(`empty:${turnId}`);
+      },
+      onCancelTurnTts: (turnId) => {
+        events.push(`tts-cancel:${turnId}`);
       },
     },
   });
@@ -577,6 +590,194 @@ test('FastLiveTranslationCoordinator seals dispatched turns on echo-held speech,
   h.advance(FAST_IDLE_PENDING_STALE_MS + 100);
   h.coordinator.noteInputEmitted('th', 3, { sourceLang: 'th', targetLang: 'en' });
   assert.equal(h.events.length, 3);
+});
+
+test('extractSimultaneousStartChunk releases early on clause punctuation, splits Latin phrases at word boundaries, and keeps Thai graphemes intact', () => {
+  assert.equal(DEFAULT_SIMULTANEOUS_MIN_START_CHARS, 22);
+  assert.equal(SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS, 8);
+
+  // Empty/whitespace returns no emit
+  assert.deepEqual(extractSimultaneousStartChunk('', 'th'), {
+    emit: '',
+    remainder: '',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('   ', 'en'), {
+    emit: '',
+    remainder: '   ',
+  });
+
+  // Early clause comma release once prefix has >= 8 compact letters (Thai)
+  const thaiComma = extractSimultaneousStartChunk(
+    'สวัสดีครับ, ไปกินข้าวกันไหม',
+    'th'
+  );
+  assert.equal(thaiComma.emit, 'สวัสดีครับ, ');
+  assert.equal(thaiComma.remainder, 'ไปกินข้าวกันไหม');
+
+  // Short clause punctuation (< 8 compact chars) does NOT early-release a comma,
+  // but a complete short sentence ending in .!? may release.
+  const shortComma = extractSimultaneousStartChunk(
+    'Hi, there friend',
+    'en'
+  );
+  assert.equal(shortComma.emit, '');
+  assert.equal(shortComma.remainder, 'Hi, there friend');
+  assert.equal(shortComma.emit.endsWith(','), false);
+  const shortSentence = extractSimultaneousStartChunk(
+    'OK! Then we should go',
+    'en'
+  );
+  assert.equal(shortSentence.emit, 'OK! ');
+  assert.equal(shortSentence.remainder, 'Then we should go');
+
+  // Decimal point is never treated as a sentence release
+  assert.deepEqual(extractSimultaneousStartChunk('3.14', 'en', 20), {
+    emit: '',
+    remainder: '3.14',
+  });
+
+  // English / Estonian phrase boundary once >= minStartChars (whitespace split)
+  const english = extractSimultaneousStartChunk(
+    'Let us go to the market today',
+    'th'
+  );
+  assert.ok(english.emit.length >= DEFAULT_SIMULTANEOUS_MIN_START_CHARS);
+  assert.equal(english.emit + english.remainder, 'Let us go to the market today');
+  assert.equal(english.emit.endsWith(' ') || english.emit + english.remainder === english.emit, true);
+  assert.equal(english.remainder.trim().includes(' '), false);
+
+  const estonian = extractSimultaneousStartChunk(
+    'Palun räägi veel veidi aeglasemalt täna',
+    'en'
+  );
+  assert.ok(estonian.emit.length >= DEFAULT_SIMULTANEOUS_MIN_START_CHARS);
+  assert.equal(
+    estonian.emit + estonian.remainder,
+    'Palun räägi veel veidi aeglasemalt täna'
+  );
+  assert.equal(estonian.remainder.trim().includes(' '), false);
+
+  // Thai grapheme safety: never leave trailing leading vowel orphaned or split
+  // immediately before a combining tone/vowel mark.
+  const thaiMax = Math.max(DEFAULT_SIMULTANEOUS_MIN_START_CHARS + 12, 36);
+  const leadingVowelPending = 'ก'.repeat(thaiMax - 1) + 'เ' + 'ก' + 'ข';
+  const leadingSplit = extractSimultaneousStartChunk(leadingVowelPending, 'th');
+  assert.equal(leadingSplit.emit.endsWith('เ'), false, 'Must not orphan leading vowel');
+  assert.equal(leadingSplit.emit.endsWith('เก'), true);
+  assert.equal(leadingSplit.remainder, 'ข');
+
+  const combiningPending = 'ก'.repeat(thaiMax) + '\u0E31' + 'ข';
+  const combiningSplit = extractSimultaneousStartChunk(combiningPending, 'th');
+  assert.equal(combiningSplit.emit.endsWith('\u0E31'), true);
+  assert.equal(combiningSplit.remainder, 'ข');
+});
+
+test('FastLiveTranslationCoordinator streams simultaneous TTS mid-utterance before dispatch, never re-starts at dispatch, and finishes once', () => {
+  const h = createCoordinatorHarness({ simultaneousEnabled: true });
+
+  h.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  h.coordinator.pushTranslationDelta('partner', 'สวัสดีครับ,', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  h.coordinator.pushTranslationDelta('partner', 'ไปกินข้าวด้วยกันนะ', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+
+  // Both start and append happen BEFORE onTurnDispatched
+  assert.deepEqual(h.events, [
+    'out:1:สวัสดีครับ,',
+    'tts-start:1:th:สวัสดีครับ,',
+    'out:1:ไปกินข้าวด้วยกันนะ',
+    'tts-append:1:ไปกินข้าวด้วยกันนะ',
+  ]);
+
+  h.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  // No duplicate onStartTts and no duplicate append at dispatch
+  assert.equal(h.events.filter((e) => e.startsWith('tts-start:1')).length, 1);
+  assert.equal(h.events.filter((e) => e.startsWith('tts-append:1')).length, 1);
+
+  // Trailing post-<end> translation delta appends once and finishes after settle
+  h.advance(50);
+  h.coordinator.pushTranslationDelta('partner', 'นะครับ');
+  h.advance(FAST_TRANSLATION_TRAILING_SETTLE_MS + 10);
+  assert.equal(h.events.filter((e) => e.startsWith('tts-finish:1')).length, 1);
+  assert.equal(h.events.filter((e) => e.startsWith('tts-start:1')).length, 1);
+  assert.deepEqual(
+    h.events.filter((e) => e.startsWith('tts-append:1')),
+    ['tts-append:1:ไปกินข้าวด้วยกันนะ', 'tts-append:1:นะครับ']
+  );
+  assert.equal(
+    h.events[h.events.length - 1],
+    'tts-finish:1:สวัสดีครับ,ไปกินข้าวด้วยกันนะนะครับ'
+  );
+});
+
+test('FastLiveTranslationCoordinator never speaks echo-held simultaneous turns early, launches immediately on noteInputEmitted, and cancels open TTS on noteEchoDropped', () => {
+  const h = createCoordinatorHarness({ simultaneousEnabled: true });
+
+  // Echo-held: translation accumulates silently while activeUnheldTurnId is null
+  h.coordinator.noteLaneSpeechActivity('th');
+  h.coordinator.pushTranslationDelta('th', 'สวัสดีครับ,');
+  assert.deepEqual(h.events, [], 'Echo-held turn must not start mid-utterance TTS');
+
+  // Once released unheld, buffered translation flushes captions and starts TTS immediately
+  h.coordinator.noteInputEmitted('th', 5, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.deepEqual(h.events, [
+    'out:5:สวัสดีครับ,',
+    'tts-start:5:en:สวัสดีครับ,',
+  ]);
+
+  // Echo drop cancels the still-open mid-turn TTS stream before clearing state
+  h.coordinator.noteEchoDropped('th');
+  assert.equal(h.events[h.events.length - 1], 'tts-cancel:5');
+  h.advance(100);
+  h.coordinator.pushTranslationDelta('th', ' trailing');
+  h.advance(FAST_TRANSLATION_TRAILING_SETTLE_MS + 10);
+  assert.equal(h.events.length, 3);
+});
+
+test('FastLiveTranslationCoordinator updateTuning and setSimultaneousEnabled toggle clause streaming live', () => {
+  const h = createCoordinatorHarness({ simultaneousEnabled: false });
+
+  h.coordinator.noteInputEmitted('partner', 8, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  h.coordinator.pushTranslationDelta('partner', 'สวัสดีครับ,', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(h.events, ['out:8:สวัสดีครับ,']);
+
+  h.coordinator.setSimultaneousEnabled(true);
+  h.coordinator.updateTuning({
+    simultaneousEnabled: true,
+    simultaneousMinStartChars: 12,
+  });
+  h.coordinator.pushTranslationDelta('partner', ' ไปกินข้าวกันไหม', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  // Turn already buffered its opening prefix before enabling, so the next delta
+  // triggers a fresh start with the buffered pending translation on this push.
+  assert.ok(
+    h.events.some((e) => e.startsWith('tts-start:8:th:')),
+    `Expected simultaneous TTS start after live toggle, got ${JSON.stringify(h.events)}`
+  );
+  assert.ok(h.events.some((e) => e.startsWith('tts-append:8:')));
 });
 
 test('hasTargetScriptForFastRelease and Fast Live validators pass loanwords and catch echoes/directives/bloat', () => {

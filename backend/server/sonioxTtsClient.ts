@@ -16,7 +16,8 @@ const SONIOX_TTS_CONNECT_TIMEOUT_MS = 4_500;
 const SONIOX_TTS_HEDGE_DELAY_MS = 750;
 const SONIOX_TTS_PING_INTERVAL_MS = 15_000;
 const SONIOX_TTS_STREAM_IDLE_TIMEOUT_MS = 12_000;
-const SONIOX_TTS_STREAM_MAX_TIMEOUT_MS = 30_000;
+export const SONIOX_TTS_STREAM_MAX_TIMEOUT_MS = 30_000;
+export const SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS = 120_000;
 const SONIOX_TTS_MAX_CONCURRENT_STREAMS = 5;
 /**
  * Coalesce small streaming 24 kHz 16-bit mono PCM packets into smooth >= 100ms
@@ -99,6 +100,10 @@ export interface SonioxTtsWebSocketClientOptions {
   hedgeDelayMs?: number;
   pingIntervalMs?: number;
   streamIdleTimeoutMs?: number;
+  /** Rolling max-lifetime timeout refresh window (defaults to 30 s; exposed for deterministic tests). */
+  streamMaxTimeoutMs?: number;
+  /** Hard absolute stream ceiling regardless of refreshes (defaults to 120 s; exposed for deterministic tests). */
+  streamAbsoluteMaxTimeoutMs?: number;
   pcmCoalesceMaxWaitMs?: number;
   streamIdPrefix?: string;
   logPrefix?: string;
@@ -122,6 +127,8 @@ export class SonioxTtsWebSocketClient {
   private readonly hedgeDelayMs: number;
   private readonly pingIntervalMs: number;
   private readonly streamIdleTimeoutMs: number;
+  private readonly streamMaxTimeoutMs: number;
+  private readonly streamAbsoluteMaxTimeoutMs: number;
   private pcmCoalesceMaxWaitMs: number;
   private readonly streamIdPrefix: string;
   private readonly logPrefix: string;
@@ -153,6 +160,24 @@ export class SonioxTtsWebSocketClient {
       options.pingIntervalMs ?? SONIOX_TTS_PING_INTERVAL_MS;
     this.streamIdleTimeoutMs =
       options.streamIdleTimeoutMs ?? SONIOX_TTS_STREAM_IDLE_TIMEOUT_MS;
+    this.streamMaxTimeoutMs =
+      typeof options.streamMaxTimeoutMs === 'number' &&
+      Number.isFinite(options.streamMaxTimeoutMs) &&
+      options.streamMaxTimeoutMs > 0
+        ? Math.round(options.streamMaxTimeoutMs)
+        : SONIOX_TTS_STREAM_MAX_TIMEOUT_MS;
+    this.streamAbsoluteMaxTimeoutMs =
+      typeof options.streamAbsoluteMaxTimeoutMs === 'number' &&
+      Number.isFinite(options.streamAbsoluteMaxTimeoutMs) &&
+      options.streamAbsoluteMaxTimeoutMs > 0
+        ? Math.max(
+            this.streamMaxTimeoutMs,
+            Math.round(options.streamAbsoluteMaxTimeoutMs)
+          )
+        : Math.max(
+            this.streamMaxTimeoutMs,
+            SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS
+          );
     this.pcmCoalesceMaxWaitMs =
       options.pcmCoalesceMaxWaitMs ?? SONIOX_TTS_PCM_COALESCE_MAX_WAIT_MS;
     this.streamIdPrefix = options.streamIdPrefix ?? 'fast';
@@ -634,6 +659,32 @@ export class SonioxTtsWebSocketClient {
     }, this.streamIdleTimeoutMs);
   }
 
+  /**
+   * Refreshes a stream's rolling max-lifetime timer on start / appendText / finishText
+   * so an actively progressing multi-clause simultaneous monologue never hits a static
+   * 30 s kill timer, while bounding every extension to the 120 s absolute ceiling.
+   */
+  private refreshMaxTimer(stream: ActiveTtsStream): void {
+    if (stream.maxTimer) {
+      clearTimeout(stream.maxTimer);
+      stream.maxTimer = null;
+    }
+    const elapsedMs = Math.max(0, Date.now() - stream.startedAt);
+    const remainingAbsoluteMs =
+      this.streamAbsoluteMaxTimeoutMs - elapsedMs;
+    const delayMs = Math.max(
+      0,
+      Math.min(this.streamMaxTimeoutMs, remainingAbsoluteMs)
+    );
+    stream.maxTimer = setTimeout(() => {
+      stream.maxTimer = null;
+      if (!stream.settled) {
+        this.sendCancelFrame(stream);
+        this.settleStream(stream, true);
+      }
+    }, delayMs);
+  }
+
   private pushPcmChunk(stream: ActiveTtsStream, audioBase64: string): void {
     const raw = Buffer.from(audioBase64, 'base64');
     if (raw.length === 0) return;
@@ -840,12 +891,7 @@ export class SonioxTtsWebSocketClient {
     this.streamsById.set(streamId, stream);
     this.streamIdByTurn.set(params.turnId, streamId);
     this.resetIdleTimer(stream);
-    stream.maxTimer = setTimeout(() => {
-      if (!stream.settled) {
-        this.sendCancelFrame(stream);
-        this.settleStream(stream, true);
-      }
-    }, SONIOX_TTS_STREAM_MAX_TIMEOUT_MS);
+    this.refreshMaxTimer(stream);
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.flushStreamQueue(stream);
@@ -870,6 +916,7 @@ export class SonioxTtsWebSocketClient {
       return;
     }
     this.resetIdleTimer(stream);
+    this.refreshMaxTimer(stream);
     stream.accumulatedText += delta;
     stream.pendingPayloads.push({
       raw: JSON.stringify(
@@ -896,6 +943,7 @@ export class SonioxTtsWebSocketClient {
     }
     stream.textEnded = true;
     this.resetIdleTimer(stream);
+    this.refreshMaxTimer(stream);
     stream.pendingPayloads.push({
       raw: JSON.stringify(
         buildSonioxTtsTextChunk({

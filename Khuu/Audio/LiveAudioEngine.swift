@@ -121,6 +121,13 @@ public struct AudioCaptureConfig: Sendable {
     public var dualRouteSplitActive: Bool = false
     public var stereoEarbudSplitActive: Bool = false
     public var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
+    /// True when output is isolated in earbuds/headphones (Shared AirPods, Headset / AirPods,
+    /// or DualRoute earbuds-only) and can never acoustically bleed into the microphone.
+    public var headsetOutputIsolated: Bool = false
+    /// Simultaneous Speech: stream translated clauses mid-utterance with Soniox real-time voice.
+    public var simultaneousSpeech: Bool = false
+    /// Speakerphone output ducking target gain while simultaneous playback overlaps local speech.
+    public var simultaneousSpeakerDuckGain: Double = 0.62
     /// Stop streaming redundant zero-PCM frames after this much closed-gate silence.
     /// `0` disables idle pausing. Local VAD/speech gate keeps running at full 50 Hz.
     public var idleSilencePauseMs: Double = 15_000
@@ -409,6 +416,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var pendingBargeFlushMixer: AVAudioMixerNode?
     private var pendingBargeFlushRestoreVolume: Float?
     private var bargeFlushGeneration: UInt64 = 0
+    private var lastAppliedPlayerDuck: Float = 1.0
     private var configChangeToken: NSObjectProtocol?
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
@@ -417,6 +425,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     // Owned exclusively by dspQueue
     private var continuousClosedGateSilenceMs: Double = 0
     private var isIdleSilencePaused: Bool = false
+    private var duckEnvelope = SimultaneousDuckingEnvelope()
 
     private struct TapBufferPoolFormatKey: Hashable {
         let sampleRate: Double
@@ -719,6 +728,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         ambientAnalyzer.reset()
         echoShield.reset()
         speechGate.reset()
+        resetSimultaneousDuckingOnQueue()
         _ = try? KhuuObjCException.perform {
             self.engine?.inputNode.removeTap(onBus: 0)
         }
@@ -1369,6 +1379,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         cancelPendingBargeFlushOnQueue(restoreVolume: true)
         cancelPendingFlushWorkItemsOnQueue()
         clearTapBufferPool()
+        resetSimultaneousDuckingOnQueue()
         if let token = configChangeToken {
             NotificationCenter.default.removeObserver(token)
             configChangeToken = nil
@@ -2099,6 +2110,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
             return state.captureGeneration
         }
+        resetSimultaneousDuckingOnQueue()
         dspQueue.async { [weak self] in
             guard let self else { return }
             self.continuousClosedGateSilenceMs = 0
@@ -2253,6 +2265,61 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         )
     }
 
+    /// True when playback cannot acoustically leak into the microphone on this route:
+    /// isolated earbuds/headphones, Shared AirPods stereo pan-split, or DualRoute with no
+    /// speaker-lane playback. No active earbud buffer precondition: `modelResponding` can flip
+    /// true from simultaneous `outputTranscript` streaming before the first PCM buffer arrives.
+    internal static func isEarbudOnlyPlaybackMode(
+        config: AudioCaptureConfig,
+        activeSpeakerAudibleBuffers: Int,
+        activeEarbudBuffers _: Int
+    ) -> Bool {
+        config.headsetOutputIsolated
+            || config.stereoEarbudSplitActive
+            || (config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0)
+    }
+
+    /// Advances the smooth speakerphone ducking envelope on dspQueue and applies the gain only
+    /// to `speakerPlayerNode` / `bothPlayerNode` on audioQueue. Never touches mixer volumes.
+    private func stepSimultaneousDuckingOnDspQueue(
+        config: AudioCaptureConfig,
+        shouldDuck: Bool
+    ) {
+        let nextDuck = duckEnvelope.step(
+            shouldDuck: shouldDuck,
+            targetDuckGain: config.simultaneousSpeakerDuckGain,
+            frameMs: 20
+        )
+        let stereoEarbudSplit = config.stereoEarbudSplitActive
+        let headsetOutputIsolated = config.headsetOutputIsolated
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            guard abs(self.lastAppliedPlayerDuck - nextDuck) >= 0.015 else { return }
+            self.lastAppliedPlayerDuck = nextDuck
+            _ = try? KhuuObjCException.perform {
+                self.speakerPlayerNode?.volume = nextDuck
+                if !stereoEarbudSplit && !headsetOutputIsolated {
+                    self.bothPlayerNode?.volume = nextDuck
+                } else {
+                    // Isolated earbud routes never duck; restore any gain left from speakerphone.
+                    self.bothPlayerNode?.volume = 1.0
+                }
+            }
+        }
+    }
+
+    /// Must run on audioQueue. Restores player-node volumes and resets the dsp-owned envelope.
+    private func resetSimultaneousDuckingOnQueue() {
+        lastAppliedPlayerDuck = 1.0
+        _ = try? KhuuObjCException.perform {
+            speakerPlayerNode?.volume = 1.0
+            bothPlayerNode?.volume = 1.0
+        }
+        dspQueue.async { [weak self] in
+            self?.duckEnvelope.reset()
+        }
+    }
+
     private func processCopiedInputBufferOnDspQueue(_ inputBuffer: AVAudioPCMBuffer, generation: UInt64) {
         guard generation == activeDspGeneration,
               let targetFormat = captureTargetFormat else {
@@ -2401,6 +2468,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
 
             if config.turnMode == "manual" {
+                stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 let (updatedFloor, clippingRatio) = stateLock.withLockUnchecked { state -> (Double, Double) in
                     let meter = state.audioMeter.update(
                         frameRms: frameRms,
@@ -2451,9 +2519,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
 
             // Evaluate Echo Shield BEFORE adapting noiseFloor so speaker playback cannot poison noiseFloor upward.
-            // In DualRoute split mode, earbud-only playback does NOT leak into the built-in mic.
-            let earbudOnlyMode = (config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0 && activeEarbudBuffers > 0)
-                || (config.stereoEarbudSplitActive && activeEarbudBuffers > 0)
+            // Isolated earbud routes (Shared AirPods, Headset / AirPods, DualRoute earbuds-only) never leak
+            // into the built-in mic even when simultaneous `outputTranscript` flips modelResponding first.
+            let earbudOnlyMode = Self.isEarbudOnlyPlaybackMode(
+                config: config,
+                activeSpeakerAudibleBuffers: activeSpeakerAudibleBuffers,
+                activeEarbudBuffers: activeEarbudBuffers
+            )
             let shieldDecision = echoShield.evaluate(
                 EchoShieldInput(
                     nowMs: nowMs,
@@ -2493,6 +2565,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             if shieldDecision.shielded {
                 speechGate.onShielded()
+                stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 continuousClosedGateSilenceMs = 0
                 isIdleSilencePaused = false
                 let updateUI = shouldEmitUIUpdateOnDspQueue(
@@ -2535,6 +2608,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     isProcessorSpeech: config.neuralVadEnabled ? ambientSnap.isProcessorSpeech : false,
                     isRejectedNoise: config.neuralVadEnabled ? ambientSnap.isRejectedNoise : false,
                     playbackActive: playbackActiveNow,
+                    simultaneousMode: config.simultaneousSpeech,
                     nowMs: nowMs,
                     frameDurationMs: 20,
                     sampleRate: Double(sampleRate),
@@ -2545,6 +2619,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     config: config.speechGateConfig
                 )
             )
+            let shouldDuckSimultaneous = config.simultaneousSpeech
+                && speakerAudioPlaying
+                && gateResult.gateOpen
+                && !earbudOnlyMode
+            stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: shouldDuckSimultaneous)
 
             let modelOrPlaybackActive = modelResponding || playbackActiveNow
             if gateResult.gateOpen || modelOrPlaybackActive {
@@ -3073,6 +3152,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func flushLivePlaybackOnQueue() {
+        resetSimultaneousDuckingOnQueue()
         if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
             finishPendingBargeFlushOnQueue()
             return
@@ -3166,6 +3246,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         restoringVolume: Float?
     ) {
         cancelPendingFlushWorkItemsOnQueue()
+        resetSimultaneousDuckingOnQueue()
         speakerPlayerNode?.stop()
         earbudPlayerNode?.stop()
         bothPlayerNode?.stop()

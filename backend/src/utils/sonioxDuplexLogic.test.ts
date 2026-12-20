@@ -407,6 +407,37 @@ test('SpokenAudioTurnSequencer.cancelAll flushes active and queued audio and set
   assert.deepEqual(events, ['a1:a', 'c2', 'c1', 'c3']);
 });
 
+test('SpokenAudioTurnSequencer.cancelTurn cancels only the targeted current or queued turn and advances cleanly', () => {
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer({
+    emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+    emitComplete: (turnId, empty) =>
+      events.push(`c${turnId}${empty ? ':empty' : ''}`),
+  });
+
+  seq.pushAudio(1, 'a');
+  seq.pushAudio(2, 'b');
+  seq.pushAudio(3, 'c');
+  seq.pushAudio(3, 'd');
+  assert.equal(seq.speakingTurnId, 1);
+
+  // Queued cancel removes only Turn 2; current Turn 1 and Turn 3/other queued data stay intact
+  assert.equal(seq.cancelTurn(2), true);
+  assert.equal(seq.speakingTurnId, 1);
+  assert.equal(seq.hasQueuedAudio(), true);
+  assert.equal(seq.cancelTurn(99), false);
+
+  // Cancelling current Turn 1 advances immediately to queued Turn 3 without losing chunks
+  assert.equal(seq.cancelTurn(1), true);
+  assert.equal(seq.speakingTurnId, 3);
+  seq.complete(3, false);
+  assert.deepEqual(events, ['a1:a', 'a3:c', 'a3:d', 'c3']);
+
+  // Queued entry left behind after current cancellation still plays; complete(2) afterwards is clean
+  seq.complete(2, false);
+  assert.deepEqual(events, ['a1:a', 'a3:c', 'a3:d', 'c3', 'c2']);
+});
+
 test('echo tracker rescues short real reply after confirmed playback end (e.g. "เอากาแฟ" after "เอากาแฟไหม") while still dropping echoes and AEC suffix leaks', () => {
   const h = createRouterHarness({ withEchoTracker: true });
   const tracker = h.tracker!;

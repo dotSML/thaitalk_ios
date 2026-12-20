@@ -41,6 +41,7 @@ export interface SessionInitFrame {
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
   partnerProfile?: PartnerProfile;
   partner_profile?: PartnerProfile;
   devConfig?: Partial<ServerDevConfig>;
@@ -75,12 +76,14 @@ export interface MemoryUpdateFrame {
   sessionGlossary?: string;
   scenePreset?: LiveScenePreset;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
 }
 
 export interface AmbientUpdateFrame {
   type: 'ambientUpdate';
   ambientNoisy?: boolean;
   aecActive?: boolean;
+  outputIsolated?: boolean;
 }
 
 export interface GatheringSpeakerUpdateFrame {
@@ -130,11 +133,13 @@ export interface SanitizedMemoryUpdate {
   sessionGlossary?: string;
   scenePreset?: LiveScenePreset;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
 }
 
 export interface SanitizedAmbientUpdate {
   ambientNoisy?: boolean;
   aecActive?: boolean;
+  outputIsolated?: boolean;
 }
 
 export interface SanitizedGatheringSpeakerUpdate {
@@ -414,6 +419,7 @@ export function sanitizeSessionInitFrame(raw: unknown): {
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
   partnerProfile?: PartnerProfile;
   devConfig?: Partial<ServerDevConfig>;
 } {
@@ -439,6 +445,10 @@ export function sanitizeSessionInitFrame(raw: unknown): {
   const scenePreset = sanitizeProtocolScenePreset(obj.scenePreset);
   const sessionGlossary = sanitizeProtocolGlossaryString(obj.sessionGlossary);
   const pausePacing = sanitizeProtocolPausePacing(obj.pausePacing);
+  const simultaneousSpeech =
+    typeof obj.simultaneousSpeech === 'boolean'
+      ? obj.simultaneousSpeech
+      : undefined;
   const partnerProfile = sanitizePartnerProfile(
     obj.partnerProfile ?? obj.partner_profile
   );
@@ -460,6 +470,7 @@ export function sanitizeSessionInitFrame(raw: unknown): {
     ...(scenePreset ? { scenePreset } : {}),
     ...(sessionGlossary !== undefined ? { sessionGlossary } : {}),
     ...(pausePacing ? { pausePacing } : {}),
+    ...(simultaneousSpeech !== undefined ? { simultaneousSpeech } : {}),
     ...(partnerProfile ? { partnerProfile } : {}),
     ...(devConfig ? { devConfig } : {}),
   };
@@ -483,11 +494,16 @@ export function sanitizeMemoryUpdateFrame(
   const sessionGlossary = sanitizeProtocolGlossaryString(obj.sessionGlossary);
   const scenePreset = sanitizeProtocolScenePreset(obj.scenePreset);
   const pausePacing = sanitizeProtocolPausePacing(obj.pausePacing);
+  const simultaneousSpeech =
+    typeof obj.simultaneousSpeech === 'boolean'
+      ? obj.simultaneousSpeech
+      : undefined;
   if (
     !speakerMemory &&
     sessionGlossary === undefined &&
     !scenePreset &&
-    !pausePacing
+    !pausePacing &&
+    simultaneousSpeech === undefined
   ) {
     return undefined;
   }
@@ -496,6 +512,7 @@ export function sanitizeMemoryUpdateFrame(
     ...(sessionGlossary !== undefined ? { sessionGlossary } : {}),
     ...(scenePreset ? { scenePreset } : {}),
     ...(pausePacing ? { pausePacing } : {}),
+    ...(simultaneousSpeech !== undefined ? { simultaneousSpeech } : {}),
   };
 }
 
@@ -512,12 +529,19 @@ export function sanitizeAmbientUpdateFrame(
     typeof obj.ambientNoisy === 'boolean' ? obj.ambientNoisy : undefined;
   const aecActive =
     typeof obj.aecActive === 'boolean' ? obj.aecActive : undefined;
-  if (ambientNoisy === undefined && aecActive === undefined) {
+  const outputIsolated =
+    typeof obj.outputIsolated === 'boolean' ? obj.outputIsolated : undefined;
+  if (
+    ambientNoisy === undefined &&
+    aecActive === undefined &&
+    outputIsolated === undefined
+  ) {
     return undefined;
   }
   return {
     ...(ambientNoisy !== undefined ? { ambientNoisy } : {}),
     ...(aecActive !== undefined ? { aecActive } : {}),
+    ...(outputIsolated !== undefined ? { outputIsolated } : {}),
   };
 }
 

@@ -85,6 +85,8 @@ public final class ConversationViewModel {
     private var runtimeEchoLeakUntilUptimeMs: Double = 0
     private var runtimeEchoLeakTriggerCount: Int = 0
     private var lastEchoLeakTriggerUptimeMs: Double = 0
+    private var simultaneousEchoHoldUntilUptimeMs: Double = 0
+    private var simultaneousEchoRecoveryTask: Task<Void, Never>?
     private var committedTurnCount: Int = 0
     private var turnsRevision: UInt64 = 0
     private var cachedCarPlayHistorySlice: [ConversationTurn] = []
@@ -126,6 +128,20 @@ public final class ConversationViewModel {
 
     private var isRuntimeEchoLeakActive: Bool {
         runtimeEchoLeakUntilUptimeMs > ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    /// Simultaneous Speech uses its own fixed 45 s echo-leak cooldown matching the
+    /// server's SIMULTANEOUS_ECHO_COOLDOWN_MS (independent of the escalating
+    /// full-duplex latch so mid-utterance TTS never resumes out of sync).
+    private var isSimultaneousEchoHoldActive: Bool {
+        simultaneousEchoHoldUntilUptimeMs > ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    /// Earbud/headphone routes whose output is acoustically isolated from the microphone.
+    private var isIsolatedEarbudRoute: Bool {
+        audioRoute.effectiveProfile == .sharedAirPods
+            || audioRoute.effectiveProfile == .headsetEarbuds
+            || (audioRoute.effectiveProfile == .dualRouteWhisper && settings.dualRouteOutputPolicy == .earbudsOnly)
     }
 
     public init(
@@ -337,13 +353,15 @@ public final class ConversationViewModel {
             }
             if previous.sessionGlossary != settings.sessionGlossary
                 || previous.scenePreset != settings.scenePreset
-                || previous.pausePacing != settings.pausePacing {
+                || previous.pausePacing != settings.pausePacing
+                || previous.simultaneousSpeech != settings.simultaneousSpeech {
                 ws.send(
                     .memoryUpdate(
                         speakerMemory: speakerMemory,
                         sessionGlossary: settings.sessionGlossary,
                         scenePreset: settings.scenePreset,
-                        pausePacing: settings.pausePacing
+                        pausePacing: settings.pausePacing,
+                        simultaneousSpeech: settings.simultaneousSpeech
                     )
                 )
             }
@@ -366,7 +384,8 @@ public final class ConversationViewModel {
                     speakerMemory: speakerMemory,
                     sessionGlossary: settings.sessionGlossary,
                     scenePreset: settings.scenePreset,
-                    pausePacing: settings.pausePacing
+                    pausePacing: settings.pausePacing,
+                    simultaneousSpeech: settings.simultaneousSpeech
                 )
             )
         }
@@ -420,13 +439,16 @@ public final class ConversationViewModel {
     }
 
     public func applyAudioProfile(_ profile: KhuuAudioProfile) {
-        resetRuntimeEchoLeakState()
+        resetRuntimeEchoLeakState(resetSimultaneousHold: false)
         preferredAudioProfile = profile
         persistence.saveAudioProfileRaw(profile.rawValue)
         audioRoute.setPreferredProfile(
             profile,
             intent: liveMode == "manual" ? .handheldDirectional : .tabletopFarField
         )
+        if isIsolatedEarbudRoute {
+            resetSimultaneousEchoHold()
+        }
         syncAudioConfig()
     }
 
@@ -513,8 +535,10 @@ public final class ConversationViewModel {
     public func handleAudioRouteDidChange() {
         // A route change (e.g. speakerphone -> AirPods/headphones) invalidates a prior
         // echo-leak latch; give acoustic AEC/full-duplex another chance instead of staying
-        // half-duplex for the rest of a long session.
-        resetRuntimeEchoLeakState()
+        // half-duplex for the rest of a long session. Simultaneous Speech's 45 s cooldown
+        // clears early only when moving to an acoustically isolated earbud route, matching
+        // the server (which clears its hold on `outputIsolated: true`).
+        resetRuntimeEchoLeakState(resetSimultaneousHold: isIsolatedEarbudRoute)
         if audioRoute.activeProfile == .sharedAirPods,
            let notice = audioRoute.fallbackNotice {
             if notice != lastSharedAirPodsNoticeShown {
@@ -530,6 +554,13 @@ public final class ConversationViewModel {
             // so the server's inputSampleRate always matches captured PCM.
             activeSessionSampleRateHz = desiredRate
             syncAudioConfig()
+            ws.send(
+                .ambientUpdate(
+                    ambientNoisy: diagnostics.isAmbientNoisy,
+                    aecActive: diagnostics.aecActive,
+                    outputIsolated: isIsolatedEarbudRoute
+                )
+            )
             audioEngine.startCapture(clearManualBuffer: false)
             ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
             ws.forceReconnect(reason: .sampleRateChanged)
@@ -538,6 +569,13 @@ public final class ConversationViewModel {
         }
         syncAudioConfig()
         if isAutoLiveActive {
+            ws.send(
+                .ambientUpdate(
+                    ambientNoisy: diagnostics.isAmbientNoisy,
+                    aecActive: diagnostics.aecActive,
+                    outputIsolated: isIsolatedEarbudRoute
+                )
+            )
             syncCarPlaySurfaces(immediate: true)
         }
     }
@@ -1137,6 +1175,7 @@ public final class ConversationViewModel {
         diagnostics.wsReconnectCount = 0
         diagnostics.activeEngine = nil
         diagnostics.engineSubMode = nil
+        diagnostics.simultaneousActive = false
         diagnostics.isStreamStalled = false
         diagnostics.lastGuardrailReason = nil
         activeHealthBanner = nil
@@ -1177,12 +1216,21 @@ public final class ConversationViewModel {
         }
     }
 
-    private func resetRuntimeEchoLeakState() {
+    private func resetRuntimeEchoLeakState(resetSimultaneousHold: Bool = true) {
         echoLeakRecoveryTask?.cancel()
         echoLeakRecoveryTask = nil
         runtimeEchoLeakUntilUptimeMs = 0
         runtimeEchoLeakTriggerCount = 0
         lastEchoLeakTriggerUptimeMs = 0
+        if resetSimultaneousHold {
+            resetSimultaneousEchoHold()
+        }
+    }
+
+    private func resetSimultaneousEchoHold() {
+        simultaneousEchoRecoveryTask?.cancel()
+        simultaneousEchoRecoveryTask = nil
+        simultaneousEchoHoldUntilUptimeMs = 0
     }
 
     private func updateEchoShieldFullDuplex() {
@@ -1191,7 +1239,7 @@ public final class ConversationViewModel {
             diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
                 turnMode: liveMode ?? "auto",
                 sessionModel: sessionModel,
-                aecActive: effectiveAec,
+                aecActive: effectiveAec || isIsolatedEarbudRoute,
                 runtimeEchoLeak: isRuntimeEchoLeakActive,
                 duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
             )
@@ -1212,7 +1260,8 @@ public final class ConversationViewModel {
             self.ws.send(
                 .ambientUpdate(
                     ambientNoisy: self.diagnostics.isAmbientNoisy,
-                    aecActive: self.diagnostics.aecActive
+                    aecActive: self.diagnostics.aecActive,
+                    outputIsolated: self.isIsolatedEarbudRoute
                 )
             )
         }
@@ -1849,7 +1898,13 @@ public final class ConversationViewModel {
                     }
                     if self.isAutoLiveActive {
                         self.ws.updateOptions(self.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
-                        self.ws.send(.ambientUpdate(ambientNoisy: isNoisy, aecActive: self.diagnostics.aecActive))
+                        self.ws.send(
+                            .ambientUpdate(
+                                ambientNoisy: isNoisy,
+                                aecActive: self.diagnostics.aecActive,
+                                outputIsolated: self.isIsolatedEarbudRoute
+                            )
+                        )
                     }
                 }
             },
@@ -1976,12 +2031,14 @@ public final class ConversationViewModel {
             if event.gateOpen {
                 self.lastFrameSpeechAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if self.liveMode == "auto" && !self.isMicMuted && handshakeReady &&
-                    (self.liveState == .listening || self.liveState == .speaking) {
+                    (self.liveState == .listening || self.liveState == .speaking || self.liveState == .translating) {
                     self.updateLiveState(.speaking)
                 }
             } else if self.liveMode == "auto" && !self.isMicMuted && handshakeReady &&
                         self.liveState == .speaking {
-                self.updateLiveState(.listening)
+                self.updateLiveState(
+                    self.turnBuffer.hasAnyOutput || self.isPlayingLiveAudio ? .translating : .listening
+                )
             }
         }
     }
@@ -2015,6 +2072,15 @@ public final class ConversationViewModel {
                 || activeEngine == "soniox-direct"
                 || activeEngine == "gemini_live_translate"
             syncAudioConfig()
+            if liveMode != nil {
+                ws.send(
+                    .ambientUpdate(
+                        ambientNoisy: diagnostics.isAmbientNoisy,
+                        aecActive: diagnostics.aecActive,
+                        outputIsolated: isIsolatedEarbudRoute
+                    )
+                )
+            }
             if liveMode == "auto" {
                 updateLiveState(isMicMuted ? .muted : .listening)
                 handshakeBuffer.markReadyAndDrain(
@@ -2151,7 +2217,7 @@ public final class ConversationViewModel {
                     diagnostics.firstAudioLatencyMs = max(0, nowMs - committedAt)
                 }
             }
-            if liveMode == "auto" && !isMicMuted {
+            if liveMode == "auto" && !isMicMuted && (liveState != .speaking || !isVoiceDetected) {
                 updateLiveState(.translating)
             }
             if isAutoLiveActive {
@@ -2177,7 +2243,9 @@ public final class ConversationViewModel {
             let turnSeq, let segmentId
         ):
             lastTurnCommitMonotonicMs = nil
-            playbackProgressTracker.markStreamCompleted(turnId: turnId)
+            if let terminalUpdate = playbackProgressTracker.markStreamCompleted(turnId: turnId) {
+                sendPlaybackProgressUpdates([terminalUpdate])
+            }
             audioEngine.notifyTurnCompleted()
             volatileDebounceTask?.cancel()
             volatileDebounceTask = nil
@@ -2304,6 +2372,17 @@ public final class ConversationViewModel {
                 default: cooldownMs = 150_000
                 }
                 runtimeEchoLeakUntilUptimeMs = nowUptimeMs + cooldownMs
+                simultaneousEchoHoldUntilUptimeMs = nowUptimeMs + 45_000
+                simultaneousEchoRecoveryTask?.cancel()
+                let expectedGen = sessionGeneration
+                simultaneousEchoRecoveryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(45_000))
+                    guard !Task.isCancelled, let self else { return }
+                    self.simultaneousEchoRecoveryTask = nil
+                    guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }
+                    guard !self.isSimultaneousEchoHoldActive else { return }
+                    self.syncAudioConfig()
+                }
                 diagnostics.isFullDuplex = false
                 syncAudioConfig()
                 scheduleEchoLeakRecovery(cooldownMs: cooldownMs)
@@ -2819,7 +2898,8 @@ public final class ConversationViewModel {
             gatheringAutoClone: settings.gatheringAutoClone,
             textOnly: !settings.autoPlayAudio,
             devConfig: effectiveServerDevConfig(),
-            partnerProfile: settings.partnerProfile
+            partnerProfile: settings.partnerProfile,
+            simultaneousSpeech: settings.simultaneousSpeech && settings.liveModel.supportsSimultaneousSpeech
         )
         sessionOptionsSnapshot.withLock { $0 = options }
         return options
@@ -2838,9 +2918,10 @@ public final class ConversationViewModel {
             cfg.narrowbandMode = audioRoute.isNarrowbandHardware
         }
         cfg.dualRouteTopology = audioRoute.dualRouteTopology
-        cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
         cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
             && audioRoute.dualRouteTopology.supportsIndependentSplit
+        cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
+        cfg.headsetOutputIsolated = isIsolatedEarbudRoute
         let activeEngineId = diagnostics.activeEngine ?? ""
         let sessionModel = diagnostics.sessionModel ?? ""
         let isSonioxActiveEngine =
@@ -2921,17 +3002,33 @@ public final class ConversationViewModel {
             diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
                 turnMode: liveMode ?? "auto",
                 sessionModel: sessionModel,
-                aecActive: effectiveAec,
+                aecActive: effectiveAec || isIsolatedEarbudRoute,
                 runtimeEchoLeak: isRuntimeEchoLeakActive,
                 duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
             )
         }
+        let effectiveSimultaneous = settings.simultaneousSpeech
+            && settings.autoPlayAudio
+            && (liveMode ?? "auto") == "auto"
+            && settings.liveModel.supportsSimultaneousSpeech
+            && !isSimultaneousEchoHoldActive
+            && (effectiveAec || isIsolatedEarbudRoute)
+        if effectiveSimultaneous {
+            // Keep full-duplex active while simultaneous mid-utterance output plays
+            // even if the longer escalating full-duplex echo latch is still settling.
+            diagnostics.isFullDuplex = true
+        }
         cfg.fullDuplex = diagnostics.isFullDuplex
+        cfg.simultaneousSpeech = effectiveSimultaneous
+        cfg.simultaneousSpeakerDuckGain = devSettings.enabled
+            ? devSettings.client.simultaneousSpeakerDuckGain
+            : 0.62
 
         diagnostics.aecActive = effectiveAec
         diagnostics.isBluetoothRoute = audioRoute.isBluetoothRoute
         diagnostics.narrowbandDetected = cfg.narrowbandMode
         diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive || cfg.stereoEarbudSplitActive
+        diagnostics.simultaneousActive = effectiveSimultaneous
         audioEngine.updateConfig(cfg)
     }
 

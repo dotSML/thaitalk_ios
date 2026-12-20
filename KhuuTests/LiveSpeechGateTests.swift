@@ -481,4 +481,61 @@ final class LiveSpeechGateTests: XCTestCase {
         }
         XCTAssertTrue(barge.gateOpen)
     }
+
+    func testSimultaneousModeKeepsOpenGateAcrossPlaybackStartWhileDefaultCloses() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let openFrame = makeToneBase64(amplitude: 0.2)
+        let quietFrame = makeToneBase64(amplitude: 0.0002)
+        let config = LiveSpeechGateConfig(hangoverMs: 1_900, playbackHangoverMs: 700, preRollMs: 400, minOnsetMs: 20)
+
+        func run(simultaneousMode: Bool) -> (opened: Bool, afterPlaybackStart: Bool) {
+            let gate = LiveSpeechGate(initialConfig: config)
+            let opened = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: openFrame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.08,
+                    noiseFloor: 0.001,
+                    isProcessorSpeech: true,
+                    playbackActive: false,
+                    simultaneousMode: simultaneousMode,
+                    nowMs: 0,
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            let afterPlaybackStart = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: quietFrame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0005,
+                    noiseFloor: 0.001,
+                    playbackActive: true,
+                    simultaneousMode: simultaneousMode,
+                    nowMs: 20,
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            return (opened.gateOpen, afterPlaybackStart.gateOpen)
+        }
+
+        let simultaneous = run(simultaneousMode: true)
+        XCTAssertTrue(simultaneous.opened)
+        XCTAssertTrue(
+            simultaneous.afterPlaybackStart,
+            "simultaneousMode must clamp hangover instead of closing on playback start mid-utterance"
+        )
+
+        let legacy = run(simultaneousMode: false)
+        XCTAssertTrue(legacy.opened)
+        XCTAssertFalse(
+            legacy.afterPlaybackStart,
+            "default mode must preserve immediate close on quiet playback start"
+        )
+    }
 }

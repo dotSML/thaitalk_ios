@@ -20,6 +20,7 @@
       "scenePreset": "dining",
       "sessionGlossary": "ผัดกะเพรา, ส้มตำ",
       "pausePacing": "normal",
+      "simultaneousSpeech": false,
       "devConfig": {
         "bargeInEnabled": false,
         "emitTurnTelemetry": true
@@ -72,7 +73,8 @@
       "type": "memoryUpdate",
       "scenePreset": "travel",
       "pausePacing": "relaxed",
-      "sessionGlossary": "Suvarnabhumi"
+      "sessionGlossary": "Suvarnabhumi",
+      "simultaneousSpeech": true
     },
     {
       "type": "ambientUpdate",

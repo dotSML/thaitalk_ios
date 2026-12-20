@@ -27,6 +27,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let devConfig: ServerDevConfig?
     public let walkieMemberToken: String?
     public let partnerProfile: PartnerProfile?
+    public let simultaneousSpeech: Bool
 
     public init(
         direction: LiveDirection,
@@ -52,7 +53,8 @@ public struct LiveSessionStartOptions: Sendable {
         textOnly: Bool = false,
         devConfig: ServerDevConfig? = nil,
         walkieMemberToken: String? = nil,
-        partnerProfile: PartnerProfile? = nil
+        partnerProfile: PartnerProfile? = nil,
+        simultaneousSpeech: Bool = false
     ) {
         self.direction = direction
         self.partnerLang = partnerLang
@@ -78,6 +80,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.devConfig = devConfig
         self.walkieMemberToken = walkieMemberToken
         self.partnerProfile = partnerProfile
+        self.simultaneousSpeech = simultaneousSpeech
     }
 }
 
@@ -509,6 +512,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         if options.textOnly {
             items.append(URLQueryItem(name: "textOnly", value: "1"))
         }
+        if options.simultaneousSpeech {
+            items.append(URLQueryItem(name: "simultaneous", value: "1"))
+        }
         return KhuuURLBuilder.buildWebSocketURL(
             baseURLString: baseURLString,
             path: "/ws/live-translate",
@@ -584,7 +590,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             sessionGlossary: options.sessionGlossary,
             pausePacing: options.pausePacing,
             devConfig: options.devConfig,
-            partnerProfile: options.partnerProfile
+            partnerProfile: options.partnerProfile,
+            simultaneousSpeech: options.simultaneousSpeech
         )
         let taskBox = TaskBox(wsTask)
         let initText = try? initFrame.encodeJSON()

@@ -70,6 +70,13 @@ public struct LiveDiagnosticsHudView: View {
                     .padding(.vertical, 1)
                     .background((diagnostics.isFullDuplex ? Tw.emerald500 : Tw.amber500).opacity(0.28), in: Capsule())
 
+                if diagnostics.simultaneousActive {
+                    Text("SIM")
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Tw.violet600.opacity(0.35), in: Capsule())
+                }
+
                 // Mini RMS meter
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
@@ -138,6 +145,7 @@ public struct LiveDiagnosticsHudView: View {
                     Text("RECONN \(diagnostics.reconnectAttempts)")
                     Text("RTT \(diagnostics.wsRttMs.map { "\(Int($0))ms" } ?? "—")")
                     Text("AEC \(diagnostics.aecActive ? "ON" : "OFF")")
+                    Text("SIM \(diagnostics.simultaneousActive ? "ON" : "OFF")")
                 }
 
                 FlowLayout(spacing: 10, alignment: .leading) {
@@ -216,6 +224,7 @@ public struct LiveDiagnosticsHudView: View {
             let rttMs: Double?
             let fullDuplex: Bool
             let aec: Bool
+            let simultaneousActive: Bool
             let rms: Double
             let floor: Double
             let gateOpen: Bool
@@ -256,6 +265,7 @@ public struct LiveDiagnosticsHudView: View {
             rttMs: diagnostics.wsRttMs,
             fullDuplex: diagnostics.isFullDuplex,
             aec: diagnostics.aecActive,
+            simultaneousActive: diagnostics.simultaneousActive,
             rms: diagnostics.frameRms,
             floor: diagnostics.noiseFloor,
             gateOpen: diagnostics.gateOpen,

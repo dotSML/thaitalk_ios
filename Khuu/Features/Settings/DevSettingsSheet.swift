@@ -39,6 +39,7 @@ public struct DevSettingsSheet: View {
             || shouldShow("Output Bus Gain", isModified: !DevSettingCatalog.approxEqual(draftClient.outputBusGain, d.outputBusGain))
             || shouldShow("TTS Onset Ramp", isModified: !DevSettingCatalog.approxEqual(draftClient.ttsOnsetRampMs, d.ttsOnsetRampMs))
             || shouldShow("Barge-In Fade Out", isModified: !DevSettingCatalog.approxEqual(draftClient.bargeInFadeOutMs, d.bargeInFadeOutMs))
+            || shouldShow("Simultaneous Speaker Duck", isModified: !DevSettingCatalog.approxEqual(draftClient.simultaneousSpeakerDuckGain, d.simultaneousSpeakerDuckGain))
             || shouldShow("Uncertain Confidence Threshold", isModified: !DevSettingCatalog.approxEqual(draftClient.uncertainConfidenceThreshold, d.uncertainConfidenceThreshold))
     }
 
@@ -70,6 +71,7 @@ public struct DevSettingsSheet: View {
             || shouldShow("Emit Turn Telemetry", isModified: draftServer.emitTurnTelemetry != nil)
             || shouldShow("Server Echo Guard", isModified: draftServer.echoGuardEnabled != nil)
             || shouldShow("Server Barge-In", isModified: draftServer.bargeInEnabled != nil)
+            || shouldShow("Simultaneous Start Chars", isModified: draftServer.simultaneousMinStartChars != nil)
     }
 
     public var body: some View {
@@ -126,6 +128,8 @@ public struct DevSettingsSheet: View {
                                    defaultVal: defaultClient.ttsOnsetRampMs, range: 0...500, step: 25)
                         stepperRow("Barge-In Fade Out", unit: "ms", value: $draftClient.bargeInFadeOutMs,
                                    defaultVal: defaultClient.bargeInFadeOutMs, range: 0...150, step: 5)
+                        stepperRow("Simultaneous Speaker Duck", unit: "×", decimals: 2, value: $draftClient.simultaneousSpeakerDuckGain,
+                                   defaultVal: defaultClient.simultaneousSpeakerDuckGain, range: 0.35...1.0, step: 0.05)
                         stepperRow("Uncertain Confidence Threshold", unit: "", decimals: 2, value: $draftClient.uncertainConfidenceThreshold,
                                    defaultVal: defaultClient.uncertainConfidenceThreshold, range: 0.50...0.95, step: 0.05)
                     }
@@ -266,6 +270,23 @@ public struct DevSettingsSheet: View {
                                     get: { draftServer.bargeInEnabled ?? false },
                                     set: { val in draftServer.bargeInEnabled = (val == false) ? nil : true }
                                   )) { draftServer.bargeInEnabled = nil }
+
+                        stepperRow(
+                            "Simultaneous Start Chars",
+                            unit: "chars",
+                            value: Binding(
+                                get: { Double(draftServer.simultaneousMinStartChars ?? ServerDevConfig.defaultSimultaneousMinStartChars) },
+                                set: { val in
+                                    let intVal = Int(val.rounded())
+                                    draftServer.simultaneousMinStartChars = (intVal == ServerDevConfig.defaultSimultaneousMinStartChars) ? nil : intVal
+                                }
+                            ),
+                            defaultVal: Double(ServerDevConfig.defaultSimultaneousMinStartChars),
+                            range: 8...80,
+                            step: 2,
+                            explicitModified: draftServer.simultaneousMinStartChars != nil,
+                            onReset: { draftServer.simultaneousMinStartChars = nil }
+                        )
                     }
                     .disabled(vm.capabilities?.devConfigEnabled == false)
                 }
@@ -310,6 +331,7 @@ public struct DevSettingsSheet: View {
             .onAppear {
                 draftClient = vm.devSettings.client
                 draftClient.outputBusGain = max(0.5, min(1.5, draftClient.outputBusGain))
+                draftClient.simultaneousSpeakerDuckGain = max(0.35, min(1.0, draftClient.simultaneousSpeakerDuckGain))
                 if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
                     draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
                 }
@@ -328,6 +350,7 @@ public struct DevSettingsSheet: View {
     private func commitDraftAndPersist() {
         var cleanClient = draftClient
         cleanClient.outputBusGain = max(0.5, min(1.5, cleanClient.outputBusGain))
+        cleanClient.simultaneousSpeakerDuckGain = max(0.35, min(1.0, cleanClient.simultaneousSpeakerDuckGain))
         cleanClient.echoPostPlaybackGateMs = max(0, min(800, cleanClient.echoPostPlaybackGateMs))
         cleanClient.speechGatePreRollMs = max(0, min(800, cleanClient.speechGatePreRollMs))
         cleanClient.speechGateMinOnsetMs = max(20, min(600, cleanClient.speechGateMinOnsetMs))
@@ -470,6 +493,7 @@ public enum DevSettingCatalog {
         if !approxEqual(client.ttsOnsetRampMs, defC.ttsOnsetRampMs) { count += 1 }
         if !approxEqual(client.bargeInFadeOutMs, defC.bargeInFadeOutMs) { count += 1 }
         if !approxEqual(client.playbackFirstBurstCushionMs, defC.playbackFirstBurstCushionMs) { count += 1 }
+        if !approxEqual(client.simultaneousSpeakerDuckGain, defC.simultaneousSpeakerDuckGain) { count += 1 }
 
         if server.maxEndpointDelayMs != nil { count += 1 }
         if server.sonioxRegion != nil { count += 1 }
@@ -478,6 +502,7 @@ public enum DevSettingCatalog {
         if server.emitTurnTelemetry != nil { count += 1 }
         if server.echoGuardEnabled != nil { count += 1 }
         if server.bargeInEnabled != nil { count += 1 }
+        if server.simultaneousMinStartChars != nil { count += 1 }
         return count
     }
 }

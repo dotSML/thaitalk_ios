@@ -260,11 +260,14 @@ struct CoreReducerTests {
         #expect(at600 == [.init(turnId: 7, playedMs: 500, durationMs: 500, audioEnded: false)])
         #expect(tracker.activeTurnId == 7)
 
-        tracker.markStreamCompleted(turnId: 7)
+        let terminalTurn7 = tracker.markStreamCompleted(turnId: 7)
+        #expect(terminalTurn7 == .init(turnId: 7, playedMs: 500, durationMs: 500, audioEnded: true))
         let afterComplete = tracker.tick(nowMs: 600)
-        #expect(afterComplete.first == .init(turnId: 7, playedMs: 500, durationMs: 500, audioEnded: true))
+        #expect(afterComplete.first?.turnId == 8)
+        #expect(afterComplete.first?.audioEnded == false)
         #expect(tracker.activeTurnId == 8)
 
+        tracker.markStreamCompleted(turnId: 8)
         let drained = tracker.setPlaybackActive(false, nowMs: 700)
         #expect(drained == [.init(turnId: 8, playedMs: 400, durationMs: 400, audioEnded: true)])
         #expect(!tracker.hasPendingTurns)

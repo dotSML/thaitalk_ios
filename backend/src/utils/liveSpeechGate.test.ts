@@ -486,6 +486,84 @@ test('LiveSpeechGate closes stale silent hangover immediately on playback onset 
   );
 });
 
+test('LiveSpeechGate simultaneousMode preserves open hangover across playback onset while default mode closes immediately on a quiet frame', () => {
+  const feedOpenSilentHangover = (gate: LiveSpeechGate) => {
+    gate.evaluateFrame({
+      pcmBase64: 'speech-1',
+      silenceBase64: 'ZERO',
+      samples16kLength: 640,
+      frameRms: 0.05,
+      noiseFloor: 0.003,
+      isProcessorSpeech: true,
+      playbackActive: false,
+    });
+    const pause = gate.evaluateFrame({
+      pcmBase64: 'pause-1',
+      silenceBase64: 'ZERO',
+      samples16kLength: 640,
+      frameRms: 0.003,
+      noiseFloor: 0.003,
+      isProcessorSpeech: false,
+      playbackActive: false,
+    });
+    assert.equal(pause.gateOpen, true);
+  };
+
+  // Default (turn-end) mode: quiet playback onset slams gate shut -> sends silence
+  const defaultGate = new LiveSpeechGate();
+  feedOpenSilentHangover(defaultGate);
+  const defaultOnset = defaultGate.evaluateFrame({
+    pcmBase64: 'speaker-onset',
+    silenceBase64: 'ZERO',
+    samples16kLength: 640,
+    frameRms: 0.015,
+    noiseFloor: 0.003,
+    isProcessorSpeech: false,
+    playbackActive: true,
+    simultaneousMode: false,
+  });
+  assert.equal(defaultOnset.gateOpen, false);
+  assert.deepEqual(defaultOnset.framesToSend, ['ZERO']);
+
+  // Simultaneous mode: same quiet onset clamps to playback hangover and stays open
+  const simultaneousGate = new LiveSpeechGate();
+  feedOpenSilentHangover(simultaneousGate);
+  const simultaneousOnset = simultaneousGate.evaluateFrame({
+    pcmBase64: 'speaker-onset',
+    silenceBase64: 'ZERO',
+    samples16kLength: 640,
+    frameRms: 0.015,
+    noiseFloor: 0.003,
+    isProcessorSpeech: false,
+    playbackActive: true,
+    simultaneousMode: true,
+  });
+  assert.equal(simultaneousOnset.gateOpen, true);
+  assert.deepEqual(simultaneousOnset.framesToSend, ['speaker-onset']);
+
+  // Hangover is still bounded by effectivePlaybackHangoverMs (not 1,900ms)
+  let openTailFrames = 0;
+  for (let i = 0; i < 30; i++) {
+    const res = simultaneousGate.evaluateFrame({
+      pcmBase64: `sim-tail-${i}`,
+      silenceBase64: 'ZERO',
+      samples16kLength: 640,
+      frameRms: 0.003,
+      noiseFloor: 0.003,
+      isProcessorSpeech: false,
+      playbackActive: true,
+      simultaneousMode: true,
+    });
+    if (res.gateOpen) openTailFrames += 1;
+    else break;
+  }
+  const expectedMaxTailFrames = Math.ceil(SPEECH_GATE_PLAYBACK_HANGOVER_MS / 40);
+  assert.ok(
+    openTailFrames > 0 && openTailFrames <= expectedMaxTailFrames,
+    `Expected simultaneous playback hangover <= ${expectedMaxTailFrames} frames, got ${openTailFrames}`
+  );
+});
+
 test('LiveSpeechGate trims idle 400ms pre-roll down to <=100ms immediately on playback onset', () => {
   const gate = new LiveSpeechGate();
 

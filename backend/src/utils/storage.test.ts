@@ -67,6 +67,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
         showPhonetics: false,
         voiceMode: 'turn-by-turn',
         darkMode: true,
+        simultaneousSpeech: 'yes',
       })
     );
     const loaded = loadUserSettings();
@@ -79,6 +80,7 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
     assert.equal(loaded.autoPlayAudio, true);
     assert.equal(loaded.showPhonetics, false);
     assert.equal(loaded.darkMode, true);
+    assert.equal(loaded.simultaneousSpeech, false);
     assert.equal(loaded.liveModel, 'soniox_gemini_polish');
     assert.equal(loaded.liveTts, 'soniox-tts-rt-v2');
     assert.equal('voiceMode' in loaded, false);
@@ -93,11 +95,21 @@ test('loadUserSettings validates schema strictly, clamps names, migrates legacy 
       darkMode: true,
       liveModel: 'soniox-direct',
       liveTts: 'soniox-tts-rt-v2',
+      simultaneousSpeech: true,
     });
     assert.equal(loadUserSettings().partnerLanguage, 'et');
     assert.equal(loadUserSettings().darkMode, true);
     assert.equal(loadUserSettings().liveModel, 'soniox-direct');
     assert.equal(loadUserSettings().liveTts, 'soniox-tts-rt-v2');
+    assert.equal(loadUserSettings().simultaneousSpeech, true);
+
+    // Default for simultaneousSpeech is false and invalid persisted values fall back cleanly
+    assert.equal(DEFAULT_SETTINGS.simultaneousSpeech, false);
+    store.set(
+      'khuu_user_settings_v1',
+      JSON.stringify({ ...DEFAULT_SETTINGS, simultaneousSpeech: 1 })
+    );
+    assert.equal(loadUserSettings().simultaneousSpeech, false);
 
     for (const modelId of [
       'soniox_sts_v6',

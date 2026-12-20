@@ -1,4 +1,6 @@
 
+import Foundation
+
 /// Pure noise-floor + clipping window accumulator extracted from `LiveAudioEngine`.
 public struct LiveAudioMeterState: Sendable, Equatable {
     public var noiseFloor: Double
@@ -87,5 +89,53 @@ public enum LiveAudioLevel {
     public static func gateLevel(rms: Double, gateOpen: Bool) -> Double {
         let level = normalizedLevel(rms: rms)
         return gateOpen ? level : level * 0.25
+    }
+}
+
+/// Pure, deterministic smoothing envelope for Simultaneous Speech tabletop speakerphone
+/// ducking. One-pole exponential smoothing toward `clamp(targetDuckGain, 0.35...1.0)` with
+/// ~60 ms attack when ducking and toward `1.0` with ~280 ms release when not ducking.
+/// Broken out of `LiveAudioEngine` so the float math is Linux-testable in `KhuuCore`.
+public struct SimultaneousDuckingEnvelope: Sendable, Equatable {
+    public static let minGain: Double = 0.35
+    public static let maxGain: Double = 1.0
+    public static let attackMs: Double = 60
+    public static let releaseMs: Double = 280
+
+    private var currentGain: Float = 1.0
+
+    public init() {}
+
+    /// Current smoothed gain in `0.35...1.0` (initially `1.0`).
+    public var gain: Float { currentGain }
+
+    /// Resets the envelope to unity gain and returns `1.0`.
+    @discardableResult
+    public mutating func reset() -> Float {
+        currentGain = 1.0
+        return currentGain
+    }
+
+    /// Advances the envelope by `frameMs` and returns the new gain in `0.35...1.0`.
+    /// Invalid/non-finite inputs are handled deterministically.
+    public mutating func step(
+        shouldDuck: Bool,
+        targetDuckGain: Double,
+        frameMs: Double = 20
+    ) -> Float {
+        let sanitizedTarget = targetDuckGain.isFinite ? targetDuckGain : Self.maxGain
+        let clampedTarget = min(Self.maxGain, max(Self.minGain, sanitizedTarget))
+        let target = Float(shouldDuck ? clampedTarget : Self.maxGain)
+        let safeFrameMs = (frameMs.isFinite && frameMs > 0) ? min(frameMs, 1_000) : 0
+        let timeConstantMs = shouldDuck ? Self.attackMs : Self.releaseMs
+        let alpha = safeFrameMs > 0
+            ? Float(1.0 - exp(-safeFrameMs / timeConstantMs))
+            : 0
+        currentGain += (target - currentGain) * alpha
+        currentGain = min(Float(Self.maxGain), max(Float(Self.minGain), currentGain))
+        if abs(target - currentGain) < 0.0005 {
+            currentGain = target
+        }
+        return currentGain
     }
 }

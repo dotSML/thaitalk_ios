@@ -201,6 +201,13 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    public var supportsSimultaneousSpeech: Bool {
+        switch self {
+        case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return true
+        default: return false
+        }
+    }
+
     public var isExperimental: Bool {
         self == .geminiLiveDuplex1
     }
@@ -570,6 +577,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     public var firstAudioLatencyMs: Double?
     public var engine: String?
     public var engineSubMode: String?
+    public var simultaneousActive: Bool?
     public var timestamp: Double?
 
     public init(
@@ -595,6 +603,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         firstAudioLatencyMs: Double? = nil,
         engine: String? = nil,
         engineSubMode: String? = nil,
+        simultaneousActive: Bool? = nil,
         timestamp: Double? = nil
     ) {
         self.turnId = turnId
@@ -619,6 +628,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         self.firstAudioLatencyMs = firstAudioLatencyMs
         self.engine = engine
         self.engineSubMode = engineSubMode
+        self.simultaneousActive = simultaneousActive
         self.timestamp = timestamp
     }
 
@@ -627,7 +637,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         case rawAvgConfidence, calibratedConfidence, mtModel, mtUsedFallback
         case mtTtftMs, mtDurationMs, ttsFirstAudioMs, e2eMs, rtf, rollingMedianRtf
         case shedLoad, queueDepth, dropReason, guardrailRejectCount
-        case firstAudioLatencyMs, engine, engineSubMode, timestamp
+        case firstAudioLatencyMs, engine, engineSubMode, simultaneousActive, timestamp
     }
 
     private static func lossy<T: Decodable>(
@@ -663,6 +673,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         firstAudioLatencyMs = Self.lossy(c, .firstAudioLatencyMs)
         engine = Self.lossy(c, .engine)
         engineSubMode = Self.lossy(c, .engineSubMode)
+        simultaneousActive = Self.lossy(c, .simultaneousActive)
         timestamp = Self.lossy(c, .timestamp)
     }
 }
@@ -712,6 +723,7 @@ public struct LiveDiagnosticsState: Sendable, Equatable {
     public var wsReconnectCount: Int = 0
     public var activeEngine: String?
     public var engineSubMode: String?
+    public var simultaneousActive: Bool = false
     public var isStreamStalled: Bool = false
     public var lastGuardrailReason: String?
 
@@ -911,6 +923,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var scenePreset: LiveScenePreset = .everyday
     public var sessionGlossary: String = ""
     public var pausePacing: LivePausePacing = .normal
+    public var simultaneousSpeech: Bool = false
     public var gatheringMode: Bool = false
     public var gatheringAutoClone: Bool = true
     public var dualRouteOutputPolicy: DualRouteOutputPolicy = .splitByLanguage
@@ -940,6 +953,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case scenePreset
         case sessionGlossary
         case pausePacing
+        case simultaneousSpeech
         case gatheringMode
         case gatheringAutoClone
         case dualRouteOutputPolicy
@@ -985,6 +999,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         sessionGlossary = (try? c.decode(String.self, forKey: .sessionGlossary)) ?? ""
         pausePacing = (try? c.decode(String.self, forKey: .pausePacing))
             .flatMap(LivePausePacing.init(rawValue:)) ?? .normal
+        simultaneousSpeech = (try? c.decode(Bool.self, forKey: .simultaneousSpeech)) ?? false
         gatheringMode = (try? c.decode(Bool.self, forKey: .gatheringMode)) ?? false
         gatheringAutoClone = (try? c.decode(Bool.self, forKey: .gatheringAutoClone)) ?? true
         dualRouteOutputPolicy = (try? c.decode(String.self, forKey: .dualRouteOutputPolicy))
@@ -1016,6 +1031,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(scenePreset, forKey: .scenePreset)
         try c.encode(sessionGlossary, forKey: .sessionGlossary)
         try c.encode(pausePacing, forKey: .pausePacing)
+        try c.encode(simultaneousSpeech, forKey: .simultaneousSpeech)
         try c.encode(gatheringMode, forKey: .gatheringMode)
         try c.encode(gatheringAutoClone, forKey: .gatheringAutoClone)
         try c.encode(dualRouteOutputPolicy, forKey: .dualRouteOutputPolicy)
@@ -1037,10 +1053,14 @@ public struct UserSettings: Codable, Sendable, Equatable {
         } else {
             base = "\(liveModel.shortLabel) · \(liveTts.label)"
         }
+        var summary = base
         if liveModel.supportsSttSelection && liveStt != .sonioxSttRtV6 {
-            return "\(base) · \(liveStt.shortLabel)"
+            summary = "\(summary) · \(liveStt.shortLabel)"
         }
-        return base
+        if simultaneousSpeech && liveModel.supportsSimultaneousSpeech && autoPlayAudio {
+            summary = "\(summary) · Live Speak"
+        }
+        return summary
     }
 }
 
@@ -1068,6 +1088,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var ttsOnsetRampMs: Double = 200
     public var bargeInFadeOutMs: Double = 25
     public var playbackFirstBurstCushionMs: Double = 110
+    public var simultaneousSpeakerDuckGain: Double = 0.62
 
     public init() {}
 
@@ -1095,6 +1116,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case ttsOnsetRampMs
         case bargeInFadeOutMs
         case playbackFirstBurstCushionMs
+        case simultaneousSpeakerDuckGain
     }
 
     public init(from decoder: Decoder) throws {
@@ -1122,12 +1144,18 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 200
         bargeInFadeOutMs = try c.decodeIfPresent(Double.self, forKey: .bargeInFadeOutMs) ?? 25
         playbackFirstBurstCushionMs = try c.decodeIfPresent(Double.self, forKey: .playbackFirstBurstCushionMs) ?? 110
+        let rawSimultaneousSpeakerDuckGain =
+            try c.decodeIfPresent(Double.self, forKey: .simultaneousSpeakerDuckGain) ?? 0.62
+        simultaneousSpeakerDuckGain = rawSimultaneousSpeakerDuckGain.isFinite
+            ? min(1.0, max(0.35, rawSimultaneousSpeakerDuckGain))
+            : 0.62
     }
 }
 
 public struct ServerDevConfig: Codable, Sendable, Equatable {
     public static let defaultMaxEndpointDelayMs = 1700
     public static let defaultEmitTurnTelemetry = false
+    public static let defaultSimultaneousMinStartChars = 22
     public static let supportedSonioxRegions: Set<String> = ["auto", "eu", "global"]
 
     public var maxEndpointDelayMs: Int?
@@ -1137,6 +1165,7 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
     public var echoGuardEnabled: Bool?
     public var bargeInEnabled: Bool?
     public var emitTurnTelemetry: Bool?
+    public var simultaneousMinStartChars: Int?
 
     public init() {}
 
@@ -1147,7 +1176,8 @@ public struct ServerDevConfig: Codable, Sendable, Equatable {
         geminiLiveTranslateModel == nil &&
         echoGuardEnabled == nil &&
         bargeInEnabled == nil &&
-        emitTurnTelemetry == nil
+        emitTurnTelemetry == nil &&
+        simultaneousMinStartChars == nil
     }
 }
 

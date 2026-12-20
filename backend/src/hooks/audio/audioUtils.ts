@@ -102,6 +102,7 @@ export interface LiveMemoryUpdate {
   sessionGlossary?: string;
   scenePreset?: LiveScenePreset;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
 }
 
 export interface LiveStartParams {
@@ -126,6 +127,7 @@ export interface LiveStartParams {
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
   devConfig?: Partial<ServerDevConfig>;
@@ -217,6 +219,40 @@ const BLUETOOTH_TRACK_LABEL_RE =
 
 export const SPEECH_HPF_CUTOFF_HZ = 65;
 export const SPEECH_HPF_Q = 0.707;
+
+export const DEFAULT_SIMULTANEOUS_SPEAKER_DUCK_GAIN = 0.62;
+export const MIN_SIMULTANEOUS_SPEAKER_DUCK_GAIN = 0.35;
+export const MAX_SIMULTANEOUS_SPEAKER_DUCK_GAIN = 1.0;
+
+/**
+ * Clamps the configured speakerphone ducking multiplier used during simultaneous
+ * playback while local microphone speech overlaps, falling back to `0.62`.
+ */
+export function resolveSimultaneousSpeakerDuckGain(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_SIMULTANEOUS_SPEAKER_DUCK_GAIN;
+  }
+  return Math.max(
+    MIN_SIMULTANEOUS_SPEAKER_DUCK_GAIN,
+    Math.min(MAX_SIMULTANEOUS_SPEAKER_DUCK_GAIN, value)
+  );
+}
+
+/**
+ * Returns true when the model runs the Soniox full-duplex streaming pipeline
+ * (`soniox-direct` or `soniox-gemini-polish`) that supports Simultaneous Speech.
+ */
+export function isSimultaneousSpeechCapableModel(
+  modelId: LiveModelId | null | undefined
+): boolean {
+  if (!modelId) return false;
+  const spec = getLiveModelSpec(modelId);
+  return (
+    spec.provider === 'soniox' &&
+    (spec.pipeline === 'soniox-direct' ||
+      spec.pipeline === 'soniox-gemini-polish')
+  );
+}
 
 /**
  * Inspects active capture MediaStreamTrack settings and AudioContext metadata to surface
@@ -356,7 +392,11 @@ export function createSpeechOutputBus(
 
   const applyGain = (gain: number) => {
     try {
-      input.gain.setValueAtTime(gain, ctx.currentTime);
+      const nowSec = ctx.currentTime;
+      if (typeof input.gain.cancelScheduledValues === 'function') {
+        input.gain.cancelScheduledValues(nowSec);
+      }
+      input.gain.setValueAtTime(gain, nowSec);
     } catch {
       input.gain.value = gain;
     }
@@ -860,6 +900,7 @@ export function buildLiveWebSocketUrl(options: {
   inputSampleRate?: 8000 | 16000;
   scenePreset?: LiveScenePreset;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
   devConfig?: Partial<ServerDevConfig>;
@@ -873,6 +914,7 @@ export function buildLiveWebSocketUrl(options: {
     inputSampleRate,
     scenePreset,
     pausePacing,
+    simultaneousSpeech,
     gatheringMode,
     gatheringAutoClone,
   } = options;
@@ -906,6 +948,13 @@ export function buildLiveWebSocketUrl(options: {
   const resolvedPausePacing = pausePacing ?? params.pausePacing;
   if (resolvedPausePacing === 'normal' || resolvedPausePacing === 'relaxed') {
     query.set('pausePacing', resolvedPausePacing);
+  }
+  const resolvedSimultaneousSpeech =
+    simultaneousSpeech !== undefined
+      ? simultaneousSpeech
+      : params.simultaneousSpeech;
+  if (resolvedSimultaneousSpeech === true) {
+    query.set('simultaneous', '1');
   }
   const resolvedModel = resolveLiveModelParam(params, window.location.search);
   query.set('liveModel', resolvedModel);

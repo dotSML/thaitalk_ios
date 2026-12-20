@@ -35,8 +35,8 @@ import {
 test('DEV_SETTING_SPECS matches every client and server config key with valid sections, bounds, and applyMode sets', () => {
   const clientKeys = Object.keys(DEFAULT_CLIENT_DEV_CONFIG);
   const serverKeys = Object.keys(DEFAULT_SERVER_DEV_CONFIG);
-  assert.equal(clientKeys.length, 25);
-  assert.equal(serverKeys.length, 45);
+  assert.equal(clientKeys.length, 26);
+  assert.equal(serverKeys.length, 46);
 
   // Client and server key namespaces must be disjoint (flat JSON import depends on this)
   const serverKeySet = new Set(serverKeys);
@@ -263,6 +263,80 @@ test('sanitizeServerDevConfig validates allowlists, clamps hard caps, supports n
       { stripDefaults: true }
     ),
     { sonioxRegion: 'global' }
+  );
+});
+
+test('simultaneous speech dev config keys validate, clamp, and resolve with expected defaults', () => {
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.simultaneousSpeakerDuckGain, 0.62);
+  assert.equal(DEFAULT_SERVER_DEV_CONFIG.simultaneousMinStartChars, 22);
+
+  const clientSpec = DEV_SETTING_SPECS.find(
+    (spec) => spec.key === 'simultaneousSpeakerDuckGain'
+  );
+  assert.ok(clientSpec);
+  assert.equal(clientSpec.scope, 'client');
+  assert.equal(clientSpec.section, 'duplex-playback');
+  assert.equal(clientSpec.control, 'number');
+  assert.equal(clientSpec.defaultValue, 0.62);
+  assert.equal(clientSpec.min, 0.35);
+  assert.equal(clientSpec.max, 1.0);
+  assert.equal(clientSpec.step, 0.05);
+  assert.equal(clientSpec.unit, 'x');
+  assert.equal(clientSpec.applyMode, 'live');
+
+  assert.deepEqual(
+    sanitizeClientDevConfig({ simultaneousSpeakerDuckGain: 0.1 }),
+    { simultaneousSpeakerDuckGain: 0.35 }
+  );
+  assert.deepEqual(
+    sanitizeClientDevConfig({ simultaneousSpeakerDuckGain: 5 }),
+    { simultaneousSpeakerDuckGain: 1 }
+  );
+  assert.deepEqual(
+    sanitizeClientDevConfig({ simultaneousSpeakerDuckGain: 'loud' }),
+    {}
+  );
+  assert.equal(
+    resolveClientDevConfig({ simultaneousSpeakerDuckGain: 0.5 })
+      .simultaneousSpeakerDuckGain,
+    0.5
+  );
+
+  const serverSpec = DEV_SETTING_SPECS.find(
+    (spec) => spec.key === 'simultaneousMinStartChars'
+  );
+  assert.ok(serverSpec);
+  assert.equal(serverSpec.scope, 'server');
+  assert.equal(serverSpec.section, 'server-tts');
+  assert.equal(serverSpec.control, 'number');
+  assert.equal(serverSpec.defaultValue, 22);
+  assert.equal(serverSpec.min, 8);
+  assert.equal(serverSpec.max, 80);
+  assert.equal(serverSpec.step, 2);
+  assert.equal(serverSpec.integer, true);
+  assert.equal(serverSpec.unit, 'chars');
+  assert.equal(serverSpec.applyMode, 'live');
+
+  assert.deepEqual(
+    sanitizeServerDevConfig({ simultaneousMinStartChars: 3 }),
+    { simultaneousMinStartChars: 8 }
+  );
+  assert.deepEqual(
+    sanitizeServerDevConfig({ simultaneousMinStartChars: 999 }),
+    { simultaneousMinStartChars: 80 }
+  );
+  assert.deepEqual(
+    sanitizeServerDevConfig({ simultaneousMinStartChars: 21.6 }),
+    { simultaneousMinStartChars: 22 }
+  );
+  assert.deepEqual(
+    sanitizeServerDevConfig({ simultaneousMinStartChars: '22' }),
+    {}
+  );
+  assert.equal(
+    resolveServerDevConfig({ simultaneousMinStartChars: 30 })
+      .simultaneousMinStartChars,
+    30
   );
 });
 

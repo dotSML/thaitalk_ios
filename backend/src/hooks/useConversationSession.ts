@@ -337,29 +337,37 @@ export function useConversationSession({
     saveSpeakerMemory(speakerMemory);
   }, [speakerMemory]);
 
-  // Push updated speaker memory, session glossary, scene preset, and pause pacing
-  // directly into any active live session without disconnecting.
+  // Push updated speaker memory, session glossary, scene preset, pause pacing, and
+  // simultaneous speech mode directly into any active live session without disconnecting.
   const prevLiveMemorySyncRef = useRef({
     speakerMemory,
     sessionGlossary: settings.sessionGlossary,
     scenePreset: settings.scenePreset,
     pausePacing: settings.pausePacing,
+    simultaneousSpeech: settings.simultaneousSpeech === true,
   });
   useEffect(() => {
+    const simultaneousSpeech = settings.simultaneousSpeech === true;
     const prev = prevLiveMemorySyncRef.current;
     const memoryChanged = prev.speakerMemory !== speakerMemory;
     const glossaryChanged = prev.sessionGlossary !== settings.sessionGlossary;
     const sceneChanged = prev.scenePreset !== settings.scenePreset;
     const pacingChanged = prev.pausePacing !== settings.pausePacing;
+    const simultaneousChanged = prev.simultaneousSpeech !== simultaneousSpeech;
     prevLiveMemorySyncRef.current = {
       speakerMemory,
       sessionGlossary: settings.sessionGlossary,
       scenePreset: settings.scenePreset,
       pausePacing: settings.pausePacing,
+      simultaneousSpeech,
     };
     if (
       !recorderRef.current.isStreamingLive ||
-      (!memoryChanged && !glossaryChanged && !sceneChanged && !pacingChanged)
+      (!memoryChanged &&
+        !glossaryChanged &&
+        !sceneChanged &&
+        !pacingChanged &&
+        !simultaneousChanged)
     ) {
       return;
     }
@@ -371,12 +379,19 @@ export function useConversationSession({
         sessionGlossary: settings.sessionGlossary,
         scenePreset: settings.scenePreset,
         pausePacing: settings.pausePacing,
+        simultaneousSpeech: settings.simultaneousSpeech === true,
       });
     };
 
     // Debounce glossary-only keystrokes slightly so typing comma-separated terms
     // does not flood live control frames mid-word.
-    if (glossaryChanged && !memoryChanged && !sceneChanged && !pacingChanged) {
+    if (
+      glossaryChanged &&
+      !memoryChanged &&
+      !sceneChanged &&
+      !pacingChanged &&
+      !simultaneousChanged
+    ) {
       const timer = window.setTimeout(pushUpdate, 350);
       return () => window.clearTimeout(timer);
     }
@@ -387,6 +402,7 @@ export function useConversationSession({
     settings.sessionGlossary,
     settings.scenePreset,
     settings.pausePacing,
+    settings.simultaneousSpeech,
   ]);
 
   // Persist conversation turns without re-writing on initial mount or partnerLanguage toggles
@@ -1713,6 +1729,7 @@ export function useConversationSession({
             scenePreset: settings.scenePreset,
             sessionGlossary: settings.sessionGlossary,
             pausePacing: settings.pausePacing,
+            simultaneousSpeech: settings.simultaneousSpeech === true,
             ...(Object.keys(serverDevOverridesRef.current).length > 0
               ? { devConfig: serverDevOverridesRef.current }
               : {}),
@@ -1749,6 +1766,7 @@ export function useConversationSession({
       settings.pausePacing,
       settings.scenePreset,
       settings.sessionGlossary,
+      settings.simultaneousSpeech,
       settings.thSpeakerGender,
       settings.thSpeakerName,
       tone,
@@ -1838,6 +1856,7 @@ export function useConversationSession({
           scenePreset: settings.scenePreset,
           sessionGlossary: settings.sessionGlossary,
           pausePacing: settings.pausePacing,
+          simultaneousSpeech: settings.simultaneousSpeech === true,
           ...(Object.keys(serverDevOverridesRef.current).length > 0
             ? { devConfig: serverDevOverridesRef.current }
             : {}),
@@ -1872,6 +1891,7 @@ export function useConversationSession({
     settings.pausePacing,
     settings.scenePreset,
     settings.sessionGlossary,
+    settings.simultaneousSpeech,
     settings.thSpeakerGender,
     settings.thSpeakerName,
     tone,

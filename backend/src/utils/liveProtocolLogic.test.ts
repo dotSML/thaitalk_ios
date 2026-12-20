@@ -524,6 +524,93 @@ test('sessionInit, memoryUpdate, and ambientUpdate frames sanitize scenePreset, 
   assert.equal(sanitizeAmbientUpdateFrame({ type: 'ambientUpdate' }), undefined);
 });
 
+test('sessionInit, memoryUpdate, and ambientUpdate frames sanitize simultaneousSpeech and outputIsolated strictly as booleans', () => {
+  const initFalse = sanitizeSessionInitFrame({
+    type: 'sessionInit',
+    simultaneousSpeech: false,
+  });
+  assert.equal(initFalse.simultaneousSpeech, false);
+
+  const initTrue = sanitizeSessionInitFrame({
+    type: 'sessionInit',
+    simultaneousSpeech: true,
+  });
+  assert.equal(initTrue.simultaneousSpeech, true);
+
+  assert.equal(
+    sanitizeSessionInitFrame({
+      type: 'sessionInit',
+      simultaneousSpeech: 'true',
+    }).simultaneousSpeech,
+    undefined
+  );
+
+  // A memoryUpdate carrying only simultaneousSpeech must not be rejected as empty.
+  assert.deepEqual(
+    sanitizeMemoryUpdateFrame({
+      type: 'memoryUpdate',
+      simultaneousSpeech: true,
+    }),
+    { simultaneousSpeech: true }
+  );
+  assert.deepEqual(
+    sanitizeMemoryUpdateFrame({
+      type: 'memoryUpdate',
+      simultaneousSpeech: false,
+    }),
+    { simultaneousSpeech: false }
+  );
+  assert.equal(
+    sanitizeMemoryUpdateFrame({
+      type: 'memoryUpdate',
+      simultaneousSpeech: 'yes',
+    }),
+    undefined
+  );
+
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+  assert.deepEqual(
+    guard.handleClientFrame({
+      type: 'memoryUpdate',
+      simultaneousSpeech: false,
+    }).memoryUpdate,
+    { simultaneousSpeech: false }
+  );
+
+  assert.deepEqual(
+    sanitizeAmbientUpdateFrame({
+      type: 'ambientUpdate',
+      outputIsolated: true,
+    }),
+    { outputIsolated: true }
+  );
+  assert.deepEqual(
+    sanitizeAmbientUpdateFrame({
+      type: 'ambientUpdate',
+      ambientNoisy: false,
+      aecActive: false,
+      outputIsolated: false,
+    }),
+    { ambientNoisy: false, aecActive: false, outputIsolated: false }
+  );
+  assert.equal(
+    sanitizeAmbientUpdateFrame({
+      type: 'ambientUpdate',
+      outputIsolated: 1,
+    }),
+    undefined
+  );
+  assert.deepEqual(
+    guard.handleClientFrame({
+      type: 'ambientUpdate',
+      aecActive: true,
+      outputIsolated: true,
+    }).ambientUpdate,
+    { aecActive: true, outputIsolated: true }
+  );
+});
+
 test('gatheringSpeakerUpdate frame sanitizes speakerId, customName control chars, and gender only after setupComplete', () => {
   const guard = new LiveSessionProtocolGuard('auto');
   // Ignored before setupComplete

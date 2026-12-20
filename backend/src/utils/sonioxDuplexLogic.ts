@@ -1024,6 +1024,32 @@ export class SpokenAudioTurnSequencer {
     this.callbacks.emitComplete(turnId, empty);
   }
 
+  /**
+   * Cancels only `turnId`'s spoken audio without disturbing other active/queued turns:
+   * - If `turnId` is currently speaking, clears `current` and advances so any valid
+   *   queued turn on the other lane is not blocked.
+   * - If `turnId` is queued, removes only that entry (decrementing `queuedChunkCount`)
+   *   while preserving `current` and every other queued turn.
+   * Returns `true` when the turn was active or queued and has been cancelled.
+   */
+  cancelTurn(turnId: number): boolean {
+    if (this.current === turnId) {
+      this.current = null;
+      this.advance();
+      return true;
+    }
+    const entry = this.queued.get(turnId);
+    if (entry) {
+      this.queued.delete(turnId);
+      this.queuedChunkCount = Math.max(
+        0,
+        this.queuedChunkCount - entry.chunks.length
+      );
+      return true;
+    }
+    return false;
+  }
+
   private advance(): void {
     if (this.advancing) return;
     this.advancing = true;

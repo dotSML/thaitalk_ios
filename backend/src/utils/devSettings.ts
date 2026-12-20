@@ -83,6 +83,7 @@ export interface ClientDevConfig {
   playbackUnderrunCushionMs: number;
   micStallTimeoutMs: number;
   inputHangTimeoutMs: number;
+  simultaneousSpeakerDuckGain: number;
 }
 
 export const DEFAULT_CLIENT_DEV_CONFIG: Readonly<ClientDevConfig> = {
@@ -112,6 +113,7 @@ export const DEFAULT_CLIENT_DEV_CONFIG: Readonly<ClientDevConfig> = {
   playbackUnderrunCushionMs: 55,
   micStallTimeoutMs: 6000,
   inputHangTimeoutMs: 20000,
+  simultaneousSpeakerDuckGain: 0.62,
 };
 
 export interface ServerDevConfig {
@@ -148,6 +150,7 @@ export interface ServerDevConfig {
   // Server TTS & Voices (server-tts)
   streamingTtsMinBreakChars: number;
   streamingTtsThaiMaxChars: number;
+  simultaneousMinStartChars: number;
   ttsPcmCoalesceMaxWaitMs: number;
   ttsVoiceEnToTh: DevTtsVoiceOption;
   ttsVoiceThToPartner: DevTtsVoiceOption;
@@ -200,6 +203,7 @@ export const DEFAULT_SERVER_DEV_CONFIG: Readonly<ServerDevConfig> = {
 
   streamingTtsMinBreakChars: 24,
   streamingTtsThaiMaxChars: 48,
+  simultaneousMinStartChars: 22,
   ttsPcmCoalesceMaxWaitMs: 50,
   ttsVoiceEnToTh: 'auto',
   ttsVoiceThToPartner: 'auto',
@@ -765,6 +769,23 @@ const CLIENT_DEV_SPECS: readonly ClientDevSettingSpec[] = [
     unit: 'ms',
     applyMode: 'live',
   },
+  {
+    key: 'simultaneousSpeakerDuckGain',
+    scope: 'client',
+    section: 'duplex-playback',
+    label: 'Simultaneous Speaker Duck Gain',
+    constantName: 'SIMULTANEOUS_SPEAKER_DUCK_GAIN',
+    description:
+      'Smooth speakerphone output ducking gain applied only while simultaneous TTS plays and the local speech gate is open (1.0 disables ducking).',
+    control: 'number',
+    defaultValue: DEFAULT_CLIENT_DEV_CONFIG.simultaneousSpeakerDuckGain,
+    min: 0.35,
+    max: 1.0,
+    step: 0.05,
+    integer: false,
+    unit: 'x',
+    applyMode: 'live',
+  },
 ];
 
 const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
@@ -1214,6 +1235,23 @@ const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
     max: 160,
     step: 4,
     integer: true,
+    applyMode: 'live',
+  },
+  {
+    key: 'simultaneousMinStartChars',
+    scope: 'server',
+    section: 'server-tts',
+    label: 'Simultaneous Start Chars',
+    constantName: 'DEFAULT_SIMULTANEOUS_MIN_START_CHARS',
+    description:
+      'Minimum finalized translation characters before starting a simultaneous mid-utterance TTS clause (or earlier clause punctuation).',
+    control: 'number',
+    defaultValue: DEFAULT_SERVER_DEV_CONFIG.simultaneousMinStartChars,
+    min: 8,
+    max: 80,
+    step: 2,
+    integer: true,
+    unit: 'chars',
     applyMode: 'live',
   },
   {

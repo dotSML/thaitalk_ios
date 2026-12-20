@@ -231,6 +231,13 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           `โหมดวงสนทนาใช้โมเดล LLM — กำลังใช้ ${effectiveLabel} โดยไม่เปลี่ยนการตั้งค่าโหมด 2 คนของคุณ`,
         sonioxMissingBanner:
           'เซิร์ฟเวอร์นี้ยังไม่ได้ตั้งค่า Soniox สำหรับรับเสียงแปลสด — ต้องตั้งค่า SONIOX_API_KEY ก่อนเริ่มใช้งาน',
+        simultaneousSpeechLabel: 'พูดแปลพร้อมผู้พูด',
+        simultaneousSpeechHint:
+          'เริ่มพูดคำแปลทีละช่วงด้วยเสียงสตรีม Soniox ทันทีขณะที่ผู้พูดยังพูดไม่จบประโยค',
+        simultaneousSonioxOnlyNotice:
+          'โหมดพูดแปลพร้อมผู้พูดใช้ได้เฉพาะระบบแปล Soniox (ไว หรือ โปร)',
+        simultaneousDirectStreamNotice:
+          'สตรีมเสียงจริงของ Soniox โดยตรง — ไม่ต้องรอปรับประโยคหลังพูดจบ',
         contextSectionLabel: 'บริบทและจังหวะ',
         gatheringSectionLabel: 'วงสนทนา',
         developerModeLabel: 'โหมดนักพัฒนา',
@@ -477,6 +484,13 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
           `Seltskonnarežiim kasutab LLM-tõlkemudelit — kasutan ${effectiveLabel} ja hoian sinu 2 inimese seade alles.`,
         sonioxMissingBanner:
           'Reaalajas kõnetuvastus (Soniox) pole selles serveris seadistatud. Otsetõlke alustamiseks on vaja SONIOX_API_KEY võtit.',
+        simultaneousSpeechLabel: 'Sünkroonkõne',
+        simultaneousSpeechHint:
+          'Alustab tõlke rääkimist Sonioxi voogedastushäälega juba ajal, mil kõneleja veel räägib.',
+        simultaneousSonioxOnlyNotice:
+          'Sünkroonkõne vajab Sonioxi tõlkijat (Kiire või Pro).',
+        simultaneousDirectStreamNotice:
+          'Voogedastab otse Sonioxi reaalajas häälega — lausejärgset poleerimist ei oodata.',
         contextSectionLabel: 'Kontekst ja tempo',
         gatheringSectionLabel: 'Seltskond',
         developerModeLabel: 'Arendaja režiim',
@@ -718,6 +732,13 @@ export function getPaneCopy(paneLang: LanguageCode, partnerLang: PartnerLanguage
         `Gathering uses an LLM translator — using ${effectiveLabel} while preserving your 2-person setting.`,
       sonioxMissingBanner:
         'Live speech recognition (Soniox) is not configured on this server. Live sessions cannot start until SONIOX_API_KEY is set.',
+      simultaneousSpeechLabel: 'Simultaneous Speech',
+      simultaneousSpeechHint:
+        'Starts speaking translated clauses with Soniox streaming voice while the speaker is still talking.',
+      simultaneousSonioxOnlyNotice:
+        'Simultaneous Speech requires a Soniox translator (Fast or Pro).',
+      simultaneousDirectStreamNotice:
+        'Streams directly with Soniox real-time voice — no waiting for post-turn sentence polish.',
       contextSectionLabel: 'Context & pacing',
       gatheringSectionLabel: 'Gathering',
       developerModeLabel: 'Developer Mode',

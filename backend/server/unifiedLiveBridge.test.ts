@@ -27,6 +27,11 @@ import {
 } from './unifiedLiveBridge.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import {
+  SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS,
+  SONIOX_TTS_STREAM_MAX_TIMEOUT_MS,
+  SonioxTtsWebSocketClient,
+} from './sonioxTtsClient.ts';
+import {
   streamLiveTextTranslation,
   type StreamLiveTextTranslationParams,
   type StreamNativeSpeechParams,
@@ -9869,6 +9874,1201 @@ test('Soniox Gemini Polish skips polish when STT lag exceeds 1200ms', async () =
     if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey;
     controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+async function runSimultaneousStreamingScenario(
+  modelId: 'soniox_sts_v6' | 'soniox_gemini_polish'
+): Promise<void> {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const sttFrames: Array<Record<string, unknown>> = [];
+  const ttsFrames: Array<Record<string, unknown>> = [];
+  let ttsConnections = 0;
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ttsConnections += 1;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          ttsFrames.push(msg);
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string') {
+            if (msg.text_end === true) {
+              ws.send(
+                JSON.stringify({
+                  stream_id: msg.stream_id,
+                  ...(msg.text
+                    ? { audio: Buffer.alloc(4800, 0x22).toString('base64') }
+                    : {}),
+                  audio_end: true,
+                })
+              );
+            } else if (msg.text) {
+              ws.send(
+                JSON.stringify({
+                  stream_id: msg.stream_id,
+                  audio: Buffer.alloc(4800, 0x22).toString('base64'),
+                  audio_end: false,
+                })
+              );
+            }
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          sttFrames.push(msg);
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  let polishFetchCalls = 0;
+  if (modelId === 'soniox_gemini_polish') {
+    process.env.GEMINI_API_KEY = 'test_simultaneous_polish_key';
+    globalThis.fetch = async () => {
+      polishFetchCalls += 1;
+      throw new Error('Gemini polish fetch must not run during simultaneous mode');
+    };
+  }
+
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const outputs: Array<{ turnId: number; text: string; replaceText?: string }> =
+      [];
+    const audioByTurn = new Map<number, string[]>();
+    const completes: Array<{
+      turnId: number;
+      empty: boolean | undefined;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    const runtimeErrors: string[] = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: `sk_test_sim_${modelId}`,
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: modelId,
+        liveTts:
+          modelId === 'soniox_sts_v6'
+            ? 'soniox-tts-rt-v2'
+            : 'gemini-3.8-tts',
+        simultaneousSpeech: true,
+        devConfig: { emitTurnTelemetry: true },
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, turnId, _langs, outputOptions) => {
+        outputs.push({ turnId, text, replaceText: outputOptions?.replaceText });
+      },
+      onAudioChunk: (chunk, turnId) => {
+        const list = audioByTurn.get(turnId) ?? [];
+        list.push(chunk);
+        audioByTurn.set(turnId, list);
+        return true;
+      },
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({ turnId, empty, meta }),
+      onRuntimeError: (msg) => runtimeErrors.push(msg),
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      canUseGeminiFallback:
+        modelId === 'soniox_gemini_polish' ? () => true : undefined,
+      trailingSettleMs: 60,
+      maxSettleMs: 200,
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+    const ws = requireWs(sttWs, 'STT');
+
+    const clause1 = 'สวัสดีครับ, ';
+    const clause2 = 'ไปกินข้าวด้วยกันนะครับวันนี้, ';
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello everyone, today I want to order some food',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: clause1,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+
+    await waitForCondition(
+      () =>
+        audioByTurn.size > 0 &&
+        Array.from(audioByTurn.values()).some((chunks) => chunks.length > 0),
+      2_000,
+      `${modelId} mid-turn simultaneous audio before <end>`
+    );
+    assert.equal(completes.length, 0, 'Turn must still be open before <end>');
+    const turnId = Number(audioByTurn.keys().next().value);
+    assert.ok(turnId > 0, 'Expected a mid-turn audio turnId');
+    assert.equal(
+      outputs.some((o) => o.turnId === turnId && Boolean(o.replaceText)),
+      false,
+      'Simultaneous polish mode must not replace output with post-turn Gemini polish'
+    );
+
+    const agentFrames = () =>
+      sttFrames.filter((frame) => frame.type === 'agent_text');
+    await waitForCondition(
+      () => agentFrames().length > 0,
+      1_000,
+      `${modelId} agent_text preseed on first audio chunk`
+    );
+    const firstAgent = agentFrames()[0]!;
+    assert.equal(firstAgent.end_of_segment, false);
+    assert.ok(
+      typeof firstAgent.text === 'string' && firstAgent.text.length > 0,
+      'First emitted audio chunk must pre-seed non-empty agent_text'
+    );
+    const turnOutputSoFar = outputs
+      .filter((o) => o.turnId === turnId)
+      .map((o) => o.text)
+      .join('');
+    assert.ok(
+      turnOutputSoFar.startsWith(String(firstAgent.text)),
+      'agent_text preseed must be a prefix of the streamed translation'
+    );
+
+    const ttsFramesForTurn = () =>
+      ttsFrames.filter(
+        (frame) =>
+          typeof frame.stream_id === 'string' &&
+          frame.stream_id.includes(`-t${turnId}-`)
+      );
+    assert.ok(
+      ttsFramesForTurn().some((frame) => typeof frame.model === 'string'),
+      'Expected Soniox TTS stream config before <end>'
+    );
+    assert.ok(
+      ttsFramesForTurn().some(
+        (frame) =>
+          typeof frame.text === 'string' &&
+          frame.text.length > 0 &&
+          frame.text_end !== true
+      ),
+      'Expected mid-utterance TTS text frame before <end>'
+    );
+    assert.equal(
+      ttsFramesForTurn().some((frame) => frame.text_end === true),
+      false
+    );
+
+    // iOS-style progress + mid-turn clause drain must keep agent_text segment open
+    controller.onPlaybackProgress?.({
+      turnId,
+      playedMs: 100,
+      durationMs: 100,
+      characterIndex: String(firstAgent.text).length,
+      audioEnded: false,
+    });
+    controller.onPlaybackProgress?.({
+      turnId,
+      text: turnOutputSoFar,
+      playedMs: 1000,
+      durationMs: 1000,
+      characterIndex: turnOutputSoFar.length,
+      audioEnded: true,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      agentFrames().filter((frame) => frame.end_of_segment === true).length,
+      0,
+      'agent_text must stay open across a mid-turn playback drain'
+    );
+
+    // Second clause streams while the speaker is still talking (no <end> yet)
+    const audioBeforeClause2 = audioByTurn.get(turnId)?.length ?? 0;
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: clause2,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => (audioByTurn.get(turnId)?.length ?? 0) > audioBeforeClause2,
+      2_000,
+      `${modelId} second clause audio append`
+    );
+    assert.equal(
+      agentFrames().filter((frame) => frame.end_of_segment === true).length,
+      0
+    );
+
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      `${modelId} simultaneous turn complete`
+    );
+    const complete = completes[0]!;
+    assert.equal(complete.empty, false);
+    const fullOutput = outputs
+      .filter((o) => o.turnId === turnId)
+      .map((o) => o.text)
+      .join('');
+    assert.equal(fullOutput, `${clause1}${clause2}`);
+    assert.equal(
+      ttsFramesForTurn().filter((frame) => typeof frame.model === 'string')
+        .length,
+      1,
+      'onTurnDispatched must not re-invoke onStartTts (one TTS start per turn)'
+    );
+    assert.ok(
+      ttsFramesForTurn().some((frame) => frame.text_end === true),
+      'finishText must send text_end=true on turn end'
+    );
+
+    const telemetry = complete.meta?.telemetry;
+    assert.ok(telemetry, 'Expected turnComplete telemetry');
+    assert.equal(telemetry.simultaneousActive, true);
+    assert.equal(telemetry.engineSubMode, 'simultaneous');
+    assert.ok((telemetry.mtTtftMs ?? -1) >= 0);
+    assert.ok((telemetry.ttsFirstAudioMs ?? -1) >= 0);
+    assert.ok((telemetry.e2eMs ?? -1) >= 0);
+
+    // After server turnComplete, the final playback drain closes agent_text
+    controller.onPlaybackProgress?.({
+      turnId,
+      text: fullOutput,
+      playedMs: 2000,
+      durationMs: 2000,
+      characterIndex: fullOutput.length,
+      audioEnded: true,
+    });
+    await waitForCondition(
+      () =>
+        agentFrames().filter((frame) => frame.end_of_segment === true).length ===
+        1,
+      1_000,
+      `${modelId} final agent_text end_of_segment frame`
+    );
+    assert.equal(
+      agentFrames()
+        .filter((frame) => frame.end_of_segment !== true)
+        .map((frame) => (typeof frame.text === 'string' ? frame.text : ''))
+        .join(''),
+      fullOutput.trimEnd()
+    );
+    assert.ok(ttsConnections >= 1, 'Expected Soniox TTS WebSocket connection');
+    if (modelId === 'soniox_gemini_polish') {
+      assert.equal(
+        polishFetchCalls,
+        0,
+        'soniox_gemini_polish must bypass post-turn Gemini polish when simultaneous is active'
+      );
+    }
+    assert.equal(runtimeErrors.length, 0);
+  } finally {
+    controller?.close();
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    wss.close();
+    await closeServer(server);
+  }
+}
+
+test('Simultaneous Speech streams clause-paced Soniox TTS before <end>, pre-seeds/paces agent_text, and bypasses polish on soniox_sts_v6 and soniox_gemini_polish', async () => {
+  await runSimultaneousStreamingScenario('soniox_sts_v6');
+  await runSimultaneousStreamingScenario('soniox_gemini_polish');
+});
+
+test('Simultaneous Speech blocks self-barge-in and same-language continuation barge-in while still allowing opposite-language barge-in', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let ttsClosedWithAudioEnd = 0;
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string' && msg.text_end === true) {
+            ttsClosedWithAudioEnd += 1;
+          }
+          if (typeof msg.text === 'string' && msg.text && msg.text_end !== true) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2a).toString('base64'),
+                audio_end: false,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const bargeIns: LiveBargeInEvent[] = [];
+    const inputFrames: Array<{ text: string; turnId: number }> = [];
+    const audioTurns: number[] = [];
+    const runtimeErrors: string[] = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_bargein',
+      params: makeBaseParams({
+        direction: 'auto',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+        devConfig: { bargeInEnabled: true, echoGuardEnabled: false },
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text, turnId) =>
+        inputFrames.push({ text, turnId }),
+      onOutputTranscript: () => {},
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurns.push(turnId);
+        return true;
+      },
+      onTurnComplete: () => {},
+      onBargeIn: (ev) => bargeIns.push(ev),
+      onRuntimeError: (msg) => runtimeErrors.push(msg),
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello everyone I want to order some coffee today',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => audioTurns.length >= 1,
+      2_000,
+      'Turn 1 simultaneous audio emitted'
+    );
+    const speakingTurnId = audioTurns[0]!;
+
+    // Same turn continues speaking: never self-barge-in on its own simultaneous TTS
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: ' and maybe also some dessert please',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        inputFrames.some(
+          (frame) =>
+            frame.turnId === speakingTurnId &&
+            frame.text.includes('dessert please')
+        ),
+      1_500,
+      'own-turn continuation inputTranscript'
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(bargeIns.length, 0, 'Turn must never self-barge-in on its own TTS');
+
+    // Dispatch Turn 1 and finish its TTS text but keep audio_end open so it stays speaking
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () => ttsClosedWithAudioEnd >= 1,
+      2_000,
+      'Turn 1 finishText sent (audio stream still held open)'
+    );
+
+    // New same-language continuation turn arrives while Turn 1 is still speaking
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Wait one more very important thing',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        inputFrames.some((frame) => frame.text.includes('important thing')),
+      1_500,
+      'same-language continuation inputTranscript'
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      bargeIns.length,
+      0,
+      'Same-language continuation turn must not barge in during simultaneous speech'
+    );
+
+    // Opposite-language interruption still triggers barge-in immediately
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ไปกินกาแฟกันไหม',
+            is_final: true,
+            language: 'th',
+            translation_status: 'original',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => bargeIns.length === 1,
+      1_500,
+      'opposite-language barge-in emitted'
+    );
+    assert.equal(bargeIns[0]?.sourceLang, 'th');
+    assert.match(bargeIns[0]?.text ?? '', /ไปกินกาแฟ/);
+    assert.equal(runtimeErrors.length, 0);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Simultaneous Speech echo_leak steps down to turn-end TTS for 45 s and recovers immediately when outputIsolated turns true', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsTextFrames: Array<{ streamId: string; text: string; textEnd: boolean }> =
+    [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string') {
+            ttsTextFrames.push({
+              streamId: msg.stream_id,
+              text: msg.text,
+              textEnd: msg.text_end === true,
+            });
+            if (msg.text_end === true) {
+              ws.send(
+                JSON.stringify({
+                  stream_id: msg.stream_id,
+                  ...(msg.text
+                    ? { audio: Buffer.alloc(4800, 0x2b).toString('base64') }
+                    : {}),
+                  audio_end: true,
+                })
+              );
+            } else if (msg.text) {
+              ws.send(
+                JSON.stringify({
+                  stream_id: msg.stream_id,
+                  audio: Buffer.alloc(4800, 0x2b).toString('base64'),
+                  audio_end: false,
+                })
+              );
+            }
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const outputsByTurn = new Map<number, string>();
+    const audioTurns: number[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const healthEvents: LiveHealthEvent[] = [];
+    const inputFrames: Array<{ text: string; turnId: number }> = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_echo_stepdown',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text, turnId) =>
+        inputFrames.push({ text, turnId }),
+      onOutputTranscript: (text, turnId) => {
+        outputsByTurn.set(
+          turnId,
+          (outputsByTurn.get(turnId) ?? '') + text
+        );
+      },
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurns.push(turnId);
+        return true;
+      },
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onHealthEvent: (event) => healthEvents.push(event),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    const spokenThai = 'สวัสดีครับผมอยากซื้อกาแฟหนึ่งแก้ว';
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello I would like to buy a coffee',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: spokenThai,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      2_500,
+      'Turn 1 spoken and complete'
+    );
+    controller.onCancelPlayback();
+    await new Promise((r) => setTimeout(r, 420));
+
+    // Feed Turn 1's spoken output back as input -> echo_leak circuit breaker trips
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: spokenThai,
+            is_final: true,
+            language: 'th',
+            translation_status: 'original',
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        healthEvents.some((event) => event.code === 'echo_leak') &&
+        completes.length === 2,
+      2_500,
+      'echo_leak triggered and echoed turn dropped'
+    );
+    assert.equal(completes[1]?.empty, true);
+
+    // Step-down: during 45 s cooldown, a new simultaneous turn must NOT speak
+    // before <end>; it starts TTS only at turn-end dispatch.
+    const ttsTextCountBeforeTurn3 = ttsTextFrames.filter(
+      (frame) => frame.text.length > 0
+    ).length;
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Please tell me where the train station is today',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'กรุณาบอกฉันว่าสถานีรถไฟอยู่ที่ไหน, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        Array.from(outputsByTurn.values()).some((text) =>
+          text.includes('สถานีรถไฟ')
+        ),
+      1_500,
+      'Turn 3 mid-turn output caption'
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      ttsTextFrames.filter((frame) => frame.text.length > 0).length,
+      ttsTextCountBeforeTurn3,
+      'Cooldown must suppress mid-utterance TTS before <end>'
+    );
+    const turn3Id =
+      Array.from(outputsByTurn.entries()).find(([, text]) =>
+        text.includes('สถานีรถไฟ')
+      )?.[0] ?? -1;
+    assert.ok(turn3Id > 0);
+
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () =>
+        ttsTextFrames.filter(
+          (frame) =>
+            frame.text.length > 0 &&
+            frame.streamId.includes(`-t${turn3Id}-`)
+        ).length >= 1,
+      1_500,
+      'Turn 3 turn-end TTS starts only after <end>'
+    );
+    await waitForCondition(
+      () => completes.length === 3,
+      2_500,
+      'Turn 3 turn-end TTS completes'
+    );
+    assert.ok(
+      audioTurns.includes(turn3Id),
+      'Stepped-down Turn 3 still speaks safely at turn end'
+    );
+
+    // Putting in isolated earbuds clears cooldown immediately and resumes mid-turn TTS
+    controller.updateAmbient?.({ outputIsolated: true });
+    const ttsTextCountBeforeTurn4 = ttsTextFrames.filter(
+      (frame) => frame.text.length > 0
+    ).length;
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Good morning my friend how are you',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        ttsTextFrames.filter((frame) => frame.text.length > 0).length >
+        ttsTextCountBeforeTurn4,
+      1_500,
+      'Recovered simultaneous TTS starts before <end> after outputIsolated=true'
+    );
+    await waitForCondition(
+      () => inputFrames.some((frame) => frame.text.includes('Good morning')),
+      1_000,
+      'Turn 4 inputTranscript emitted'
+    );
+    assert.equal(completes.length, 3, 'Turn 4 must still be open before <end>');
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () => completes.length === 4,
+      2_500,
+      'Turn 4 completes'
+    );
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Simultaneous Speech updateMemory hot-enables mid-session without recycling STT and prewarms Soniox TTS', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let sttConnections = 0;
+  const sttStartPayloads: Array<Record<string, unknown>> = [];
+  let ttsConnections = 0;
+  const ttsTextFrames: string[] = [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ttsConnections += 1;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string' && msg.text && msg.text_end !== true) {
+            ttsTextFrames.push(msg.text);
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2c).toString('base64'),
+                audio_end: false,
+              })
+            );
+          }
+        });
+      } else {
+        sttConnections += 1;
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.model) {
+            sttStartPayloads.push(msg);
+          } else if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const audioTurns: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_hot_toggle',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'gemini-3.8-tts',
+        simultaneousSpeech: false,
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => true,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurns.push(turnId);
+        return true;
+      },
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+    });
+    await waitForCondition(
+      () => sttStartPayloads.length >= 1 && sttWs !== null,
+      1_500,
+      'initial STT connection'
+    );
+    assert.equal(sttConnections, 1);
+    assert.equal(
+      ttsConnections,
+      0,
+      'Soniox TTS must not prewarm before simultaneous is enabled when liveTts=gemini-3.8-tts'
+    );
+
+    // Real clients always include the current speakerMemory alongside the toggle; it must
+    // not trigger a silence-gated STT socket recycle when unchanged.
+    controller.updateMemory?.({
+      simultaneousSpeech: true,
+      speakerMemory: { vocabulary: [], corrections: [] },
+    });
+    await waitForCondition(
+      () => ttsConnections >= 1,
+      1_500,
+      'TTS prewarm after simultaneous hot-enable'
+    );
+    // Hot toggle must NOT schedule an STT refresh/recycle
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sttConnections, 1);
+    assert.equal(sttStartPayloads.length, 1);
+
+    requireWs(sttWs, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello there I would like some coffee today',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => audioTurns.length >= 1,
+      1_500,
+      'mid-turn simultaneous audio after hot-enable'
+    );
+    assert.ok(ttsTextFrames.length >= 1);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Simultaneous Speech unmute resyncs coordinator and mid-turn deactivation still appends remaining clauses to the open polish TTS stream', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsTextAll: string[] = [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string' && msg.text) {
+            ttsTextAll.push(msg.text);
+          }
+          if (msg.text_end === true) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                ...(typeof msg.text === 'string' && msg.text
+                  ? { audio: Buffer.alloc(4800, 0x2c).toString('base64') }
+                  : {}),
+                audio_end: true,
+              })
+            );
+          } else if (typeof msg.text === 'string' && msg.text) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2c).toString('base64'),
+                audio_end: false,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test_sim_midturn_drop_key';
+  let polishFetchCalls = 0;
+  globalThis.fetch = async () => {
+    polishFetchCalls += 1;
+    throw new Error('Gemini polish must not run after mid-turn simultaneous TTS opened');
+  };
+
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const audioTurns: number[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_midturn_unmute',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => true,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurns.push(turnId);
+        return true;
+      },
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+    });
+    const ws = requireWs(sttWs, 'STT');
+
+    // Unmuting mid-session flips simultaneous active; coordinator tuning must resync without
+    // waiting for an unrelated memoryUpdate/devConfigUpdate.
+    controller.onVoiceOutputUpdate(false);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const clause1 = 'สวัสดีครับ, ';
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello there I would like to order coffee today',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: clause1,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => audioTurns.length >= 1,
+      2_000,
+      'mid-turn simultaneous audio after unmute resync'
+    );
+    assert.equal(completes.length, 0, 'Turn must still be open before <end>');
+
+    // Deactivate mid-turn after TTS stream has already started.
+    controller.updateMemory?.({
+      simultaneousSpeech: false,
+      speakerMemory: { vocabulary: [], corrections: [] },
+    });
+    const clause2 = 'ไปกินข้าวด้วยกันนะครับวันนี้';
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: clause2,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'turn completes after mid-turn deactivation'
+    );
+    const joinedTtsText = ttsTextAll.join('');
+    assert.ok(
+      joinedTtsText.includes(clause2),
+      `Remaining clause after mid-turn deactivation must still reach the open TTS stream (got: ${joinedTtsText})`
+    );
+    assert.equal(
+      polishFetchCalls,
+      0,
+      'Mid-turn deactivation after TTS opened must not fall back to post-turn Gemini polish'
+    );
+  } finally {
+    controller?.close();
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('SonioxTtsWebSocketClient refreshes rolling maxTimer on multi-clause appendText while enforcing absolute 120 s ceiling (scaled test overrides)', async () => {
+  assert.equal(SONIOX_TTS_STREAM_MAX_TIMEOUT_MS, 30_000);
+  assert.equal(SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS, 120_000);
+
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const receivedFrames: Array<Record<string, unknown>> = [];
+  let ttsWs: WebSocket | null = null;
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      ttsWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        receivedFrames.push(JSON.parse(text) as Record<string, unknown>);
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let client: SonioxTtsWebSocketClient | null = null;
+  try {
+    const doneResults: Array<{ hadError: boolean; receivedAudio: boolean }> = [];
+    const scaledMaxTimeoutMs = 120;
+    const scaledAbsoluteMaxMs = 600;
+    client = new SonioxTtsWebSocketClient({
+      apiKey: 'sk_test_rolling_max',
+      isClosed: () => false,
+      candidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      streamIdleTimeoutMs: 5_000,
+      streamMaxTimeoutMs: scaledMaxTimeoutMs,
+      streamAbsoluteMaxTimeoutMs: scaledAbsoluteMaxMs,
+      logPrefix: '[TestRollingTts]',
+    });
+    const startedAt = Date.now();
+    client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'เริ่ม',
+      textEnd: false,
+      onAudio: () => {},
+      onDone: (result) => {
+        doneResults.push({
+          hadError: result.hadError,
+          receivedAudio: result.receivedAudio,
+        });
+      },
+    });
+    await waitForCondition(
+      () =>
+        receivedFrames.some(
+          (frame) =>
+            typeof frame.text === 'string' &&
+            frame.text === 'เริ่ม' &&
+            frame.text_end === false
+        ),
+      1_500,
+      'initial TTS text frame sent'
+    );
+    assert.equal(ttsWs !== null, true);
+    let clause = 0;
+    // Keep appending clauses past the rolling max (2x+) to prove the refresh
+    // prevents premature cancellation, then past the hard absolute ceiling.
+    while (doneResults.length === 0 && Date.now() - startedAt < 2_000) {
+      clause += 1;
+      client.appendText(1, `ข้อความช่วงที่${clause} `);
+      await new Promise((r) => setTimeout(r, 30));
+      if (Date.now() - startedAt > scaledMaxTimeoutMs * 2 + 40 && doneResults.length === 0) {
+        // Still alive well past the original 120 ms static ceiling.
+        assert.equal(doneResults.length, 0);
+      }
+    }
+    const finishedAt = Date.now();
+    assert.equal(
+      doneResults.length,
+      1,
+      'Stream should eventually settle at the absolute ceiling'
+    );
+    assert.equal(doneResults[0]?.hadError, true);
+    assert.ok(clause >= 8, `Expected multiple multi-clause appends, got ${clause}`);
+    assert.ok(
+      finishedAt - startedAt >= scaledAbsoluteMaxMs - 80 &&
+        finishedAt - startedAt <= scaledAbsoluteMaxMs + 700,
+      `Expected absolute ceiling around ${scaledAbsoluteMaxMs}ms, got ${finishedAt - startedAt}ms`
+    );
+    assert.ok(
+      receivedFrames.some(
+        (frame) => frame.cancel === true && typeof frame.stream_id === 'string'
+      ),
+      'Expected timeout cancel frame sent on wire'
+    );
+  } finally {
+    client?.close();
     wss.close();
     await closeServer(server);
   }

@@ -37,6 +37,10 @@ public struct SpeechGateFrameInput: Sendable {
     public let isProcessorSpeech: Bool
     public let isRejectedNoise: Bool
     public let playbackActive: Bool
+    /// Simultaneous Speech mode: when playback becomes active mid-utterance, keep an open
+    /// gate alive on its clamped playback hangover instead of slamming it shut on a
+    /// transient inter-syllable dip.
+    public let simultaneousMode: Bool
     public let nowMs: Double
     public let frameDurationMs: Double?
     public let sampleRate: Double
@@ -55,6 +59,7 @@ public struct SpeechGateFrameInput: Sendable {
         isProcessorSpeech: Bool = false,
         isRejectedNoise: Bool = false,
         playbackActive: Bool = false,
+        simultaneousMode: Bool = false,
         nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
         frameDurationMs: Double? = nil,
         sampleRate: Double = 16_000,
@@ -72,6 +77,7 @@ public struct SpeechGateFrameInput: Sendable {
         self.isProcessorSpeech = isProcessorSpeech
         self.isRejectedNoise = isRejectedNoise
         self.playbackActive = playbackActive
+        self.simultaneousMode = simultaneousMode
         self.nowMs = nowMs
         self.frameDurationMs = frameDurationMs
         self.sampleRate = sampleRate
@@ -311,12 +317,18 @@ public final class LiveSpeechGate: Sendable {
                     state.preRollSamples = max(0, state.preRollSamples - removed.samples)
                 }
                 if state.gateOpen {
-                    let isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold
-                    if isLoudBargeIn {
+                    if input.simultaneousMode {
+                        // Mid-utterance simultaneous playback start: clamp hangover smoothly
+                        // instead of closing on a transient inter-syllable dip.
                         state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
                     } else {
-                        state.hangoverRemainingMs = 0
-                        state.gateOpen = false
+                        let isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold
+                        if isLoudBargeIn {
+                            state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
+                        } else {
+                            state.hangoverRemainingMs = 0
+                            state.gateOpen = false
+                        }
                     }
                 }
             }

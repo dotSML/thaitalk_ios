@@ -108,10 +108,39 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     }
 
     /// Marks that no more audio chunks will arrive for `turnId` (server `turnComplete`).
-    public mutating func markStreamCompleted(turnId: Int) {
-        guard turnId > 0 else { return }
-        guard let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else { return }
+    ///
+    /// In Simultaneous Speech a turn's stream can finish after its already-buffered clauses
+    /// drained while playback was paused. In that case this returns the terminal
+    /// `audioEnded: true` update immediately so the client can close `agent_text` on
+    /// `turnComplete`. Before playback ever starts (or while chunks still remain to play)
+    /// this only records `streamCompleted` and returns `nil`.
+    @discardableResult
+    public mutating func markStreamCompleted(turnId: Int) -> Update? {
+        guard turnId > 0 else { return nil }
+        guard let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else { return nil }
         entries[idx].streamCompleted = true
+        let entry = entries[idx]
+        let drained = entry.playedMs >= entry.durationMs
+        if isPlaying {
+            let isHead = entries.firstIndex(where: { !$0.finished }) == idx
+            guard drained && isHead else { return nil }
+        } else {
+            // Never finalize a turn that was marked complete before any playback began;
+            // it must still play once the engine activates.
+            guard drained && entry.emittedStart else { return nil }
+        }
+        entries[idx].finished = true
+        let update = Update(
+            turnId: entry.turnId,
+            playedMs: entry.durationMs,
+            durationMs: entry.durationMs,
+            audioEnded: true,
+            text: entry.text.isEmpty ? nil : entry.text
+        )
+        while let first = entries.first, first.finished {
+            entries.removeFirst()
+        }
+        return update
     }
 
     /// Removes a cancelled/rejected/pruned turn from the FIFO queue. If the turn had
@@ -149,8 +178,12 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         )
     }
 
-    /// Transitions aggregate playback state. When playback stops, every pending turn is
-    /// completed FIFO with `audioEnded: true` so no turn is left un-terminated.
+    /// Transitions aggregate playback state. When playback stops:
+    /// - turns whose server stream has completed (`streamCompleted == true`) are
+    ///   finalized FIFO with `audioEnded: true`;
+    /// - still-open simultaneous turns (`streamCompleted == false`) may receive further
+    ///   clause chunks before `turnComplete`, so they are marked fully played
+    ///   (`playedMs = durationMs`) but retained with `audioEnded: false`.
     public mutating func setPlaybackActive(_ active: Bool, nowMs: Double) -> [Update] {
         if active {
             if !isPlaying {
@@ -163,17 +196,50 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
         isPlaying = false
         lastTickAtMs = nil
-        let pending = entries.filter { !$0.finished }
-        entries.removeAll(keepingCapacity: false)
-        return pending.map { entry in
-            Update(
-                turnId: entry.turnId,
-                playedMs: entry.durationMs,
-                durationMs: entry.durationMs,
-                audioEnded: true,
-                text: entry.text.isEmpty ? nil : entry.text
-            )
+        var updates: [Update] = []
+        var remaining: [Entry] = []
+        for var entry in entries {
+            if entry.finished {
+                remaining.append(entry)
+                continue
+            }
+            let text = entry.text.isEmpty ? nil : entry.text
+            if entry.streamCompleted {
+                entry.finished = true
+                remaining.append(entry)
+                updates.append(
+                    Update(
+                        turnId: entry.turnId,
+                        playedMs: entry.durationMs,
+                        durationMs: entry.durationMs,
+                        audioEnded: true,
+                        text: text
+                    )
+                )
+            } else {
+                // Keep an open simultaneous turn buffered for further clauses; mark it
+                // drained without terminating the backend `agent_text` segment.
+                entry.playedMs = entry.durationMs
+                entry.emittedStart = true
+                remaining.append(entry)
+                if entry.durationMs > 0 {
+                    updates.append(
+                        Update(
+                            turnId: entry.turnId,
+                            playedMs: entry.durationMs,
+                            durationMs: entry.durationMs,
+                            audioEnded: false,
+                            text: text
+                        )
+                    )
+                }
+            }
         }
+        entries = remaining
+        while let first = entries.first, first.finished {
+            entries.removeFirst()
+        }
+        return updates
     }
 
     /// Advances the FIFO playback clock and returns per-turn updates in FIFO order.

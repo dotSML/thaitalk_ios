@@ -113,6 +113,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var onReconnecting: (@Sendable (Int) -> Void)?
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var connectedOptions: [LiveSessionStartOptions] = []
+        var updatedOptions: [LiveSessionStartOptions] = []
         var sentFrames: [ClientLiveFrame] = []
         var forceReconnectCount: Int = 0
     }
@@ -141,6 +142,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     }
 
     var connectedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.connectedOptions } }
+    var updatedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.updatedOptions } }
     var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
     var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
 
@@ -148,7 +150,9 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         lock.withLockUnchecked { $0.connectedOptions.append(options) }
     }
     func disconnect() {}
-    func updateOptions(_ options: LiveSessionStartOptions) {}
+    func updateOptions(_ options: LiveSessionStartOptions) {
+        lock.withLockUnchecked { $0.updatedOptions.append(options) }
+    }
     func reconnectNowIfWaiting() {}
     func forceReconnect() {
         lock.withLockUnchecked { $0.forceReconnectCount += 1 }
@@ -170,6 +174,8 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var stopAllCount: Int = 0
         var startCaptureCount: Int = 0
         var isMuted: Bool = false
+        var voiceProcessingActive: Bool = true
+        var configs: [AudioCaptureConfig] = []
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -194,18 +200,26 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         get { lock.withLockUnchecked { $0.onAmbientNoisyChanged } }
         set { lock.withLockUnchecked { $0.onAmbientNoisyChanged = newValue } }
     }
-    var isVoiceProcessingActive: Bool { true }
+    var isVoiceProcessingActive: Bool { lock.withLockUnchecked { $0.voiceProcessingActive } }
     var isDualRouteChannelMapApplied: Bool { false }
 
     var playedWavCount: Int { lock.withLockUnchecked { $0.playedWavCount } }
     var stopAllCount: Int { lock.withLockUnchecked { $0.stopAllCount } }
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
+    var configs: [AudioCaptureConfig] { lock.withLockUnchecked { $0.configs } }
+    var lastConfig: AudioCaptureConfig? { configs.last }
 
     func setManualWavBase64(_ value: String?) {
         lock.withLockUnchecked { $0.manualWavBase64 = value }
     }
 
-    func updateConfig(_ config: AudioCaptureConfig) {}
+    func setVoiceProcessingActive(_ value: Bool) {
+        lock.withLockUnchecked { $0.voiceProcessingActive = value }
+    }
+
+    func updateConfig(_ config: AudioCaptureConfig) {
+        lock.withLockUnchecked { $0.configs.append(config) }
+    }
     func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
     func setModelResponding(_ responding: Bool) {}
     func setForcedHold(ms: Double) {}
@@ -1187,5 +1201,382 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNotNil(vm.errorMessage)
         XCTAssertEqual(env.engine.startCaptureCount, 0)
         XCTAssertTrue(env.ws.connectedOptions.isEmpty)
+    }
+
+    private func memoryUpdateSimultaneousValues(in frames: [ClientLiveFrame]) -> [Bool] {
+        frames.compactMap { frame in
+            if case .memoryUpdate(_, _, _, _, let simultaneousSpeech) = frame {
+                return simultaneousSpeech
+            }
+            return nil
+        }
+    }
+
+    private func ambientUpdateOutputIsolatedValues(in frames: [ClientLiveFrame]) -> [Bool] {
+        frames.compactMap { frame in
+            if case .ambientUpdate(_, _, let outputIsolated) = frame {
+                return outputIsolated
+            }
+            return nil
+        }
+    }
+
+    func testSimultaneousSpeechMidSessionToggleSendsMemoryUpdateWithoutReconnect() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.liveTts = .sonioxTtsRtV2
+        vm.settings.liveStt = .sonioxSttRtV6
+        vm.persistSettings()
+
+        await vm.startAutoLive()
+        XCTAssertEqual(env.ws.connectedOptions.last?.simultaneousSpeech, false)
+        XCTAssertEqual(env.ws.forceReconnectCount, 0)
+
+        vm.settings.simultaneousSpeech = true
+        vm.persistSettings()
+
+        XCTAssertEqual(env.ws.forceReconnectCount, 0, "Toggling Simultaneous Speech must hot-apply without reconnect")
+        XCTAssertEqual(memoryUpdateSimultaneousValues(in: env.ws.sentFrames), [true])
+        XCTAssertEqual(env.ws.updatedOptions.last?.simultaneousSpeech, true)
+        XCTAssertTrue(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
+
+        vm.settings.simultaneousSpeech = false
+        vm.persistSettings()
+
+        XCTAssertEqual(env.ws.forceReconnectCount, 0)
+        XCTAssertEqual(memoryUpdateSimultaneousValues(in: env.ws.sentFrames), [true, false])
+        XCTAssertFalse(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, false)
+    }
+
+    func testSharedAirPodsAndHeadsetStayFullDuplexAndSimultaneousWithVpioBypassed() async {
+        for profile in [KhuuAudioProfile.sharedAirPods, .headsetEarbuds] {
+            let env = makeEnv()
+            env.engine.setVoiceProcessingActive(false)
+            let vm = env.vm
+            vm.settings.autoPlayAudio = true
+            vm.settings.liveModel = .sonioxStsV6
+            vm.settings.liveTts = .sonioxTtsRtV2
+            vm.settings.simultaneousSpeech = true
+
+            vm.applyAudioProfile(profile)
+            await vm.startAutoLive()
+            XCTAssertEqual(env.route.effectiveProfile, profile)
+            env.ws.onFrame?(.ready(
+                model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+                liveModel: .sonioxStsV6,
+                liveTts: .sonioxTtsRtV2,
+                sttRegion: "eu",
+                engine: "soniox_sts_v6",
+                engineSubMode: "direct_s2s",
+                appliedDevConfig: nil
+            ))
+            try? await Task.sleep(for: .milliseconds(30))
+
+            XCTAssertFalse(vm.diagnostics.aecActive, "VPIO is bypassed on \(profile.rawValue)")
+            XCTAssertTrue(vm.diagnostics.isFullDuplex, "\(profile.rawValue) must stay full-duplex without VPIO")
+            XCTAssertTrue(vm.diagnostics.simultaneousActive, "\(profile.rawValue) must support simultaneous speech")
+            guard let cfg = env.engine.lastConfig else {
+                XCTFail("Expected audio config for \(profile.rawValue)")
+                env.cleanup()
+                continue
+            }
+            XCTAssertTrue(cfg.headsetOutputIsolated)
+            XCTAssertTrue(cfg.fullDuplex)
+            XCTAssertTrue(cfg.simultaneousSpeech)
+            // No active earbud-buffer precondition: modelResponding can flip true before PCM arrives.
+            XCTAssertTrue(
+                LiveAudioEngine.isEarbudOnlyPlaybackMode(
+                    config: cfg,
+                    activeSpeakerAudibleBuffers: 0,
+                    activeEarbudBuffers: 0
+                )
+            )
+            env.cleanup()
+        }
+
+        var speakerCfg = AudioCaptureConfig()
+        speakerCfg.headsetOutputIsolated = false
+        XCTAssertFalse(
+            LiveAudioEngine.isEarbudOnlyPlaybackMode(
+                config: speakerCfg,
+                activeSpeakerAudibleBuffers: 0,
+                activeEarbudBuffers: 0
+            )
+        )
+        var dualRouteCfg = AudioCaptureConfig()
+        dualRouteCfg.dualRouteSplitActive = true
+        XCTAssertTrue(
+            LiveAudioEngine.isEarbudOnlyPlaybackMode(
+                config: dualRouteCfg,
+                activeSpeakerAudibleBuffers: 0,
+                activeEarbudBuffers: 0
+            )
+        )
+        XCTAssertFalse(
+            LiveAudioEngine.isEarbudOnlyPlaybackMode(
+                config: dualRouteCfg,
+                activeSpeakerAudibleBuffers: 1,
+                activeEarbudBuffers: 1
+            )
+        )
+    }
+
+    func testEchoLeakHealthStepsDownSimultaneousAndRouteChangeRecovers() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.liveTts = .sonioxTtsRtV2
+        vm.settings.simultaneousSpeech = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.diagnostics.isFullDuplex)
+        XCTAssertTrue(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak")))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(vm.diagnostics.isFullDuplex)
+        XCTAssertFalse(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, false)
+
+        // A non-isolated route change clears the full-duplex latch but keeps the server-aligned
+        // 45 s simultaneous cooldown active until it expires.
+        vm.handleAudioRouteDidChange()
+        XCTAssertTrue(vm.diagnostics.isFullDuplex)
+        XCTAssertFalse(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, false)
+
+        // Switching to Shared AirPods marks ambient updates as output-isolated and
+        // immediately clears the simultaneous cooldown (server clears on outputIsolated=true).
+        vm.settings.partnerLanguage = .en
+        env.route.setPreferredProfile(.sharedAirPods)
+        vm.handleAudioRouteDidChange()
+        XCTAssertTrue(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
+        let lastAmbientOutputIsolated = ambientUpdateOutputIsolatedValues(in: env.ws.sentFrames).last
+        XCTAssertEqual(lastAmbientOutputIsolated, Optional(true))
+        XCTAssertEqual(env.engine.lastConfig?.headsetOutputIsolated, true)
+    }
+
+    func testLiveStartOptionsAndWebSocketURLSerializeSimultaneousSpeech() throws {
+        let simultaneousOptions = LiveSessionStartOptions(
+            direction: .auto,
+            partnerLang: .en,
+            turnMode: "auto",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            tone: .couple,
+            enSpeakerGender: .male,
+            thSpeakerGender: .female,
+            enSpeakerName: "You",
+            thSpeakerName: "Partner",
+            speakerMemory: SpeakerMemory(),
+            recentContext: [],
+            scenePreset: .everyday,
+            sessionGlossary: "",
+            pausePacing: .normal,
+            simultaneousSpeech: true
+        )
+        let url = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: simultaneousOptions
+            )
+        )
+        XCTAssertTrue((url.query ?? "").contains("simultaneous=1"))
+
+        let defaultOptions = LiveSessionStartOptions(
+            direction: .auto,
+            partnerLang: .en,
+            turnMode: "auto",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            tone: .couple,
+            enSpeakerGender: .male,
+            thSpeakerGender: .female,
+            enSpeakerName: "You",
+            thSpeakerName: "Partner",
+            speakerMemory: SpeakerMemory(),
+            recentContext: [],
+            scenePreset: .everyday,
+            sessionGlossary: "",
+            pausePacing: .normal
+        )
+        let defaultURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: defaultOptions
+            )
+        )
+        XCTAssertFalse((defaultURL.query ?? "").contains("simultaneous="))
+    }
+
+    func testPaneCopyProvidesSimultaneousSpeechCopyForAllLocales() {
+        let en = PaneCopy.make(pane: .en, partner: .en).liveSettings
+        let et = PaneCopy.make(pane: .et, partner: .et).liveSettings
+        let th = PaneCopy.make(pane: .th, partner: .en).liveSettings
+        XCTAssertEqual(en.simultaneousSpeechLabel, "Simultaneous Speech")
+        XCTAssertEqual(et.simultaneousSpeechLabel, "Sünkroonkõne")
+        XCTAssertEqual(th.simultaneousSpeechLabel, "พูดแปลพร้อมผู้พูด")
+        XCTAssertTrue(en.simultaneousSpeechHint.contains("Soniox"))
+        XCTAssertTrue(et.simultaneousSpeechHint.contains("Soniox"))
+        XCTAssertTrue(th.simultaneousSpeechHint.contains("Soniox"))
+        XCTAssertFalse(en.simultaneousSonioxOnlyNotice.isEmpty)
+        XCTAssertFalse(et.simultaneousSonioxOnlyNotice.isEmpty)
+        XCTAssertFalse(th.simultaneousSonioxOnlyNotice.isEmpty)
+    }
+
+    func testOutputTranscriptPreservesSpeakingStateWhileMicGateRemainsOpen() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.liveTts = .sonioxTtsRtV2
+        vm.settings.simultaneousSpeech = true
+        vm.persistSettings()
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let frameBase64 = Data(repeating: 0x11, count: 640).base64EncodedString()
+        func sendGateFrame(open: Bool) {
+            env.engine.onCaptureFrame?(CaptureFrameEvent(
+                framesBase64: [frameBase64],
+                sampleRate: 16_000,
+                frameRms: 0.1,
+                noiseFloor: 0.003,
+                gateOpen: open,
+                shielded: false,
+                shieldReason: .open,
+                peak: 0.3,
+                clippedSamples: 0,
+                clippingRatio: 0,
+                levelNormalized: 0.4,
+                speechConfidence: 0.9,
+                rejectedNoiseConfidence: 0.05,
+                isAmbientNoisy: false,
+                shouldUpdateUI: true
+            ))
+        }
+
+        sendGateFrame(open: true)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.liveState, .speaking)
+
+        // Simultaneous mid-utterance output must not drop the active speaker's .speaking state.
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 57,
+            segmentId: "seg-57"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.liveState, .speaking)
+
+        // Closing the mic gate with parted output transitions to .translating.
+        sendGateFrame(open: false)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.liveState, .translating)
+    }
+
+    func testTurnCompleteSendsTerminalPlaybackProgressWhenClauseAlreadyDrained() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 120
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let endedForTurn = env.ws.sentFrames.contains { frame in
+            if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
+                return turnId == 1 && audioEnded
+            }
+            return false
+        }
+        XCTAssertTrue(endedForTurn, "turnComplete must emit terminal audioEnded progress after drained clause")
     }
 }

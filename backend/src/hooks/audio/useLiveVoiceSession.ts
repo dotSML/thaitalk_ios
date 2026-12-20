@@ -5,6 +5,7 @@ import type {
   LiveDiagnosticsState,
   LiveHealthEvent,
   LiveHealthEventCode,
+  LiveModelId,
   LivePausePacing,
   LiveScenePreset,
   LiveTurnTelemetry,
@@ -13,6 +14,7 @@ import type {
   ToneRegister,
   UncertainSpan,
 } from '../../types/translator';
+import { parseLiveModel } from '../../utils/liveModels';
 import {
   DEFAULT_CLIENT_DEV_CONFIG,
   DEFAULT_SERVER_DEV_CONFIG,
@@ -106,7 +108,9 @@ import {
   getAudioContextCtor,
   inspectAudioTrackDiagnostics,
   isConfirmedBargeInText,
+  isSimultaneousSpeechCapableModel,
   mergeGatheringSpeakerUpdate,
+  resolveSimultaneousSpeakerDuckGain,
   parseGatheringSpeakerProfile,
   parseGatheringTurnSpeakerMeta,
   playSilentAudioUnlockProbe,
@@ -293,6 +297,7 @@ const INITIAL_LIVE_DIAGNOSTICS: LiveDiagnosticsState = {
   sttBackend: null,
   sttRegion: null,
   isFullDuplex: false,
+  simultaneousActive: false,
   duplexFallbackReason: null,
   wsRttMs: null,
   captureMode: null,
@@ -324,6 +329,7 @@ function areDiagnosticsEqual(
     a.sttBackend === b.sttBackend &&
     a.sttRegion === b.sttRegion &&
     a.isFullDuplex === b.isFullDuplex &&
+    a.simultaneousActive === b.simultaneousActive &&
     a.duplexFallbackReason === b.duplexFallbackReason &&
     a.wsRttMs === b.wsRttMs &&
     a.frameRms === b.frameRms &&
@@ -426,6 +432,19 @@ export function useLiveVoiceSession({
   const streamRef = useRef<MediaStream | null>(null);
   const liveAudioCtxRef = useRef<AudioContext | null>(null);
   const liveOutputBusRef = useRef<SpeechOutputBus | null>(null);
+  const liveOutputBaseGainRef = useRef<number>(1.1);
+  const liveOutputDuckMultiplierRef = useRef<number>(1);
+  const liveOutputDuckRampRef = useRef<{
+    fromMultiplier: number;
+    toMultiplier: number;
+    startedAtSec: number;
+    durationSec: number;
+  }>({
+    fromMultiplier: 1,
+    toMultiplier: 1,
+    startedAtSec: -1,
+    durationSec: 0,
+  });
   const mediaSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const liveFilterCleanupRef = useRef<(() => void) | null>(null);
   const liveFilterSetHighPassHzRef = useRef<((hz: number) => void) | null>(null);
@@ -464,6 +483,8 @@ export function useLiveVoiceSession({
   );
   const activePlaybackTurnIdRef = useRef<number | null>(null);
   const cancelledPlaybackTurnIdsRef = useRef<Set<number>>(new Set());
+  const turnCompleteReceivedTurnIdsRef = useRef<Set<number>>(new Set());
+  const playbackEndedSentTurnIdsRef = useRef<Set<number>>(new Set());
   const forcedHoldUntilRef = useRef<number>(0);
   const livePlaybackEndedAtRef = useRef<number>(0);
   const respondingTurnIdsRef = useRef<Set<number>>(new Set());
@@ -552,14 +573,30 @@ export function useLiveVoiceSession({
   const latestTurnTelemetryRef = useRef<LiveTurnTelemetry | null>(null);
   const pendingServerRestartKeysRef = useRef<string[]>([]);
   const trackDiagnosticsRef = useRef<AudioTrackDiagnostics | null>(null);
+  const liveSimultaneousSpeechRef = useRef<boolean>(false);
+  const sessionLiveModelRef = useRef<LiveModelId | null>(null);
   const runtimeEchoLeakUntilRef = useRef<number>(0);
   const runtimeEchoLeakTriggerCountRef = useRef<number>(0);
   const lastRuntimeEchoLeakTriggerAtRef = useRef<number>(0);
+  const simultaneousEchoHoldUntilRef = useRef<number>(0);
   const runtimeEchoLeakRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isRuntimeEchoLeakActive = useCallback(
     (nowMs = Date.now()): boolean => nowMs < runtimeEchoLeakUntilRef.current,
     []
   );
+  const isSimultaneousActive = useCallback((nowMs = Date.now()): boolean => {
+    if (!liveSimultaneousSpeechRef.current) return false;
+    if (liveTurnModeRef.current !== 'auto') return false;
+    if (voiceOutputMutedRef.current) return false;
+    if (!isSimultaneousSpeechCapableModel(sessionLiveModelRef.current)) {
+      return false;
+    }
+    const diag = trackDiagnosticsRef.current;
+    const outputIsolated = diag?.isBluetoothLabel === true;
+    if (outputIsolated) return true;
+    if (nowMs < simultaneousEchoHoldUntilRef.current) return false;
+    return diag?.aecStatus !== 'off';
+  }, []);
   const targetCaptureSampleRateRef = useRef<8000 | 16000>(16000);
   const wsInputSampleRateRef = useRef<8000 | 16000>(16000);
   const narrowbandDetectorRef = useRef<NarrowbandRollOffDetector>(
@@ -577,6 +614,7 @@ export function useLiveVoiceSession({
   >(new Map());
   const lastSentAmbientNoisyRef = useRef<boolean | null>(null);
   const lastSentAecActiveRef = useRef<boolean | null>(null);
+  const lastSentOutputIsolatedRef = useRef<boolean | null>(null);
   const lastAmbientUpdateSentAtRef = useRef<number>(0);
   const recordedSpeakingRateTurnIdsRef = useRef<Set<number>>(new Set());
   const lastHealthEventRef = useRef<LiveHealthEvent | null>(null);
@@ -594,7 +632,7 @@ export function useLiveVoiceSession({
   >(null);
 
   const isEffectiveFullDuplex = useCallback((): boolean => {
-    return isFullDuplexLiveSession(
+    const fullDuplex = isFullDuplexLiveSession(
       liveTurnModeRef.current,
       sessionModelRef.current,
       {
@@ -603,7 +641,8 @@ export function useLiveVoiceSession({
         duplexMode: clientDevConfigRef.current.duplexMode,
       }
     );
-  }, [isRuntimeEchoLeakActive]);
+    return fullDuplex || isSimultaneousActive();
+  }, [isRuntimeEchoLeakActive, isSimultaneousActive]);
 
   const getDuplexFallbackReason = useCallback((): string | null => {
     const mode = clientDevConfigRef.current.duplexMode;
@@ -612,7 +651,7 @@ export function useLiveVoiceSession({
       return liveTurnModeRef.current === 'auto' ? null : 'manual';
     }
     if (liveTurnModeRef.current !== 'auto') return 'manual';
-    if (isRuntimeEchoLeakActive()) return 'echo-leak';
+    if (isRuntimeEchoLeakActive() && !isSimultaneousActive()) return 'echo-leak';
     if (trackDiagnosticsRef.current?.aecStatus === 'off') return 'aec-off';
     if (
       sessionModelRef.current &&
@@ -621,7 +660,7 @@ export function useLiveVoiceSession({
       return 'non-soniox';
     }
     return null;
-  }, [isRuntimeEchoLeakActive]);
+  }, [isRuntimeEchoLeakActive, isSimultaneousActive]);
 
   const resolveEffectiveOutputBusConfig = useCallback(() => {
     const devCfg = clientDevConfigRef.current;
@@ -635,20 +674,134 @@ export function useLiveVoiceSession({
     });
   }, [isEffectiveFullDuplex]);
 
+  // Smoothly glide the live output bus gain between full volume (1.0x) and the
+  // simultaneous-speech ducking multiplier (~60 ms attack / ~280 ms release).
+  const scheduleLiveOutputDuck = useCallback(
+    (targetMultiplier: number, force = false) => {
+      const clamped = Number.isFinite(targetMultiplier)
+        ? Math.max(0.35, Math.min(1, targetMultiplier))
+        : 0.62;
+      const previous = liveOutputDuckMultiplierRef.current;
+      if (!force && Math.abs(clamped - previous) < 1e-4) return;
+      const bus = liveOutputBusRef.current;
+      if (!bus) {
+        liveOutputDuckMultiplierRef.current = clamped;
+        liveOutputDuckRampRef.current = {
+          fromMultiplier: clamped,
+          toMultiplier: clamped,
+          startedAtSec: -1,
+          durationSec: 0,
+        };
+        return;
+      }
+      const ctx = liveAudioCtxRef.current;
+      if (!ctx || ctx.state === 'closed') return;
+      const nowSec = ctx.currentTime;
+      const rampState = liveOutputDuckRampRef.current;
+      let currentMultiplier = previous;
+      if (rampState.durationSec > 0 && rampState.startedAtSec >= 0) {
+        const progress = Math.min(
+          1,
+          Math.max(
+            0,
+            (nowSec - rampState.startedAtSec) / rampState.durationSec
+          )
+        );
+        currentMultiplier =
+          rampState.fromMultiplier +
+          (rampState.toMultiplier - rampState.fromMultiplier) * progress;
+      }
+      const baseGain = liveOutputBaseGainRef.current;
+      const currentGain = baseGain * currentMultiplier;
+      const targetGain = baseGain * clamped;
+      const rampSec = clamped < 1 ? 0.06 : 0.28;
+      const param = bus.input.gain;
+      try {
+        if (typeof param.cancelScheduledValues === 'function') {
+          param.cancelScheduledValues(nowSec);
+        }
+        if (typeof param.setValueAtTime === 'function') {
+          param.setValueAtTime(currentGain, nowSec);
+        }
+        if (typeof param.linearRampToValueAtTime === 'function') {
+          param.linearRampToValueAtTime(targetGain, nowSec + rampSec);
+        } else {
+          param.value = targetGain;
+        }
+      } catch {
+        try {
+          param.value = targetGain;
+        } catch {
+          // Ignore automation errors on closing AudioContext
+        }
+      }
+      liveOutputDuckMultiplierRef.current = clamped;
+      liveOutputDuckRampRef.current = {
+        fromMultiplier: currentMultiplier,
+        toMultiplier: clamped,
+        startedAtSec: nowSec,
+        durationSec: rampSec,
+      };
+    },
+    []
+  );
+
+  const resetLiveOutputDuck = useCallback(() => {
+    liveOutputDuckMultiplierRef.current = 1;
+    liveOutputDuckRampRef.current = {
+      fromMultiplier: 1,
+      toMultiplier: 1,
+      startedAtSec: -1,
+      durationSec: 0,
+    };
+    const bus = liveOutputBusRef.current;
+    if (!bus) return;
+    try {
+      const ctx = liveAudioCtxRef.current;
+      const param = bus.input.gain;
+      if (
+        ctx &&
+        typeof param.cancelScheduledValues === 'function' &&
+        ctx.state !== 'closed'
+      ) {
+        param.cancelScheduledValues(ctx.currentTime);
+      }
+      bus.setGain(liveOutputBaseGainRef.current);
+    } catch {
+      // Ignore reset errors on closing AudioContext
+    }
+  }, []);
+
   const syncLiveOutputBusConfig = useCallback(() => {
     const bus = liveOutputBusRef.current;
     if (!bus) return;
     const busConfig = resolveEffectiveOutputBusConfig();
+    liveOutputBaseGainRef.current = busConfig.gain;
+    const targetMul = liveOutputDuckMultiplierRef.current;
     bus.configure({
-      gain: busConfig.gain,
+      gain: busConfig.gain * targetMul,
       limiterThresholdDb: busConfig.limiterThresholdDb,
       limiterRatio: busConfig.limiterRatio,
     });
+    liveOutputDuckRampRef.current = {
+      fromMultiplier: targetMul,
+      toMultiplier: targetMul,
+      startedAtSec: -1,
+      durationSec: 0,
+    };
   }, [resolveEffectiveOutputBusConfig]);
 
   const createConfiguredOutputBus = useCallback(
     (ctx: AudioContext): SpeechOutputBus => {
       const busConfig = resolveEffectiveOutputBusConfig();
+      liveOutputBaseGainRef.current = busConfig.gain;
+      liveOutputDuckMultiplierRef.current = 1;
+      liveOutputDuckRampRef.current = {
+        fromMultiplier: 1,
+        toMultiplier: 1,
+        startedAtSec: -1,
+        durationSec: 0,
+      };
       return createSpeechOutputBus(ctx, busConfig.gain, {
         thresholdDb: busConfig.limiterThresholdDb,
         ratio: busConfig.limiterRatio,
@@ -726,6 +879,7 @@ export function useLiveVoiceSession({
         sttBackend: sttBackendRef.current,
         sttRegion: sttRegionRef.current,
         isFullDuplex: isEffectiveFullDuplex(),
+        simultaneousActive: isSimultaneousActive(nowMs),
         duplexFallbackReason: getDuplexFallbackReason(),
         wsRttMs: wsRttMsRef.current,
         ...(includeHudFrameMetrics
@@ -753,7 +907,7 @@ export function useLiveVoiceSession({
         setLiveDiagnostics(next);
       }
     },
-    [getDuplexFallbackReason, isEffectiveFullDuplex]
+    [getDuplexFallbackReason, isEffectiveFullDuplex, isSimultaneousActive]
   );
 
   // Hot-apply client developer overrides live without ever tearing down the active session
@@ -801,25 +955,31 @@ export function useLiveVoiceSession({
       }
       const currentNoisy = speechProcessorRef.current.isNoisyEnvironment();
       const aecStatus = trackDiagnosticsRef.current?.aecStatus;
-      const currentAecActive = isRuntimeEchoLeakActive(nowMs)
-        ? false
-        : aecStatus === 'on'
-        ? true
-        : aecStatus === 'off'
-        ? false
-        : undefined;
+      const currentAecActive =
+        aecStatus === 'on'
+          ? true
+          : aecStatus === 'off'
+          ? false
+          : undefined;
+      // Bluetooth/headset microphone labels on the web indicate an isolated headphone
+      // output route whose speaker audio cannot acoustically bleed back into the mic.
+      const currentOutputIsolated =
+        trackDiagnosticsRef.current?.isBluetoothLabel === true;
       const noisyChanged =
         lastSentAmbientNoisyRef.current !== null &&
         currentNoisy !== lastSentAmbientNoisyRef.current;
       const aecChanged =
         currentAecActive !== undefined &&
         currentAecActive !== lastSentAecActiveRef.current;
-      if (!noisyChanged && !aecChanged) {
+      const outputIsolatedChanged =
+        currentOutputIsolated !== lastSentOutputIsolatedRef.current;
+      if (!noisyChanged && !aecChanged && !outputIsolatedChanged) {
         return;
       }
       if (
         !force &&
         !aecChanged &&
+        !outputIsolatedChanged &&
         nowMs - lastAmbientUpdateSentAtRef.current < AMBIENT_UPDATE_THROTTLE_MS
       ) {
         return;
@@ -828,6 +988,7 @@ export function useLiveVoiceSession({
         type: 'ambientUpdate';
         ambientNoisy?: boolean;
         aecActive?: boolean;
+        outputIsolated?: boolean;
       } = { type: 'ambientUpdate' };
       if (noisyChanged || lastSentAmbientNoisyRef.current === null) {
         payload.ambientNoisy = currentNoisy;
@@ -837,15 +998,20 @@ export function useLiveVoiceSession({
         payload.aecActive = currentAecActive;
         lastSentAecActiveRef.current = currentAecActive;
       }
+      if (outputIsolatedChanged) {
+        payload.outputIsolated = currentOutputIsolated;
+        lastSentOutputIsolatedRef.current = currentOutputIsolated;
+      }
       if (
         payload.ambientNoisy !== undefined ||
-        payload.aecActive !== undefined
+        payload.aecActive !== undefined ||
+        payload.outputIsolated !== undefined
       ) {
         lastAmbientUpdateSentAtRef.current = nowMs;
         safeWsSend(ws, JSON.stringify(payload));
       }
     },
-    [isRuntimeEchoLeakActive]
+    []
   );
 
   const flushPendingResamplerSamples = useCallback(
@@ -1036,6 +1202,7 @@ export function useLiveVoiceSession({
   );
 
   const closeLiveAudioContextNow = useCallback(() => {
+    resetLiveOutputDuck();
     clearPendingFadeTimers();
     if (activeBurstGainRef.current) {
       try {
@@ -1059,7 +1226,7 @@ export function useLiveVoiceSession({
       }
     }
     preferScriptProcessorRef.current = false;
-  }, [clearPendingFadeTimers]);
+  }, [clearPendingFadeTimers, resetLiveOutputDuck]);
 
   const stopLiveStream = useCallback(() => {
     const hadActiveManualTurn =
@@ -1137,6 +1304,7 @@ export function useLiveVoiceSession({
     armTapUnlockFnRef.current = null;
     triggerTapUnlockFnRef.current = null;
     stopAllLiveOutputAudio(0);
+    resetLiveOutputDuck();
     stopLiveMicCaptureOnly(false);
     // Keep the shared AudioContext & output bus warm across turns to avoid exhausting
     // iOS/iPadOS/mobile AudioContext & AudioWorklet hardware slots (closed on unmount).
@@ -1193,6 +1361,7 @@ export function useLiveVoiceSession({
     trackDiagnosticsRef.current = null;
     runtimeEchoLeakUntilRef.current = 0;
     runtimeEchoLeakTriggerCountRef.current = 0;
+    simultaneousEchoHoldUntilRef.current = 0;
     lastRuntimeEchoLeakTriggerAtRef.current = 0;
     if (runtimeEchoLeakRecoveryTimerRef.current !== null) {
       clearTimeout(runtimeEchoLeakRecoveryTimerRef.current);
@@ -1206,10 +1375,13 @@ export function useLiveVoiceSession({
     liveScenePresetRef.current = undefined;
     liveSessionGlossaryRef.current = undefined;
     livePausePacingRef.current = undefined;
+    liveSimultaneousSpeechRef.current = false;
+    sessionLiveModelRef.current = null;
     memoryUpdatedMidSessionRef.current = false;
     gatheringSpeakerUpdatesRef.current.clear();
     lastSentAmbientNoisyRef.current = null;
     lastSentAecActiveRef.current = null;
+    lastSentOutputIsolatedRef.current = null;
     lastAmbientUpdateSentAtRef.current = 0;
     recordedSpeakingRateTurnIdsRef.current.clear();
     lastHealthEventRef.current = null;
@@ -1244,6 +1416,8 @@ export function useLiveVoiceSession({
     lastSpokenOutputTextRef.current = '';
     suppressedTurnIdsRef.current.clear();
     cancelledPlaybackTurnIdsRef.current.clear();
+    turnCompleteReceivedTurnIdsRef.current.clear();
+    playbackEndedSentTurnIdsRef.current.clear();
     activePlaybackTurnIdRef.current = null;
     releaseWakeLock();
     setIsStreamingLive(false);
@@ -1255,6 +1429,7 @@ export function useLiveVoiceSession({
     clearPendingFadeTimers,
     lastNoiseFloorRef,
     releaseWakeLock,
+    resetLiveOutputDuck,
     stopAllLiveOutputAudio,
     stopLiveMicCaptureOnly,
     updateVoiceDetectedState,
@@ -1485,11 +1660,21 @@ export function useLiveVoiceSession({
 
         // Emit per-turn playback end the exact moment this turn's final scheduled Web Audio
         // source finishes AND its server stream has completed — even if a later full-duplex
-        // turn is already queued behind it in Web Audio.
+        // turn is already queued behind it in Web Audio. During simultaneous speech, keep
+        // playback_progress open across mid-turn clause buffer drains until turnComplete.
+        const hasReceivedTurnComplete =
+          normalizedTurnId !== undefined &&
+          turnCompleteReceivedTurnIdsRef.current.has(normalizedTurnId);
+        const simultaneousTurnStillOpen =
+          normalizedTurnId !== undefined &&
+          !hasReceivedTurnComplete &&
+          isSimultaneousActive();
         if (
           thisTurnDrained &&
           normalizedTurnId !== undefined &&
           !respondingTurnIdsRef.current.has(normalizedTurnId) &&
+          !playbackEndedSentTurnIdsRef.current.has(normalizedTurnId) &&
+          !simultaneousTurnStillOpen &&
           liveSessionGenRef.current === chunkGen &&
           liveReadyRef.current &&
           wsRef.current === sourceWs &&
@@ -1505,6 +1690,7 @@ export function useLiveVoiceSession({
               hardwareTailMs,
             })
           );
+          playbackEndedSentTurnIdsRef.current.add(normalizedTurnId);
         }
 
         if (activeLiveSourcesRef.current.size === 0) {
@@ -1658,6 +1844,7 @@ export function useLiveVoiceSession({
     },
     [
       isEffectiveFullDuplex,
+      isSimultaneousActive,
       resolveEffectiveOutputBusConfig,
       stopLiveStream,
       syncDiagnosticsState,
@@ -2093,6 +2280,7 @@ export function useLiveVoiceSession({
       sessionGlossary?: string;
       scenePreset?: LiveScenePreset;
       pausePacing?: LivePausePacing;
+      simultaneousSpeech?: boolean;
     } = { type: 'memoryUpdate' };
     let hasAny = false;
 
@@ -2115,6 +2303,11 @@ export function useLiveVoiceSession({
     if (update.pausePacing !== undefined) {
       livePausePacingRef.current = update.pausePacing;
       payload.pausePacing = update.pausePacing;
+      hasAny = true;
+    }
+    if (update.simultaneousSpeech !== undefined) {
+      liveSimultaneousSpeechRef.current = update.simultaneousSpeech;
+      payload.simultaneousSpeech = update.simultaneousSpeech;
       hasAny = true;
     }
 
@@ -2282,6 +2475,8 @@ export function useLiveVoiceSession({
       liveScenePresetRef.current = params.scenePreset;
       liveSessionGlossaryRef.current = params.sessionGlossary;
       livePausePacingRef.current = params.pausePacing;
+      liveSimultaneousSpeechRef.current = params.simultaneousSpeech === true;
+      sessionLiveModelRef.current = parseLiveModel(params.liveModel);
       memoryUpdatedMidSessionRef.current = false;
       gatheringSpeakerUpdatesRef.current.clear();
       sessionHandleRef.current = null;
@@ -2336,6 +2531,7 @@ export function useLiveVoiceSession({
       trackDiagnosticsRef.current = null;
       runtimeEchoLeakUntilRef.current = 0;
       runtimeEchoLeakTriggerCountRef.current = 0;
+      simultaneousEchoHoldUntilRef.current = 0;
       lastRuntimeEchoLeakTriggerAtRef.current = 0;
       narrowbandDetectorRef.current.reset();
       emittedTrackHealthCodesRef.current.clear();
@@ -2453,6 +2649,8 @@ export function useLiveVoiceSession({
       lastSpokenOutputTextRef.current = '';
       suppressedTurnIdsRef.current.clear();
       cancelledPlaybackTurnIdsRef.current.clear();
+      turnCompleteReceivedTurnIdsRef.current.clear();
+      playbackEndedSentTurnIdsRef.current.clear();
       activePlaybackTurnIdRef.current = null;
 
       const requestMicStream = (): Promise<MediaStream> => {
@@ -2908,6 +3106,7 @@ export function useLiveVoiceSession({
             const aecConfirmedOn =
               trackDiagnosticsRef.current?.aecStatus === 'on' &&
               !isRuntimeEchoLeakActive(now);
+            const simultaneousActive = isSimultaneousActive(now);
             const gated = speechGateRef.current.evaluateFrame({
               pcmBase64: base64,
               silenceBase64: silenceB64,
@@ -2924,6 +3123,7 @@ export function useLiveVoiceSession({
               aecConfirmedOn,
               coalescePreRoll: isSonioxSession,
               applyBoundaryFade: isSonioxSession,
+              simultaneousMode: simultaneousActive,
             });
             latestFrameRmsRef.current = processed.rms;
             latestNoiseFloorRef.current = processed.noiseFloor;
@@ -2945,6 +3145,22 @@ export function useLiveVoiceSession({
               nowMs: now,
             });
             syncDiagnosticsState(false, now);
+
+            // Subtle speakerphone ducking only while simultaneous TTS plays on a non-isolated
+            // route and the local speech gate is open; glides smoothly back to full volume.
+            const simultaneousDuckGain = resolveSimultaneousSpeakerDuckGain(
+              clientDevConfigRef.current.simultaneousSpeakerDuckGain
+            );
+            const isHeadphoneOutputRoute =
+              trackDiagnosticsRef.current?.isBluetoothLabel === true;
+            const shouldDuckSimultaneousOutput =
+              simultaneousActive &&
+              isLivePlaybackAudible &&
+              gated.gateOpen &&
+              !isHeadphoneOutputRoute;
+            scheduleLiveOutputDuck(
+              shouldDuckSimultaneousOutput ? simultaneousDuckGain : 1
+            );
 
             // Fresh user speech burst while idle clears any stale echo suppression latches
             if (
@@ -3836,6 +4052,9 @@ export function useLiveVoiceSession({
         }
 
         trackDiagnosticsRef.current = diag;
+        if (diag.isBluetoothLabel) {
+          simultaneousEchoHoldUntilRef.current = 0;
+        }
         syncLiveOutputBusConfig();
 
         if (
@@ -3994,11 +4213,15 @@ export function useLiveVoiceSession({
         liveTurnAudioChunksRef.current.clear();
         suppressedTurnIdsRef.current.clear();
         cancelledPlaybackTurnIdsRef.current.clear();
+        turnCompleteReceivedTurnIdsRef.current.clear();
+        playbackEndedSentTurnIdsRef.current.clear();
         activePlaybackTurnIdRef.current = null;
+        sessionLiveModelRef.current = parseLiveModel(params.liveModel);
         lastSpokenOutputTextRef.current = '';
         lastSpeechEndedAtRef.current = 0;
         runtimeEchoLeakUntilRef.current = 0;
         runtimeEchoLeakTriggerCountRef.current = 0;
+        simultaneousEchoHoldUntilRef.current = 0;
         lastRuntimeEchoLeakTriggerAtRef.current = 0;
         speechGateRef.current.reset();
         // Soniox diarization restarts speaker IDs from "1" on each new STT socket, so
@@ -4011,6 +4234,7 @@ export function useLiveVoiceSession({
           // The replacement server session has no echo-tracking entries for audio still
           // playing from the old session, so stop it and start the new socket clean.
           stopAllLiveOutputAudio(0);
+          resetLiveOutputDuck();
           echoShieldRef.current.reset();
           forcedHoldUntilRef.current = 0;
           livePlaybackEndedAtRef.current = 0;
@@ -4032,6 +4256,7 @@ export function useLiveVoiceSession({
         const scenePresetAtOpen = liveScenePresetRef.current;
         const sessionGlossaryAtOpen = liveSessionGlossaryRef.current;
         const pausePacingAtOpen = livePausePacingRef.current;
+        const simultaneousSpeechAtOpen = liveSimultaneousSpeechRef.current;
         const speakerMemoryAtOpen = liveSpeakerMemoryRef.current;
         const devConfigAtOpen =
           !isReconnect && params.devConfig && Object.keys(params.devConfig).length > 0
@@ -4040,6 +4265,7 @@ export function useLiveVoiceSession({
         wsInputSampleRateRef.current = inputSampleRateAtOpen;
         lastSentAmbientNoisyRef.current = ambientNoisyAtOpen;
         lastSentAecActiveRef.current = null;
+        lastSentOutputIsolatedRef.current = null;
         lastAmbientUpdateSentAtRef.current = 0;
         const wsUrl = buildLiveWebSocketUrl({
           params: {
@@ -4054,6 +4280,7 @@ export function useLiveVoiceSession({
           inputSampleRate: inputSampleRateAtOpen,
           scenePreset: scenePresetAtOpen,
           pausePacing: pausePacingAtOpen,
+          simultaneousSpeech: liveSimultaneousSpeechRef.current,
           gatheringMode: params.gatheringMode,
           gatheringAutoClone: params.gatheringAutoClone,
         });
@@ -4297,6 +4524,7 @@ export function useLiveVoiceSession({
                 ? { sessionGlossary: initSessionGlossary }
                 : {}),
               ...(initPausePacing ? { pausePacing: initPausePacing } : {}),
+              simultaneousSpeech: liveSimultaneousSpeechRef.current,
               ...(hasDevConfig ? { devConfig: initDevConfig } : {}),
             })
           );
@@ -4383,6 +4611,15 @@ export function useLiveVoiceSession({
               }, 15_000);
               sessionModelRef.current =
                 typeof msg.model === 'string' ? msg.model : '';
+              const readyLiveModelRaw =
+                typeof msg.liveModel === 'string' && msg.liveModel
+                  ? msg.liveModel
+                  : typeof msg.engine === 'string' && msg.engine
+                  ? msg.engine
+                  : params.liveModel;
+              if (readyLiveModelRaw) {
+                sessionLiveModelRef.current = parseLiveModel(readyLiveModelRaw);
+              }
               sttBackendRef.current =
                 typeof msg.liveStt === 'string'
                   ? msg.liveStt
@@ -4442,7 +4679,8 @@ export function useLiveVoiceSession({
                 liveSpeakerMemoryRef.current !== speakerMemoryAtOpen ||
                 liveSessionGlossaryRef.current !== sessionGlossaryAtOpen ||
                 liveScenePresetRef.current !== scenePresetAtOpen ||
-                livePausePacingRef.current !== pausePacingAtOpen
+                livePausePacingRef.current !== pausePacingAtOpen ||
+                liveSimultaneousSpeechRef.current !== simultaneousSpeechAtOpen
               ) {
                 const memoryDelta: {
                   type: 'memoryUpdate';
@@ -4450,6 +4688,7 @@ export function useLiveVoiceSession({
                   sessionGlossary?: string;
                   scenePreset?: LiveScenePreset;
                   pausePacing?: LivePausePacing;
+                  simultaneousSpeech?: boolean;
                 } = { type: 'memoryUpdate' };
                 if (
                   liveSpeakerMemoryRef.current !== speakerMemoryAtOpen &&
@@ -4476,10 +4715,17 @@ export function useLiveVoiceSession({
                   memoryDelta.pausePacing = livePausePacingRef.current;
                 }
                 if (
+                  liveSimultaneousSpeechRef.current !== simultaneousSpeechAtOpen
+                ) {
+                  memoryDelta.simultaneousSpeech =
+                    liveSimultaneousSpeechRef.current;
+                }
+                if (
                   memoryDelta.speakerMemory !== undefined ||
                   memoryDelta.sessionGlossary !== undefined ||
                   memoryDelta.scenePreset !== undefined ||
-                  memoryDelta.pausePacing !== undefined
+                  memoryDelta.pausePacing !== undefined ||
+                  memoryDelta.simultaneousSpeech !== undefined
                 ) {
                   safeWsSend(ws, JSON.stringify(memoryDelta));
                 }
@@ -4692,6 +4938,7 @@ export function useLiveVoiceSession({
                     ? 90_000
                     : 150_000;
                 runtimeEchoLeakUntilRef.current = healthNow + cooldownMs;
+                simultaneousEchoHoldUntilRef.current = healthNow + 45_000;
                 if (runtimeEchoLeakRecoveryTimerRef.current !== null) {
                   clearTimeout(runtimeEchoLeakRecoveryTimerRef.current);
                 }
@@ -5060,6 +5307,7 @@ export function useLiveVoiceSession({
               ) {
                 return;
               }
+              turnCompleteReceivedTurnIdsRef.current.add(msgTurnId);
               const isEmptyTurn = Boolean(msg.empty);
               const parsedTurnTelemetry = parseLiveTurnTelemetry(msg.telemetry);
               if (parsedTurnTelemetry) {
@@ -5193,10 +5441,13 @@ export function useLiveVoiceSession({
               }
               const thisTurnPlaybackFinished =
                 !activeSourcesByTurnRef.current.has(msgTurnId);
+              const alreadySentTerminalPlaybackEnded =
+                playbackEndedSentTurnIdsRef.current.has(msgTurnId);
               if (
                 hadAudio &&
                 !voiceOutputMutedRef.current &&
-                thisTurnPlaybackFinished
+                thisTurnPlaybackFinished &&
+                !alreadySentTerminalPlaybackEnded
               ) {
                 const ctx = liveAudioCtxRef.current;
                 const hardwareTailMs = computePlaybackHardwareTailMs(
@@ -5230,6 +5481,7 @@ export function useLiveVoiceSession({
                       hardwareTailMs,
                     })
                   );
+                  playbackEndedSentTurnIdsRef.current.add(msgTurnId);
                 }
               }
               const turnCompleteNow = Date.now();
@@ -6009,6 +6261,8 @@ export function useLiveVoiceSession({
             recordedSpeakingRateTurnIdsRef.current.delete(prunedId);
             suppressedTurnIdsRef.current.delete(prunedId);
             cancelledPlaybackTurnIdsRef.current.delete(prunedId);
+            turnCompleteReceivedTurnIdsRef.current.delete(prunedId);
+            playbackEndedSentTurnIdsRef.current.delete(prunedId);
             respondingTurnIdsRef.current.delete(prunedId);
             audioProducedTurnIdsRef.current.delete(prunedId);
           }
@@ -6139,8 +6393,11 @@ export function useLiveVoiceSession({
       isEffectiveFullDuplex,
       isExternalPlaybackActiveRef,
       isRuntimeEchoLeakActive,
+      isSimultaneousActive,
       lastNoiseFloorRef,
       maybeSendAmbientUpdate,
+      resetLiveOutputDuck,
+      scheduleLiveOutputDuck,
       scheduleLivePcmChunk,
       stopAllLiveOutputAudio,
       stopAudioPlayback,

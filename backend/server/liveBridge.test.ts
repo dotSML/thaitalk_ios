@@ -1194,6 +1194,105 @@ test('liveBridge parses ?ambientNoisy=1 into SonioxLiveSessionParams and default
   }
 });
 
+test('liveBridge parses ?simultaneous=1, applies sessionInit/memoryUpdate simultaneousSpeech, and emits simultaneous engineSubMode on supported Soniox models', async () => {
+  const server = http.createServer();
+  const capturedParams: Array<Record<string, unknown>> = [];
+  const memoryUpdates: Array<Record<string, unknown>> = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      capturedParams.push({
+        liveModel: opts.params.liveModel,
+        simultaneousSpeech: opts.params.simultaneousSpeech,
+        outputIsolated: opts.params.outputIsolated,
+      });
+      const baseMock = createMockController(
+        'soniox-stt-rt-v6+soniox_gemini_polish'
+      );
+      return {
+        ...baseMock.controller,
+        updateMemory: (u) => {
+          memoryUpdates.push(u as Record<string, unknown>);
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    // ?simultaneous=1 on soniox_gemini_polish -> simultaneous ready sub-mode
+    const readySim = await openForReady(
+      port,
+      'liveModel=soniox_gemini_polish&simultaneous=1'
+    );
+    assert.equal(readySim.engine, 'soniox_gemini_polish');
+    assert.equal(readySim.engineSubMode, 'simultaneous');
+    assert.equal(capturedParams.at(-1)?.simultaneousSpeech, true);
+    assert.equal(capturedParams.at(-1)?.outputIsolated, false);
+
+    // Default non-simultaneous polish preserves register_polished contract default
+    const readyDefault = await openForReady(
+      port,
+      'liveModel=soniox_gemini_polish'
+    );
+    assert.equal(readyDefault.engineSubMode, 'register_polished');
+    assert.equal(capturedParams.at(-1)?.simultaneousSpeech, false);
+
+    // soniox_sts_v6 + ?simultaneous=1 -> simultaneous sub-mode
+    const readyFast = await openForReady(
+      port,
+      'liveModel=soniox_sts_v6&simultaneous=1'
+    );
+    assert.equal(readyFast.engineSubMode, 'simultaneous');
+
+    // sessionInit simultaneousSpeech applies before bridge creation, and a
+    // pre-ready memoryUpdate with ONLY simultaneousSpeech is buffered + replayed.
+    const preReadyFrames: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&awaitInit=1`
+      );
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'sessionInit',
+            simultaneousSpeech: true,
+          })
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'memoryUpdate',
+            simultaneousSpeech: false,
+          })
+        );
+      });
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        preReadyFrames.push(parsed);
+        if (parsed.type === 'ready') {
+          // Wait for the buffered pre-ready memoryUpdate to be replayed/acknowledged
+          setTimeout(() => ws.close(1000), 80);
+        }
+      });
+      ws.on('close', () => resolve());
+      ws.on('error', reject);
+    });
+    assert.equal(capturedParams.at(-1)?.simultaneousSpeech, true);
+    const readyFrame = preReadyFrames.find((f) => f.type === 'ready');
+    assert.equal(readyFrame?.engineSubMode, 'simultaneous');
+    assert.ok(
+      memoryUpdates.some((u) => u.simultaneousSpeech === false),
+      'Pre-ready memoryUpdate with only simultaneousSpeech must not be dropped'
+    );
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
 test('liveBridge parses gathering=1 & autoClone=0|1, enables diarization uniformly, and auto-upgrades non-Gathering models to available LLM', async () => {
   const prevDiar = process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION;
   delete process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION;

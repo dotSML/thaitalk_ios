@@ -177,6 +177,7 @@ export interface LiveTurnTelemetry {
   firstAudioLatencyMs?: number;
   engine?: string;
   engineSubMode?: string;
+  simultaneousActive?: boolean;
   timestamp?: number;
 }
 
@@ -222,6 +223,7 @@ export interface LiveDiagnosticsState {
   wsReconnectCount?: number;
   activeEngine?: string;
   engineSubMode?: string;
+  simultaneousActive?: boolean;
 }
 
 export interface TranslationResult {
@@ -271,6 +273,7 @@ export interface UserSettings {
   scenePreset?: LiveScenePreset;
   sessionGlossary?: string;
   pausePacing?: LivePausePacing;
+  simultaneousSpeech?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
   partnerProfile?: PartnerProfile;

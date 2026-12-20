@@ -37,6 +37,13 @@ export interface SpeechGateFrameInput {
   isRejectedNoise?: boolean;
   /** True while translated loudspeaker output (or its short DAC tail) is audible in full-duplex mode. */
   playbackActive?: boolean;
+  /**
+   * Simultaneous Speech mode: on a playback onset while the gate is already open,
+   * clamp hangover to the playback hangover window and keep the gate open instead of
+   * slamming it shut on a transient soft frame. Default `false` preserves exact
+   * turn-end behavior.
+   */
+  simultaneousMode?: boolean;
   now?: number;
   /** Explicit frame duration in ms (defaults to 20 ms for onset accumulation so 20 ms worklets and 42–256 ms ScriptProcessor behave identically). */
   frameDurationMs?: number;
@@ -315,6 +322,7 @@ export class LiveSpeechGate {
       isProcessorSpeech,
       isRejectedNoise = false,
       playbackActive = false,
+      simultaneousMode = false,
       now = Date.now(),
       frameDurationMs: explicitFrameDurationMs,
       sampleRate = 16000,
@@ -427,16 +435,26 @@ export class LiveSpeechGate {
         }
       }
       if (this.gateOpen) {
-        const isLoudForegroundBargeIn =
-          !isRejectedNoise && frameRms >= activeThreshold;
-        if (isLoudForegroundBargeIn) {
+        if (simultaneousMode) {
+          // Simultaneous Speech: TTS can begin mid-utterance while the speaker is still
+          // talking. Clamp hangover smoothly instead of closing the gate on a transient
+          // inter-syllable dip.
           this.hangoverRemainingMs = Math.min(
             this.hangoverRemainingMs,
             effectivePlaybackHangoverMs
           );
         } else {
-          this.hangoverRemainingMs = 0;
-          this.gateOpen = false;
+          const isLoudForegroundBargeIn =
+            !isRejectedNoise && frameRms >= activeThreshold;
+          if (isLoudForegroundBargeIn) {
+            this.hangoverRemainingMs = Math.min(
+              this.hangoverRemainingMs,
+              effectivePlaybackHangoverMs
+            );
+          } else {
+            this.hangoverRemainingMs = 0;
+            this.gateOpen = false;
+          }
         }
       }
     }
