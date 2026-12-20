@@ -300,8 +300,10 @@ final class LiveSpeechGateTests: XCTestCase {
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = makeToneBase64(amplitude: 0.2)
 
-        // Rejected noise (e.g. music/clapping) cannot open gate even with high RMS
-        for i in 0..<5 {
+        // High-SNR rejected noise (e.g. loud foreground speech misclassified in cabin noise)
+        // now requires the 80ms strong-foreground onset instead of blocking for the whole utterance.
+        var strongRejectedOpen = false
+        for i in 0..<4 {
             let res = gate.evaluateFrame(
                 SpeechGateFrameInput(
                     pcmBase64: frame,
@@ -312,6 +314,28 @@ final class LiveSpeechGateTests: XCTestCase {
                     isProcessorSpeech: false,
                     isRejectedNoise: true,
                     nowMs: Double(i * 20)
+                )
+            )
+            if i < 3 {
+                XCTAssertFalse(res.gateOpen)
+            }
+            strongRejectedOpen = res.gateOpen
+        }
+        XCTAssertTrue(strongRejectedOpen)
+
+        // Moderate rejected noise near the active threshold (below the 1.45x foreground margin) stays blocked.
+        gate.onShielded()
+        for i in 0..<5 {
+            let res = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.007,
+                    noiseFloor: 0.003,
+                    isProcessorSpeech: false,
+                    isRejectedNoise: true,
+                    nowMs: 100 + Double(i * 20)
                 )
             )
             XCTAssertFalse(res.gateOpen)

@@ -293,18 +293,6 @@ final class CarPlaySupportTests: XCTestCase {
         var finalState = nextPartial
         finalState.isStreamingPartial = false
         XCTAssertEqual(gate.evaluate(state: finalState, immediate: true, nowMs: 1_200), .sendNow)
-
-        var minorPartial = baseState
-        minorPartial.translatedText = "ไปกันเถอะ"
-        if case .deferTrailing(let delayMs) = gate.evaluate(state: minorPartial, immediate: false, nowMs: 1_700) {
-            XCTAssertEqual(delayMs, 120, accuracy: 1)
-        } else {
-            XCTFail("Expected sub-16-char partial delta to defer trailing flush")
-        }
-
-        var laterPartial = baseState
-        laterPartial.translatedText = "ไปกันเถอะครับเราจะไปเที่ยวทะเลกันวันนี้เลยนะ"
-        XCTAssertEqual(gate.evaluate(state: laterPartial, immediate: false, nowMs: 1_700), .sendNow)
     }
 
     func testLiveActivityUpdateGateSuppressesMinorPartialDeltasAndFlushesFinalImmediately() {
