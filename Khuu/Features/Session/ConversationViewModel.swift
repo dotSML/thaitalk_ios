@@ -2072,15 +2072,6 @@ public final class ConversationViewModel {
                 || activeEngine == "soniox-direct"
                 || activeEngine == "gemini_live_translate"
             syncAudioConfig()
-            if liveMode != nil {
-                ws.send(
-                    .ambientUpdate(
-                        ambientNoisy: diagnostics.isAmbientNoisy,
-                        aecActive: diagnostics.aecActive,
-                        outputIsolated: isIsolatedEarbudRoute
-                    )
-                )
-            }
             if liveMode == "auto" {
                 updateLiveState(isMicMuted ? .muted : .listening)
                 handshakeBuffer.markReadyAndDrain(
@@ -2104,6 +2095,15 @@ public final class ConversationViewModel {
                             self.ws.send(.audio(base64Pcm: chunk))
                         }
                     }
+                )
+            }
+            if liveMode != nil {
+                ws.send(
+                    .ambientUpdate(
+                        ambientNoisy: diagnostics.isAmbientNoisy,
+                        aecActive: diagnostics.aecActive,
+                        outputIsolated: isIsolatedEarbudRoute
+                    )
                 )
             }
 
