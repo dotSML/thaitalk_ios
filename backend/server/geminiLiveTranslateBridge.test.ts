@@ -434,3 +434,33 @@ test('Gemini Live Translate holds audio until transcript validates and suppresse
   assert.equal(events.audio[1]?.data, 'TkVX');
   controller.close();
 });
+
+test('Gemini Live Translate defers periodic rotate while a turn is active and rotates right after turnComplete', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const { options } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    rotateSessionMs: 40,
+    openLiveTranslateSession: async (params) => {
+      opens.push(params);
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {},
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(opens.length, 1);
+  const firstCallbacks = opens[0]!.callbacks;
+  firstCallbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello' },
+      outputTranscription: { text: 'สวัสดี' },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(opens.length, 1, 'periodic rotate must wait while currentTurnId is active');
+
+  firstCallbacks.onmessage({ serverContent: { turnComplete: true } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(opens.length, 2, 'periodic rotate should run as soon as turn completes');
+  controller.close();
+});

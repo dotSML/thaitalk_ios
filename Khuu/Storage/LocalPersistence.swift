@@ -35,6 +35,7 @@ public final class LocalPersistence: @unchecked Sendable {
 
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LocalPersistence")
     private static let deviceIdLock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private static let preparedDirectoriesLock = OSAllocatedUnfairLock<Set<URL>>(initialState: [])
 
     private struct UncheckedSendableBox<Value>: @unchecked Sendable {
         let value: Value
@@ -394,9 +395,13 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     @discardableResult
-    private static func writeProtectedAtomically(_ data: Data, to url: URL, directory: URL) -> Bool {
+    private static func ensureProtectedDirectory(
+        _ directory: URL,
+        protection: FileProtectionType = .completeUntilFirstUserAuthentication
+    ) -> Bool {
+        let alreadyPrepared = preparedDirectoriesLock.withLock { $0.contains(directory) }
+        if alreadyPrepared { return true }
         let fm = FileManager.default
-        let protection = FileProtectionType.completeUntilFirstUserAuthentication
         do {
             try fm.createDirectory(
                 at: directory,
@@ -409,18 +414,45 @@ public final class LocalPersistence: @unchecked Sendable {
             )
             return false
         }
+        var finalized = true
+        if !applyFileProtection(to: directory, protection: protection) { finalized = false }
+        if !excludeFromBackup(directory) { finalized = false }
+        if !finalized {
+            logger.error("Failed to finalize protection/backup exclusion for storage directory \(directory.lastPathComponent, privacy: .public)")
+        }
+        preparedDirectoriesLock.withLock { _ = $0.insert(directory) }
+        return finalized
+    }
+
+    @discardableResult
+    private static func writeProtectedAtomically(_ data: Data, to url: URL, directory: URL) -> Bool {
+        let protection = FileProtectionType.completeUntilFirstUserAuthentication
+        guard ensureProtectedDirectory(directory, protection: protection) else { return false }
         do {
             try data.write(to: url, options: [.atomic])
         } catch {
-            logger.error(
-                "Failed to persist \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
-            )
-            return false
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+                // Directory may have been removed externally (e.g. container recreation); re-prepare once.
+                preparedDirectoriesLock.withLock { _ = $0.remove(directory) }
+                guard ensureProtectedDirectory(directory, protection: protection) else { return false }
+                do {
+                    try data.write(to: url, options: [.atomic])
+                } catch {
+                    logger.error(
+                        "Failed to persist \(url.lastPathComponent, privacy: .public) after re-preparing directory: \(error.localizedDescription, privacy: .public)"
+                    )
+                    return false
+                }
+            } else {
+                logger.error(
+                    "Failed to persist \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                return false
+            }
         }
         var finalized = true
         if !applyFileProtection(to: url, protection: protection) { finalized = false }
-        if !applyFileProtection(to: directory, protection: protection) { finalized = false }
-        if !excludeFromBackup(directory) { finalized = false }
         if !excludeFromBackup(url) { finalized = false }
         if !finalized {
             logger.error("Failed to finalize protection/backup exclusion for \(url.lastPathComponent, privacy: .public)")

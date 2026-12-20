@@ -54,6 +54,8 @@ export interface LiveStreamUpdate {
   /** Trailing non-final ASR preview; replaces provisional display without mutating committed input. */
   provisionalInput?: string;
   outputTranscript?: string;
+  /** When true, outputTranscript replaces the buffered output instead of appending. */
+  replaceOutputTranscript?: boolean;
   sourceLang?: LanguageCode;
   targetLang?: LanguageCode;
   turnProgress?: boolean;

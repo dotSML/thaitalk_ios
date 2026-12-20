@@ -301,3 +301,125 @@ test('SonioxSttSession sends agent_text and preserves reconnect_token/last_reque
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('SonioxSttSession periodically rotates fresh stream only during idle quiet boundaries', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      const socketIndex = sockets.length;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+          if (socketIndex === 1) {
+            setTimeout(() => {
+              ws.send(
+                JSON.stringify({
+                  tokens: [],
+                  reconnect_token: 'periodic-stale-token',
+                  last_request: { request_id: 9 },
+                })
+              );
+            }, 10);
+          }
+          return;
+        }
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    let routerIdle = false;
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_periodic',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'auto',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      refreshIdleDelayMs: 1,
+      maxSessionMs: 60,
+      maxBufferedBytes: 512_000,
+    });
+
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => routerIdle,
+      isPlaybackOrAgentTextActive: () => false,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'first socket connected'
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Past maxSessionMs while router is busy: rotation must wait.
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(sockets.length, 1, 'busy router must defer periodic rotation');
+
+    // Once idle and quiet, rotate a fresh stream without resume metadata.
+    routerIdle = true;
+    await waitForCondition(
+      () => sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'periodic fresh stream rotation'
+    );
+    const rotated = startPayloads[1]!;
+    assert.equal(rotated.reconnect_token, undefined);
+    assert.equal(rotated.last_request, undefined);
+    assert.equal(rotated.model, 'stt-rt-v6');
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

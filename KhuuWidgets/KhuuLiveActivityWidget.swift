@@ -241,28 +241,55 @@ private struct CarPlayCompactLiveActivityView: View {
         }
     }
 
-    private func compactHero(isWide: Bool, isTall: Bool) -> some View {
-        let largeSize: CGFloat = isTall ? 28 : (isWide ? 25 : 23)
-        let mediumSize: CGFloat = isTall ? 24 : (isWide ? 21 : 19)
-        let smallSize: CGFloat = isTall ? 20 : (isWide ? 17 : 16.5)
+    private struct CompactHeroSpec {
+        let heroFont: CGFloat
+        let heroLines: Int
+        let showPhonetic: Bool
+        let showSecondary: Bool
+    }
 
-        // Keep every candidate as a direct ViewThatFits child (no conditionals at this level)
-        // so the widget can pick the largest readable typography that fits the card height.
-        return ViewThatFits(in: .vertical) {
-            compactHeroText(primarySize: largeSize, showPhonetic: true, showSecondary: true, fixedIdealHeight: true)
-            compactHeroText(primarySize: mediumSize, showPhonetic: true, showSecondary: true, fixedIdealHeight: true)
-            compactHeroText(primarySize: largeSize, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
-            compactHeroText(primarySize: mediumSize, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
-            compactHeroText(primarySize: largeSize, showPhonetic: true, showSecondary: false, fixedIdealHeight: true)
-            compactHeroText(primarySize: mediumSize, showPhonetic: true, showSecondary: false, fixedIdealHeight: true)
-            compactHeroText(primarySize: largeSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
-            compactHeroText(primarySize: mediumSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
-            compactHeroText(primarySize: smallSize, showPhonetic: false, showSecondary: false, fixedIdealHeight: false)
+    private func resolveCompactHeroSpec(isWide: Bool, isTall: Bool) -> CompactHeroSpec {
+        let count = state.primaryDisplayText.count
+        let hasPhonetic = !state.phoneticText.isEmpty
+        let hasSecondary = !state.secondaryDisplayText.isEmpty
+        if count <= 28 {
+            return CompactHeroSpec(
+                heroFont: isTall ? 22 : (isWide ? 20 : 19),
+                heroLines: isTall ? 3 : 2,
+                showPhonetic: isTall && hasPhonetic,
+                showSecondary: hasSecondary
+            )
         }
+        if count <= 64 {
+            return CompactHeroSpec(
+                heroFont: isTall ? 19 : 17,
+                heroLines: isTall ? 3 : 2,
+                showPhonetic: false,
+                showSecondary: hasSecondary && (isTall || count <= 44)
+            )
+        }
+        return CompactHeroSpec(
+            heroFont: isTall ? 17 : 15,
+            heroLines: isTall ? 3 : 2,
+            showPhonetic: false,
+            showSecondary: hasSecondary && isTall && count <= 90
+        )
+    }
+
+    private func compactHero(isWide: Bool, isTall: Bool) -> some View {
+        let spec = resolveCompactHeroSpec(isWide: isWide, isTall: isTall)
+        return compactHeroText(
+            primarySize: spec.heroFont,
+            primaryLines: spec.heroLines,
+            showPhonetic: spec.showPhonetic,
+            showSecondary: spec.showSecondary,
+            fixedIdealHeight: true
+        )
     }
 
     private func compactHeroText(
         primarySize: CGFloat,
+        primaryLines: Int,
         showPhonetic: Bool,
         showSecondary: Bool,
         fixedIdealHeight: Bool
@@ -277,7 +304,7 @@ private struct CarPlayCompactLiveActivityView: View {
                 size: primarySize,
                 weight: .bold,
                 color: primaryColor,
-                lineLimit: 2,
+                lineLimit: primaryLines,
                 minimumScaleFactor: 0.72,
                 lineSpacing: 0
             )

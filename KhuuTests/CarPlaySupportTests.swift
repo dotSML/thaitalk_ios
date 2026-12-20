@@ -294,14 +294,144 @@ final class CarPlaySupportTests: XCTestCase {
         finalState.isStreamingPartial = false
         XCTAssertEqual(gate.evaluate(state: finalState, immediate: true, nowMs: 1_200), .sendNow)
 
+        var minorPartial = baseState
+        minorPartial.translatedText = "ไปกันเถอะ"
+        if case .deferTrailing(let delayMs) = gate.evaluate(state: minorPartial, immediate: false, nowMs: 1_700) {
+            XCTAssertEqual(delayMs, 120, accuracy: 1)
+        } else {
+            XCTFail("Expected sub-16-char partial delta to defer trailing flush")
+        }
+
         var laterPartial = baseState
-        laterPartial.translatedText = "ไปกันเถอะ"
+        laterPartial.translatedText = "ไปกันเถอะครับเราจะไปเที่ยวทะเลกันวันนี้เลยนะ"
         XCTAssertEqual(gate.evaluate(state: laterPartial, immediate: false, nowMs: 1_700), .sendNow)
+    }
+
+    func testLiveActivityUpdateGateSuppressesMinorPartialDeltasAndFlushesFinalImmediately() {
+        var gate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
+        var sends = 0
+        let baseState = KhuuLiveActivityAttributes.ContentState(
+            status: .translating,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "You",
+            originalText: "Hello there",
+            translatedText: "",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: true,
+            turnSequence: 6
+        )
+        for idx in 0..<20 {
+            var partial = baseState
+            partial.translatedText = String(repeating: "ก", count: idx + 1)
+            let nowMs = Double(idx * 150)
+            switch gate.evaluate(state: partial, immediate: false, nowMs: nowMs) {
+            case .sendNow: sends += 1
+            case .skipDuplicate, .deferTrailing: break
+            }
+        }
+        XCTAssertLessThanOrEqual(sends, 3)
+
+        var finalState = baseState
+        finalState.translatedText = "final translation text"
+        finalState.isStreamingPartial = false
+        XCTAssertEqual(gate.evaluate(state: finalState, immediate: false, nowMs: 3_000), .sendNow)
+    }
+
+    func testCarPlaySurfaceSnapshotTurnSequenceContinuesMonotonicallyPast50TurnCap() {
+        let turns = (0..<50).map { idx in
+            ConversationTurn(
+                speaker: .en,
+                sourceLang: .en,
+                targetLang: .th,
+                originalText: "Turn \(idx)",
+                translatedText: "รอบที่ \(idx)",
+                tone: .couple
+            )
+        }
+        var partial = LiveTurnSnapshot(turnId: 99)
+        partial.input = "Next"
+        partial.output = "ต่อไป"
+
+        let idleWithHistory = CarPlaySurfaceSnapshot.build(
+            liveState: .listening,
+            isMicMuted: false,
+            isPlayingLiveAudio: false,
+            settings: UserSettings(),
+            activeTurns: [],
+            turns: turns,
+            committedTurnCount: 127,
+            isCarAudio: true,
+            carPortName: "CarPlay"
+        )
+        XCTAssertEqual(idleWithHistory.turnSequence, 127)
+
+        let streaming = CarPlaySurfaceSnapshot.build(
+            liveState: .translating,
+            isMicMuted: false,
+            isPlayingLiveAudio: false,
+            settings: UserSettings(),
+            activeTurns: [partial],
+            turns: turns,
+            committedTurnCount: 127,
+            isCarAudio: true,
+            carPortName: "CarPlay"
+        )
+        XCTAssertEqual(streaming.turnSequence, 128)
+    }
+
+    @MainActor
+    func testCarPlayBridgeSkipsDeepTurnArrayComparisonViaTurnsRevisionAndZeroObservers() async {
+        let bridge = KhuuCarPlayAppBridge()
+        let first = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "First",
+            translatedText: "หนึ่ง",
+            tone: .couple
+        )
+        let second = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Second",
+            translatedText: "สอง",
+            tone: .couple
+        )
+
+        // Zero-observer fast path stores state without scheduling delivery tasks or deep compares.
+        bridge.update(snapshot: nil, recentTurns: [first], isSessionActive: false, turnsRevision: 10)
+        XCTAssertEqual(bridge.state.turnsRevision, 10)
+        XCTAssertEqual(bridge.state.recentTurns.map(\.id), [first.id])
+
+        // Same non-zero revision is O(1)-equal even when the array contents differ.
+        bridge.update(snapshot: nil, recentTurns: [second], isSessionActive: false, turnsRevision: 10)
+        XCTAssertEqual(bridge.state.recentTurns.map(\.id), [first.id])
+
+        var delivered: [KhuuCarPlayAppState] = []
+        let token = bridge.addObserver { delivered.append($0) }
+        defer { bridge.removeObserver(token) }
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(delivered.isEmpty, "Zero-observer updates must not leave queued deliveries")
+
+        let partial = makeKhuuCarPlaySnapshot(translatedText: "หนึ่ง", isStreamingPartial: true)
+        bridge.update(snapshot: partial, recentTurns: [first], isSessionActive: true, turnsRevision: 10)
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.last?.turnsRevision, 10)
     }
 
     func testLiveActivityGateAndCarPlayBridgeDefaultCadenceStayResponsive() {
         let gate = LiveActivityUpdateGate()
-        XCTAssertLessThanOrEqual(gate.minPartialIntervalMs, 200)
+        XCTAssertGreaterThanOrEqual(gate.minPartialIntervalMs, 1_000)
+        XCTAssertLessThanOrEqual(gate.minPartialIntervalMs, 1_500)
         XCTAssertLessThanOrEqual(KhuuCarPlayAppBridge.minStreamingIntervalMs, 200)
     }
 
@@ -442,7 +572,7 @@ final class CarPlaySupportTests: XCTestCase {
                 carPortName: "CarPlay",
                 isVoiceOutputEnabled: true,
                 isStreamingPartial: true,
-                turnSequence: idx + 2
+                turnSequence: 1
             )
             controller.update(snapshot: next)
             try? await Task.sleep(for: .milliseconds(10))

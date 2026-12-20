@@ -422,6 +422,13 @@ export class SpokenOutputEchoTracker implements EchoGuard {
     entry.text += text;
   }
 
+  replaceOutputText(turnId: number, lane: SpeechLaneId, text: string): void {
+    if (!text) return;
+    this.prune(this.now());
+    const entry = this.getOrCreate(turnId, lane);
+    entry.text = text;
+  }
+
   noteAudioEmitted(turnId: number, lane: SpeechLaneId, durationMs: number): void {
     const now = this.now();
     this.prune(now);

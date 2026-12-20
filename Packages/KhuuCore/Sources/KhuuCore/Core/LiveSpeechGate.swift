@@ -322,7 +322,12 @@ public final class LiveSpeechGate: Sendable {
             }
             state.wasPlaybackActive = input.playbackActive
 
-            if input.isRejectedNoise {
+            // In a noisy car cabin the upstream noise classifier frequently flags
+            // foreground speech as noise. Only let clearly strong foreground frames
+            // accumulate onset so initial syllables aren't clipped behind a 400-900 ms
+            // onset delay, while steady road/engine hum near threshold stays blocked.
+            let strongForegroundRms = frameRms >= activeThreshold * 1.45
+            if input.isRejectedNoise && !strongForegroundRms {
                 state.consecutiveSoftMs = 0
             } else if frameRms >= activeThreshold {
                 state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
@@ -333,11 +338,14 @@ public final class LiveSpeechGate: Sendable {
             let activeSpeechDetected: Bool
             if input.playbackActive {
                 activeSpeechDetected = state.gateOpen
-                    ? (!input.isRejectedNoise && frameRms >= activeThreshold)
+                    ? ((!input.isRejectedNoise || strongForegroundRms) && frameRms >= activeThreshold)
                     : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
             } else {
+                let effectiveOnsetMs = input.isRejectedNoise
+                    ? max(effectiveMinOnsetMs, 80.0)
+                    : effectiveMinOnsetMs
                 activeSpeechDetected = (!input.isRejectedNoise && input.isProcessorSpeech)
-                    || state.consecutiveSoftMs >= effectiveMinOnsetMs
+                    || state.consecutiveSoftMs >= effectiveOnsetMs
             }
 
             if activeSpeechDetected {

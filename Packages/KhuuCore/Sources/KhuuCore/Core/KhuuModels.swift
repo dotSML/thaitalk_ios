@@ -1062,6 +1062,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var speechGatePlaybackHangoverMs: Double = 700
     public var speechGatePreRollMs: Double = 400
     public var speechGateMinOnsetMs: Double = 40
+    public var idleSilencePauseMs: Double = 15_000
     public var duplexMode: String = "auto"
     public var echoDecayMinMs: Double = 360
     public var echoDecayMaxMs: Double = 920
@@ -1088,6 +1089,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case speechGatePlaybackHangoverMs
         case speechGatePreRollMs
         case speechGateMinOnsetMs
+        case idleSilencePauseMs
         case duplexMode
         case echoDecayMinMs
         case echoDecayMaxMs
@@ -1114,6 +1116,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         speechGatePlaybackHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackHangoverMs) ?? 700
         speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 400
         speechGateMinOnsetMs = try c.decodeIfPresent(Double.self, forKey: .speechGateMinOnsetMs) ?? 40
+        idleSilencePauseMs = try c.decodeIfPresent(Double.self, forKey: .idleSilencePauseMs) ?? 15_000
         duplexMode = try c.decodeIfPresent(String.self, forKey: .duplexMode) ?? "auto"
         echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 360
         echoDecayMaxMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMaxMs) ?? 920

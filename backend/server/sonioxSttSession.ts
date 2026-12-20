@@ -24,6 +24,9 @@ const SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
 const STT_REFRESH_IDLE_DELAY_MS = 1_200;
 const STT_REFRESH_POLL_MS = 250;
 const STT_REFRESH_MAX_WAIT_MS = 15_000;
+const SONIOX_STT_MAX_SESSION_MS = 8 * 60 * 1000;
+const SONIOX_STT_SOFT_ROTATE_AFTER_MS = 25 * 60 * 1000;
+const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
 
 let preferredSonioxRegion: SonioxRegion = 'eu';
 
@@ -467,6 +470,7 @@ export interface SonioxSttSessionOptions {
   refreshIdleDelayMs?: number;
   maxBufferedBytes?: number;
   logPrefix?: string;
+  maxSessionMs?: number;
 }
 
 export interface SonioxSttSessionHandlers {
@@ -476,8 +480,16 @@ export interface SonioxSttSessionHandlers {
   onRuntimeClose: (code: number, reason: string) => void;
   onKeepaliveTick: () => void;
   isRouterIdle: () => boolean;
+  isPlaybackOrAgentTextActive?: () => boolean;
   onBeforeAsrStallSwap: () => void;
-  onBeforeSocketCommit: (reason: 'asr_stall' | 'memory_refresh' | 'session_rotation') => void;
+  onBeforeSocketCommit: (
+    reason:
+      | 'asr_stall'
+      | 'memory_refresh'
+      | 'session_rotation'
+      | 'periodic-session-refresh'
+  ) => void;
+  onSessionRotated?: () => void;
 }
 
 /**
@@ -507,6 +519,7 @@ export class SonioxSttSession implements LiveSttSession {
   private readonly refreshIdleDelayMs: number;
   private readonly maxBufferedBytes: number;
   private readonly logPrefix: string;
+  private readonly maxSessionMs: number;
 
   private initialConn: VerifiedSttConnection | null;
   private activeWs: WebSocket;
@@ -534,6 +547,8 @@ export class SonioxSttSession implements LiveSttSession {
   private highProcessingLagTicks = 0;
   private pendingMemoryRefresh = false;
   private memoryRefreshRequestedAt = 0;
+  private streamOpenedAt = Date.now();
+  private pendingPeriodicFreshRotation = false;
 
   private droppedUpstreamAudioFrames = 0;
   private lastUpstreamDropHealthAt = 0;
@@ -574,6 +589,12 @@ export class SonioxSttSession implements LiveSttSession {
     this.maxBufferedBytes =
       options.maxBufferedBytes ?? MAX_SONIOX_WS_BUFFERED_BYTES;
     this.logPrefix = options.logPrefix ?? '[UnifiedLiveBridge]';
+    this.maxSessionMs =
+      typeof options.maxSessionMs === 'number' &&
+      Number.isFinite(options.maxSessionMs) &&
+      options.maxSessionMs > 0
+        ? options.maxSessionMs
+        : SONIOX_STT_MAX_SESSION_MS;
     this.currentAmbientNoisy = Boolean(options.ambientNoisy);
 
     this.initialConn = verified;
@@ -582,6 +603,7 @@ export class SonioxSttSession implements LiveSttSession {
     const now = Date.now();
     this.lastMessageAt = now;
     this.lastSpeechOrProcAt = now;
+    this.streamOpenedAt = now;
   }
 
   static async connect(
@@ -980,6 +1002,31 @@ export class SonioxSttSession implements LiveSttSession {
     });
   }
 
+  private maybeRunPeriodicFreshRotation(now: number): boolean {
+    if (this.closed || this.isAborted() || this.recycleInFlight) return false;
+    if (now - this.streamOpenedAt >= this.maxSessionMs) {
+      this.pendingPeriodicFreshRotation = true;
+    }
+    if (!this.pendingPeriodicFreshRotation) return false;
+    const routerIdle = this.handlers ? this.handlers.isRouterIdle() : true;
+    if (!routerIdle) return false;
+    if (this.handlers?.isPlaybackOrAgentTextActive?.() === true) return false;
+    const lastSilentGap =
+      this.lastNonSilentAudioSentAt === 0
+        ? Number.POSITIVE_INFINITY
+        : now - this.lastNonSilentAudioSentAt;
+    const softCapActive =
+      now - this.streamOpenedAt >= SONIOX_STT_SOFT_ROTATE_AFTER_MS;
+    const requiredQuietMs = Math.max(this.refreshIdleDelayMs, 1_200);
+    const quietEnough =
+      lastSilentGap >= requiredQuietMs ||
+      (softCapActive && lastSilentGap >= SONIOX_STT_SOFT_ROTATE_QUIET_MS);
+    if (!quietEnough) return false;
+    this.pendingPeriodicFreshRotation = false;
+    void this.recycleSocket('periodic-session-refresh', { freshStream: true });
+    return true;
+  }
+
   private runKeepaliveTick(): void {
     if (
       this.closed ||
@@ -1043,6 +1090,10 @@ export class SonioxSttSession implements LiveSttSession {
       this.highProcessingLagTicks = 0;
     }
 
+    if (this.maybeRunPeriodicFreshRotation(now)) {
+      return;
+    }
+
     if (now - this.lastMessageAt >= this.staleTimeoutMs) {
       console.warn(
         `${this.logPrefix} Soniox STT socket silent past liveness ceiling; recycling connection.`
@@ -1064,7 +1115,7 @@ export class SonioxSttSession implements LiveSttSession {
   }
 
   private async recycleSocket(
-    reason: 'asr_stall' | 'memory_refresh',
+    reason: 'asr_stall' | 'memory_refresh' | 'periodic-session-refresh',
     recycleOptions?: {
       allowBusyAudio?: boolean;
       requestedAt?: number;
@@ -1178,6 +1229,21 @@ export class SonioxSttSession implements LiveSttSession {
         }
       }
 
+      if (reason === 'periodic-session-refresh') {
+        const speechStartedDuringHandshake =
+          this.nonSilentAudioFrameSeq !== nonSilentSeqAtStart ||
+          this.lastNonSilentAudioSentAt > lastNonSilentAtStart ||
+          (this.lastNonSilentAudioSentAt > 0 &&
+            Date.now() - this.lastNonSilentAudioSentAt <
+              Math.max(this.refreshIdleDelayMs, 1_200));
+        if (speechStartedDuringHandshake) {
+          nextConn.detachEarlyListeners();
+          terminateSocketQuietly(nextConn.ws);
+          this.pendingPeriodicFreshRotation = true;
+          return;
+        }
+      }
+
       this.handlers?.onBeforeSocketCommit(reason);
 
       this.activeWs = nextConn.ws;
@@ -1190,6 +1256,8 @@ export class SonioxSttSession implements LiveSttSession {
       this.lastSpeechOrProcAt = now;
       this.activeAudioStreamStartedAt = null;
       this.highProcessingLagTicks = 0;
+      this.streamOpenedAt = now;
+      this.pendingPeriodicFreshRotation = false;
       // The cached resume metadata was consumed while opening this replacement;
       // the new socket will supply fresh metadata if Soniox sends it.
       this.reconnectToken = undefined;
@@ -1197,8 +1265,11 @@ export class SonioxSttSession implements LiveSttSession {
 
       this.attachSocketListeners(nextConn.ws);
       nextConn.detachEarlyListeners();
-      if (reason === 'memory_refresh') {
+      if (reason === 'memory_refresh' || reason === 'periodic-session-refresh') {
         detachAndCloseOld(true);
+      }
+      if (reason === 'periodic-session-refresh') {
+        this.handlers?.onSessionRotated?.();
       }
       for (const earlyMsg of nextConn.earlyMessages) {
         if (this.closed || this.isAborted()) break;

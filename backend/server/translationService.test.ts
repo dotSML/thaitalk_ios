@@ -2301,3 +2301,61 @@ test('generateNativeTranslation defaults to a distinct REST fallback model and h
     }
   }
 });
+
+test('generateNativeTranslation honors primaryTimeoutMs + disableRetry without fallback cascade', async () => {
+  let calls = 0;
+  const hangingClient = {
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        return new Promise<{ text?: string }>(() => {});
+      },
+    },
+  };
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      generateNativeTranslation({
+        text: 'Hello',
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        primaryTimeoutMs: 40,
+        disableRetry: true,
+        aiClient: hangingClient,
+      }),
+    /timed out/i
+  );
+  assert.equal(calls, 1, 'disableRetry must not run zero-history or fallback-model retries');
+  assert.ok(Date.now() - startedAt < 1_000);
+});
+
+test('polishRegisterTranslation bounds latency with maxLatencyMs + singleAttempt', async () => {
+  let calls = 0;
+  const hangingClient = {
+    models: {
+      generateContent: async () => {
+        calls += 1;
+        return new Promise<{ text?: string }>(() => {});
+      },
+    },
+  };
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      polishRegisterTranslation({
+        sourceText: 'Hello',
+        sourceLang: 'en',
+        targetLang: 'th',
+        tone: 'couple',
+        speakerGender: 'male',
+        maxLatencyMs: 40,
+        singleAttempt: true,
+        aiClient: hangingClient,
+      }),
+    /timed out/i
+  );
+  assert.equal(calls, 1, 'singleAttempt polish must abort without retry cascade');
+  assert.ok(Date.now() - startedAt < 1_000);
+});

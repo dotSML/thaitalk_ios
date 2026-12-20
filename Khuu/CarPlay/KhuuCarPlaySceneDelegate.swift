@@ -18,6 +18,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
     private var lastAppliedLiveContent: KhuuCarPlayLiveContent?
     private var lastAppliedHistorySummaries: [KhuuCarPlayTurnSummary]?
     private var lastAppliedRecentTurns: [ConversationTurn]?
+    private var lastAppliedTurnsRevision: UInt64 = .max
 
     // MARK: - CPTemplateApplicationSceneDelegate
 
@@ -95,6 +96,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         lastAppliedLiveContent = initialLiveContent
         lastAppliedHistorySummaries = initialSummaries
         lastAppliedRecentTurns = initial.recentTurns
+        lastAppliedTurnsRevision = initial.turnsRevision
 
         interfaceController.setRootTemplate(tabBar, animated: true, completion: nil)
 
@@ -115,6 +117,7 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
         lastAppliedLiveContent = nil
         lastAppliedHistorySummaries = nil
         lastAppliedRecentTurns = nil
+        lastAppliedTurnsRevision = .max
     }
 
     private func apply(_ state: KhuuCarPlayAppState) {
@@ -133,9 +136,15 @@ final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDel
 
         // History only changes when a turn commits; avoid re-sanitizing the full recent
         // list on every streaming partial update while keeping the live card fast.
-        let recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
+        let recentTurnsChanged: Bool
+        if state.turnsRevision != 0 || lastAppliedTurnsRevision != 0 {
+            recentTurnsChanged = state.turnsRevision != lastAppliedTurnsRevision
+        } else {
+            recentTurnsChanged = lastAppliedRecentTurns.map { $0 != state.recentTurns } ?? true
+        }
         if recentTurnsChanged {
             lastAppliedRecentTurns = state.recentTurns
+            lastAppliedTurnsRevision = state.turnsRevision
             let summaries = KhuuCarPlayContentBuilder.historySummaries(from: state.recentTurns)
             if summaries != lastAppliedHistorySummaries {
                 lastAppliedHistorySummaries = summaries

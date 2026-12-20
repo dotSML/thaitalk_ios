@@ -667,7 +667,9 @@ export function createSonioxDirectTurnTranslator(
         return;
       }
 
-      if (canAttemptGeminiTextFallback() && state.sourceText.trim()) {
+      const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
+      const shouldShedPolish = currentLagMs > 1_200;
+      if (canAttemptGeminiTextFallback() && state.sourceText.trim() && !shouldShedPolish) {
         try {
           const speakerGender = resolveSonioxFastSpeakerGender({
             sourceLang,
@@ -683,6 +685,8 @@ export function createSonioxDirectTurnTranslator(
             partnerLanguage: host.params.partnerLang,
             partnerProfile: host.getPartnerProfile(),
             verifiedContext: host.contextTracker.getRecent(3),
+            maxLatencyMs: 1_400,
+            singleAttempt: true,
             signal: state.textAbortController.signal,
           });
           if (
@@ -728,6 +732,9 @@ export function createSonioxDirectTurnTranslator(
       }
 
       if (state.completed || host.isClosedOrAborted()) return;
+      if (usedPolished && spokenText !== directText) {
+        host.replaceOutputTranscript?.(spokenText, state.turnId);
+      }
       state.finalTranslatedText = spokenText;
       state.usedFallback = usedPolished;
       state.fallbackModel = usedPolished ? 'gemini-3.5-flash-lite' : undefined;

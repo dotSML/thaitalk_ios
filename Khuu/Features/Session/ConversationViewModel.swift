@@ -81,7 +81,18 @@ public final class ConversationViewModel {
     private var pendingDeactivateAfterPlayback = false
     private var wasAutoMutedByInterruption = false
     private var capturePausedByInterruption = false
-    private var runtimeEchoLeak = false
+    private var echoLeakRecoveryTask: Task<Void, Never>?
+    private var runtimeEchoLeakUntilUptimeMs: Double = 0
+    private var runtimeEchoLeakTriggerCount: Int = 0
+    private var lastEchoLeakTriggerUptimeMs: Double = 0
+    private var committedTurnCount: Int = 0
+    private var turnsRevision: UInt64 = 0
+    private var cachedCarPlayHistorySlice: [ConversationTurn] = []
+    private var cachedCarPlayHistoryRevision: UInt64 = .max
+    private var pendingPhoneticEnrichments: [PendingPhoneticEnrichment] = []
+    private var activePhoneticEnrichTask: Task<Void, Never>?
+    private var lastFrameDiagnosticsSyncUptimeMs: Double = 0
+    private var pendingEchoGateSuppressedMs: Double = 0
     private var lastSharedAirPodsNoticeShown: String?
     private var lastFrameSpeechAtMs: Double = 0
     private var lastMutedToastAtMs: Double = 0
@@ -104,6 +115,18 @@ public final class ConversationViewModel {
     private var isBackTranslationInFlight = false
     private var playbackProgressTracker = LivePlaybackProgressTracker()
     public private(set) var activePlaybackTargetLang: LanguageCode? = nil
+
+    private struct PendingPhoneticEnrichment {
+        let turnId: String
+        let thaiText: String
+        let partnerLanguage: PartnerLanguage
+        let expectedOriginalText: String
+        let expectedTranslatedText: String
+    }
+
+    private var isRuntimeEchoLeakActive: Bool {
+        runtimeEchoLeakUntilUptimeMs > ProcessInfo.processInfo.systemUptime * 1000.0
+    }
 
     public init(
         api: any KhuuAPIProviding,
@@ -142,6 +165,7 @@ public final class ConversationViewModel {
         self.settings = persistence.loadSettings()
         self.speakerMemory = persistence.loadSpeakerMemory()
         self.turns = persistence.loadTurns()
+        self.committedTurnCount = self.turns.count
         self.devSettings = persistence.loadDevSettings()
         self.panesSwapped = persistence.loadPanesSwapped()
         self.sideBySide = persistence.loadSideBySide()
@@ -164,7 +188,12 @@ public final class ConversationViewModel {
             self?.audioEngine.setExternalSpeechActive(active)
         }
         syncAudioConfig()
-        KhuuCarPlayAppBridge.shared.update(snapshot: nil, recentTurns: turns, isSessionActive: false)
+        KhuuCarPlayAppBridge.shared.update(
+            snapshot: nil,
+            recentTurns: carPlayHistoryTurns(),
+            isSessionActive: false,
+            turnsRevision: turnsRevision
+        )
     }
 
     public var partnerLangCode: LanguageCode {
@@ -395,7 +424,7 @@ public final class ConversationViewModel {
     }
 
     public func applyAudioProfile(_ profile: KhuuAudioProfile) {
-        runtimeEchoLeak = false
+        resetRuntimeEchoLeakState()
         preferredAudioProfile = profile
         persistence.saveAudioProfileRaw(profile.rawValue)
         audioRoute.setPreferredProfile(
@@ -442,6 +471,9 @@ public final class ConversationViewModel {
 
     public func clearConversation() {
         turns.removeAll()
+        committedTurnCount = 0
+        turnsRevision &+= 1
+        pendingPhoneticEnrichments.removeAll()
         viewingTurnIndexFromEnd = 0
         gatheringSpeakers.removeAll()
         turnBuffer.clear()
@@ -486,7 +518,7 @@ public final class ConversationViewModel {
         // A route change (e.g. speakerphone -> AirPods/headphones) invalidates a prior
         // echo-leak latch; give acoustic AEC/full-duplex another chance instead of staying
         // half-duplex for the rest of a long session.
-        runtimeEchoLeak = false
+        resetRuntimeEchoLeakState()
         if audioRoute.activeProfile == .sharedAirPods,
            let notice = audioRoute.fallbackNotice {
             if notice != lastSharedAirPodsNoticeShown {
@@ -580,7 +612,7 @@ public final class ConversationViewModel {
     }
 
     public func handleMediaServicesReset() {
-        runtimeEchoLeak = false
+        resetRuntimeEchoLeakState()
         if isAutoLiveActive {
             audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
             syncAudioConfig()
@@ -704,7 +736,7 @@ public final class ConversationViewModel {
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
-        runtimeEchoLeak = false
+        resetRuntimeEchoLeakState()
         isMicMuted = false
         isInterrupted = false
         wasAutoMutedByInterruption = false
@@ -796,6 +828,7 @@ public final class ConversationViewModel {
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
         errorMessage = nil
+        resetRuntimeEchoLeakState()
         stopReplay()
         isManualFallbackInFlight = false
         pendingDeactivateAfterPlayback = false
@@ -928,6 +961,9 @@ public final class ConversationViewModel {
         audioEngine.flushLivePlayback()
         stopReplay()
         haptics?.play(.bargeInInterrupt)
+        if let ended = playbackProgressTracker.cancelTurn(turnId: nil) {
+            sendPlaybackProgressUpdates([ended])
+        }
         if isAutoLiveActive {
             ws.send(.cancelPlayback(turnId: nil))
             updateLiveState(isMicMuted ? .muted : .listening)
@@ -971,6 +1007,7 @@ public final class ConversationViewModel {
         playbackProgressTask = nil
         pendingDeactivateSafetyTask?.cancel()
         pendingDeactivateSafetyTask = nil
+        resetRuntimeEchoLeakState()
         playbackProgressTracker.reset()
         activePlaybackTargetLang = nil
         isHoldingFinalizedTurn = false
@@ -1029,6 +1066,8 @@ public final class ConversationViewModel {
     }
 
     private func resetTransientDiagnostics() {
+        lastFrameDiagnosticsSyncUptimeMs = 0
+        pendingEchoGateSuppressedMs = 0
         diagnostics.aecActive = true
         diagnostics.sampleRateHz = 16_000
         diagnostics.isBluetoothRoute = false
@@ -1095,8 +1134,88 @@ public final class ConversationViewModel {
     }
 
     private func updateAudioLevel(_ value: Double) {
-        if audioLevel != value {
-            audioLevel = value
+        let safeValue = value.isFinite ? value : 0
+        if safeValue == 0 {
+            if audioLevel != 0 { audioLevel = 0 }
+        } else if abs(audioLevel - safeValue) >= 0.012 {
+            audioLevel = safeValue
+        }
+    }
+
+    private func resetRuntimeEchoLeakState() {
+        echoLeakRecoveryTask?.cancel()
+        echoLeakRecoveryTask = nil
+        runtimeEchoLeakUntilUptimeMs = 0
+        runtimeEchoLeakTriggerCount = 0
+        lastEchoLeakTriggerUptimeMs = 0
+    }
+
+    private func updateEchoShieldFullDuplex() {
+        if let sessionModel = diagnostics.sessionModel, !sessionModel.isEmpty {
+            let effectiveAec = audioEngine.isVoiceProcessingActive
+            diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
+                turnMode: liveMode ?? "auto",
+                sessionModel: sessionModel,
+                aecActive: effectiveAec,
+                runtimeEchoLeak: isRuntimeEchoLeakActive,
+                duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
+            )
+        }
+        syncAudioConfig()
+    }
+
+    private func scheduleEchoLeakRecovery(cooldownMs: Double) {
+        echoLeakRecoveryTask?.cancel()
+        let expectedGen = sessionGeneration
+        echoLeakRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(cooldownMs)))
+            guard !Task.isCancelled, let self else { return }
+            self.echoLeakRecoveryTask = nil
+            guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }
+            guard !self.isRuntimeEchoLeakActive else { return }
+            self.updateEchoShieldFullDuplex()
+            self.ws.send(
+                .ambientUpdate(
+                    ambientNoisy: self.diagnostics.isAmbientNoisy,
+                    aecActive: self.diagnostics.aecActive
+                )
+            )
+        }
+    }
+
+    private func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let newShieldReason = event.shielded ? event.shieldReason.rawValue : "open"
+        let micLowWarning = event.gateOpen && event.frameRms < 0.0025
+        let previousShieldGating = (diagnostics.shieldReason ?? "open") != "open"
+        let discreteChanged =
+            diagnostics.gateOpen != event.gateOpen ||
+            previousShieldGating != event.shielded ||
+            (diagnostics.shieldReason ?? "open") != newShieldReason ||
+            diagnostics.isAmbientNoisy != event.isAmbientNoisy ||
+            diagnostics.sampleRateHz != event.sampleRate ||
+            diagnostics.micLowWarning != micLowWarning
+        let hudVisible = devSettings.enabled && devSettings.showHud
+        let minIntervalMs = hudVisible ? 50.0 : 250.0
+        let continuousDue = nowMs - lastFrameDiagnosticsSyncUptimeMs >= minIntervalMs
+        if event.shielded {
+            pendingEchoGateSuppressedMs += 20
+        }
+        guard discreteChanged || continuousDue else { return }
+        lastFrameDiagnosticsSyncUptimeMs = nowMs
+        diagnostics.frameRms = event.frameRms
+        diagnostics.noiseFloor = event.noiseFloor
+        diagnostics.gateOpen = event.gateOpen
+        diagnostics.shieldReason = newShieldReason
+        diagnostics.sampleRateHz = event.sampleRate
+        diagnostics.clippingRatio = event.clippingRatio
+        diagnostics.micLowWarning = micLowWarning
+        diagnostics.speechConfidence = event.speechConfidence
+        diagnostics.rejectedNoiseConfidence = event.rejectedNoiseConfidence
+        diagnostics.isAmbientNoisy = event.isAmbientNoisy
+        if pendingEchoGateSuppressedMs > 0 {
+            diagnostics.echoGateSuppressedMs += pendingEchoGateSuppressedMs
+            pendingEchoGateSuppressedMs = 0
         }
     }
 
@@ -1233,6 +1352,7 @@ public final class ConversationViewModel {
     private func updateBackTranslation(turnId: String, value: String) {
         guard let idx = turns.firstIndex(where: { $0.id == turnId }) else { return }
         turns[idx].backTranslation = value
+        turnsRevision &+= 1
         persistence.saveTurns(turns)
     }
 
@@ -1399,6 +1519,7 @@ public final class ConversationViewModel {
                 turns[updatedIdx].phonetic = ""
                 turns[updatedIdx].alternatives = []
                 turns[updatedIdx].uncertainSpans = nil
+                turnsRevision &+= 1
                 persistence.saveTurns(turns)
                 recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
                 return true
@@ -1436,6 +1557,7 @@ public final class ConversationViewModel {
             turns[updatedIdx].phonetic = res.phonetic
             turns[updatedIdx].alternatives = res.alternatives
             turns[updatedIdx].uncertainSpans = nil
+            turnsRevision &+= 1
             persistence.saveTurns(turns)
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
@@ -1751,7 +1873,7 @@ public final class ConversationViewModel {
                 self.playbackProgressTracker.reset()
                 self.activePlaybackTargetLang = nil
                 self.audioEngine.clearCapturedTurnAudio()
-                self.runtimeEchoLeak = false
+                self.resetRuntimeEchoLeakState()
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 if attempt == 1, nowMs - self.lastConnectionWarningHapticAtMs >= 20_000 {
                     self.lastConnectionWarningHapticAtMs = nowMs
@@ -1830,19 +1952,7 @@ public final class ConversationViewModel {
             guard let self, self.liveMode != nil else { return }
             self.updateAudioLevel(event.levelNormalized)
             self.updateVoiceDetected(event.gateOpen && !event.shielded)
-            self.diagnostics.frameRms = event.frameRms
-            self.diagnostics.noiseFloor = event.noiseFloor
-            self.diagnostics.gateOpen = event.gateOpen
-            self.diagnostics.shieldReason = event.shielded ? event.shieldReason.rawValue : "open"
-            self.diagnostics.sampleRateHz = event.sampleRate
-            self.diagnostics.clippingRatio = event.clippingRatio
-            self.diagnostics.micLowWarning = event.gateOpen && event.frameRms < 0.0025
-            self.diagnostics.speechConfidence = event.speechConfidence
-            self.diagnostics.rejectedNoiseConfidence = event.rejectedNoiseConfidence
-            self.diagnostics.isAmbientNoisy = event.isAmbientNoisy
-            if event.shielded {
-                self.diagnostics.echoGateSuppressedMs += 20
-            }
+            self.syncFrameDiagnostics(event)
 
             if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted,
                (self.liveState == .listening || self.liveState == .speaking) {
@@ -1979,7 +2089,10 @@ public final class ConversationViewModel {
                 syncCarPlaySurfaces(immediate: false)
             }
 
-        case .outputTranscript(let text, let turnId, let sourceLang, let targetLang, let turnSeq, let segmentId):
+        case .outputTranscript(
+            let text, let turnId, let sourceLang, let targetLang,
+            let turnSeq, let segmentId, let replaceText
+        ):
             // If a REST fallback is already in flight, let the late WS stream win and cancel it.
             // Otherwise keep the manual fallback timer and hard-deadline watchdog armed so
             // partial output alone can never leave the turn stuck.
@@ -1993,20 +2106,36 @@ public final class ConversationViewModel {
                 || engineId == "soniox_gemini_polish"
                 || engineId == "soniox-direct"
                 || engineId.isEmpty
-            turnBuffer.appendOutput(
-                text: text,
-                turnId: turnId,
-                sourceLang: sourceLang,
-                targetLang: targetLang,
-                isFinal: isFinalToken
-            )
-            if turnSeq != nil || segmentId != nil {
-                turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
-            }
-            if isFinalToken {
+            if let replaceText, !replaceText.isEmpty {
+                // Backend polish replaced directText with the exact spoken text; atomically
+                // resync the buffered caption + playback-progress echo text.
+                turnBuffer.replaceOutput(
+                    text: replaceText,
+                    turnId: turnId,
+                    sourceLang: sourceLang,
+                    targetLang: targetLang
+                )
+                if turnSeq != nil || segmentId != nil {
+                    turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
+                }
+                playbackProgressTracker.updateText(turnId: turnId, text: replaceText)
                 activeTurns = turnBuffer.getActiveTurns()
             } else {
-                scheduleVolatileCaptionFlush()
+                turnBuffer.appendOutput(
+                    text: text,
+                    turnId: turnId,
+                    sourceLang: sourceLang,
+                    targetLang: targetLang,
+                    isFinal: isFinalToken
+                )
+                if turnSeq != nil || segmentId != nil {
+                    turnBuffer.setTurnIdentity(turnId: turnId, turnSeq: turnSeq, segmentId: segmentId)
+                }
+                if isFinalToken {
+                    activeTurns = turnBuffer.getActiveTurns()
+                } else {
+                    scheduleVolatileCaptionFlush()
+                }
             }
             if diagnostics.firstAudioLatencyMs == nil {
                 if let committedAt = lastTurnCommitMonotonicMs {
@@ -2131,26 +2260,45 @@ public final class ConversationViewModel {
             }
 
         case .bargeIn(let turnId, _, _):
-            guard devSettings.server.bargeInEnabled == true else { return }
             audioEngine.flushLivePlayback()
             audioEngine.setForcedHold(ms: 150)
             turnBuffer.interruptTurn(turnId)
+            if let ended = playbackProgressTracker.cancelTurn(turnId: turnId) {
+                sendPlaybackProgressUpdates([ended])
+            }
             activeTurns = turnBuffer.getActiveTurns()
 
-        case .guardrailEvent(let turnId, let reason, _, _, _, _):
+        case .guardrailEvent(let turnId, let reason, _, let action, _, _):
             diagnostics.guardrailRejectCount += 1
             diagnostics.lastGuardrailReason = reason
             if let turnId {
                 turnBuffer.interruptTurn(turnId)
                 activeTurns = turnBuffer.getActiveTurns()
+                if action == "rejected", let ended = playbackProgressTracker.cancelTurn(turnId: turnId) {
+                    sendPlaybackProgressUpdates([ended])
+                }
             }
 
         case .health(let event):
             diagnostics.lastHealthEvent = event
             if event.code == .echoLeak {
-                runtimeEchoLeak = true
+                let nowUptimeMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                if nowUptimeMs - lastEchoLeakTriggerUptimeMs < 120_000 {
+                    runtimeEchoLeakTriggerCount = min(4, runtimeEchoLeakTriggerCount + 1)
+                } else {
+                    runtimeEchoLeakTriggerCount = 1
+                }
+                lastEchoLeakTriggerUptimeMs = nowUptimeMs
+                let cooldownMs: Double
+                switch runtimeEchoLeakTriggerCount {
+                case 1: cooldownMs = 45_000
+                case 2: cooldownMs = 90_000
+                default: cooldownMs = 150_000
+                }
+                runtimeEchoLeakUntilUptimeMs = nowUptimeMs + cooldownMs
                 diagnostics.isFullDuplex = false
                 syncAudioConfig()
+                scheduleEchoLeakRecovery(cooldownMs: cooldownMs)
             } else if event.code == .rtfShedding {
                 diagnostics.rtfShedding = true
             }
@@ -2440,26 +2588,49 @@ public final class ConversationViewModel {
         }
         guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
-        let turnId = turn.id
-        let partnerLang = settings.partnerLanguage
-        let expectedOriginalText = turn.originalText
-        let expectedTranslatedText = turn.translatedText
-        Task { [weak self] in
+        pendingPhoneticEnrichments.append(
+            PendingPhoneticEnrichment(
+                turnId: turn.id,
+                thaiText: thaiCandidate,
+                partnerLanguage: settings.partnerLanguage,
+                expectedOriginalText: turn.originalText,
+                expectedTranslatedText: turn.translatedText
+            )
+        )
+        if pendingPhoneticEnrichments.count > 2 {
+            pendingPhoneticEnrichments.removeFirst(pendingPhoneticEnrichments.count - 2)
+        }
+        startNextPhoneticEnrichIfNeeded()
+    }
+
+    private func startNextPhoneticEnrichIfNeeded() {
+        guard activePhoneticEnrichTask == nil, !pendingPhoneticEnrichments.isEmpty else { return }
+        let item = pendingPhoneticEnrichments.removeFirst()
+        activePhoneticEnrichTask = Task { [weak self] in
             guard let self else { return }
-            let phonetic = await self.api.enrichThaiPhonetics(thaiText: thaiCandidate, partnerLanguage: partnerLang)
-            guard !phonetic.isEmpty,
-                  let idx = self.turns.firstIndex(where: { $0.id == turnId }),
-                  self.turns[idx].originalText == expectedOriginalText,
-                  self.turns[idx].translatedText == expectedTranslatedText,
-                  self.turns[idx].phonetic.isEmpty else { return }
-            // Do not let an in-flight phonetic enrichment overwrite a newer user correction/edit.
-            self.turns[idx].phonetic = phonetic
-            self.persistence.saveTurns(self.turns)
-            if self.isAutoLiveActive {
-                self.syncCarPlaySurfaces(immediate: true)
-            } else {
-                self.syncCarPlayAppBridge(snapshot: nil)
+            let phonetic = await self.api.enrichThaiPhonetics(
+                thaiText: item.thaiText,
+                partnerLanguage: item.partnerLanguage
+            )
+            if !phonetic.isEmpty,
+               let idx = self.turns.firstIndex(where: { $0.id == item.turnId }),
+               self.turns[idx].originalText == item.expectedOriginalText,
+               self.turns[idx].translatedText == item.expectedTranslatedText,
+               self.turns[idx].phonetic.isEmpty {
+                // Do not let an in-flight phonetic enrichment overwrite a newer user correction/edit.
+                self.turns[idx].phonetic = phonetic
+                self.turnsRevision &+= 1
+                self.persistence.saveTurns(self.turns)
+                if self.isAutoLiveActive {
+                    // Never force an immediate ActivityKit push mid-stream from a late phonetic
+                    // response; only flush immediately when no active turn is streaming.
+                    self.syncCarPlaySurfaces(immediate: self.activeTurns.isEmpty)
+                } else {
+                    self.syncCarPlayAppBridge(snapshot: nil)
+                }
             }
+            self.activePhoneticEnrichTask = nil
+            self.startNextPhoneticEnrichIfNeeded()
         }
     }
 
@@ -2481,6 +2652,8 @@ public final class ConversationViewModel {
             }
         }
         turns.append(turn)
+        committedTurnCount += 1
+        turnsRevision &+= 1
         viewingTurnIndexFromEnd = 0
         if turns.count > 50 {
             turns.removeFirst(turns.count - 50)
@@ -2488,6 +2661,14 @@ public final class ConversationViewModel {
         persistence.saveTurns(turns)
         syncCarPlayAppBridge()
         return true
+    }
+
+    private func carPlayHistoryTurns() -> [ConversationTurn] {
+        if cachedCarPlayHistoryRevision != turnsRevision {
+            cachedCarPlayHistorySlice = Array(turns.suffix(KhuuCarPlayContentBuilder.historyLimit))
+            cachedCarPlayHistoryRevision = turnsRevision
+        }
+        return cachedCarPlayHistorySlice
     }
 
     private func recordLearnedCorrection(heard: String, meant: String, lang: LanguageCode) {
@@ -2652,6 +2833,23 @@ public final class ConversationViewModel {
         cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
         cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
             && audioRoute.dualRouteTopology.supportsIndependentSplit
+        let activeEngineId = diagnostics.activeEngine ?? ""
+        let sessionModel = diagnostics.sessionModel ?? ""
+        let isSonioxActiveEngine =
+            activeEngineId == "soniox_sts_v6" ||
+            activeEngineId == "soniox_gemini_polish" ||
+            activeEngineId == "soniox-direct" ||
+            sessionModel.hasPrefix("soniox-stt-rt-v6")
+        let isSonioxRequestedModel =
+            settings.liveModel == .sonioxStsV6 ||
+            settings.liveModel == .sonioxGeminiPolish ||
+            settings.liveModel == .sonioxDirect
+        let sonioxEligible = isSonioxActiveEngine
+            || (activeEngineId.isEmpty && sessionModel.isEmpty && isSonioxRequestedModel)
+        cfg.isSonioxIdlePauseEligible = liveMode == "auto" && sonioxEligible
+        cfg.idleSilencePauseMs = devSettings.enabled
+            ? max(0, devSettings.client.idleSilencePauseMs)
+            : 15_000
 
         if devSettings.enabled {
             let c = devSettings.client
@@ -2716,7 +2914,7 @@ public final class ConversationViewModel {
                 turnMode: liveMode ?? "auto",
                 sessionModel: sessionModel,
                 aecActive: effectiveAec,
-                runtimeEchoLeak: runtimeEchoLeak,
+                runtimeEchoLeak: isRuntimeEchoLeakActive,
                 duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
             )
         }
@@ -2760,7 +2958,8 @@ public final class ConversationViewModel {
             isPlayingLiveAudio: isPlayingLiveAudio,
             settings: settings,
             activeTurns: activeTurns,
-            turns: turns,
+            turns: carPlayHistoryTurns(),
+            committedTurnCount: committedTurnCount,
             isCarAudio: audioRoute.isCarAudioRoute || audioRoute.effectiveProfile == .carAudio,
             carPortName: audioRoute.carPortName
         )
@@ -2771,14 +2970,14 @@ public final class ConversationViewModel {
         carPlaySyncTask = nil
         lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentCarPlaySnapshot()
-        nowPlaying?.activate(snapshot: snapshot)
+        nowPlaying?.activate(snapshot: snapshot, immediate: true)
         liveActivity?.start(snapshot: snapshot)
         syncCarPlayAppBridge(snapshot: snapshot)
     }
 
     private func performCarPlaySurfaceSync(immediate: Bool) {
         let snapshot = currentCarPlaySnapshot()
-        nowPlaying?.activate(snapshot: snapshot)
+        nowPlaying?.activate(snapshot: snapshot, immediate: immediate)
         liveActivity?.update(snapshot: snapshot, immediate: immediate)
         syncCarPlayAppBridge(snapshot: snapshot)
     }
@@ -2813,8 +3012,9 @@ public final class ConversationViewModel {
         let resolvedSnapshot = snapshot ?? (active ? currentCarPlaySnapshot() : nil)
         KhuuCarPlayAppBridge.shared.update(
             snapshot: resolvedSnapshot,
-            recentTurns: turns,
-            isSessionActive: active
+            recentTurns: carPlayHistoryTurns(),
+            isSessionActive: active,
+            turnsRevision: turnsRevision
         )
     }
 
@@ -2883,6 +3083,11 @@ public final class ConversationViewModel {
                 guard !Task.isCancelled, let self else { return }
                 let pruned = self.turnBuffer.pruneStaleTurnIds()
                 if !pruned.isEmpty {
+                    for turnId in pruned {
+                        if let ended = self.playbackProgressTracker.cancelTurn(turnId: turnId) {
+                            self.sendPlaybackProgressUpdates([ended])
+                        }
+                    }
                     self.activeTurns = self.turnBuffer.getActiveTurns()
                 }
             }

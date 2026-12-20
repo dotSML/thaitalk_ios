@@ -74,6 +74,23 @@ const DUPLEX_MODEL_TURN_QUIET_MS = 700;
 const DUPLEX_MODEL_TURN_HARD_QUIET_MS = 1000;
 const DUPLEX_INPUT_ONLY_SETTLE_MS = 1500;
 const MAX_DUPLEX_HELD_AUDIO_CHUNKS = 32;
+const DUPLEX_IDLE_SESSION_ROTATION_MS = 10 * 60 * 1000;
+const DUPLEX_IDLE_ROTATION_QUIET_MS = 3_000;
+
+function hasNonSilentPcm16Base64(base64: string): boolean {
+  const pcm = Buffer.from(base64, 'base64');
+  const sampleCount = pcm.length >> 1;
+  if (sampleCount === 0) return false;
+  const step = sampleCount > 64 ? 4 : 1;
+  let sumSq = 0;
+  let counted = 0;
+  for (let i = 0; i + 1 < pcm.length; i += step * 2) {
+    const sample = pcm.readInt16LE(i) / 32768;
+    sumSq += sample * sample;
+    counted += 1;
+  }
+  return counted > 0 && Math.sqrt(sumSq / counted) >= 0.005;
+}
 
 function toDuplexSession(
   connection: {
@@ -187,6 +204,9 @@ export async function connectGeminiLiveDuplexBridge(
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   let lastClientAudioSentAt = 0;
+  let lastNonSilentClientAudioAt = 0;
+  let lastOutputAudioAt = 0;
+  let sessionOpenedAt = Date.now();
   let nextTurnId = 1;
   let activeOutputTurnId: number | null = null;
 
@@ -195,6 +215,7 @@ export async function connectGeminiLiveDuplexBridge(
   const userTranscripts = new Map<string, TranscriptState>();
   const modelTranscripts = new Map<string, TranscriptState>();
   const streamToTurnId = new Map<string, number>();
+  const cancelledStreamIds = new Set<string>();
   const pendingAudioWhileReconnecting: string[] = [];
   let pendingAudioWhileReconnectingBytes = 0;
   let suppressOutputUntilUserInput = false;
@@ -471,7 +492,9 @@ export async function connectGeminiLiveDuplexBridge(
     if (!base64Pcm) return;
     options.onAudioChunk(base64Pcm, turn.id, targetLang);
     turn.hasAudio = true;
-    turn.lastAudioAt = Date.now();
+    const now = Date.now();
+    turn.lastAudioAt = now;
+    lastOutputAudioAt = now;
     options.onTurnProgress?.(turn.id);
   };
 
@@ -755,11 +778,18 @@ export async function connectGeminiLiveDuplexBridge(
     const streamId =
       typeof event.stream_id === 'string' ? event.stream_id : '_default';
     if (eventType === 'output.audio.start') {
+      cancelledStreamIds.delete(streamId);
       const turn = resolveStreamTurn(streamId, true);
       markModelActivity(turn);
       turn.audioStreamActive = true;
       turn.audioStopped = false;
       scheduleCompletion(turn, DUPLEX_MODEL_TURN_HARD_QUIET_MS);
+      return;
+    }
+    if (cancelledStreamIds.has(streamId)) {
+      if (eventType === 'output.audio.stop') {
+        cancelledStreamIds.delete(streamId);
+      }
       return;
     }
     if (eventType === 'output.audio.append') {
@@ -886,8 +916,12 @@ export async function connectGeminiLiveDuplexBridge(
     target.cancelled = true;
     clearPendingAudio(target);
     if (activeOutputTurnId === target.id) activeOutputTurnId = null;
-    // Keep stream mappings until output.audio.stop so trailing chunks for the
-    // cancelled turn are dropped instead of re-binding to a fresh turn.
+    for (const [streamId, mappedTurnId] of streamToTurnId.entries()) {
+      if (mappedTurnId === target.id) {
+        streamToTurnId.delete(streamId);
+        cancelledStreamIds.add(streamId);
+      }
+    }
   };
 
   const clearAllTurnTimers = () => {
@@ -957,6 +991,29 @@ export async function connectGeminiLiveDuplexBridge(
     }
   };
 
+  const discardOrphanedTurnsForReconnect = () => {
+    userTranscripts.clear();
+    modelTranscripts.clear();
+    streamToTurnId.clear();
+    cancelledStreamIds.clear();
+    openInputTurnIds.length = 0;
+    for (const turn of Array.from(turns.values())) {
+      if (!turn.completed) {
+        const langs = updateTurnLangs(turn);
+        turn.completed = true;
+        turn.cancelled = true;
+        clearTurnTimers(turn);
+        clearPendingAudio(turn);
+        options.onTurnComplete(true, turn.id, {
+          sourceLang: langs.sourceLang,
+          targetLang: langs.targetLang,
+        });
+      }
+    }
+    turns.clear();
+    activeOutputTurnId = null;
+  };
+
   const scheduleReconnect = (reason: string) => {
     if (closed || isAborted() || reconnecting || reconnectTimer) return;
     if (reconnectAttempt >= DUPLEX_RECONNECT_DELAYS_MS.length) {
@@ -966,6 +1023,7 @@ export async function connectGeminiLiveDuplexBridge(
       handleFatalClose(1011, reason);
       return;
     }
+    discardOrphanedTurnsForReconnect();
     const delay = DUPLEX_RECONNECT_DELAYS_MS[reconnectAttempt] ?? 1200;
     reconnectAttempt += 1;
     reconnecting = true;
@@ -1009,6 +1067,9 @@ export async function connectGeminiLiveDuplexBridge(
           session = next;
           reconnecting = false;
           reconnectAttempt = 0;
+          sessionOpenedAt = Date.now();
+          lastNonSilentClientAudioAt = sessionOpenedAt;
+          lastOutputAudioAt = sessionOpenedAt;
           flushPendingAudioWhileReconnecting();
           startReceiveLoop(next);
         } catch (err) {
@@ -1037,11 +1098,30 @@ export async function connectGeminiLiveDuplexBridge(
   }
   session = initialSession;
   interactionId = initialSession.interactionId;
+  sessionOpenedAt = Date.now();
+  lastNonSilentClientAudioAt = sessionOpenedAt;
+  lastOutputAudioAt = sessionOpenedAt;
   startReceiveLoop(initialSession);
+
+  const maybeRotateIdleSession = () => {
+    if (closed || isAborted() || reconnecting || reconnectTimer || !session) return;
+    const now = Date.now();
+    if (now - sessionOpenedAt < DUPLEX_IDLE_SESSION_ROTATION_MS) return;
+    if (now - lastOutputAudioAt < DUPLEX_IDLE_ROTATION_QUIET_MS) return;
+    if (now - lastNonSilentClientAudioAt < DUPLEX_IDLE_ROTATION_QUIET_MS) return;
+    const hasIncompleteTurn = Array.from(turns.values()).some(
+      (turn) => !turn.completed && !turn.cancelled
+    );
+    if (hasIncompleteTurn || activeOutputTurnId !== null) return;
+    interactionId = undefined;
+    scheduleReconnect('idle session rotation');
+  };
 
   keepaliveTimer = setInterval(() => {
     if (closed || isAborted() || reconnecting || !session) return;
-    if (Date.now() - lastClientAudioSentAt < GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS) {
+    const now = Date.now();
+    if (now - lastClientAudioSentAt < GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS) {
+      maybeRotateIdleSession();
       return;
     }
     void Promise.resolve(
@@ -1052,6 +1132,7 @@ export async function connectGeminiLiveDuplexBridge(
     ).catch(() => {
       // Ignore keepalive send race during reconnect.
     });
+    maybeRotateIdleSession();
   }, GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS);
   keepaliveTimer.unref?.();
 
@@ -1061,6 +1142,9 @@ export async function connectGeminiLiveDuplexBridge(
       if (closed || isAborted() || !base64Pcm) return;
       const data = resamplePcm16Base64ForDuplex(base64Pcm, inputSampleRate);
       if (!data) return;
+      if (hasNonSilentPcm16Base64(data)) {
+        lastNonSilentClientAudioAt = Date.now();
+      }
       suppressOutputUntilUserInput = false;
       if (!session || reconnecting) {
         pendingAudioWhileReconnecting.push(data);

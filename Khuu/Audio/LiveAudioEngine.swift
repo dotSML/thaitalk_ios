@@ -121,6 +121,12 @@ public struct AudioCaptureConfig: Sendable {
     public var dualRouteSplitActive: Bool = false
     public var stereoEarbudSplitActive: Bool = false
     public var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
+    /// Stop streaming redundant zero-PCM frames after this much closed-gate silence.
+    /// `0` disables idle pausing. Local VAD/speech gate keeps running at full 50 Hz.
+    public var idleSilencePauseMs: Double = 15_000
+    /// True in Auto mode when the active engine is Soniox STT-backed and keeps the
+    /// socket alive via JSON ping/pong rather than requiring continuous audio frames.
+    public var isSonioxIdlePauseEligible: Bool = false
 
     public init() {}
 }
@@ -403,6 +409,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var configChangeToken: NSObjectProtocol?
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
+    // Owned exclusively by dspQueue
+    private var continuousClosedGateSilenceMs: Double = 0
+    private var isIdleSilencePaused: Bool = false
 
     private struct TapBufferPoolFormatKey: Hashable {
         let sampleRate: Double
@@ -1137,6 +1146,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     public func clearCapturedTurnAudio() {
         speechGate.reset()
         echoShield.reset()
+        dspQueue.async { [weak self] in
+            self?.continuousClosedGateSilenceMs = 0
+            self?.isIdleSilencePaused = false
+        }
         let wasResponding = stateLock.withLockUnchecked { state -> Bool in
             let wasResponding = self.clearModelRespondingLocked(&state)
             state.capturedTurnPCM24k.removeAll(keepingCapacity: false)
@@ -1744,6 +1757,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 self.captureHighPassFilter.configure(cutoffHz: cutoffHz, sampleRate: targetRate)
                 self.captureHighPassFilter.reset()
                 self.meterThrottle = LiveAudioMeterThrottle(minIntervalMs: LiveAudioEngine.uiMeterMinIntervalMs)
+                self.continuousClosedGateSilenceMs = 0
+                self.isIdleSilencePaused = false
             }
 
             let tapFrames = AVAudioFrameCount(max(256, min(4096, Int(hwFormat.sampleRate * 0.02))))
@@ -1822,7 +1837,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             return state.captureGeneration
         }
         dspQueue.async { [weak self] in
-            guard let self, self.activeDspGeneration < nextGen else { return }
+            guard let self else { return }
+            self.continuousClosedGateSilenceMs = 0
+            self.isIdleSilencePaused = false
+            guard self.activeDspGeneration < nextGen else { return }
             self.captureConverter = nil
             self.captureTargetFormat = nil
         }
@@ -1840,7 +1858,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             return state.captureGeneration
         }
         dspQueue.async { [weak self] in
-            guard let self, self.activeDspGeneration < nextGen else { return }
+            guard let self else { return }
+            self.continuousClosedGateSilenceMs = 0
+            self.isIdleSilencePaused = false
+            guard self.activeDspGeneration < nextGen else { return }
             self.captureConverter = nil
             self.captureTargetFormat = nil
         }
@@ -2207,6 +2228,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             if shieldDecision.shielded {
                 speechGate.onShielded()
+                continuousClosedGateSilenceMs = 0
+                isIdleSilencePaused = false
                 let updateUI = shouldEmitUIUpdateOnDspQueue(
                     nowMs: nowMs,
                     gateOpen: false,
@@ -2258,6 +2281,31 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
             )
 
+            let modelOrPlaybackActive = modelResponding || playbackActiveNow
+            if gateResult.gateOpen || modelOrPlaybackActive {
+                continuousClosedGateSilenceMs = 0
+                isIdleSilencePaused = false
+            }
+
+            let idlePauseEligible = config.turnMode == "auto"
+                && config.isSonioxIdlePauseEligible
+                && config.idleSilencePauseMs > 0
+            var framesToSend = gateResult.framesToSend
+            if !gateResult.gateOpen && !modelOrPlaybackActive {
+                if idlePauseEligible {
+                    continuousClosedGateSilenceMs += 20
+                    if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
+                        isIdleSilencePaused = true
+                    }
+                    if isIdleSilencePaused {
+                        framesToSend = []
+                    }
+                } else {
+                    continuousClosedGateSilenceMs = 0
+                    isIdleSilencePaused = false
+                }
+            }
+
             let updateUI = shouldEmitUIUpdateOnDspQueue(
                 nowMs: nowMs,
                 gateOpen: gateResult.gateOpen,
@@ -2268,7 +2316,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             emitCaptureFrame(
                 CaptureFrameEvent(
-                    framesBase64: gateResult.framesToSend,
+                    framesBase64: framesToSend,
                     sampleRate: sampleRate,
                     frameRms: frameRms,
                     noiseFloor: updatedFloor,

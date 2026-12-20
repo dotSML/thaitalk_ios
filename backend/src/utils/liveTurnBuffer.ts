@@ -192,6 +192,22 @@ export class LiveTurnBuffer {
     return entry;
   }
 
+  /** Atomically replaces a turn's output (e.g. Gemini polish replacing direct STT text). */
+  replaceOutput(
+    text: string,
+    turnId = 0,
+    now = Date.now(),
+    langs?: { sourceLang?: LanguageCode; targetLang?: LanguageCode }
+  ): BufferedLiveTurn {
+    const entry = this.getOrCreate(turnId, now);
+    entry.output = text;
+    if (langs?.sourceLang && langs?.targetLang) {
+      entry.sourceLang = langs.sourceLang;
+      entry.targetLang = langs.targetLang;
+    }
+    return entry;
+  }
+
   /** Refreshes `updatedAt` for an in-flight turn (e.g. on server `turnProgress`) so retries/queues are not pruned. */
   touchTurn(turnId = 0, now = Date.now()): void {
     const id = Number.isFinite(turnId) ? turnId : 0;

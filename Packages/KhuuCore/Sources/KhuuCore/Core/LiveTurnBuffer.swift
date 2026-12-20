@@ -222,6 +222,29 @@ public final class LiveTurnBuffer: Sendable {
         }
     }
 
+    /// Atomically replaces a turn's buffered output with authoritative finalized text
+    /// (e.g. backend gemini polish replacing raw STT `directText` with spoken text).
+    @discardableResult
+    public func replaceOutput(
+        text: String,
+        turnId: Int = 0,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000,
+        sourceLang: LanguageCode? = nil,
+        targetLang: LanguageCode? = nil
+    ) -> LiveTurnSnapshot {
+        lock.withLock { state in
+            var entry = Self.getOrCreate(in: &state, turnId: turnId, nowMs: nowMs)
+            entry.committedText = text
+            entry.volatileTailText = ""
+            if let sourceLang, let targetLang {
+                entry.sourceLang = sourceLang
+                entry.targetLang = targetLang
+            }
+            state.turns[turnId] = entry
+            return entry
+        }
+    }
+
     @discardableResult
     public func commitVolatileOutput(turnId: Int = 0, nowMs: Double = Date().timeIntervalSince1970 * 1000) -> LiveTurnSnapshot? {
         lock.withLock { state in

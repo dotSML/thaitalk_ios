@@ -14,13 +14,22 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         sampleCount: Int,
         clippedSamples: Int,
         freezeNoiseFloor: Bool,
-        isSpeech: Bool = false
+        isSpeech: Bool = false,
+        freezeUpwardAdaptation: Bool = false
     ) -> (noiseFloor: Double, clippingRatio: Double) {
         // Never let speech raise the ambient noise floor. Previously the non-frozen EMA
         // converged toward speech RMS over continuous talking, raising both idle and
         // playback gate thresholds until real speech could no longer open the gate.
+        // High-SNR un-gated frames (e.g. speech during the pre-open onset window) must
+        // also not ratchet the floor upward; quiet-room downward decay still tracks.
         if !freezeNoiseFloor && !isSpeech {
-            if frameRms < noiseFloor * 1.8 {
+            let isHighSnrUnGated = frameRms > noiseFloor * 1.85
+            let shouldFreezeUpward = freezeUpwardAdaptation || isHighSnrUnGated
+            if frameRms < noiseFloor {
+                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
+            } else if shouldFreezeUpward {
+                // Hold the floor steady rather than dragging it up toward loud speech.
+            } else if frameRms < noiseFloor * 1.8 {
                 noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
             } else {
                 noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.996 + frameRms * 0.004))

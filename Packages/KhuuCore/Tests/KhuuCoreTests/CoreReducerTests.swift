@@ -128,6 +128,26 @@ struct CoreReducerTests {
         _ = meter.update(frameRms: 0.005, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false)
         #expect(meter.noiseFloor < 0.01)
 
+        // High-SNR un-gated foreground frames must not ratchet noiseFloor upward,
+        // while quieter-room downward adaptation still tracks.
+        var unGatedMeter = LiveAudioMeterState(noiseFloor: 0.01)
+        for _ in 0..<40 {
+            _ = unGatedMeter.update(
+                frameRms: 0.05,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        #expect(abs(unGatedMeter.noiseFloor - 0.01) < 1e-12)
+        _ = unGatedMeter.update(
+            frameRms: 0.004,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(unGatedMeter.noiseFloor < 0.01)
+
         // Continuous speech must never drag the noise floor upward toward speech RMS.
         var speechMeter = LiveAudioMeterState(noiseFloor: 0.005)
         let floorBeforeSpeech = speechMeter.noiseFloor
@@ -248,6 +268,51 @@ struct CoreReducerTests {
         let drained = tracker.setPlaybackActive(false, nowMs: 700)
         #expect(drained == [.init(turnId: 8, playedMs: 400, durationMs: 400, audioEnded: true)])
         #expect(!tracker.hasPendingTurns)
+    }
+
+    @Test("LivePlaybackProgressTracker cancelTurn emits terminal audioEnded and unblocks newer queued turn")
+    func livePlaybackProgressTrackerCancelUnblocksNext() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 500, nowMs: 0, text: "first")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "second")
+        tracker.markStreamCompleted(turnId: 2)
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        #expect(tracker.tick(nowMs: 100) == [.init(turnId: 1, playedMs: 100, durationMs: 500, audioEnded: false, text: "first")])
+
+        let ended = tracker.cancelTurn(turnId: 1)
+        #expect(ended == .init(turnId: 1, playedMs: 100, durationMs: 500, audioEnded: true, text: "first"))
+        #expect(tracker.activeTurnId == 2)
+        #expect(
+            tracker.tick(nowMs: 350) == [
+                .init(turnId: 2, playedMs: 250, durationMs: 400, audioEnded: false, text: "second"),
+            ]
+        )
+
+        // cancelTurn(nil) clears all entries and terminates the front entry if it had started.
+        var allTracker = LivePlaybackProgressTracker()
+        allTracker.recordChunk(turnId: 9, chunkMs: 300, nowMs: 0, text: "nine")
+        _ = allTracker.setPlaybackActive(true, nowMs: 0)
+        _ = allTracker.tick(nowMs: 50)
+        let cleared = allTracker.cancelTurn(turnId: nil)
+        #expect(cleared?.turnId == 9)
+        #expect(cleared?.audioEnded == true)
+        #expect(!allTracker.hasPendingTurns)
+    }
+
+    @Test("LivePlaybackProgressTracker auto-finalizes exhausted head turn when a newer turn is queued")
+    func livePlaybackProgressTrackerAutoFinalizesHeadOfLine() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 300, nowMs: 0, text: "one")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "two")
+        tracker.markStreamCompleted(turnId: 2)
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        let first = tracker.tick(nowMs: 300)
+        #expect(first == [.init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: false, text: "one")])
+        let second = tracker.tick(nowMs: 350)
+        #expect(second.count == 2)
+        #expect(second[0] == .init(turnId: 1, playedMs: 300, durationMs: 300, audioEnded: true, text: "one"))
+        #expect(second[1].turnId == 2)
+        #expect(second[1].audioEnded == false)
     }
 
     @Test("LivePlaybackProgressTracker anchors playback time at activation and across idle gaps")

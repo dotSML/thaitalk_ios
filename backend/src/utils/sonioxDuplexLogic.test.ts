@@ -1374,3 +1374,20 @@ test('SonioxLanguageLaneRouter splits back-to-back partner speakers on speaker_c
   assert.equal(hDish.dispatched[0]?.turn.text, "Let's order ส้มตำ tonight");
   hDish.router.dispose();
 });
+
+test('SpokenOutputEchoTracker.replaceOutputText swaps echo reference text for polished speech', () => {
+  let now = 1_000;
+  const tracker = new SpokenOutputEchoTracker({
+    now: () => now,
+    networkLeadMs: 0,
+    tailMs: 1_500,
+  });
+  tracker.noteOutputText(1, 'th', 'สวัสดีครับ');
+  tracker.noteAudioEmitted(1, 'th', 1_000);
+  now = 1_200;
+  assert.ok(tracker.echoScore('th', 'สวัสดีครับ', 1_000) > 0.9);
+  tracker.replaceOutputText(1, 'th', 'เปิดประตู');
+  assert.equal(tracker.echoScore('th', 'สวัสดีครับ', 1_000), 0);
+  assert.ok(tracker.echoScore('th', 'เปิดประตู', 1_000) > 0.9);
+  assert.equal(tracker.shouldDropAsEcho('th', 'เปิดประตู', 1_000), true);
+});

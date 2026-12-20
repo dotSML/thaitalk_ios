@@ -238,8 +238,15 @@ export interface LiveSttSessionHandlers {
   onRuntimeClose: (code: number, reason: string) => void;
   onKeepaliveTick: () => void;
   isRouterIdle: () => boolean;
+  isPlaybackOrAgentTextActive?: () => boolean;
   onBeforeAsrStallSwap: () => void;
-  onBeforeSocketCommit: (reason: 'asr_stall' | 'memory_refresh' | 'session_rotation') => void;
+  onBeforeSocketCommit: (
+    reason:
+      | 'asr_stall'
+      | 'memory_refresh'
+      | 'session_rotation'
+      | 'periodic-session-refresh'
+  ) => void;
   /** Called after a provider session rotation so the bridge can clear stale provisional state. */
   onSessionRotated?: () => void;
 }
@@ -282,7 +289,8 @@ export interface ConnectUnifiedLiveBridgeOptions {
   onOutputTranscript: (
     text: string,
     turnId: number,
-    langs?: LiveTurnLanguagePair
+    langs?: LiveTurnLanguagePair,
+    options?: { replaceText?: string }
   ) => void;
   onAudioChunk: (
     base64Pcm24k: string,
@@ -410,6 +418,8 @@ export interface LiveTranslatorHost {
     patch: Partial<LiveTurnCompleteMeta>
   ) => void;
   readonly emitOutputTranscript: (text: string, turnId: number) => void;
+  readonly replaceOutputTranscript?: (text: string, turnId: number) => void;
+  readonly getCurrentSttLagMs?: () => number;
   readonly setFinalOutputText: (
     turnId: number,
     text: string,

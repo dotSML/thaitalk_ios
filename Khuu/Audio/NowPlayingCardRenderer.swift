@@ -164,10 +164,12 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
         settings: UserSettings,
         activeTurns: [LiveTurnSnapshot],
         turns: [ConversationTurn],
+        committedTurnCount: Int? = nil,
         isCarAudio: Bool,
         carPortName: String?
     ) -> CarPlaySurfaceSnapshot {
         let partnerCode: LanguageCode = settings.partnerLanguage == .et ? .et : .en
+        let baseTurnCount = max(turns.count, committedTurnCount ?? turns.count)
 
         // Prefer active streaming turn when it already carries recognized or translated text.
         let resolvedActive = activeTurns
@@ -206,7 +208,7 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
                 carPortName: carPortName,
                 isVoiceOutputEnabled: settings.autoPlayAudio,
                 isStreamingPartial: true,
-                turnSequence: turns.count + 1
+                turnSequence: baseTurnCount + 1
             )
         }
 
@@ -233,7 +235,7 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
                 carPortName: carPortName,
                 isVoiceOutputEnabled: settings.autoPlayAudio,
                 isStreamingPartial: false,
-                turnSequence: turns.count
+                turnSequence: baseTurnCount
             )
         }
 
@@ -318,6 +320,28 @@ public struct CarPlaySurfaceSnapshot: Sendable, Equatable, Hashable {
 /// Thread-safe (`nonisolated`) so artwork rendering can run off the MainActor.
 public enum NowPlayingCardRenderer {
     public static let defaultSize = CGSize(width: 600, height: 600)
+    nonisolated(unsafe) private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+    nonisolated(unsafe) private static let backgroundGradient: CGGradient? = {
+        let colors = [
+            UIColor(red: 0.043, green: 0.067, blue: 0.090, alpha: 1.0).cgColor, // #0B1117
+            UIColor(red: 0.075, green: 0.114, blue: 0.161, alpha: 1.0).cgColor, // #131D29
+        ] as CFArray
+        return CGGradient(
+            colorsSpace: rgbColorSpace,
+            colors: colors,
+            locations: [0.0, 1.0]
+        )
+    }()
+    nonisolated(unsafe) private static let fontCache: NSCache<NSString, UIFont> = {
+        let cache = NSCache<NSString, UIFont>()
+        cache.countLimit = 64
+        return cache
+    }()
+    nonisolated(unsafe) private static let legendCache: NSCache<NSNumber, NSAttributedString> = {
+        let cache = NSCache<NSNumber, NSAttributedString>()
+        cache.countLimit = 24
+        return cache
+    }()
 
     public static func renderCardImage(
         for snapshot: CarPlaySurfaceSnapshot,
@@ -339,15 +363,7 @@ public enum NowPlayingCardRenderer {
             let accent = accentUIColor(for: snapshot)
 
             // 1. Deep automotive slate vertical gradient background
-            let colors = [
-                UIColor(red: 0.043, green: 0.067, blue: 0.090, alpha: 1.0).cgColor, // #0B1117
-                UIColor(red: 0.075, green: 0.114, blue: 0.161, alpha: 1.0).cgColor, // #131D29
-            ] as CFArray
-            if let gradient = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: colors,
-                locations: [0.0, 1.0]
-            ) {
+            if let gradient = backgroundGradient {
                 cg.drawLinearGradient(
                     gradient,
                     start: CGPoint(x: 0, y: 0),
@@ -366,7 +382,7 @@ public enum NowPlayingCardRenderer {
                 accent.withAlphaComponent(0.0).cgColor,
             ] as CFArray
             if let glow = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colorsSpace: rgbColorSpace,
                 colors: glowColors,
                 locations: [0.0, 1.0]
             ) {
@@ -621,6 +637,10 @@ public enum NowPlayingCardRenderer {
     }
 
     private static func makeMonochromeLegendString(scale s: CGFloat, color: UIColor) -> NSAttributedString {
+        let cacheKey = NSNumber(value: Int(round(s * 100)))
+        if let cached = legendCache.object(forKey: cacheKey) {
+            return cached
+        }
         let font = UIFont.systemFont(ofSize: 15.5 * s, weight: .bold)
         let style = NSMutableParagraphStyle()
         style.alignment = .center
@@ -656,6 +676,7 @@ public enum NowPlayingCardRenderer {
             result.append(NSAttributedString(string: item.label, attributes: textAttrs))
         }
         result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: result.length))
+        legendCache.setObject(result, forKey: cacheKey)
         return result
     }
 
@@ -700,7 +721,12 @@ public enum NowPlayingCardRenderer {
             case .medium: name = "NotoSansThai-Medium"
             default: name = "NotoSansThai-Regular"
             }
+            let key = "\(name)-\(Int(round(size * 2)))" as NSString
+            if let cached = fontCache.object(forKey: key) {
+                return cached
+            }
             if let thaiFont = UIFont(name: name, size: size) {
+                fontCache.setObject(thaiFont, forKey: key)
                 return thaiFont
             }
         }

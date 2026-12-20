@@ -57,6 +57,8 @@ export interface GeminiLiveTranslateBridgeOptions
   openLiveTranslateSession?: OpenGeminiLiveTranslateSessionFn;
   /** Optional deterministic reconnect backoff override for tests. */
   reconnectBackoffMs?: (attempt: number) => number;
+  /** Optional periodic session rotation interval override for tests. */
+  rotateSessionMs?: number;
 }
 
 interface TranslateSlot {
@@ -89,6 +91,23 @@ interface TranslateSlot {
 const LIVE_TRANSLATE_INPUT_MIME = 'audio/pcm;rate=16000';
 const MAX_TRANSLATE_PENDING_AUDIO_CHUNKS = 250;
 const MAX_TRANSLATE_HELD_AUDIO_CHUNKS = 64;
+const GEMINI_LIVE_TRANSLATE_IDLE_AUDIO_PAUSE_MS = 15_000;
+const GEMINI_LIVE_TRANSLATE_PERIODIC_ROTATE_MAX_DEFER_MS = 45_000;
+
+function hasNonSilentPcm16Base64(base64: string): boolean {
+  const pcm = Buffer.from(base64, 'base64');
+  const sampleCount = pcm.length >> 1;
+  if (sampleCount === 0) return false;
+  const step = sampleCount > 64 ? 4 : 1;
+  let sumSq = 0;
+  let counted = 0;
+  for (let i = 0; i + 1 < pcm.length; i += step * 2) {
+    const sample = pcm.readInt16LE(i) / 32768;
+    sumSq += sample * sample;
+    counted += 1;
+  }
+  return counted > 0 && Math.sqrt(sumSq / counted) >= 0.005;
+}
 
 async function defaultOpenLiveTranslateSession(
   params: OpenGeminiLiveTranslateSessionParams
@@ -206,6 +225,12 @@ export async function connectGeminiLiveTranslateBridge(
   let lastAudioAt = Date.now();
   let nextTurnId = 1;
   let outputAudioMuted = Boolean(params.textOnly);
+  const sessionRotateMs =
+    typeof options.rotateSessionMs === 'number' &&
+    Number.isFinite(options.rotateSessionMs) &&
+    options.rotateSessionMs > 0
+      ? options.rotateSessionMs
+      : GEMINI_LIVE_TRANSLATE_MAX_SESSION_MS;
   const openSession =
     options.openLiveTranslateSession ?? defaultOpenLiveTranslateSession;
   const apiKey =
@@ -263,6 +288,17 @@ export async function connectGeminiLiveTranslateBridge(
     pendingAudioBytes: 0,
   }));
   const primarySlot = slots[0]!;
+  let silentAudioStreakMs = 0;
+  let isIdleAudioPaused = false;
+  let pendingPeriodicRotate = false;
+  let periodicRotateDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPeriodicRotateDeadline = () => {
+    if (periodicRotateDeadlineTimer) {
+      clearTimeout(periodicRotateDeadlineTimer);
+      periodicRotateDeadlineTimer = null;
+    }
+  };
 
   const clearHeldAudio = (slot: TranslateSlot) => {
     if (slot.heldAudioTimer) {
@@ -316,6 +352,8 @@ export async function connectGeminiLiveTranslateBridge(
   };
 
   const cleanupAll = () => {
+    pendingPeriodicRotate = false;
+    clearPeriodicRotateDeadline();
     for (const slot of slots) {
       slot.active = false;
       closeSlot(slot);
@@ -644,6 +682,7 @@ export async function connectGeminiLiveTranslateBridge(
           targetLang: langs.targetLang,
         });
       }
+      maybeRunDeferredPeriodicRotate();
     }
   };
 
@@ -828,9 +867,9 @@ export async function connectGeminiLiveTranslateBridge(
       if (slot.rotateTimer) clearTimeout(slot.rotateTimer);
       slot.rotateTimer = setTimeout(() => {
         if (!closed && !isAborted() && slot.active) {
-          void rebindSlot(slot, 'rotate');
+          requestPeriodicRotate();
         }
-      }, GEMINI_LIVE_TRANSLATE_MAX_SESSION_MS);
+      }, sessionRotateMs);
       slot.rotateTimer.unref?.();
     } catch (err) {
       if (slot.generation === myGeneration) slot.openPending = false;
@@ -860,6 +899,39 @@ export async function connectGeminiLiveTranslateBridge(
     }
   };
 
+  const rebindAllSlots = async (_reason: 'rotate' | 'config'): Promise<void> => {
+    await Promise.all(slots.map((slot) => rebindSlot(slot, 'rotate')));
+  };
+
+  const requestPeriodicRotate = () => {
+    if (closed || isAborted()) return;
+    if (slots.some((slot) => slot.currentTurnId !== null)) {
+      if (!pendingPeriodicRotate) {
+        pendingPeriodicRotate = true;
+        clearPeriodicRotateDeadline();
+        periodicRotateDeadlineTimer = setTimeout(() => {
+          periodicRotateDeadlineTimer = null;
+          if (!pendingPeriodicRotate || closed || isAborted()) return;
+          pendingPeriodicRotate = false;
+          void rebindAllSlots('rotate');
+        }, GEMINI_LIVE_TRANSLATE_PERIODIC_ROTATE_MAX_DEFER_MS);
+        periodicRotateDeadlineTimer.unref?.();
+      }
+      return;
+    }
+    pendingPeriodicRotate = false;
+    clearPeriodicRotateDeadline();
+    void rebindAllSlots('rotate');
+  };
+
+  const maybeRunDeferredPeriodicRotate = () => {
+    if (!pendingPeriodicRotate || closed || isAborted()) return;
+    if (slots.some((slot) => slot.currentTurnId !== null)) return;
+    pendingPeriodicRotate = false;
+    clearPeriodicRotateDeadline();
+    void rebindAllSlots('rotate');
+  };
+
   // Initial connect for all directional slots; fail startup if none connect.
   for (const slot of slots) {
     await rebindSlot(slot, 'initial');
@@ -875,11 +947,29 @@ export async function connectGeminiLiveTranslateBridge(
     },
     sendAudioBase64: (base64Pcm16k: string) => {
       if (closed || isAborted() || !base64Pcm16k) return;
-      lastAudioAt = Date.now();
-      const data = resamplePcm16Base64ForDuplex(
-        base64Pcm16k,
-        params.inputSampleRate === 8000 ? 8000 : 16000
-      );
+      const now = Date.now();
+      lastAudioAt = now;
+      const inputRate = params.inputSampleRate === 8000 ? 8000 : 16000;
+      const pcmMs =
+        ((decodedBase64ByteLength(base64Pcm16k) / 2) / inputRate) * 1000;
+      const activeSlots = slots.filter((slot) => slot.active);
+      const allSlotsIdle =
+        activeSlots.length === 0 ||
+        activeSlots.every((slot) => slot.currentTurnId === null);
+      if (hasNonSilentPcm16Base64(base64Pcm16k)) {
+        silentAudioStreakMs = 0;
+        isIdleAudioPaused = false;
+      } else if (allSlotsIdle) {
+        silentAudioStreakMs += pcmMs;
+        if (silentAudioStreakMs >= GEMINI_LIVE_TRANSLATE_IDLE_AUDIO_PAUSE_MS) {
+          isIdleAudioPaused = true;
+        }
+      } else {
+        silentAudioStreakMs = 0;
+        isIdleAudioPaused = false;
+      }
+      if (isIdleAudioPaused) return;
+      const data = resamplePcm16Base64ForDuplex(base64Pcm16k, inputRate);
       if (!data) return;
       for (const slot of slots) {
         if (!slot.active) continue;
@@ -947,9 +1037,7 @@ export async function connectGeminiLiveTranslateBridge(
     onToneUpdate: (nextTone: ToneRegister) => {
       if (closed || isAborted() || params.tone === nextTone) return;
       params.tone = nextTone;
-      for (const slot of slots) {
-        void rebindSlot(slot, 'rotate');
-      }
+      void rebindAllSlots('config');
     },
     onGenderUpdate: () => {},
     onVoiceOutputUpdate: (muted: boolean) => {
@@ -975,6 +1063,7 @@ export async function connectGeminiLiveTranslateBridge(
         slot.suppressedOutputUntilInput = true;
         resetSlotTurnState(slot);
       }
+      maybeRunDeferredPeriodicRotate();
     },
     onPlaybackState: (event) => {
       if (closed || isAborted()) return;
@@ -1011,6 +1100,7 @@ export async function connectGeminiLiveTranslateBridge(
             });
           }
         }
+        maybeRunDeferredPeriodicRotate();
       }
     },
     updatePartnerProfile: (profile) => {
@@ -1019,9 +1109,7 @@ export async function connectGeminiLiveTranslateBridge(
       const nextProfile = profile ?? undefined;
       if (JSON.stringify(nextProfile) === JSON.stringify(params.partnerProfile)) return;
       params.partnerProfile = nextProfile;
-      for (const slot of slots) {
-        void rebindSlot(slot, 'rotate');
-      }
+      void rebindAllSlots('config');
     },
     updateMemory: () => {},
     updateAmbient: () => {},

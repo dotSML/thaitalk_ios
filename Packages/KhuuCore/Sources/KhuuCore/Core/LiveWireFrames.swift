@@ -516,7 +516,8 @@ public enum ServerLiveFrame: Sendable, Equatable {
         sourceLang: LanguageCode?,
         targetLang: LanguageCode?,
         turnSeq: Int? = nil,
-        segmentId: String? = nil
+        segmentId: String? = nil,
+        replaceText: String? = nil
     )
     case audio(base64Pcm24k: String, turnId: Int, targetLang: LanguageCode?)
     case turnProgress(turnId: Int)
@@ -611,7 +612,8 @@ public enum ServerLiveFrame: Sendable, Equatable {
                 sourceLang: p.sourceLang.flatMap(LanguageCode.init(rawValue:)),
                 targetLang: p.targetLang.flatMap(LanguageCode.init(rawValue:)),
                 turnSeq: p.turnSeq,
-                segmentId: p.segmentId
+                segmentId: p.segmentId,
+                replaceText: p.replaceText
             )
         case "audio":
             let p = try decoder.decode(AudioPayload.self, from: data)
@@ -763,9 +765,10 @@ public enum ServerLiveFrame: Sendable, Equatable {
         let targetLang: String?
         let turnSeq: Int?
         let segmentId: String?
+        let replaceText: String?
 
         private enum CodingKeys: String, CodingKey {
-            case text, turnId, sourceLang, targetLang
+            case text, turnId, sourceLang, targetLang, replaceText
             case turnSeq = "turn_seq"
             case segmentId = "segment_id"
         }

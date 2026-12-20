@@ -56,8 +56,8 @@ public final class NowPlayingSessionController {
     private var cachedArtwork: MPMediaItemArtwork?
     private var lastArtworkRenderStartedAtMs: Double = 0
     internal private(set) var artworkRenderLaunchCount: Int = 0
-    private let minPartialArtworkIntervalMs: Double = 300
-    private let minPartialMetadataIntervalMs: Double = 180
+    private let minPartialArtworkIntervalMs: Double = 900
+    private let minPartialMetadataIntervalMs: Double = 450
     private var lastNowPlayingInfoWriteAtMs: Double = 0
     private var artworkRenderGeneration: UInt64 = 0
     private var artworkRenderTask: Task<Void, Never>?
@@ -75,16 +75,16 @@ public final class NowPlayingSessionController {
         targetBag.removeAllAndDisable()
     }
 
-    public func activate(snapshot: CarPlaySurfaceSnapshot) {
+    public func activate(snapshot: CarPlaySurfaceSnapshot, immediate: Bool = false) {
         guard isEnabled else { return }
         if !isActive {
             registerCommands()
             isActive = true
         }
-        update(snapshot: snapshot)
+        update(snapshot: snapshot, immediate: immediate)
     }
 
-    public func update(snapshot: CarPlaySurfaceSnapshot) {
+    public func update(snapshot: CarPlaySurfaceSnapshot, immediate: Bool = false) {
         guard isEnabled, isActive else { return }
         if snapshot == lastPublishedSnapshot {
             return
@@ -93,12 +93,25 @@ public final class NowPlayingSessionController {
         lastPublishedSnapshot = snapshot
 
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let previousHasPrimary = previous.map { !$0.translatedText.isEmpty || !$0.originalText.isEmpty } ?? false
+        let hasPrimary = !snapshot.translatedText.isEmpty || !snapshot.originalText.isEmpty
+        let firstPrimaryAppearance = !previousHasPrimary && hasPrimary
+        let structuralImmediate = previous == nil
+            || previous?.status != snapshot.status
+            || previous?.isMuted != snapshot.isMuted
+            || previous?.sourceLang != snapshot.sourceLang
+            || previous?.targetLang != snapshot.targetLang
+            || previous?.tone != snapshot.tone
+            || previous?.turnSequence != snapshot.turnSequence
+            || firstPrimaryAppearance
+        let publishImmediately = immediate || !snapshot.isStreamingPartial || cachedArtwork == nil || structuralImmediate
         let needsArtworkRedraw: Bool
         if cachedArtwork == nil {
             needsArtworkRedraw = true
         } else if snapshot == lastRenderedSnapshot {
             needsArtworkRedraw = false
-        } else if snapshot.isStreamingPartial && (nowMs - lastArtworkRenderStartedAtMs) < minPartialArtworkIntervalMs {
+        } else if !publishImmediately && snapshot.isStreamingPartial
+                    && (nowMs - lastArtworkRenderStartedAtMs) < minPartialArtworkIntervalMs {
             needsArtworkRedraw = false
             scheduleTrailingArtworkRedraw(
                 for: snapshot,
@@ -108,12 +121,10 @@ public final class NowPlayingSessionController {
             needsArtworkRedraw = true
         }
 
-        // Publish metadata immediately (reusing cached MPMediaItemArtwork while a fresh card renders off-MainActor),
-        // but throttle non-stop partial streaming writes to the assistant bus (~6 Hz max).
+        // Publish metadata immediately on structural/final changes, but throttle non-stop
+        // partial streaming writes to MediaRemote (~2 Hz max) to avoid head-unit IPC backlog.
         let shouldPublishMetadata: Bool
-        if !snapshot.isStreamingPartial {
-            shouldPublishMetadata = true
-        } else if previous == nil || previous?.status != snapshot.status || previous?.isMuted != snapshot.isMuted {
+        if publishImmediately {
             shouldPublishMetadata = true
         } else {
             shouldPublishMetadata = (nowMs - lastNowPlayingInfoWriteAtMs) >= minPartialMetadataIntervalMs

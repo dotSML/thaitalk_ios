@@ -271,6 +271,12 @@ export async function connectGeminiLiveNativeBridge(
   let session: GeminiLiveNativeSessionLike | null = null;
   let manualActivityOpen = false;
   let suppressOutputUntilTurnComplete = false;
+  let sessionOpenedAt = Date.now();
+  let completedTurnsSinceRotate = 0;
+  let activeSessionGeneration = 0;
+  let isPlaybackActive = false;
+  let sessionRotationInFlight = false;
+  let idleRotationTimer: ReturnType<typeof setTimeout> | null = null;
   const initialDevConfig = { ...(params.devConfig ?? {}) };
   const pendingRestartKeys = new Set<string>();
   let currentTone: ToneRegister = params.tone;
@@ -415,6 +421,8 @@ export async function connectGeminiLiveNativeBridge(
       sourceLang: langs.sourceLang,
       targetLang: langs.targetLang,
     });
+    completedTurnsSinceRotate += 1;
+    maybeRotateNativeSessionOnIdle();
   };
 
   const finalizeTurn = (turn: NativeTurn, emptyDefault: boolean) => {
@@ -774,35 +782,114 @@ export async function connectGeminiLiveNativeBridge(
     }
   };
 
-  const initialSession = await openSessionFn({
-    model: GEMINI_LIVE_NATIVE_S2S_API_MODEL,
-    config,
-    callbacks: {
-      onmessage: (message) => handleServerMessage(message),
-      onerror: (err) => {
-        if (closed || isAborted()) return;
-        const message =
-          err instanceof Error
-            ? err.message
-            : typeof (err as { message?: unknown } | undefined)?.message ===
-              'string'
-            ? String((err as { message?: unknown }).message)
-            : 'Gemini Live 1 Full runtime error.';
-        options.onRuntimeError(message);
+  const openNativeSession = async (): Promise<GeminiLiveNativeSessionLike> => {
+    const generation = ++activeSessionGeneration;
+    return await openSessionFn({
+      model: GEMINI_LIVE_NATIVE_S2S_API_MODEL,
+      config,
+      callbacks: {
+        onmessage: (message) => {
+          if (closed || isAborted() || generation !== activeSessionGeneration) return;
+          handleServerMessage(message);
+        },
+        onerror: (err) => {
+          if (closed || isAborted() || generation !== activeSessionGeneration) return;
+          const message =
+            err instanceof Error
+              ? err.message
+              : typeof (err as { message?: unknown } | undefined)?.message ===
+                'string'
+              ? String((err as { message?: unknown }).message)
+              : 'Gemini Live 1 Full runtime error.';
+          options.onRuntimeError(message);
+        },
+        onclose: (ev) => {
+          if (closed || generation !== activeSessionGeneration) return;
+          closed = true;
+          if (currentTurn) clearTurnTimers(currentTurn);
+          currentTurn = null;
+          session = null;
+          options.onRuntimeClose(
+            ev?.code ?? 1006,
+            ev?.reason ?? 'Gemini Live 1 Full closed.'
+          );
+        },
       },
-      onclose: (ev) => {
-        if (closed) return;
-        closed = true;
-        if (currentTurn) clearTurnTimers(currentTurn);
-        currentTurn = null;
-        session = null;
-        options.onRuntimeClose(
-          ev?.code ?? 1006,
-          ev?.reason ?? 'Gemini Live 1 Full closed.'
-        );
-      },
-    },
-  });
+    });
+  };
+
+  const clearIdleRotationTimer = () => {
+    if (idleRotationTimer) {
+      clearTimeout(idleRotationTimer);
+      idleRotationTimer = null;
+    }
+  };
+
+  const scheduleIdleRotationCheck = () => {
+    clearIdleRotationTimer();
+    const remainingMs = Math.max(
+      0,
+      8 * 60 * 1000 - (Date.now() - sessionOpenedAt)
+    );
+    idleRotationTimer = setTimeout(() => {
+      idleRotationTimer = null;
+      maybeRotateNativeSessionOnIdle();
+    }, remainingMs);
+    idleRotationTimer.unref?.();
+  };
+
+  const maybeRotateNativeSessionOnIdle = () => {
+    if (closed || isAborted() || sessionRotationInFlight) return;
+    if (currentTurn !== null || isPlaybackActive) return;
+    const shouldRotate =
+      completedTurnsSinceRotate >= 10 ||
+      Date.now() - sessionOpenedAt >= 8 * 60 * 1000;
+    if (!shouldRotate) return;
+    sessionRotationInFlight = true;
+    const previousSession = session;
+    const previousGeneration = activeSessionGeneration;
+    void (async () => {
+      try {
+        const nextSession = await openNativeSession();
+        if (closed || isAborted()) {
+          try {
+            nextSession.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        session = nextSession;
+        sessionOpenedAt = Date.now();
+        completedTurnsSinceRotate = 0;
+        manualActivityOpen = false;
+        suppressOutputUntilTurnComplete = false;
+        if (previousSession && previousSession !== nextSession) {
+          try {
+            previousSession.close();
+          } catch {
+            // ignore
+          }
+        }
+        scheduleIdleRotationCheck();
+      } catch (err) {
+        activeSessionGeneration = previousGeneration;
+        if (!closed && !isAborted()) {
+          options.onHealthEvent?.({
+            code: 'model_fallback',
+            severity: 'warn',
+            message: 'Live session rotation failed — keeping current session.',
+            detail: err instanceof Error ? err.message : String(err),
+          });
+          scheduleIdleRotationCheck();
+        }
+      } finally {
+        sessionRotationInFlight = false;
+      }
+    })();
+  };
+
+  const initialSession = await openNativeSession();
   if (closed || isAborted()) {
     try {
       initialSession.close();
@@ -812,6 +899,8 @@ export async function connectGeminiLiveNativeBridge(
     throw new Error('Client disconnected during Gemini Live 1 Full setup.');
   }
   session = initialSession;
+  sessionOpenedAt = Date.now();
+  scheduleIdleRotationCheck();
 
   const finishManualActivityIfOpen = () => {
     if (!session || !manualActivityOpen) return;
@@ -883,8 +972,13 @@ export async function connectGeminiLiveNativeBridge(
       if (closed) return;
       cancelOutputTurn(turnId);
     },
-    onPlaybackState: (_event: ClientPlaybackStateEvent) => {
-      // Playback state is client-managed.
+    onPlaybackState: (event: ClientPlaybackStateEvent) => {
+      if (event.state === 'started') {
+        isPlaybackActive = true;
+      } else if (event.state === 'ended') {
+        isPlaybackActive = false;
+        maybeRotateNativeSessionOnIdle();
+      }
     },
     onPlaybackProgress: (_event: LivePlaybackProgressEvent) => {
       // Optional progress tracking is not emitted by this bridge.
@@ -926,6 +1020,7 @@ export async function connectGeminiLiveNativeBridge(
     close: () => {
       if (closed) return;
       closed = true;
+      clearIdleRotationTimer();
       if (currentTurn) {
         clearTurnTimers(currentTurn);
         clearPendingAudio(currentTurn);

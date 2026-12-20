@@ -300,6 +300,97 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(fourth.gateOpen)
     }
 
+    @Test("Speech gate opens for high-SNR speech despite rejected-noise flag and blocks low-SNR road noise")
+    func speechGateRejectedNoiseStrongForegroundOnset() {
+        let gate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 400, minOnsetMs: 40)
+        )
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+        // noiseFloor 0.002 -> idle activeThreshold = max(0.0015, 0.002 * 1.35) = 0.0027;
+        // strong foreground margin = 0.0027 * 1.45 = 0.003915.
+        var opened = false
+        for index in 0..<4 {
+            let result = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.02,
+                    noiseFloor: 0.002,
+                    isProcessorSpeech: true,
+                    isRejectedNoise: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            opened = result.gateOpen
+            if index < 3 {
+                #expect(!opened, "Rejected-noise onset must require 80ms even for strong foreground")
+            }
+        }
+        #expect(opened)
+
+        // Low-SNR frames above activeThreshold but below the 1.45x strong foreground margin stay blocked.
+        let noisyGate = LiveSpeechGate(
+            initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 400, minOnsetMs: 40)
+        )
+        for index in 0..<10 {
+            let result = noisyGate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.003,
+                    noiseFloor: 0.002,
+                    isProcessorSpeech: false,
+                    isRejectedNoise: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            #expect(!result.gateOpen)
+        }
+    }
+
+    @Test("LiveTurnBuffer replaceOutput replaces final and volatile output and wire decodes replaceText")
+    func turnBufferReplaceOutputAndWireDecode() throws {
+        let buffer = LiveTurnBuffer()
+        _ = buffer.appendOutput(text: "direct", turnId: 4, nowMs: 100)
+        _ = buffer.appendOutput(text: " tail", turnId: 4, nowMs: 110, isFinal: false)
+        let snapshot = buffer.replaceOutput(
+            text: "polished text",
+            turnId: 4,
+            nowMs: 1_234,
+            sourceLang: .en,
+            targetLang: .th
+        )
+        #expect(snapshot.committedText == "polished text")
+        #expect(snapshot.volatileTailText.isEmpty)
+        #expect(snapshot.output == "polished text")
+        #expect(snapshot.sourceLang == .en)
+        #expect(snapshot.targetLang == .th)
+        #expect(snapshot.updatedAtMs == 1_234)
+
+        let data = Data(
+            #"{"type":"outputTranscript","text":"","replaceText":"polished text","turnId":4,"sourceLang":"en","targetLang":"th"}"#.utf8
+        )
+        let frame = try ServerLiveFrame.decode(from: data)
+        #expect(
+            frame == .outputTranscript(
+                text: "",
+                turnId: 4,
+                sourceLang: .en,
+                targetLang: .th,
+                replaceText: "polished text"
+            )
+        )
+    }
+
     @Test("Speech gate keeps pre-roll debt repayment after a boundary-fade closure")
     func speechGateBoundaryFadeDebtRepayment() {
         let gate = LiveSpeechGate(

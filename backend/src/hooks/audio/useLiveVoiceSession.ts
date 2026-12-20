@@ -552,7 +552,14 @@ export function useLiveVoiceSession({
   const latestTurnTelemetryRef = useRef<LiveTurnTelemetry | null>(null);
   const pendingServerRestartKeysRef = useRef<string[]>([]);
   const trackDiagnosticsRef = useRef<AudioTrackDiagnostics | null>(null);
-  const runtimeEchoLeakRef = useRef<boolean>(false);
+  const runtimeEchoLeakUntilRef = useRef<number>(0);
+  const runtimeEchoLeakTriggerCountRef = useRef<number>(0);
+  const lastRuntimeEchoLeakTriggerAtRef = useRef<number>(0);
+  const runtimeEchoLeakRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isRuntimeEchoLeakActive = useCallback(
+    (nowMs = Date.now()): boolean => nowMs < runtimeEchoLeakUntilRef.current,
+    []
+  );
   const targetCaptureSampleRateRef = useRef<8000 | 16000>(16000);
   const wsInputSampleRateRef = useRef<8000 | 16000>(16000);
   const narrowbandDetectorRef = useRef<NarrowbandRollOffDetector>(
@@ -592,11 +599,11 @@ export function useLiveVoiceSession({
       sessionModelRef.current,
       {
         aecStatus: trackDiagnosticsRef.current?.aecStatus,
-        runtimeEchoLeak: runtimeEchoLeakRef.current,
+        runtimeEchoLeak: isRuntimeEchoLeakActive(),
         duplexMode: clientDevConfigRef.current.duplexMode,
       }
     );
-  }, []);
+  }, [isRuntimeEchoLeakActive]);
 
   const getDuplexFallbackReason = useCallback((): string | null => {
     const mode = clientDevConfigRef.current.duplexMode;
@@ -605,7 +612,7 @@ export function useLiveVoiceSession({
       return liveTurnModeRef.current === 'auto' ? null : 'manual';
     }
     if (liveTurnModeRef.current !== 'auto') return 'manual';
-    if (runtimeEchoLeakRef.current) return 'echo-leak';
+    if (isRuntimeEchoLeakActive()) return 'echo-leak';
     if (trackDiagnosticsRef.current?.aecStatus === 'off') return 'aec-off';
     if (
       sessionModelRef.current &&
@@ -614,7 +621,7 @@ export function useLiveVoiceSession({
       return 'non-soniox';
     }
     return null;
-  }, []);
+  }, [isRuntimeEchoLeakActive]);
 
   const resolveEffectiveOutputBusConfig = useCallback(() => {
     const devCfg = clientDevConfigRef.current;
@@ -794,7 +801,7 @@ export function useLiveVoiceSession({
       }
       const currentNoisy = speechProcessorRef.current.isNoisyEnvironment();
       const aecStatus = trackDiagnosticsRef.current?.aecStatus;
-      const currentAecActive = runtimeEchoLeakRef.current
+      const currentAecActive = isRuntimeEchoLeakActive(nowMs)
         ? false
         : aecStatus === 'on'
         ? true
@@ -838,7 +845,7 @@ export function useLiveVoiceSession({
         safeWsSend(ws, JSON.stringify(payload));
       }
     },
-    []
+    [isRuntimeEchoLeakActive]
   );
 
   const flushPendingResamplerSamples = useCallback(
@@ -1184,7 +1191,13 @@ export function useLiveVoiceSession({
     latestTurnTelemetryRef.current = null;
     pendingServerRestartKeysRef.current = [];
     trackDiagnosticsRef.current = null;
-    runtimeEchoLeakRef.current = false;
+    runtimeEchoLeakUntilRef.current = 0;
+    runtimeEchoLeakTriggerCountRef.current = 0;
+    lastRuntimeEchoLeakTriggerAtRef.current = 0;
+    if (runtimeEchoLeakRecoveryTimerRef.current !== null) {
+      clearTimeout(runtimeEchoLeakRecoveryTimerRef.current);
+      runtimeEchoLeakRecoveryTimerRef.current = null;
+    }
     targetCaptureSampleRateRef.current = 16000;
     wsInputSampleRateRef.current = 16000;
     narrowbandDetectorRef.current.reset();
@@ -2321,7 +2334,9 @@ export function useLiveVoiceSession({
       latestTurnTelemetryRef.current = null;
       pendingServerRestartKeysRef.current = [];
       trackDiagnosticsRef.current = null;
-      runtimeEchoLeakRef.current = false;
+      runtimeEchoLeakUntilRef.current = 0;
+      runtimeEchoLeakTriggerCountRef.current = 0;
+      lastRuntimeEchoLeakTriggerAtRef.current = 0;
       narrowbandDetectorRef.current.reset();
       emittedTrackHealthCodesRef.current.clear();
       recordedSpeakingRateTurnIdsRef.current.clear();
@@ -2892,7 +2907,7 @@ export function useLiveVoiceSession({
                 : isSonioxSession;
             const aecConfirmedOn =
               trackDiagnosticsRef.current?.aecStatus === 'on' &&
-              !runtimeEchoLeakRef.current;
+              !isRuntimeEchoLeakActive(now);
             const gated = speechGateRef.current.evaluateFrame({
               pcmBase64: base64,
               silenceBase64: silenceB64,
@@ -3805,7 +3820,9 @@ export function useLiveVoiceSession({
           narrowbandDetectorRef.current.reset();
           // A route/AEC change invalidates a prior runtime echo-leak latch; retry
           // full-duplex instead of staying stuck half-duplex for the whole session.
-          runtimeEchoLeakRef.current = false;
+          runtimeEchoLeakUntilRef.current = 0;
+          runtimeEchoLeakTriggerCountRef.current = 0;
+          lastRuntimeEchoLeakTriggerAtRef.current = 0;
           if (fromDeviceChange) {
             emittedTrackHealthCodesRef.current.delete('aec_off');
             emittedTrackHealthCodesRef.current.delete('narrowband_bt');
@@ -3980,7 +3997,9 @@ export function useLiveVoiceSession({
         activePlaybackTurnIdRef.current = null;
         lastSpokenOutputTextRef.current = '';
         lastSpeechEndedAtRef.current = 0;
-        runtimeEchoLeakRef.current = false;
+        runtimeEchoLeakUntilRef.current = 0;
+        runtimeEchoLeakTriggerCountRef.current = 0;
+        lastRuntimeEchoLeakTriggerAtRef.current = 0;
         speechGateRef.current.reset();
         // Soniox diarization restarts speaker IDs from "1" on each new STT socket, so
         // never carry stale speaker overrides across a WebSocket reconnect/reopen.
@@ -4659,7 +4678,29 @@ export function useLiveVoiceSession({
                 atMs: healthNow,
               };
               if (code === 'echo_leak') {
-                runtimeEchoLeakRef.current = true;
+                const priorTriggerAt = lastRuntimeEchoLeakTriggerAtRef.current;
+                runtimeEchoLeakTriggerCountRef.current =
+                  healthNow - priorTriggerAt < 120_000
+                    ? Math.min(4, runtimeEchoLeakTriggerCountRef.current + 1)
+                    : 1;
+                lastRuntimeEchoLeakTriggerAtRef.current = healthNow;
+                const triggerCount = runtimeEchoLeakTriggerCountRef.current;
+                const cooldownMs =
+                  triggerCount === 1
+                    ? 45_000
+                    : triggerCount === 2
+                    ? 90_000
+                    : 150_000;
+                runtimeEchoLeakUntilRef.current = healthNow + cooldownMs;
+                if (runtimeEchoLeakRecoveryTimerRef.current !== null) {
+                  clearTimeout(runtimeEchoLeakRecoveryTimerRef.current);
+                }
+                runtimeEchoLeakRecoveryTimerRef.current = setTimeout(() => {
+                  runtimeEchoLeakRecoveryTimerRef.current = null;
+                  if (healthNow + cooldownMs > Date.now()) return;
+                  syncLiveOutputBusConfig();
+                  maybeSendAmbientUpdate(Date.now(), true);
+                }, cooldownMs);
                 syncLiveOutputBusConfig();
                 maybeSendAmbientUpdate(healthNow, true);
               } else if (code === 'rtf_shedding') {
@@ -4890,10 +4931,17 @@ export function useLiveVoiceSession({
                   ? { echoFiltered: msg.echoFiltered }
                   : {}),
               });
-            } else if (msg.type === 'outputTranscript' && msg.text) {
+            } else if (
+              msg.type === 'outputTranscript' &&
+              (msg.text || (typeof msg.replaceText === 'string' && msg.replaceText))
+            ) {
               if (shouldSuppressAutoTurnOutput(msgTurnId)) {
                 return;
               }
+              const replaceText =
+                typeof msg.replaceText === 'string' && msg.replaceText
+                  ? msg.replaceText
+                  : undefined;
               const outputNow = Date.now();
               if (!turnFirstOutputRecordedRef.current.has(msgTurnId)) {
                 turnFirstOutputRecordedRef.current.add(msgTurnId);
@@ -4913,12 +4961,22 @@ export function useLiveVoiceSession({
               }
               autoLastConversationAtRef.current = outputNow;
               healthMonitorRef.current.onServerOutputOrAudio(outputNow, msgTurnId);
-              turnBufferRef.current.appendOutput(
-                msg.text,
-                msgTurnId,
-                outputNow,
-                msgLangFields
-              );
+              if (replaceText) {
+                turnBufferRef.current.replaceOutput(
+                  replaceText,
+                  msgTurnId,
+                  outputNow,
+                  msgLangFields
+                );
+                lastSpokenOutputTextRef.current = replaceText.trim();
+              } else {
+                turnBufferRef.current.appendOutput(
+                  msg.text,
+                  msgTurnId,
+                  outputNow,
+                  msgLangFields
+                );
+              }
               if (
                 !voiceOutputMutedRef.current &&
                 !cancelledPlaybackTurnIdsRef.current.has(msgTurnId) &&
@@ -4932,7 +4990,8 @@ export function useLiveVoiceSession({
                 armFinishStallTimer(myGen, true);
               }
               onUpdateRef.current?.({
-                outputTranscript: msg.text,
+                outputTranscript: replaceText ?? msg.text,
+                ...(replaceText ? { replaceOutputTranscript: true } : {}),
                 turnId: msgTurnId,
                 ...msgLangFields,
               });
@@ -6079,6 +6138,7 @@ export function useLiveVoiceSession({
       getCapturedManualInputWavBase64,
       isEffectiveFullDuplex,
       isExternalPlaybackActiveRef,
+      isRuntimeEchoLeakActive,
       lastNoiseFloorRef,
       maybeSendAmbientUpdate,
       scheduleLivePcmChunk,

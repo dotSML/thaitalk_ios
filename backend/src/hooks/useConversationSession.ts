@@ -1414,12 +1414,21 @@ export function useConversationSession({
       }
       if (update.outputTranscript) {
         clearAutoPreviewTimer(turnId);
-        liveTurnBufferRef.current.appendOutput(
-          update.outputTranscript,
-          turnId,
-          nowMs,
-          updateLangHint
-        );
+        if (update.replaceOutputTranscript) {
+          liveTurnBufferRef.current.replaceOutput(
+            update.outputTranscript,
+            turnId,
+            nowMs,
+            updateLangHint
+          );
+        } else {
+          liveTurnBufferRef.current.appendOutput(
+            update.outputTranscript,
+            turnId,
+            nowMs,
+            updateLangHint
+          );
+        }
       }
       if (
         update.provisionalInput !== undefined ||

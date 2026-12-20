@@ -578,9 +578,10 @@ export async function connectUnifiedLiveBridge(
       return;
     }
     if (agentTextEndedTurns.has(turnId)) return;
+    const authoritativeServerText = turnOutputTextById.get(turnId);
     const text =
+      (typeof authoritativeServerText === 'string' && authoritativeServerText) ||
       (typeof event.text === 'string' && event.text) ||
-      turnOutputTextById.get(turnId) ||
       '';
     const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
     let playedChars: number;
@@ -996,6 +997,25 @@ export async function connectUnifiedLiveBridge(
     );
   };
 
+  const replaceOutputTranscript = (text: string, turnId: number): void => {
+    if (!text || closed || isAborted()) return;
+    turnOutputTextById.set(turnId, text);
+    const sourceLang = turnSourceLangById.get(turnId);
+    const targetLang = turnTargetLangById.get(turnId);
+    if (targetLang) {
+      echoTracker.replaceOutputText(turnId, resolveOutputLane(targetLang), text);
+    }
+    if (!agentTextSentCharsByTurn.has(turnId)) {
+      agentTextSentCharsByTurn.set(turnId, 0);
+    }
+    options.onOutputTranscript(
+      '',
+      turnId,
+      sourceLang && targetLang ? { sourceLang, targetLang } : undefined,
+      { replaceText: text }
+    );
+  };
+
   const emitTurnComplete = (empty: boolean | undefined, turnId: number) => {
     audioSequencer.complete(turnId, empty);
   };
@@ -1058,6 +1078,7 @@ export async function connectUnifiedLiveBridge(
     getDevConfig: () => devConfig,
     getDevOverrides: () => devOverrides,
     getSttRegion: () => getCurrentSttRegion() ?? 'eu',
+    getCurrentSttLagMs: () => sttSessionRef?.getCurrentSttLagMs?.() ?? 0,
     resolveGeminiVoiceOverride,
     resolveSonioxVoiceOverride,
     getEffectiveSpeakerMemory,
@@ -1096,6 +1117,7 @@ export async function connectUnifiedLiveBridge(
       });
     },
     emitOutputTranscript,
+    replaceOutputTranscript,
     setFinalOutputText: (turnId, text, hadAudibleAudio) => {
       turnOutputTextById.set(turnId, text);
       if (hadAudibleAudio) {
@@ -1900,6 +1922,8 @@ export async function connectUnifiedLiveBridge(
       !laneRouter.hasPendingText() &&
       !laneRouter.hasPendingHold() &&
       !awaitingFinalizeAck,
+    isPlaybackOrAgentTextActive: () =>
+      isPlaybackActiveNow() || agentTextSentCharsByTurn.size > 0,
     onBeforeAsrStallSwap: () => {
       flushRouterBeforeSocketSwap();
     },

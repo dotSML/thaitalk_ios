@@ -6,15 +6,30 @@ struct KhuuCarPlayAppState: Equatable, Sendable {
     let snapshot: CarPlaySurfaceSnapshot?
     let recentTurns: [ConversationTurn]
     let isSessionActive: Bool
+    let turnsRevision: UInt64
 
     init(
         snapshot: CarPlaySurfaceSnapshot? = nil,
         recentTurns: [ConversationTurn] = [],
-        isSessionActive: Bool = false
+        isSessionActive: Bool = false,
+        turnsRevision: UInt64 = 0
     ) {
         self.snapshot = snapshot
         self.recentTurns = recentTurns
         self.isSessionActive = isSessionActive
+        self.turnsRevision = turnsRevision
+    }
+
+    static func == (lhs: KhuuCarPlayAppState, rhs: KhuuCarPlayAppState) -> Bool {
+        guard lhs.snapshot == rhs.snapshot,
+              lhs.isSessionActive == rhs.isSessionActive else {
+            return false
+        }
+        if lhs.turnsRevision != 0 || rhs.turnsRevision != 0 {
+            return lhs.turnsRevision == rhs.turnsRevision
+        }
+        // Preserve deep-equality ergonomics for callers/tests that omit turnsRevision.
+        return lhs.recentTurns == rhs.recentTurns
     }
 
     static let idle = KhuuCarPlayAppState()
@@ -39,15 +54,25 @@ final class KhuuCarPlayAppBridge {
     func update(
         snapshot: CarPlaySurfaceSnapshot?,
         recentTurns: [ConversationTurn],
-        isSessionActive: Bool
+        isSessionActive: Bool,
+        turnsRevision: UInt64 = 0
     ) {
         let next = KhuuCarPlayAppState(
             snapshot: snapshot,
             recentTurns: recentTurns,
-            isSessionActive: isSessionActive
+            isSessionActive: isSessionActive,
+            turnsRevision: turnsRevision
         )
         guard next != state else { return }
         state = next
+        guard !observers.isEmpty else {
+            // No CarPlay template scene is open: avoid scheduling background throttle tasks
+            // or comparing turn arrays on every streaming partial.
+            lastDeliveredState = next
+            trailingTask?.cancel()
+            trailingTask = nil
+            return
+        }
         scheduleDelivery(for: next)
     }
 
@@ -64,9 +89,15 @@ final class KhuuCarPlayAppBridge {
 
     private func scheduleDelivery(for next: KhuuCarPlayAppState) {
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let turnsChanged: Bool
+        if next.turnsRevision != 0 || lastDeliveredState.turnsRevision != 0 {
+            turnsChanged = next.turnsRevision != lastDeliveredState.turnsRevision
+        } else {
+            turnsChanged = next.recentTurns != lastDeliveredState.recentTurns
+        }
         let isStreamingPartial = next.isSessionActive
             && next.snapshot?.isStreamingPartial == true
-            && next.recentTurns == lastDeliveredState.recentTurns
+            && !turnsChanged
         if !isStreamingPartial || lastDeliveredAtMs == 0 || nowMs - lastDeliveredAtMs >= Self.minStreamingIntervalMs {
             trailingTask?.cancel()
             trailingTask = nil

@@ -1459,12 +1459,18 @@ async function handleClientConnection(
       onOutputTranscript: (
         text: string,
         turnId: number,
-        langs?: { sourceLang: LanguageCode; targetLang: LanguageCode }
+        langs?: { sourceLang: LanguageCode; targetLang: LanguageCode },
+        outputOptions?: { replaceText?: string }
       ) => {
         markActivity();
+        const replaceText =
+          typeof outputOptions?.replaceText === 'string' && outputOptions.replaceText
+            ? outputOptions.replaceText
+            : undefined;
         sendJson({
           type: 'outputTranscript',
-          text,
+          text: replaceText ? '' : text,
+          ...(replaceText ? { replaceText } : {}),
           turnId,
           turn_seq: turnId,
           ...(langs

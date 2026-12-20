@@ -14,25 +14,47 @@ public struct LiveActivityUpdateGate: Sendable {
         case deferTrailing(delayMs: Double)
     }
 
-    public init(minPartialIntervalMs: Double = 180) {
+    public init(minPartialIntervalMs: Double = 1_200) {
         self.minPartialIntervalMs = max(100, minPartialIntervalMs)
     }
 
     public mutating func evaluate(
         state: KhuuLiveActivityAttributes.ContentState,
         immediate: Bool,
+        allowTrailingFlush: Bool = false,
         nowMs: Double
     ) -> Decision {
         if lastSentState == state {
             return .skipDuplicate
         }
-        let elapsed = nowMs - lastSentAtMs
-        if immediate || !state.isStreamingPartial || lastSentState == nil || elapsed >= minPartialIntervalMs {
+        guard let prev = lastSentState else {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
         }
-        return .deferTrailing(delayMs: max(40, minPartialIntervalMs - elapsed))
+        let isStructuralChange =
+            prev.status != state.status ||
+            prev.turnSequence != state.turnSequence ||
+            prev.isStreamingPartial != state.isStreamingPartial ||
+            prev.sourceLangRaw != state.sourceLangRaw ||
+            prev.targetLangRaw != state.targetLangRaw ||
+            prev.isVoiceOutputEnabled != state.isVoiceOutputEnabled ||
+            prev.toneRaw != state.toneRaw
+        if immediate || !state.isStreamingPartial || isStructuralChange {
+            lastSentState = state
+            lastSentAtMs = nowMs
+            return .sendNow
+        }
+        let elapsed = nowMs - lastSentAtMs
+        let charDelta = abs(state.originalText.count - prev.originalText.count)
+            + abs(state.translatedText.count - prev.translatedText.count)
+        let firstTranslatedAppearance = prev.translatedText.isEmpty && !state.translatedText.isEmpty
+        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || firstTranslatedAppearance || charDelta >= 16) {
+            lastSentState = state
+            lastSentAtMs = nowMs
+            return .sendNow
+        }
+        return .deferTrailing(delayMs: max(120, minPartialIntervalMs - elapsed))
     }
 
     public mutating func reset() {
@@ -56,8 +78,8 @@ public final class LiveActivityController {
     private var pendingStartSnapshot: CarPlaySurfaceSnapshot?
     private var lastSubmittedState: KhuuLiveActivityAttributes.ContentState?
     private var lastSubmittedAtMs: Double = 0
-    private let minPlayingAudioToggleIntervalMs: Double = 180
-    private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 180)
+    private let minPlayingAudioToggleIntervalMs: Double = 600
+    private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
     private var pendingTrailingState: KhuuLiveActivityAttributes.ContentState?
     private var trailingTask: Task<Void, Never>?
     private var pendingUpdate: (activityId: String, state: KhuuLiveActivityAttributes.ContentState, staleDate: Date)?
@@ -196,8 +218,23 @@ public final class LiveActivityController {
             guard let flushed = self.pendingTrailingState, self.activeActivityId == activityId else { return }
             self.pendingTrailingState = nil
             let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
-            _ = self.updateGate.evaluate(state: flushed, immediate: true, nowMs: flushNow)
-            self.sendStateNow(flushed, activityId: activityId, nowMs: flushNow)
+            switch self.updateGate.evaluate(
+                state: flushed,
+                immediate: false,
+                allowTrailingFlush: true,
+                nowMs: flushNow
+            ) {
+            case .sendNow:
+                self.sendStateNow(flushed, activityId: activityId, nowMs: flushNow)
+            case .deferTrailing(let nextDelayMs):
+                self.scheduleTrailingStateFlush(
+                    state: flushed,
+                    activityId: activityId,
+                    delayMs: nextDelayMs
+                )
+            case .skipDuplicate:
+                break
+            }
         }
     }
 
@@ -431,6 +468,10 @@ public final class LiveActivityController {
                       self.activeActivityId == activityId,
                       let state = self.lastSubmittedState else {
                     return
+                }
+                let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                guard nowMs - self.lastSubmittedAtMs >= Self.heartbeatIntervalSeconds * 1000.0 * 0.8 else {
+                    continue
                 }
                 let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
                 self.enqueueActivityCommand {

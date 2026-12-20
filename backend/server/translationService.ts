@@ -157,6 +157,10 @@ export async function generateNativeTranslation(params: {
   /** Optional explicit model overrides (eval harness); defaults preserve env-based behavior. */
   primaryModel?: string;
   fallbackModel?: string;
+  /** Optional override for the primary request timeout (defaults to 10s for REST). */
+  primaryTimeoutMs?: number;
+  /** When true, abort after the single primary attempt without fallback/retry cascades. */
+  disableRetry?: boolean;
   signal?: AbortSignal;
   aiClient?: {
     models: {
@@ -255,16 +259,23 @@ export async function generateNativeTranslation(params: {
     return parsed;
   };
 
+  const primaryTimeoutMs =
+    typeof params.primaryTimeoutMs === 'number' &&
+    Number.isFinite(params.primaryTimeoutMs) &&
+    params.primaryTimeoutMs > 0
+      ? params.primaryTimeoutMs
+      : 10000;
   let parsed: SchemaLockedTranslationParseResult;
   try {
     parsed = await runTranslation(
       primaryModel,
       params.contextHistory,
-      10000,
+      primaryTimeoutMs,
       'Primary translation request timed out.'
     );
   } catch (primaryErr) {
     if (params.signal?.aborted) throw primaryErr;
+    if (params.disableRetry) throw primaryErr;
     if (primaryErr instanceof TranslationGuardrailError) {
       // Fail-closed clean zero-history retry to avoid context poisoning.
       parsed = await runTranslation(
@@ -323,6 +334,10 @@ export async function polishRegisterTranslation(params: {
   /** Optional explicit model overrides (eval harness); defaults preserve env-based behavior. */
   primaryModel?: string;
   fallbackModel?: string;
+  /** Latency budget for real-time Live polish (defaults to the REST timeout when omitted). */
+  maxLatencyMs?: number;
+  /** Single-attempt mode: skip fallback/zero-history retries on timeout or transient errors. */
+  singleAttempt?: boolean;
   signal?: AbortSignal;
   aiClient?: Parameters<typeof generateNativeTranslation>[0]['aiClient'];
 }): Promise<{
@@ -344,6 +359,10 @@ export async function polishRegisterTranslation(params: {
     proMode: false,
     primaryModel: params.primaryModel,
     fallbackModel: params.fallbackModel,
+    ...(typeof params.maxLatencyMs === 'number'
+      ? { primaryTimeoutMs: params.maxLatencyMs }
+      : {}),
+    disableRetry: Boolean(params.singleAttempt),
     signal: params.signal,
     aiClient: params.aiClient,
   });
