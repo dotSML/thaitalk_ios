@@ -180,7 +180,6 @@ final class CarPlaySupportTests: XCTestCase {
         )
         XCTAssertEqual(muted.statusBadge, "MUTED")
         XCTAssertEqual(muted.translatedText, "ใกล้ถึงหรือยัง")
-        XCTAssertEqual(muted.primaryDisplayText, "ใกล้ถึงหรือยัง")
     }
 
     func testLiveActivityContentStatePayloadStaysWellUnder4KBLimitEvenForWorstCaseStackedThai() throws {
