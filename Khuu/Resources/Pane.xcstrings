@@ -1,0 +1,4780 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "pane.addWordBtn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lisa"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เพิ่ม"
+          }
+        }
+      }
+    },
+    "pane.addWordPlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a name or word…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lisa nimi või hüüdnimi…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เพิ่มชื่อเล่นหรือคำที่ใช้บ่อย…"
+          }
+        }
+      }
+    },
+    "pane.appearanceLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appearance"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Teema"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ธีม"
+          }
+        }
+      }
+    },
+    "pane.appearanceSystem": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Süsteem"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตามระบบ"
+          }
+        }
+      }
+    },
+    "pane.autoListening": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listening — just talk"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuulan — räägi vabalt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังฟัง — พูดคุยได้เลย"
+          }
+        }
+      }
+    },
+    "pane.autoReadyHeadline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listening to both of you"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuulan mõlemat keelt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังฟังสองภาษาแล้ว"
+          }
+        }
+      }
+    },
+    "pane.autoReadySub": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just talk naturally — translations flow automatically"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rääkige loomulikult — tõlge tuleb automaatselt reaalajas"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดคุยกันตามสบาย ระบบจะแปลให้อัตโนมัติทันที"
+          }
+        }
+      }
+    },
+    "pane.backTranslationCheckAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back-translation check"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tagasitõlke kontroll"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผลตรวจการแปลย้อนกลับ"
+          }
+        }
+      }
+    },
+    "pane.cancelFix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loobu"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยกเลิก"
+          }
+        }
+      }
+    },
+    "pane.cancelRecAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel recording"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tühista salvestus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยกเลิกการอัดเสียง"
+          }
+        }
+      }
+    },
+    "pane.cancelTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tühista"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยกเลิก"
+          }
+        }
+      }
+    },
+    "pane.checkMeaningAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Meaning: back-translate this turn"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kontrolli tähendust: tõlgi see lause tagasi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตรวจความหมาย: แปลย้อนกลับเทิร์นนี้"
+          }
+        }
+      }
+    },
+    "pane.checkMeaningLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Meaning"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kontrolli tähendust"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตรวจความหมาย"
+          }
+        }
+      }
+    },
+    "pane.closeKeyboardAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close English keyboard"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sulge eesti klaviatuur"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดแป้นพิมพ์ภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.connecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ühendan…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังเชื่อมต่อ…"
+          }
+        }
+      }
+    },
+    "pane.copyTurnAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy this turn's text"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopeeri selle lause tekst"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คัดลอกข้อความเทิร์นนี้"
+          }
+        }
+      }
+    },
+    "pane.copyTurnLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopeeri"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คัดลอก"
+          }
+        }
+      }
+    },
+    "pane.customGlossaryPlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom glossary (source=target, ...)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kohandatud sõnastik (allikas=siht, ...)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำศัพท์เฉพาะ (ต้นฉบับ=คำแปล, ...)"
+          }
+        }
+      }
+    },
+    "pane.dark": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dark"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tume"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "มืด"
+          }
+        }
+      }
+    },
+    "pane.dismissHealthAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss notice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sulge teade"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดการแจ้งเตือน"
+          }
+        }
+      }
+    },
+    "pane.done": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valmis"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสร็จสิ้น"
+          }
+        }
+      }
+    },
+    "pane.doneTranslate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Done · Translate"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valmis · Tõlgi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดจบแล้ว · แปลเลย"
+          }
+        }
+      }
+    },
+    "pane.finishTranslate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish & Translate"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lõpeta ja tõlgi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จบเทิร์น · แปลเลย"
+          }
+        }
+      }
+    },
+    "pane.fixAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fix a misheard word so Khuu remembers it next time"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paranda kuuldud sõna, et äpp selle meelde jätaks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้ไขคำที่ระบบฟังผิดเพื่อจำไว้ครั้งต่อไป"
+          }
+        }
+      }
+    },
+    "pane.fixPlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit what you meant to say…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paranda mida ütlesid…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้คำที่ตั้งใจพูด…"
+          }
+        }
+      }
+    },
+    "pane.fixWord": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fix"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paranda"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้คำ"
+          }
+        }
+      }
+    },
+    "pane.gathering.autoMatchVoices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-match voices"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobita hääled"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จับคู่เสียงอัตโนมัติ"
+          }
+        }
+      }
+    },
+    "pane.gathering.backToTwoPerson": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2-Person"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 inimest"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 คน"
+          }
+        }
+      }
+    },
+    "pane.gathering.backToTwoPersonAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch back to 2-Person Face-to-Face mode"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tagasi 2 inimese vestlusrežiimi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กลับไปยังโหมดสนทนา 2 คน"
+          }
+        }
+      }
+    },
+    "pane.gathering.backendPickerAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Live settings"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ava otsetõlke seaded"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดตั้งค่าแปลสด"
+          }
+        }
+      }
+    },
+    "pane.gathering.clearHistoryAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear conversation"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puhasta vestlus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ล้างบทสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.distinctVoice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Distinct voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eraldi hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงแยกเฉพาะ"
+          }
+        }
+      }
+    },
+    "pane.gathering.editSpeakerAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename or set gender for %@"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muuda rääkija %@ nime ja sugu"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้ไขชื่อและเพศของ %@"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHint.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak English one at a time — everyone gets a distinct Thai voice. The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kõik räägivad inglise keeles kordamööda — igaüks saab oma tai hääle. Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ทุกคนพูดภาษาอังกฤษทีละคน — ระบบจะแปลเป็นไทยด้วยเสียงแยกแต่ละคน ส่วนคนไทยพูดภาษาไทยได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHint.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak Estonian one at a time — everyone gets a distinct Thai voice. The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kõik räägivad eesti keeles kordamööda — igaüks saab oma tai hääle. Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ทุกคนพูดภาษาเอสโตเนียทีละคน — ระบบจะแปลเป็นไทยด้วยเสียงแยกแต่ละคน ส่วนคนไทยพูดภาษาไทยได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering Mode Ready"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seltskonnarežiim on valmis"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พร้อมสำหรับวงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.ephemeralVoicesNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ephemeral voices deleted when session ends"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajutised hääled kustutatakse sessiooni lõpus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงชั่วคราวจะถูกลบทันทีเมื่อจบการสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.listeningForSpeakers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listening for speakers…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuulan rääkijaid…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังฟังเสียงผู้พูดในห้อง…"
+          }
+        }
+      }
+    },
+    "pane.gathering.manualRoomSpeak.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap: English → Thai"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta: Inglise → Tai"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะพูด: อังกฤษ → ไทย"
+          }
+        }
+      }
+    },
+    "pane.gathering.manualRoomSpeak.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap: Estonian → Thai"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta: Eesti → Tai"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะพูด: เอสโตเนีย → ไทย"
+          }
+        }
+      }
+    },
+    "pane.gathering.manualThaiSpeak.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap: Thai → English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta: Tai → Inglise"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะพูด: ไทย → อังกฤษ"
+          }
+        }
+      }
+    },
+    "pane.gathering.manualThaiSpeak.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap: Thai → Estonian"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta: Tai → Eesti"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะพูด: ไทย → เอสโตเนีย"
+          }
+        }
+      }
+    },
+    "pane.gathering.matchingVoice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matching voice…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobitan häält…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังจับคู่เสียง…"
+          }
+        }
+      }
+    },
+    "pane.gathering.pauseMic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พักไมค์"
+          }
+        }
+      }
+    },
+    "pane.gathering.renamePlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "e.g. Marko / Anna"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nt Marko / Anna"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เช่น มาร์โก / แอนนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.renameSpeaker": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename speaker"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nimeta rääkija"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปลี่ยนชื่อผู้พูด"
+          }
+        }
+      }
+    },
+    "pane.gathering.resumeMic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jätka"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดไมค์"
+          }
+        }
+      }
+    },
+    "pane.gathering.roomSpeakerFallback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guest"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Külaline"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผู้พูด"
+          }
+        }
+      }
+    },
+    "pane.gathering.saveSpeaker": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึก"
+          }
+        }
+      }
+    },
+    "pane.gathering.scrollToLatestLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scroll to latest"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keri viimase juurde"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เลื่อนไปล่าสุด"
+          }
+        }
+      }
+    },
+    "pane.gathering.speakerGender": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speaker gender"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rääkija sugu"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เพศผู้พูด"
+          }
+        }
+      }
+    },
+    "pane.gathering.startGathering": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Gathering"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alusta seltskonda"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เริ่มวงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.stopGathering": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Gathering"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata seltskond"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดวงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.thaiSpeakerFallback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thai"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tai"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.gathering.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seltskond"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "วงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceMatched": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice matched"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl sobitatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จับคู่เสียงแล้ว"
+          }
+        }
+      }
+    },
+    "pane.genderLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gender & Thai polite ending"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sugu ja tai viisakuslõpp"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เพศและคำลงท้าย (ครับ / ค่ะ)"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.aec_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Echo cancellation off — switch to Tap-to-Speak"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kajasummutus puudub — kasuta puudutusega rääkimist"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่ได้เปิดตัดเสียงสะท้อน — แนะนำใช้แตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.asr_stall": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translation is catching up…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlge võtab hetke…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังตามแปลข้อความ…"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.echo_leak": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speaker echo detected — try Tap-to-Speak"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kõlari kaja tuvastatud — proovi puudutusega rääkimist"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พบเสียงสะท้อนจากลำโพง — ลองใช้แตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.entity_mismatch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A name or number may have shifted — check & tap to fix"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nimi või number võib erineda — kontrolli ja puuduta parandamiseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ชื่อหรือตัวเลขอาจคลาดเคลื่อน — ตรวจสอบและแตะเพื่อแก้"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.guardrail_reject": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Withheld a translation that failed safety validation — using direct translation"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peatasin tõlke, mis võis sisaldada lisaselgitusi — kasutan otsetõlget"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระงับคำแปลที่อาจมีคำอธิบายเกินเนื้อหา — ใช้คำแปลตรงแทน"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.mic_clipping": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mic too loud — move slightly back"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mikrofon liiga vali — räägi veidi kaugemalt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงเข้าไมค์ดังเกินไป — ขยับห่างเล็กน้อย"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.mic_low": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mic very quiet — speak a bit closer"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mikrofon väga vaikne — räägi veidi lähemalt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงเข้าไมค์เบา — ลองพูดใกล้ขึ้นเล็กน้อย"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.model_fallback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to backup translator model"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lülituti varutõlkemudelile"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับไปใช้โมเดลแปลสำรองชั่วคราว"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.narrowband_bt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth headset mode (8 kHz) — lower mic clarity"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bluetooth peakomplekt (8 kHz) — madalam selgus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดบลูทูธ 8 kHz — ความชัดไมค์ลดลงเล็กน้อย"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.queue_busy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Catching up with conversation…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jõuame vestlusele järele…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังทยอยแปลให้ทันบทสนทนา…"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.recovering-mic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnecting microphone…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taasühendan mikrofoni…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังเชื่อมต่อไมค์ใหม่…"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.rtf_shedding": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High load — keeping captions priority"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suur koormus — eelistame reaalajas teksti"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระบบใช้งานหนัก — เน้นแสดงคำบรรยายก่อน"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.speaking_fast": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast pace — slowing slightly helps accuracy"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiire tempo — veidi rahulikumalt tõlgib täpsemalt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดค่อนข้างเร็ว — ช้าลงนิดจะช่วยให้แปลแม่นขึ้น"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.tap-to-unlock": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap to resume audio"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta heli jätkamiseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะเพื่อเปิดเสียงต่อ"
+          }
+        }
+      }
+    },
+    "pane.healthBanner.tts_fallback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to backup voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lülituti varuhäälele"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับไปใช้เสียงพูดสำรองชั่วคราว"
+          }
+        }
+      }
+    },
+    "pane.hearingYou": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hearing you…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuulen sind…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังฟังคุณพูด…"
+          }
+        }
+      }
+    },
+    "pane.langFull": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eesti"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.learnedCount": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld saved"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld salvestatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกไว้ %lld"
+          }
+        }
+      }
+    },
+    "pane.learnedEmpty": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add names & fixes"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lisa nimesid ja parandusi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เพิ่มชื่อเล่นหรือคำที่ใช้บ่อย"
+          }
+        }
+      }
+    },
+    "pane.learnedTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved words"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud sõnad"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำและชื่อที่บันทึกไว้"
+          }
+        }
+      }
+    },
+    "pane.light": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Light"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hele"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สว่าง"
+          }
+        }
+      }
+    },
+    "pane.listen": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuula"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฟัง"
+          }
+        }
+      }
+    },
+    "pane.listenAltAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen to alternative: %@"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuula alternatiivi: %@"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฟังคำแปลทางเลือก: %@"
+          }
+        }
+      }
+    },
+    "pane.listenAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen in English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuula eesti keeles"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฟังเสียงภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.listeningTimer": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speaking…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Räägid…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังฟัง…"
+          }
+        }
+      }
+    },
+    "pane.liveLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otse"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แปลสด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.autoCarProfileLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-Switch to CarPlay Audio"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automaatne CarPlay heliprofiil"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับโปรไฟล์ CarPlay อัตโนมัติ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.contextSectionLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context & pacing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kontekst ja tempo"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บริบทและจังหวะ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.customBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kohandatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำหนดเอง"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.developerModeLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Developer Mode"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arendaja režiim"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดนักพัฒนา"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.duplexBetaNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplex 1 is an experimental full-duplex model: Auto mode only, no Gathering or voice/STT selection, and billing runs per connected second. Headphones recommended."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplex 1 on katseline full-duplex mudel: ainult automaatrežiimis, ei toeta seltskonda ega hääle/STT valikut ning arveldatakse ühenduse kestuse järgi. Soovitame kõrvaklappe."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplex 1 เป็นโมเดลทดลองแบบ full-duplex: ใช้โหมดอัตโนมัติเท่านั้น ไม่รองรับวงสนทนาการเลือกเสียง/STT และคิดค่าบริการตามเวลาที่เชื่อมต่อ แนะนำใช้หูฟัง"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.experimentalBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beta"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beeta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เบต้า"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.gatheringSectionLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seltskond"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "วงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.gatheringTranslatorBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2-person only"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainult 2 inimest"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เฉพาะ 2 คน"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.gatheringTranslatorNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering uses an LLM translator — using %@ while preserving your 2-person setting."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seltskonnarežiim kasutab LLM-tõlkemudelit — kasutan %@ ja hoian sinu 2 inimese seade alles."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดวงสนทนาใช้โมเดล LLM — กำลังใช้ %@ โดยไม่เปลี่ยนการตั้งค่าโหมด 2 คนของคุณ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.hapticCuesLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haptic Voice Cues"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haptilised kõnevihjed"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงสัมผัสสำหรับเสียงพูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.iosSectionFooter": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In CarPlay and on the Lock Screen, Khuu mirrors live translations via Live Activity and the Khuu Live CarPlay Widget (add it in Settings → General → CarPlay → Widgets), and automatically switches to CarPlay audio when connected."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CarPlay’s ja lukustuskuval peegeldab Khuu otsetõlkeid Live Activity ja suure Khuu Live vidina kaudu (lisa: Seaded → Üldine → CarPlay → Vidinad) ning lülitub ühendamisel automaatselt CarPlay helile."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใน CarPlay และหน้าจอล็อก Khuu จะแสดงคำแปลสดผ่าน Live Activity และวิดเจ็ตใหญ่ Khuu Live (เพิ่มได้ใน การตั้งค่า → ทั่วไป → CarPlay → วิดเจ็ต) และสลับไปใช้ระบบเสียง CarPlay อัตโนมัติเมื่อเชื่อมต่อ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.iosSectionLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS & CarPlay Experience"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS ja CarPlay kogemus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ประสบการณ์ iOS และ CarPlay"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.liveActivityLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CarPlay & Lock Screen Live Activity"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CarPlay ja lukustuskuva (Live Activity)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CarPlay และหน้าจอล็อก (Live Activity)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.liveDiagnosticsHud": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live Diagnostics HUD"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reaalaja diagnostika HUD"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แถบวิเคราะห์สด (HUD)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.midSessionLockNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Live to switch translator or voice. Scene, terms & pacing update live."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata otsetõlge mudeli või hääle vahetamiseks. Olukord, terminid ja tempo uuenevad kohe."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดแปลสดก่อนเพื่อเปลี่ยนระบบแปลหรือเสียงพูด — บริบท คำศัพท์ และจังหวะปรับได้ทันที"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.appleOffline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple on-device TranslationSession + Speech fallback"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple seadmesisene võrguühenduseta tõlge ja kõnetuvastus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แปลและถอดเสียงออฟไลน์บนอุปกรณ์ด้วย Apple frameworks"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.claudeHaiku55": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Snappy Anthropic model — quick, crisp phrasing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Väga kiire Anthropic mudel — selge ja loomulik sõnastus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โมเดล Anthropic ตอบสนองไว — ถ้อยคำกระชับเป็นธรรมชาติ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.gemini4Helium": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast & accurate Gemini 4 — full tone & memory"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiire ja täpne Gemini 4 — parim vaikimisi koos tooni ja mäluga"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini 4 รวดเร็วและแม่นยำ — รองรับโทนภาษาและความจำครบถ้วน"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.gemini4Live": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legacy single-hop native voice & natural tone"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasakaalus sisseehitatud hääl ja loomulik toon (pärand)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงพูดในตัวที่เป็นธรรมชาติ สมดุลทั้งความเร็วและน้ำเสียง (เดิม)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.gemini4Neon": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Richer context, idioms & tone — slightly slower response"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sügavam kontekst ja väljendid — veidi rahulikum vastus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เข้าใจบริบทและสำนวนละเอียดขึ้น — ตอบช้ากว่าเล็กน้อย"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.geminiLive1": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 — newest natural multilingual voice model with fast turn-taking"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 — uusim loomulik mitmekeelne häälemudel kiireks vestluseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 — โมเดลเสียงพูดรุ่นใหม่ล่าสุด เป็นธรรมชาติ หลายภาษา และตอบสนองไว"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.geminiLive1Full": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 Full — raw audio-in: Live 1 handles speech recognition, translation and speech in one pass, with no separate STT"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 Full — tooraudio otse Live 1-le: mudel teeb kõnetuvastuse, tõlke ja kõne ühe vooga, ilma eraldi STT-ta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live 1 Full — ส่งเสียงเข้า Live 1 โดยตรง ให้โมเดลถอดเสียง แปล และพูดในขั้นตอนเดียว ไม่ใช้ STT แยก"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.geminiLiveDuplex1": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Duplex 1 (Beta) — continuous full-duplex translation, Auto mode only (experimental)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Duplex 1 (beeta) — pidev kahesuunaline tõlge ainult automaatrežiimis (katseline)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Duplex 1 (เบต้า) — แปลเสียงต่อเนื่องแบบ full-duplex โหมดอัตโนมัติเท่านั้น (ทดลอง)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.geminiLiveTranslate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dedicated Gemini Live Translate expressive S2S (opt-in)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Translate spetsiaalne kõnest kõneks tõlge (valikuline)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Translate เฉพาะงานแปลเสียงเป็นเสียง (ออปชัน)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.gpt6LunaFast": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenRouter GPT-6 Luna Fast — low-latency, natural phrasing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenRouter GPT-6 Luna kiirrežiim — kiire ja loomulik tõlge"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenRouter GPT-6 Luna โหมดเร็ว — ตอบไวและแปลเป็นธรรมชาติ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.sonioxDirect": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fastest direct streaming — prioritizes speed over tone & gender prompts"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiireim otsevoog — eelistab kiirust tooni ja soo juhiste ees"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แปลตรงไวที่สุด — เน้นความเร็วสูงสุด (ไม่ปรับโทนหรือคำลงท้ายเพศ)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.sonioxGeminiPolish": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox direct captions + schema-locked Gemini 3.5 Flash-Lite register polish guarded deterministically (default)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox otsevool + Gemini 3.5 Flash-Lite registrikorrektsioon Guardrailiga (vaikimisi)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox ตรง + Gemini 3.5 Flash-Lite ปรับโทนแบบตรวจ Guardrail (ค่าเริ่มต้น)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modelHint.sonioxStsV6": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox stt-rt-v6 — zero-drift direct streaming with no added commentary"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox stt-rt-v6 — otsene reaalaja tõlge ilma lisaselgitusteta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox stt-rt-v6 — แปลตรงแบบเรียลไทม์ ไม่มีการเติมคำอธิบาย"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.modifiedCount": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Modified (%lld)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muudetud (%lld)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้ไขแล้ว (%lld)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.noKey": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No key"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Võti puudub"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่มีคีย์"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.noKeyAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ unavailable — provider API key not configured"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ pole saadaval — teenuse API võti puudub"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ไม่พร้อมใช้งาน — ยังไม่ได้ตั้งค่า API คีย์"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.offlineFallbackLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline EN ↔ TH Fallback"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Võrguühenduseta varuvariant EN ↔ TH"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สำรองออฟไลน์ EN ↔ TH"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.openDeveloperSettings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Developer Settings"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ava arendaja seaded"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดการตั้งค่านักพัฒนา"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.preset.fast": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fast"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiire"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไว"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.preset.haiku": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haiku 5.5"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haiku 5.5"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haiku 5.5"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.preset.pro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pro"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pro"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โปร"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.preset.regular": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regular"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tavaline"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปกติ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.presetSubtitle.fast": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lowest latency"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Väikseim viivitus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หน่วงต่ำสุด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.presetSubtitle.haiku": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ultra-fast AI"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ülikiire AI"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI ไวมาก"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.presetSubtitle.pro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deep nuance"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sügavam nüanss"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เข้าใจลึกซึ้ง"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.presetSubtitle.regular": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Native live voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sisseehitatud hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงสดในตัว"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.quickPresetsLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quick presets"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiirvalikud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พรีเซ็ตด่วน"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.serverDevConfigDisabledNote": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1) — client overrides still apply."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serveri muudatused on keelatud (DISABLE_CLIENT_DEV_CONFIG=1) — kliendi seaded kehtivad endiselt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เซิร์ฟเวอร์ปิดการปรับค่าฝั่งเซิร์ฟเวอร์ไว้ (DISABLE_CLIENT_DEV_CONFIG=1) — ค่าฝั่งอุปกรณ์ยังใช้งานได้"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.shortcutLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live settings"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otsetõlke seaded"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตั้งค่าแปลสด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.simultaneousPolishNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simultaneous Speech streams directly via Soniox real-time voice without waiting for post-turn sentence polish."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sünkroonkõne voogedastab otse Sonioxi reaalaja häälega, ootamata lause lõpu järel järeltöötlust."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดพูดแปลพร้อมผู้พูดจะสตรีมเสียงตรงผ่าน Soniox แบบเรียลไทม์โดยไม่ต้องรอการขัดเกลาประโยคหลังจบเทิร์น"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.simultaneousSonioxOnlyNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simultaneous Speech requires a Soniox translator (Fast or Pro)."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sünkroonkõne vajab Sonioxi tõlkijat (Kiire või Pro)."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดพูดแปลพร้อมผู้พูดใช้ได้เฉพาะระบบแปล Soniox (ไว หรือ โปร)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.simultaneousSpeechHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts speaking translated clauses with Soniox streaming voice while the speaker is still talking."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alustab tõlke rääkimist Sonioxi voogedastushäälega juba ajal, mil kõneleja veel räägib."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เริ่มพูดคำแปลทีละช่วงด้วยเสียงสตรีม Soniox ทันทีขณะที่ผู้พูดยังพูดไม่จบประโยค"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.simultaneousSpeechLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Simultaneous Speech"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sünkroonkõne"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดแปลพร้อมผู้พูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sonioxMissingBanner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live speech recognition (Soniox) is not configured on this server. Live sessions cannot start until SONIOX_API_KEY is set."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reaalajas kõnetuvastus (Soniox) pole selles serveris seadistatud. Otsetõlke alustamiseks on vaja SONIOX_API_KEY võtit."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เซิร์ฟเวอร์นี้ยังไม่ได้ตั้งค่า Soniox สำหรับรับเสียงแปลสด — ต้องตั้งค่า SONIOX_API_KEY ก่อนเริ่มใช้งาน"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttBuiltInHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This model handles listening and translation directly, so no separate STT is used"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See mudel kuulab ja tõlgib ise, eraldi kõnetuvastust ei kasutata"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โมเดลนี้จัดการการได้ยินและแปลในตัว ไม่ใช้ระบบถอดเสียงแยก"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttBuiltInLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built into model"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sisseehitatud häälemudelis"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "รวมอยู่ในโมเดลเสียง"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttFallbackNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ STT has no API key — using %@"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ STT-l puudub API võti — kasutan %@"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "STT %@ ยังไม่มีคีย์ — ใช้ %@ แทน"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttGatheringForcedNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering Mode requires Soniox STT for speaker diarization — using Soniox for this session without changing your saved choice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seltskonnarežiim vajab kõnelejate eristamiseks Soniox STT-d — kasutatakse ajutiselt Sonioxit ilma salvestatud valikut muutmata"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมดวงสนทนาจำเป็นต้องใช้ Soniox STT เพื่อแยกผู้พูด — ระบบใช้ Soniox ชั่วคราวโดยไม่เปลี่ยนค่าที่บันทึกไว้"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttHint.geminiTranscribeLive1": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Transcribe Live 1 — verbatim transcription in 88 languages; no speaker labels or confidence, and Gathering uses Soniox instead"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Transcribe Live 1 — sõnasõnaline 88 keele tuvastus, ilma kõneleja/usalduse andmeteta; seltskonnarežiimis kasutatakse Sonioxit"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Transcribe Live 1 — ถอดเสียง 88 ภาษาแบบตรงคำ ไม่มีข้อมูลผู้พูด/ความมั่นใจ และจะใช้ Soniox ในโหมดวงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttHint.sonioxSttRtV6": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox STT v6 — accurate transcription with speaker diarization and word confidence"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox STT v6 — täpne kõnetuvastus koos kõnelejate eristamise ja sõnausaldusega"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox STT v6 — ถอดเสียงแม่นยำ รองรับการแยกผู้พูดและความมั่นใจของคำ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.sttLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speech recognition (STT)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kõnetuvastus (STT)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระบบถอดเสียง (STT)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translator, voice, context & Gathering"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlkemudel, hääl, kontekst ja seltskond"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระบบแปล เสียงพูด บริบท และวงสนทนา"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live settings"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Otsetõlke seaded"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตั้งค่าแปลสด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.translatorLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translator"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlkemudel"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระบบแปล"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceAppleOfflineHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses Apple on-device speech and translation with zero cloud audio or text upload."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kasutab seadmesisest häält ja tõlget ilma heli ega teksti pilve saatmata."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงและคำแปลออฟไลน์บนอุปกรณ์โดยไม่ส่งเสียงหรือข้อความออกไปยังคลาวด์"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceAppleOfflineLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple On-Device voice (built-in)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple seadmesisene hääl (sisseehitatud)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงออฟไลน์ในเครื่อง Apple (ในตัว)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceBuiltInHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice is built into the Gemini voice model; your chosen voice stays saved for other translators."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl on Gemini häälemudelisse sisse ehitatud; sinu valitud hääl jääb teiste mudelite jaoks alles."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงในตัวของโมเดลเสียง Gemini โดยยังคงบันทึกเสียงที่คุณเลือกไว้สำหรับระบบแปลอื่น"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceBuiltInLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini built-in voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini sisseehitatud hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงในตัวของ Gemini"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceGeminiLiveTranslateHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses Gemini Live Translate's built-in two-way voice without a separate TTS selection."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kasutab Gemini Live Translate’i sisseehitatud kahesuunalist häält ilma eraldi TTS-hääle valimiseta."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงพูดสองทิศทางในตัวของ Gemini Live Translate โดยไม่ต้องเลือกเสียง TTS แยก"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceGeminiLiveTranslateLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Translate (built-in voice)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Translate (sisseehitatud hääl)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Live Translate (เสียงในตัว)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceHint.gemini38Tts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Natural, expressive voice & tone"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loomulik ja ilmekas hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงเป็นธรรมชาติ มีน้ำเสียงและอารมณ์"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceHint.sonioxTtsRtV2": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fastest streaming voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kiireim voogedastushääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงสตรีมตอบสนองไวที่สุด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงพูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceMutedNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text Only is on — voice output is currently muted"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainult tekst on sees — hääleväljund on hetkel vaigistatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดโหมดเฉพาะข้อความอยู่ — ปิดเสียงพูดชั่วคราว"
+          }
+        }
+      }
+    },
+    "pane.moreActionsAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More actions"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rohkem toiminguid"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การทำงานเพิ่มเติม"
+          }
+        }
+      }
+    },
+    "pane.moveToBottom": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to bottom"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõsta alla"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ย้ายมาด้านล่าง"
+          }
+        }
+      }
+    },
+    "pane.nameLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English speaker name"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eesti keele rääkija nimi"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ชื่อผู้พูดฝั่งภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.namePlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "e.g. You / Alex / Mai"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nt Mina / Laur / Mari"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เช่น แฟน / พลอย / ต้น"
+          }
+        }
+      }
+    },
+    "pane.nextTurnAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next turn"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Järgmine lause"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ข้อความถัดไป"
+          }
+        }
+      }
+    },
+    "pane.noisyAudioTapToEdit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uncertain word — tap to fix"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ebakindel sõna — puuduta muutmiseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำที่ไม่แน่ใจ — แตะเพื่อแก้"
+          }
+        }
+      }
+    },
+    "pane.offlineEnThOnlyNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple on-device offline translation supports English ↔ Thai only — choose a cloud model or an English partner language when using Estonian."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple'i seadmesisene võrguühenduseta tõlge toetab ainult inglise ↔ tai keelt — vali pilvemudel või ingliskeelne vestluspartner, kui kasutad eesti keelt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การแปลออฟไลน์บนอุปกรณ์ของ Apple รองรับเฉพาะอังกฤษ ↔ ไทยเท่านั้น — โปรดเลือกโมเดลคลาวด์หรือคู่สนทนาภาษาอังกฤษเมื่อใช้ภาษาเอสโตเนีย"
+          }
+        }
+      }
+    },
+    "pane.openKeyboardAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Type in English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kirjuta eesti keeles"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พิมพ์ภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.partnerSpeaking": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is speaking…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ räägib…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ กำลังพูด…"
+          }
+        }
+      }
+    },
+    "pane.pausePacingLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause pacing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pauside tempo"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จังหวะเว้นวรรค"
+          }
+        }
+      }
+    },
+    "pane.pausePacingNormal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Normal"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tavaline"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปกติ"
+          }
+        }
+      }
+    },
+    "pane.pausePacingRelaxed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relaxed · Bilingual"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rahulik · Kakskeelne"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผ่อนคลาย · สองภาษา"
+          }
+        }
+      }
+    },
+    "pane.pausedResume": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused · Resume"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pausil · Jätka"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พักไมค์ · แตะเพื่อเปิด"
+          }
+        }
+      }
+    },
+    "pane.politeParticleLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Polite Particle"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Viisakuslõpp"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำลงท้ายสุภาพ"
+          }
+        }
+      }
+    },
+    "pane.politeParticleNone": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puudub"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่มี"
+          }
+        }
+      }
+    },
+    "pane.prevTurnAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous turn"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eelmine lause"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ข้อความก่อนหน้า"
+          }
+        }
+      }
+    },
+    "pane.profileAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configure English speaker name, gender, voice, and seat"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seadista eesti keele rääkija nimi, sugu, keel ja istekoht"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตั้งค่าผู้พูดภาษาไทย (ชื่อ เพศ เสียง และฝั่งที่นั่ง)"
+          }
+        }
+      }
+    },
+    "pane.readyHeadline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to talk"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valmis rääkima"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พร้อมคุยกันแล้ว"
+          }
+        }
+      }
+    },
+    "pane.readySub": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap below to speak, or tap %@ in the center"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta all rääkimiseks või vajuta keskel %@"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะปุ่มด้านล่างเพื่อพูด หรือกด %@ ตรงกลาง"
+          }
+        }
+      }
+    },
+    "pane.reconnecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnecting…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taasühendan…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังเชื่อมต่อใหม่…"
+          }
+        }
+      }
+    },
+    "pane.registerCasual": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Casual"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaba"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กันเอง"
+          }
+        }
+      }
+    },
+    "pane.registerFormal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formal"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formaalne"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ทางการ"
+          }
+        }
+      }
+    },
+    "pane.registerLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Register"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Registritase"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ระดับความสุภาพ"
+          }
+        }
+      }
+    },
+    "pane.registerPolite": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Polite"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Viisakas"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สุภาพ"
+          }
+        }
+      }
+    },
+    "pane.removeItemAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove \"%@\" from learned memory"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eemalda \"%@\" mälust"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ลบ \"%@\" ออกจากความจำ"
+          }
+        }
+      }
+    },
+    "pane.replyNow": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply now"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vasta kohe"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดแทรกเลย"
+          }
+        }
+      }
+    },
+    "pane.resetMemory": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lähtesta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ล้างความจำ"
+          }
+        }
+      }
+    },
+    "pane.resetMemoryConfirm": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap again to reset"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kinnita lähtestamine?"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะอีกครั้งเพื่อล้าง"
+          }
+        }
+      }
+    },
+    "pane.saveFix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remember"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จำและแปลใหม่"
+          }
+        }
+      }
+    },
+    "pane.saveProfile": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Profile"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta profiil"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกโปรไฟล์"
+          }
+        }
+      }
+    },
+    "pane.scenePreset.dining": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dining"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Söömine"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อาหาร"
+          }
+        }
+      }
+    },
+    "pane.scenePreset.everyday": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Everyday"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Igapäev"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ทั่วไป"
+          }
+        }
+      }
+    },
+    "pane.scenePreset.medical": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medical"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arst"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แพทย์"
+          }
+        }
+      }
+    },
+    "pane.scenePreset.travel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Travel"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reisimine"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เดินทาง"
+          }
+        }
+      }
+    },
+    "pane.scenePreset.work": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Töö"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ทำงาน"
+          }
+        }
+      }
+    },
+    "pane.scenePresetLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scene"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Olukord"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บริบทการสนทนา"
+          }
+        }
+      }
+    },
+    "pane.seatHelper.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Holding in English? Tap to put English at bottom"
+          }
+        }
+      }
+    },
+    "pane.seatHelper.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คนไทยถือเครื่อง? แตะสลับภาษาไทยมาด้านล่าง"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoiad seadet eesti keeles? Puuduta, et panna eesti keel alla"
+          }
+        }
+      }
+    },
+    "pane.sectionAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English partner side"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eesti keele partneri pool"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฝั่งคู่สนทนาภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.sendAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send English message"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saada eestikeelne sõnum"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ส่งข้อความภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.sessionGlossaryCount.one": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld term"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld termin"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld คำ"
+          }
+        }
+      }
+    },
+    "pane.sessionGlossaryCount.other": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld terms"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld terminit"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld คำ"
+          }
+        }
+      }
+    },
+    "pane.sessionGlossaryLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session terms"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessiooni terminid"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คำศัพท์เฉพาะช่วงนี้"
+          }
+        }
+      }
+    },
+    "pane.sessionGlossaryPlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comma-separated, e.g. Thonglor, Som Tam"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Komaga eraldatud, nt Som Tam, Thonglor"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "คั่นด้วยจุลภาค เช่น ทองหล่อ, ส้มตำ"
+          }
+        }
+      }
+    },
+    "pane.slow": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slow"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aeglaselt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ช้าๆ"
+          }
+        }
+      }
+    },
+    "pane.slowAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen slowly"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuula aeglaselt"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฟังช้าๆ"
+          }
+        }
+      }
+    },
+    "pane.speakingTranslation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Speaking…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Räägin…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังพูดคำแปล…"
+          }
+        }
+      }
+    },
+    "pane.stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุด"
+          }
+        }
+      }
+    },
+    "pane.swapGenders": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swap both sides (♂↔♀)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaheta mõlemad (♂↔♀)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับเพศทั้งคู่ (ชาย↔หญิง)"
+          }
+        }
+      }
+    },
+    "pane.swapSides": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swap sides"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaheta pooled"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับฝั่ง"
+          }
+        }
+      }
+    },
+    "pane.swapSidesHorizontal": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swap left↔right"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaheta vasak↔parem"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับฝั่งซ้าย↔ขวา"
+          }
+        }
+      }
+    },
+    "pane.switchToTapToSpeak": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap-to-Speak"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta rääkimiseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.tapToSpeak": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap to speak English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Puuduta ja räägi eesti keeles"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะเพื่อพูดภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.textOnly": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text Only"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainult tekst"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ข้อความ"
+          }
+        }
+      }
+    },
+    "pane.thaiSpeechProfileTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thai Speech Profile"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tai kõneprofiil"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โปรไฟล์การพูดภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.themeToDarkAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Dark Mode"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lülitu tumedale teemale"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปลี่ยนเป็นโหมดมืด"
+          }
+        }
+      }
+    },
+    "pane.themeToLightAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Light Mode"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lülitu heledale teemale"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปลี่ยนเป็นโหมดสว่าง"
+          }
+        }
+      }
+    },
+    "pane.translateNow": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translate now"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlgi kohe"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แปลเลย"
+          }
+        }
+      }
+    },
+    "pane.translating": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Translating…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlgin…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังแปล…"
+          }
+        }
+      }
+    },
+    "pane.typeAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Type in English"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kirjuta eesti keeles"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พิมพ์ข้อความภาษาไทย"
+          }
+        }
+      }
+    },
+    "pane.typePlaceholder": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Type in English…"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kirjuta eesti keeles…"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พิมพ์ภาษาไทย…"
+          }
+        }
+      }
+    },
+    "pane.voiceLocked": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice locked"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl tuvastatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จับเสียงพูดแล้ว"
+          }
+        }
+      }
+    },
+    "pane.voiceOn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice: On"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl: Sees"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียง: เปิด"
+          }
+        }
+      }
+    },
+    "pane.yourTurn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your turn"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sinu kord"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตาเธอแล้ว"
+          }
+        }
+      }
+    },
+    "pane.yourTurnReply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your turn · Tap to reply"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sinu kord · Puuduta vastamiseks"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ตาเธอแล้ว · แตะเพื่อพูด"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

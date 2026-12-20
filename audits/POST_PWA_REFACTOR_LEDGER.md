@@ -423,4 +423,35 @@ is clean after commit.
 
 ---
 
+## Wave 1D — Native String Catalogs Migration
+
+- **Commit:** `56db948` (subject `refactor(wave-1d): migrate Swift UI copy to String Catalogs`).
+- Added native Xcode String Catalogs under `Khuu/Resources/`:
+  - `Pane.xcstrings` — 217 keys
+  - `Walkie.xcstrings` — 88 keys
+  - `Spine.xcstrings` — 23 keys
+  - Total 328 keys; every key has non-empty `en`, `et`, `th` `translated`
+    `stringUnit` entries and consistent placeholder sets.
+- Rewrote `PaneCopy.swift`, `WalkieCopy.swift`, and `SpineCopy.swift` as
+  source-compatible thin lookup wrappers backed by static-literal
+  `String(localized:table:bundle:.main,locale:)` calls (`Pane`/`Walkie`/`Spine`
+  tables) with explicit `en`/`et`/`th` Locale mapping; preserved all public
+  structs, fields, closures, `make(...)` signatures and cached Pane variants.
+- Partner-language-dependent Pane strings use `.partnerEn`/`.partnerEt` keys;
+  interpolations use `%@`/`%lld` templates; `sessionGlossaryCount` plural forms
+  represented as `.one`/`.other` keys with exact singular/plural behavior.
+- Size reduction: combined copy Swift sources 1,388 → 787 lines
+  (91,588 → 58,519 bytes; −33,069 bytes).
+- **Verification:** catalog schema/locale/placeholder validation PASS (328/328
+  keys); byte-for-byte runtime output comparison on Linux using a temporary
+  `String(localized:table:bundle:locale:)` shim reading the real `.xcstrings`
+  files PASS across all 6 Pane combinations, 3 Walkie locales, and 3×3×16 Spine
+  combinations; `swiftc -parse` + `make swift-parse` PASS;
+  `swift test --package-path Packages/KhuuCore` PASS (210 tests/28 suites).
+  Full iOS compilation and bundle string resolution require remote macOS CI
+  (orchestrator will verify). Tone labels remain sourced from KhuuCore
+  `ToneRegister.label(for:)` and are interpolated via `%@`.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

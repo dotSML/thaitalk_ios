@@ -1,3 +1,4 @@
+import Foundation
 import KhuuCore
 
 public struct SpineCopy: Sendable {
@@ -31,80 +32,42 @@ public struct SpineCopy: Sendable {
         voiceEnabled: Bool,
         isHorizontalSplit: Bool = false
     ) -> SpineCopy {
-        let toneTh = tone.label(for: .th)
-        let toneEn = tone.label(for: .en)
-        let toneEt = tone.label(for: .et)
-
+        let targetLocale: Locale
         switch mainLang {
-        case .th:
-            return SpineCopy(
-                toolbarAria: "แถบควบคุมการแปล",
-                tonePrimary: toneTh,
-                toneAria: "เปลี่ยนโทนคำแปล ตอนนี้คือ \(toneTh)",
-                clearAria: "ล้างบทสนทนา",
-                autoLiveIdle: "แปลสด",
-                autoLiveConnecting: "เชื่อม…",
-                autoLiveStop: "หยุด",
-                autoLiveAria: isAutoLiveActive ? "หยุดแปลสดอัตโนมัติ" : "เริ่มแปลสดอัตโนมัติสองภาษา",
-                liveSettingsAria: "ตั้งค่าแปลสด (\(engineSummary))",
-                muteLiveAria: isLiveMuted ? "เปิดไมค์ต่อ" : "พักไมค์ชั่วคราว",
-                voiceAria: voiceEnabled ? "ปิดเสียงพูดคำแปล (แสดงเฉพาะข้อความ)" : "เปิดเสียงพูดคำแปล",
-                layoutSideBySideLabel: "นั่งข้างกัน",
-                layoutAcrossTableLabel: "นั่งตรงข้าม",
-                swapSidesAria: isHorizontalSplit ? "สลับฝั่งซ้ายและขวา" : "สลับฝั่งบนและล่าง",
-                walkieLabel: "2 เครื่อง",
-                walkieAria: "สลับเป็นโหมดคุย 2 เครื่อง (วิทยุสื่อสารซิงก์ถาวร)",
-                gatheringLabel: "วงสนทนา",
-                gatheringAria: "เปิดโหมดวงสนทนา — แปลสดหลายคนพร้อมแยกเสียง",
-                serverAudioLabel: "เซิร์ฟเวอร์และเสียง",
-                moreLabel: "เพิ่มเติม",
-            )
-        case .et:
-            return SpineCopy(
-                toolbarAria: "Tõlgi juhtnupud",
-                tonePrimary: toneEt,
-                toneAria: "Muuda tõlke tooni, praegu \(toneEt)",
-                clearAria: "Puhasta vestlus",
-                autoLiveIdle: "Otse",
-                autoLiveConnecting: "Otse…",
-                autoLiveStop: "Peata",
-                autoLiveAria: isAutoLiveActive ? "Peata käed-vaba otsetõlge" : "Alusta käed-vaba kahepoolset otsetõlget",
-                liveSettingsAria: "Otsetõlke seaded (\(engineSummary))",
-                muteLiveAria: isLiveMuted ? "Jätka mikrofoni" : "Pane mikrofon pausile",
-                voiceAria: voiceEnabled ? "Lülita hääleväljund välja (ainult tekst)" : "Lülita hääleväljund sisse",
-                layoutSideBySideLabel: "Kõrvuti",
-                layoutAcrossTableLabel: "Üle laua",
-                swapSidesAria: isHorizontalSplit ? "Vaheta vasak ja parem pool" : "Vaheta ülemine ja alumine pool",
-                walkieLabel: "2-Tel",
-                walkieAria: "Ava kahe telefoni raadiosaatja tuba",
-                gatheringLabel: "Seltskond",
-                gatheringAria: "Ava seltskonnarežiim — mitme rääkijaga otsetõlge",
-                serverAudioLabel: "Server ja heli",
-                moreLabel: "Rohkem",
-            )
-        case .en:
-            return SpineCopy(
-                toolbarAria: "Interpreter controls",
-                tonePrimary: toneEn,
-                toneAria: "Change translation tone, currently \(toneEn)",
-                clearAria: "Clear conversation",
-                autoLiveIdle: "Live",
-                autoLiveConnecting: "Live…",
-                autoLiveStop: "Stop",
-                autoLiveAria: isAutoLiveActive ? "Stop hands-free Live interpreter" : "Start hands-free two-way Live interpreter",
-                liveSettingsAria: "Live settings (\(engineSummary))",
-                muteLiveAria: isLiveMuted ? "Resume microphone" : "Pause microphone",
-                voiceAria: voiceEnabled ? "Mute spoken translations (Text Only)" : "Enable spoken translations",
-                layoutSideBySideLabel: "Side by Side",
-                layoutAcrossTableLabel: "Across Table",
-                swapSidesAria: isHorizontalSplit ? "Swap left and right sides" : "Swap top and bottom sides",
-                walkieLabel: "2-Phone",
-                walkieAria: "Open 2-Phone Walkie-Talkie room",
-                gatheringLabel: "Gathering",
-                gatheringAria: "Open Gathering multi-speaker Live mode",
-                serverAudioLabel: "Server & Audio Route",
-                moreLabel: "More",
-            )
+        case .th: targetLocale = Locale(identifier: "th")
+        case .et: targetLocale = Locale(identifier: "et")
+        case .en: targetLocale = Locale(identifier: "en")
         }
+        let toneLabel = tone.label(for: mainLang)
+        return SpineCopy(
+            toolbarAria: String(localized: "spine.toolbarAria", table: "Spine", bundle: .main, locale: targetLocale),
+            tonePrimary: toneLabel,
+            toneAria: String(format: String(localized: "spine.toneAria", table: "Spine", bundle: .main, locale: targetLocale), arguments: [toneLabel]),
+            clearAria: String(localized: "spine.clearAria", table: "Spine", bundle: .main, locale: targetLocale),
+            autoLiveIdle: String(localized: "spine.autoLiveIdle", table: "Spine", bundle: .main, locale: targetLocale),
+            autoLiveConnecting: String(localized: "spine.autoLiveConnecting", table: "Spine", bundle: .main, locale: targetLocale),
+            autoLiveStop: String(localized: "spine.autoLiveStop", table: "Spine", bundle: .main, locale: targetLocale),
+            autoLiveAria: isAutoLiveActive
+                ? String(localized: "spine.autoLiveAria.active", table: "Spine", bundle: .main, locale: targetLocale)
+                : String(localized: "spine.autoLiveAria.inactive", table: "Spine", bundle: .main, locale: targetLocale),
+            liveSettingsAria: String(format: String(localized: "spine.liveSettingsAria", table: "Spine", bundle: .main, locale: targetLocale), arguments: [engineSummary]),
+            muteLiveAria: isLiveMuted
+                ? String(localized: "spine.muteLiveAria.muted", table: "Spine", bundle: .main, locale: targetLocale)
+                : String(localized: "spine.muteLiveAria.unmuted", table: "Spine", bundle: .main, locale: targetLocale),
+            voiceAria: voiceEnabled
+                ? String(localized: "spine.voiceAria.enabled", table: "Spine", bundle: .main, locale: targetLocale)
+                : String(localized: "spine.voiceAria.disabled", table: "Spine", bundle: .main, locale: targetLocale),
+            layoutSideBySideLabel: String(localized: "spine.layoutSideBySideLabel", table: "Spine", bundle: .main, locale: targetLocale),
+            layoutAcrossTableLabel: String(localized: "spine.layoutAcrossTableLabel", table: "Spine", bundle: .main, locale: targetLocale),
+            swapSidesAria: isHorizontalSplit
+                ? String(localized: "spine.swapSidesAria.horizontal", table: "Spine", bundle: .main, locale: targetLocale)
+                : String(localized: "spine.swapSidesAria.vertical", table: "Spine", bundle: .main, locale: targetLocale),
+            walkieLabel: String(localized: "spine.walkieLabel", table: "Spine", bundle: .main, locale: targetLocale),
+            walkieAria: String(localized: "spine.walkieAria", table: "Spine", bundle: .main, locale: targetLocale),
+            gatheringLabel: String(localized: "spine.gatheringLabel", table: "Spine", bundle: .main, locale: targetLocale),
+            gatheringAria: String(localized: "spine.gatheringAria", table: "Spine", bundle: .main, locale: targetLocale),
+            serverAudioLabel: String(localized: "spine.serverAudioLabel", table: "Spine", bundle: .main, locale: targetLocale),
+            moreLabel: String(localized: "spine.moreLabel", table: "Spine", bundle: .main, locale: targetLocale),
+        )
     }
 }
