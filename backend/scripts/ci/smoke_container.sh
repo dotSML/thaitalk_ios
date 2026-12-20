@@ -2,7 +2,6 @@
 # Smoke-tests the backend Docker image:
 #   - builds the image from backend/
 #   - verifies /api/health is 200 and unknown /api/* returns JSON 404
-#   - verifies firebase-applet-config.json is present at /app
 #   - verifies fail-closed /api/ready (503 with reason) when KHUU_API_TOKEN is blank
 #     in production, and 200 when configured
 #
@@ -103,10 +102,6 @@ echo "${NOT_FOUND_HEADERS}" | grep -qi '^HTTP/1.1 404'
 echo "${NOT_FOUND_HEADERS}" | grep -qi '^content-type:.*application/json'
 grep -q 'API route not found' /tmp/khuu-smoke-404.json || { echo "Expected JSON 404 body" >&2; cat /tmp/khuu-smoke-404.json >&2; exit 1; }
 
-docker exec "${CONTAINER_NOAUTH}" test -f /app/firebase-applet-config.json || {
-  echo "firebase-applet-config.json missing from runtime image /app" >&2
-  exit 1
-}
 docker rm -f "${CONTAINER_NOAUTH}" >/dev/null
 CONTAINER_NOAUTH=""
 

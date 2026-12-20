@@ -2,8 +2,9 @@ import KhuuCore
 import Foundation
 import XCTest
 
-/// Loads and decodes all 9 shared JSON contract fixtures from `contracts/fixtures/v1/*.json`
-/// bundled into `KhuuTests` resources, guaranteeing Swift DTOs & wire codecs never drift from the contract.
+/// Loads and decodes all 9 shared JSON contract fixtures from the root
+/// `contracts/fixtures/v1/*.json` directory, bundled into `KhuuTests` resources
+/// by `project.yml`, guaranteeing Swift DTOs & wire codecs never drift from the contract.
 final class ContractFixtureDecodingTests: XCTestCase {
     private func loadFixtureData(_ name: String) throws -> Data {
         let bundle = Bundle(for: ContractFixtureDecodingTests.self)

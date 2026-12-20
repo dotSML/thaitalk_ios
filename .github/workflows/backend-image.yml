@@ -11,12 +11,7 @@ on:
       - "backend/package-lock.json"
       - "backend/server.ts"
       - "backend/server/**"
-      - "backend/src/**"
-      - "backend/public/**"
-      - "backend/index.html"
       - "backend/tsconfig.json"
-      - "backend/vite.config.ts"
-      - "backend/firebase-applet-config.json"
       - ".github/workflows/backend-image.yml"
   pull_request:
     paths:
@@ -26,12 +21,7 @@ on:
       - "backend/package-lock.json"
       - "backend/server.ts"
       - "backend/server/**"
-      - "backend/src/**"
-      - "backend/public/**"
-      - "backend/index.html"
       - "backend/tsconfig.json"
-      - "backend/vite.config.ts"
-      - "backend/firebase-applet-config.json"
       - ".github/workflows/backend-image.yml"
   workflow_dispatch:
 
@@ -70,12 +60,6 @@ jobs:
       - name: Test backend
         working-directory: backend
         run: npm test
-
-      - name: Build backend production web bundle
-        working-directory: backend
-        env:
-          VITE_WALKIE_BACKEND: server
-        run: npm run build
 
       - name: Build image, run fail-closed/auth smoke checks
         run: bash backend/scripts/ci/smoke_container.sh khuu-smoke:ci

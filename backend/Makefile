@@ -1,13 +1,10 @@
-.PHONY: lint test build contract-check docker-build test-all
+.PHONY: lint test contract-check docker-build test-all
 
 lint:
 	npm run lint
 
 test:
 	npm test
-
-build:
-	VITE_WALKIE_BACKEND=server npm run build
 
 contract-check:
 	python3 scripts/ci/check_contracts.py
@@ -16,4 +13,4 @@ contract-check:
 docker-build:
 	docker build -t khuu:local .
 
-test-all: lint test build contract-check
+test-all: lint test contract-check

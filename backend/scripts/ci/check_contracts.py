@@ -76,6 +76,7 @@ def _read_text(path: Path) -> str:
 def validate_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
+    backend_root = repo_root / "backend"
 
     # 1. Validate all JSON fixtures exist and parse cleanly
     loaded: dict[str, Any] = {}
@@ -112,7 +113,7 @@ def validate_repo(repo_root: Path) -> list[str]:
     )
     try:
         source_map = {
-            rel: _read_text(repo_root / rel) for rel in source_files
+            rel: _read_text(backend_root / rel) for rel in source_files
         }
     except FileNotFoundError as exc:
         return [str(exc)]
@@ -173,15 +174,6 @@ def validate_repo(repo_root: Path) -> list[str]:
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
         if f"'{tts_id}'" not in source_map["server/shared/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing TTS backend: {tts_id}")
-    blueprint_path = repo_root / "firebase-blueprint.json"
-    if blueprint_path.is_file():
-        try:
-            blueprint = json.loads(blueprint_path.read_text(encoding="utf-8"))
-            if not isinstance(blueprint, dict):
-                errors.append("firebase-blueprint.json must contain a JSON object")
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"Invalid JSON in firebase-blueprint.json: {exc}")
-
     client_frames = loaded["ws_live_client_frames.json"].get("frames", [])
     client_types = {f.get("type") for f in client_frames if isinstance(f, dict)}
     for frame_type in REQUIRED_WS_CLIENT_FRAME_TYPES:
@@ -217,7 +209,7 @@ def validate_repo(repo_root: Path) -> list[str]:
 
 
 def main() -> int:
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     errors = validate_repo(repo_root)
     if errors:
         print("Contract validation FAILED:", file=sys.stderr)

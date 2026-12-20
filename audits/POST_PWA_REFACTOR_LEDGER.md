@@ -344,4 +344,42 @@ is clean after commit.
 
 ---
 
+## Wave 1C — CI Workflows & Single-Source Contract Fixtures
+
+- **Commit:** `7e292d9` + orchestrator integration patch (root `scripts/ci` parity
+  removal), subject `refactor(wave-1c): consolidate contract fixtures and clean PWA CI steps`.
+- Deleted duplicate `backend/contracts/fixtures/v1/` (9 fixtures) and the empty
+  `backend/contracts/` directory; root `contracts/fixtures/v1/` is now the single
+  source of truth.
+- Updated `backend/scripts/ci/check_contracts.py` (repo-root resolution fixed to
+  `parents[3]`, root fixture path, removed `firebase-blueprint.json` PWA check)
+  and `backend/scripts/ci/test_contracts.py` (root contracts + backend server
+  subset, no `backend/contracts` copies).
+- Updated `KhuuTests/ContractFixtureDecodingTests.swift` doc to reflect root
+  fixture bundling (decoding already reads bundled `v1/` subdirectory).
+- Cleaned `.github/workflows/ci.yml`, `backend-image.yml`, `ios-ci.yml`:
+  removed Vite/`npm run build` steps, obsolete PWA path triggers (`backend/src/**`,
+  `public/**`, `index.html`, `vite.config.ts`, `firebase-applet-config.json`),
+  and `backend/firebase-blueprint.json` manifest validation.
+- Cleaned root `Makefile` (removed Firebase blueprint JSON validation) and
+  `backend/Makefile` (removed Vite `build` target; `test-all: lint test contract-check`).
+- Updated `backend/scripts/ci/smoke_container.sh`: removed
+  `firebase-applet-config.json` existence check while retaining health/ready/auth/
+  JSON-404/dev-config checks.
+- **Orchestrator integration patch (out-of-scope coupling):** removed
+  `_validate_backend_fixture_parity()` and backend-fixture parity tests from root
+  `scripts/ci/check_contracts.py` / `scripts/ci/test_contracts.py`, and dropped
+  `backend/contracts` from the minimal-repo test copy.
+- **Verification:** root `python3 scripts/ci/check_contracts.py` PASS;
+  root unittest 15/15 OK; backend `check_contracts.py` PASS; backend unittest
+  8/8 OK; `make -C backend contract-check` PASS; YAML parse of `project.yml`,
+  all 3 workflows and 6 k8s manifests PASS; contract JSON fixtures parse PASS;
+  `bash -n backend/scripts/ci/smoke_container.sh` PASS; Docker container smoke
+  `khuu-smoke:wave1c` PASS.
+- **Residual coupling (handled next):** `backend/package.json` still has Vite/
+  parity scripts and deleted parity test glob; `backend/Dockerfile` still copies
+  PWA assets — both addressed in Wave 1A.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

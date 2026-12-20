@@ -273,15 +273,12 @@ jobs:
           bash -n scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
           shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
           python3 -c '
-          import glob, json, yaml
+          import glob, yaml
           files = ["project.yml"] + sorted(glob.glob(".github/workflows/*.yml")) + sorted(glob.glob("backend/infra/k8s/*.yaml"))
           for path in files:
               with open(path, "r", encoding="utf-8") as fh:
                   list(yaml.safe_load_all(fh))
               print(f"[OK] {path}")
-          with open("backend/firebase-blueprint.json", "r", encoding="utf-8") as fh:
-              json.load(fh)
-          print("[OK] backend/firebase-blueprint.json")
           '
 
       - name: Setup Node.js 24
@@ -302,12 +299,6 @@ jobs:
       - name: Test backend
         working-directory: backend
         run: npm test
-
-      - name: Build backend production web bundle
-        working-directory: backend
-        env:
-          VITE_WALKIE_BACKEND: server
-        run: npm run build
 
   publish-release:
     name: Publish GitHub Release & SideStore source.json
