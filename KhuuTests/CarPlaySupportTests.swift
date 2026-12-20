@@ -916,7 +916,7 @@ final class CarPlaySupportTests: XCTestCase {
 
         let baseSnapshot = makeKhuuCarPlaySnapshot()
         controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: true)
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { written.withLock { $0 }.count == 1 && reloads.withLock { $0 } == 1 }
         XCTAssertEqual(written.withLock { $0 }.count, 1)
         XCTAssertEqual(reloads.withLock { $0 }, 1)
         XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, true)
@@ -924,7 +924,7 @@ final class CarPlaySupportTests: XCTestCase {
 
         // Identical content (ignoring updatedAt) is deduplicated with zero writes/reloads.
         controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(written.withLock { $0 }.count, 1)
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
@@ -936,7 +936,7 @@ final class CarPlaySupportTests: XCTestCase {
         )
         controller.sync(snapshot: partialSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
         XCTAssertTrue(controller.hasPendingTrailingFlushForTesting)
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(written.withLock { $0 }.count, 1)
 
         // Returning to the last-sent payload cancels the pending trailing flush.
@@ -950,14 +950,14 @@ final class CarPlaySupportTests: XCTestCase {
             isSessionActive: true,
             immediate: false
         )
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { written.withLock { $0 }.count == 2 && reloads.withLock { $0 } == 2 }
         XCTAssertEqual(written.withLock { $0 }.count, 2)
         XCTAssertEqual(written.withLock { $0 }.last?.state.status, .muted)
         XCTAssertEqual(reloads.withLock { $0 }, 2)
 
         // Ending the session clears active state and stops the heartbeat.
         controller.markSessionEnded(lastSnapshot: baseSnapshot, previousTurn: nil)
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 3 }
         XCTAssertEqual(written.withLock { $0 }.count, 3)
         XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, false)
         XCTAssertEqual(reloads.withLock { $0 }, 3)
@@ -983,16 +983,27 @@ final class CarPlaySupportTests: XCTestCase {
         )
 
         cleanupController.markSessionEndedIfIdle()
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { staleWrites.withLock { $0 }.count == 1 && staleReloads.withLock { $0 } == 1 }
         XCTAssertEqual(staleWrites.withLock { $0 }.count, 1)
         XCTAssertEqual(staleStore.withLock { $0 }?.isSessionActive, false)
         XCTAssertEqual(staleReloads.withLock { $0 }, 1)
 
         // Already-idle installs are left untouched.
         cleanupController.markSessionEndedIfIdle()
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(staleWrites.withLock { $0 }.count, 1)
         XCTAssertEqual(staleReloads.withLock { $0 }, 1)
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutMs: Int = 2_000,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1_000.0
+        while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     private func makeWidgetContentState(
