@@ -164,8 +164,9 @@ public final class ConversationViewModel {
 
         self.settings = persistence.loadSettings()
         self.speakerMemory = persistence.loadSpeakerMemory()
-        self.turns = persistence.loadTurns()
-        self.committedTurnCount = self.turns.count
+        let loadedTurns = persistence.loadTurns()
+        self.turns = loadedTurns
+        self.committedTurnCount = loadedTurns.count
         self.devSettings = persistence.loadDevSettings()
         self.panesSwapped = persistence.loadPanesSwapped()
         self.sideBySide = persistence.loadSideBySide()
