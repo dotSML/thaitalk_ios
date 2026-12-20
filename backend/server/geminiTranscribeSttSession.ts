@@ -4,7 +4,7 @@ import {
   type LiveConnectConfig,
   type LiveServerMessage,
 } from '@google/genai';
-import type { SonioxStreamMessage, SonioxStreamToken } from '../src/utils/sonioxLiveLogic.ts';
+import type { SonioxStreamMessage, SonioxStreamToken } from './shared/utils/sonioxLiveLogic.ts';
 import { getGeminiBetaClient } from './geminiClient.ts';
 import {
   decodedBase64ByteLength,

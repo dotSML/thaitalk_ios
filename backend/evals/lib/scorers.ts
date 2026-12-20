@@ -1,4 +1,4 @@
-import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
+import { evaluateTranslationGuardrail } from '../../server/shared/utils/translationGuardrail.ts';
 import type {
   AsrScoreResult,
   DeterministicScoreResult,

@@ -2,29 +2,29 @@ import type { Express, Request, Response } from 'express';
 import {
   detectPrimaryLanguage,
   isForeignOrNoiseHallucination,
-} from '../src/utils/translationLogic.ts';
-import { SlidingWindowRateLimiter } from '../src/utils/requestResilience.ts';
+} from './shared/utils/translationLogic.ts';
+import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
 import {
   DEFAULT_LIVE_MODEL,
   DEFAULT_LIVE_TTS,
   LIVE_LLM_MODELS,
   LIVE_MODELS,
   LIVE_TTS_OPTIONS,
-} from '../src/utils/liveModels.ts';
+} from './shared/utils/liveModels.ts';
 import {
   DEFAULT_LIVE_STT,
   LIVE_STT_OPTIONS,
-} from '../src/utils/liveSttModels.ts';
-import { sanitizePartnerProfile } from '../src/utils/liveProtocolLogic.ts';
-import { sanitizeSpeakerMemory } from '../src/utils/speakerMemoryLogic.ts';
-import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
+} from './shared/utils/liveSttModels.ts';
+import { sanitizePartnerProfile } from './shared/utils/liveProtocolLogic.ts';
+import { sanitizeSpeakerMemory } from './shared/utils/speakerMemoryLogic.ts';
+import { isSonioxLiveEnabled } from './shared/utils/sonioxLiveLogic.ts';
 import type {
   ContextMessage,
   LanguageCode,
   PartnerLanguage,
   SpeakerGender,
   ToneRegister,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import {
   getServerReleaseInfo,
@@ -59,7 +59,7 @@ import {
   synthesizeNativeSpeech,
   transcribeVoiceAudio,
 } from './translationService.ts';
-import { evaluateTranslationGuardrail } from '../src/utils/translationGuardrail.ts';
+import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
 
 const MAX_VOICE_AUDIO_BASE64_LENGTH = 16_000_000; // ~12 MB raw audio ceiling
 const ALLOWED_AUDIO_MIME_TYPES = new Set([

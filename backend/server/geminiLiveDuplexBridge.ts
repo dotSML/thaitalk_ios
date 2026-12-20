@@ -5,7 +5,7 @@ import type {
   PartnerProfile,
   SpeakerGender,
   ToneRegister,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import {
   GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE,
   GEMINI_LIVE_DUPLEX_KEEPALIVE_INTERVAL_MS,
@@ -15,13 +15,13 @@ import {
   buildGeminiLiveDuplexInterpretationInstruction,
   resamplePcm16Base64ForDuplex,
   resolveDuplexLanguagePair,
-} from '../src/utils/geminiLiveDuplexLogic.ts';
+} from './shared/utils/geminiLiveDuplexLogic.ts';
 import type {
   ClientPlaybackStateEvent,
   SanitizedAmbientUpdate,
   SanitizedGatheringSpeakerUpdate,
   SanitizedMemoryUpdate,
-} from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/liveProtocolLogic.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
   LivePlaybackProgressEvent,

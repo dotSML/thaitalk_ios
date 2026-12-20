@@ -1,4 +1,4 @@
-import type { AnthropicThinkingMode } from '../src/types/translator.ts';
+import type { AnthropicThinkingMode } from './shared/types/translator.ts';
 
 const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_API_VERSION = '2026-10-21';

@@ -104,11 +104,11 @@ def validate_repo(repo_root: Path) -> list[str]:
         "server/translationService.ts",
         "server/sonioxSttSession.ts",
         "server/liveTranslators/sonioxDirectTurnTranslator.ts",
-        "src/types/translator.ts",
-        "src/utils/liveModels.ts",
-        "src/utils/liveProtocolLogic.ts",
-        "src/utils/sonioxLiveLogic.ts",
-        "src/utils/translationGuardrail.ts",
+        "server/shared/types/translator.ts",
+        "server/shared/utils/liveModels.ts",
+        "server/shared/utils/liveProtocolLogic.ts",
+        "server/shared/utils/sonioxLiveLogic.ts",
+        "server/shared/utils/translationGuardrail.ts",
     )
     try:
         source_map = {
@@ -162,16 +162,16 @@ def validate_repo(repo_root: Path) -> list[str]:
     for model_id in REQUIRED_LIVE_MODELS:
         if model_id not in model_ids:
             errors.append(f"http_live_capabilities.json missing model: {model_id}")
-        if f"'{model_id}'" not in source_map["src/utils/liveModels.ts"] and f'"{model_id}"' not in source_map["src/utils/liveModels.ts"]:
+        if f"'{model_id}'" not in source_map["server/shared/utils/liveModels.ts"] and f'"{model_id}"' not in source_map["server/shared/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing model catalog entry: {model_id}")
     for provider in REQUIRED_LIVE_PROVIDERS:
         if provider == "apple":
-            if "'apple'" not in source_map["src/types/translator.ts"] and '"apple"' not in source_map["src/utils/liveModels.ts"]:
+            if "'apple'" not in source_map["server/shared/types/translator.ts"] and '"apple"' not in source_map["server/shared/utils/liveModels.ts"]:
                 errors.append("Backend missing apple provider support")
-        elif f"'{provider}'" not in source_map["src/utils/liveModels.ts"] and f'"{provider}"' not in source_map["src/utils/liveModels.ts"]:
+        elif f"'{provider}'" not in source_map["server/shared/utils/liveModels.ts"] and f'"{provider}"' not in source_map["server/shared/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing provider support: {provider}")
     for tts_id in ("gemini-3.8-tts", "soniox-tts-rt-v2"):
-        if f"'{tts_id}'" not in source_map["src/utils/liveModels.ts"]:
+        if f"'{tts_id}'" not in source_map["server/shared/utils/liveModels.ts"]:
             errors.append(f"liveModels.ts missing TTS backend: {tts_id}")
     blueprint_path = repo_root / "firebase-blueprint.json"
     if blueprint_path.is_file():
@@ -197,7 +197,7 @@ def validate_repo(repo_root: Path) -> list[str]:
         if frame_type not in ts_sources:
             errors.append(f"Backend missing server frame emission: {frame_type}")
 
-    if "enable_agent_text_input" not in source_map["src/utils/sonioxLiveLogic.ts"]:
+    if "enable_agent_text_input" not in source_map["server/shared/utils/sonioxLiveLogic.ts"]:
         errors.append("sonioxLiveLogic.ts missing enable_agent_text_input")
     if "type: 'agent_text'" not in source_map["server/sonioxSttSession.ts"]:
         errors.append("sonioxSttSession.ts missing agent_text frame emission")
@@ -210,7 +210,7 @@ def validate_repo(repo_root: Path) -> list[str]:
     if "connectGeminiLiveTranslateBridge" not in source_map["server/unifiedLiveBridge.ts"]:
         errors.append("unifiedLiveBridge.ts missing Gemini Live Translate branch")
     for reason in REQUIRED_GUARDRAIL_REASONS:
-        if f"'{reason}'" not in source_map["src/utils/translationGuardrail.ts"] and f'"{reason}"' not in source_map["src/utils/translationGuardrail.ts"]:
+        if f"'{reason}'" not in source_map["server/shared/utils/translationGuardrail.ts"] and f'"{reason}"' not in source_map["server/shared/utils/translationGuardrail.ts"]:
             errors.append(f"translationGuardrail.ts missing reason: {reason}")
 
     return errors

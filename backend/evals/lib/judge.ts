@@ -1,6 +1,6 @@
 import { ThinkingLevel, Type } from '@google/genai';
 import type { ResolvedEvalCase, JudgeScoreResult } from './types.ts';
-import { withAbortableTimeout } from '../../src/utils/requestResilience.ts';
+import { withAbortableTimeout } from '../../server/shared/utils/requestResilience.ts';
 import { getGeminiClient } from '../../server/geminiClient.ts';
 import {
   openAnthropicTextStream,

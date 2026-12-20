@@ -9,8 +9,8 @@ import type {
   SpeakerGender,
   SpeakerMemory,
   ToneRegister,
-} from '../../src/types/translator.ts';
-import type { PartnerProfile } from '../../src/utils/translationPrompts.ts';
+} from '../../server/shared/types/translator.ts';
+import type { PartnerProfile } from '../../server/shared/utils/translationPrompts.ts';
 import type {
   EvalCase,
   EvalLang,

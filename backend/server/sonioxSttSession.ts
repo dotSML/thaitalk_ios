@@ -1,11 +1,11 @@
 import { WebSocket } from 'ws';
-import type { LiveHealthEvent } from '../src/types/translator.ts';
+import type { LiveHealthEvent } from './shared/types/translator.ts';
 import {
   SONIOX_EU_WS_URL,
   SONIOX_GLOBAL_WS_URL,
   type SonioxLiveStartPayload,
   type SonioxStreamMessage,
-} from '../src/utils/sonioxLiveLogic.ts';
+} from './shared/utils/sonioxLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import type { LiveSttSession, SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts';

@@ -35,8 +35,8 @@ import type {
 import { isGeminiConfigured } from '../server/geminiClient.ts';
 import { isAnthropicConfigured } from '../server/anthropicClient.ts';
 import { isOpenRouterConfigured } from '../server/openrouterClient.ts';
-import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
-import { getLiveModelSpec } from '../src/utils/liveModels.ts';
+import { isSonioxLiveEnabled } from '../server/shared/utils/sonioxLiveLogic.ts';
+import { getLiveModelSpec } from '../server/shared/utils/liveModels.ts';
 import { JUDGE_PROMPT_VERSION } from './lib/judge.ts';
 
 const HARNESS_VERSION = '1.0.0';

@@ -3,12 +3,12 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import path from 'path';
 import { WebSocket } from 'ws';
-import type { LiveTurnTelemetry } from '../../../src/types/translator.ts';
+import type { LiveTurnTelemetry } from '../../../server/shared/types/translator.ts';
 import {
   DEFAULT_LIVE_TTS,
   getLiveModelSpec,
   isLiveModelId,
-} from '../../../src/utils/liveModels.ts';
+} from '../../../server/shared/utils/liveModels.ts';
 import {
   attachLiveTranslateWebSocket,
   type AttachLiveTranslateOptions,

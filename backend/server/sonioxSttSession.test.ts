@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { buildSonioxLiveStartConfig } from '../src/utils/sonioxLiveLogic.ts';
+import { buildSonioxLiveStartConfig } from './shared/utils/sonioxLiveLogic.ts';
 import { SonioxSttSession } from './sonioxSttSession.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 

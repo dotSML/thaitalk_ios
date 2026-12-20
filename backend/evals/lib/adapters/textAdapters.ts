@@ -7,14 +7,14 @@ import type {
 import type {
   LiveModelId,
   SpeakerMemory,
-} from '../../../src/types/translator.ts';
+} from '../../../server/shared/types/translator.ts';
 import {
   LIVE_MODELS,
   getLiveModelSpec,
   isLiveModelId,
-} from '../../../src/utils/liveModels.ts';
-import { parseGlossaryTerms } from '../../../src/utils/liveProtocolLogic.ts';
-import { resolveSonioxFastSpeakerGender } from '../../../src/utils/sonioxFastLiveLogic.ts';
+} from '../../../server/shared/utils/liveModels.ts';
+import { parseGlossaryTerms } from '../../../server/shared/utils/liveProtocolLogic.ts';
+import { resolveSonioxFastSpeakerGender } from '../../../server/shared/utils/sonioxFastLiveLogic.ts';
 import {
   buildLiveLlmTurnPrompts,
   toGeminiThinkingLevel,

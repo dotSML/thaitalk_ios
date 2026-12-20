@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as webpush from 'web-push';
-import { withTimeout } from '../src/utils/requestResilience.ts';
+import { withTimeout } from './shared/utils/requestResilience.ts';
 import {
   clampString,
   isValidRoomCode,
@@ -10,7 +10,7 @@ import {
   normalizeRoomCode,
   sanitizeVapidKey,
   sanitizeVapidSubject,
-} from '../src/utils/walkieLogic.ts';
+} from './shared/utils/walkieLogic.ts';
 
 interface VapidState {
   publicKey: string;

@@ -7,14 +7,14 @@ import type {
   PartnerLanguage,
   SpeakerGender,
   ToneRegister,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import type {
   WalkieMemberSlot,
   WalkieMemberStatus,
   WalkieMessage,
   WalkieRoom,
   WalkieRoomMember,
-} from '../src/types/walkie.ts';
+} from './shared/types/walkie.ts';
 import {
   clampString,
   createReverseChronoMessageId,
@@ -24,7 +24,7 @@ import {
   isValidRoomCode,
   normalizeAllowedPushEndpoint,
   normalizeRoomCode,
-} from '../src/utils/walkieLogic.ts';
+} from './shared/utils/walkieLogic.ts';
 
 const MAX_MESSAGES_PER_ROOM = 200;
 const MAX_CLIENT_CLOCK_PAST_MS = 24 * 60 * 60 * 1000;

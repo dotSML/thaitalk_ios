@@ -2,17 +2,17 @@ import type {
   ContextMessage,
   LanguageCode,
   PartnerLanguage,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import {
   isInterpreterMetaCommentary,
   isSameLanguageEcho,
-} from '../src/utils/liveTranscriptLogic.ts';
+} from './shared/utils/liveTranscriptLogic.ts';
 import {
   isInvalidLiveTranslationOutput,
   isStaleContextParrotOutput,
   shouldReleaseLiveOpeningBuffer,
-} from '../src/utils/sonioxLiveLogic.ts';
-import { evaluateTranslationGuardrail } from '../src/utils/translationGuardrail.ts';
+} from './shared/utils/sonioxLiveLogic.ts';
+import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
 
 /** Maximum time audio may be held waiting for a matching validated transcript. */
 export const LIVE_AUDIO_HOLD_BUDGET_MS = 400;

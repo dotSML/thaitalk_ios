@@ -7,20 +7,20 @@ import type {
   ContextMessage,
   LanguageCode,
   SpeakerGender,
-} from '../../src/types/translator.ts';
+} from '../shared/types/translator.ts';
 import {
   estimatePcm16ChunksDurationMs,
   extractPcmChunksFromWavBase64,
-} from '../../src/utils/audioCodec.ts';
-import { computePcm16Base64Rms } from '../../src/utils/audioPlaybackLogic.ts';
-import { buildLiveSessionModelName } from '../../src/utils/liveModels.ts';
-import { DEFAULT_LIVE_STT, getLiveSttSessionPrefix, parseLiveStt } from '../../src/utils/liveSttModels.ts';
-import { LIVE_CONTEXT_WINDOW_COMPRESSION } from '../../src/utils/liveProtocolLogic.ts';
+} from '../shared/utils/audioCodec.ts';
+import { computePcm16Base64Rms } from '../shared/utils/audioPlaybackLogic.ts';
+import { buildLiveSessionModelName } from '../shared/utils/liveModels.ts';
+import { DEFAULT_LIVE_STT, getLiveSttSessionPrefix, parseLiveStt } from '../shared/utils/liveSttModels.ts';
+import { LIVE_CONTEXT_WINDOW_COMPRESSION } from '../shared/utils/liveProtocolLogic.ts';
 import {
   LIVE_TURN_MAX_TOTAL_MS,
   computeActivityBoundedTimeoutMs,
   resolveSonioxGeminiTurnTimeoutMs,
-} from '../../src/utils/requestResilience.ts';
+} from '../shared/utils/requestResilience.ts';
 import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
@@ -30,7 +30,7 @@ import {
   shouldBufferShortTurnOutput,
   type SonioxGeminiSlotConfig,
   type SonioxGeminiSlotId,
-} from '../../src/utils/sonioxLiveLogic.ts';
+} from '../shared/utils/sonioxLiveLogic.ts';
 import {
   decodedBase64ByteLength,
   evaluateLiveOutputGate,

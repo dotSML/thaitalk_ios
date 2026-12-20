@@ -3,28 +3,28 @@ import type {
   LanguageCode,
   SpeakerGender,
   ToneRegister,
-} from '../../src/types/translator.ts';
+} from '../shared/types/translator.ts';
 import {
   buildLiveSessionModelName,
   getLiveModelSpec,
   parseLiveModel,
   parseLiveTts,
   resolveLoadShedLiveConfig,
-} from '../../src/utils/liveModels.ts';
+} from '../shared/utils/liveModels.ts';
 import {
   DEFAULT_LIVE_STT,
   parseLiveStt,
-} from '../../src/utils/liveSttModels.ts';
+} from '../shared/utils/liveSttModels.ts';
 import {
   cleanLiveTranscript,
   deloopTranscript,
-} from '../../src/utils/liveTranscriptLogic.ts';
-import { resolveNativeTtsModel } from '../../src/utils/requestResilience.ts';
+} from '../shared/utils/liveTranscriptLogic.ts';
+import { resolveNativeTtsModel } from '../shared/utils/requestResilience.ts';
 import {
   checkEntitySurvival,
   extractStreamingTtsChunk,
   shouldBufferShortTurnOutput,
-} from '../../src/utils/sonioxLiveLogic.ts';
+} from '../shared/utils/sonioxLiveLogic.ts';
 import {
   evaluateLiveOutputGate,
   shouldReleaseLiveOutputBuffer,
@@ -32,7 +32,7 @@ import {
 import {
   resolveSonioxFastSpeakerGender,
   resolveSonioxTtsVoice,
-} from '../../src/utils/sonioxFastLiveLogic.ts';
+} from '../shared/utils/sonioxFastLiveLogic.ts';
 import { isGeminiConfigured } from '../geminiClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,

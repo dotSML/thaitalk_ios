@@ -6,7 +6,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   fetchWithTimeout,
   resolveTrustedClientIp,
-} from '../src/utils/requestResilience.ts';
+} from './shared/utils/requestResilience.ts';
 
 const FIREBASE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';

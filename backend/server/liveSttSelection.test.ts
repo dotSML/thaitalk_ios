@@ -6,7 +6,7 @@ import { WebSocket } from 'ws';
 import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 import type { SonioxLiveBridgeController } from './liveBridgeTypes.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
-import { buildLiveSessionModelName } from '../src/utils/liveModels.ts';
+import { buildLiveSessionModelName } from './shared/utils/liveModels.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {

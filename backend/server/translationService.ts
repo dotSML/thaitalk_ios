@@ -7,9 +7,9 @@ import {
   isForeignOrNoiseHallucination,
   parseTranslationResponse,
   resolveVoiceNameForGender,
-} from '../src/utils/translationLogic.ts';
+} from './shared/utils/translationLogic.ts';
 import { evaluateLiveOutputGate } from './liveOutputGate.ts';
-import type { PartnerProfile } from '../src/utils/translationPrompts.ts';
+import type { PartnerProfile } from './shared/utils/translationPrompts.ts';
 import type {
   AnthropicThinkingMode,
   ContextMessage,
@@ -21,13 +21,13 @@ import type {
   SpeakerGender,
   SpeakerMemory,
   ToneRegister,
-} from '../src/types/translator.ts';
-import { assembleWavFromAudioParts } from '../src/utils/audioCodec.ts';
+} from './shared/types/translator.ts';
+import { assembleWavFromAudioParts } from './shared/utils/audioCodec.ts';
 import {
   getLiveModelSpec,
   isLiveLlmModelId,
   resolveLoadShedLiveConfig,
-} from '../src/utils/liveModels.ts';
+} from './shared/utils/liveModels.ts';
 import {
   resolveNativeTtsModel,
   resolveTtsTimeoutMs,
@@ -35,7 +35,7 @@ import {
   shouldFallbackTranslationError,
   withAbortableTimeout,
   withTimeout,
-} from '../src/utils/requestResilience.ts';
+} from './shared/utils/requestResilience.ts';
 import { openAnthropicTextStream } from './anthropicClient.ts';
 import { getGeminiBetaClient, getGeminiClient } from './geminiClient.ts';
 import { openOpenRouterTextStream } from './openrouterClient.ts';

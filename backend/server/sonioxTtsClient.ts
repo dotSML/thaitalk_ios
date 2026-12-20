@@ -1,5 +1,5 @@
 import { WebSocket } from 'ws';
-import type { LanguageCode } from '../src/types/translator.ts';
+import type { LanguageCode } from './shared/types/translator.ts';
 import {
   SONIOX_TTS_EU_WS_URL,
   SONIOX_TTS_GLOBAL_WS_URL,
@@ -7,7 +7,7 @@ import {
   buildSonioxTtsStreamConfig,
   buildSonioxTtsTextChunk,
   parseSonioxTtsServerMessage,
-} from '../src/utils/sonioxFastLiveLogic.ts';
+} from './shared/utils/sonioxFastLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 
 export type SonioxRegion = 'eu' | 'global';

@@ -1,5 +1,5 @@
 import { GoogleGenAI, Modality, type LiveConnectConfig } from '@google/genai';
-import type { LanguageCode, ToneRegister } from '../src/types/translator.ts';
+import type { LanguageCode, ToneRegister } from './shared/types/translator.ts';
 import {
   DEFAULT_GEMINI_LIVE_TRANSLATE_MODEL,
   GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC,
@@ -10,9 +10,9 @@ import {
   buildGeminiLiveTranslateInstruction,
   geminiLiveTranslateBackoffMs,
   resolveGeminiLiveTranslateModel,
-} from '../src/utils/geminiLiveTranslateLogic.ts';
-import { resamplePcm16Base64ForDuplex } from '../src/utils/geminiLiveDuplexLogic.ts';
-import { detectPrimaryLanguage } from '../src/utils/liveTranscriptLogic.ts';
+} from './shared/utils/geminiLiveTranslateLogic.ts';
+import { resamplePcm16Base64ForDuplex } from './shared/utils/geminiLiveDuplexLogic.ts';
+import { detectPrimaryLanguage } from './shared/utils/liveTranscriptLogic.ts';
 import {
   evaluateLiveOutputGate,
   LIVE_AUDIO_HOLD_BUDGET_MS,

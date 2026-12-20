@@ -3,7 +3,7 @@ import test from 'node:test';
 import type {
   LanguageCode,
   LiveTurnTelemetry,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import {
   connectGeminiLiveDuplexBridge,
   type DuplexSessionLike,

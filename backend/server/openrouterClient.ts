@@ -1,4 +1,4 @@
-import type { OpenRouterServiceTier } from '../src/types/translator.ts';
+import type { OpenRouterServiceTier } from './shared/types/translator.ts';
 
 const OPENROUTER_CHAT_COMPLETIONS_URL =
   'https://openrouter.ai/api/v1/chat/completions';

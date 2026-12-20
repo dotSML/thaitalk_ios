@@ -10,11 +10,11 @@ import type {
   SpeakerMemory,
   ToneRegister,
   UncertainSpan,
-} from '../../src/types/translator.ts';
+} from '../shared/types/translator.ts';
 import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
-} from '../../src/utils/sonioxLiveLogic.ts';
+} from '../shared/utils/sonioxLiveLogic.ts';
 
 export function toGeminiThinkingLevel(level: LiveThinkingLevel): ThinkingLevel {
   switch (level) {

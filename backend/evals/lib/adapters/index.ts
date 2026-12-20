@@ -1,9 +1,9 @@
-import type { LiveModelId } from '../../../src/types/translator.ts';
+import type { LiveModelId } from '../../../server/shared/types/translator.ts';
 import {
   LIVE_MODELS,
   getLiveModelSpec,
   isLiveModelId,
-} from '../../../src/utils/liveModels.ts';
+} from '../../../server/shared/utils/liveModels.ts';
 import type {
   EvalTier,
   EvalVariantInfo,

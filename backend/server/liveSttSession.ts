@@ -1,5 +1,5 @@
-import type { LiveSttBackend, PartnerLanguage, LiveDirection } from '../src/types/translator.ts';
-import type { SonioxLiveStartPayload } from '../src/utils/sonioxLiveLogic.ts';
+import type { LiveSttBackend, PartnerLanguage, LiveDirection } from './shared/types/translator.ts';
+import type { SonioxLiveStartPayload } from './shared/utils/sonioxLiveLogic.ts';
 import type {
   LiveSttSession,
   ConnectUnifiedLiveBridgeOptions,

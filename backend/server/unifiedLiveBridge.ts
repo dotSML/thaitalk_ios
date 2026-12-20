@@ -11,8 +11,8 @@ import type {
   SpeakerMemory,
   ToneRegister,
   UncertainSpan,
-} from '../src/types/translator.ts';
-import { estimatePcm16ChunksDurationMs } from '../src/utils/audioCodec.ts';
+} from './shared/types/translator.ts';
+import { estimatePcm16ChunksDurationMs } from './shared/utils/audioCodec.ts';
 import {
   SERVER_SESSION_ONLY_KEYS,
   isGeminiTtsVoice,
@@ -22,20 +22,20 @@ import {
   type GeminiTtsVoice,
   type ServerDevConfig,
   type SonioxTtsVoice,
-} from '../src/utils/devSettings.ts';
+} from './shared/utils/devSettings.ts';
 import {
   GATHERING_RING_BUFFER_DEFAULT_MS,
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
-} from '../src/utils/gatheringLogic.ts';
-import { getLiveModelSpec, parseLiveModel } from '../src/utils/liveModels.ts';
+} from './shared/utils/gatheringLogic.ts';
+import { getLiveModelSpec, parseLiveModel } from './shared/utils/liveModels.ts';
 import {
   parseGlossaryTerms,
   type ClientPlaybackStateEvent,
   type SanitizedAmbientUpdate,
   type SanitizedGatheringSpeakerUpdate,
   type SanitizedMemoryUpdate,
-} from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/liveProtocolLogic.ts';
 import {
   cleanLiveTranscript,
   deloopTranscript,
@@ -43,7 +43,7 @@ import {
   isConfidenceGatedPhantom,
   isForeignOrNoiseHallucination,
   isShortTurnRatePhantom,
-} from '../src/utils/liveTranscriptLogic.ts';
+} from './shared/utils/liveTranscriptLogic.ts';
 import {
   SonioxLanguageLaneRouter,
   SpokenAudioTurnSequencer,
@@ -51,11 +51,11 @@ import {
   detectEchoOscillation,
   resolveOutputLane,
   type SonioxLaneId,
-} from '../src/utils/sonioxDuplexLogic.ts';
+} from './shared/utils/sonioxDuplexLogic.ts';
 import {
   SONIOX_TTS_SAMPLE_RATE,
   buildSonioxFastStartConfig,
-} from '../src/utils/sonioxFastLiveLogic.ts';
+} from './shared/utils/sonioxFastLiveLogic.ts';
 import {
   SonioxSessionContextTracker,
   buildSonioxLiveStartConfig,
@@ -66,7 +66,7 @@ import {
   type CompletedSonioxTurn,
   type SonioxLiveConfigParams,
   type SonioxStreamMessage,
-} from '../src/utils/sonioxLiveLogic.ts';
+} from './shared/utils/sonioxLiveLogic.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
   DispatchedLiveTurnTask,
@@ -90,8 +90,8 @@ import {
 import {
   DEFAULT_LIVE_STT,
   parseLiveStt,
-} from '../src/utils/liveSttModels.ts';
-import type { LiveSttBackend } from '../src/types/translator.ts';
+} from './shared/utils/liveSttModels.ts';
+import type { LiveSttBackend } from './shared/types/translator.ts';
 import {
   connectLiveSttSession,
   resolveGeminiTranscribeLanguageCodes,

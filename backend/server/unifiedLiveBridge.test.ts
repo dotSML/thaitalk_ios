@@ -4,12 +4,12 @@ import http from 'http';
 import type { AddressInfo } from 'net';
 import { ThinkingLevel, type LiveServerMessage } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
-import { float32ToInt16Base64, pcmChunksToWavBase64 } from '../src/utils/audioCodec.ts';
+import { float32ToInt16Base64, pcmChunksToWavBase64 } from './shared/utils/audioCodec.ts';
 import type {
   GatheringSpeakerProfile,
   LiveHealthEvent,
   LiveTurnTelemetry,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import type {
   LiveBargeInEvent,
   LiveInputTranscriptMeta,

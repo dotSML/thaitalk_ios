@@ -1,0 +1,307 @@
+# Khuu Post-PWA Refactor Ledger
+
+Append-only wave log for the Khuu post-PWA refactor. Each wave records its scope,
+evidence, decisions, and verification results so later waves can rely on prior
+facts without re-discovery.
+
+- **Base commit:** `2af6bbd` (`chore(release): v1.9.88`, branch `main`)
+- **Wave 0 date:** 2026-12-21
+- **Wave 0 commit subject:** `refactor(wave-0): rescue server shared modules and record pre-flight`
+
+---
+
+## Wave 0 — Scout & Pre-Flight Discovery
+
+### 0.1 Summary
+
+- Verified the Linux development/build toolchain and the remote macOS CI path.
+- Documented deployment targets and XcodeGen/SwiftPM source registration rules.
+- Confirmed the 9 contract fixtures under `contracts/fixtures/v1/` and
+  `backend/contracts/fixtures/v1/` are byte-for-byte identical and inventoried
+  every active reference.
+- Computed the server + evals + contract-checker dependency closure from
+  `backend/src/types/**` and `backend/src/utils/**` (23 modules), copied it plus
+  20 test files into `backend/server/shared/{types,utils}/`, and repointed server,
+  evals, and backend contract CI scripts to the new shared source of truth.
+- Left `backend/src/**`, `Khuu/**`, `Packages/**`, `.github/**`, `backend/package.json`,
+  and all other out-of-scope paths untouched. `backend/src/**` remains for the legacy
+  PWA during Wave 0 and is scheduled for removal in Wave 1A.
+- All Wave 0 verification commands pass on the Linux host, including the optional
+  Docker container smoke test.
+
+### 0.2 Host & Build Toolchain
+
+| Item | Observed value |
+|---|---|
+| Host | Linux `fedora` 7.3.8-300.fc45.x86_64 (`x86_64`, GNU/Linux) |
+| Swift | `swift-6.4.3-RELEASE`, target `x86_64-unknown-linux-gnu` |
+| Node | `v24.15.0` |
+| npm | `11.12.1` |
+| Python | `3.15.2` |
+| GitHub CLI | `gh 2.69.0`, authenticated as `dotSML` (SSH git protocol) |
+| Docker | `Docker version 29.10.1, build c48360f`, daemon **up** |
+| Local Xcode tooling | No `xcodebuild`; no local `xcodegen` (not installed on Linux) |
+| ShellCheck | Not installed locally (CI runs `shellcheck -S warning`) |
+| Root `Makefile` targets | `contract-check`, `swift-parse`, `preflight`, `test-all` |
+| Backend `Makefile` targets | `lint`, `test`, `build`, `contract-check`, `docker-build`, `test-all` |
+| Release skill | `.agents/skills/build-and-download-ipa/SKILL.md` present, with helper `.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh` |
+
+Release skill behavior (reference for remote verification): bumps
+`MARKETING_VERSION` in `project.yml` and backend version files (unless
+`--no-bump`/`--version`), commits all local changes, pushes `origin/main`,
+dispatches `.github/workflows/ios-ci.yml` via `workflow_dispatch`, watches the
+run, downloads + SHA-256 verifies `dist/Khuu.ipa`, and conditionally builds,
+pushes, and rolls out the immutable backend Docker image.
+
+### 0.3 Verification Commands
+
+#### Linux host (executed in Wave 0)
+
+| Command | Purpose | Wave 0 result |
+|---|---|---|
+| `swift test --package-path Packages/KhuuCore` | Native SwiftPM KhuuCore test suite on Linux | **PASS** — 179 tests in 23 suites passed (2 known disabled repro tests `BUG-002`/`BUG-003` skipped) |
+| `make swift-parse` | `swiftc -parse` syntax check over `Khuu`, `KhuuTests`, `KhuuWidgets`, `Packages/KhuuCore/Sources`, `Packages/KhuuCore/Tests` (from `Makefile`) | **PASS** — `Swift parse check PASSED.` |
+| `cd backend && npx tsc --noEmit` | Backend TypeScript strict typecheck | **PASS** (clean, no diagnostics) |
+| `cd backend && npm test` | `tsx --test` over `src/**/*.test.ts`, `server/**/*.test.ts`, `scripts/generate_parity_traces.test.ts`, then `evals/**/*.test.ts` | **PASS** — 862 + 50 = 912 tests passed, 0 failed |
+| `cd backend && npm run lint` | `tsc --noEmit && oxlint --type-aware && eslint .` | **PASS** |
+| `python3 scripts/ci/check_contracts.py` | Root iOS contract + packaging validator | **PASS** — `9 fixtures + Swift/iOS packaging checks` |
+| `python3 -m unittest discover -s scripts/ci -p "test_*.py" -v` | Root CI script unit tests | **PASS** — 17 tests OK |
+| `python3 backend/scripts/ci/check_contracts.py` | Backend TS contract validator | **PASS** — `9 fixtures + TS backend route checks` |
+| `python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v` | Backend CI script unit tests | **PASS** — 8 tests OK |
+| `bash backend/scripts/ci/smoke_container.sh khuu-smoke:wave0` | Optional Docker build + fail-closed/auth container smoke test (daemon was available) | **PASS** — `Container smoke checks passed for khuu-smoke:wave0` |
+
+Note: `Makefile` `preflight` chains `contract-check` (the four Python contract
+commands plus shell syntax/ShellCheck and YAML/JSON manifest validation) and
+`swift-parse`. CI also validates shell syntax and manifests; local host lacks
+`shellcheck` (documented fallback in `Makefile`).
+
+#### Remote macOS verification path (no local `xcodebuild`)
+
+`.github/workflows/ios-ci.yml` defines `build-and-test` on `macos-26` (Xcode
+26.2+) and `verify-linux` on `ubuntu-latest`:
+
+1. macOS CI selects the newest Xcode 26.x, installs XcodeGen, and runs
+   `xcodegen generate --spec project.yml` (no committed `.xcodeproj`; it is
+   gitignored).
+2. Runs `swift test --package-path Packages/KhuuCore`.
+3. Selects an available iOS 26.2+ iPhone Simulator and runs
+   `xcodebuild test -project Khuu.xcodeproj -scheme Khuu -destination "platform=iOS Simulator,id=<UDID>" -enableCodeCoverage YES -resultBundlePath ... CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`.
+4. Archives Release with `xcodebuild archive -project Khuu.xcodeproj -scheme Khuu -configuration Release -destination "generic/platform=iOS" ...`, verifies assets/widget/fonts/version parity, and packages `dist/Khuu.ipa`.
+5. `verify-linux` runs the contract scripts, backend `npm ci`, `npm run lint`,
+   `npm test`, and production Vite build.
+6. Dispatch/build via GitHub CLI or helper:
+   - `gh workflow run ios-ci.yml -R dotSML/thaitalk_ios --ref main -f publish_release=true` (or `false` for artifact-only)
+   - `./.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh`
+   - Inspect failures with `gh run view <RUN_ID> --log-failed`.
+
+### 0.4 Deployment Targets & Project Structure
+
+**`project.yml` (XcodeGen):**
+
+- `name: Khuu`; `options.deploymentTarget.iOS: "26.2"`; `xcodeVersion: "26.2"`;
+  `minimumXcodeGenVersion: "2.40.0"`; `createIntermediateGroups: true`;
+  `bundleIdPrefix: ee.personal`.
+- Base settings: `SWIFT_VERSION: "6.0"`, `SWIFT_STRICT_CONCURRENCY: complete`,
+  `IPHONEOS_DEPLOYMENT_TARGET: "26.2"`, `TARGETED_DEVICE_FAMILY: "1,2"`,
+  `SUPPORTS_MACCATALYST: NO`, `MARKETING_VERSION: "1.9.88"`,
+  `CODE_SIGNING_ALLOWED: "NO"`. No committed `.xcodeproj` (ignored by `.gitignore`).
+- Targets: `Khuu` (iOS app, deployment target `26.2`, depends on local package
+  `KhuuCore` and embedded `KhuuWidgets`), `KhuuWidgets` (iOS app extension,
+  `26.2`), `KhuuTests` (iOS unit-test bundle, `26.2`, depends on `KhuuCore` +
+  `Khuu`, hosts on `Khuu.app`, bundles `contracts/fixtures/v1` as a `folder`
+  resource). Scheme `Khuu` builds/tests `KhuuTests` and archives Release.
+- Both `Khuu` and `KhuuWidgets` set `SWIFT_EMIT_LOC_STRINGS: YES`.
+
+**`Packages/KhuuCore` (SwiftPM):**
+
+- `swift-tools-version: 6.0`; platforms `.iOS("18.0")` and `.macOS("14.0")`;
+  `swiftLanguageModes: [.v6]`.
+- Path-based targets: `KhuuCore` at `Sources/KhuuCore`; `KhuuCoreTests` at
+  `Tests/KhuuCoreTests` with `resources: [.copy("Fixtures")]`.
+
+**Source/resource registration (no hand-edited `.pbxproj`):**
+
+- XcodeGen target source `sources: - path: Khuu` recursively auto-includes new
+  Swift files under `Khuu/` on the next `xcodegen generate` (only
+  `App/Info.plist` and `App/Khuu.entitlements` are excluded from the `Khuu`
+  target; `createIntermediateGroups: true` mirrors directories). Partial overlap
+  files for the widget target are listed explicitly (`Khuu/Shared/*.swift` and
+  `Khuu/Resources/Fonts` as resources).
+- New resources under `Khuu/Resources` are picked up by XcodeGen folder sources
+  and classified by extension/build phase. `.xcstrings` String Catalog support
+  was added in XcodeGen 2.39.0 (changelog: “Added support for `.xcstrings`
+  String Catalogs”); this project requires XcodeGen ≥ 2.40.0 and Xcode 26.2,
+  and XcodeGen guesses the build phase from the file extension (String Catalogs
+  are resources). The repo currently contains **0** `.xcstrings`/`.strings`
+  files; `SWIFT_EMIT_LOC_STRINGS: YES` is already enabled on app + widget. No
+  `project.yml` edit is required for new `.swift`/`.xcstrings` files under
+  `Khuu/`, only regeneration on macOS CI/local.
+- KhuuCore SwiftPM auto-discovers new `.swift` files under `Sources/KhuuCore`
+  and `Tests/KhuuCoreTests`; `Package.swift` only needs edits for new targets or
+  resource declarations (new fixtures under `Tests/KhuuCoreTests/Fixtures` are
+  already covered by `.copy("Fixtures")`).
+- KhuuTests automatically includes new `.swift` files under `KhuuTests/`; new
+  test source files under `KhuuTests/` need no project edit. Contract fixtures
+  remain registered via `project.yml`.
+
+### 0.5 Contract Fixtures
+
+Both directories contain the same 9 JSON files and are currently byte-for-byte
+identical (SHA-256 verified locally on both paths):
+
+| Fixture | Bytes | SHA-256 | Root vs backend |
+|---|---:|---|---|
+| `http_live_capabilities.json` | 4237 | `d067c43d0744b2237c2f03af8df450c87c8768da4522829f7ed2fd3463d947f1` | IDENTICAL |
+| `http_phonetic_enrich.json` | 156 | `24459eceacf404f5ce20afae947d44c1c6304fdbb498bf46659310d50eeac436` | IDENTICAL |
+| `http_translate.json` | 1194 | `1df886eb6de38d3c1fc36d5759b7dee4c2395b07581820f36534f5d6bb3a16b4` | IDENTICAL |
+| `http_tts.json` | 286 | `778ada22d45508ff5f65c1befd3db0d0eff9d441d2169be577d0649af2d143fe` | IDENTICAL |
+| `http_voice_turn.json` | 939 | `347eaf323ea550eacdf0f07c4555474bd1b443cb508653564f4c237652ffeca2` | IDENTICAL |
+| `http_walkie_room.json` | 1403 | `2e9cdfbfd47c8023c35214c7aa532714598c861068c59d7190005bcf4fc50eaa` | IDENTICAL |
+| `ws_live_client_frames.json` | 2695 | `ada425b31e6aeb2ade5f90609adecd67152ecd7205923408a562249af7180bae` | IDENTICAL |
+| `ws_live_server_frames.json` | 3413 | `0676ea6cdf0aa0e14224349e073ff6d95ed10e374564d64f7ec19d3d438e519d` | IDENTICAL |
+| `ws_walkie_frames.json` | 3047 | `873820bc66ebc35f436e56f5bcf03dc7aba2f479b0b8121930fb40e85d9d6b5f` | IDENTICAL |
+
+**All active references found (tracked repo files; excludes gitignored worktrees/plans):**
+
+| File | Reference count | Details |
+|---|---:|---|
+| `project.yml` | 2 (1 path + 1 resource declaration) | Line 93: `- path: contracts/fixtures/v1` under `KhuuTests` with `buildPhase: resources`, `type: folder` (line 94-95). Only root fixture path is bundled into the test target. |
+| `KhuuTests/ContractFixtureDecodingTests.swift` | 1 literal + bundle lookups | Line 5 documents `contracts/fixtures/v1/*.json`; helper resolves `subdirectory: "v1"` (and root fallback) from `Bundle(for:)`; tests all 9 fixture names. |
+| `scripts/ci/check_contracts.py` | 2 path sites | Line 295: `repo_root / "contracts" / "fixtures" / "v1"` (`fixtures_dir`); line 356: `repo_root / "backend" / "contracts" / "fixtures" / "v1"` for root-vs-backend parity. `REQUIRED_FIXTURES` lists all 9 filenames. |
+| `scripts/ci/test_contracts.py` | 6 sites | `_copy_minimal_repo` copies `"contracts"`, `"Khuu"`, `"KhuuWidgets"`, `"backend/contracts"` (line 20); root fixture mutation refs at lines 38, 169, 173; backend fixture refs at line 141 (and drift/missing tests around lines 139-166). |
+| `backend/scripts/ci/check_contracts.py` | 1 path site | Line 78: `repo_root / "contracts" / "fixtures" / "v1"` (`REQUIRED_FIXTURES` all 9 filenames). Does not read `backend/contracts` directly; root checker enforces parity. |
+| `backend/scripts/ci/test_contracts.py` | 6 sites | Line 19 copies `"contracts"` in backend subset; fixture mutation refs at lines 36, 57, 68, 79, 90. |
+| `.github/workflows/ios-ci.yml` | 4 refs | Path filters `contracts/**` (push line 13, pull_request line 23) trigger iOS build; `verify-linux` runs `python3 scripts/ci/check_contracts.py` + root unittest (lines 269-270) and `python3 backend/scripts/ci/check_contracts.py` + backend unittest (lines 271-272). |
+| `.github/workflows/ci.yml` | 2 script invocations | `contracts-and-scripts` runs root `check_contracts.py` + unittest (lines 35-38) and backend `check_contracts.py` + unittest (lines 41-43). |
+| `Makefile` | 4 commands | `contract-check` runs all four Python contract check/test commands (lines 4-7); `preflight: contract-check swift-parse`. |
+| `backend/Makefile` | 2 commands | `contract-check` runs backend `check_contracts.py` and backend unittest (lines 13-14). |
+| `scripts/linux/SIDELOADING.md` | 1 doc ref | Line 44 documents `contracts/**` as an iOS CI trigger path. |
+
+No other tracked script, test, workflow, or project config references the fixture
+directories (KhuuCore parity fixtures live separately under
+`Packages/KhuuCore/Tests/KhuuCoreTests/Fixtures`).
+
+### 0.6 Server-to-PWA Import Rescue (Wave 0 staging)
+
+#### Dependency closure
+
+Static import scan of `backend/server/**`, `backend/evals/**` (all `.ts`,
+including tests and `backend/evals/run.ts`), and the source map of
+`backend/scripts/ci/check_contracts.py` found 22 direct modules in
+`backend/src/{types,utils}` and a transitive closure of **23 modules** (2 types +
+21 utils). Every relative import in those modules and their matching tests stays
+inside `types/` or `utils/` (no `@/` alias use, no imports outside the closure).
+
+**Rescued modules copied to `backend/server/shared/` (relative layout preserved):**
+
+- `backend/server/shared/types/translator.ts` (no unit test in `src`)
+- `backend/server/shared/types/walkie.ts` (no unit test in `src`)
+- `backend/server/shared/utils/audioCodec.ts` (+ `audioCodec.test.ts`)
+- `backend/server/shared/utils/audioPlaybackLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/confidenceCalibration.ts` (+ `.test.ts`; transitive dependency of Soniox logic, not directly imported by server/evals)
+- `backend/server/shared/utils/devSettings.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/gatheringLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/geminiLiveDuplexLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/geminiLiveNativeLogic.ts` (no unit test in `src`)
+- `backend/server/shared/utils/geminiLiveTranslateLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/liveModels.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/liveProtocolLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/liveSttModels.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/liveTranscriptLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/requestResilience.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/sonioxDuplexLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/sonioxFastLiveLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/sonioxLiveLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/speakerMemoryLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/translationGuardrail.ts` (+ `.test.ts` + `.adversarial.test.ts`)
+- `backend/server/shared/utils/translationLogic.ts` (+ `.test.ts`)
+- `backend/server/shared/utils/translationPrompts.ts` (no unit test in `src`)
+- `backend/server/shared/utils/walkieLogic.ts` (+ `.test.ts`)
+
+**Copied test inventory:** 20 files total (19 module test files + the adversarial
+guardrail test). All copied tests' relative imports resolve within
+`backend/server/shared/**` or Node builtins; no external test-support module was
+needed.
+
+**Staging source-of-truth rule:** During Wave 0 the copies under
+`backend/server/shared/{types,utils}` are the source of truth for
+`backend/server/**`, `backend/evals/**`, and backend contract scripts. Original
+`backend/src/**` files remain untouched solely so the legacy PWA and its tests
+continue to function in Wave 0; Wave 1A removes them after the PWA retirement.
+Because `backend/package.json` runs both `src/**/*.test.ts` and
+`server/**/*.test.ts` globs, the 20 copied test files execute a second time in
+Wave 0 (hence 862 tests in the first `npm test` invocation); Wave 1A deletion of
+`src/` leaves the shared copies as the surviving coverage. Do not edit the
+original `src` copies for future logic changes.
+
+#### Import rewrites applied
+
+- 127 import specifiers across 39 TypeScript files (31 under `backend/server/**`
+  excluding new `shared/**`, 8 under `backend/evals/**`):
+  - `backend/server/*.ts`: `../src/{types,utils}/...` → `./shared/{types,utils}/...`
+  - `backend/server/liveTranslators/*.ts`: `../../src/...` → `../shared/...`
+  - `backend/evals/lib/*.ts`: `../../src/...` → `../../server/shared/...`
+  - `backend/evals/lib/adapters/*.ts`: `../../../src/...` → `../../../server/shared/...`
+  - `backend/evals/run.ts`: `../src/...` → `../server/shared/...`
+- `backend/scripts/ci/check_contracts.py`: 5 `source_map` keys and all checks now
+  read `server/shared/types/translator.ts`,
+  `server/shared/utils/{liveModels,liveProtocolLogic,sonioxLiveLogic,translationGuardrail}.ts`.
+- `backend/scripts/ci/test_contracts.py`: subset copy no longer copies legacy
+  `src` (`("contracts", "server", "server.ts")`); guardrail mutation test targets
+  `server/shared/utils/translationGuardrail.ts`.
+- Verified no `import ... from '...src/...'` remains in `backend/server/**` or
+  `backend/evals/**`, and only the non-import URL prefix check
+  (`req.path.startsWith('/src/')`) remains in `backend/server/devViteShim.ts`.
+
+#### Residual `src` coupling to handle in later waves (untouched in Wave 0)
+
+- **`backend/scripts/generate_parity_traces.ts` (Wave 1A blocker):** still imports
+  from `../src/{types,utils}/...` (12 import lines, including
+  `manualTurnResilience.ts`, `liveSpeechGate.ts`, and `echoShieldLogic.ts`, which
+  are **not** in the server/evals closure copied above). Its test is part of
+  `npm test`. Wave 1A must repoint it to shared modules (and rescue those 3 extra
+  modules or retire the generator) before deleting `backend/src/**`; file was
+  outside Wave 0 write scope.
+- `backend/Dockerfile` lines 27-28 still `COPY src/types` and `COPY src/utils`
+  into the runtime image. Runtime already copies `server/` (including
+  `server/shared/`), so server imports work now; remove these src copies when the
+  PWA is deleted (Dockerfile not in Wave 0 write scope). Container smoke passed.
+- `backend/package.json` still has `src/**/*.test.ts` test glob and Vite/PWA
+  build scripts; do not touch in Wave 0. Wave 1A will narrow test globs and
+  build configuration when `src/` is removed.
+- `backend/.oxlintrc.json` override lists only `src/utils/speakerMemoryLogic.ts`
+  for `max-depth`; mirror/retarget to `server/shared/utils/speakerMemoryLogic.ts`
+  when `src/` is removed.
+- `.github/workflows/backend-image.yml` path filters include `backend/src/**`;
+  `.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh`
+  (`image_prefixes`) and `SKILL.md` also treat `backend/src/` as an image input.
+  Update those in the wave that removes `backend/src/`.
+- `backend/scripts/generate_parity_traces.ts` and `backend/scripts/ci/smoke_container.sh`
+  are not modified in Wave 0; smoke script was only executed for verification.
+
+### 0.7 Wave 0 Change Inventory
+
+- New files (43): `backend/server/shared/types/{translator.ts,walkie.ts}` and
+  `backend/server/shared/utils/*` (21 modules + 20 matching test files).
+- Modified TS files (39): import rewrites only (127 specifier updates; 31 server
+  files incl. tests/liveTranslators, 8 eval files).
+- Modified Python CI scripts (2): `backend/scripts/ci/check_contracts.py`,
+  `backend/scripts/ci/test_contracts.py`.
+- Ledger (1): `audits/POST_PWA_REFACTOR_LEDGER.md`.
+- No changes to `Khuu/**`, `Packages/**`, `.github/**`, `backend/src/**`,
+  `backend/package.json`, or any other forbidden path.
+
+### 0.8 Wave 0 Verification Record
+
+All commands in Section 0.3 were run after the rescue and import rewrites:
+`npx tsc --noEmit` PASS; `npm test` PASS (862 + 50 tests); `npm run lint` PASS;
+root contract check PASS + 17 unit tests OK; backend contract check PASS + 8 unit
+tests OK; `swift test --package-path Packages/KhuuCore` PASS (179 tests / 23
+suites); `make swift-parse` PASS; Docker smoke container PASS. Working tree
+changes were committed atomically with subject
+`refactor(wave-0): rescue server shared modules and record pre-flight`; `git status`
+is clean after commit.
+
+---
+
+<!-- Later waves: append below using ## Wave N — <title> sections. -->

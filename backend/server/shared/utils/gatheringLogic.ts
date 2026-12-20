@@ -1,0 +1,819 @@
+import type {
+  GatheringSpeakerProfile,
+  GatheringSpeakerVoiceStatus,
+  SpeakerGender,
+} from '../types/translator.ts';
+
+export const GATHERING_GEMINI_MALE_VOICES = [
+  'Puck',
+  'Charon',
+  'Fenrir',
+  'Orus',
+  'Enceladus',
+  'Iapetus',
+] as const;
+
+export const GATHERING_GEMINI_FEMALE_VOICES = [
+  'Kore',
+  'Aoede',
+  'Zephyr',
+  'Leda',
+  'Callirrhoe',
+  'Despina',
+] as const;
+
+export const GATHERING_GEMINI_NEUTRAL_VOICES = [
+  'Zephyr',
+  'Puck',
+  'Aoede',
+  'Charon',
+  'Kore',
+  'Orus',
+] as const;
+
+export const GATHERING_SONIOX_MALE_VOICES = ['Adrian', 'Daniel'] as const;
+export const GATHERING_SONIOX_FEMALE_VOICES = ['Emma', 'Grace'] as const;
+export const GATHERING_SONIOX_NEUTRAL_VOICES = [
+  'Grace',
+  'Adrian',
+  'Emma',
+  'Daniel',
+] as const;
+
+export const GATHERING_CLONE_MIN_SPEECH_MS = 4500;
+export const GATHERING_CLONE_MAX_AUDIO_MS = 12000;
+export const GATHERING_MAX_CLONED_SPEAKERS = 6;
+export const GATHERING_SPEAKER_COLOR_COUNT = 6;
+export const GATHERING_SPEAKER_FALLBACK_WINDOW_MS = 6000;
+export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
+
+const PITCH_MIN_HZ = 75;
+const PITCH_MAX_HZ = 340;
+const PITCH_VOICED_RMS_MIN = 0.012;
+const PITCH_FRAME_SECONDS = 0.03;
+const PITCH_HOP_SECONDS = 0.015;
+const PITCH_MAX_FRAMES = 240;
+const YIN_ABSOLUTE_THRESHOLD = 0.15;
+const YIN_FALLBACK_THRESHOLD = 0.25;
+
+function stripControlCharsSingleLine(text: string, maxChars: number): string {
+  let out = '';
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
+      if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+        out += ' ';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/ {2,}/g, ' ').trim().slice(0, maxChars).trim();
+}
+
+function computeMedian(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid]!;
+  }
+  return (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * Pure TypeScript YIN-style normalized difference / autocorrelation F0 estimator.
+ * Scans overlapping 30 ms voiced frames (`rms >= 0.012`) across 75–340 Hz and
+ * returns the median voiced fundamental frequency in Hz, or `null` if unvoiced
+ * or too short.
+ */
+export function estimateSpeakerPitchHz(
+  pcm16: Buffer | Uint8Array,
+  sampleRate: number
+): number | null {
+  if (!Number.isFinite(sampleRate) || sampleRate < 4000) {
+    return null;
+  }
+  const totalSamples = Math.floor(pcm16.byteLength / 2);
+  const frameSamples = Math.round(sampleRate * PITCH_FRAME_SECONDS);
+  if (frameSamples < 32 || totalSamples < frameSamples) {
+    return null;
+  }
+
+  const minLag = Math.max(2, Math.floor(sampleRate / PITCH_MAX_HZ));
+  const maxLag = Math.floor(sampleRate / PITCH_MIN_HZ);
+  const windowSize = frameSamples - maxLag - 1;
+  if (maxLag <= minLag || windowSize < 16) {
+    return null;
+  }
+
+  const baseHop = Math.max(1, Math.round(sampleRate * PITCH_HOP_SECONDS));
+  const maxStart = totalSamples - frameSamples;
+  const estFrames = Math.floor(maxStart / baseHop) + 1;
+  const hop =
+    estFrames > PITCH_MAX_FRAMES
+      ? Math.max(baseHop, Math.ceil(maxStart / PITCH_MAX_FRAMES))
+      : baseHop;
+
+  const view = new DataView(pcm16.buffer, pcm16.byteOffset, totalSamples * 2);
+  const frame = new Float64Array(frameSamples);
+  const cmndf = new Float64Array(maxLag + 1);
+  const voicedF0s: number[] = [];
+
+  for (let start = 0; start <= maxStart; start += hop) {
+    let mean = 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const sample = view.getInt16((start + i) * 2, true) / 32768;
+      frame[i] = sample;
+      mean += sample;
+    }
+    mean /= frameSamples;
+
+    let energy = 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const centered = frame[i]! - mean;
+      frame[i] = centered;
+      energy += centered * centered;
+    }
+    const rms = Math.sqrt(energy / frameSamples);
+    if (rms < PITCH_VOICED_RMS_MIN) {
+      continue;
+    }
+
+    cmndf[0] = 1;
+    let runningSum = 0;
+    for (let tau = 1; tau <= maxLag; tau++) {
+      let diff = 0;
+      for (let j = 0; j < windowSize; j++) {
+        const delta = frame[j]! - frame[j + tau]!;
+        diff += delta * delta;
+      }
+      runningSum += diff;
+      cmndf[tau] = runningSum > 0 ? (diff * tau) / runningSum : 1;
+    }
+
+    let bestTau = -1;
+    for (let tau = minLag; tau <= maxLag; tau++) {
+      if (cmndf[tau]! < YIN_ABSOLUTE_THRESHOLD) {
+        let localMin = tau;
+        while (
+          localMin + 1 <= maxLag &&
+          cmndf[localMin + 1]! < cmndf[localMin]!
+        ) {
+          localMin += 1;
+        }
+        bestTau = localMin;
+        break;
+      }
+    }
+
+    if (bestTau === -1) {
+      let globalMinTau = minLag;
+      let globalMinVal = cmndf[minLag]!;
+      for (let tau = minLag + 1; tau <= maxLag; tau++) {
+        const val = cmndf[tau]!;
+        if (val < globalMinVal) {
+          globalMinVal = val;
+          globalMinTau = tau;
+        }
+      }
+      if (globalMinVal < YIN_FALLBACK_THRESHOLD) {
+        bestTau = globalMinTau;
+      }
+    }
+
+    if (bestTau < minLag) {
+      continue;
+    }
+
+    // Reject monotonic boundary slopes pointing outside the valid 75–340 Hz range
+    if (
+      bestTau === maxLag &&
+      cmndf[maxLag]! < cmndf[maxLag - 1]! &&
+      cmndf[maxLag]! >= 0.05
+    ) {
+      continue;
+    }
+    if (
+      bestTau === minLag &&
+      cmndf[minLag]! < cmndf[minLag + 1]! &&
+      cmndf[minLag]! >= 0.05
+    ) {
+      continue;
+    }
+
+    let refinedTau = bestTau;
+    if (bestTau > minLag && bestTau < maxLag) {
+      const s0 = cmndf[bestTau - 1]!;
+      const s1 = cmndf[bestTau]!;
+      const s2 = cmndf[bestTau + 1]!;
+      const denom = 2 * (2 * s1 - s2 - s0);
+      if (Math.abs(denom) > 1e-12) {
+        const shift = Math.max(-0.5, Math.min(0.5, (s0 - s2) / denom));
+        refinedTau = bestTau + shift;
+      }
+    }
+
+    const f0 = sampleRate / refinedTau;
+    if (Number.isFinite(f0) && f0 >= PITCH_MIN_HZ && f0 <= PITCH_MAX_HZ) {
+      voicedF0s.push(f0);
+    }
+  }
+
+  if (voicedF0s.length === 0) {
+    return null;
+  }
+
+  return Math.round(computeMedian(voicedF0s) * 10) / 10;
+}
+
+/**
+ * Classifies speaker gender from estimated fundamental frequency:
+ * `< 162 Hz -> 'male'`, `>= 178 Hz -> 'female'`, otherwise `'neutral'`.
+ */
+export function inferGenderFromPitchHz(pitchHz: number | null): SpeakerGender {
+  if (pitchHz === null || !Number.isFinite(pitchHz) || pitchHz <= 0) {
+    return 'neutral';
+  }
+  if (pitchHz < 162) return 'male';
+  if (pitchHz >= 178) return 'female';
+  return 'neutral';
+}
+
+interface PcmRingChunk {
+  startMs: number;
+  endMs: number;
+  pcm: Buffer;
+  playbackActive: boolean;
+}
+
+export interface SpeakerPcmRingBufferOptions {
+  maxDurationMs?: number;
+  sampleRate?: 8000 | 16000;
+}
+
+export interface CleanPcmRangeResult {
+  pcm: Buffer;
+  durationMs: number;
+}
+
+/**
+ * Bounded rolling PCM16 audio ring buffer tracking cumulative stream timestamps
+ * (`totalAudioMs`) so Gathering Mode can extract clean speaker audio ranges
+ * corresponding to Soniox `[turnStartMs, turnEndMs]` windows while excluding
+ * any chunks recorded during active loudspeaker playback.
+ */
+export class SpeakerPcmRingBuffer {
+  private readonly maxDurationMsValue: number;
+  private readonly sampleRateValue: 8000 | 16000;
+  private readonly chunks: PcmRingChunk[] = [];
+  private totalAudioMsValue = 0;
+
+  constructor(options: SpeakerPcmRingBufferOptions = {}) {
+    this.maxDurationMsValue =
+      typeof options.maxDurationMs === 'number' &&
+      Number.isFinite(options.maxDurationMs) &&
+      options.maxDurationMs > 0
+        ? options.maxDurationMs
+        : GATHERING_RING_BUFFER_DEFAULT_MS;
+    this.sampleRateValue = options.sampleRate === 8000 ? 8000 : 16000;
+  }
+
+  get totalAudioMs(): number {
+    return this.totalAudioMsValue;
+  }
+
+  get sampleRate(): 8000 | 16000 {
+    return this.sampleRateValue;
+  }
+
+  get maxDurationMs(): number {
+    return this.maxDurationMsValue;
+  }
+
+  pushPcm(
+    pcm: Buffer | Uint8Array,
+    options?: { playbackActive?: boolean }
+  ): void {
+    const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
+    if (evenBytes <= 0) return;
+
+    const copied = Buffer.from(pcm.subarray(0, evenBytes));
+    const chunkDurationMs = (evenBytes / 2 / this.sampleRateValue) * 1000;
+    const startMs = this.totalAudioMsValue;
+    const endMs = startMs + chunkDurationMs;
+    this.totalAudioMsValue = endMs;
+
+    this.chunks.push({
+      startMs,
+      endMs,
+      pcm: copied,
+      playbackActive: Boolean(options?.playbackActive),
+    });
+
+    const cutoffMs = Math.max(0, this.totalAudioMsValue - this.maxDurationMsValue);
+    while (this.chunks.length > 0 && this.chunks[0]!.endMs <= cutoffMs) {
+      this.chunks.shift();
+    }
+    if (this.chunks.length > 0 && this.chunks[0]!.startMs < cutoffMs) {
+      const head = this.chunks[0]!;
+      const trimMs = cutoffMs - head.startMs;
+      const trimSamples = Math.floor((trimMs / 1000) * this.sampleRateValue);
+      const trimBytes = Math.min(head.pcm.byteLength, trimSamples * 2);
+      if (trimBytes >= head.pcm.byteLength) {
+        this.chunks.shift();
+      } else if (trimBytes > 0) {
+        this.chunks[0] = {
+          ...head,
+          startMs: head.startMs + (trimSamples / this.sampleRateValue) * 1000,
+          pcm: Buffer.from(head.pcm.subarray(trimBytes)),
+        };
+      }
+    }
+  }
+
+  extractCleanRange(startMs: number, endMs: number): CleanPcmRangeResult {
+    if (
+      !Number.isFinite(startMs) ||
+      !Number.isFinite(endMs) ||
+      endMs <= startMs
+    ) {
+      return { pcm: Buffer.alloc(0), durationMs: 0 };
+    }
+
+    const slices: Buffer[] = [];
+    for (const chunk of this.chunks) {
+      if (chunk.playbackActive) continue;
+      if (chunk.endMs <= startMs || chunk.startMs >= endMs) continue;
+
+      const ovStart = Math.max(chunk.startMs, startMs);
+      const ovEnd = Math.min(chunk.endMs, endMs);
+      const chunkSamples = chunk.pcm.byteLength / 2;
+      const startSample = Math.max(
+        0,
+        Math.floor(((ovStart - chunk.startMs) / 1000) * this.sampleRateValue)
+      );
+      const endSample = Math.min(
+        chunkSamples,
+        Math.ceil(((ovEnd - chunk.startMs) / 1000) * this.sampleRateValue)
+      );
+      if (endSample > startSample) {
+        slices.push(chunk.pcm.subarray(startSample * 2, endSample * 2));
+      }
+    }
+
+    const pcm = slices.length > 0 ? Buffer.concat(slices) : Buffer.alloc(0);
+    const durationMs = (pcm.byteLength / 2 / this.sampleRateValue) * 1000;
+    return { pcm, durationMs };
+  }
+
+  clear(): void {
+    this.chunks.length = 0;
+    this.totalAudioMsValue = 0;
+  }
+}
+
+interface InternalSpeakerState {
+  speakerId: string;
+  ordinal: number;
+  defaultLabel: string;
+  label: string;
+  customName?: string;
+  gender: SpeakerGender;
+  genderLockedByUser: boolean;
+  estimatedPitchHz?: number;
+  pitchSamplesHz: number[];
+  geminiVoiceName: string;
+  sonioxVoiceName: string;
+  clonedVoiceId?: string;
+  voiceStatus: GatheringSpeakerVoiceStatus;
+  colorIndex: number;
+  speechDurationMs: number;
+  enrollmentSampleRate: number | null;
+  enrollmentChunks: Buffer[];
+  enrollmentBytes: number;
+  enrollmentDurationMs: number;
+}
+
+export interface GatheringSpeakerRegistryOptions {
+  maxClonedSpeakers?: number;
+  cloneMinSpeechMs?: number;
+  now?: () => number;
+}
+
+export interface RecordSpeakerSpeechResult {
+  profile: GatheringSpeakerProfile;
+  changed: boolean;
+  readyForClone: boolean;
+  enrollmentPcm?: Buffer;
+}
+
+function getGeminiPoolForGender(gender: SpeakerGender): readonly string[] {
+  if (gender === 'male') return GATHERING_GEMINI_MALE_VOICES;
+  if (gender === 'female') return GATHERING_GEMINI_FEMALE_VOICES;
+  return GATHERING_GEMINI_NEUTRAL_VOICES;
+}
+
+function getSonioxPoolForGender(gender: SpeakerGender): readonly string[] {
+  if (gender === 'male') return GATHERING_SONIOX_MALE_VOICES;
+  if (gender === 'female') return GATHERING_SONIOX_FEMALE_VOICES;
+  return GATHERING_SONIOX_NEUTRAL_VOICES;
+}
+
+/**
+ * Session-scoped Gathering Mode speaker registry managing diarized room speakers,
+ * distinct Gemini & Soniox voice pools, pitch-based gender refinement, user name/gender
+ * overrides, bounded clean enrollment PCM accumulation, and ephemeral clone quotas.
+ */
+export class GatheringSpeakerRegistry {
+  private readonly maxClonedSpeakers: number;
+  private cloneMinSpeechMs: number;
+  private readonly now: () => number;
+  private readonly speakers = new Map<string, InternalSpeakerState>();
+  private nextOrdinal = 0;
+  private lastRoomSpeakerId: string | null = null;
+  private lastRoomSpeakerAtMs = 0;
+
+  constructor(options: GatheringSpeakerRegistryOptions = {}) {
+    this.maxClonedSpeakers =
+      typeof options.maxClonedSpeakers === 'number' &&
+      Number.isInteger(options.maxClonedSpeakers) &&
+      options.maxClonedSpeakers >= 0
+        ? options.maxClonedSpeakers
+        : GATHERING_MAX_CLONED_SPEAKERS;
+    this.cloneMinSpeechMs =
+      typeof options.cloneMinSpeechMs === 'number' &&
+      Number.isFinite(options.cloneMinSpeechMs) &&
+      options.cloneMinSpeechMs > 0
+        ? Math.round(options.cloneMinSpeechMs)
+        : GATHERING_CLONE_MIN_SPEECH_MS;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  setCloneMinSpeechMs(ms: number): void {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+      this.cloneMinSpeechMs = Math.max(500, Math.round(ms));
+    }
+  }
+
+  private normalizeSpeakerId(raw: string): string {
+    const clean = stripControlCharsSingleLine(raw, 24);
+    return clean || '1';
+  }
+
+  private toProfile(entry: InternalSpeakerState): GatheringSpeakerProfile {
+    return {
+      speakerId: entry.speakerId,
+      label: entry.label,
+      ...(entry.customName ? { customName: entry.customName } : {}),
+      gender: entry.gender,
+      ...(entry.estimatedPitchHz !== undefined
+        ? { estimatedPitchHz: entry.estimatedPitchHz }
+        : {}),
+      geminiVoiceName: entry.geminiVoiceName,
+      sonioxVoiceName: entry.sonioxVoiceName,
+      ...(entry.clonedVoiceId ? { clonedVoiceId: entry.clonedVoiceId } : {}),
+      voiceStatus: entry.voiceStatus,
+      colorIndex: entry.colorIndex,
+      speechDurationMs: Math.round(entry.speechDurationMs),
+    };
+  }
+
+  private pickDistinctVoice(
+    pool: readonly string[],
+    currentVoice: string | undefined,
+    excludeSpeakerId: string,
+    getUsedVoice: (state: InternalSpeakerState) => string,
+    ordinal: number
+  ): string {
+    if (currentVoice && pool.includes(currentVoice)) {
+      return currentVoice;
+    }
+    const counts = new Map<string, number>();
+    for (const voice of pool) {
+      counts.set(voice, 0);
+    }
+    for (const [id, state] of this.speakers.entries()) {
+      if (id === excludeSpeakerId) continue;
+      const used = getUsedVoice(state);
+      if (counts.has(used)) {
+        counts.set(used, (counts.get(used) ?? 0) + 1);
+      }
+    }
+    for (const voice of pool) {
+      if ((counts.get(voice) ?? 0) === 0) {
+        return voice;
+      }
+    }
+    // Every voice in pool is already taken: pick least-used, cycling by speaker ordinal
+    let bestVoice = pool[(ordinal - 1) % pool.length]!;
+    let bestCount = counts.get(bestVoice) ?? Infinity;
+    for (const voice of pool) {
+      const count = counts.get(voice) ?? 0;
+      if (count < bestCount) {
+        bestCount = count;
+        bestVoice = voice;
+      }
+    }
+    return bestVoice;
+  }
+
+  private countActiveClones(excludeSpeakerId?: string): number {
+    let count = 0;
+    for (const [id, state] of this.speakers.entries()) {
+      if (excludeSpeakerId && id === excludeSpeakerId) continue;
+      if (state.voiceStatus === 'cloning' || state.voiceStatus === 'cloned') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private getOrCreateInternal(rawSpeakerId: string): {
+    entry: InternalSpeakerState;
+    created: boolean;
+  } {
+    const speakerId = this.normalizeSpeakerId(rawSpeakerId);
+    const existing = this.speakers.get(speakerId);
+    if (existing) {
+      return { entry: existing, created: false };
+    }
+
+    const ordinal = ++this.nextOrdinal;
+    const defaultLabel = `Speaker ${ordinal}`;
+    const colorIndex = (ordinal - 1) % GATHERING_SPEAKER_COLOR_COUNT;
+    const gender: SpeakerGender = 'neutral';
+    const geminiVoiceName = this.pickDistinctVoice(
+      getGeminiPoolForGender(gender),
+      undefined,
+      speakerId,
+      (s) => s.geminiVoiceName,
+      ordinal
+    );
+    const sonioxVoiceName = this.pickDistinctVoice(
+      getSonioxPoolForGender(gender),
+      undefined,
+      speakerId,
+      (s) => s.sonioxVoiceName,
+      ordinal
+    );
+
+    const entry: InternalSpeakerState = {
+      speakerId,
+      ordinal,
+      defaultLabel,
+      label: defaultLabel,
+      gender,
+      genderLockedByUser: false,
+      pitchSamplesHz: [],
+      geminiVoiceName,
+      sonioxVoiceName,
+      voiceStatus: 'preset',
+      colorIndex,
+      speechDurationMs: 0,
+      enrollmentSampleRate: null,
+      enrollmentChunks: [],
+      enrollmentBytes: 0,
+      enrollmentDurationMs: 0,
+    };
+    this.speakers.set(speakerId, entry);
+    return { entry, created: true };
+  }
+
+  ensureSpeaker(speakerId: string): GatheringSpeakerProfile {
+    const { entry } = this.getOrCreateInternal(speakerId);
+    return this.toProfile(entry);
+  }
+
+  getProfile(speakerId: string): GatheringSpeakerProfile | undefined {
+    const normalized = this.normalizeSpeakerId(speakerId);
+    const entry = this.speakers.get(normalized);
+    return entry ? this.toProfile(entry) : undefined;
+  }
+
+  getAllProfiles(): GatheringSpeakerProfile[] {
+    return Array.from(this.speakers.values()).map((entry) =>
+      this.toProfile(entry)
+    );
+  }
+
+  recordSpeakerSpeech(
+    speakerId: string,
+    pcm: Buffer | Uint8Array,
+    sampleRate: number,
+    nowMs?: number
+  ): RecordSpeakerSpeechResult {
+    const { entry, created } = this.getOrCreateInternal(speakerId);
+    const effectiveNow =
+      typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : this.now();
+    this.lastRoomSpeakerId = entry.speakerId;
+    this.lastRoomSpeakerAtMs = effectiveNow;
+
+    let changed = created;
+    const validSampleRate =
+      Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
+    const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
+
+    if (evenBytes > 0) {
+      const chunkDurationMs = (evenBytes / 2 / validSampleRate) * 1000;
+      entry.speechDurationMs += chunkDurationMs;
+
+      // Accumulate clean enrollment PCM up to GATHERING_CLONE_MAX_AUDIO_MS while eligible
+      if (entry.voiceStatus === 'preset') {
+        if (
+          entry.enrollmentSampleRate !== null &&
+          entry.enrollmentSampleRate !== validSampleRate
+        ) {
+          entry.enrollmentChunks = [];
+          entry.enrollmentBytes = 0;
+          entry.enrollmentDurationMs = 0;
+        }
+        entry.enrollmentSampleRate = validSampleRate;
+        const maxEnrollmentBytes =
+          Math.floor((GATHERING_CLONE_MAX_AUDIO_MS / 1000) * validSampleRate) * 2;
+        const remainingBytes = maxEnrollmentBytes - entry.enrollmentBytes;
+        if (remainingBytes >= 2) {
+          const takeBytes = Math.min(evenBytes, remainingBytes - (remainingBytes % 2));
+          if (takeBytes > 0) {
+            entry.enrollmentChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
+            entry.enrollmentBytes += takeBytes;
+            entry.enrollmentDurationMs =
+              (entry.enrollmentBytes / 2 / validSampleRate) * 1000;
+          }
+        }
+      }
+
+      const estimatedPitch = estimateSpeakerPitchHz(pcm, validSampleRate);
+      if (estimatedPitch !== null) {
+        entry.pitchSamplesHz.push(estimatedPitch);
+        if (entry.pitchSamplesHz.length > 16) {
+          entry.pitchSamplesHz.shift();
+        }
+        const prevPitch = entry.estimatedPitchHz;
+        const nextPitch =
+          Math.round(computeMedian(entry.pitchSamplesHz) * 10) / 10;
+        entry.estimatedPitchHz = nextPitch;
+        if (prevPitch === undefined || Math.abs(nextPitch - prevPitch) >= 5) {
+          changed = true;
+        }
+
+        if (!entry.genderLockedByUser) {
+          const inferred = inferGenderFromPitchHz(nextPitch);
+          if (inferred !== entry.gender) {
+            entry.gender = inferred;
+            const nextGemini = this.pickDistinctVoice(
+              getGeminiPoolForGender(inferred),
+              entry.geminiVoiceName,
+              entry.speakerId,
+              (s) => s.geminiVoiceName,
+              entry.ordinal
+            );
+            const nextSoniox = this.pickDistinctVoice(
+              getSonioxPoolForGender(inferred),
+              entry.sonioxVoiceName,
+              entry.speakerId,
+              (s) => s.sonioxVoiceName,
+              entry.ordinal
+            );
+            entry.geminiVoiceName = nextGemini;
+            entry.sonioxVoiceName = nextSoniox;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    const readyForClone =
+      entry.voiceStatus === 'preset' &&
+      entry.enrollmentDurationMs >= this.cloneMinSpeechMs &&
+      this.countActiveClones() < this.maxClonedSpeakers;
+
+    const enrollmentPcm = readyForClone
+      ? Buffer.concat(entry.enrollmentChunks)
+      : undefined;
+
+    return {
+      profile: this.toProfile(entry),
+      changed,
+      readyForClone,
+      ...(enrollmentPcm ? { enrollmentPcm } : {}),
+    };
+  }
+
+  applyUserUpdate(
+    speakerId: string,
+    update: { customName?: string; gender?: SpeakerGender }
+  ): GatheringSpeakerProfile {
+    const { entry } = this.getOrCreateInternal(speakerId);
+
+    if (typeof update.customName === 'string') {
+      const cleaned = stripControlCharsSingleLine(update.customName, 32);
+      if (cleaned) {
+        entry.customName = cleaned;
+        entry.label = cleaned;
+      } else {
+        entry.customName = undefined;
+        entry.label = entry.defaultLabel;
+      }
+    }
+
+    if (
+      update.gender === 'male' ||
+      update.gender === 'female' ||
+      update.gender === 'neutral'
+    ) {
+      entry.genderLockedByUser = true;
+      if (update.gender !== entry.gender) {
+        entry.gender = update.gender;
+        entry.geminiVoiceName = this.pickDistinctVoice(
+          getGeminiPoolForGender(update.gender),
+          entry.geminiVoiceName,
+          entry.speakerId,
+          (s) => s.geminiVoiceName,
+          entry.ordinal
+        );
+        entry.sonioxVoiceName = this.pickDistinctVoice(
+          getSonioxPoolForGender(update.gender),
+          entry.sonioxVoiceName,
+          entry.speakerId,
+          (s) => s.sonioxVoiceName,
+          entry.ordinal
+        );
+      }
+    }
+
+    return this.toProfile(entry);
+  }
+
+  markCloning(speakerId: string): boolean {
+    const normalized = this.normalizeSpeakerId(speakerId);
+    const entry = this.speakers.get(normalized);
+    if (!entry) return false;
+    if (entry.voiceStatus === 'cloning' || entry.voiceStatus === 'cloned') {
+      return false;
+    }
+    if (this.countActiveClones() >= this.maxClonedSpeakers) {
+      return false;
+    }
+    entry.voiceStatus = 'cloning';
+    return true;
+  }
+
+  markCloned(speakerId: string, clonedVoiceId: string): boolean {
+    const normalized = this.normalizeSpeakerId(speakerId);
+    const entry = this.speakers.get(normalized);
+    const cleanVoiceId =
+      typeof clonedVoiceId === 'string' ? clonedVoiceId.trim() : '';
+    if (!entry || !cleanVoiceId) return false;
+    if (this.countActiveClones(entry.speakerId) >= this.maxClonedSpeakers) {
+      return false;
+    }
+    entry.clonedVoiceId = cleanVoiceId;
+    entry.voiceStatus = 'cloned';
+    entry.enrollmentChunks = [];
+    entry.enrollmentBytes = 0;
+    entry.enrollmentDurationMs = 0;
+    return true;
+  }
+
+  markCloneFailed(speakerId: string): boolean {
+    const normalized = this.normalizeSpeakerId(speakerId);
+    const entry = this.speakers.get(normalized);
+    if (!entry) return false;
+    entry.clonedVoiceId = undefined;
+    entry.voiceStatus = 'failed';
+    entry.enrollmentChunks = [];
+    entry.enrollmentBytes = 0;
+    entry.enrollmentDurationMs = 0;
+    return true;
+  }
+
+  resolveEffectiveSpeakerId(rawSpeaker?: string, nowMs?: number): string {
+    const effectiveNow =
+      typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : this.now();
+    const cleaned =
+      typeof rawSpeaker === 'string'
+        ? stripControlCharsSingleLine(rawSpeaker, 24)
+        : '';
+    if (cleaned) {
+      this.lastRoomSpeakerId = cleaned;
+      this.lastRoomSpeakerAtMs = effectiveNow;
+      return cleaned;
+    }
+    if (
+      this.lastRoomSpeakerId &&
+      effectiveNow >= this.lastRoomSpeakerAtMs &&
+      effectiveNow - this.lastRoomSpeakerAtMs <=
+        GATHERING_SPEAKER_FALLBACK_WINDOW_MS
+    ) {
+      return this.lastRoomSpeakerId;
+    }
+    return '1';
+  }
+
+  reset(): void {
+    this.speakers.clear();
+    this.nextOrdinal = 0;
+    this.lastRoomSpeakerId = null;
+    this.lastRoomSpeakerAtMs = 0;
+  }
+}

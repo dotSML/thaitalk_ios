@@ -17,8 +17,8 @@ import type {
   SpeakerGender,
   SpeakerMemory,
   ToneRegister,
-} from '../src/types/translator.ts';
-import type { ServerDevConfig } from '../src/utils/devSettings.ts';
+} from './shared/types/translator.ts';
+import type { ServerDevConfig } from './shared/utils/devSettings.ts';
 import {
   DEFAULT_LIVE_MODEL,
   DEFAULT_LIVE_TTS,
@@ -27,12 +27,12 @@ import {
   isLiveTtsBackend,
   parseLiveModel,
   parseLiveTts,
-} from '../src/utils/liveModels.ts';
+} from './shared/utils/liveModels.ts';
 import {
   DEFAULT_LIVE_STT,
   getLiveSttSpec,
   parseLiveStt,
-} from '../src/utils/liveSttModels.ts';
+} from './shared/utils/liveSttModels.ts';
 import {
   LiveSessionProtocolGuard,
   sanitizeDevConfigUpdateFrame,
@@ -40,14 +40,14 @@ import {
   sanitizeSessionInitFrame,
   type ClientLiveFrame,
   type SanitizedGatheringSpeakerUpdate,
-} from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/liveProtocolLogic.ts';
 import {
   SlidingWindowRateLimiter,
   isAllowedWebSocketOrigin,
   safeWsSend,
-} from '../src/utils/requestResilience.ts';
-import { isSonioxLiveEnabled } from '../src/utils/sonioxLiveLogic.ts';
-import { parseSpeakerMemoryFromQuery } from '../src/utils/speakerMemoryLogic.ts';
+} from './shared/utils/requestResilience.ts';
+import { isSonioxLiveEnabled } from './shared/utils/sonioxLiveLogic.ts';
+import { parseSpeakerMemoryFromQuery } from './shared/utils/speakerMemoryLogic.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import { isGeminiConfigured } from './geminiClient.ts';
 import { isOpenRouterConfigured } from './openrouterClient.ts';

@@ -20,29 +20,29 @@ import type {
   SpeakerMemory,
   ToneRegister,
   UncertainSpan,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import type {
   GeminiTtsVoice,
   ServerDevConfig,
   SonioxTtsVoice,
-} from '../src/utils/devSettings.ts';
+} from './shared/utils/devSettings.ts';
 import type {
   ClientPlaybackStateEvent,
   SanitizedAmbientUpdate,
   SanitizedGatheringSpeakerUpdate,
   SanitizedMemoryUpdate,
-} from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/liveProtocolLogic.ts';
 import type {
   CompletedSonioxTurn,
   SonioxGeminiSlotConfig,
   SonioxSessionContextTracker,
   SonioxStreamMessage,
-} from '../src/utils/sonioxLiveLogic.ts';
+} from './shared/utils/sonioxLiveLogic.ts';
 import type {
   SonioxLaneId,
   SpokenAudioTurnSequencer,
   SpokenOutputEchoTracker,
-} from '../src/utils/sonioxDuplexLogic.ts';
+} from './shared/utils/sonioxDuplexLogic.ts';
 import type {
   SonioxRegion,
   SonioxTtsWebSocketClient,

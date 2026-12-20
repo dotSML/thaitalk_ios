@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 class CheckContractsTests(unittest.TestCase):
     def _copy_backend_subset(self, dst_root: Path) -> None:
-        for rel in ("contracts", "server", "src", "server.ts"):
+        for rel in ("contracts", "server", "server.ts"):
             src = REPO_ROOT / rel
             dst = dst_root / rel
             if src.is_dir():
@@ -98,7 +98,7 @@ class CheckContractsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = Path(tmp) / "repo"
             self._copy_backend_subset(copy_root)
-            path = copy_root / "src" / "utils" / "translationGuardrail.ts"
+            path = copy_root / "server" / "shared" / "utils" / "translationGuardrail.ts"
             path.write_text(
                 path.read_text(encoding="utf-8").replace("meta_commentary", "meta_removed"),
                 encoding="utf-8",

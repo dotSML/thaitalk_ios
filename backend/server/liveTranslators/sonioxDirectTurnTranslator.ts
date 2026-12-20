@@ -1,15 +1,15 @@
-import type { LanguageCode } from '../../src/types/translator.ts';
-import { extractPcmChunksFromWavBase64 } from '../../src/utils/audioCodec.ts';
+import type { LanguageCode } from '../shared/types/translator.ts';
+import { extractPcmChunksFromWavBase64 } from '../shared/utils/audioCodec.ts';
 import {
   buildLiveSessionModelName,
   parseLiveTts,
-} from '../../src/utils/liveModels.ts';
-import { resolveNativeTtsModel } from '../../src/utils/requestResilience.ts';
+} from '../shared/utils/liveModels.ts';
+import { resolveNativeTtsModel } from '../shared/utils/requestResilience.ts';
 import {
   classifySonioxTokenLane,
   shouldUseLanguageLanes,
   type SonioxLaneId,
-} from '../../src/utils/sonioxDuplexLogic.ts';
+} from '../shared/utils/sonioxDuplexLogic.ts';
 import {
   FAST_TRANSLATION_MAX_SETTLE_MS,
   FAST_TRANSLATION_TRAILING_SETTLE_MS,
@@ -20,14 +20,14 @@ import {
   resolveSonioxFastSpeakerGender,
   resolveSonioxTtsVoice,
   segmentSonioxFastFrameTokens,
-} from '../../src/utils/sonioxFastLiveLogic.ts';
+} from '../shared/utils/sonioxFastLiveLogic.ts';
 import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
   extractStreamingTtsChunk,
   type SonioxStreamMessage,
-} from '../../src/utils/sonioxLiveLogic.ts';
-import { cleanLiveTranscript } from '../../src/utils/translationLogic.ts';
+} from '../shared/utils/sonioxLiveLogic.ts';
+import { cleanLiveTranscript } from '../shared/utils/translationLogic.ts';
 import { isGeminiConfigured } from '../geminiClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
@@ -42,7 +42,7 @@ import {
   streamNativeSpeech,
   synthesizeNativeSpeech,
 } from '../translationService.ts';
-import { evaluateTranslationGuardrail } from '../../src/utils/translationGuardrail.ts';
+import { evaluateTranslationGuardrail } from '../shared/utils/translationGuardrail.ts';
 import { applyPartnerProfileToInstruction } from './liveTurnPrompts.ts';
 
 const FALLBACK_HTTP_TTS_TIMEOUT_MS = 10_500;

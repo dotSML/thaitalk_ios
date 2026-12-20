@@ -9,25 +9,25 @@ import type {
   PartnerProfile,
   SpeakerGender,
   ToneRegister,
-} from '../src/types/translator.ts';
+} from './shared/types/translator.ts';
 import {
   buildGeminiLiveNativeS2SInstruction,
   GEMINI_LIVE_NATIVE_FULL_MODEL_ID,
   GEMINI_LIVE_NATIVE_S2S_API_MODEL,
   GEMINI_LIVE_NATIVE_S2S_VOICE,
   resolveGeminiLiveNativeLanguageCodes,
-} from '../src/utils/geminiLiveNativeLogic.ts';
+} from './shared/utils/geminiLiveNativeLogic.ts';
 import {
   resamplePcm16Base64ForDuplex,
   resolveDuplexLanguagePair,
-} from '../src/utils/geminiLiveDuplexLogic.ts';
-import { LIVE_CONTEXT_WINDOW_COMPRESSION } from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/geminiLiveDuplexLogic.ts';
+import { LIVE_CONTEXT_WINDOW_COMPRESSION } from './shared/utils/liveProtocolLogic.ts';
 import type {
   ClientPlaybackStateEvent,
   SanitizedAmbientUpdate,
   SanitizedGatheringSpeakerUpdate,
   SanitizedMemoryUpdate,
-} from '../src/utils/liveProtocolLogic.ts';
+} from './shared/utils/liveProtocolLogic.ts';
 import { getGeminiBetaClient } from './geminiClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,

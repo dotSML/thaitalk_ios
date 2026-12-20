@@ -7,20 +7,20 @@ import type {
   PartnerLanguage,
   SpeakerGender,
   ToneRegister,
-} from '../src/types/translator.ts';
-import type { WalkieMemberSlot, WalkieMemberStatus } from '../src/types/walkie.ts';
+} from './shared/types/translator.ts';
+import type { WalkieMemberSlot, WalkieMemberStatus } from './shared/types/walkie.ts';
 import {
   SlidingWindowRateLimiter,
   isAllowedWebSocketOrigin,
   safeWsSend,
-} from '../src/utils/requestResilience.ts';
+} from './shared/utils/requestResilience.ts';
 import {
   buildLocalizedPushNotification,
   isValidRoomCode,
   normalizeRoomCode,
   resolveWalkieRecipientLang,
   selectWalkieNotificationText,
-} from '../src/utils/walkieLogic.ts';
+} from './shared/utils/walkieLogic.ts';
 import {
   asyncRoute,
   createWalkieTokenCookieHeader,

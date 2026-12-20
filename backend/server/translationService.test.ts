@@ -8,7 +8,7 @@ import {
 } from './geminiClient.ts';
 import type { OpenAnthropicTextStreamParams } from './anthropicClient.ts';
 import type { OpenRouterTextStreamParams } from './openrouterClient.ts';
-import { pcmChunksToWavBase64 } from '../src/utils/audioCodec.ts';
+import { pcmChunksToWavBase64 } from './shared/utils/audioCodec.ts';
 import {
   STRICT_TRANSLATION_RESPONSE_SCHEMA,
   TranslationGuardrailError,

@@ -9,7 +9,7 @@ import {
 import type {
   LiveSttSessionHandlers,
 } from './liveBridgeTypes.ts';
-import type { SonioxStreamMessage } from '../src/utils/sonioxLiveLogic.ts';
+import type { SonioxStreamMessage } from './shared/utils/sonioxLiveLogic.ts';
 
 interface FakeRealtimeSession extends GeminiTranscribeSessionLike {
   sent: Array<Record<string, unknown>>;
