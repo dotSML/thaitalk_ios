@@ -87,6 +87,13 @@ public final class HapticsController {
         }
     }
 
+    /// Clears cached CoreHaptics engine state without any synchronous XPC.
+    /// `play(_:)` lazily creates and starts a fresh engine on the next cue.
+    public func invalidateEngine() {
+        runningTracker.reset()
+        engine = nil
+    }
+
     public func play(_ cue: KhuuHapticCue) {
         guard isEnabled else { return }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0

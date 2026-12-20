@@ -46,8 +46,8 @@ public final class AppContainer {
     public let audioRoute: AudioRouteController
     public let sharedAudioEngine: LiveAudioEngine
     public let haptics: HapticsController
-    public let nowPlaying: NowPlayingSessionController
     public let liveActivity: LiveActivityController
+    public let carPlayWidgetSync: CarPlayWidgetSyncController
     public let networkMonitor: NetworkMonitor
     public let offlineService: OfflineTranslationService
     public let nearbyDiscovery: NearbyWalkieDiscovery
@@ -110,8 +110,8 @@ public final class AppContainer {
         let audioRoute = AudioRouteController()
         let sharedAudioEngine = LiveAudioEngine()
         let haptics = HapticsController()
-        let nowPlaying = NowPlayingSessionController()
         let liveActivity = LiveActivityController()
+        let carPlayWidgetSync = CarPlayWidgetSyncController()
         let networkMonitor = NetworkMonitor()
         let offlineService = OfflineTranslationService()
         let deviceId = persistence.loadOrCreateDeviceId(keychain: keychain)
@@ -127,8 +127,8 @@ public final class AppContainer {
         self.audioRoute = audioRoute
         self.sharedAudioEngine = sharedAudioEngine
         self.haptics = haptics
-        self.nowPlaying = nowPlaying
         self.liveActivity = liveActivity
+        self.carPlayWidgetSync = carPlayWidgetSync
         self.networkMonitor = networkMonitor
         self.offlineService = offlineService
         self.nearbyDiscovery = nearbyDiscovery
@@ -142,8 +142,8 @@ public final class AppContainer {
             persistence: persistence,
             keychain: keychain,
             haptics: haptics,
-            nowPlaying: nowPlaying,
             liveActivity: liveActivity,
+            carPlayWidgetSync: carPlayWidgetSync,
             networkMonitor: networkMonitor,
             offlineService: offlineService,
             toastCenter: toastCenter,
@@ -181,6 +181,7 @@ public final class AppContainer {
         guard !hasStartedLaunch else { return }
         hasStartedLaunch = true
         liveActivity.cleanupOrphanedActivities()
+        carPlayWidgetSync.markSessionEndedIfIdle()
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         await offlineService.refreshPackStatus()
@@ -254,9 +255,9 @@ public final class AppContainer {
     }
 
     public func handleSceneDidBecomeActive() {
-        haptics.restartEngineIfNeeded()
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
+        conversationVM.retryLiveActivityStartIfNeeded()
         nearbyDiscovery.resumeIfNeeded()
         walkieVM.isWalkieVisible = (screenMode == .walkie)
         walkieVM.reconnectNowIfNeeded()
@@ -309,7 +310,7 @@ public final class AppContainer {
         audioRoute.onMediaServicesReset = { [weak self] in
             guard let self else { return }
             self.sharedAudioEngine.stopAll()
-            self.haptics.restartEngineIfNeeded()
+            self.haptics.invalidateEngine()
             if self.screenMode == .walkie {
                 self.walkieVM.handleMediaServicesReset()
             } else {
@@ -373,6 +374,25 @@ public final class AppContainer {
             }
             return true
         }
+        KhuuLiveActivityActionBus.shared.onStartLiveAsync = { [weak self] in
+            guard let self else { return false }
+            if self.screenMode == .walkie {
+                self.returnToFaceToFace()
+            }
+            self.audioRoute.refreshRouteSnapshot()
+            self.audioRoute.syncAutoCarAudioProfileIfNeeded()
+            if !self.conversationVM.isAutoLiveActive {
+                await self.conversationVM.startAutoLive()
+            }
+            return self.conversationVM.isAutoLiveActive
+        }
+        KhuuLiveActivityActionBus.shared.onUnhandledWidgetAction = { [weak self] _ in
+            guard let self, self.conversationVM.liveMode == nil else { return }
+            self.carPlayWidgetSync.markSessionEnded(
+                lastSnapshot: nil,
+                previousTurn: self.conversationVM.turns.last
+            )
+        }
 
         lifecycleTokens.add(
             NotificationCenter.default.addObserver(
@@ -385,7 +405,7 @@ public final class AppContainer {
                     self?.offlineService.cancelPendingWork()
                     self?.persistence.flushPendingWrites()
                     self?.liveActivity.endForAppTermination()
-                    self?.nowPlaying.deactivate()
+                    self?.carPlayWidgetSync.markSessionEndedForAppTermination()
                 }
             }
         )

@@ -138,7 +138,6 @@ struct WireSerializationPropertyTests {
         settings.dualRouteOutputPolicy = rng.pick(DualRouteOutputPolicy.allCases)
         settings.dualRouteWearer = rng.pick(DualRouteEarbudWearer.allCases)
         settings.hapticsEnabled = rng.bool()
-        settings.nowPlayingEnabled = rng.bool()
         settings.offlineFallbackEnabled = rng.bool()
         settings.autoCarAudioProfile = rng.bool()
         settings.carPlayLiveActivityEnabled = rng.bool()
@@ -585,7 +584,8 @@ struct WireSerializationPropertyTests {
         "defaultTone", "autoPlayAudio", "showPhonetics", "appearance", "darkMode", "liveModel",
         "liveTts", "liveStt", "scenePreset", "sessionGlossary", "pausePacing", "gatheringMode",
         "gatheringAutoClone", "dualRouteOutputPolicy", "dualRouteWearer", "hapticsEnabled",
-        "nowPlayingEnabled", "offlineFallbackEnabled", "autoCarAudioProfile",
+        "nowPlayingEnabled", // legacy ignored key
+        "offlineFallbackEnabled", "autoCarAudioProfile",
         "carPlayLiveActivityEnabled", "partnerProfile",
     ]
 

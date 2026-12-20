@@ -138,7 +138,7 @@ public struct KhuuLiveActivityAttributes: ActivityAttributes, Sendable {
                 return originalText
             }
             if isMuted {
-                return "Tap Play or Unmute to resume"
+                return "Tap Resume or Unmute to continue"
             }
             if !hasTranslationContent {
                 let partnerName = partnerLangRaw == "et" ? "Estonian" : "English"
@@ -194,6 +194,11 @@ public final class KhuuLiveActivityActionBus {
     /// Installed by `LiveActivityController` so unhandled intents are cleaned up on the
     /// controller's serialized ActivityKit command chain with generation checks.
     public var onUnhandledAction: (@MainActor (KhuuLiveActivityAction) async -> Void)?
+    /// Async handler for `.startLive` so `KhuuWidgetStartLiveIntent` awaits `AVAudioSession`
+    /// activation inside `startAutoLive()` before `perform()` returns to iOS.
+    public var onStartLiveAsync: (@MainActor () async -> Bool)?
+    /// Secondary cleanup hook invoked when a stale widget intent runs with no active live session.
+    public var onUnhandledWidgetAction: (@MainActor (KhuuLiveActivityAction) -> Void)?
 
     private init() {}
 
@@ -208,6 +213,28 @@ public final class KhuuLiveActivityActionBus {
     /// instead of ending every activity directly.
     public func handleIntentAction(_ action: KhuuLiveActivityAction) async {
         let handled = dispatch(action)
+        if handled && action != .stopLive {
+            return
+        }
+        if let onUnhandledAction {
+            await onUnhandledAction(action)
+        } else {
+            await Self.endOrphanedActivities()
+        }
+    }
+
+    /// Routes an `AudioPlaybackIntent` from the big CarPlay Widget. `.startLive` awaits the
+    /// full async session startup (including `AVAudioSession` activation); other actions
+    /// dispatch synchronously and clean up stale widgets/Live Activities when unhandled.
+    public func handleWidgetAudioAction(_ action: KhuuLiveActivityAction) async {
+        if action == .startLive, let onStartLiveAsync {
+            _ = await onStartLiveAsync()
+            return
+        }
+        let handled = dispatch(action)
+        if !handled {
+            onUnhandledWidgetAction?(action)
+        }
         if handled && action != .stopLive {
             return
         }

@@ -241,6 +241,10 @@ public struct AudioRouteActivityToken: Hashable, Sendable {
 @Observable
 public final class AudioRouteController {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioRouteController")
+    private static let hardwareMuteQueue = DispatchQueue(
+        label: "ee.personal.khuu.audio-session-control",
+        qos: .userInitiated
+    )
     private struct RouteSignature: Equatable {
         let inputPortName: String
         let outputPortSummary: String
@@ -307,6 +311,9 @@ public final class AudioRouteController {
     public var onHardwareMuteChanged: (@MainActor (_ muted: Bool) -> Void)?
     public var onInterruptionChanged: (@MainActor (_ began: Bool, _ shouldResume: Bool) -> Void)?
     public var onMediaServicesReset: (@MainActor () -> Void)?
+    /// Test seam so unit tests on headless CI Simulators can deterministically control
+    /// whether `apply(profile:intent:)` succeeds or fails without depending on host audio hardware.
+    internal var sessionActivationOverrideForTesting: ((KhuuAudioProfile, AudioCaptureIntent) -> Bool)? = nil
 
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
@@ -454,16 +461,18 @@ public final class AudioRouteController {
 
     /// Ensures the requested audio profile is active without redundantly reconfiguring
     /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
-    public func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+    @discardableResult
+    public func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) -> Bool {
         if isSessionConfiguredForEffectiveProfile,
            isSessionActive,
            activeProfile == profile,
            activeCaptureIntent == intent,
            !isMicModeProbeActive,
            effectiveProfile == profile || (profile == .sharedAirPods && isSharedAirPodsSessionConfigured) {
-            return
+            return true
         }
         apply(profile: profile, intent: intent)
+        return isSessionActive
     }
 
     public func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
@@ -487,6 +496,29 @@ public final class AudioRouteController {
         activeCaptureIntent = intent
         fallbackNotice = nil
         lastError = nil
+
+        if let override = sessionActivationOverrideForTesting {
+            let ok = override(profile, intent)
+            if ok {
+                effectiveProfile = profile
+                isDualRouteActive = (profile == .dualRouteWhisper)
+                isSessionConfiguredForEffectiveProfile = true
+                isSessionActive = true
+                isSessionDesiredActive = true
+            } else {
+                isDualRouteActive = false
+                isSessionDesiredActive = false
+                isSessionConfiguredForEffectiveProfile = false
+                isSessionActive = false
+                if lastError == nil {
+                    lastError = "Audio session unavailable."
+                }
+            }
+            lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+            onRouteDidChange?()
+            return
+        }
+
         lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
 
         let session = AVAudioSession.sharedInstance()
@@ -527,8 +559,11 @@ public final class AudioRouteController {
                         try session.setPreferredSampleRate(48_000)
                         try session.setPreferredIOBufferDuration(0.010)
                         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-                        try session.setActive(true, options: [])
                         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+                        try session.setActive(true, options: [])
+                        if session.currentRoute.inputs.first?.portType != .builtInMic {
+                            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+                        }
                         effectiveProfile = .dualRouteWhisper
                         isDualRouteActive = true
                     } catch {
@@ -629,7 +664,9 @@ public final class AudioRouteController {
     public func setHardwareInputMuted(_ muted: Bool) {
         if #available(iOS 17.0, *) {
             lastSelfMuteSet = (muted, ProcessInfo.processInfo.systemUptime)
-            try? AVAudioApplication.shared.setInputMuted(muted)
+            Self.hardwareMuteQueue.async {
+                try? AVAudioApplication.shared.setInputMuted(muted)
+            }
         }
     }
 
@@ -735,8 +772,13 @@ public final class AudioRouteController {
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        if session.availableInputs?.contains(where: { $0.portType == .builtInMic }) == true {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
         try session.setActive(true, options: [])
-        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        if session.currentRoute.inputs.first?.portType != .builtInMic {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
     }
 
     /// Configures A2DP stereo headphone output while capturing from the built-in mic.
@@ -768,7 +810,9 @@ public final class AudioRouteController {
             try? session.setPreferredInput(builtInMic)
         }
         try session.setActive(true, options: [])
-        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        if session.currentRoute.inputs.first?.portType != .builtInMic {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
 
         return Self.sharedAirPodsRouteState(
             outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
@@ -849,8 +893,8 @@ public final class AudioRouteController {
     }
 
     /// Configures cabin-tuned CarPlay / Car Audio routing.
-    /// Avoids `.mixWithOthers` so Khuu retains CarPlay Now Playing and steering-wheel controls,
-    /// and prefers the vehicle's `.carAudio` cabin microphone (hardware automotive AEC) after activation.
+    /// Avoids `.mixWithOthers` so Khuu pauses other car media during live sessions, and prefers the
+    /// vehicle's `.carAudio` cabin microphone (hardware AEC) before activation.
     private func configureCarAudio(session: AVAudioSession) throws {
         try session.setCategory(
             .playAndRecord,
@@ -860,11 +904,16 @@ public final class AudioRouteController {
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        try session.setActive(true, options: [])
         if let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
             try? session.setPreferredInput(carInput)
         } else {
             try? session.setPreferredInput(nil)
+        }
+        try session.setActive(true, options: [])
+        // Re-apply only if activation failed to select the cabin mic (avoids churning an already-settled route).
+        if session.currentRoute.inputs.first?.portType != .carAudio,
+           let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
+            try? session.setPreferredInput(carInput)
         }
     }
 

@@ -351,6 +351,8 @@ final class WalkieViewModelTests: XCTestCase {
         let ws = FakeWalkieWS()
         let engine = StubWalkieAudioEngine()
         let route = AudioRouteController()
+        // Headless CI Simulators cannot reliably activate AVAudioSession hardware.
+        route.sessionActivationOverrideForTesting = { _, _ in true }
 
         let vm = WalkieViewModel(
             api: api,

@@ -425,8 +425,6 @@ public struct LiveSettingsSheet: View {
 
                     Toggle(ls.hapticCuesLabel, isOn: $vm.settings.hapticsEnabled)
                         .onChange(of: vm.settings.hapticsEnabled) { _, _ in vm.persistSettings() }
-                    Toggle(ls.nowPlayingLabel, isOn: $vm.settings.nowPlayingEnabled)
-                        .onChange(of: vm.settings.nowPlayingEnabled) { _, _ in vm.persistSettings() }
                     Toggle(ls.liveActivityLabel, isOn: $vm.settings.carPlayLiveActivityEnabled)
                         .onChange(of: vm.settings.carPlayLiveActivityEnabled) { _, _ in vm.persistSettings() }
                     Toggle(ls.autoCarProfileLabel, isOn: $vm.settings.autoCarAudioProfile)

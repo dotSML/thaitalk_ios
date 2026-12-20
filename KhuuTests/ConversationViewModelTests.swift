@@ -268,6 +268,8 @@ final class ConversationViewModelTests: XCTestCase {
         let ws = FakeLiveWebSocket()
         let engine = FakeLiveAudioEngine()
         let route = AudioRouteController()
+        // Headless CI Simulators cannot reliably activate AVAudioSession hardware.
+        route.sessionActivationOverrideForTesting = { _, _ in true }
 
         let vm = ConversationViewModel(
             api: api,
@@ -1170,5 +1172,20 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(succeeded)
         XCTAssertTrue(vm.authUnauthorized)
         XCTAssertTrue(flagged.withLock { $0 })
+    }
+
+    func testStartAutoLiveAbortsCleanlyWhenAudioSessionInactive() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.route.sessionActivationOverrideForTesting = { _, _ in false }
+
+        await vm.startAutoLive()
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+        XCTAssertTrue(env.ws.connectedOptions.isEmpty)
     }
 }

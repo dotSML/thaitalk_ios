@@ -588,7 +588,10 @@ public final class WalkieViewModel {
 
         errorMessage = nil
         stopReplay(deactivateAudioRoute: false)
-        activateWalkieAudioSession(intent: .handheldDirectional)
+        guard activateWalkieAudioSession(intent: .handheldDirectional) else {
+            errorMessage = audioRoute.lastError ?? "Audio session unavailable."
+            return
+        }
 
         var cfg = AudioCaptureConfig()
         cfg.turnMode = "manual"
@@ -1105,10 +1108,14 @@ public final class WalkieViewModel {
         }
     }
 
-    private func activateWalkieAudioSession(intent: AudioCaptureIntent) {
+    @discardableResult
+    private func activateWalkieAudioSession(intent: AudioCaptureIntent) -> Bool {
         let profile = audioRoute.isCarAudioRoute ? audioRoute.activeProfile : preferredAudioProfile
-        audioRoute.ensureActive(profile: profile, intent: intent)
-        didActivateAudioRouteForWalkie = true
+        let active = audioRoute.ensureActive(profile: profile, intent: intent)
+        if active {
+            didActivateAudioRouteForWalkie = true
+        }
+        return active
     }
 
     private func maybeDeactivateAudioSessionIfIdle() {

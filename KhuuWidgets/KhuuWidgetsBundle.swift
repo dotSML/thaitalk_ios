@@ -5,5 +5,6 @@ import WidgetKit
 struct KhuuWidgetsBundle: WidgetBundle {
     var body: some Widget {
         KhuuLiveActivityWidget()
+        KhuuCarPlayLiveWidget()
     }
 }

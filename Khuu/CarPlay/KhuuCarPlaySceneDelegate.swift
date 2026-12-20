@@ -7,8 +7,8 @@ import UIKit
 ///
 /// Requires Apple approval for `com.apple.developer.carplay-voice-based-conversation`
 /// and a provisioning profile containing that entitlement. Without it iOS will not
-/// show the app on the CarPlay Home Screen; the Dashboard Live Activity and Now
-/// Playing surfaces remain available independently.
+/// show the app on the CarPlay Home Screen; the Dashboard Live Activity and CarPlay
+/// Widget surfaces remain available independently.
 @MainActor
 final class KhuuCarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     private var interfaceController: CPInterfaceController?

@@ -916,7 +916,6 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var dualRouteOutputPolicy: DualRouteOutputPolicy = .splitByLanguage
     public var dualRouteWearer: DualRouteEarbudWearer = .partner
     public var hapticsEnabled: Bool = true
-    public var nowPlayingEnabled: Bool = true
     public var offlineFallbackEnabled: Bool = true
     public var autoCarAudioProfile: Bool = true
     public var carPlayLiveActivityEnabled: Bool = true
@@ -946,7 +945,6 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case dualRouteOutputPolicy
         case dualRouteWearer
         case hapticsEnabled
-        case nowPlayingEnabled
         case offlineFallbackEnabled
         case autoCarAudioProfile
         case carPlayLiveActivityEnabled
@@ -994,7 +992,6 @@ public struct UserSettings: Codable, Sendable, Equatable {
         dualRouteWearer = (try? c.decode(String.self, forKey: .dualRouteWearer))
             .flatMap(DualRouteEarbudWearer.init(rawValue:)) ?? .partner
         hapticsEnabled = (try? c.decode(Bool.self, forKey: .hapticsEnabled)) ?? true
-        nowPlayingEnabled = (try? c.decode(Bool.self, forKey: .nowPlayingEnabled)) ?? true
         offlineFallbackEnabled = (try? c.decode(Bool.self, forKey: .offlineFallbackEnabled)) ?? true
         autoCarAudioProfile = (try? c.decode(Bool.self, forKey: .autoCarAudioProfile)) ?? true
         carPlayLiveActivityEnabled = (try? c.decode(Bool.self, forKey: .carPlayLiveActivityEnabled)) ?? true
@@ -1024,7 +1021,6 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(dualRouteOutputPolicy, forKey: .dualRouteOutputPolicy)
         try c.encode(dualRouteWearer, forKey: .dualRouteWearer)
         try c.encode(hapticsEnabled, forKey: .hapticsEnabled)
-        try c.encode(nowPlayingEnabled, forKey: .nowPlayingEnabled)
         try c.encode(offlineFallbackEnabled, forKey: .offlineFallbackEnabled)
         try c.encode(autoCarAudioProfile, forKey: .autoCarAudioProfile)
         try c.encode(carPlayLiveActivityEnabled, forKey: .carPlayLiveActivityEnabled)

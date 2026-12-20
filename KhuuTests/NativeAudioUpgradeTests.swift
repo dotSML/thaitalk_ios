@@ -1,6 +1,7 @@
 import KhuuCore
 import AVFAudio
 import Foundation
+import os
 import XCTest
 @testable import Khuu
 
@@ -259,10 +260,19 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertEqual(settings.dualRouteOutputPolicy, .splitByLanguage)
         XCTAssertEqual(settings.dualRouteWearer, .partner)
         XCTAssertTrue(settings.hapticsEnabled)
-        XCTAssertTrue(settings.nowPlayingEnabled)
         XCTAssertTrue(settings.offlineFallbackEnabled)
         XCTAssertTrue(settings.autoCarAudioProfile)
         XCTAssertTrue(settings.carPlayLiveActivityEnabled)
+
+        // Legacy persisted `nowPlayingEnabled` is ignored cleanly while remaining fields decode.
+        let legacyNowPlayingJson = Data("""
+        {"partnerLanguage":"et","enSpeakerName":"Sten","nowPlayingEnabled":false,"hapticsEnabled":false}
+        """.utf8)
+        let legacyNowPlaying = try JSONDecoder().decode(UserSettings.self, from: legacyNowPlayingJson)
+        XCTAssertEqual(legacyNowPlaying.partnerLanguage, .et)
+        XCTAssertEqual(legacyNowPlaying.enSpeakerName, "Sten")
+        XCTAssertFalse(legacyNowPlaying.hapticsEnabled)
+        XCTAssertTrue(legacyNowPlaying.offlineFallbackEnabled)
 
         let legacyDevJson = Data("""
         {"echoCancellation":false,"highPassCutoffHz":80}
@@ -399,6 +409,28 @@ final class NativeAudioUpgradeTests: XCTestCase {
             XCTFail("Unexpected error from pending waiter: \(error)")
         }
         XCTAssertFalse(service.hasPendingOfflineWorkForTesting)
+    }
+
+    func testVPIOFallbackDegradesCleanlyWithoutCrashing() {
+        let engine = LiveAudioEngine()
+        engine.sessionFormatValidatorForTesting = { true }
+        let attempts = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        engine.buildGraphAttemptObserverForTesting = { enableVPIO in
+            attempts.withLock { $0.append(enableVPIO) }
+        }
+        engine.vpioEnableHookForTesting = {
+            NSException(
+                name: .init("com.apple.coreaudio.avfaudio"),
+                reason: "simulated VPIO failure",
+                userInfo: nil
+            ).raise()
+        }
+
+        _ = try? engine.prepareEngineForTesting()
+
+        XCTAssertEqual(attempts.withLock { $0 }, [true, false])
+        XCTAssertFalse(engine.isVoiceProcessingActive)
+        LiveAudioEngine.safeStopAndTeardownEngine(nil, players: [])
     }
 
     func testVoiceProcessingMultichannelConverterMapsToFirstVoiceChannel() throws {

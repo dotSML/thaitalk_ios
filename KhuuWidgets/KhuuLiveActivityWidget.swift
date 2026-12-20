@@ -152,58 +152,39 @@ private struct CarPlayCompactLiveActivityView: View {
         let baseAccent = isStale ? KhuuCarPalette.mutedText : KhuuCarPalette.accent(for: state)
         let accent = isLuminanceReduced ? baseAccent.opacity(0.65) : baseAccent
 
-        GeometryReader { proxy in
-            let size = proxy.size
-            let isWide = size.width >= 215
-            let isTall = size.height >= 92
-            let horizontalPad: CGFloat = isWide ? 10 : 8
-            let verticalPad: CGFloat = 3
-            let headerFontSize: CGFloat = isWide ? 11 : 10.5
-            let headerHeight: CGFloat = (headerFontSize * 1.7).rounded(.up)
-            let sectionSpacing: CGFloat = 1
-            let barWidth: CGFloat = isWide ? 4 : 3
-            let barSpacing: CGFloat = isWide ? 8 : 6
-            let textWidth = max(0, size.width - (horizontalPad * 2) - barWidth - barSpacing)
-            let heroHeight = max(0, size.height - (verticalPad * 2) - headerHeight - sectionSpacing)
+        VStack(alignment: .leading, spacing: 2) {
+            compactMicroHeader(accent: accent)
 
-            VStack(alignment: .leading, spacing: sectionSpacing) {
-                compactHeader(
-                    accent: accent,
-                    fontSize: headerFontSize,
-                    showContextIcons: isWide
-                )
-                .frame(height: headerHeight)
+            if isStale {
+                KhuuStaleBannerContent(compact: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .center, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(accent)
+                        .frame(width: 4)
+                        .frame(maxHeight: .infinity)
 
-                if isStale {
-                    KhuuStaleBannerContent(compact: true)
-                        .frame(maxHeight: .infinity, alignment: .leading)
-                } else {
-                    HStack(alignment: .top, spacing: barSpacing) {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(accent)
-                            .frame(width: barWidth, height: heroHeight)
-
-                        compactHero(isWide: isWide, isTall: isTall)
-                            .frame(width: textWidth, height: heroHeight, alignment: .topLeading)
-                    }
-                    .frame(width: size.width - (horizontalPad * 2), height: heroHeight, alignment: .topLeading)
+                    compactAdaptiveHero
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, horizontalPad)
-            .padding(.vertical, verticalPad)
-            .frame(width: size.width, height: size.height, alignment: .topLeading)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func compactHeader(accent: Color, fontSize: CGFloat, showContextIcons: Bool) -> some View {
-        let statusText = isStale ? "SESSION ENDED" : state.statusLabel.uppercased()
+    private func compactMicroHeader(accent: Color) -> some View {
+        let statusText = isStale ? "ENDED" : state.statusLabel.uppercased()
         return HStack(spacing: 4) {
             Circle()
                 .fill(accent)
-                .frame(width: 7, height: 7)
+                .frame(width: 6, height: 6)
 
             Text(statusText)
-                .font(KhuuWidgetType.font(for: statusText, size: fontSize, weight: .heavy))
+                .font(.system(size: 9.5, weight: .heavy))
                 .foregroundStyle(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
@@ -212,82 +193,38 @@ private struct CarPlayCompactLiveActivityView: View {
             Spacer(minLength: 2)
 
             if !isStale {
-                if showContextIcons {
-                    if state.isCarAudio {
-                        Image(systemName: "car.fill")
-                            .font(.system(size: fontSize + 1, weight: .bold))
-                            .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
-                    } else if state.isGathering {
-                        Image(systemName: "person.3.fill")
-                            .font(.system(size: fontSize + 1, weight: .bold))
-                            .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.violetBright)
-                    }
-                }
-
                 Image(systemName: state.toneSystemImage)
-                    .font(.system(size: fontSize + 1, weight: .bold))
+                    .font(.system(size: 9.5, weight: .bold))
                     .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.toneAccent(state.toneRaw))
             }
 
             Text(state.directionBadge)
-                .font(KhuuWidgetType.font(for: state.directionBadge, size: fontSize, weight: .bold))
+                .font(KhuuWidgetType.font(for: state.directionBadge, size: 9.5, weight: .bold))
                 .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.78 : 0.94))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 0.5)
                 .background(Color.white.opacity(isLuminanceReduced ? 0.06 : 0.12), in: Capsule())
                 .layoutPriority(1)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private struct CompactHeroSpec {
-        let heroFont: CGFloat
-        let heroLines: Int
-        let showPhonetic: Bool
-        let showSecondary: Bool
-    }
-
-    private func resolveCompactHeroSpec(isWide: Bool, isTall: Bool) -> CompactHeroSpec {
-        let count = state.primaryDisplayText.count
-        let hasPhonetic = !state.phoneticText.isEmpty
-        let hasSecondary = !state.secondaryDisplayText.isEmpty
-        if count <= 28 {
-            return CompactHeroSpec(
-                heroFont: isTall ? 22 : (isWide ? 20 : 19),
-                heroLines: isTall ? 3 : 2,
-                showPhonetic: isTall && hasPhonetic,
-                showSecondary: hasSecondary
-            )
+    private var compactAdaptiveHero: some View {
+        ViewThatFits(in: .vertical) {
+            compactHeroCandidate(primarySize: 32, primaryLines: 2, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
+            compactHeroCandidate(primarySize: 32, primaryLines: 2, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
+            compactHeroCandidate(primarySize: 26, primaryLines: 2, showPhonetic: true, showSecondary: false, fixedIdealHeight: true)
+            compactHeroCandidate(primarySize: 26, primaryLines: 2, showPhonetic: false, showSecondary: true, fixedIdealHeight: true)
+            compactHeroCandidate(primarySize: 26, primaryLines: 2, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
+            compactHeroCandidate(primarySize: 22, primaryLines: 3, showPhonetic: false, showSecondary: false, fixedIdealHeight: true)
+            // Final fallback MUST NOT apply fixedSize(vertical: true) so minimumScaleFactor compresses cleanly!
+            compactHeroCandidate(primarySize: 19, primaryLines: 3, showPhonetic: false, showSecondary: false, fixedIdealHeight: false)
         }
-        if count <= 64 {
-            return CompactHeroSpec(
-                heroFont: isTall ? 19 : 17,
-                heroLines: isTall ? 3 : 2,
-                showPhonetic: false,
-                showSecondary: hasSecondary && (isTall || count <= 44)
-            )
-        }
-        return CompactHeroSpec(
-            heroFont: isTall ? 17 : 15,
-            heroLines: isTall ? 3 : 2,
-            showPhonetic: false,
-            showSecondary: hasSecondary && isTall && count <= 90
-        )
     }
 
-    private func compactHero(isWide: Bool, isTall: Bool) -> some View {
-        let spec = resolveCompactHeroSpec(isWide: isWide, isTall: isTall)
-        return compactHeroText(
-            primarySize: spec.heroFont,
-            primaryLines: spec.heroLines,
-            showPhonetic: spec.showPhonetic,
-            showSecondary: spec.showSecondary,
-            fixedIdealHeight: true
-        )
-    }
-
-    private func compactHeroText(
+    private func compactHeroCandidate(
         primarySize: CGFloat,
         primaryLines: Int,
         showPhonetic: Bool,
@@ -297,42 +234,46 @@ private struct CarPlayCompactLiveActivityView: View {
         let primaryColor: Color = (state.isMuted && !isLuminanceReduced)
             ? KhuuCarPalette.amberSoft
             : .white.opacity(isLuminanceReduced ? 0.85 : 1.0)
-        let supportingSize = min(13, max(11, (primarySize * 0.48).rounded()))
-        let textStack = VStack(alignment: .leading, spacing: 1) {
+        let isThai = KhuuWidgetType.containsThai(state.primaryDisplayText)
+        let stack = VStack(alignment: .leading, spacing: 1) {
             KhuuWidgetText(
                 state.primaryDisplayText,
                 size: primarySize,
                 weight: .bold,
                 color: primaryColor,
                 lineLimit: primaryLines,
-                minimumScaleFactor: 0.72,
-                lineSpacing: 0
+                minimumScaleFactor: fixedIdealHeight ? 0.88 : 0.62,
+                lineSpacing: isThai ? 1 : 0
             )
             .layoutPriority(2)
 
             if showPhonetic && !state.phoneticText.isEmpty {
                 Text(state.phoneticText)
-                    .font(KhuuWidgetType.font(for: state.phoneticText, size: supportingSize, weight: .semibold))
+                    .font(KhuuWidgetType.font(for: state.phoneticText, size: 11.5, weight: .semibold))
                     .foregroundStyle(isLuminanceReduced ? KhuuCarPalette.mutedText : KhuuCarPalette.tealBright)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
 
             if showSecondary && !state.secondaryDisplayText.isEmpty {
-                Text(state.secondaryDisplayText)
-                    .font(KhuuWidgetType.font(for: state.secondaryDisplayText, size: supportingSize, weight: .regular))
-                    .foregroundStyle(KhuuCarPalette.mutedText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                KhuuWidgetText(
+                    state.secondaryDisplayText,
+                    size: 11,
+                    weight: .regular,
+                    color: KhuuCarPalette.mutedText,
+                    lineLimit: 1,
+                    minimumScaleFactor: 0.8,
+                    lineSpacing: 0
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
 
         return Group {
             if fixedIdealHeight {
-                textStack.fixedSize(horizontal: false, vertical: true)
+                stack.fixedSize(horizontal: false, vertical: true)
             } else {
-                textStack
+                stack
             }
         }
     }
@@ -445,7 +386,7 @@ private struct LockScreenLiveActivityView: View {
     }
 }
 
-private struct KhuuStaleBannerContent: View {
+struct KhuuStaleBannerContent: View {
     let compact: Bool
 
     private var titleFont: Font {
@@ -538,7 +479,7 @@ private struct KhuuLockScreenActionBar: View {
 
 /// Thai-aware text renderer for `KhuuWidgets` using bundled `NotoSansThai` + `.typesettingLanguage(.thai)`
 /// so upper vowels and tone marks never clip on CarPlay Dashboard or Lock Screen.
-private struct KhuuWidgetText: View {
+struct KhuuWidgetText: View {
     let text: String
     let size: CGFloat
     let weight: Font.Weight
@@ -582,7 +523,7 @@ private struct KhuuWidgetText: View {
     }
 }
 
-private enum KhuuWidgetType {
+enum KhuuWidgetType {
     static func containsThai(_ text: String) -> Bool {
         text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
     }
@@ -606,7 +547,7 @@ private enum KhuuWidgetType {
     }
 }
 
-private enum KhuuCarPalette {
+enum KhuuCarPalette {
     static let canvas = Color(red: 0.043, green: 0.067, blue: 0.090)       // #0B1117
     static let teal = Color(red: 0.078, green: 0.722, blue: 0.651)         // #14B8A6
     static let tealBright = Color(red: 0.369, green: 0.918, blue: 0.831)   // #5EEAD4

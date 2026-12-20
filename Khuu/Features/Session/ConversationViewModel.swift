@@ -49,8 +49,8 @@ public final class ConversationViewModel {
     private var audioEngineLease: AudioEngineOwnershipLease?
     private let persistence: LocalPersistence
     private let haptics: HapticsController?
-    private let nowPlaying: NowPlayingSessionController?
     private let liveActivity: LiveActivityController?
+    private let carPlayWidgetSync: CarPlayWidgetSyncController?
     private let networkMonitor: NetworkMonitor?
     private let offlineService: OfflineTranslationService?
     private let toastCenter: ToastCenter?
@@ -136,8 +136,8 @@ public final class ConversationViewModel {
         persistence: LocalPersistence,
         keychain: KeychainStore,
         haptics: HapticsController? = nil,
-        nowPlaying: NowPlayingSessionController? = nil,
         liveActivity: LiveActivityController? = nil,
+        carPlayWidgetSync: CarPlayWidgetSyncController? = nil,
         networkMonitor: NetworkMonitor? = nil,
         offlineService: OfflineTranslationService? = nil,
         toastCenter: ToastCenter? = nil,
@@ -153,8 +153,8 @@ public final class ConversationViewModel {
         self.persistence = persistence
         self.keychain = keychain
         self.haptics = haptics
-        self.nowPlaying = nowPlaying
         self.liveActivity = liveActivity
+        self.carPlayWidgetSync = carPlayWidgetSync
         self.networkMonitor = networkMonitor
         self.offlineService = offlineService
         self.toastCenter = toastCenter
@@ -181,7 +181,6 @@ public final class ConversationViewModel {
         audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
         haptics?.isEnabled = settings.hapticsEnabled
         toastCenter?.hapticsEnabled = settings.hapticsEnabled
-        nowPlaying?.isEnabled = settings.nowPlayingEnabled
         liveActivity?.isEnabled = settings.carPlayLiveActivityEnabled
 
         wireCallbacks(wireAudioRouteCallbacks: wireAudioRouteCallbacks)
@@ -306,11 +305,7 @@ public final class ConversationViewModel {
         audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
         haptics?.isEnabled = settings.hapticsEnabled
         toastCenter?.hapticsEnabled = settings.hapticsEnabled
-        nowPlaying?.isEnabled = settings.nowPlayingEnabled
         liveActivity?.isEnabled = settings.carPlayLiveActivityEnabled
-        if !settings.nowPlayingEnabled {
-            nowPlaying?.deactivate()
-        }
         if !settings.carPlayLiveActivityEnabled {
             liveActivity?.end()
         }
@@ -590,13 +585,21 @@ public final class ConversationViewModel {
             }
             isInterrupted = false
             if shouldResume {
-                capturePausedByInterruption = false
-                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
-                audioEngine.startCapture(clearManualBuffer: false)
-                haptics?.restartEngineIfNeeded()
-                if wasAutoMutedByInterruption {
+                if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
+                    capturePausedByInterruption = false
+                    audioEngine.startCapture(clearManualBuffer: false)
+                    if wasAutoMutedByInterruption {
+                        wasAutoMutedByInterruption = false
+                        setMicMuted(false)
+                    }
+                } else {
                     wasAutoMutedByInterruption = false
-                    setMicMuted(false)
+                    capturePausedByInterruption = true
+                    isMicMuted = true
+                    updateLiveState(.muted)
+                    audioEngine.setMuted(true)
+                    errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+                    syncCarPlaySurfaces(immediate: true)
                 }
             } else {
                 // Stay visibly muted rather than showing "Listening" while capture is stopped.
@@ -615,10 +618,17 @@ public final class ConversationViewModel {
     public func handleMediaServicesReset() {
         resetRuntimeEchoLeakState()
         if isAutoLiveActive {
-            audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
-            syncAudioConfig()
-            audioEngine.setMuted(isMicMuted)
-            audioEngine.startCapture(clearManualBuffer: false)
+            if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
+                syncAudioConfig()
+                audioEngine.setMuted(isMicMuted)
+                audioEngine.startCapture(clearManualBuffer: false)
+            } else {
+                capturePausedByInterruption = true
+                isMicMuted = true
+                updateLiveState(.muted)
+                audioEngine.setMuted(true)
+                errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+            }
             syncCarPlaySurfaces(immediate: true)
         } else if liveMode == "manual" {
             stopLiveSession(flushPlayback: true)
@@ -645,6 +655,15 @@ public final class ConversationViewModel {
     public func setMicMuted(_ muted: Bool) {
         guard isAutoLiveActive else { return }
         guard isMicMuted != muted else { return }
+        let needsCaptureResume = !muted && capturePausedByInterruption
+        if needsCaptureResume {
+            guard audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) else {
+                errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+                syncCarPlaySurfaces(immediate: true)
+                return
+            }
+            capturePausedByInterruption = false
+        }
         isMicMuted = muted
         wasAutoMutedByInterruption = false
         audioEngine.setMuted(muted)
@@ -655,11 +674,8 @@ public final class ConversationViewModel {
             updateAudioLevel(0)
             updateVoiceDetected(false)
         } else {
-            if capturePausedByInterruption {
-                capturePausedByInterruption = false
-                audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
+            if needsCaptureResume {
                 audioEngine.startCapture(clearManualBuffer: false)
-                haptics?.restartEngineIfNeeded()
             }
             updateLiveState(.listening)
         }
@@ -758,7 +774,13 @@ public final class ConversationViewModel {
         updateLiveState(.connecting)
         activeManualSpeaker = nil
         handshakeBuffer.reset(mode: "auto")
-        audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField)
+        guard audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) else {
+            errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to retry."
+            liveMode = nil
+            updateLiveState(.idle)
+            handshakeBuffer.reset(mode: nil)
+            return
+        }
         audioRoute.setHardwareInputMuted(false)
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
@@ -853,7 +875,14 @@ public final class ConversationViewModel {
         capturePausedByInterruption = false
         wasGateOpenLastFrame = false
         handshakeBuffer.reset(mode: "manual")
-        audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .handheldDirectional)
+        guard audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .handheldDirectional) else {
+            errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to retry."
+            liveMode = nil
+            activeManualSpeaker = nil
+            updateLiveState(.idle)
+            handshakeBuffer.reset(mode: nil)
+            return
+        }
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
 
@@ -1039,9 +1068,14 @@ public final class ConversationViewModel {
                 }
             }
         }
-        audioRoute.setHardwareInputMuted(false)
-        nowPlaying?.deactivate()
+        if isMicMuted {
+            audioRoute.setHardwareInputMuted(false)
+        }
         liveActivity?.end()
+        carPlayWidgetSync?.markSessionEnded(
+            lastSnapshot: currentCarPlaySnapshot(),
+            previousTurn: turns.last
+        )
         turnBuffer.clear()
         activeTurns = []
         liveMode = nil
@@ -1752,7 +1786,7 @@ public final class ConversationViewModel {
                 self.isPlayingLiveAudio = event.isPlaying
                 self.diagnostics.playbackUnderrunCount = event.underrunCount
                 if self.isAutoLiveActive {
-                    self.syncCarPlaySurfaces(immediate: true)
+                    self.syncCarPlaySurfaces(immediate: false)
                 }
                 if self.isAutoLiveActive || self.liveMode == "manual" {
                     let shouldNotifyServer = event.isSpeakerAudible || !event.isPlaying
@@ -1913,33 +1947,6 @@ public final class ConversationViewModel {
             audioRoute.onMediaServicesReset = { [weak self] in
                 self?.handleMediaServicesReset()
             }
-        }
-
-        nowPlaying?.onToggleMute = { [weak self] in
-            self?.toggleMute()
-        }
-        nowPlaying?.onSetMuted = { [weak self] muted in
-            self?.setMicMuted(muted)
-        }
-        nowPlaying?.onInterruptOrCommit = { [weak self] in
-            guard let self else { return }
-            if self.isPlayingLiveAudio {
-                self.interruptLivePlayback()
-            } else {
-                self.commitLiveTurn()
-            }
-        }
-        nowPlaying?.onReplayLast = { [weak self] in
-            self?.replayLastIncomingTurn(slow: false)
-        }
-        nowPlaying?.onSlowReplayLast = { [weak self] in
-            self?.replayLastIncomingTurn(slow: true)
-        }
-        nowPlaying?.onCycleTone = { [weak self] in
-            self?.cycleTone()
-        }
-        nowPlaying?.onStopSession = { [weak self] in
-            self?.stopLiveSession()
         }
     }
 
@@ -2966,20 +2973,42 @@ public final class ConversationViewModel {
         )
     }
 
+    public func retryLiveActivityStartIfNeeded() {
+        guard isAutoLiveActive else { return }
+        liveActivity?.retryStartIfNeeded(snapshot: currentCarPlaySnapshot())
+    }
+
+    private func previousCompletedTurn(excludingCurrent snapshot: CarPlaySurfaceSnapshot) -> ConversationTurn? {
+        if snapshot.isStreamingPartial {
+            return turns.last
+        }
+        return turns.count >= 2 ? turns[turns.count - 2] : nil
+    }
+
     private func activateCarPlaySurfaces() {
         carPlaySyncTask?.cancel()
         carPlaySyncTask = nil
         lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentCarPlaySnapshot()
-        nowPlaying?.activate(snapshot: snapshot, immediate: true)
         liveActivity?.start(snapshot: snapshot)
+        carPlayWidgetSync?.sync(
+            snapshot: snapshot,
+            previousTurn: previousCompletedTurn(excludingCurrent: snapshot),
+            isSessionActive: true,
+            immediate: true
+        )
         syncCarPlayAppBridge(snapshot: snapshot)
     }
 
     private func performCarPlaySurfaceSync(immediate: Bool) {
         let snapshot = currentCarPlaySnapshot()
-        nowPlaying?.activate(snapshot: snapshot, immediate: immediate)
         liveActivity?.update(snapshot: snapshot, immediate: immediate)
+        carPlayWidgetSync?.sync(
+            snapshot: snapshot,
+            previousTurn: previousCompletedTurn(excludingCurrent: snapshot),
+            isSessionActive: true,
+            immediate: immediate
+        )
         syncCarPlayAppBridge(snapshot: snapshot)
     }
 
@@ -2987,7 +3016,7 @@ public final class ConversationViewModel {
         guard isAutoLiveActive else { return }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000
         if !immediate && nowMs - lastCarPlaySurfaceSyncMs < Self.carPlaySurfaceSyncMinIntervalMs {
-            // Coalesce rapid streaming partial transcript updates so CarPlay/NowPlaying/
+            // Coalesce rapid streaming partial transcript updates so CarPlay/
             // LiveActivity snapshot construction cannot backlog the MainActor in long sessions,
             // while still tracking the phone screen text closely during a live turn.
             if carPlaySyncTask == nil {

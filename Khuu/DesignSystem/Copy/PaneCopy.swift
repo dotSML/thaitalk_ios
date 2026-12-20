@@ -39,7 +39,6 @@ public struct PaneCopy: Sendable {
         public let serverDevConfigDisabledNote: String
         public let iosSectionLabel: String
         public let hapticCuesLabel: String
-        public let nowPlayingLabel: String
         public let liveActivityLabel: String
         public let autoCarProfileLabel: String
         public let offlineFallbackLabel: String
@@ -343,11 +342,10 @@ public struct PaneCopy: Sendable {
                 serverDevConfigDisabledNote: "เซิร์ฟเวอร์ปิดการปรับค่าฝั่งเซิร์ฟเวอร์ไว้ (DISABLE_CLIENT_DEV_CONFIG=1) — ค่าฝั่งอุปกรณ์ยังใช้งานได้",
                 iosSectionLabel: "ประสบการณ์ iOS และ CarPlay",
                 hapticCuesLabel: "เสียงสัมผัสสำหรับเสียงพูด",
-                nowPlayingLabel: "CarPlay และหน้าจอล็อก (กำลังเล่น)",
                 liveActivityLabel: "CarPlay และหน้าจอล็อก (Live Activity)",
                 autoCarProfileLabel: "สลับโปรไฟล์ CarPlay อัตโนมัติ",
                 offlineFallbackLabel: "สำรองออฟไลน์ EN ↔ TH",
-                iosSectionFooter: "ใน CarPlay Khuu จะแสดงคำแปลสดบน Dashboard Live Activity และการ์ดกำลังเล่น ปุ่มบนพวงมาลัยและการ์ดกำลังเล่น: เล่น/หยุด = ปิดไมค์, ก่อนหน้า = เล่นซ้ำ, ถัดไป = ยืนยัน/พูดแทรก, ★ = เปลี่ยนโทน",
+                iosSectionFooter: "ใน CarPlay และหน้าจอล็อก Khuu จะแสดงคำแปลสดผ่าน Live Activity และวิดเจ็ตใหญ่ Khuu Live (เพิ่มได้ใน การตั้งค่า → ทั่วไป → CarPlay → วิดเจ็ต) และสลับไปใช้ระบบเสียง CarPlay อัตโนมัติเมื่อเชื่อมต่อ",
                 voiceAppleOfflineLabel: "เสียงออฟไลน์ในเครื่อง Apple (ในตัว)",
                 voiceAppleOfflineHint: "ใช้เสียงและคำแปลออฟไลน์บนอุปกรณ์โดยไม่ส่งเสียงหรือข้อความออกไปยังคลาวด์",
                 voiceGeminiLiveTranslateLabel: "Gemini Live Translate (เสียงในตัว)",
@@ -576,11 +574,10 @@ public struct PaneCopy: Sendable {
                 serverDevConfigDisabledNote: "Serveri muudatused on keelatud (DISABLE_CLIENT_DEV_CONFIG=1) — kliendi seaded kehtivad endiselt",
                 iosSectionLabel: "iOS ja CarPlay kogemus",
                 hapticCuesLabel: "Haptilised kõnevihjed",
-                nowPlayingLabel: "CarPlay ja lukustuskuva (Now Playing)",
                 liveActivityLabel: "CarPlay ja lukustuskuva (Live Activity)",
                 autoCarProfileLabel: "Automaatne CarPlay heliprofiil",
                 offlineFallbackLabel: "Võrguühenduseta varuvariant EN ↔ TH",
-                iosSectionFooter: "CarPlay’s peegeldab Khuu tõlked armatuurlaual Live Activity ja Now Playing kaardil. Roolinupud ja Now Playing: mängi/peata = vaigista, eelmine = korda, järgmine = kinnita/katkesta, ★ = toon.",
+                iosSectionFooter: "CarPlay’s ja lukustuskuval peegeldab Khuu otsetõlkeid Live Activity ja suure Khuu Live vidina kaudu (lisa: Seaded → Üldine → CarPlay → Vidinad) ning lülitub ühendamisel automaatselt CarPlay helile.",
                 voiceAppleOfflineLabel: "Apple seadmesisene hääl (sisseehitatud)",
                 voiceAppleOfflineHint: "Kasutab seadmesisest häält ja tõlget ilma heli ega teksti pilve saatmata.",
                 voiceGeminiLiveTranslateLabel: "Gemini Live Translate (sisseehitatud hääl)",
@@ -807,11 +804,10 @@ public struct PaneCopy: Sendable {
                 serverDevConfigDisabledNote: "Server overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1) — client overrides still apply.",
                 iosSectionLabel: "iOS & CarPlay Experience",
                 hapticCuesLabel: "Haptic Voice Cues",
-                nowPlayingLabel: "CarPlay & Lock Screen Now Playing",
                 liveActivityLabel: "CarPlay & Lock Screen Live Activity",
                 autoCarProfileLabel: "Auto-Switch to CarPlay Audio",
                 offlineFallbackLabel: "Offline EN ↔ TH Fallback",
-                iosSectionFooter: "In CarPlay, Khuu mirrors live translations onto the Dashboard Live Activity and Now Playing card. Steering wheel & Now Playing buttons: Play/Pause = Mute, Prev = Replay, Next = Commit/Interrupt, ★ = Tone.",
+                iosSectionFooter: "In CarPlay and on the Lock Screen, Khuu mirrors live translations via Live Activity and the Khuu Live CarPlay Widget (add it in Settings → General → CarPlay → Widgets), and automatically switches to CarPlay audio when connected.",
                 voiceAppleOfflineLabel: "Apple On-Device voice (built-in)",
                 voiceAppleOfflineHint: "Uses Apple on-device speech and translation with zero cloud audio or text upload.",
                 voiceGeminiLiveTranslateLabel: "Gemini Live Translate (built-in voice)",

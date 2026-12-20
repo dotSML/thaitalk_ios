@@ -24,7 +24,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     ENABLE_USER_SCRIPT_SANDBOXING: YES
-    MARKETING_VERSION: "1.9.82"
+    MARKETING_VERSION: "1.9.83"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
@@ -53,6 +53,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Khuu/App/Info.plist
         CODE_SIGN_ENTITLEMENTS: Khuu/App/Khuu.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Khuu/App/Khuu-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         SWIFT_EMIT_LOC_STRINGS: YES
@@ -68,6 +69,7 @@ targets:
           - Info.plist
           - KhuuWidgets.entitlements
       - path: Khuu/Shared/KhuuLiveActivityAttributes.swift
+      - path: Khuu/Shared/KhuuSharedWidgetState.swift
       - path: Khuu/Resources/Fonts
         buildPhase: resources
     settings:

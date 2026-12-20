@@ -1,7 +1,7 @@
 import KhuuCore
 import CarPlay
 import Foundation
-import MediaPlayer
+import os
 import UIKit
 import XCTest
 @testable import Khuu
@@ -120,8 +120,7 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertFalse(idle.hasTranslationContent)
         XCTAssertEqual(idle.directionBadge, "EN ↔ ไทย")
         XCTAssertEqual(idle.statusBadge, "LISTENING")
-        XCTAssertTrue(idle.nowPlayingAlbum.contains("CarPlay"))
-        XCTAssertTrue(idle.nowPlayingAlbum.contains("Couple"))
+        XCTAssertEqual(idle.toneDisplayLabel, "Couple")
 
         var partial = LiveTurnSnapshot(turnId: 7)
         partial.input = "Turn left at the "
@@ -165,9 +164,9 @@ final class CarPlaySupportTests: XCTestCase {
         )
         XCTAssertFalse(completed.isStreamingPartial)
         XCTAssertEqual(completed.statusBadge, "SPEAKING")
-        XCTAssertEqual(completed.nowPlayingTitle, "ใกล้ถึงหรือยัง")
-        XCTAssertTrue(completed.nowPlayingArtist.contains("klâi thǔeng rǔe yang"))
-        XCTAssertTrue(completed.nowPlayingArtist.contains("Are we almost there?"))
+        XCTAssertEqual(completed.originalText, "Are we almost there?")
+        XCTAssertEqual(completed.translatedText, "ใกล้ถึงหรือยัง")
+        XCTAssertEqual(completed.phoneticText, "klâi thǔeng rǔe yang")
 
         let muted = CarPlaySurfaceSnapshot.build(
             liveState: .muted,
@@ -180,8 +179,8 @@ final class CarPlaySupportTests: XCTestCase {
             carPortName: "CarPlay"
         )
         XCTAssertEqual(muted.statusBadge, "MUTED")
-        XCTAssertTrue(muted.nowPlayingTitle.contains("Muted"))
-        XCTAssertEqual(muted.nowPlayingArtist, "ใกล้ถึงหรือยัง")
+        XCTAssertEqual(muted.translatedText, "ใกล้ถึงหรือยัง")
+        XCTAssertEqual(muted.primaryDisplayText, "ใกล้ถึงหรือยัง")
     }
 
     func testLiveActivityContentStatePayloadStaysWellUnder4KBLimitEvenForWorstCaseStackedThai() throws {
@@ -333,6 +332,105 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(gate.evaluate(state: finalState, immediate: false, nowMs: 3_000), .sendNow)
     }
 
+    func testLiveActivityUpdateGateThrottlesListeningSpeakingVADFlicker() {
+        var gate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
+        let baseState = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: true,
+            turnSequence: 1
+        )
+
+        XCTAssertEqual(gate.evaluate(state: baseState, immediate: false, nowMs: 1_000), .sendNow)
+
+        // VAD `.listening ↔ .speaking` flicker is soft, not a structural bypass.
+        var speaking = baseState
+        speaking.status = .speaking
+        if case .deferTrailing(let delayMs) = gate.evaluate(state: speaking, immediate: false, nowMs: 1_100) {
+            XCTAssertEqual(delayMs, 1_100, accuracy: 1)
+        } else {
+            XCTFail("Expected VAD listening→speaking flip to defer behind the partial interval")
+        }
+        // Flipping back to the last-sent state is deduplicated instead of flushing.
+        XCTAssertEqual(gate.evaluate(state: baseState, immediate: false, nowMs: 1_150), .skipDuplicate)
+
+        // Once the interval elapsed, a soft state flip sends directly with no extra 120 ms hop.
+        var playing = baseState
+        playing.isPlayingAudio = true
+        XCTAssertEqual(gate.evaluate(state: playing, immediate: false, nowMs: 2_200), .sendNow)
+
+        // Finalizing a turn still flushes immediately mid-interval.
+        var finalized = playing
+        finalized.translatedText = "สถานีอยู่ที่ไหนครับ"
+        finalized.isStreamingPartial = false
+        XCTAssertEqual(gate.evaluate(state: finalized, immediate: false, nowMs: 2_250), .sendNow)
+
+        // Structural status transitions (e.g. mute) always send immediately.
+        var muted = finalized
+        muted.status = .muted
+        XCTAssertEqual(gate.evaluate(state: muted, immediate: false, nowMs: 2_300), .sendNow)
+    }
+
+    @MainActor
+    func testLiveActivitySkipDuplicateCancelsPendingTrailingFlush() {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { true }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+
+        let baseSnapshot = makeKhuuCarPlaySnapshot()
+        let initialState = LiveActivityController.makeContentState(from: baseSnapshot)
+        controller.seedActiveActivityForTesting(id: "test-1", initialState: initialState)
+
+        controller.update(snapshot: makeKhuuCarPlaySnapshot(isPlayingAudio: true))
+        XCTAssertTrue(controller.hasPendingTrailingFlushForTesting)
+
+        controller.update(snapshot: makeKhuuCarPlaySnapshot(isPlayingAudio: false))
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty, "Cancelled trailing flush must never emit a stale SPEAKING state")
+    }
+
+    func testLiveActivityStaleIntervalExtendsWhenMuted() {
+        let active = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: "",
+            translatedText: "",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: false,
+            turnSequence: 0
+        )
+        var muted = active
+        muted.status = .muted
+
+        XCTAssertEqual(LiveActivityController.staleInterval(for: active), 240)
+        XCTAssertEqual(LiveActivityController.staleInterval(for: muted), 600)
+    }
+
     func testCarPlaySurfaceSnapshotTurnSequenceContinuesMonotonicallyPast50TurnCap() {
         let turns = (0..<50).map { idx in
             ConversationTurn(
@@ -423,70 +521,6 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertLessThanOrEqual(KhuuCarPlayAppBridge.minStreamingIntervalMs, 200)
     }
 
-    func testNowPlayingCardRendererProducesCrispDefaultAndCustomScaledImages() {
-        var settings = UserSettings()
-        settings.showPhonetics = true
-        let turn = ConversationTurn(
-            speaker: .en,
-            sourceLang: .en,
-            targetLang: .th,
-            originalText: "Let's stop for iced coffee",
-            translatedText: "แวะซื้อกาแฟเย็นกันไหม",
-            phonetic: "wáe súe kaa-fae yen kan mái",
-            tone: .couple
-        )
-
-        let activeSnap = CarPlaySurfaceSnapshot.build(
-            liveState: .listening,
-            isMicMuted: false,
-            isPlayingLiveAudio: true,
-            settings: settings,
-            activeTurns: [],
-            turns: [turn],
-            isCarAudio: true,
-            carPortName: "CarPlay"
-        )
-        let activeImage = NowPlayingCardRenderer.renderCardImage(for: activeSnap)
-        XCTAssertEqual(activeImage.size, CGSize(width: 600, height: 600))
-        XCTAssertNotNil(activeImage.cgImage)
-
-        let smallImage = NowPlayingCardRenderer.renderCardImage(for: activeSnap, size: CGSize(width: 300, height: 300))
-        XCTAssertEqual(smallImage.size, CGSize(width: 300, height: 300))
-        XCTAssertNotNil(smallImage.cgImage)
-
-        let largeImage = NowPlayingCardRenderer.renderCardImage(for: activeSnap, size: CGSize(width: 900, height: 900))
-        XCTAssertEqual(largeImage.size, CGSize(width: 900, height: 900))
-        XCTAssertNotNil(largeImage.cgImage)
-    }
-
-    private struct SendableArtworkBox: @unchecked Sendable {
-        let artwork: MPMediaItemArtwork
-    }
-
-    func testNowPlayingArtworkRequestHandlerIsSafeOffMainActor() async {
-        let box = await MainActor.run {
-            let snap = CarPlaySurfaceSnapshot.build(
-                liveState: .listening,
-                isMicMuted: false,
-                isPlayingLiveAudio: false,
-                settings: UserSettings(),
-                activeTurns: [],
-                turns: [],
-                isCarAudio: true,
-                carPortName: "CarPlay"
-            )
-            let image = NowPlayingCardRenderer.renderCardImage(for: snap)
-            return SendableArtworkBox(artwork: NowPlayingSessionController.makeArtwork(image: image))
-        }
-        let fetchedSize: CGSize? = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let fetched = box.artwork.image(at: CGSize(width: 600, height: 600))
-                continuation.resume(returning: fetched?.size)
-            }
-        }
-        XCTAssertEqual(fetchedSize, CGSize(width: 600, height: 600))
-    }
-
     @MainActor
     func testLiveActivityActionBusDispatchesActions() {
         var received: [KhuuLiveActivityAction] = []
@@ -515,71 +549,19 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertFalse(bus.dispatch(.stopLive))
     }
 
-    @MainActor
-    func testNowPlayingArtworkSingleFlightThrottlesRapidPartialTokenBursts() async {
-        let controller = NowPlayingSessionController()
-        controller.isEnabled = true
-        defer { controller.deactivate() }
-
-        let snapshot = CarPlaySurfaceSnapshot(
-            status: .translating,
-            isMuted: false,
-            isPlayingAudio: false,
-            sourceLang: .en,
-            targetLang: .th,
-            partnerLang: .en,
-            speakerName: "Sten",
-            originalText: "Hello",
-            translatedText: "กำลังแปล",
-            phoneticText: "",
-            tone: .couple,
-            isGathering: false,
-            isCarAudio: true,
-            carPortName: "CarPlay",
-            isVoiceOutputEnabled: true,
-            isStreamingPartial: true,
-            turnSequence: 1
-        )
-        controller.activate(snapshot: snapshot)
-
-        for idx in 0..<20 {
-            let next = CarPlaySurfaceSnapshot(
-                status: .translating,
-                isMuted: false,
-                isPlayingAudio: false,
-                sourceLang: .en,
-                targetLang: .th,
-                partnerLang: .en,
-                speakerName: "Sten",
-                originalText: "Hello",
-                translatedText: "กำลังแปล \(idx)",
-                phoneticText: "",
-                tone: .couple,
-                isGathering: false,
-                isCarAudio: true,
-                carPortName: "CarPlay",
-                isVoiceOutputEnabled: true,
-                isStreamingPartial: true,
-                turnSequence: 1
-            )
-            controller.update(snapshot: next)
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-
-        XCTAssertLessThanOrEqual(controller.artworkRenderLaunchCount, 3)
-    }
-
     private func makeKhuuCarPlaySnapshot(
         isMuted: Bool = false,
         originalText: String = "Where is the station?",
         translatedText: String = "สถานีอยู่ที่ไหน",
         phoneticText: String = "sà-thǎa-nii yùu thîi nǎi",
-        isStreamingPartial: Bool = false
+        isStreamingPartial: Bool = false,
+        isPlayingAudio: Bool = false,
+        status: LiveStreamState? = nil
     ) -> CarPlaySurfaceSnapshot {
         CarPlaySurfaceSnapshot(
-            status: isMuted ? .muted : .listening,
+            status: status ?? (isMuted ? .muted : .listening),
             isMuted: isMuted,
-            isPlayingAudio: false,
+            isPlayingAudio: isPlayingAudio,
             sourceLang: .en,
             targetLang: .th,
             partnerLang: .en,
@@ -783,5 +765,261 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(detailTemplate.title, "Translation")
         XCTAssertEqual(detailTemplate.items.first?.title, "Thank you")
         XCTAssertEqual(detailTemplate.items.count, 3)
+    }
+
+    // MARK: - Shared CarPlay Widget Tests
+
+    func testAppGroupConfigResolvesSideStoreIloaderAndDefaultInOrder() {
+        let appURL = URL(fileURLWithPath: "/private/var/containers/Bundle/Application/X/Khuu.app")
+        let widgetURL = URL(
+            fileURLWithPath: "/private/var/containers/Bundle/Application/X/Khuu.app/PlugIns/KhuuWidgets.appex"
+        )
+
+        // SideStore / AltStore ALTAppGroups entries come first, deduplicated.
+        let alt = KhuuAppGroupConfig.candidateGroupIDs(
+            altAppGroups: ["group.alt.custom", "group.alt.custom"],
+            bundleIdentifier: "ee.personal.khuu",
+            bundleURL: appURL
+        )
+        XCTAssertEqual(alt, ["group.alt.custom", "group.ee.personal.khuu"])
+
+        // iloader-signed widget bundle ID strips `.widgets` to derive dynamic host group.
+        let iloaderWidget = KhuuAppGroupConfig.candidateGroupIDs(
+            altAppGroups: nil,
+            bundleIdentifier: "ee.personal.khuu.RX6MS57W2J.widgets",
+            bundleURL: widgetURL
+        )
+        XCTAssertEqual(iloaderWidget, ["group.ee.personal.khuu.RX6MS57W2J", "group.ee.personal.khuu"])
+
+        // Parent `.app` bundle ID takes priority when supplied.
+        XCTAssertEqual(
+            KhuuAppGroupConfig.hostBundleIdentifier(
+                bundleIdentifier: "ee.personal.khuu.RX6MS57W2J.widgets",
+                bundleURL: widgetURL,
+                parentBundleIdentifier: "ee.personal.khuu.RX6MS57W2J"
+            ),
+            "ee.personal.khuu.RX6MS57W2J"
+        )
+
+        // Unknown host bundle falls back to its dynamic group then the default group.
+        let foreign = KhuuAppGroupConfig.candidateGroupIDs(
+            altAppGroups: nil,
+            bundleIdentifier: "com.example.other",
+            bundleURL: URL(fileURLWithPath: "/Applications/Other.app")
+        )
+        XCTAssertEqual(foreign, ["group.com.example.other", "group.ee.personal.khuu"])
+    }
+
+    func testSharedWidgetStoreRoundTripsThaiUTF8AndHandlesMissingContainer() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khuu-widget-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        // Worst-case stacked Thai grapheme cluster (9 UTF-8 bytes): ก + ื + ้
+        let denseThai = "\u{0E01}\u{0E37}\u{0E49}"
+        XCTAssertEqual(denseThai.count, 1)
+        XCTAssertEqual(denseThai.utf8.count, 9)
+
+        let payload = KhuuSharedWidgetPayload(
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            isSessionActive: true,
+            state: makeWidgetContentState(
+                translatedText: "ใกล้ถึงหรือยัง \(denseThai)",
+                originalText: "Are we almost there? \(denseThai)"
+            ),
+            previousTurnTranslated: denseThai,
+            previousTurnOriginal: "Previous"
+        )
+
+        XCTAssertTrue(KhuuSharedWidgetStore.write(payload, directoryOverride: directory))
+        let loaded = try XCTUnwrap(KhuuSharedWidgetStore.read(directoryOverride: directory))
+        XCTAssertEqual(loaded, payload)
+        XCTAssertTrue(loaded.state.translatedText.contains(denseThai))
+        XCTAssertTrue(loaded.previousTurnTranslated.contains(denseThai))
+        XCTAssertTrue(KhuuSharedWidgetStore.isAvailable(directoryOverride: directory))
+
+        KhuuSharedWidgetStore.clear(directoryOverride: directory)
+        XCTAssertNil(KhuuSharedWidgetStore.read(directoryOverride: directory))
+
+        // Missing App Group container with Keychain fallback disabled degrades gracefully
+        // without touching a live Keychain on unsigned hosts.
+        XCTAssertNil(KhuuSharedWidgetStore.read(containerURLProvider: { nil }, allowKeychainFallback: false))
+        XCTAssertFalse(KhuuSharedWidgetStore.write(
+            payload,
+            containerURLProvider: { nil },
+            allowKeychainFallback: false
+        ))
+        XCTAssertFalse(KhuuSharedWidgetStore.isAvailable(
+            containerURLProvider: { nil },
+            allowKeychainFallback: false
+        ))
+    }
+
+    func testCarPlayWidgetReloadGateThrottlesVADPlaybackAndPartialJitter() {
+        var gate = CarPlayWidgetReloadGate()
+        XCTAssertEqual(gate.minPartialReloadIntervalMs, 2_000)
+
+        let base = KhuuSharedWidgetPayload(
+            updatedAt: Date(timeIntervalSince1970: 100),
+            isSessionActive: true,
+            state: makeWidgetContentState(isPlayingAudio: false, isStreamingPartial: true)
+        )
+        XCTAssertEqual(gate.evaluate(payload: base, immediate: false, nowMs: 10_000), .sendNow)
+
+        // VAD `.listening ↔ .speaking` flicker is normalized to the same key.
+        var speaking = base
+        speaking.updatedAt = Date(timeIntervalSince1970: 101)
+        speaking.state.status = .speaking
+        XCTAssertEqual(gate.evaluate(payload: speaking, immediate: false, nowMs: 10_100), .skipDuplicate)
+
+        // `isPlayingAudio` flips are intentionally omitted from the normalized key.
+        var playing = base
+        playing.state.isPlayingAudio = true
+        XCTAssertEqual(gate.evaluate(payload: playing, immediate: false, nowMs: 10_200), .skipDuplicate)
+
+        // Streaming partial text throttles behind the 2,000 ms partial floor.
+        var streaming = base
+        streaming.state.translatedText = "ใกล้ถึงหรือยังครับ"
+        XCTAssertEqual(
+            gate.evaluate(payload: streaming, immediate: false, nowMs: 10_500),
+            .deferTrailing(delayMs: 1_500)
+        )
+        XCTAssertEqual(
+            gate.evaluate(payload: streaming, immediate: false, allowTrailingFlush: true, nowMs: 12_100),
+            .sendNow
+        )
+
+        // Finalized turn commits flush immediately even mid-interval.
+        var finalized = streaming
+        finalized.state.isStreamingPartial = false
+        XCTAssertEqual(gate.evaluate(payload: finalized, immediate: false, nowMs: 12_150), .sendNow)
+
+        // Structural mute transitions flush immediately.
+        var muted = finalized
+        muted.state.status = .muted
+        XCTAssertEqual(gate.evaluate(payload: muted, immediate: false, nowMs: 12_200), .sendNow)
+    }
+
+    @MainActor
+    func testCarPlayWidgetSyncControllerThrottlesAndClearsStaleLaunchState() async {
+        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
+        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
+        let controller = CarPlayWidgetSyncController(
+            writeHandler: { payload in
+                written.withLock { $0.append(payload) }
+                stored.withLock { $0 = payload }
+                return true
+            },
+            readHandler: { stored.withLock { $0 } },
+            reloadHandler: { reloads.withLock { $0 += 1 } }
+        )
+
+        let baseSnapshot = makeKhuuCarPlaySnapshot()
+        controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: true)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+        XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, true)
+        XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหน")
+
+        // Identical content (ignoring updatedAt) is deduplicated with zero writes/reloads.
+        controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Streaming partial text is deferred behind the 2,000 ms partial floor.
+        let partialSnapshot = makeKhuuCarPlaySnapshot(
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: true,
+            isPlayingAudio: true
+        )
+        controller.sync(snapshot: partialSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
+        XCTAssertTrue(controller.hasPendingTrailingFlushForTesting)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+
+        // Returning to the last-sent payload cancels the pending trailing flush.
+        controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+
+        // Mute transition flushes immediately.
+        controller.sync(
+            snapshot: makeKhuuCarPlaySnapshot(isMuted: true),
+            previousTurn: nil,
+            isSessionActive: true,
+            immediate: false
+        )
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(written.withLock { $0 }.count, 2)
+        XCTAssertEqual(written.withLock { $0 }.last?.state.status, .muted)
+        XCTAssertEqual(reloads.withLock { $0 }, 2)
+
+        // Ending the session clears active state and stops the heartbeat.
+        controller.markSessionEnded(lastSnapshot: baseSnapshot, previousTurn: nil)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(written.withLock { $0 }.count, 3)
+        XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, false)
+        XCTAssertEqual(reloads.withLock { $0 }, 3)
+        XCTAssertFalse(controller.hasActiveHeartbeatForTesting)
+
+        // Stale launch cleanup resets an active payload left behind by a prior crash/force-kill.
+        let stalePayload = KhuuSharedWidgetPayload(
+            updatedAt: Date(timeIntervalSince1970: 500),
+            isSessionActive: true,
+            state: makeWidgetContentState()
+        )
+        let staleStore = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: stalePayload)
+        let staleWrites = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
+        let staleReloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cleanupController = CarPlayWidgetSyncController(
+            writeHandler: { payload in
+                staleWrites.withLock { $0.append(payload) }
+                staleStore.withLock { $0 = payload }
+                return true
+            },
+            readHandler: { staleStore.withLock { $0 } },
+            reloadHandler: { staleReloads.withLock { $0 += 1 } }
+        )
+
+        cleanupController.markSessionEndedIfIdle()
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(staleWrites.withLock { $0 }.count, 1)
+        XCTAssertEqual(staleStore.withLock { $0 }?.isSessionActive, false)
+        XCTAssertEqual(staleReloads.withLock { $0 }, 1)
+
+        // Already-idle installs are left untouched.
+        cleanupController.markSessionEndedIfIdle()
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(staleWrites.withLock { $0 }.count, 1)
+        XCTAssertEqual(staleReloads.withLock { $0 }, 1)
+    }
+
+    private func makeWidgetContentState(
+        status: KhuuActivityLiveStatus = .listening,
+        translatedText: String = "ใกล้ถึงหรือยัง",
+        originalText: String = "Are we almost there?",
+        isPlayingAudio: Bool = false,
+        isStreamingPartial: Bool = false
+    ) -> KhuuLiveActivityAttributes.ContentState {
+        KhuuLiveActivityAttributes.ContentState(
+            status: status,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: originalText,
+            translatedText: translatedText,
+            phoneticText: "klâi thǔeng rǔe yang",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: isPlayingAudio,
+            isStreamingPartial: isStreamingPartial,
+            turnSequence: 1
+        )
     }
 }

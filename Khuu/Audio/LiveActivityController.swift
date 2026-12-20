@@ -1,10 +1,11 @@
 import ActivityKit
 import Foundation
+import os
 
 /// Pure throttling & deduplication gate preventing ActivityKit update budget exhaustion
 /// during rapid streaming partial transcripts while letting state/turn transitions flush immediately.
 public struct LiveActivityUpdateGate: Sendable {
-    public let minPartialIntervalMs: Double
+    public var minPartialIntervalMs: Double
     private var lastSentState: KhuuLiveActivityAttributes.ContentState?
     private var lastSentAtMs: Double = 0
 
@@ -16,6 +17,16 @@ public struct LiveActivityUpdateGate: Sendable {
 
     public init(minPartialIntervalMs: Double = 1_200) {
         self.minPartialIntervalMs = max(100, minPartialIntervalMs)
+    }
+
+    /// VAD `.listening ↔ .speaking` flicker is a soft status change, never a structural bypass.
+    private static func structuralStatusBucket(_ status: KhuuActivityLiveStatus) -> KhuuActivityLiveStatus {
+        switch status {
+        case .speaking:
+            return .listening
+        default:
+            return status
+        }
     }
 
     public mutating func evaluate(
@@ -32,15 +43,24 @@ public struct LiveActivityUpdateGate: Sendable {
             lastSentAtMs = nowMs
             return .sendNow
         }
+        let isFinalCommitOrTextChange =
+            (prev.isStreamingPartial && !state.isStreamingPartial) ||
+            (!state.isStreamingPartial && (
+                prev.translatedText != state.translatedText ||
+                prev.originalText != state.originalText ||
+                prev.phoneticText != state.phoneticText
+            ))
         let isStructuralChange =
-            prev.status != state.status ||
+            Self.structuralStatusBucket(prev.status) != Self.structuralStatusBucket(state.status) ||
             prev.turnSequence != state.turnSequence ||
-            prev.isStreamingPartial != state.isStreamingPartial ||
+            isFinalCommitOrTextChange ||
             prev.sourceLangRaw != state.sourceLangRaw ||
             prev.targetLangRaw != state.targetLangRaw ||
             prev.isVoiceOutputEnabled != state.isVoiceOutputEnabled ||
-            prev.toneRaw != state.toneRaw
-        if immediate || !state.isStreamingPartial || isStructuralChange {
+            prev.toneRaw != state.toneRaw ||
+            prev.isCarAudio != state.isCarAudio ||
+            prev.isGathering != state.isGathering
+        if immediate || isStructuralChange {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
@@ -49,7 +69,8 @@ public struct LiveActivityUpdateGate: Sendable {
         let charDelta = abs(state.originalText.count - prev.originalText.count)
             + abs(state.translatedText.count - prev.translatedText.count)
         let firstTranslatedAppearance = prev.translatedText.isEmpty && !state.translatedText.isEmpty
-        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || firstTranslatedAppearance || charDelta >= 16) {
+        let softStateChanged = prev.isPlayingAudio != state.isPlayingAudio || prev.status != state.status
+        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || firstTranslatedAppearance || charDelta >= 16 || softStateChanged) {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
@@ -67,8 +88,10 @@ public struct LiveActivityUpdateGate: Sendable {
 /// Lock Screen, StandBy, and Dynamic Island — without restricted CarPlay entitlements or App Groups.
 @MainActor
 public final class LiveActivityController {
-    public static let staleIntervalSeconds: TimeInterval = 90
-    private static let heartbeatIntervalSeconds: TimeInterval = 45
+    nonisolated public static let staleIntervalSeconds: TimeInterval = 240
+    nonisolated public static let mutedStaleIntervalSeconds: TimeInterval = 600
+    nonisolated private static let heartbeatIntervalSeconds: TimeInterval = 60
+    nonisolated private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveActivityController")
 
     public var isEnabled: Bool = true
 
@@ -78,7 +101,6 @@ public final class LiveActivityController {
     private var pendingStartSnapshot: CarPlaySurfaceSnapshot?
     private var lastSubmittedState: KhuuLiveActivityAttributes.ContentState?
     private var lastSubmittedAtMs: Double = 0
-    private let minPlayingAudioToggleIntervalMs: Double = 600
     private var updateGate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
     private var pendingTrailingState: KhuuLiveActivityAttributes.ContentState?
     private var trailingTask: Task<Void, Never>?
@@ -87,7 +109,30 @@ public final class LiveActivityController {
     private var heartbeatTask: Task<Void, Never>?
     private var stateObserverTask: Task<Void, Never>?
     private var commandQueueTask: Task<Void, Never>?
-    private var suppressedAutoRestartForSession: Bool = false
+    private var suppressedByUserDismissal: Bool = false
+    private var needsForegroundStartRetry: Bool = false
+
+    // MARK: - Headless CI Test Seams
+
+    internal var activitiesEnabledProviderForTesting: (@Sendable () -> Bool)?
+    internal var frequentPushesEnabledProviderForTesting: (@Sendable () -> Bool)?
+    internal var onUpdateSentForTesting: (@MainActor (KhuuLiveActivityAttributes.ContentState, Date) -> Void)?
+
+    internal var hasPendingTrailingFlushForTesting: Bool {
+        trailingTask != nil || pendingTrailingState != nil
+    }
+
+    internal func seedActiveActivityForTesting(
+        id: String,
+        initialState: KhuuLiveActivityAttributes.ContentState,
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0
+    ) {
+        activeActivityId = id
+        lastSubmittedState = initialState
+        lastSubmittedAtMs = nowMs
+        updateGate.reset()
+        _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
+    }
 
     public init() {
         KhuuLiveActivityActionBus.shared.onUnhandledAction = { [weak self] _ in
@@ -97,6 +142,22 @@ public final class LiveActivityController {
             }
             await self.handleUnhandledIntentCleanup()
         }
+    }
+
+    nonisolated public static func staleInterval(for state: KhuuLiveActivityAttributes.ContentState) -> TimeInterval {
+        state.status == .muted ? mutedStaleIntervalSeconds : staleIntervalSeconds
+    }
+
+    private func activitiesEnabled() -> Bool {
+        activitiesEnabledProviderForTesting?() ?? ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
+    private func frequentPushesEnabled() -> Bool {
+        frequentPushesEnabledProviderForTesting?() ?? ActivityAuthorizationInfo().frequentPushesEnabled
+    }
+
+    private func refreshUpdateGateCadence() {
+        updateGate.minPartialIntervalMs = frequentPushesEnabled() ? 1_200 : 2_500
     }
 
     nonisolated private static func sanitizeActivityText(_ raw: String, maxBytes: Int) -> String {
@@ -159,16 +220,6 @@ public final class LiveActivityController {
         )
     }
 
-    private static func differsOnlyInPlayingAudio(
-        _ lhs: KhuuLiveActivityAttributes.ContentState,
-        _ rhs: KhuuLiveActivityAttributes.ContentState
-    ) -> Bool {
-        guard lhs.isPlayingAudio != rhs.isPlayingAudio else { return false }
-        var neutral = lhs
-        neutral.isPlayingAudio = rhs.isPlayingAudio
-        return neutral == rhs
-    }
-
     private func sendStateNow(
         _ state: KhuuLiveActivityAttributes.ContentState,
         activityId: String,
@@ -176,7 +227,11 @@ public final class LiveActivityController {
     ) {
         lastSubmittedState = state
         lastSubmittedAtMs = nowMs
-        let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+        let staleDate = Date().addingTimeInterval(Self.staleInterval(for: state))
+        if let observer = onUpdateSentForTesting {
+            observer(state, staleDate)
+            return
+        }
         pendingUpdate = (activityId: activityId, state: state, staleDate: staleDate)
         guard !isUpdatePumpScheduled else { return }
         isUpdatePumpScheduled = true
@@ -277,6 +332,8 @@ public final class LiveActivityController {
     public func endForAppTermination() {
         startGeneration += 1
         isStarting = false
+        suppressedByUserDismissal = false
+        needsForegroundStartRetry = false
         pendingStartSnapshot = nil
         lastSubmittedState = nil
         lastSubmittedAtMs = 0
@@ -300,9 +357,11 @@ public final class LiveActivityController {
 
     public func start(snapshot: CarPlaySurfaceSnapshot) {
         guard isEnabled else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard activitiesEnabled() else { return }
 
-        suppressedAutoRestartForSession = false
+        suppressedByUserDismissal = false
+        needsForegroundStartRetry = false
+        refreshUpdateGateCadence()
 
         if isStarting {
             pendingStartSnapshot = snapshot
@@ -331,7 +390,7 @@ public final class LiveActivityController {
         isStarting = true
         startGeneration += 1
         let expectedGen = startGeneration
-        let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
+        let staleDate = Date().addingTimeInterval(Self.staleInterval(for: initialState))
 
         enqueueActivityCommand { [weak self] in
             await Self.endAllActivitiesOnBackground(finalState: nil)
@@ -370,7 +429,7 @@ public final class LiveActivityController {
                     }
                 } else {
                     // Prevent repeated Activity.request spam (e.g. if app is backgrounded).
-                    self.suppressedAutoRestartForSession = true
+                    self.needsForegroundStartRetry = true
                     self.pendingStartSnapshot = nil
                 }
                 return false
@@ -389,7 +448,7 @@ public final class LiveActivityController {
             }
             return
         }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard activitiesEnabled() else { return }
 
         if isStarting {
             pendingStartSnapshot = snapshot
@@ -398,29 +457,19 @@ public final class LiveActivityController {
 
         let nextState = Self.makeContentState(from: snapshot)
         guard let activityId = activeActivityId else {
-            if !suppressedAutoRestartForSession {
+            if !suppressedByUserDismissal && !needsForegroundStartRetry {
                 start(snapshot: snapshot)
             }
             return
         }
 
+        refreshUpdateGateCadence()
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-        // Coalesce rapid non-partial `isPlayingAudio` flips (e.g. 20 Hz playback start/end)
-        // behind a 180 ms floor instead of flooding the ActivityKit update budget.
-        if let previous = lastSubmittedState,
-           Self.differsOnlyInPlayingAudio(previous, nextState) {
-            let elapsed = nowMs - lastSubmittedAtMs
-            if elapsed < minPlayingAudioToggleIntervalMs {
-                scheduleTrailingStateFlush(
-                    state: nextState,
-                    activityId: activityId,
-                    delayMs: max(40, minPlayingAudioToggleIntervalMs - elapsed)
-                )
-                return
-            }
-        }
         switch updateGate.evaluate(state: nextState, immediate: immediate, nowMs: nowMs) {
         case .skipDuplicate:
+            trailingTask?.cancel()
+            trailingTask = nil
+            pendingTrailingState = nil
             return
         case .sendNow:
             trailingTask?.cancel()
@@ -432,10 +481,22 @@ public final class LiveActivityController {
         }
     }
 
+    /// Re-attempts a background-blocked `Activity.request` once the app becomes active again.
+    public func retryStartIfNeeded(snapshot: CarPlaySurfaceSnapshot) {
+        guard isEnabled,
+              activeActivityId == nil,
+              !isStarting,
+              needsForegroundStartRetry,
+              !suppressedByUserDismissal else { return }
+        needsForegroundStartRetry = false
+        start(snapshot: snapshot)
+    }
+
     public func end(finalSnapshot: CarPlaySurfaceSnapshot? = nil) {
         startGeneration += 1
         isStarting = false
-        suppressedAutoRestartForSession = false
+        suppressedByUserDismissal = false
+        needsForegroundStartRetry = false
         pendingStartSnapshot = nil
         lastSubmittedState = nil
         lastSubmittedAtMs = 0
@@ -469,14 +530,12 @@ public final class LiveActivityController {
                       let state = self.lastSubmittedState else {
                     return
                 }
+                guard !self.isUpdatePumpScheduled else { continue }
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 guard nowMs - self.lastSubmittedAtMs >= Self.heartbeatIntervalSeconds * 1000.0 * 0.8 else {
                     continue
                 }
-                let staleDate = Date().addingTimeInterval(Self.staleIntervalSeconds)
-                self.enqueueActivityCommand {
-                    await Self.updateActivityById(activityId, state: state, staleDate: staleDate)
-                }
+                self.sendStateNow(state, activityId: activityId, nowMs: nowMs)
             }
         }
     }
@@ -488,7 +547,8 @@ public final class LiveActivityController {
                 Task { @MainActor [weak self] in
                     guard let self, self.activeActivityId == activityId else { return }
                     self.activeActivityId = nil
-                    self.suppressedAutoRestartForSession = true
+                    self.suppressedByUserDismissal = true
+                    self.needsForegroundStartRetry = false
                     self.heartbeatTask?.cancel()
                     self.heartbeatTask = nil
                     self.trailingTask?.cancel()
@@ -515,6 +575,7 @@ public final class LiveActivityController {
             )
             return activity.id
         } catch {
+            logger.warning("Activity.request failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
