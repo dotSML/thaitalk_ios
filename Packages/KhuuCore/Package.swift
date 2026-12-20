@@ -18,10 +18,7 @@ let package = Package(
         .testTarget(
             name: "KhuuCoreTests",
             dependencies: ["KhuuCore"],
-            path: "Tests/KhuuCoreTests",
-            resources: [
-                .copy("Fixtures"),
-            ]
+            path: "Tests/KhuuCoreTests"
         ),
     ],
     swiftLanguageModes: [.v6]

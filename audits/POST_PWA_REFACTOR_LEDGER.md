@@ -304,4 +304,44 @@ is clean after commit.
 
 ---
 
+## Wave 1B — Parity Trace Harvest & Harness Retirement
+
+- **Commit (final after ledger amend):** recorded below after commit; subject
+  `refactor(wave-1b): retire JSONL parity harness after harvesting invariants`.
+- Audited `ParityScenarioDriver.swift` and all 13 JSONL parity categories
+  (`duplex_echo_sequencer`, `echo_shield`, `gathering_registry`,
+  `live_speech_gate`, `live_turn_buffer`, `live_turn_language`,
+  `manual_resilience`, `session_lifecycle`, `soniox_assembler`,
+  `speaker_memory`, `translation_guardrail`, `uncertain_text`, `walkie_logic`)
+  against existing native test coverage.
+- Added `Packages/KhuuCore/Tests/KhuuCoreTests/PostParityInvariantTests.swift`
+  with 33 deterministic native tests in 6 suites covering the unique invariants
+  harvested from the JSONL corpus: Soniox assembler turn handoffs and flush
+  semantics; duplex echo tracker / spoken audio turn sequencer ordering,
+  playback-tail and cancellation boundaries; adaptive echo shield decay windows,
+  quiet-frame accumulators, forced-hold expiry and full-duplex predicates;
+  gathering speaker registry, ring-buffer eviction and speaker identity/gender
+  logic; live speech gate and manual resilience error/retry/buffer edges;
+  speaker memory, translation guardrail, language resolver, session lifecycle
+  and walkie slot-resolution edge cases.
+- Deleted the 13 JSONL fixtures under
+  `Packages/KhuuCore/Tests/KhuuCoreTests/Fixtures/` (2.1 MB),
+  `ParityScenarioDriver.swift`, `ParityTraceReplayTests.swift`,
+  `backend/scripts/generate_parity_traces.ts`, and
+  `backend/scripts/generate_parity_traces.test.ts`.
+- Removed the now-dangling `.copy("Fixtures")` resource from
+  `Packages/KhuuCore/Package.swift` (required so SwiftPM tests compile after
+  fixture deletion; the one-line manifest integration was staged by the
+  orchestrator and committed with this wave).
+- **Verification:** `swift test --package-path Packages/KhuuCore` PASS —
+  210 tests in 28 suites, 0 failures (179 baseline − 2 retired parity tests
+  + 33 new invariant tests); `make swift-parse` PASS; strict grep for
+  `ParityScenario|ParityTrace|\.jsonl` in `KhuuCoreTests` returns no matches;
+  `git ls-files Packages/KhuuCore/Tests/KhuuCoreTests/Fixtures` empty.
+- **Residual coupling (handled in Wave 1A):** `backend/package.json` still
+  references the deleted parity generator test/scripts until Wave 1A prunes the
+  backend manifest and test globs.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->
