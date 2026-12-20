@@ -1579,7 +1579,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         isMuted: Bool,
         liveMono24k: AVAudioFormat,
         stereo24k: AVAudioFormat,
-        gain: Float
+        gain: Double
     ) throws -> AVAudioEngine {
         let attemptObserver = stateLock.withLockUnchecked { $0.buildGraphAttemptObserverForTesting }
         attemptObserver?(enableVPIO)
