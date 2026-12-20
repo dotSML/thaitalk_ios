@@ -6,13 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
-    "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit && oxlint --type-aware && eslint .",
-    "test": "tsx --test \"src/**/*.test.ts\" \"server/**/*.test.ts\" \"scripts/generate_parity_traces.test.ts\" && tsx --test \"evals/**/*.test.ts\"",
-    "parity:generate": "tsx scripts/generate_parity_traces.ts",
-    "parity:check": "tsx scripts/generate_parity_traces.ts --check",
+    "test": "tsx --test \"server/**/*.test.ts\" && tsx --test \"evals/**/*.test.ts\"",
     "eval": "tsx evals/run.ts",
     "eval:validate": "tsx evals/validate.ts"
   },
@@ -24,34 +20,14 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
-    "@tailwindcss/vite": "^4.3.3",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
-    "@types/qrcode": "^1.5.6",
-    "@types/react": "^19.3.0",
-    "@types/react-dom": "^19.3.0",
     "@types/web-push": "^3.6.4",
     "@types/ws": "^8.18.2",
-    "@vitejs/plugin-react": "^6.1.1",
     "eslint": "^10.16.0",
-    "firebase": "^13.4.0",
-    "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "^7.0.2009",
-    "qrcode": "^1.5.4",
-    "react": "^19.0.1",
-    "react-dom": "^19.0.1",
-    "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.0",
-    "vite-plugin-pwa": "^2.0.0",
-    "workbox-cacheable-response": "^7.4.1",
-    "workbox-expiration": "^7.4.1",
-    "workbox-precaching": "^7.4.1",
-    "workbox-routing": "^7.4.1",
-    "workbox-strategies": "^7.4.1"
+    "typescript": "^7.0.2"
   }
 }

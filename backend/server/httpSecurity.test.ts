@@ -6,6 +6,7 @@ import {
   isAuthorizedApiRequest,
   isLegacyWalkieTokenForAiAllowed,
   isProductionAuthMisconfigured,
+  loadFirebaseProjectId,
   verifyApiToken,
   verifyFirebaseIdToken,
   verifySessionCookie,
@@ -137,6 +138,26 @@ test('verifyFirebaseIdToken accepts valid RS256 signed Firebase ID token and rej
   });
   assert.equal(wrongAud.ok, false);
   assert.equal(wrongAud.status, 401);
+});
+
+test('loadFirebaseProjectId reads FIREBASE_PROJECT_ID env and rejects blank or placeholder values', () => {
+  const prev = process.env.FIREBASE_PROJECT_ID;
+  try {
+    delete process.env.FIREBASE_PROJECT_ID;
+    assert.equal(loadFirebaseProjectId('/unused'), null);
+
+    process.env.FIREBASE_PROJECT_ID = '   ';
+    assert.equal(loadFirebaseProjectId('/unused'), null);
+
+    process.env.FIREBASE_PROJECT_ID = 'remixed-project-id';
+    assert.equal(loadFirebaseProjectId('/unused'), null);
+
+    process.env.FIREBASE_PROJECT_ID = '  khuu-test-proj  ';
+    assert.equal(loadFirebaseProjectId('/unused'), 'khuu-test-proj');
+  } finally {
+    if (prev === undefined) delete process.env.FIREBASE_PROJECT_ID;
+    else process.env.FIREBASE_PROJECT_ID = prev;
+  }
 });
 
 test('production auth helpers fail closed when KHUU_API_TOKEN is blank', () => {

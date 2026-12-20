@@ -1,7 +1,5 @@
 import crypto from 'crypto';
-import fs from 'fs';
 import type http from 'http';
-import path from 'path';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   fetchWithTimeout,
@@ -277,7 +275,7 @@ export function securityHeadersMiddleware(
   res.setHeader('Permissions-Policy', 'geolocation=(), payment=()');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; frame-ancestors 'self'"
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https:; frame-ancestors 'self'"
   );
   const forwardedProto = req.headers['x-forwarded-proto'];
   const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
@@ -301,33 +299,11 @@ interface CertCache {
 }
 
 let cachedCerts: CertCache | null = null;
-const cachedProjectIds = new Map<string, string | null>();
 
-export function loadFirebaseProjectId(rootDir: string): string | null {
-  if (cachedProjectIds.has(rootDir)) {
-    return cachedProjectIds.get(rootDir) ?? null;
-  }
-  try {
-    const configPath = path.resolve(rootDir, 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) {
-      cachedProjectIds.set(rootDir, null);
-      return null;
-    }
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-      projectId?: unknown;
-    };
-    const projectId =
-      typeof parsed.projectId === 'string' &&
-      parsed.projectId.trim() &&
-      parsed.projectId !== 'remixed-project-id'
-        ? parsed.projectId.trim()
-        : null;
-    cachedProjectIds.set(rootDir, projectId);
-    return projectId;
-  } catch {
-    cachedProjectIds.set(rootDir, null);
-    return null;
-  }
+export function loadFirebaseProjectId(_rootDir: string): string | null {
+  const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (!projectId || projectId === 'remixed-project-id') return null;
+  return projectId;
 }
 
 function parseMaxAgeSeconds(cacheControl: string | null): number {
@@ -508,6 +484,18 @@ export async function verifyFirebaseBearerAuth(
   req: Request,
   rootDir: string
 ): Promise<FirebaseIdTokenVerificationResult> {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
+    return { ok: false, status: 401, error: 'Sign in with Google to send push notifications.' };
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    return { ok: false, status: 401, error: 'Sign in with Google to send push notifications.' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
+    return { ok: false, status: 401, error: 'Malformed authentication token.' };
+  }
   const projectId = loadFirebaseProjectId(rootDir);
   if (!projectId) {
     return {
@@ -516,11 +504,6 @@ export async function verifyFirebaseBearerAuth(
       error: 'Firebase authentication is not configured.',
     };
   }
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, error: 'Sign in with Google to send push notifications.' };
-  }
-  const token = authHeader.slice('Bearer '.length).trim();
   return verifyFirebaseIdToken(token, { projectId });
 }
 

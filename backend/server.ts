@@ -5,7 +5,6 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { registerApiRoutes } from './server/apiRoutes.ts';
 import { attachLiveTranslateWebSocket } from './server/liveBridge.ts';
-import { attachFrontendMiddleware } from './server/devViteShim.ts';
 import {
   extractWalkieMemberToken,
   isApiAuthConfigured,
@@ -56,7 +55,7 @@ async function startServer() {
   registerApiRoutes(app, { rootDir: __dirname, isProduction, walkieStore });
   walkieHub.registerRoutes(app);
 
-  // Return structured 404 JSON for unknown /api/* routes instead of falling through to SPA HTML
+  // Return structured 404 JSON for unknown /api/* routes
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
   });
@@ -117,9 +116,7 @@ async function startServer() {
     }
   });
 
-  const closeFrontend = await attachFrontendMiddleware(app, __dirname, isProduction);
-
-  // Express error middleware MUST be registered last (after all routes and frontend middleware)
+  // Express error middleware MUST be registered last (after all routes)
   app.use(
     (
       err: unknown,
@@ -188,7 +185,6 @@ async function startServer() {
     closeLiveWebSockets();
     walkieHub.close();
     walkieStore.close();
-    void closeFrontend();
     server.close(() => {
       process.exit(0);
     });

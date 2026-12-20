@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "react"],
-  "ignorePatterns": ["dist/**", "dev-dist/**", "node_modules/**", "public/**"],
+  "plugins": ["typescript"],
+  "ignorePatterns": ["dist/**", "dev-dist/**", "node_modules/**"],
   "categories": {
     "correctness": "error"
   },
@@ -26,12 +26,7 @@
         "caughtErrorsIgnorePattern": "^_"
       }
     ],
-    "no-empty": ["error", { "allowEmptyCatch": false }],
-    "react/rules-of-hooks": "error",
-    "react/exhaustive-deps": "error",
-    "react/refs": "off",
-    "react/set-state-in-effect": "off",
-    "react/immutability": "off"
+    "no-empty": ["error", { "allowEmptyCatch": false }]
   },
   "overrides": [
     {
@@ -43,7 +38,7 @@
     {
       "files": [
         "server/liveBridge.ts",
-        "src/utils/speakerMemoryLogic.ts"
+        "server/shared/utils/speakerMemoryLogic.ts"
       ],
       "rules": {
         "max-depth": ["error", 5]

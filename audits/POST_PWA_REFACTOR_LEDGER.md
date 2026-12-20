@@ -382,4 +382,45 @@ is clean after commit.
 
 ---
 
+## Wave 1A — PWA, Vite & Firebase Client Excision
+
+- **Commit:** `53b0a6a` + orchestrator config integration patch, subject
+  `refactor(wave-1a): excise PWA, Vite and Firebase client layers`.
+- Deleted 142 tracked files: `backend/src/**` (129), `backend/public/**` (7),
+  `backend/index.html`, `backend/vite.config.ts`, `backend/server/devViteShim.ts`,
+  `backend/firestore.rules`, `backend/firebase-applet-config.json`,
+  `backend/firebase-blueprint.json`.
+- Pruned `backend/package.json` and regenerated `backend/package-lock.json`:
+  removed React/React-DOM/Vite/Tailwind/Workbox/Firebase client/lucide/motion/
+  qrcode and related dev deps; scripts now only `dev`, `start`, `clean`, `lint`,
+  `test` (`server/**/*.test.ts` + `evals/**/*.test.ts`), `eval`,
+  `eval:validate`; removed Vite build/preview and parity scripts.
+- `backend/server.ts`: removed frontend/Vite middleware and SPA fallback; now
+  serves API + WebSocket + `/sidestore` static + health endpoints with security
+  headers, API JSON 404, error middleware and graceful shutdown intact.
+- `backend/server/httpSecurity.ts`: removed filesystem read of deleted
+  `firebase-applet-config.json`; `loadFirebaseProjectId` uses
+  `FIREBASE_PROJECT_ID` env (rejects blank/`remixed-project-id`); tightened CSP
+  by dropping Google Fonts/`data:`/`blob:` PWA origins; added env-focused test.
+- `backend/Dockerfile`: single-stage `node:24.15.0-slim`, prod-only `npm ci`,
+  copies only `server.ts` + `server/` (including `server/shared/`), non-root
+  `node` user, `/app/data` ownership, healthcheck retained; no dist/public/src/
+  Vite/Firebase config in image.
+- **Orchestrator config integration patch (out-of-scope coupling):**
+  `backend/tsconfig.json` removed deleted Vite/PWA `types` and React `jsx`;
+  `backend/eslint.config.js` replaced removed Firebase security-rules plugin with
+  ignores-only config; `backend/.oxlintrc.json` removed React plugin/rules and
+  retargeted `max-depth` override to `server/shared/utils/speakerMemoryLogic.ts`.
+- **Verification:** fresh `npm ci` PASS (221 packages, 0 vulnerabilities);
+  `npm run lint` (`tsc --noEmit && oxlint --type-aware && eslint .`) PASS;
+  `npm test` PASS (server 443 tests + evals 50 tests, 0 failures);
+  root + backend `check_contracts.py` and unit tests PASS; Docker smoke
+  `khuu-smoke:wave1a` PASS; image inspected — no PWA assets.
+- **Residual cleanup (Wave 4):** `.agents/skills/build-and-download-ipa/` helper
+  and `SKILL.md` still list deleted `backend/index.html`, `vite.config.ts`,
+  `firebase-applet-config.json`, `src/**`, `public/**` as backend image inputs;
+  `.dockerignore` still ignores deleted `firestore.rules`/`firebase-blueprint.json`.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->
