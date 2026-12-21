@@ -15,7 +15,13 @@ import type {
 } from './liveBridgeTypes.ts';
 import type { ServerDevConfig } from './shared/utils/devSettings.ts';
 import type { ContextMessage, PartnerProfile } from './shared/types/translator.ts';
-import { wsRawDataToUtf8 } from './httpSecurity.ts';
+import {
+  LIVE_BINARY_TTS_HEADER_BYTES,
+  LIVE_BINARY_TTS_MAGIC,
+  LIVE_BINARY_TTS_SAMPLE_RATE,
+  parseLiveBinaryTtsFrame,
+  wsRawDataToUtf8,
+} from './httpSecurity.ts';
 import { buildLiveSessionModelName } from './shared/utils/liveModels.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
@@ -2556,6 +2562,168 @@ test('liveBridge propagates late sessionInit received after bridge connect into 
     assert.deepEqual(ack?.appliedDevConfig, {
       echoGuardEnabled: false,
       maxEndpointDelayMs: 900,
+    });
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge negotiates binaryTts=1, echoes ready.binaryTts, and delivers KPT1 binary frames with JSON fallback for invalid chunks', async () => {
+  const server = http.createServer();
+  let triggerAudio: (() => void) | null = null;
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      triggerAudio = () => {
+        opts.onAudioChunk(Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]).toString('base64'), 9, 'th');
+        opts.onAudioChunk(Buffer.from([0xaa, 0xbb]).toString('base64'), 10);
+        opts.onAudioChunk(Buffer.from([0xcc, 0xdd]).toString('base64'), 11, 'et');
+        opts.onAudioChunk(Buffer.from([0xee, 0xff]).toString('base64'), 12, 'en');
+        // 3 decoded bytes (odd PCM16) -> encoder returns null -> legacy JSON fallback
+        opts.onAudioChunk('AAAA', 13, 'th');
+        opts.onTurnComplete(false, 9, { sourceLang: 'en', targetLang: 'th' });
+      };
+      return createMockController(
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
+      ).controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const result = await new Promise<{
+      ready: Record<string, unknown>;
+      binaryFrames: Buffer[];
+      jsonFrames: Array<Record<string, unknown>>;
+    }>((resolve, reject) => {
+      const jsonFrames: Array<Record<string, unknown>> = [];
+      const binaryFrames: Buffer[] = [];
+      let readyFrame: Record<string, unknown> | null = null;
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&binaryTts=1`
+      );
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) {
+          binaryFrames.push(
+            Array.isArray(raw)
+              ? Buffer.concat(raw)
+              : Buffer.isBuffer(raw)
+                ? raw
+                : Buffer.from(raw)
+          );
+          return;
+        }
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+        jsonFrames.push(parsed);
+        if (parsed.type === 'ready') {
+          readyFrame = parsed;
+          triggerAudio?.();
+        }
+        if (parsed.type === 'turnComplete') {
+          ws.close(1000);
+          resolve({
+            ready: readyFrame ?? {},
+            binaryFrames,
+            jsonFrames,
+          });
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    assert.equal(result.ready.binaryTts, true);
+    assert.equal(result.binaryFrames.length, 4);
+    const expected = [
+      { turnId: 9, targetLang: 'th' as const, pcm: Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]) },
+      { turnId: 10, targetLang: undefined, pcm: Buffer.from([0xaa, 0xbb]) },
+      { turnId: 11, targetLang: 'et' as const, pcm: Buffer.from([0xcc, 0xdd]) },
+      { turnId: 12, targetLang: 'en' as const, pcm: Buffer.from([0xee, 0xff]) },
+    ];
+    result.binaryFrames.forEach((frame, index) => {
+      assert.equal(frame.toString('ascii', 0, 4), LIVE_BINARY_TTS_MAGIC);
+      assert.equal(frame.length, LIVE_BINARY_TTS_HEADER_BYTES + expected[index]!.pcm.length);
+      const parsed = parseLiveBinaryTtsFrame(frame);
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.equal(parsed.turnId, expected[index]!.turnId);
+      assert.equal(parsed.targetLang, expected[index]!.targetLang);
+      assert.equal(parsed.sampleRate, LIVE_BINARY_TTS_SAMPLE_RATE);
+      assert.deepEqual(parsed.pcm, expected[index]!.pcm);
+    });
+    const fallbackAudio = result.jsonFrames.find((frame) => frame.type === 'audio');
+    assert.ok(fallbackAudio, 'odd-sized PCM chunk must fall back to JSON audio');
+    assert.equal(fallbackAudio?.audio, 'AAAA');
+    assert.equal(fallbackAudio?.turnId, 13);
+    assert.equal(fallbackAudio?.targetLang, 'th');
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge legacy clients without binaryTts=1 omit ready.binaryTts and receive JSON audio frames', async () => {
+  const server = http.createServer();
+  let triggerAudio: (() => void) | null = null;
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      triggerAudio = () => {
+        opts.onAudioChunk('AQIDBA==', 4, 'th');
+        opts.onTurnComplete(false, 4, { sourceLang: 'en', targetLang: 'th' });
+      };
+      return createMockController(
+        'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
+      ).controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const result = await new Promise<{
+      ready: Record<string, unknown>;
+      jsonFrames: Array<Record<string, unknown>>;
+      binaryCount: number;
+    }>((resolve, reject) => {
+      const jsonFrames: Array<Record<string, unknown>> = [];
+      let binaryCount = 0;
+      let readyFrame: Record<string, unknown> | null = null;
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium`
+      );
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) {
+          binaryCount += 1;
+          return;
+        }
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+        jsonFrames.push(parsed);
+        if (parsed.type === 'ready') {
+          readyFrame = parsed;
+          triggerAudio?.();
+        }
+        if (parsed.type === 'turnComplete') {
+          ws.close(1000);
+          resolve({
+            ready: readyFrame ?? {},
+            jsonFrames,
+            binaryCount,
+          });
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    assert.equal('binaryTts' in result.ready, false);
+    assert.equal(result.binaryCount, 0);
+    const audio = result.jsonFrames.find((frame) => frame.type === 'audio');
+    assert.deepEqual(audio, {
+      type: 'audio',
+      audio: 'AQIDBA==',
+      turnId: 4,
+      targetLang: 'th',
     });
   } finally {
     cleanup();

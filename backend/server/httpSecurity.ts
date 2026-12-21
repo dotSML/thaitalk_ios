@@ -494,6 +494,213 @@ export function parseLiveBinaryAudioFrame(
   };
 }
 
+/**
+ * KPT1 raw PCM16LE 24 kHz binary TTS downlink frame header (20 bytes, little-endian):
+ *   0..3   magic "KPT1"
+ *   4      version (1)
+ *   5      frame type (1 = PCM16LE audio)
+ *   6      target language code (0 = none, 1 = en, 2 = th, 3 = et)
+ *   7      flags / reserved (must be 0)
+ *   8..11  sample rate in Hz (24000)
+ *   12..15 turn id (unsigned integer)
+ *   16..19 payload byte length (must equal remaining bytes)
+ *   20..   raw little-endian PCM16 24 kHz payload (non-empty, even length)
+ */
+export const LIVE_BINARY_TTS_MAGIC = 'KPT1';
+export const LIVE_BINARY_TTS_VERSION = 1;
+export const LIVE_BINARY_TTS_TYPE_PCM16LE = 1;
+export const LIVE_BINARY_TTS_HEADER_BYTES = 20;
+export const LIVE_BINARY_TTS_SAMPLE_RATE = 24_000;
+export const MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES = 512 * 1024;
+export const MAX_LIVE_BINARY_TTS_FRAME_BYTES =
+  LIVE_BINARY_TTS_HEADER_BYTES + MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES;
+
+export type LiveBinaryTtsTargetLang = 'en' | 'th' | 'et';
+
+const LIVE_BINARY_TTS_TARGET_LANG_TO_CODE: Readonly<
+  Record<LiveBinaryTtsTargetLang, number>
+> = Object.freeze({
+  en: 1,
+  th: 2,
+  et: 3,
+});
+
+const LIVE_BINARY_TTS_CODE_TO_TARGET_LANG: Readonly<
+  Record<number, LiveBinaryTtsTargetLang>
+> = Object.freeze({
+  1: 'en',
+  2: 'th',
+  3: 'et',
+});
+
+export type LiveBinaryTtsFrameParseRejectionReason =
+  | 'invalid_input'
+  | 'empty'
+  | 'oversized_frame'
+  | 'truncated_header'
+  | 'invalid_magic'
+  | 'unsupported_version'
+  | 'unsupported_type'
+  | 'unsupported_target_lang'
+  | 'unsupported_flags'
+  | 'unsupported_sample_rate'
+  | 'invalid_payload_length'
+  | 'oversized_payload'
+  | 'odd_pcm16_length'
+  | 'payload_length_mismatch';
+
+export type LiveBinaryTtsFrameParseResult =
+  | {
+      ok: true;
+      sampleRate: number;
+      turnId: number;
+      targetLang?: LiveBinaryTtsTargetLang;
+      payloadBytes: number;
+      totalBytes: number;
+      pcm: Buffer;
+    }
+  | {
+      ok: false;
+      reason: LiveBinaryTtsFrameParseRejectionReason;
+      maxFrameBytes: number;
+      maxPayloadBytes: number;
+      actualBytes?: number;
+    };
+
+export function encodeLiveBinaryTtsFrame(params: {
+  pcm: Buffer;
+  turnId: number;
+  targetLang?: LiveBinaryTtsTargetLang;
+  sampleRate?: number;
+}): Buffer | null {
+  if (!params || typeof params !== 'object') return null;
+  const pcm = params.pcm;
+  if (!Buffer.isBuffer(pcm) || pcm.length <= 0) return null;
+  if (pcm.length % 2 !== 0) return null;
+  if (pcm.length > MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES) return null;
+  if (
+    typeof params.turnId !== 'number' ||
+    !Number.isInteger(params.turnId) ||
+    params.turnId < 0 ||
+    params.turnId > 0xffffffff
+  ) {
+    return null;
+  }
+  const sampleRate = params.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE;
+  if (sampleRate !== LIVE_BINARY_TTS_SAMPLE_RATE) return null;
+  let targetLangCode = 0;
+  if (params.targetLang !== undefined) {
+    if (typeof params.targetLang !== 'string') return null;
+    const mapped =
+      LIVE_BINARY_TTS_TARGET_LANG_TO_CODE[params.targetLang];
+    if (mapped === undefined) return null;
+    targetLangCode = mapped;
+  }
+  const frame = Buffer.allocUnsafe(
+    LIVE_BINARY_TTS_HEADER_BYTES + pcm.length
+  );
+  frame.write(LIVE_BINARY_TTS_MAGIC, 0, 'ascii');
+  frame[4] = LIVE_BINARY_TTS_VERSION;
+  frame[5] = LIVE_BINARY_TTS_TYPE_PCM16LE;
+  frame[6] = targetLangCode;
+  frame[7] = 0;
+  frame.writeUInt32LE(LIVE_BINARY_TTS_SAMPLE_RATE, 8);
+  frame.writeUInt32LE(params.turnId, 12);
+  frame.writeUInt32LE(pcm.length, 16);
+  pcm.copy(frame, LIVE_BINARY_TTS_HEADER_BYTES);
+  return frame;
+}
+
+export function parseLiveBinaryTtsFrame(
+  input: LiveBinaryAudioFrameInput,
+  options?: {
+    maxFrameBytes?: number;
+    maxPayloadBytes?: number;
+    allowedSampleRates?: readonly number[];
+  }
+): LiveBinaryTtsFrameParseResult {
+  const maxPayloadBytes = positiveInteger(
+    options?.maxPayloadBytes,
+    MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES
+  );
+  const maxFrameBytes =
+    options?.maxFrameBytes !== undefined
+      ? positiveInteger(
+          options.maxFrameBytes,
+          maxPayloadBytes + LIVE_BINARY_TTS_HEADER_BYTES
+        )
+      : maxPayloadBytes + LIVE_BINARY_TTS_HEADER_BYTES;
+  const allowedSampleRates =
+    options?.allowedSampleRates ?? [LIVE_BINARY_TTS_SAMPLE_RATE];
+  const fail = (
+    reason: LiveBinaryTtsFrameParseRejectionReason,
+    actualBytes?: number
+  ): LiveBinaryTtsFrameParseResult => ({
+    ok: false,
+    reason,
+    maxFrameBytes,
+    maxPayloadBytes,
+    ...(actualBytes !== undefined ? { actualBytes } : {}),
+  });
+
+  const buffer = toBufferView(input);
+  if (!buffer) return fail('invalid_input');
+  const actualBytes = buffer.length;
+  if (actualBytes <= 0) return fail('empty', actualBytes);
+  if (actualBytes > maxFrameBytes) return fail('oversized_frame', actualBytes);
+  if (actualBytes < LIVE_BINARY_TTS_HEADER_BYTES) {
+    return fail('truncated_header', actualBytes);
+  }
+  if (buffer.toString('ascii', 0, 4) !== LIVE_BINARY_TTS_MAGIC) {
+    return fail('invalid_magic', actualBytes);
+  }
+  if (buffer[4] !== LIVE_BINARY_TTS_VERSION) {
+    return fail('unsupported_version', actualBytes);
+  }
+  if (buffer[5] !== LIVE_BINARY_TTS_TYPE_PCM16LE) {
+    return fail('unsupported_type', actualBytes);
+  }
+  const targetLangCode = buffer[6]!;
+  if (targetLangCode > 3) {
+    return fail('unsupported_target_lang', actualBytes);
+  }
+  if (buffer[7] !== 0) {
+    return fail('unsupported_flags', actualBytes);
+  }
+  const sampleRate = buffer.readUInt32LE(8);
+  if (!allowedSampleRates.includes(sampleRate)) {
+    return fail('unsupported_sample_rate', actualBytes);
+  }
+  const turnId = buffer.readUInt32LE(12);
+  const payloadLength = buffer.readUInt32LE(16);
+  if (payloadLength <= 0) return fail('invalid_payload_length', actualBytes);
+  if (payloadLength > maxPayloadBytes) {
+    return fail('oversized_payload', actualBytes);
+  }
+  if (payloadLength % 2 !== 0) {
+    return fail('odd_pcm16_length', actualBytes);
+  }
+  const remainingBytes = actualBytes - LIVE_BINARY_TTS_HEADER_BYTES;
+  if (payloadLength !== remainingBytes) {
+    return fail('payload_length_mismatch', actualBytes);
+  }
+  const targetLang = LIVE_BINARY_TTS_CODE_TO_TARGET_LANG[targetLangCode];
+  return {
+    ok: true,
+    sampleRate,
+    turnId,
+    ...(targetLang ? { targetLang } : {}),
+    payloadBytes: payloadLength,
+    totalBytes: actualBytes,
+    pcm: Buffer.from(
+      buffer.subarray(
+        LIVE_BINARY_TTS_HEADER_BYTES,
+        LIVE_BINARY_TTS_HEADER_BYTES + payloadLength
+      )
+    ),
+  };
+}
+
 function readSingleHeader(
   headers: { [key: string]: string | string[] | undefined },
   name: string

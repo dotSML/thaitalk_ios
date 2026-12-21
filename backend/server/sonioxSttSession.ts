@@ -146,10 +146,23 @@ function resolveValidatedReconnectUrl(
   return null;
 }
 
-let preferredSonioxRegion: SonioxRegion = 'eu';
+function resolveDefaultSonioxRegionFromEnv(): SonioxRegion {
+  return process.env.SONIOX_REGION?.trim().toLowerCase() === 'global'
+    ? 'global'
+    : 'eu';
+}
+
+let preferredSonioxRegion: SonioxRegion = resolveDefaultSonioxRegionFromEnv();
 
 export function resetSonioxSttRegionPreferenceForTests(): void {
-  preferredSonioxRegion = 'eu';
+  preferredSonioxRegion = resolveDefaultSonioxRegionFromEnv();
+}
+
+function resolveAutoSonioxRegion(): SonioxRegion {
+  const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+  if (envRegion === 'global') return 'global';
+  if (envRegion === 'eu') return 'eu';
+  return preferredSonioxRegion;
 }
 
 function isSonioxAuthError(err: Error): boolean {
@@ -175,7 +188,7 @@ function resolveSonioxCandidateUrls(
   if (regionPreference === 'global') {
     return [SONIOX_GLOBAL_WS_URL];
   }
-  return preferredSonioxRegion === 'global'
+  return resolveAutoSonioxRegion() === 'global'
     ? [SONIOX_GLOBAL_WS_URL, SONIOX_EU_WS_URL]
     : [SONIOX_EU_WS_URL, SONIOX_GLOBAL_WS_URL];
 }

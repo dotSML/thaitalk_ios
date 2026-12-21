@@ -49,6 +49,7 @@ import { isGeminiConfigured } from './geminiClient.ts';
 import { isOpenRouterConfigured } from './openrouterClient.ts';
 import {
   WebSocketConnectionGuard,
+  encodeLiveBinaryTtsFrame,
   getTrustedClientIpFromRequest,
   isServerProduction,
   validateLiveWsUpgradeHeaders,
@@ -214,6 +215,7 @@ interface ParsedLiveParams {
   textOnly: boolean;
   awaitInit: boolean;
   binaryAudio: boolean;
+  binaryTts: boolean;
   devConfig?: Partial<ServerDevConfig>;
 }
 
@@ -604,6 +606,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     awaitInit: url.searchParams.get('awaitInit') === '1',
     binaryAudio:
       isWsBinaryAudioEnabled() && url.searchParams.get('binaryAudio') === '1',
+    binaryTts:
+      isWsBinaryAudioEnabled() && url.searchParams.get('binaryTts') === '1',
   };
 }
 
@@ -1051,36 +1055,53 @@ async function handleClientConnection(
     );
   };
 
+  const dropDownstreamAudioForBackpressure = (): false => {
+    droppedClientAudioChunks += 1;
+    const now = Date.now();
+    if (
+      lastClientAudioDropHealthAt === 0 ||
+      now - lastClientAudioDropHealthAt >=
+        backpressureConfig.clientAudioDropHealthThrottleMs
+    ) {
+      lastClientAudioDropHealthAt = now;
+      console.warn(
+        `[LiveBridge] Dropping downstream audio chunk due to client WS backpressure (bufferedAmount=${clientWs.bufferedAmount}, limit=${backpressureConfig.maxClientAudioBufferedBytes}, dropped=${droppedClientAudioChunks}).`
+      );
+      safeWsSend(
+        clientWs,
+        JSON.stringify({
+          type: 'health',
+          code: 'queue_busy',
+          severity: 'warn',
+          message: 'Slow connection — skipped queued audio to stay live.',
+          detail: `clientWsBufferedBytes=${clientWs.bufferedAmount} dropped=${droppedClientAudioChunks}`,
+        })
+      );
+    }
+    return false;
+  };
+
   const sendJson = (payload: Record<string, unknown>): boolean => {
     if (
       payload.type === 'audio' &&
       clientWs.bufferedAmount > backpressureConfig.maxClientAudioBufferedBytes
     ) {
-      droppedClientAudioChunks += 1;
-      const now = Date.now();
-      if (
-        lastClientAudioDropHealthAt === 0 ||
-        now - lastClientAudioDropHealthAt >=
-          backpressureConfig.clientAudioDropHealthThrottleMs
-      ) {
-        lastClientAudioDropHealthAt = now;
-        console.warn(
-          `[LiveBridge] Dropping downstream audio chunk due to client WS backpressure (bufferedAmount=${clientWs.bufferedAmount}, limit=${backpressureConfig.maxClientAudioBufferedBytes}, dropped=${droppedClientAudioChunks}).`
-        );
-        safeWsSend(
-          clientWs,
-          JSON.stringify({
-            type: 'health',
-            code: 'queue_busy',
-            severity: 'warn',
-            message: 'Slow connection — skipped queued audio to stay live.',
-            detail: `clientWsBufferedBytes=${clientWs.bufferedAmount} dropped=${droppedClientAudioChunks}`,
-          })
-        );
-      }
-      return false;
+      return dropDownstreamAudioForBackpressure();
     }
     return safeWsSend(clientWs, JSON.stringify(payload));
+  };
+
+  const sendBinaryFrame = (frame: Buffer): boolean => {
+    if (clientWs.readyState !== WebSocket.OPEN) return false;
+    if (clientWs.bufferedAmount > backpressureConfig.maxClientAudioBufferedBytes) {
+      return dropDownstreamAudioForBackpressure();
+    }
+    try {
+      clientWs.send(frame, { binary: true });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const sendDevConfigAck = (
@@ -1700,6 +1721,17 @@ async function handleClientConnection(
       },
       onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) => {
         recordTurnMetricOutput(turnId, targetLang ? { targetLang } : undefined);
+        if (params.binaryTts) {
+          const pcm = Buffer.from(audio, 'base64');
+          const binaryFrame = encodeLiveBinaryTtsFrame({
+            pcm,
+            turnId,
+            ...(targetLang ? { targetLang } : {}),
+          });
+          if (binaryFrame) {
+            return sendBinaryFrame(binaryFrame);
+          }
+        }
         return sendJson({
           type: 'audio',
           audio,
@@ -1870,6 +1902,7 @@ async function handleClientConnection(
         proModel: activeLiveModel,
         proTts: effectiveLiveTts,
         binaryAudio: bridge.binaryAudio === true,
+        ...(params.binaryTts ? { binaryTts: true } : {}),
         ...(bridge.binaryAudioCapability
           ? { binaryAudioCapability: bridge.binaryAudioCapability }
           : {}),

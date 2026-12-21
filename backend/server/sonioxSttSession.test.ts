@@ -3,9 +3,22 @@ import assert from 'node:assert/strict';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { buildSonioxLiveStartConfig } from './shared/utils/sonioxLiveLogic.ts';
-import { SonioxSttSession } from './sonioxSttSession.ts';
-import { SonioxTtsWebSocketClient } from './sonioxTtsClient.ts';
+import {
+  SONIOX_EU_WS_URL,
+  SONIOX_GLOBAL_WS_URL,
+  buildSonioxLiveStartConfig,
+} from './shared/utils/sonioxLiveLogic.ts';
+import { SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
+import {
+  SonioxSttSession,
+  resetSonioxSttRegionPreferenceForTests,
+} from './sonioxSttSession.ts';
+import {
+  SONIOX_TTS_WARM_POOL_IDLE_TTL_MS,
+  SonioxTtsWebSocketClient,
+  clearWarmSonioxTtsPoolForTests,
+  type SonioxTtsStreamResult,
+} from './sonioxTtsClient.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 
 async function waitForCondition(
@@ -2182,6 +2195,551 @@ test('SonioxSttSession ignores malformed non-JSON frames for liveness so a stall
   } finally {
     if (malformedInterval) clearInterval(malformedInterval);
     session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
+test('SonioxSttSession honors SONIOX_REGION=global with zero EU attempts and defaults to EU when unset', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model || msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  const prevRegion = process.env.SONIOX_REGION;
+  const prevWsUrl = process.env.SONIOX_WS_URL;
+  delete process.env.SONIOX_WS_URL;
+  const buildStartConfig = () =>
+    buildSonioxLiveStartConfig({
+      direction: 'auto',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      tone: 'couple',
+      enSpeakerName: 'Sten',
+      thSpeakerName: 'Ploy',
+      recentContext: [],
+      speakerMemory: { vocabulary: [], corrections: [] },
+    });
+
+  let globalSession: SonioxSttSession | null = null;
+  let euSession: SonioxSttSession | null = null;
+  try {
+    process.env.SONIOX_REGION = 'global';
+    resetSonioxSttRegionPreferenceForTests();
+    const globalAttempts: string[] = [];
+    globalSession = await SonioxSttSession.connect({
+      apiKey: 'sk_test_region_global',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig,
+      webSocketFactory: (url, options) => {
+        globalAttempts.push(url);
+        return new WebSocket(
+          `ws://127.0.0.1:${port}/transcribe-websocket`,
+          options
+        );
+      },
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 5_000,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      teardownTimeoutMs: 20,
+    });
+    assert.equal(globalSession.region, 'global');
+    assert.equal(globalAttempts.length, 1);
+    assert.equal(globalAttempts[0], SONIOX_GLOBAL_WS_URL);
+    assert.equal(globalAttempts.includes(SONIOX_EU_WS_URL), false);
+    globalSession.close();
+    globalSession = null;
+
+    delete process.env.SONIOX_REGION;
+    resetSonioxSttRegionPreferenceForTests();
+    const euAttempts: string[] = [];
+    euSession = await SonioxSttSession.connect({
+      apiKey: 'sk_test_region_eu_default',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig,
+      webSocketFactory: (url, options) => {
+        euAttempts.push(url);
+        return new WebSocket(
+          `ws://127.0.0.1:${port}/transcribe-websocket`,
+          options
+        );
+      },
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 5_000,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      teardownTimeoutMs: 20,
+    });
+    assert.equal(euSession.region, 'eu');
+    assert.equal(euAttempts.length, 1);
+    assert.equal(euAttempts[0], SONIOX_EU_WS_URL);
+    assert.equal(euAttempts.includes(SONIOX_GLOBAL_WS_URL), false);
+    euSession.close();
+    euSession = null;
+  } finally {
+    globalSession?.close();
+    euSession?.close();
+    if (prevRegion === undefined) {
+      delete process.env.SONIOX_REGION;
+    } else {
+      process.env.SONIOX_REGION = prevRegion;
+    }
+    if (prevWsUrl === undefined) {
+      delete process.env.SONIOX_WS_URL;
+    } else {
+      process.env.SONIOX_WS_URL = prevWsUrl;
+    }
+    resetSonioxSttRegionPreferenceForTests();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Soniox TTS auto region starts Global when SONIOX_REGION=global and no explicit initialRegion', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  const prevRegion = process.env.SONIOX_REGION;
+  const requestedUrls: string[] = [];
+  let client: SonioxTtsWebSocketClient | null = null;
+  try {
+    process.env.SONIOX_REGION = 'global';
+    client = new SonioxTtsWebSocketClient({
+      apiKey: 'sk_test_tts_region_env',
+      isClosed: () => false,
+      webSocketFactory: (url, options) => {
+        requestedUrls.push(url);
+        return new WebSocket(`ws://127.0.0.1:${port}/tts-websocket`, options);
+      },
+      connectTimeoutMs: 500,
+      hedgeDelayMs: 5_000,
+      pingIntervalMs: 5_000,
+      streamIdleTimeoutMs: 5_000,
+      logPrefix: '[TestTtsRegionEnv]',
+    });
+    client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดี',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: () => {},
+    });
+    await waitForCondition(
+      () => requestedUrls.length >= 1 && sockets.length >= 1,
+      1_000,
+      'TTS region dial'
+    );
+    assert.equal(requestedUrls.length, 1);
+    assert.equal(requestedUrls[0], SONIOX_TTS_GLOBAL_WS_URL);
+  } finally {
+    client?.close();
+    if (prevRegion === undefined) {
+      delete process.env.SONIOX_REGION;
+    } else {
+      process.env.SONIOX_REGION = prevRegion;
+    }
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Soniox TTS warm pool reuses one parked socket across clients and evicts it on idle TTL', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  assert.equal(SONIOX_TTS_WARM_POOL_IDLE_TTL_MS, 90_000);
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const receivedBySocket: Array<Array<Record<string, unknown>>> = [];
+  const closedSockets = new Set<number>();
+  let upgradeCount = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      const socketIndex = sockets.length;
+      upgradeCount += 1;
+      sockets.push(ws);
+      const msgs: Array<Record<string, unknown>> = [];
+      receivedBySocket.push(msgs);
+      ws.on('close', () => {
+        closedSockets.add(socketIndex);
+      });
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        msgs.push(msg);
+        if (msg.model) {
+          const streamId =
+            typeof msg.stream_id === 'string' ? msg.stream_id : '';
+          ws.send(
+            JSON.stringify({
+              stream_id: streamId,
+              audio_end: true,
+              terminated: true,
+            })
+          );
+        }
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  const localUrl = `ws://127.0.0.1:${port}/tts-websocket`;
+
+  const makeClient = (apiKey: string, extra?: { warmPool?: boolean }) => {
+    const factoryUrls: string[] = [];
+    const client = new SonioxTtsWebSocketClient({
+      apiKey,
+      isClosed: () => false,
+      candidateUrls: [localUrl],
+      webSocketFactory: (url, options) => {
+        factoryUrls.push(url);
+        return new WebSocket(url, options);
+      },
+      connectTimeoutMs: 500,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 5_000,
+      streamIdleTimeoutMs: 5_000,
+      warmPoolIdleTtlMs: 80,
+      logPrefix: '[TestWarmPool]',
+      ...extra,
+    });
+    return { client, factoryUrls };
+  };
+
+  const a = makeClient('sk_test_warm_pool', { warmPool: true });
+  const b = makeClient('sk_test_warm_pool', { warmPool: true });
+  try {
+    let doneA: SonioxTtsStreamResult | null = null;
+    a.client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดี',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        doneA = result;
+      },
+    });
+    await waitForCondition(() => doneA != null, 1_000, 'client A done');
+    assert.equal(doneA!.hadError, false);
+    assert.equal(a.factoryUrls.length, 1);
+    assert.equal(upgradeCount, 1);
+    a.client.close();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(sockets[0]?.readyState, WebSocket.OPEN);
+
+    let doneB: SonioxTtsStreamResult | null = null;
+    b.client.startStream({
+      turnId: 2,
+      targetLang: 'en',
+      voice: 'Adrian',
+      initialText: 'Hello',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        doneB = result;
+      },
+    });
+    await waitForCondition(() => doneB != null, 1_000, 'client B done');
+    assert.equal(doneB!.hadError, false);
+    assert.equal(b.factoryUrls.length, 0);
+    assert.equal(upgradeCount, 1);
+    const secondConfig = receivedBySocket[0]!.find(
+      (msg) => msg.model && msg.stream_id === 'fast-t2-2'
+    );
+    assert.ok(secondConfig, 'reused warm socket must receive fresh stream config');
+    b.client.close();
+
+    await waitForCondition(
+      () => closedSockets.has(0),
+      1_000,
+      'warm socket TTL eviction'
+    );
+  } finally {
+    clearWarmSonioxTtsPoolForTests();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Soniox TTS warm pool stays disabled for custom transports unless opted in and never parks dirty or active sockets', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const receivedBySocket: Array<Array<Record<string, unknown>>> = [];
+  let upgradeCount = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      const socketIndex = sockets.length;
+      upgradeCount += 1;
+      sockets.push(ws);
+      const msgs: Array<Record<string, unknown>> = [];
+      receivedBySocket.push(msgs);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        msgs.push(msg);
+        if (!msg.model) return;
+        const streamId = typeof msg.stream_id === 'string' ? msg.stream_id : '';
+        if (socketIndex === 2) {
+          ws.send(
+            JSON.stringify({
+              stream_id: streamId,
+              error_code: 500,
+              error_message: 'fatal TTS failure',
+            })
+          );
+          return;
+        }
+        if (socketIndex === 4) {
+          // Keep the cancel-scenario stream active until the client cancels it.
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            stream_id: streamId,
+            audio_end: true,
+            terminated: true,
+          })
+        );
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  const localUrl = `ws://127.0.0.1:${port}/tts-websocket`;
+  const makeClient = (apiKey: string, extra?: { warmPool?: boolean }) => {
+    const factoryUrls: string[] = [];
+    const client = new SonioxTtsWebSocketClient({
+      apiKey,
+      isClosed: () => false,
+      candidateUrls: [localUrl],
+      webSocketFactory: (url, options) => {
+        factoryUrls.push(url);
+        return new WebSocket(url, options);
+      },
+      connectTimeoutMs: 500,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 5_000,
+      streamIdleTimeoutMs: 5_000,
+      warmPoolIdleTtlMs: 5_000,
+      logPrefix: '[TestWarmPoolDisabled]',
+      ...extra,
+    });
+    return { client, factoryUrls };
+  };
+
+  try {
+    // Default-off with custom factory/candidateUrls: close must not park the socket.
+    const plainA = makeClient('sk_test_warm_off');
+    let plainADone: SonioxTtsStreamResult | null = null;
+    plainA.client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'One',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        plainADone = result;
+      },
+    });
+    await waitForCondition(() => plainADone != null, 1_000, 'plain A done');
+    plainA.client.close();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const plainB = makeClient('sk_test_warm_off');
+    let plainBDone: SonioxTtsStreamResult | null = null;
+    plainB.client.startStream({
+      turnId: 2,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'Two',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        plainBDone = result;
+      },
+    });
+    await waitForCondition(() => plainBDone != null, 1_000, 'plain B done');
+    plainB.client.close();
+    assert.equal(plainB.factoryUrls.length, 1);
+    assert.equal(upgradeCount, 2);
+
+    // Opted-in warm client: connection error marks socket dirty and must not park it.
+    const dirtyClient = makeClient('sk_test_warm_dirty', { warmPool: true });
+    let dirtyDone: SonioxTtsStreamResult | null = null;
+    dirtyClient.client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'Dirty',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        dirtyDone = result;
+      },
+    });
+    await waitForCondition(() => dirtyDone != null, 1_000, 'dirty done');
+    assert.equal(dirtyDone!.hadError, true);
+    dirtyClient.client.close();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const afterDirty = makeClient('sk_test_warm_dirty', { warmPool: true });
+    let afterDirtyDone: SonioxTtsStreamResult | null = null;
+    afterDirty.client.startStream({
+      turnId: 2,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'After dirty',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        afterDirtyDone = result;
+      },
+    });
+    await waitForCondition(
+      () => afterDirtyDone != null,
+      1_000,
+      'after dirty done'
+    );
+    afterDirty.client.close();
+    assert.equal(afterDirty.factoryUrls.length, 1);
+    assert.equal(upgradeCount, 4);
+
+    // Opted-in warm client cancelled mid-stream must not park its socket either.
+    const cancelClient = makeClient('sk_test_warm_cancel', { warmPool: true });
+    let cancelDone: SonioxTtsStreamResult | null = null;
+    cancelClient.client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'Cancel me',
+      textEnd: false,
+      onAudio: () => {},
+      onDone: (result) => {
+        cancelDone = result;
+      },
+    });
+    await waitForCondition(
+      () => receivedBySocket[4]?.some((msg) => msg.model) === true,
+      1_000,
+      'cancel stream config'
+    );
+    cancelClient.client.cancelTurn(1);
+    assert.equal(cancelDone!.hadError, false);
+    cancelClient.client.close();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const afterCancel = makeClient('sk_test_warm_cancel', { warmPool: true });
+    let afterCancelDone: SonioxTtsStreamResult | null = null;
+    afterCancel.client.startStream({
+      turnId: 2,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'Fresh socket',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: (result) => {
+        afterCancelDone = result;
+      },
+    });
+    await waitForCondition(
+      () => afterCancelDone != null,
+      1_000,
+      'after cancel done'
+    );
+    afterCancel.client.close();
+    assert.equal(afterCancel.factoryUrls.length, 1);
+    assert.equal(upgradeCount, 6);
+  } finally {
+    clearWarmSonioxTtsPoolForTests();
     for (const ws of sockets) {
       try {
         ws.terminate();

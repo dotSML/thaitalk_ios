@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_TTS_HEADER_BYTES,
+  LIVE_BINARY_TTS_MAGIC,
+  LIVE_BINARY_TTS_SAMPLE_RATE,
+  LIVE_BINARY_TTS_VERSION,
   MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+  MAX_LIVE_BINARY_TTS_FRAME_BYTES,
+  MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES,
   MAX_LIVE_WS_BASE64_AUDIO_CHARS,
   MAX_LIVE_WS_BASE64_JSON_ENVELOPE_BYTES,
   MAX_LIVE_WS_BINARY_AUDIO_BYTES,
@@ -10,6 +16,7 @@ import {
   SONIOX_WS_HARD_MAX_PAYLOAD_BYTES,
   WebSocketConnectionGuard,
   createWalkieTokenCookieHeader,
+  encodeLiveBinaryTtsFrame,
   extractBearerToken,
   extractWalkieMemberToken,
   isApiAuthConfigured,
@@ -18,6 +25,7 @@ import {
   isProductionAuthMisconfigured,
   normalizeAllowedWsOrigins,
   parseLiveBinaryAudioFrame,
+  parseLiveBinaryTtsFrame,
   validateLiveWsBase64Audio,
   validateLiveWsInboundFrameSize,
   validateLiveWsUpgradeHeaders,
@@ -550,4 +558,147 @@ test('WebSocketConnectionGuard enforces rate limits, concurrent connection limit
     activeTotalConnections: 0,
     activeConnectionsByIp: {},
   });
+});
+
+test('encodeLiveBinaryTtsFrame and parseLiveBinaryTtsFrame round-trip KPT1 PCM16LE frames and reject malformed inputs', () => {
+  const pcm = Buffer.from([0x10, 0x20, 0x30, 0x40, 0xfe, 0xff]);
+  const encoded = encodeLiveBinaryTtsFrame({
+    pcm,
+    turnId: 42,
+    targetLang: 'th',
+  });
+  assert.ok(encoded);
+  assert.equal(encoded.length, LIVE_BINARY_TTS_HEADER_BYTES + pcm.length);
+  assert.equal(encoded.toString('ascii', 0, 4), LIVE_BINARY_TTS_MAGIC);
+  assert.equal(encoded[4], LIVE_BINARY_TTS_VERSION);
+  assert.equal(encoded[5], 1);
+  assert.equal(encoded[6], 2);
+  assert.equal(encoded[7], 0);
+  assert.equal(encoded.readUInt32LE(8), LIVE_BINARY_TTS_SAMPLE_RATE);
+  assert.equal(encoded.readUInt32LE(12), 42);
+  assert.equal(encoded.readUInt32LE(16), pcm.length);
+  assert.deepEqual(encoded.subarray(LIVE_BINARY_TTS_HEADER_BYTES), pcm);
+  assert.equal(
+    MAX_LIVE_BINARY_TTS_FRAME_BYTES,
+    LIVE_BINARY_TTS_HEADER_BYTES + MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES
+  );
+
+  const parsed = parseLiveBinaryTtsFrame(encoded);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.sampleRate, LIVE_BINARY_TTS_SAMPLE_RATE);
+    assert.equal(parsed.turnId, 42);
+    assert.equal(parsed.targetLang, 'th');
+    assert.equal(parsed.payloadBytes, pcm.length);
+    assert.equal(parsed.totalBytes, encoded.length);
+    assert.deepEqual(parsed.pcm, pcm);
+  }
+  assert.equal(parseLiveBinaryTtsFrame(new Uint8Array(encoded)).ok, true);
+  const arrayBuffer = new ArrayBuffer(encoded.length);
+  new Uint8Array(arrayBuffer).set(encoded);
+  assert.equal(parseLiveBinaryTtsFrame(arrayBuffer).ok, true);
+  assert.equal(parseLiveBinaryTtsFrame([encoded]).ok, true);
+
+  const langCases: Array<
+    ['en' | 'th' | 'et' | undefined, number, string | undefined]
+  > = [
+    [undefined, 0, undefined],
+    ['en', 1, 'en'],
+    ['th', 2, 'th'],
+    ['et', 3, 'et'],
+  ];
+  for (const [targetLang, expectedCode, expectedParsed] of langCases) {
+    const frame = encodeLiveBinaryTtsFrame({
+      pcm,
+      turnId: 7,
+      ...(targetLang ? { targetLang } : {}),
+    });
+    assert.ok(frame);
+    assert.equal(frame[6], expectedCode);
+    const result = parseLiveBinaryTtsFrame(frame);
+    assert.equal(result.ok, true);
+    if (result.ok) assert.equal(result.targetLang, expectedParsed);
+  }
+
+  // Invalid encoder inputs return null so callers can fall back to JSON.
+  assert.equal(encodeLiveBinaryTtsFrame({ pcm: Buffer.alloc(0), turnId: 1 }), null);
+  assert.equal(encodeLiveBinaryTtsFrame({ pcm: Buffer.alloc(3), turnId: 1 }), null);
+  assert.equal(
+    encodeLiveBinaryTtsFrame({
+      pcm: Buffer.alloc(MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES + 2),
+      turnId: 1,
+    }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: -1 }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: 1.5 }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: 0x1_0000_0000 }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({ pcm, turnId: 1, sampleRate: 16_000 }),
+    null
+  );
+  assert.equal(
+    encodeLiveBinaryTtsFrame({
+      pcm,
+      turnId: 1,
+      targetLang: 'fr' as 'th',
+    }),
+    null
+  );
+
+  const makeFrame = (
+    overrides: {
+      magic?: string;
+      version?: number;
+      type?: number;
+      targetLangCode?: number;
+      flags?: number;
+      sampleRate?: number;
+      turnId?: number;
+      payloadLength?: number;
+      payload?: Buffer;
+    } = {}
+  ): Buffer => {
+    const payload = overrides.payload ?? pcm;
+    const header = Buffer.alloc(LIVE_BINARY_TTS_HEADER_BYTES);
+    header.write(overrides.magic ?? 'KPT1', 0, 'ascii');
+    header[4] = overrides.version ?? 1;
+    header[5] = overrides.type ?? 1;
+    header[6] = overrides.targetLangCode ?? 0;
+    header[7] = overrides.flags ?? 0;
+    header.writeUInt32LE(overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE, 8);
+    header.writeUInt32LE(overrides.turnId ?? 3, 12);
+    header.writeUInt32LE(overrides.payloadLength ?? payload.length, 16);
+    return Buffer.concat([header, payload]);
+  };
+  const reject = (frame: Buffer, reason: string): void => {
+    const result = parseLiveBinaryTtsFrame(frame);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.reason, reason);
+  };
+  reject(Buffer.alloc(0), 'empty');
+  reject(Buffer.alloc(LIVE_BINARY_TTS_HEADER_BYTES - 1), 'truncated_header');
+  reject(Buffer.alloc(MAX_LIVE_BINARY_TTS_FRAME_BYTES + 1), 'oversized_frame');
+  reject(makeFrame({ magic: 'KPA1' }), 'invalid_magic');
+  reject(makeFrame({ version: 2 }), 'unsupported_version');
+  reject(makeFrame({ type: 2 }), 'unsupported_type');
+  reject(makeFrame({ targetLangCode: 9 }), 'unsupported_target_lang');
+  reject(makeFrame({ flags: 1 }), 'unsupported_flags');
+  reject(makeFrame({ sampleRate: 16_000 }), 'unsupported_sample_rate');
+  reject(makeFrame({ payloadLength: 0 }), 'invalid_payload_length');
+  reject(
+    makeFrame({ payloadLength: MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES + 2 }),
+    'oversized_payload'
+  );
+  reject(makeFrame({ payload: Buffer.alloc(3, 1) }), 'odd_pcm16_length');
+  reject(makeFrame({ payloadLength: pcm.length - 2 }), 'payload_length_mismatch');
 });
