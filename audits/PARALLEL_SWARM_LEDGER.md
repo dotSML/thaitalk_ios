@@ -449,6 +449,200 @@ Wave 1 conflicts). Wave 2 F–H write scopes are mutually disjoint:
 
 ---
 
+## Wave 1 — Upstream Deadlines, Recovery, Offline Speech, Compliance & Accessibility (Parallel Tracks A–E)
+
+Tracks A–E ran concurrently in isolated git worktrees based on Wave 0
+(`4eec5d4`) and were cherry-picked onto `main` sequentially (disjoint write
+scopes, zero conflicts). Final `main` SHAs below; worktree SHAs recorded per
+track.
+
+### Track A — Soniox Jan 15, 2027 Auth Migration & Native Stream Recovery
+
+- **Main commit:** `e23291c` (`feat(track-a): migrate Soniox auth handshake and stream recovery`; worktree `swarm/wave1-a` @ `bfebddf`).
+- Files: `backend/server/sonioxSttSession.ts` (+tests),
+  `backend/server/sonioxTtsClient.ts`, `backend/server/sonioxVoiceCloneClient.test.ts`
+  (2,178 insertions / 132 deletions incl. tests). `sonioxDirectTurnTranslator.ts`
+  and shared `sonioxLiveLogic.ts` had no WS transport/auth changes needed.
+- **Auth:** all outbound Soniox STT/TTS/voice-clone WS handshakes use only
+  `Authorization: Bearer <key>`; defensive sanitization strips
+  `api_key`/`apiKey`/authorization from start/config/reconnect JSON frames; no
+  `api_key` emitted by STT/TTS/clone test fakes.
+- **Reconnect:** tracks inbound `reconnect_token`, validated `reconnect_url`
+  (ws/wss + allowlisted origin; rejects unsafe/cross-origin URLs before header
+  send), `seq`/`last_seq`, `reconnected.last_request`, outbound message
+  numbering/bounded buffer (512 frames / 2 MiB). Transient drops/recycles send
+  `{type:'reconnect', reconnect_token, last_seq}` then replay only frames after
+  `last_request` in order; adopts rotated token, suppresses duplicate inbound
+  `seq` tokens, preserves active turns; falls back to fresh start on rejection,
+  timeout, incomplete replay, invalid URL, or changed config; fresh streams/close
+  clear recovery state. Abandoned STT sockets close with code `4000`.
+- **Teardown:** STT/TTS close drains graceful path: empty **text** WS frame
+  `ws.send('')` (never binary), forward final responses until `finished`, then
+  close 1000; bounded timeout falls back to quiet terminate; TTS queues cancel
+  frames before graceful close. Abrupt stall/error paths keep terminate semantics.
+- **Tests/verification:** `npm ci`; `npx tsc --noEmit`; `npm run lint`; targeted
+  `sonioxSttSession.test.ts` + `sonioxVoiceCloneClient.test.ts` 18/18; full
+  `npm test` 442 server + 50 eval PASS; root + backend contract checks PASS;
+  `git diff --check` clean.
+- **Residual:** unrecoverable reconnect falls back to fresh start flushing
+  pre-drop provisional state; buffer overflow beyond 512 frames/2 MiB forces
+  fresh fallback; TTS completion behavior unchanged for existing contracts.
+
+### Track B — Deferred "W2" iOS Connection-Loss & Session Recovery
+
+- **Main commit:** `af7f7ae` (`feat(track-b): harden iOS websocket reconnect and session recovery`; worktree `swarm/wave1-b` @ `c0b4d73`).
+- Files: `Khuu/Protocol/{LiveWebSocketClient,WalkieWebSocketClient}.swift`, `Khuu/App/NetworkMonitor.swift`, KhuuCore `WebSocketReconnectPolicy.swift`, `ManualHandshakeBuffer.swift`, `LiveStreamWatchdog.swift`, `ManualTurnResilience.swift`, `KhuuTests/{WebSocketLifecycleTests,APIAndStreamChaosTests}.swift` (9 files, +2,405/−221).
+- **Policy/recovery:** bounded connect (15 s) and handshake (12 s) deadlines,
+  offline vs degraded classification, jittered backoff, 0.75 s network-transition
+  cooldown, stable-window budget reset, terminal `.degraded`/`.offline` transitions
+  with `shouldClearTransientState`; additive `WebSocketRecoveryPhase`/
+  `WebSocketRecoverySnapshot` + default protocol-extension implementations preserve
+  existing app fake conformances. Stale-generation/session callbacks guarded;
+  malformed frames rejected before liveness/pong updates; foreground NetworkMonitor
+  re-emits one interface change after suspension for half-open sockets.
+- **Buffering/dedupe:** Live client bounded outbound ring: **512 frames / 512,000 payload bytes / 10,000 ms PCM**; oldest audio evicted first, manual turn boundaries (`activityStart`/`activityEnd`/`audioStreamEnd`) preserved FIFO to hard cap; in-flight frames requeued ahead of pending, flushed after `sessionInit`; health/drop counters via `outboundBufferHealth()`. `TurnReplayGuard` dedupes non-empty committed `turnComplete` by `turnSeq`/`segmentId`/turnId+signature, preserves repeated empty control completions, resets on new socket/session/connect/disconnect/config/sample-rate reconnect. `ManualHandshakeBuffer` caps preserved with added health/drop/malformed counters. `LiveStreamWatchdog.evaluateSocketLiveness(...)` handles half-open/captive/dead sockets; `ManualTurnResilience` adds reusable PCM16/base64 size/duration bounds.
+- **Tests/verification:** deterministic tests cover flapping/cooldown, stable-window
+  reset/exhaustion, connect/handshake timeouts, degraded/offline, malformed frames,
+  ring overflow/requeue/boundary preservation, replay dedupe/reset, half-open
+  liveness, spinner-clear snapshots. `swift test --package-path Packages/KhuuCore`
+  221 tests/29 suites PASS; `make swift-parse` + direct `swiftc -parse` PASS;
+  `git diff --check` PASS; local Swift 6 strict stub harness compiled changed
+  clients/tests and 17 tests passed. Full iOS compile pending remote CI.
+- **Wave 3 out-of-scope hooks:** wire `onRecoveryStateChange` into
+  `SessionConnectionStore`/`ConversationViewModel` and
+  `WalkieRoomStore`/`WalkieViewModel` to clear wedged connecting/joining/finishing
+  spinners on terminal snapshots; call `streamWatchdog.evaluateSocketLiveness(...)`
+  in 500 ms tick (valid inbound timestamp incl. pongs) and trigger
+  `ws.forceReconnect(reason: .watchdog)`; optionally render degraded/offline banner
+  from recovery snapshot.
+
+### Track C — iOS 26/27 On-Device `SpeechAnalyzer` + `TranslationSession` Pipeline
+
+- **Main commit:** `7a36c2a` (`feat(track-c): add iOS 26 SpeechAnalyzer offline transcription path`; worktree `swarm/wave1-c` @ `12efd35`).
+- Files: `Khuu/Protocol/OfflineTranslationService.swift` (+1,184/−87 → 2,056 lines) and new `KhuuTests/OfflineTranslationServiceTests.swift` (+648, 28 tests).
+- **Implementation:** `#if canImport(Speech)` + `if #available(iOS 26.0, *)` path
+  builds `SpeechAnalyzer` with `SpeechDetector()` + `SpeechTranscriber` modules,
+  feeds `AsyncStream<AnalyzerInput>`, consumes `transcriber.results` (no
+  `SFSpeechRecognizer` ~1-min limit). Added pure seams
+  `OfflineSpeechFrameworkProbe`, `resolveSpeechPreflight(capabilities:)`,
+  `OfflineSpeechLocaleCapabilities`, `OfflineSpeechPreflightResult`,
+  `OfflineSpeechPreparationResult`. Preflight covers `en-US`/`et-EE`/`th-TH`:
+  `SpeechTranscriber.isAvailable`, locale resolution, `AssetInventory.status`,
+  per-locale on-device `SFSpeechRecognizer`; Estonian translation pair remains
+  unsupported (`supportsPair` unchanged) while speech availability is reported.
+  Fallback chain: `SpeechAnalyzer` → on-device `SFSpeechRecognizer`
+  (`requiresOnDeviceRecognition = true`) → descriptive unavailable error;
+  text-only `TranslationSession` untouched. `prepareOfflineSpeechAssets`
+  performs bounded `AssetInventory.assetInstallationRequest`/`downloadAndInstall`
+  with KVO progress + timeout; `prepareOfflineLanguagePack` remains EN↔TH and
+  does not fail translation readiness on speech asset errors. `ActiveSpeechSessionRegistry`/
+  `OfflineSpeechCancellationBox` + bounded waits cancel analyzer/result tasks on
+  `cancelPendingWork()`. Doc comments note `NSSpeechRecognitionUsageDescription`
+  (already in Info.plist).
+- **Tests/verification:** `swiftc -parse` both files PASS; `make swift-parse` PASS;
+  `swift test --package-path Packages/KhuuCore` 221/29 PASS; caller grep confirmed
+  all existing public APIs/signatures compatible; `git diff --check` clean.
+  Simulator tests avoid real frameworks/network via probe injection.
+- **Residual/iOS compile caveats:** Linux cannot type-check real iOS 26.2 SDK
+  declarations/strict concurrency for `SpeechAnalyzer` actor methods
+  (`start(inputSequence:)`, `finalizeAndFinishThroughEndOfInput()`,
+  `cancelAndFinishNow()`, `bestAvailableAudioFormat(compatibleWith:)`),
+  `SpeechTranscriber.isAvailable`/`supportedLocale(equivalentTo:)`/init,
+  `SpeechDetector()`, `[any SpeechModule]`, `AssetInventory.status(forModules:)`,
+  `assetInstallationRequest(supporting:)`, `AssetInstallationRequest.progress`
+  KVO + `downloadAndInstall()`, `Locale.identifier(.bcp47)`. Remote macOS CI must
+  validate and may require minor strict-concurrency fixes.
+
+### Track D — Privacy Manifests (`PrivacyInfo.xcprivacy`) & Sideload-Safe Entitlements
+
+- **Main commit:** `7299c65` (`feat(track-d): add privacy manifests and sideload/signed entitlements`; worktree `swarm/wave1-d` @ `667241b`).
+- Files (8): new `Khuu/App/PrivacyInfo.xcprivacy`, `KhuuWidgets/PrivacyInfo.xcprivacy`, `Khuu/App/Khuu.Sideload.entitlements`; updated `Khuu/App/Khuu.entitlements`, `KhuuWidgets/KhuuWidgets.entitlements`, `.github/workflows/ios-ci.yml`, `.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh`, `SKILL.md`.
+- **Required-reason audit:** `NSPrivacyAccessedAPICategoryUserDefaults` `CA92.1`
+  (`UserDefaults.standard` only in `AppOrientationPolicy.swift`, `LocalPersistence.swift`;
+  no suiteName); `SystemBootTime` `35F9.1` (`ProcessInfo.systemUptime` across
+  audio/session/CarPlay/LiveActivity/WS/widget sync + `KhuuTiming.swift`);
+  `FileTimestamp` `C617.1` (`contentModificationDateKey` in `LocalPersistence.swift`
+  quarantine). No disk-space/active-keyboard APIs found (not declared). Widget
+  manifest has empty arrays (no direct calls). Both `NSPrivacyTracking=false`,
+  empty domains. App conservative collected data: `AudioData`, `OtherUserContent`,
+  `EmailsOrTextMessages`, `Name`, `DeviceID` (linked, non-tracking, AppFunctionality);
+  human compliance review noted for retention/labeling/`DeviceID` vs `UserID`.
+- **Entitlements:** signed `Khuu.entitlements` = App Groups
+  `["group.ee.personal.khuu"]` + CarPlay voice conversation true; no `aps-environment`
+  added because code has no remote push registration (`Activity.request(pushType: nil)`
+  + local notifications only). `Khuu.Sideload.entitlements` = empty `<dict/>`
+  (free-account/xtool/iloader/SideStore). `KhuuWidgets.entitlements` = signed App
+  Group same ID; sideload CI overrides both targets via
+  `CODE_SIGN_ENTITLEMENTS=Khuu/App/Khuu.Sideload.entitlements`.
+- **CI/release profile:** `ios-ci.yml` workflow_dispatch `build_profile`
+  `sideload|signed` (default `sideload`), resolved/validated app entitlements,
+  job output `build_profile`, sideload test/archive override, signed uses
+  project.yml target entitlements; both keep unsigned archive/packaging/fonts/
+  version/IPA verification; added `plutil -lint` for all plists; dispatch
+  `publish_release` default changed `true`→`false` (script still passes `true`
+  for release mode; publish gating preserved). `build_and_download_ipa.sh` adds
+  `--profile sideload|signed` (`KHUU_BUILD_PROFILE`, default `sideload`), validation,
+  help/dry-run/dispatch forwarding + SKILL.md docs.
+- **Verification:** Python plistlib/XML parse all 5 plist files + PrivacyInfo
+  required keys/types/reasons PASS; YAML parse workflow/project PASS; `bash -n`
+  workflow run blocks + script PASS; script help/invalid-profile/dry-run
+  sideload+signed PASS; `git diff --check` clean. ShellCheck unavailable locally.
+- **Expected Wave 3 coupling (currently failing contract checker):**
+  `scripts/ci/check_contracts.py` + `test_contracts.py` still enforce
+  CarPlay-only app entitlements and empty widget entitlements; Wave 3 must allow
+  App Group `group.ee.personal.khuu` + CarPlay on signed app/widget, require empty
+  sideload plist, validate PrivacyInfo manifests. `project.yml` must exclude
+  `App/Khuu.Sideload.entitlements` from Khuu sources and register PrivacyInfo
+  resources in app/widget targets; add sideload widget entitlement strategy or
+  profile-aware widget override. `Khuu/App/Info.plist` lacks
+  `ITSAppUsesNonExemptEncryption`. Update stale `scripts/linux/SIDELOADING.md`
+  entitlement docs. Runtime App Group/Keychain fallback audit remains Wave 3.
+
+### Track E — Thai Script Typography, Dynamic Type & VoiceOver Accessibility Sweep
+
+- **Main commit:** `a50484e` (`feat(track-e): improve Thai typography and accessibility sweep`; worktree `swarm/wave1-e` @ `33ca985`).
+- Files (23, +1,268/−154): `Khuu/DesignSystem/**` (including new `CopyLookup.swift`, `KhuuAccessibility.swift`), `Khuu/Features/FaceToFace/**`, `Khuu/Features/Gathering/**`, `KhuuTests/UIPolishTests.swift`, `Packages/KhuuCore/Tests/KhuuCoreTests/ColorContrastTests.swift`.
+- **Typography/Dynamic Type:** `KhuuTypography` adds `baseLineSpacing`,
+  trait-aware `scaledPointSize(...compatibleWith:)`/`lineSpacing(...)`,
+  `diacriticSafeLineHeight` for Thai stacked marks; `thaiText`/`thaiTextIfNeeded`
+  accept `relativeTo:` to scale with text style. `UncertainTextView` applies
+  `.typesettingLanguage(.thai)` for Thai scalars. FaceToFace/Gathering/DesignSystem
+  views cap Dynamic Type at `.accessibility2`, use `minHeight` for text controls,
+  `fixedSize(vertical:)` on wrapping Thai text, `minimumScaleFactor` on constrained
+  labels, adaptive empty-card height. `AudioBarsView` exposes testable
+  `clampedLevel`/`shouldAnimate`; Reduce Motion respected in bars and turn/feed
+  animations (`GatheringFeedView.scrollToBottom` double-guards).
+- **Accessibility:** meaningful labels/values/hints/selected traits/custom
+  `accessibilityAction(named:)` across `CenterControlSpineView` (live/mute/voice/
+  walkie/gathering state + auto-live/swap/mute/clear container actions),
+  `PartnerPaneView` (swap/flip, replay/slow, prev/next, mic toggle, dismiss health,
+  clear), `PartnerTurnStageView` (replay/slow/fix), `PartnerBottomDockView`
+  (bars/mic/cancel/interrupt/keyboard/composer), `PartnerStatusActionsView`
+  (chips/turn position/profile/status), `GatheringFooterView`/`GatheringFeedView`/
+  `GatheringScreen`/`GatheringSpeakerRail`/`PartnerProfileCardView`/`HealthBannerView`/
+  `KhuuComponents`/`KhuuToast`. Destructive clear actions invoke existing
+  confirmation flows. Public view initializers stay source-compatible (defaulted/
+  trailing params).
+- **Hardcoded strings:** resolved with localized lookup/fallbacks in
+  `GatheringScreen`, `PartnerStatusActionsView`, `PartnerProfileCardView`,
+  `KhuuToast`, `KhuuAlertBanner`; remaining literals are punctuation/data formatting.
+  New catalog keys used with English fallback via
+  `Bundle.localizedString(forKey:value:table:)` (existing catalog entries win) —
+  Wave 3 must add translations to `Pane.xcstrings`/`Spine.xcstrings` for the
+  `pane.a11y.*`, `pane.gathering.*`, and `spine.a11y.*` keys referenced in the
+  allowed view/CopyLookup diff (grep `KhuuCopyLookup.value`/`localizedKey` keys).
+- **Verification:** `swift test --package-path Packages/KhuuCore` **223 tests /
+  29 suites** PASS (2 new contrast tests); `UIPolishTests` +5 tests for Dynamic
+  Type Thai metrics/diacritic heights, bars Reduce Motion, accessibility copy/
+  fallback, AX helpers, replay/stepper labels; `swiftc -parse` all changed files
+  PASS; `make swift-parse` PASS; `git diff --check` clean. iOS/UIKit/`KhuuTests`
+  compile pending remote macOS CI.
+- **Wave 3 coupling:** add missing EN/ET/TH catalog entries (no forbidden
+  Resources edits in track); verify generated/referenced keys; possibly
+  `InfoPlist.strings` if needed.
+
+---
+
 <!-- Later waves/tracks: append below using `## Wave N — <title>` and
 `### Track <X> — <title>` sections. Do not rewrite Wave 0 evidence or the two
 imported root docs' provenance; update PRIORITIZED_BACKLOG.md in Wave 3. -->
