@@ -4544,13 +4544,13 @@
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seadista eesti keele rääkija nimi, sugu, keel ja istekoht"
+            "value": "Seadista eesti keele rääkija nimi, sugu, hääl ja istekoht"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ตั้งค่าผู้พูดภาษาไทย (ชื่อ เพศ เสียง และฝั่งที่นั่ง)"
+            "value": "ตั้งค่าชื่อ เพศ เสียง และฝั่งที่นั่งของผู้พูดภาษาไทย"
           }
         }
       }
@@ -4632,7 +4632,7 @@
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vaba"
+            "value": "Vabam"
           }
         },
         "th": {
@@ -4654,7 +4654,7 @@
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Formaalne"
+            "value": "Ametlik"
           }
         },
         "th": {
@@ -4676,7 +4676,7 @@
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Registritase"
+            "value": "Keeleregister"
           }
         },
         "th": {
