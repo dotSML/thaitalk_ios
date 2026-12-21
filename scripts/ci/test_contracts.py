@@ -10,7 +10,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_contracts import validate_repo
+from check_contracts import (
+    _swift_default_argument_visibility_errors,
+    validate_repo,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -355,6 +358,90 @@ class CheckContractsTests(unittest.TestCase):
             ).unlink()
             errors = validate_repo(copy_root)
             self.assertTrue(any("LaunchBackground.colorset" in err for err in errors))
+
+    def test_swift_public_default_arg_rejects_internal_type(self) -> None:
+        source = (
+            "internal enum InternalConfig {\n"
+            "    static let timeout = 5\n"
+            "}\n"
+            "public func foo(x: Int = InternalConfig.timeout) {}\n"
+        )
+        errors = _swift_default_argument_visibility_errors(source, "Khuu/Test.swift")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Khuu/Test.swift:4", errors[0])
+        self.assertIn("InternalConfig.timeout", errors[0])
+        self.assertIn("non-public type 'InternalConfig'", errors[0])
+
+    def test_swift_public_default_arg_rejects_multiline_public_init(self) -> None:
+        source = (
+            "fileprivate enum OfflineSpeechTiming {\n"
+            "    static let downloadMs = 180_000\n"
+            "}\n"
+            "@discardableResult\n"
+            "public init(\n"
+            "    timeoutMs: Int = OfflineSpeechTiming.downloadMs\n"
+            ") {}\n"
+        )
+        errors = _swift_default_argument_visibility_errors(source, "Khuu/Test.swift")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Khuu/Test.swift:6", errors[0])
+        self.assertIn("public init default argument", errors[0])
+        self.assertIn("OfflineSpeechTiming.downloadMs", errors[0])
+
+    def test_swift_public_default_arg_allows_usable_from_inline(self) -> None:
+        sources = (
+            (
+                "@usableFromInline internal enum InternalConfig {\n"
+                "    static let timeout = 5\n"
+                "}\n"
+                "public func foo(x: Int = InternalConfig.timeout) {}\n"
+            ),
+            (
+                "@usableFromInline\n"
+                "internal enum InternalConfig {\n"
+                "    static let timeout = 5\n"
+                "}\n"
+                "public func foo(x: Int = InternalConfig.timeout) {}\n"
+            ),
+        )
+        for source in sources:
+            self.assertEqual(
+                _swift_default_argument_visibility_errors(source, "Khuu/Test.swift"),
+                [],
+            )
+
+    def test_swift_public_default_arg_allows_public_type(self) -> None:
+        source = (
+            "public enum PublicConfig {\n"
+            "    static let timeout = 5\n"
+            "}\n"
+            "public func foo(x: Int = PublicConfig.timeout) {}\n"
+        )
+        self.assertEqual(
+            _swift_default_argument_visibility_errors(source, "Khuu/Test.swift"),
+            [],
+        )
+
+    def test_repo_scan_detects_swift_default_arg_visibility_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            probe = copy_root / "Khuu" / "Protocol" / "DefaultArgLeakProbe.swift"
+            probe.write_text(
+                "internal enum ProbeConfig {\n"
+                "    static let timeout = 5\n"
+                "}\n"
+                "public func probe(x: Int = ProbeConfig.timeout) {}\n",
+                encoding="utf-8",
+            )
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "Khuu/Protocol/DefaultArgLeakProbe.swift:4" in err
+                    and "ProbeConfig.timeout" in err
+                    for err in errors
+                ),
+                errors,
+            )
 
     def test_detects_zero_drift_contract_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
