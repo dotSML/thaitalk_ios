@@ -323,6 +323,7 @@ export class SonioxTtsWebSocketClient {
   private streamSeq = 0;
   private closed = false;
   private socketDirty = false;
+  private socketOpenedAt = 0;
   private readonly streamsById = new Map<string, ActiveTtsStream>();
   private readonly streamIdByTurn = new Map<number, string>();
 
@@ -666,6 +667,7 @@ export class SonioxTtsWebSocketClient {
     this.currentWsUrl = opened.wsUrl;
     this.missedPongs = 0;
     this.socketDirty = false;
+    this.socketOpenedAt = Date.now();
 
     sock.on('pong', () => {
       if (this.ws === sock) {
@@ -794,6 +796,7 @@ export class SonioxTtsWebSocketClient {
     const prev = this.ws;
     this.ws = null;
     this.currentWsUrl = null;
+    this.socketOpenedAt = 0;
     if (prev) {
       if (graceful && prev.readyState === WebSocket.OPEN) {
         prev.removeAllListeners();
@@ -1040,6 +1043,38 @@ export class SonioxTtsWebSocketClient {
           }
         : {}),
     });
+    if (
+      !this.closed &&
+      !this.isClosed() &&
+      this.streamsById.size === 0 &&
+      this.socketDirty
+    ) {
+      this.recycleIfIdleAndDirtyOrAged();
+    }
+  }
+
+  /**
+   * Self-heals an idle `tts-rt-v2` WebSocket that was dirtied by cancelled/errored
+   * streams or has aged past `maxAgeMs`: detaches it cleanly and re-prewarms a
+   * spotless replacement so the next turn never pays cold-start or stale-socket cost.
+   */
+  recycleIfIdleAndDirtyOrAged(maxAgeMs = 5 * 60 * 1000): boolean {
+    if (this.closed || this.isClosed() || this.streamsById.size > 0) {
+      return false;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const aged =
+      this.socketOpenedAt > 0 &&
+      Date.now() - this.socketOpenedAt >= maxAgeMs;
+    if (!this.socketDirty && !aged) return false;
+    this.detachSocket(true);
+    this.socketDirty = false;
+    if (!this.closed && !this.isClosed()) {
+      this.prewarm();
+    }
+    return true;
   }
 
   private failAllActiveStreams(): void {
@@ -1277,6 +1312,7 @@ export class SonioxTtsWebSocketClient {
       this.missedPongs = 0;
       this.ws = null;
       this.currentWsUrl = null;
+      this.socketOpenedAt = 0;
       wsToPark.removeAllListeners();
       parkWarmSonioxTtsSocket({
         apiKeyHash: this.apiKeyHash,

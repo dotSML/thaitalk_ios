@@ -295,6 +295,8 @@ export interface LiveSttSession {
   sendAgentText(text: string, endOfSegment: boolean): boolean;
   terminateActiveSocket(): void;
   scheduleMemoryRefresh(): void;
+  /** Optional event-driven quiet-gap hook to rotate a due fresh STT stream immediately. */
+  notifyTurnIdle?(): void;
   close(): void;
 }
 
@@ -353,6 +355,7 @@ export interface ConnectUnifiedLiveBridgeOptions {
   sttStaleTimeoutMs?: number;
   sttAsrStallTimeoutMs?: number;
   sttRefreshIdleDelayMs?: number;
+  sttMaxSessionMs?: number;
   provisionalThrottleMs?: number;
   maxSonioxWsBufferedBytes?: number;
   ttsConnectTimeoutMs?: number;
@@ -497,6 +500,10 @@ export interface LiveTurnTranslator {
   awaitInitialPrewarmIfNeeded?: () => Promise<void>;
   /** Optional post-STT hook (e.g. pre-warm Soniox TTS or background Gemini pre-warm). */
   onSttConnected?: () => void;
+  /** Optional hook when a fresh STT stream replaces the old one (`asr_stall` / proactive refresh). */
+  onSttStreamReset?: (
+    reason: 'asr_stall' | 'periodic-session-refresh'
+  ) => void;
   /** Optional raw Soniox frame interceptor (`soniox-direct` segments original + translation tokens). */
   handleRawSttMessage?: (
     msg: SonioxStreamMessage,

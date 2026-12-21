@@ -23,6 +23,9 @@ data:
   # Notification webhook is capability-gated and disabled unless ENABLE_APNS="true" with
   # a public HTTPS APNS_WEBHOOK_URL and APNS_BEARER_TOKEN in Secret/khuu-secrets.
   APP_URL: "https://khuu.sml.ee"
+  # Active Soniox key is Global-scoped, so pods connect directly to Global STT/TTS
+  # without probing EU first and eating an avoidable 401.
+  SONIOX_REGION: "global"
   # Removed intentionally (BE-3): leave the Soniox WS URL and transcription fallback
   # model overrides unset so EU/Global regional hedging and in-code Helium fallback stay active.
   KHUU_TRANSLATION_MODEL: "gemini-3.5-flash-lite"

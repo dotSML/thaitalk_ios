@@ -14,10 +14,10 @@ import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts'
 const SONIOX_STT_CONNECT_TIMEOUT_MS = 4_500;
 const SONIOX_STT_CONFIG_VERIFY_MS = 350;
 const SONIOX_STT_HEDGE_DELAY_MS = 750;
-const SONIOX_STT_KEEPALIVE_INTERVAL_MS = 6_000;
+const SONIOX_STT_KEEPALIVE_INTERVAL_MS = 4_000;
 const SONIOX_STT_STALE_SILENCE_TIMEOUT_MS = 40_000;
 export const SONIOX_STT_ASR_STALL_TIMEOUT_MS = 12_000;
-export const SONIOX_STT_MAX_PROCESSING_LAG_MS = 8_000;
+export const SONIOX_STT_MAX_PROCESSING_LAG_MS = 3_500;
 const SONIOX_STT_LAG_RECYCLE_TICKS = 2;
 const MAX_AUDIO_BASE64_LENGTH = 262_144; // ~196 KB PCM frame ceiling per WS message
 const MAX_AUDIO_PCM16_BYTES = 262_144; // 256 KiB raw PCM ceiling (mirrors KPA1 max payload)
@@ -26,8 +26,9 @@ const SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
 const STT_REFRESH_IDLE_DELAY_MS = 1_200;
 const STT_REFRESH_POLL_MS = 250;
 const STT_REFRESH_MAX_WAIT_MS = 15_000;
-const SONIOX_STT_MAX_SESSION_MS = 8 * 60 * 1000;
-const SONIOX_STT_SOFT_ROTATE_AFTER_MS = 25 * 60 * 1000;
+const SONIOX_STT_MAX_SESSION_MS = 3 * 60 * 1000;
+const SONIOX_STT_SOFT_ROTATE_AFTER_MS = 6 * 60 * 1000;
+const SONIOX_STT_PERIODIC_ROTATE_QUIET_MS = 700;
 const SONIOX_STT_SOFT_ROTATE_QUIET_MS = 400;
 const SONIOX_STT_TEARDOWN_TIMEOUT_MS = 300;
 const SONIOX_STT_RECONNECT_TOKEN_MAX_CHARS = 4096;
@@ -934,6 +935,7 @@ export class SonioxSttSession implements LiveSttSession {
 
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private memoryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private periodicRotateTimer: ReturnType<typeof setTimeout> | null = null;
   private pingSeq = 0;
   private reconnectToken: string | undefined;
   private reconnectUrl: string | undefined;
@@ -1579,12 +1581,20 @@ export class SonioxSttSession implements LiveSttSession {
     }
   }
 
+  private clearPeriodicRotateTimer(): void {
+    if (this.periodicRotateTimer) {
+      clearTimeout(this.periodicRotateTimer);
+      this.periodicRotateTimer = null;
+    }
+  }
+
   private clearTimers(): void {
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
     this.clearMemoryRefreshTimer();
+    this.clearPeriodicRotateTimer();
   }
 
   private captureReconnectMetadata(msg: SonioxStreamMessage): void {
@@ -1732,6 +1742,51 @@ export class SonioxSttSession implements LiveSttSession {
     });
   }
 
+  private getPeriodicRotateRequiredQuietMs(now: number): number {
+    return now - this.streamOpenedAt >= SONIOX_STT_SOFT_ROTATE_AFTER_MS
+      ? SONIOX_STT_SOFT_ROTATE_QUIET_MS
+      : Math.min(
+          Math.max(this.refreshIdleDelayMs, 0),
+          SONIOX_STT_PERIODIC_ROTATE_QUIET_MS
+        );
+  }
+
+  /**
+   * Event-driven quiet-gap hook: called when a turn completes or client playback ends.
+   * Immediately rotates when the due periodic fresh stream is already quiet, otherwise
+   * schedules a single bounded unref'd timer to catch the natural pause between phrases.
+   */
+  notifyTurnIdle(): void {
+    if (this.closed || this.isAborted() || this.recycleInFlight) return;
+    const now = Date.now();
+    if (
+      !this.pendingPeriodicFreshRotation &&
+      now - this.streamOpenedAt < this.maxSessionMs
+    ) {
+      return;
+    }
+    if (this.maybeRunPeriodicFreshRotation(now)) return;
+    if (this.closed || this.isAborted() || this.recycleInFlight) return;
+    if (this.periodicRotateTimer) return;
+    const routerIdle = this.handlers ? this.handlers.isRouterIdle() : true;
+    if (!routerIdle) return;
+    if (this.handlers?.isPlaybackOrAgentTextActive?.() === true) return;
+    const lastSilentGap =
+      this.lastNonSilentAudioSentAt === 0
+        ? Number.POSITIVE_INFINITY
+        : now - this.lastNonSilentAudioSentAt;
+    const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(now);
+    if (lastSilentGap >= requiredQuietMs) return;
+    const delayMs = Math.max(50, requiredQuietMs - lastSilentGap + 25);
+    const timer = setTimeout(() => {
+      this.periodicRotateTimer = null;
+      if (this.closed || this.isAborted() || this.recycleInFlight) return;
+      this.maybeRunPeriodicFreshRotation(Date.now());
+    }, delayMs);
+    timer.unref?.();
+    this.periodicRotateTimer = timer;
+  }
+
   private maybeRunPeriodicFreshRotation(now: number): boolean {
     if (this.closed || this.isAborted() || this.recycleInFlight) return false;
     if (now - this.streamOpenedAt >= this.maxSessionMs) {
@@ -1745,14 +1800,10 @@ export class SonioxSttSession implements LiveSttSession {
       this.lastNonSilentAudioSentAt === 0
         ? Number.POSITIVE_INFINITY
         : now - this.lastNonSilentAudioSentAt;
-    const softCapActive =
-      now - this.streamOpenedAt >= SONIOX_STT_SOFT_ROTATE_AFTER_MS;
-    const requiredQuietMs = Math.max(this.refreshIdleDelayMs, 1_200);
-    const quietEnough =
-      lastSilentGap >= requiredQuietMs ||
-      (softCapActive && lastSilentGap >= SONIOX_STT_SOFT_ROTATE_QUIET_MS);
-    if (!quietEnough) return false;
+    const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(now);
+    if (lastSilentGap < requiredQuietMs) return false;
     this.pendingPeriodicFreshRotation = false;
+    this.clearPeriodicRotateTimer();
     void this.recycleSocket('periodic-session-refresh', { freshStream: true });
     return true;
   }
@@ -2112,6 +2163,7 @@ export class SonioxSttSession implements LiveSttSession {
     this.highProcessingLagTicks = 0;
     this.streamOpenedAt = now;
     this.pendingPeriodicFreshRotation = false;
+    this.clearPeriodicRotateTimer();
 
     this.attachSocketListeners(nextConn.ws);
     nextConn.detachEarlyListeners();
@@ -2277,6 +2329,9 @@ export class SonioxSttSession implements LiveSttSession {
         if (recovered) {
           if (reason === 'periodic-session-refresh') {
             this.handlers?.onSessionRotated?.();
+            console.info(
+              `${this.logPrefix} Proactively rotated Soniox STT session via native recovery (${reason}).`
+            );
           }
           return;
         }
@@ -2352,12 +2407,14 @@ export class SonioxSttSession implements LiveSttSession {
       }
 
       if (reason === 'periodic-session-refresh') {
+        const requiredQuietMs = this.getPeriodicRotateRequiredQuietMs(
+          Date.now()
+        );
         const speechStartedDuringHandshake =
           this.nonSilentAudioFrameSeq !== nonSilentSeqAtStart ||
           this.lastNonSilentAudioSentAt > lastNonSilentAtStart ||
           (this.lastNonSilentAudioSentAt > 0 &&
-            Date.now() - this.lastNonSilentAudioSentAt <
-              Math.max(this.refreshIdleDelayMs, 1_200));
+            Date.now() - this.lastNonSilentAudioSentAt < requiredQuietMs);
         if (speechStartedDuringHandshake) {
           nextConn.detachEarlyListeners();
           terminateSocketQuietly(nextConn.ws);
@@ -2373,6 +2430,9 @@ export class SonioxSttSession implements LiveSttSession {
       }
       if (reason === 'periodic-session-refresh') {
         this.handlers?.onSessionRotated?.();
+        console.info(
+          `${this.logPrefix} Proactively rotated Soniox STT session (${reason}).`
+        );
       }
     } catch (err) {
       this.nativeRecoveryInFlight = false;

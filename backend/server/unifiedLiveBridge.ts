@@ -134,7 +134,7 @@ export {
 const PROVISIONAL_EMIT_THROTTLE_MS = 100;
 const ECHO_OSCILLATION_RETENTION_MS = 10_000;
 const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
-const SIMULTANEOUS_ECHO_COOLDOWN_MS = 45_000;
+const SIMULTANEOUS_ECHO_COOLDOWN_MS = 20_000;
 
 export type UnifiedLiveBridgeOptions = ConnectUnifiedLiveBridgeOptions & {
   /**
@@ -756,6 +756,17 @@ export async function connectUnifiedLiveBridge(
     }
   };
 
+  const clearAllAgentTextState = (): void => {
+    for (const timer of agentTextCleanupTimers.values()) {
+      clearTimeout(timer);
+    }
+    agentTextCleanupTimers.clear();
+    agentTextSentCharsByTurn.clear();
+    clientPlaybackEndedTurnIds.clear();
+    clientProgressSeenTurns.clear();
+    emittedAudioMsByTurn.clear();
+  };
+
   const markAgentTextEnded = (turnId: number): void => {
     agentTextEndedTurns.delete(turnId);
     agentTextEndedTurns.add(turnId);
@@ -1170,8 +1181,10 @@ export async function connectUnifiedLiveBridge(
           chunkDurationMs
         );
       }
-      clientPlaybackActiveUntilAt =
-        Math.max(clientPlaybackActiveUntilAt, now + 150) + chunkDurationMs;
+      clientPlaybackActiveUntilAt = Math.min(
+        Math.max(clientPlaybackActiveUntilAt, now + 150) + chunkDurationMs,
+        now + 30_000
+      );
       const spokenText = turnOutputTextById.get(turnId);
       if (spokenText) {
         recordSpokenOutputForOscillation(turnId, spokenText, now);
@@ -1262,14 +1275,37 @@ export async function connectUnifiedLiveBridge(
             }
           : undefined;
       options.onTurnComplete(empty, turnId, meta);
+      notifySttTurnIdleIfIdle();
     },
   });
 
-  const isPlaybackActiveNow = (now = Date.now()): boolean =>
-    !isTextOnly &&
-    (audioSequencer.speakingTurnId !== null ||
-      audioSequencer.hasQueuedAudio() ||
-      now < clientPlaybackActiveUntilAt);
+  const isPlaybackActiveNow = (now = Date.now()): boolean => {
+    if (
+      audioSequencer.speakingTurnId === null &&
+      !audioSequencer.hasQueuedAudio() &&
+      now >= clientPlaybackActiveUntilAt
+    ) {
+      clientPlaybackActiveUntilAt = 0;
+    }
+    return (
+      !isTextOnly &&
+      (audioSequencer.speakingTurnId !== null ||
+        audioSequencer.hasQueuedAudio() ||
+        now < clientPlaybackActiveUntilAt)
+    );
+  };
+
+  const notifySttTurnIdleIfIdle = (): void => {
+    if (closed || isAborted()) return;
+    if (
+      audioSequencer.speakingTurnId === null &&
+      !audioSequencer.hasQueuedAudio() &&
+      !isPlaybackActiveNow() &&
+      agentTextSentCharsByTurn.size === 0
+    ) {
+      sttSessionRef?.notifyTurnIdle?.();
+    }
+  };
 
   const emitOutputTranscript = (text: string, turnId: number) => {
     if (!text || closed || isAborted()) return;
@@ -1294,9 +1330,6 @@ export async function connectUnifiedLiveBridge(
     const targetLang = turnTargetLangById.get(turnId);
     if (targetLang) {
       echoTracker.replaceOutputText(turnId, resolveOutputLane(targetLang), text);
-    }
-    if (!agentTextSentCharsByTurn.has(turnId)) {
-      agentTextSentCharsByTurn.set(turnId, 0);
     }
     options.onOutputTranscript(
       '',
@@ -1711,16 +1744,19 @@ export async function connectUnifiedLiveBridge(
     ) {
       recentSpokenOutputs.shift();
     }
-    if (devConfig.echoOscillationEnabled) {
+    if (devConfig.echoOscillationEnabled && !currentOutputIsolated) {
       for (let i = recentSpokenOutputs.length - 1; i >= 0; i--) {
         const prevSpoken = recentSpokenOutputs[i]!;
+        const elapsedMs = now - prevSpoken.at;
+        if (prevSpoken.turnId === turnId) continue;
+        if (elapsedMs > ECHO_OSCILLATION_RETENTION_MS) continue;
+        const withinAcousticEchoWindow =
+          isPlaybackActiveNow(now) ||
+          echoTracker.isEchoRisk('all', now) ||
+          elapsedMs <= Math.max(devConfig.echoTailMs + 1_200, 3_200);
         if (
-          prevSpoken.turnId !== turnId &&
-          detectEchoOscillation(
-            prevSpoken.text,
-            cleanedOriginal,
-            now - prevSpoken.at
-          )
+          withinAcousticEchoWindow &&
+          detectEchoOscillation(prevSpoken.text, cleanedOriginal, elapsedMs)
         ) {
           console.warn(
             `[UnifiedLiveBridge] Echo oscillation circuit breaker tripped on turn ${turnId} (matched spoken turn ${prevSpoken.turnId}, elapsed=${now - prevSpoken.at}ms).`
@@ -2231,19 +2267,13 @@ export async function connectUnifiedLiveBridge(
         // Best-effort ephemeral cloned voice deletion
       });
     }
-    for (const timer of agentTextCleanupTimers.values()) {
-      clearTimeout(timer);
-    }
-    agentTextCleanupTimers.clear();
-    clientPlaybackEndedTurnIds.clear();
+    clearAllAgentTextState();
     cancelledAudioTurnIds.clear();
     turnSourceLangById.clear();
     turnTargetLangById.clear();
     turnMetaById.clear();
     turnTelemetryById.clear();
     turnOutputTextById.clear();
-    clientProgressSeenTurns.clear();
-    emittedAudioMsByTurn.clear();
     serverCompletedTurnIds.clear();
     committedInputTextByTurnId.clear();
     bargeInEmittedForTurnIds.clear();
@@ -2287,11 +2317,19 @@ export async function connectUnifiedLiveBridge(
         clearAllProvisionalState();
       } else {
         flushRouterBeforeSocketSwap();
+        if (
+          reason === 'asr_stall' ||
+          reason === 'periodic-session-refresh'
+        ) {
+          clearAllAgentTextState();
+          translator.onSttStreamReset?.(reason);
+        }
       }
       pcmRingBuffer?.clear();
     },
     onSessionRotated: () => {
       clearAllProvisionalState();
+      sonioxTtsClient?.recycleIfIdleAndDirtyOrAged();
     },
   });
 
@@ -2495,6 +2533,7 @@ export async function connectUnifiedLiveBridge(
           turnId: event.turnId,
           hardwareTailMs: event.hardwareTailMs,
         });
+        notifySttTurnIdleIfIdle();
       }
     },
     updateMemory: (update: SanitizedMemoryUpdate) => {

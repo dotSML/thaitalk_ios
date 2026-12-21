@@ -1394,6 +1394,12 @@ export function createSonioxDirectTurnTranslator(
         host.getOrCreateSonioxTtsClient().prewarm();
       }
     },
+    onSttStreamReset: () => {
+      fastCoordinator.flushAll();
+      fastCoordinator.reset();
+      lastSpeakerByLane.clear();
+      lastFastLane = laneMode ? 'partner' : 'all';
+    },
     handleRawSttMessage: (
       msg: SonioxStreamMessage,
       pushOriginalMessage: (originalMsg: SonioxStreamMessage) => void

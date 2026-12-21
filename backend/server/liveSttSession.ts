@@ -80,6 +80,9 @@ export async function connectLiveSttSession(
     asrStallTimeoutMs: options.sttAsrStallTimeoutMs,
     getAsrStallTimeoutMs: params.getAsrStallTimeoutMs,
     refreshIdleDelayMs: options.sttRefreshIdleDelayMs,
+    ...(options.sttMaxSessionMs !== undefined
+      ? { maxSessionMs: options.sttMaxSessionMs }
+      : {}),
     maxBufferedBytes: options.maxSonioxWsBufferedBytes,
     logPrefix: '[UnifiedLiveBridge]',
   });
