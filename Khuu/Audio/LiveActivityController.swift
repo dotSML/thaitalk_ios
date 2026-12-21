@@ -161,6 +161,10 @@ public final class LiveActivityController {
         trailingTask != nil || pendingTrailingState != nil
     }
 
+    internal var hasActiveHeartbeatForTesting: Bool {
+        heartbeatTask != nil
+    }
+
     internal func seedActiveActivityForTesting(
         id: String,
         initialState: KhuuLiveActivityAttributes.ContentState,
