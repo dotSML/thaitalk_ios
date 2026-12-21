@@ -53,6 +53,15 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         }
     }
 
+    /// Resets the adaptive noise floor and meter windows for a brand-new session.
+    func resetMeterForNewSession() {
+        lock.withLockUnchecked { state in
+            state.meter.noiseFloor = 0.005
+            state.meter.totalSamplesWindow = 0
+            state.meter.clippedSamplesWindow = 0
+        }
+    }
+
     func updateMeter(
         frameRms: Double,
         sampleCount: Int,

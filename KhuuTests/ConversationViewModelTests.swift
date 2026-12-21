@@ -2485,4 +2485,103 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(vm.diagnostics.isAmbientNoisy, "Stale ambient callback must not clobber the new session")
     }
 
+
+    // MARK: - Sprint 5 long-session anti-degradation
+
+    func testEchoLeakIgnoredOnIsolatedEarbudRoutes() async {
+        for profile in [KhuuAudioProfile.sharedAirPods, .headsetEarbuds] {
+            let env = makeEnv()
+            defer { env.cleanup() }
+            env.engine.setVoiceProcessingActive(false)
+            let vm = env.vm
+            vm.settings.autoPlayAudio = true
+            vm.settings.liveModel = .sonioxStsV6
+            vm.settings.liveTts = .sonioxTtsRtV2
+            vm.settings.simultaneousSpeech = true
+            vm.applyAudioProfile(profile)
+            await vm.startAutoLive()
+            env.ws.onFrame?(.ready(
+                model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+                liveModel: .sonioxStsV6,
+                liveTts: .sonioxTtsRtV2,
+                sttRegion: "eu",
+                engine: "soniox_sts_v6",
+                engineSubMode: "direct_s2s",
+                appliedDevConfig: nil
+            ))
+            try? await Task.sleep(for: .milliseconds(30))
+            XCTAssertTrue(vm.diagnostics.isFullDuplex, "\(profile.rawValue)")
+            XCTAssertTrue(vm.diagnostics.simultaneousActive, "\(profile.rawValue)")
+
+            env.ws.onFrame?(.health(LiveHealthEvent(
+                code: .echoLeak,
+                severity: "warn",
+                message: "echo leak"
+            )))
+            try? await Task.sleep(for: .milliseconds(30))
+
+            XCTAssertTrue(vm.diagnostics.isFullDuplex, "\(profile.rawValue) must ignore echoLeak duplex downgrade")
+            XCTAssertTrue(vm.diagnostics.simultaneousActive, "\(profile.rawValue) must ignore echoLeak simultaneous hold")
+            XCTAssertNil(vm.activeHealthBanner, "\(profile.rawValue) must not show echoLeak banner")
+            XCTAssertEqual(vm.diagnostics.lastHealthEvent?.code, .echoLeak)
+            XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
+        }
+    }
+
+    func testEchoLeakOnSpeakerphoneUsesBoundedCooldownAndAutoClearsBanner() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.liveTts = .sonioxTtsRtV2
+        vm.settings.simultaneousSpeech = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.diagnostics.isFullDuplex)
+        XCTAssertTrue(vm.diagnostics.simultaneousActive)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak 1")))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(vm.diagnostics.isFullDuplex)
+        XCTAssertFalse(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(vm.activeHealthBanner?.code, .echoLeak)
+        let timing1 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
+        XCTAssertGreaterThan(timing1.cooldownRemainingMs, 13_000)
+        XCTAssertLessThanOrEqual(timing1.cooldownRemainingMs, 15_000)
+        XCTAssertGreaterThan(timing1.simultaneousHoldRemainingMs, 18_000)
+        XCTAssertLessThanOrEqual(timing1.simultaneousHoldRemainingMs, 20_000)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak 2")))
+        try? await Task.sleep(for: .milliseconds(30))
+        let timing2 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
+        XCTAssertGreaterThan(timing2.cooldownRemainingMs, 23_000)
+        XCTAssertLessThanOrEqual(timing2.cooldownRemainingMs, 25_000)
+        XCTAssertLessThanOrEqual(timing2.simultaneousHoldRemainingMs, 20_000)
+
+        env.ws.onFrame?(.health(LiveHealthEvent(code: .echoLeak, severity: "warn", message: "echo leak 3")))
+        try? await Task.sleep(for: .milliseconds(30))
+        let timing3 = vm.sessionConnection.echoLeakTimingSnapshotForTesting()
+        XCTAssertGreaterThan(timing3.cooldownRemainingMs, 38_000)
+        XCTAssertLessThanOrEqual(timing3.cooldownRemainingMs, 40_000)
+        XCTAssertLessThanOrEqual(timing3.simultaneousHoldRemainingMs, 20_000)
+
+        // Completing the bounded cooldown restores full-duplex and auto-clears the stale banner.
+        vm.sessionConnection.completeEchoLeakRecoveryForTesting()
+        XCTAssertNil(vm.activeHealthBanner, "Recovered echoLeak banner must auto-clear")
+        XCTAssertTrue(vm.diagnostics.isFullDuplex)
+        XCTAssertTrue(vm.diagnostics.simultaneousActive)
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
+    }
+
 }

@@ -412,6 +412,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
     private var captureRetryWorkItem: DispatchWorkItem?
+    private var vpioRecoveryWorkItem: DispatchWorkItem?
+    private var vpioRecoveryAttemptedForCurrentRoute = false
+    private var vpioRecoveryToken: UInt64 = 0
+    /// Test-only override for the bounded VPIO self-heal delay (defaults to 600 ms).
+    internal var vpioRecoveryDelayMsForTesting: Double = 600
 
     // Owned exclusively by dspQueue
     private var cachedSilencePCM16Data: [Int: Data] = [:]
@@ -627,6 +632,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         configReconfigureWorkItem = nil
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
+        cancelVpioRecoveryOnQueue()
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
         playback.cancelPendingFlushWorkItemsOnQueue()
         if let token = configChangeToken {
@@ -1264,6 +1270,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private func teardownEngineGraphOnQueue(preserveTurnAudio: Bool) {
         configReconfigureWorkItem?.cancel()
         configReconfigureWorkItem = nil
+        cancelVpioRecoveryOnQueue()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
@@ -1365,6 +1372,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         state.isRunning = true
                         state.isVoiceProcessingActive = existingVPIO
                     }
+                    if desiredAec && !existingVPIO {
+                        scheduleVpioSelfHealIfNeededOnQueue()
+                    }
                     playback.applyRoutingAndChannelMapOnQueue()
                     emitEngineStateChanged()
                     return existing
@@ -1456,6 +1466,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         stateStore.withLockUnchecked { state in
             state.isRunning = true
             state.isVoiceProcessingActive = vpioActiveNow
+        }
+        if desiredAec && !vpioActiveNow {
+            scheduleVpioSelfHealIfNeededOnQueue()
         }
 
         // Apply CoreAudio output channel map AFTER prepare()/start() so the output AudioUnit is initialized.
@@ -1578,6 +1591,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 pitch: pitch,
                 format: liveMono24k
             )
+            if vpioActive {
+                cancelVpioRecoveryOnQueue()
+                vpioRecoveryAttemptedForCurrentRoute = false
+            }
             return newEngine
         } catch {
             if let token = configChangeToken {
@@ -1621,8 +1638,48 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         }
     }
 
+    private func cancelVpioRecoveryOnQueue() {
+        vpioRecoveryWorkItem?.cancel()
+        vpioRecoveryWorkItem = nil
+        vpioRecoveryToken &+= 1
+    }
+
+    /// Bounded, latched self-heal: if the current route silently declined VPIO while AEC was
+    /// desired, retry a graph rebuild at most once (600 ms later) once capture is idle-safe.
+    private func scheduleVpioSelfHealIfNeededOnQueue() {
+        guard !vpioRecoveryAttemptedForCurrentRoute, vpioRecoveryWorkItem == nil else { return }
+        vpioRecoveryAttemptedForCurrentRoute = true
+        vpioRecoveryToken &+= 1
+        let token = vpioRecoveryToken
+        let delayMs = max(0, vpioRecoveryDelayMsForTesting)
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.vpioRecoveryToken == token else { return }
+            self.vpioRecoveryWorkItem = nil
+            let desiredAec = self.stateStore.withLockUnchecked { $0.config.aecConfirmedOn }
+            guard desiredAec else { return }
+            let snapshot = self.stateStore.withLockUnchecked { state -> (Bool, Bool, Bool, Bool) in
+                let anyLaneActive = state.speakerLane.isActive
+                    || state.earbudLane.isActive
+                    || state.bothLane.isActive
+                return (
+                    state.isCapturing,
+                    state.isMuted,
+                    state.isVoiceProcessingActive,
+                    state.isExternalPlaying || anyLaneActive
+                )
+            }
+            guard snapshot.0, !snapshot.1, !snapshot.2, !snapshot.3 else { return }
+            self.rebuildEnginePreservingStateOnQueue()
+        }
+        vpioRecoveryWorkItem = item
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs)), execute: item)
+    }
+
     private func recoverAfterConfigurationChangeOnQueue() {
         guard let eng = engine else { return }
+        // A new route/config epoch gets one clean VPIO self-heal retry.
+        cancelVpioRecoveryOnQueue()
+        vpioRecoveryAttemptedForCurrentRoute = false
 
         // Remove any stale tap BEFORE starting the engine after a hardware format change.
         playback.cancelPendingBargeFlushOnQueue(restoreVolume: true)
@@ -1677,9 +1734,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             if configuredAecIntent == nil {
                 configuredAecIntent = stateStore.withLockUnchecked { $0.config.aecConfirmedOn }
             }
+            let vpioActiveNow = (try? KhuuObjCException.perform {
+                eng.inputNode.isVoiceProcessingEnabled
+            }) ?? false
+            let desiredAec = stateStore.withLockUnchecked { $0.config.aecConfirmedOn }
             stateStore.withLockUnchecked { state in
                 state.isRunning = eng.isRunning
-                state.isVoiceProcessingActive = eng.inputNode.isVoiceProcessingEnabled
+                state.isVoiceProcessingActive = vpioActiveNow
+            }
+            if desiredAec && !vpioActiveNow {
+                scheduleVpioSelfHealIfNeededOnQueue()
             }
             playback.applyRoutingAndChannelMapOnQueue()
             emitEngineStateChanged()
@@ -1903,6 +1967,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func stopCaptureOnQueue() {
+        cancelVpioRecoveryOnQueue()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
         capture.removeTap(from: engine)
@@ -1920,7 +1985,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     private func stopAllOnQueue() {
+        telemetry.resetMeterForNewSession()
         telemetry.resetAmbientAnalyzer()
+        cancelVpioRecoveryOnQueue()
+        vpioRecoveryAttemptedForCurrentRoute = false
         capture.clearTapBufferPool()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
@@ -2152,7 +2220,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             telemetry.updateAmbientNoiseFloor(updatedFloor)
 
             if shieldDecision.shielded {
-                speechGate.onShielded()
+                let skipShieldedSilence = speechGate.consumeShieldedFrame(samples: frame.count)
                 playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 capture.resetIdleSilencePauseOnDspQueue()
                 let updateUI = telemetry.shouldEmitUIUpdate(
@@ -2179,7 +2247,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
                         isAmbientNoisy: ambientSnap.isAmbientNoisy,
                         shouldUpdateUI: updateUI,
-                        framesPCM16: [silence]
+                        framesPCM16: skipShieldedSilence ? [] : [silence]
                     ),
                     generation: generation
                 )
@@ -2204,7 +2272,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     aecConfirmedOn: config.aecConfirmedOn,
                     coalescePreRoll: true,
                     applyBoundaryFade: true,
-                    config: config.speechGateConfig
+                    config: config.speechGateConfig,
+                    upstreamSilenceSuppressed: capture.isIdleSilencePausedOnDspQueue
                 )
             )
             let shouldDuckSimultaneous = config.simultaneousSpeech

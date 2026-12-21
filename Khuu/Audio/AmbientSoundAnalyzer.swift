@@ -82,7 +82,7 @@ public struct AmbientSoundTracker: Sendable {
         let isRejectedNoise = smoothedNoise >= 0.62 && smoothedSpeech < 0.35
 
         let noisySample = smoothedNoise >= 0.48 || noiseFloor >= 0.018
-        let quietSample = smoothedNoise < 0.30 && noiseFloor < 0.012
+        let quietSample = smoothedNoise < 0.36 && noiseFloor < 0.014
 
         if noisySample {
             quietStreakStartMs = nil
@@ -96,7 +96,7 @@ public struct AmbientSoundTracker: Sendable {
         } else if quietSample {
             noisyStreakStartMs = nil
             if let start = quietStreakStartMs {
-                if ambientNoisy && (nowMs - start) >= 4_000 {
+                if ambientNoisy && (nowMs - start) >= 2_500 {
                     ambientNoisy = false
                 }
             } else {
@@ -284,6 +284,27 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Seamlessly refreshes the stream analyzer on `queue` after ~5 minutes of continuous
+    /// audio so `analysisFramePosition` never grows unbounded over long sessions.
+    private func refreshStreamAnalyzerOnQueue(format: AVAudioFormat) {
+        let generation = lock.withLockUnchecked { $0.generation }
+        let analyzer = SNAudioStreamAnalyzer(format: format)
+        let proxy = WeakSoundAnalysisObserver(owner: self, generation: generation)
+        do {
+            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+            request.windowDuration = CMTime(seconds: 0.75, preferredTimescale: 1_000)
+            request.overlapFactor = 0.5
+            try analyzer.add(request, withObserver: proxy)
+            streamAnalyzer?.removeAllRequests()
+            streamAnalyzer = analyzer
+            observerProxy = proxy
+            analysisFramePosition = 0
+        } catch {
+            // Keep the existing analyzer alive; reset the frame counter window and retry later.
+            analysisFramePosition = 0
+        }
+    }
+
     /// Clones a mono PCM buffer off the audio thread and submits it asynchronously for classification.
     public func submitBuffer(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0, let channelPtr = buffer.floatChannelData?[0] else { return }
@@ -310,11 +331,15 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             defer {
                 self.lock.withLockUnchecked { $0.inFlightBuffers = max(0, $0.inFlightBuffers - 1) }
             }
-            guard let analyzer = self.streamAnalyzer else { return }
             if let cfg = self.configuredFormat,
                cfg.sampleRate != box.buffer.format.sampleRate || cfg.channelCount != box.buffer.format.channelCount {
                 return
             }
+            if let cfg = self.configuredFormat,
+               self.analysisFramePosition >= Int64(cfg.sampleRate * 300.0) {
+                self.refreshStreamAnalyzerOnQueue(format: cfg)
+            }
+            guard let analyzer = self.streamAnalyzer else { return }
             analyzer.analyze(box.buffer, atAudioFramePosition: self.analysisFramePosition)
             self.analysisFramePosition += AVAudioFramePosition(frameCount)
         }

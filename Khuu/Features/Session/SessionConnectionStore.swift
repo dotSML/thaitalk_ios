@@ -529,24 +529,56 @@ public final class SessionConnectionStore {
             try? await Task.sleep(for: .milliseconds(Int(cooldownMs)))
             guard !Task.isCancelled, let self else { return }
             self.echoLeakRecoveryTask = nil
-            guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }
-            guard !self.isRuntimeEchoLeakActive else { return }
-            self.updateEchoShieldFullDuplex()
-            self.ws.send(
-                .ambientUpdate(
-                    ambientNoisy: self.diagnostics.isAmbientNoisy,
-                    aecActive: self.diagnostics.aecActive,
-                    outputIsolated: self.isIsolatedEarbudRoute
-                )
-            )
+            self.performEchoLeakRecoveryIfDue(expectedGen: expectedGen)
         }
+    }
+
+    private func performEchoLeakRecoveryIfDue(expectedGen: UInt64) {
+        guard liveMode != nil, sessionGeneration == expectedGen else { return }
+        guard !isRuntimeEchoLeakActive else { return }
+        updateEchoShieldFullDuplex()
+        if activeHealthBanner?.code == .echoLeak {
+            activeHealthBanner = nil
+        }
+        ws.send(
+            .ambientUpdate(
+                ambientNoisy: diagnostics.isAmbientNoisy,
+                aecActive: diagnostics.aecActive,
+                outputIsolated: isIsolatedEarbudRoute
+            )
+        )
+    }
+
+    internal func echoLeakTimingSnapshotForTesting(
+        nowUptimeMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0
+    ) -> (cooldownRemainingMs: Double, simultaneousHoldRemainingMs: Double) {
+        (
+            cooldownRemainingMs: max(0, runtimeEchoLeakUntilUptimeMs - nowUptimeMs),
+            simultaneousHoldRemainingMs: max(0, simultaneousEchoHoldUntilUptimeMs - nowUptimeMs)
+        )
+    }
+
+    /// Test seam: expires echo-leak cooldowns immediately and runs the same recovery path.
+    internal func completeEchoLeakRecoveryForTesting() {
+        echoLeakRecoveryTask?.cancel()
+        echoLeakRecoveryTask = nil
+        simultaneousEchoRecoveryTask?.cancel()
+        simultaneousEchoRecoveryTask = nil
+        runtimeEchoLeakUntilUptimeMs = 0
+        simultaneousEchoHoldUntilUptimeMs = 0
+        performEchoLeakRecoveryIfDue(expectedGen: sessionGeneration)
     }
 
     func handleHealthEvent(_ event: LiveHealthEvent) {
         diagnostics.lastHealthEvent = event
         if event.code == .echoLeak {
+            // Isolated earbuds / headphones cannot acoustically leak into the microphone:
+            // ignore the full-duplex downgrade, simultaneous hold, and stale banner entirely.
+            if isIsolatedEarbudRoute {
+                return
+            }
             let nowUptimeMs = ProcessInfo.processInfo.systemUptime * 1000.0
-            if nowUptimeMs - lastEchoLeakTriggerUptimeMs < 120_000 {
+            if nowUptimeMs - lastEchoLeakTriggerUptimeMs < 60_000 {
                 runtimeEchoLeakTriggerCount = min(4, runtimeEchoLeakTriggerCount + 1)
             } else {
                 runtimeEchoLeakTriggerCount = 1
@@ -554,16 +586,16 @@ public final class SessionConnectionStore {
             lastEchoLeakTriggerUptimeMs = nowUptimeMs
             let cooldownMs: Double
             switch runtimeEchoLeakTriggerCount {
-            case 1: cooldownMs = 45_000
-            case 2: cooldownMs = 90_000
-            default: cooldownMs = 150_000
+            case 1: cooldownMs = 15_000
+            case 2: cooldownMs = 25_000
+            default: cooldownMs = 40_000
             }
             runtimeEchoLeakUntilUptimeMs = nowUptimeMs + cooldownMs
-            simultaneousEchoHoldUntilUptimeMs = nowUptimeMs + 45_000
+            simultaneousEchoHoldUntilUptimeMs = nowUptimeMs + 20_000
             simultaneousEchoRecoveryTask?.cancel()
             let expectedGen = sessionGeneration
             simultaneousEchoRecoveryTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(45_000))
+                try? await Task.sleep(for: .milliseconds(20_000))
                 guard !Task.isCancelled, let self else { return }
                 self.simultaneousEchoRecoveryTask = nil
                 guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }

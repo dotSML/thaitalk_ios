@@ -108,6 +108,9 @@ public struct SpeechGateRawFrameInput: Sendable {
     public let coalescePreRoll: Bool
     public let applyBoundaryFade: Bool
     public let config: LiveSpeechGateConfig?
+    /// True when idle-silence pause is suppressing these frames upstream, so buffered
+    /// pre-roll frames were never sent as silence and must not create clock debt on onset.
+    public let upstreamSilenceSuppressed: Bool
 
     public init(
         pcm16: Data,
@@ -126,7 +129,8 @@ public struct SpeechGateRawFrameInput: Sendable {
         aecConfirmedOn: Bool = true,
         coalescePreRoll: Bool = true,
         applyBoundaryFade: Bool = true,
-        config: LiveSpeechGateConfig? = nil
+        config: LiveSpeechGateConfig? = nil,
+        upstreamSilenceSuppressed: Bool = false
     ) {
         self.pcm16 = pcm16
         self.silencePCM16 = silencePCM16
@@ -145,6 +149,7 @@ public struct SpeechGateRawFrameInput: Sendable {
         self.coalescePreRoll = coalescePreRoll
         self.applyBoundaryFade = applyBoundaryFade
         self.config = config
+        self.upstreamSilenceSuppressed = upstreamSilenceSuppressed
     }
 }
 
@@ -304,6 +309,28 @@ public final class LiveSpeechGate: Sendable {
             let hadSpeech = state.phase.hasSpeechInTurn
             state.phase = hadSpeech ? .closedAfterSpeech : .idle
             state.wasPlaybackActive = false
+        }
+    }
+
+    /// Closes the gate and clears buffered pre-roll on a shielded frame while repaying any
+    /// existing pre-roll audio-clock debt by suppressing an equal number of shielded silence
+    /// frames. Returns `true` when the caller should skip emitting `[silence]` for this frame.
+    public func consumeShieldedFrame(samples: Int) -> Bool {
+        lock.withLock { state in
+            state.preRoll.removeAll()
+            state.preRollSamples = 0
+            state.consecutiveSoftMs = 0
+            let hadSpeech = state.phase.hasSpeechInTurn
+            state.phase = hadSpeech ? .closedAfterSpeech : .idle
+            state.wasPlaybackActive = false
+            if state.pendingSilenceSkipSamples > 0 {
+                state.pendingSilenceSkipSamples = max(
+                    0,
+                    state.pendingSilenceSkipSamples - max(1, samples)
+                )
+                return true
+            }
+            return false
         }
     }
 
@@ -560,6 +587,12 @@ public final class LiveSpeechGate: Sendable {
                     for entry in state.preRoll where entry.sentAsSilence {
                         state.pendingSilenceSkipSamples += entry.samples
                     }
+                    // Defensively bound pre-roll debt to one pre-roll window so repeated
+                    // rapid speech/shield transitions can never accumulate unbounded drift.
+                    state.pendingSilenceSkipSamples = min(
+                        state.pendingSilenceSkipSamples,
+                        max(0, maxIdlePreRollSamples)
+                    )
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
                     flushed.append(pcmPayload)
@@ -623,7 +656,7 @@ public final class LiveSpeechGate: Sendable {
                     PreRollEntry(
                         payload: pcmPayload,
                         samples: safeSamples,
-                        sentAsSilence: !skipIdleSilence
+                        sentAsSilence: !skipIdleSilence && !input.upstreamSilenceSuppressed
                     )
                 )
                 state.preRollSamples += safeSamples

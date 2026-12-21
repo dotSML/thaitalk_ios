@@ -302,6 +302,9 @@ final class AudioCapturePipeline: @unchecked Sendable {
         isIdleSilencePaused = false
     }
 
+    /// DSP-queue-only read of whether idle silence pause is suppressing upstream frames.
+    var isIdleSilencePausedOnDspQueue: Bool { isIdleSilencePaused }
+
     /// Advances the closed-gate idle-silence pause state machine on `dspQueue`.
     /// Returns `true` when redundant zero-PCM frames should be suppressed.
     func updateIdleSilencePauseOnDspQueue(
@@ -397,6 +400,14 @@ final class AudioCapturePipeline: @unchecked Sendable {
                 return (false, false)
             }
             state.pendingCaptureSamples.append(contentsOf: samples)
+            // Cap the FIFO at 1 second of samples so a transient DSP stall can never
+            // introduce permanent capture latency; drop the oldest excess frames.
+            let sampleRate = state.captureSampleRate > 0 ? state.captureSampleRate : 16_000
+            let maxBuffered = max(1, sampleRate)
+            if state.pendingCaptureSamples.count > maxBuffered {
+                let overflow = state.pendingCaptureSamples.count - maxBuffered
+                state.pendingCaptureSamples.removeFirst(overflow)
+            }
             return (true, state.config.ambientSoundAnalysisEnabled)
         }
         guard shouldProceed else { return }

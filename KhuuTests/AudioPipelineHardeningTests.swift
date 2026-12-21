@@ -487,4 +487,137 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(state.1)
         XCTAssertTrue(state.2)
     }
+
+    // MARK: - Long-session audio hygiene
+
+    func testAmbientSoundTrackerExitsAmbientNoisyAfter2_5SecondsAtNormalRoomLevels() {
+        var tracker = AmbientSoundTracker()
+        var snap = AmbientSoundSnapshot.neutral
+        for i in 0..<8 {
+            snap = tracker.ingest(
+                speechConfidence: 0.04,
+                noiseConfidence: 0.9,
+                noiseFloor: 0.024,
+                nowMs: Double(i * 400)
+            )
+        }
+        XCTAssertTrue(snap.isAmbientNoisy)
+
+        // First quiet frame still has high smoothedNoise; second enters quietSample at 4500ms.
+        for t in [4000.0, 4500.0, 5000.0] {
+            snap = tracker.ingest(
+                speechConfidence: 0.05,
+                noiseConfidence: 0.05,
+                noiseFloor: 0.004,
+                nowMs: t
+            )
+        }
+        XCTAssertTrue(snap.isAmbientNoisy)
+
+        snap = tracker.ingest(
+            speechConfidence: 0.05,
+            noiseConfidence: 0.05,
+            noiseFloor: 0.004,
+            nowMs: 6999
+        )
+        XCTAssertTrue(snap.isAmbientNoisy, "Quiet streak just under 2.5s must stay noisy")
+
+        snap = tracker.ingest(
+            speechConfidence: 0.05,
+            noiseConfidence: 0.05,
+            noiseFloor: 0.004,
+            nowMs: 7000
+        )
+        XCTAssertFalse(snap.isAmbientNoisy, "Normal room levels must clear ambientNoisy after 2.5s")
+
+        // Widened quiet threshold: noiseFloor 0.013 (between old 0.012 and new 0.014) still clears.
+        var widened = AmbientSoundTracker()
+        for i in 0..<8 {
+            snap = widened.ingest(
+                speechConfidence: 0.04,
+                noiseConfidence: 0.9,
+                noiseFloor: 0.024,
+                nowMs: Double(i * 400)
+            )
+        }
+        XCTAssertTrue(snap.isAmbientNoisy)
+        for t in [4000.0, 4500.0, 5000.0, 6999.0] {
+            snap = widened.ingest(
+                speechConfidence: 0.05,
+                noiseConfidence: 0.05,
+                noiseFloor: 0.013,
+                nowMs: t
+            )
+        }
+        XCTAssertTrue(snap.isAmbientNoisy)
+        snap = widened.ingest(
+            speechConfidence: 0.05,
+            noiseConfidence: 0.05,
+            noiseFloor: 0.013,
+            nowMs: 7000
+        )
+        XCTAssertFalse(snap.isAmbientNoisy)
+    }
+
+    func testAudioTelemetryPublisherResetMeterForNewSessionRestoresFloorAndWindows() {
+        let telemetry = AudioTelemetryPublisher()
+        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+
+        _ = telemetry.updateMeter(
+            frameRms: 0.001,
+            sampleCount: 100,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        XCTAssertLessThan(telemetry.noiseFloor, 0.005)
+        _ = telemetry.updateMeter(
+            frameRms: 0.001,
+            sampleCount: 100,
+            clippedSamples: 50,
+            freezeNoiseFloor: true
+        )
+
+        telemetry.resetMeterForNewSession()
+        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+        let after = telemetry.updateMeter(
+            frameRms: 0.02,
+            sampleCount: 100,
+            clippedSamples: 0,
+            freezeNoiseFloor: true
+        )
+        XCTAssertEqual(after.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(after.clippingRatio, 0, accuracy: 0.0001)
+    }
+
+    func testAudioCapturePipelineExposesIdleSilencePauseStateOnDspQueue() {
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.pause.expose")
+        let pipeline = AudioCapturePipeline(
+            stateStore: AudioEngineStateStore(),
+            dspQueue: dspQueue,
+            telemetry: AudioTelemetryPublisher()
+        )
+        var config = AudioCaptureConfig()
+        config.turnMode = "auto"
+        config.isSonioxIdlePauseEligible = true
+        config.idleSilencePauseMs = 40
+
+        XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
+        var paused = false
+        for _ in 0..<3 {
+            paused = pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config
+            )
+        }
+        XCTAssertTrue(paused)
+        XCTAssertTrue(pipeline.isIdleSilencePausedOnDspQueue)
+        _ = pipeline.updateIdleSilencePauseOnDspQueue(
+            gateOpen: true,
+            modelOrPlaybackActive: false,
+            config: config
+        )
+        XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
+    }
+
 }
