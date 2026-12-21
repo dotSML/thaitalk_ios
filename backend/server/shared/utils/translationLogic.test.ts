@@ -814,3 +814,115 @@ test('isForeignOrNoiseHallucination exempts Estonian "vale" while still rejectin
 });
 
 
+
+test('buildNativeTranslationPrompt appends relationship preset policy only when present', () => {
+  const legacy = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+    },
+  });
+  const withUndefinedPreset = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: undefined,
+    },
+  });
+  assert.equal(withUndefinedPreset, legacy);
+  assert.doesNotMatch(legacy, /Relationship preset/);
+  assert.doesNotMatch(legacy, /Estonian address form/);
+
+  const elder = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'female',
+    partnerProfile: {
+      politeParticle: 'kha',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'elder',
+    },
+  });
+  assert.match(elder, /Relationship preset \(elder, female speaker\)/);
+  assert.match(elder, /MANDATORY/);
+  assert.match(elder, /self-reference หนู/);
+  assert.doesNotMatch(elder, /Estonian address form/);
+
+  const etToTh = buildNativeTranslationPrompt({
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+  });
+  assert.match(etToTh, /Relationship preset \(service, male speaker\)/);
+  assert.match(etToTh, /Estonian address form: use teie\/teid\/teile/);
+  assert.match(etToTh, /never a gendered particle/);
+
+  const thToEt = buildNativeTranslationPrompt({
+    sourceLang: 'th',
+    targetLang: 'et',
+    tone: 'casual',
+    speakerGender: 'female',
+    partnerProfile: {
+      politeParticle: 'none',
+      register: 'casual',
+      customGlossary: {},
+      relationshipPreset: 'partner',
+    },
+  });
+  assert.doesNotMatch(thToEt, /Relationship preset/);
+  assert.match(thToEt, /Estonian address form: use sina\/sinu\/sind/);
+  assert.match(thToEt, /never teie/);
+});
+
+test('buildLiveInterpreterInstruction appends relationship preset policy only when present', () => {
+  const legacy = buildLiveInterpreterInstruction({
+    direction: 'auto',
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+  });
+  assert.doesNotMatch(legacy, /Relationship preset/);
+  assert.doesNotMatch(legacy, /Estonian address form/);
+
+  const friend = buildLiveInterpreterInstruction({
+    direction: 'auto',
+    partnerLang: 'et',
+    tone: 'casual',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: 'friend',
+  });
+  assert.match(friend, /Relationship preset \(friend, male speaker\)/);
+  assert.match(friend, /Estonian address form: use sina\/sinu/);
+
+  const thToEt = buildLiveInterpreterInstruction({
+    direction: 'th-to-et',
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: 'elder',
+  });
+  assert.doesNotMatch(thToEt, /Relationship preset \(elder, male speaker\)/);
+  assert.match(thToEt, /Estonian address form: use teie\/teid\/teile/);
+});

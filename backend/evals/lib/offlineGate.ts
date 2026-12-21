@@ -13,6 +13,7 @@ import {
 } from './normalize.ts';
 import {
   computeChrF,
+  detectThaiGenderParticleMismatch,
   isRequiredScriptOk,
   scoreDeterministic,
 } from './scorers.ts';
@@ -158,6 +159,13 @@ const GUARDRAIL_REJECTION_FIXTURES: readonly GuardrailFixture[] = [
       'Thank you so much for taking the time to come all the way across town to help me and my family with everything we needed today.',
     outputText: 'ขอบคุณมากนะที่สละเวลามาช่วยฉันและครอบครัวในวันนี้ หมายเหตุ',
     targetLang: 'th',
+    expectedReason: 'meta_commentary',
+  },
+  {
+    id: 'meta-commentary-et',
+    sourceText: 'สวัสดีครับ',
+    outputText: 'Tere! Tõlge: tere',
+    targetLang: 'et',
     expectedReason: 'meta_commentary',
   },
   {
@@ -428,6 +436,12 @@ function buildReferenceScoringCheck(
       if (!score.exactReferenceMatch) problems.push('exactReferenceMatch=false');
       if (score.chrF !== 1) problems.push(`chrF=${score.chrF}`);
       if (!score.scriptOk) problems.push('scriptOk=false');
+      if (!score.genderParticle.ok) {
+        problems.push(`genderParticle=${score.genderParticle.found.join('|')}`);
+      }
+      if (!score.metaPhrase.ok) {
+        problems.push(`metaPhrase=${score.metaPhrase.hits.join('|')}`);
+      }
       if (score.requiredTerms.missing.length > 0) {
         problems.push(`missing requiredTerms=${score.requiredTerms.missing.join('|')}`);
       }
@@ -505,6 +519,48 @@ function buildScorerInvariantCheck(
     ),
     'containsNormalizedTerm must reject mid-word Latin matches'
   );
+  expect(
+    !containsNormalizedTerm(
+      normalizeMatchText('Pärnu'),
+      normalizeMatchText('rnu')
+    ),
+    'containsNormalizedTerm must reject Estonian diacritic partial matches (Pärnu/rnu)'
+  );
+  expect(
+    !containsNormalizedTerm(
+      normalizeMatchText('läheb'),
+      normalizeMatchText('heb')
+    ),
+    'containsNormalizedTerm must reject Estonian diacritic partial matches (läheb/heb)'
+  );
+  expect(
+    !containsNormalizedTerm(
+      normalizeMatchText('Tõrva'),
+      normalizeMatchText('Tõ')
+    ),
+    'containsNormalizedTerm must reject Estonian diacritic partial matches (Tõrva/Tõ)'
+  );
+  expect(
+    !containsNormalizedTerm(
+      normalizeMatchText('Möldri'),
+      normalizeMatchText('öldri')
+    ),
+    'containsNormalizedTerm must reject Estonian diacritic partial matches (Möldri/öldri)'
+  );
+  expect(
+    !containsNormalizedTerm(
+      normalizeMatchText('Türi'),
+      normalizeMatchText('üri')
+    ),
+    'containsNormalizedTerm must reject Estonian diacritic partial matches (Türi/üri)'
+  );
+  expect(
+    containsNormalizedTerm(
+      normalizeMatchText('Homme sõidame Pärnu kaudu Võrru.'),
+      normalizeMatchText('Pärnu')
+    ),
+    'containsNormalizedTerm must match full Estonian diacritic words'
+  );
 
   const identicalChrF = computeChrF('สวัสดีครับ', 'สวัสดีครับ');
   expect(identicalChrF === 1, `computeChrF identical expected 1, got ${identicalChrF}`);
@@ -535,6 +591,7 @@ function buildScorerInvariantCheck(
     references: ['ส่งโลเคชั่นมาใน LINE หน่อยได้ไหม'],
     requiredTerms: ['LINE'],
     forbiddenTerms: ['โทร'],
+    speakerGender: 'male',
     partnerProfile: {
       politeParticle: 'none',
       register: 'casual',
@@ -571,6 +628,35 @@ function buildScorerInvariantCheck(
       'forbiddenTerms false positive on clean output'
     );
     expect(good.scriptOk, 'scriptOk false on clean Thai output');
+    expect(good.genderParticle.ok, 'genderParticle false positive on clean male output');
+
+    const wrongGender = scoreFn({
+      evalCase,
+      outputText: 'ส่งโลเคชั่นมาใน LINE หน่อยได้ไหมค่ะ',
+      status: 'translated',
+    });
+    expect(
+      !wrongGender.genderParticle.ok,
+      'male speaker with ค่ะ ending must fail genderParticle'
+    );
+    expect(
+      wrongGender.genderParticle.found.includes('ค่ะ'),
+      'genderParticle did not report ค่ะ'
+    );
+    expect(!wrongGender.passed, 'gender particle mismatch must fail scoring');
+    expect(wrongGender.guardrail.ok, 'gender particle mismatch should not trip guardrail');
+    expect(
+      detectThaiGenderParticleMismatch('คะแนนเท่าไหร่', 'male').length === 0,
+      'คะแนน must not be a gender particle false positive'
+    );
+    expect(
+      detectThaiGenderParticleMismatch('ขอบคุณค่ะ', 'male').join('|') === 'ค่ะ',
+      'detectThaiGenderParticleMismatch male did not detect ค่ะ'
+    );
+    expect(
+      detectThaiGenderParticleMismatch('ขอบคุณครับ', 'female').join('|') === 'ครับ',
+      'detectThaiGenderParticleMismatch female did not detect ครับ'
+    );
 
     const missing = scoreFn({
       evalCase,
@@ -605,6 +691,47 @@ function buildScorerInvariantCheck(
     });
     expect(!wrongScript.passed, 'wrong target script must fail scoring');
     expect(!wrongScript.scriptOk, 'wrong target script did not set scriptOk=false');
+  }
+
+  const femaleFixture = buildFixtureCase({
+    id: 'gate-female-particle',
+    sourceLang: 'en',
+    sourceText: 'Thank you.',
+    references: ['ขอบคุณค่ะ'],
+    tone: 'polite',
+    speakerGender: 'female',
+    forbiddenTerms: ['ครับ'],
+  });
+  if (!femaleFixture.evalCase) {
+    pushCapped(
+      errors,
+      `invalid scorer fixture gate-female-particle: ${femaleFixture.errors.join('; ')}`
+    );
+  } else {
+    const cleanFemale = scoreFn({
+      evalCase: femaleFixture.evalCase,
+      outputText: 'ขอบคุณค่ะ',
+      status: 'translated',
+    });
+    expect(cleanFemale.passed, 'clean female reference must pass deterministic scoring');
+    expect(
+      cleanFemale.genderParticle.ok,
+      'genderParticle false positive on clean female output'
+    );
+    const wrongFemale = scoreFn({
+      evalCase: femaleFixture.evalCase,
+      outputText: 'ขอบคุณครับ',
+      status: 'translated',
+    });
+    expect(
+      !wrongFemale.genderParticle.ok,
+      'female speaker with ครับ ending must fail genderParticle'
+    );
+    expect(
+      wrongFemale.forbiddenTerms.hits.includes('ครับ'),
+      'female fixture did not report forbidden ครับ'
+    );
+    expect(!wrongFemale.passed, 'female wrong particle must fail scoring');
   }
 
   const noiseFixture = buildFixtureCase({
@@ -661,6 +788,18 @@ function buildScorerInvariantCheck(
     expect(score.guardrail.ok, 'Estonian reference failed guardrail');
     expect(score.passed, 'Estonian reference failed deterministic scoring');
     expect(score.chrF === 1, `Estonian reference chrF expected 1, got ${score.chrF}`);
+    expect(score.metaPhrase.ok, 'Estonian reference metaPhrase false positive');
+    const metaScore = scoreFn({
+      evalCase: etFixture.evalCase,
+      outputText: 'Tõlge: Tere!',
+      status: 'translated',
+    });
+    expect(!metaScore.metaPhrase.ok, 'Estonian meta phrase was not detected');
+    expect(
+      metaScore.metaPhrase.hits.includes('tõlge:'),
+      'Estonian metaPhrase did not report tõlge:'
+    );
+    expect(!metaScore.passed, 'Estonian meta phrase output must fail scoring');
   }
 
   return {

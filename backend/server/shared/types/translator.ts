@@ -62,10 +62,13 @@ export type ThaiPoliteParticle = 'khrap' | 'kha' | 'none';
 
 export type ThaiSpeechRegister = 'polite' | 'casual' | 'formal';
 
+export type RelationshipPreset = 'partner' | 'friend' | 'elder' | 'service';
+
 export interface PartnerProfile {
   politeParticle: ThaiPoliteParticle;
   register: ThaiSpeechRegister;
   customGlossary: Record<string, string>;
+  relationshipPreset?: RelationshipPreset;
 }
 
 export type LivePresetId = 'fast' | 'regular' | 'pro';

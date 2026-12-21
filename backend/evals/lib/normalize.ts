@@ -36,7 +36,7 @@ export function normalizeMatchText(text: string): string {
   return normalizeExact(text);
 }
 
-const LATIN_OR_DIGIT_RE = /[A-Za-z0-9]/;
+const LATIN_OR_DIGIT_RE = /[\p{Script=Latin}0-9]/u;
 
 export function isThaiScalar(ch: string): boolean {
   if (!ch) return false;

@@ -862,6 +862,78 @@ test('partner_profile update frames work only after setupComplete and null reset
   assert.equal(reset.partnerProfileUpdate, null);
 });
 
+test('sanitizePartnerProfile preserves valid relationshipPreset and omits missing/invalid keys', () => {
+  const valid = sanitizePartnerProfile({
+    politeParticle: 'khrap',
+    register: 'polite',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  });
+  assert.deepEqual(valid, {
+    politeParticle: 'khrap',
+    register: 'polite',
+    customGlossary: {},
+    relationshipPreset: 'elder',
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(valid, 'relationshipPreset'), true);
+
+  for (const preset of ['partner', 'friend', 'elder', 'service'] as const) {
+    assert.equal(
+      sanitizePartnerProfile({
+        politeParticle: 'none',
+        register: 'casual',
+        customGlossary: {},
+        relationshipPreset: preset,
+      })?.relationshipPreset,
+      preset
+    );
+  }
+
+  const missing = sanitizePartnerProfile({
+    politeParticle: 'kha',
+    register: 'formal',
+    customGlossary: {},
+  });
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(missing, 'relationshipPreset'),
+    false
+  );
+
+  const invalid = sanitizePartnerProfile({
+    politeParticle: 'none',
+    register: 'casual',
+    customGlossary: {},
+    relationshipPreset: 'boss',
+  });
+  assert.deepEqual(invalid, {
+    politeParticle: 'none',
+    register: 'casual',
+    customGlossary: {},
+  });
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(invalid, 'relationshipPreset'),
+    false
+  );
+
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+  const update = guard.handleClientFrame({
+    type: 'partner_profile',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+  });
+  assert.deepEqual(update.partnerProfileUpdate, {
+    politeParticle: 'khrap',
+    register: 'polite',
+    customGlossary: {},
+    relationshipPreset: 'service',
+  });
+});
+
 test('playback_progress sanitizes bounds and text and is ignored before setupComplete', () => {
   const guard = new LiveSessionProtocolGuard('auto');
   assert.equal(

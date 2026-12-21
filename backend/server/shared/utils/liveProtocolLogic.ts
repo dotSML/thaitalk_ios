@@ -3,6 +3,7 @@ import type {
   LivePausePacing,
   LiveScenePreset,
   PartnerProfile,
+  RelationshipPreset,
   SpeakerGender,
   SpeakerMemory,
   ThaiPoliteParticle,
@@ -53,6 +54,7 @@ export interface PartnerProfileFrame {
   politeParticle?: ThaiPoliteParticle;
   register?: ThaiSpeechRegister;
   customGlossary?: Record<string, string>;
+  relationshipPreset?: RelationshipPreset;
 }
 
 export interface ClientPlaybackProgressEvent {
@@ -359,7 +361,19 @@ export function sanitizePartnerProfile(
       count += 1;
     }
   }
-  return { politeParticle: particle, register, customGlossary };
+  const relationshipPreset: RelationshipPreset | undefined =
+    obj.relationshipPreset === 'partner' ||
+    obj.relationshipPreset === 'friend' ||
+    obj.relationshipPreset === 'elder' ||
+    obj.relationshipPreset === 'service'
+      ? obj.relationshipPreset
+      : undefined;
+  return {
+    politeParticle: particle,
+    register,
+    customGlossary,
+    ...(relationshipPreset !== undefined ? { relationshipPreset } : {}),
+  };
 }
 
 function sanitizePlaybackProgressFrame(

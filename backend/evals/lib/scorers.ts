@@ -1,4 +1,8 @@
-import { evaluateTranslationGuardrail } from '../../server/shared/utils/translationGuardrail.ts';
+import {
+  detectEstonianMetaPhrase,
+  evaluateTranslationGuardrail,
+} from '../../server/shared/utils/translationGuardrail.ts';
+import type { SpeakerGender } from '../../server/shared/types/translator.ts';
 import type {
   AsrScoreResult,
   DeterministicScoreResult,
@@ -84,6 +88,30 @@ export function computeChrF(
   const denom = betaSq * avgPrec + avgRec;
   if (denom === 0) return 0;
   return ((1 + betaSq) * avgPrec * avgRec) / denom;
+}
+
+const THAI_FEMALE_PARTICLES_AT_BOUNDARY_RE = /(?:ค่ะ|คะ)(?=\s|[.!?…,;:]|$)/gu;
+const THAI_MALE_PARTICLE_AT_BOUNDARY_RE = /ครับ(?=\s|[.!?…,;:]|$)/gu;
+
+/**
+ * Deterministic Thai gender-particle mismatch detector. Uses a boundary
+ * lookahead so `คะแนน` (คะ + แนน) is never a false positive; mid-sentence
+ * particles like `ได้ไหมคะพี่` are intentionally not detected (precision over
+ * recall).
+ */
+export function detectThaiGenderParticleMismatch(
+  outputText: string,
+  expected: SpeakerGender
+): string[] {
+  if (expected === 'neutral') return [];
+  const normalized = normalizeWhitespace(outputText);
+  if (expected === 'male') {
+    return normalized.match(THAI_FEMALE_PARTICLES_AT_BOUNDARY_RE) ?? [];
+  }
+  if (expected === 'female') {
+    return normalized.match(THAI_MALE_PARTICLE_AT_BOUNDARY_RE) ?? [];
+  }
+  return [];
 }
 
 export function isRequiredScriptOk(
@@ -201,12 +229,40 @@ export function scoreDeterministic(params: {
     ? true
     : isRequiredScriptOk(output, evalCase.targetLang);
 
+  const expectedThaiGender: SpeakerGender =
+    evalCase.targetLang === 'th'
+      ? evalCase.speakerGender !== 'neutral'
+        ? evalCase.speakerGender
+        : evalCase.enSpeakerGender
+      : 'neutral';
+  const genderFound = detectThaiGenderParticleMismatch(
+    output,
+    expectedThaiGender
+  );
+  const genderParticle = {
+    ok: genderFound.length === 0,
+    expected: expectedThaiGender,
+    found: genderFound,
+  };
+  const metaHit = detectEstonianMetaPhrase({
+    sourceText: evalCase.sourceText,
+    outputText: output,
+    targetLang: evalCase.targetLang,
+    sourceLang: evalCase.sourceLang,
+  });
+  const metaPhrase = {
+    ok: metaHit === null,
+    hits: metaHit === null ? [] : [metaHit],
+  };
+
   const passed =
     guardrail.ok &&
     statusMatched &&
     missingRequired.length === 0 &&
     forbiddenHits.length === 0 &&
-    scriptOk;
+    scriptOk &&
+    genderParticle.ok &&
+    metaPhrase.ok;
 
   return {
     guardrail,
@@ -225,6 +281,8 @@ export function scoreDeterministic(params: {
     },
     forbiddenTerms: { hits: forbiddenHits },
     scriptOk,
+    genderParticle,
+    metaPhrase,
     passed,
   };
 }

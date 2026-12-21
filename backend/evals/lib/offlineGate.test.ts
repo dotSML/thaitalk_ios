@@ -204,4 +204,16 @@ test('offline gate detects guardrail false-positive and missed-rejection regress
     ),
     missedRejection.errors.join('\n')
   );
+  assert.ok(
+    missedRejection.errors.some(
+      (error) =>
+        error.startsWith('[guardrail-rejections]') &&
+        error.includes('meta-commentary-et')
+    ),
+    missedRejection.errors.join('\n')
+  );
+  const rejectionCheck = missedRejection.checks.find(
+    (check) => check.name === 'guardrail-rejections'
+  );
+  assert.equal(rejectionCheck?.summary, 'checked=7');
 });

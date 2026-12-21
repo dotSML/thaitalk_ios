@@ -655,6 +655,10 @@ export function renderMarkdownReport(report: RunReport): string {
         );
       }
       if (!result.score.scriptOk) reasons.push('wrong script');
+      if (!result.score.genderParticle.ok) {
+        reasons.push('gender particle mismatch');
+      }
+      if (!result.score.metaPhrase.ok) reasons.push('meta phrase');
       lines.push(
         `- [${result.variantId}] ${result.caseId}: ${reasons.join('; ')}`
       );

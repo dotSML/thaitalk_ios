@@ -2399,3 +2399,135 @@ test('polishRegisterTranslation bounds latency with maxLatencyMs + singleAttempt
   assert.equal(calls, 1, 'singleAttempt polish must abort without retry cascade');
   assert.ok(Date.now() - startedAt < 1_000);
 });
+
+test('generateNativeTranslation runs at most one silent register repair pass when a relationship preset is set', async () => {
+  const calls: Array<{ systemInstruction?: string; contents?: unknown }> = [];
+  const mockClient = {
+    models: {
+      generateContent: async (req: unknown) => {
+        const payload = req as {
+          contents?: unknown;
+          config?: { systemInstruction?: string };
+        };
+        calls.push({
+          systemInstruction: payload.config?.systemInstruction,
+          contents: payload.contents,
+        });
+        if (calls.length === 1) {
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'ขอบคุณค่ะ',
+            }),
+          };
+        }
+        return {
+          text: JSON.stringify({
+            status: 'translated',
+            source_lang: 'en',
+            target_lang: 'th',
+            translation: 'ขอบคุณครับ',
+          }),
+        };
+      },
+    },
+  };
+
+  const res = await generateNativeTranslation({
+    text: 'Thank you.',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+    aiClient: mockClient,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(res.translation, 'ขอบคุณครับ');
+  assert.match(calls[0]?.systemInstruction ?? '', /Relationship preset \(service, male speaker\)/);
+  assert.match(calls[1]?.systemInstruction ?? '', /REGISTER REPAIR REQUIRED/);
+  assert.match(calls[1]?.systemInstruction ?? '', /maleFemaleParticle/);
+  assert.equal(asString(calls[0]?.contents), asString(calls[1]?.contents));
+
+  // Without a relationship preset the audit/repair pass never runs.
+  let legacyCalls = 0;
+  await generateNativeTranslation({
+    text: 'Thank you.',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+    },
+    aiClient: {
+      models: {
+        generateContent: async () => {
+          legacyCalls += 1;
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'ขอบคุณค่ะ',
+            }),
+          };
+        },
+      },
+    },
+  });
+  assert.equal(legacyCalls, 1);
+});
+
+test('generateNativeTranslation register repair still fails closed when repaired output violates guardrail', async () => {
+  let calls = 0;
+  const res = await generateNativeTranslation({
+    text: 'Thank you.',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+    aiClient: {
+      models: {
+        generateContent: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'en',
+                target_lang: 'th',
+                translation: 'ขอบคุณค่ะ',
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              source_lang: 'en',
+              target_lang: 'th',
+              translation: 'ขอบคุณครับ — In Thai, this carries a nuance.',
+            }),
+          };
+        },
+      },
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(res.translation, 'ขอบคุณค่ะ');
+});

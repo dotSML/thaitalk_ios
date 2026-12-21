@@ -114,6 +114,9 @@ export function buildLiveLlmTurnPrompts(params: LiveLlmTurnPromptParams): {
       scenePreset: params.scenePreset,
       outputMode: 'text',
       directionLock: params.directionLock,
+      ...(params.partnerProfile?.relationshipPreset
+        ? { relationshipPreset: params.partnerProfile.relationshipPreset }
+        : {}),
       ...(params.gatheringMode ? { gatheringMode: true } : {}),
     }),
     params.partnerProfile

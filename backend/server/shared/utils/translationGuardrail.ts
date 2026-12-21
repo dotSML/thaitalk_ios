@@ -186,6 +186,46 @@ function hasRepeatingNgramLoop(output: string): boolean {
   return false;
 }
 
+export interface EstonianMetaCheckParams {
+  sourceText: string;
+  outputText: string;
+  targetLang?: string;
+  sourceLang?: string;
+}
+
+/**
+ * Returns the violated Estonian meta-commentary label, or `null` if the output
+ * is clean or is an allowed literal translation of a language question.
+ * Shared by the deterministic guardrail and the offline eval scorer.
+ */
+export function detectEstonianMetaPhrase(
+  params: EstonianMetaCheckParams
+): string | null {
+  const output = params.outputText.trim();
+  const source = params.sourceText.trim();
+  const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
+  const sourceLower = source.toLowerCase();
+  const srcLen = scalarLength(source);
+  const outLen = scalarLength(output);
+  const matchedEtMeta = ET_META_PATTERNS.filter(({ regex }) => {
+    const match = regex.exec(output);
+    if (!match) return false;
+    return !sourceLower.includes(match[0].toLowerCase());
+  });
+  if (matchedEtMeta.length === 0) return null;
+  // Allow a literal translation of an Estonian question *about* language.
+  const isQuestionLike = /\?\s*$/u.test(output);
+  const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
+  const allowedLiteralQuestion =
+    target === 'et' &&
+    sourceAsksAboutLanguage(sourceLower) &&
+    matchedEtMeta.length === 1 &&
+    shortEnough &&
+    isQuestionLike;
+  if (allowedLiteralQuestion) return null;
+  return matchedEtMeta[0]?.label ?? 'et';
+}
+
 /**
  * Deterministic, sub-millisecond rejection gate for LLM-generated translation
  * output, calibrated for EN<->TH expansion and script purity. Mirrored on iOS
@@ -289,28 +329,18 @@ export function evaluateTranslationGuardrail(
       detail: `meta phrase: ${metaLabel}`,
     };
   }
-  const matchedEtMeta = ET_META_PATTERNS.filter(({ regex }) => {
-    const match = regex.exec(output);
-    if (!match) return false;
-    return !sourceLower.includes(match[0].toLowerCase());
+  const etMetaLabel = detectEstonianMetaPhrase({
+    sourceText: params.sourceText,
+    outputText: params.outputText,
+    targetLang: params.targetLang,
+    sourceLang: params.sourceLang,
   });
-  if (matchedEtMeta.length > 0) {
-    // Allow a literal translation of an Estonian question *about* language.
-    const isQuestionLike = /\?\s*$/u.test(output);
-    const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
-    const allowedLiteralQuestion =
-      target === 'et' &&
-      sourceAsksAboutLanguage(sourceLower) &&
-      matchedEtMeta.length === 1 &&
-      shortEnough &&
-      isQuestionLike;
-    if (!allowedLiteralQuestion) {
-      return {
-        ok: false,
-        reason: 'meta_commentary',
-        detail: `meta phrase: ${matchedEtMeta[0]?.label ?? 'et'}`,
-      };
-    }
+  if (etMetaLabel !== null) {
+    return {
+      ok: false,
+      reason: 'meta_commentary',
+      detail: `meta phrase: ${etMetaLabel}`,
+    };
   }
   const matchedThaiMeta = TH_META_PHRASES.filter((phrase) =>
     hasMetaPhraseAbsentFromSource(outputLower, sourceLower, phrase)
