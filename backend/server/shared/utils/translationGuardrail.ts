@@ -46,6 +46,13 @@ const EN_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: 'note:', regex: /\bnote\s*:/i },
 ];
 
+const ET_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
+  { label: 'tõlge:', regex: /\btõlge\s*:/iu },
+  { label: 'tähendab', regex: /\btähendab\b/iu },
+  { label: 'eesti keeles', regex: /\beesti\s+keeles\b/iu },
+  { label: 'märkus:', regex: /\bmärkus\s*:/iu },
+];
+
 const TH_META_PHRASES: ReadonlyArray<string> = [
   'ความหมายแฝง',
   'ในภาษาไทย',
@@ -57,7 +64,8 @@ const TH_META_PHRASES: ReadonlyArray<string> = [
 ];
 
 const UNSPACED_THAI_LOOP_RE = /([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}/u;
-const UNSPACED_LATIN_LOOP_RE = /([A-Za-z]{3,16})\1{2,}/i;
+const UNSPACED_LATIN_LOOP_RE =
+  /([A-Za-zÄÖÜÕŠŽäöüõšž]{3,16})\1{2,}/iu;
 const TRAILING_PARENTHETICAL_RE = /\([^()]*\)\s*[.!?…]*$/u;
 const TRAILING_DASH_GLOSS_RE = /(?:—|–|--|\s-\s)([^—–]*?)\s*[.!?…]*$/u;
 
@@ -116,18 +124,16 @@ function hasMetaPhraseAbsentFromSource(
   return true;
 }
 
-function findEnglishMetaLabel(
+function findPatternMetaLabel(
   output: string,
-  outputLower: string,
+  patterns: ReadonlyArray<{ label: string; regex: RegExp }>,
   sourceLower: string
 ): string | null {
-  for (const { label, regex } of EN_META_PATTERNS) {
+  for (const { label, regex } of patterns) {
     const match = regex.exec(output);
     if (!match) continue;
     const matchedLower = match[0].toLowerCase();
     if (sourceLower.includes(matchedLower)) continue;
-    // Keep the lowercase quick-reject path for non-matching ASCII.
-    if (!outputLower.length) continue;
     return label;
   }
   return null;
@@ -139,6 +145,9 @@ function sourceAsksAboutLanguage(sourceLower: string): boolean {
       sourceLower
     ) ||
     /(?:หมายถึง|แปลว่า|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)/u.test(
+      sourceLower
+    ) ||
+    /\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|kas)\b/iu.test(
       sourceLower
     )
   );
@@ -194,11 +203,17 @@ export function evaluateTranslationGuardrail(
   const srcLen = scalarLength(source);
   const outLen = scalarLength(output);
   const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
+  const sourceLang = (params.sourceLang || '').trim().toLowerCase().slice(0, 2);
+  const isThaiToEstonian = target === 'et' && sourceLang === 'th';
 
   // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated).
+  // Thai is compact and unspaced while Estonian is agglutinative with longer
+  // Latin words, so TH->ET legitimately expands more than TH->EN.
   if (srcLen > 0) {
     if (srcLen <= 12) {
-      const limit = Math.max(3.5 * srcLen, srcLen + 30);
+      const limit = isThaiToEstonian
+        ? Math.max(4.0 * srcLen, srcLen + 34)
+        : Math.max(3.5 * srcLen, srcLen + 30);
       if (outLen > limit) {
         return {
           ok: false,
@@ -208,7 +223,8 @@ export function evaluateTranslationGuardrail(
       }
     } else if (srcLen <= 40) {
       const ratio = outLen / srcLen;
-      const maxRatio = target === 'th' ? 2.2 : 2.5;
+      const maxRatio =
+        target === 'th' ? 2.2 : isThaiToEstonian ? 3.0 : 2.5;
       if (ratio > maxRatio) {
         return {
           ok: false,
@@ -218,7 +234,8 @@ export function evaluateTranslationGuardrail(
       }
     } else {
       const ratio = outLen / srcLen;
-      const maxRatio = target === 'th' ? 1.8 : 2.0;
+      const maxRatio =
+        target === 'th' ? 1.8 : isThaiToEstonian ? 2.4 : 2.0;
       if (ratio > maxRatio) {
         return {
           ok: false,
@@ -260,13 +277,40 @@ export function evaluateTranslationGuardrail(
   // 3. Bilingual meta-commentary blacklist (absent from source).
   const outputLower = output.toLowerCase();
   const sourceLower = source.toLowerCase();
-  const metaLabel = findEnglishMetaLabel(output, outputLower, sourceLower);
+  const metaLabel = findPatternMetaLabel(
+    output,
+    EN_META_PATTERNS,
+    sourceLower
+  );
   if (metaLabel) {
     return {
       ok: false,
       reason: 'meta_commentary',
       detail: `meta phrase: ${metaLabel}`,
     };
+  }
+  const matchedEtMeta = ET_META_PATTERNS.filter(({ regex }) => {
+    const match = regex.exec(output);
+    if (!match) return false;
+    return !sourceLower.includes(match[0].toLowerCase());
+  });
+  if (matchedEtMeta.length > 0) {
+    // Allow a literal translation of an Estonian question *about* language.
+    const isQuestionLike = /\?\s*$/u.test(output);
+    const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
+    const allowedLiteralQuestion =
+      target === 'et' &&
+      sourceAsksAboutLanguage(sourceLower) &&
+      matchedEtMeta.length === 1 &&
+      shortEnough &&
+      isQuestionLike;
+    if (!allowedLiteralQuestion) {
+      return {
+        ok: false,
+        reason: 'meta_commentary',
+        detail: `meta phrase: ${matchedEtMeta[0]?.label ?? 'et'}`,
+      };
+    }
   }
   const matchedThaiMeta = TH_META_PHRASES.filter((phrase) =>
     hasMetaPhraseAbsentFromSource(outputLower, sourceLower, phrase)

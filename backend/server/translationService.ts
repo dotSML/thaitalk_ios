@@ -1907,13 +1907,26 @@ export async function transcribeVoiceAudio(params: {
   return transcript;
 }
 
+export function buildThaiPhoneticSystemInstruction(
+  partnerLanguage: PartnerLanguage
+): string {
+  if (partnerLanguage === 'et') {
+    return 'You provide an easy-to-read phonetic reading of the Thai phrase for an Estonian reader using Estonian-friendly Latin spelling: use Estonian letters (including õ, ä, ö, ü), hyphenated syllables, and mark the stressed syllable clearly with an apostrophe before it (e.g., "khop-\'khun mak"). NEVER use tone diacritics or tone-marked vowel letters (acute or caron accents do not exist in Estonian orthography); use only Estonian orthography letters. Return strictly JSON.';
+  }
+  return 'You provide an easy-to-read English phonetic reading with syllable dashes and tone marks (e.g., "kít-těung jang loei ná") for the Thai phrase. Return strictly JSON.';
+}
+
 export async function enrichThaiPhonetics(params: {
   thaiText: string;
   partnerLanguage: PartnerLanguage;
   signal?: AbortSignal;
+  aiClient?: {
+    models: {
+      generateContent: (req: unknown) => Promise<{ text?: string }>;
+    };
+  };
 }): Promise<{ phonetic: string }> {
-  const isEstonian = params.partnerLanguage === 'et';
-  const ai = getGeminiClient();
+  const ai = params.aiClient ?? getGeminiClient();
   const response = await withAbortableTimeout(
     (abortSignal) =>
       ai.models.generateContent({
@@ -1921,9 +1934,9 @@ export async function enrichThaiPhonetics(params: {
         contents: `Thai: "${params.thaiText.trim().slice(0, 400)}"`,
         config: {
           abortSignal,
-          systemInstruction: isEstonian
-            ? 'You provide an easy-to-read Latin phonetic reading with syllable dashes and tone marks (e.g., "kít-těung jang loei ná") for the Thai phrase. Return strictly JSON.'
-            : 'You provide an easy-to-read English phonetic reading with syllable dashes and tone marks (e.g., "kít-těung jang loei ná") for the Thai phrase. Return strictly JSON.',
+          systemInstruction: buildThaiPhoneticSystemInstruction(
+            params.partnerLanguage
+          ),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,

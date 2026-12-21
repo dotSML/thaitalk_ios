@@ -346,6 +346,75 @@ test('Estonian partner language allows Estonian diacritics (ä/ö/ü/õ) and bui
   });
 });
 
+test('polite Thai prompt encodes statement/question/soft-request particles, gender defaults for politeParticle none, and ET->TH spoken guidance', () => {
+  const maleNonePolite = buildNativeTranslationPrompt({
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: { politeParticle: 'none', register: 'polite', customGlossary: {} },
+  });
+  assert.match(maleNonePolite, /statements end with ครับ/);
+  assert.match(maleNonePolite, /questions end with ครับ/);
+  assert.match(maleNonePolite, /soft requests end with นะครับ/);
+  assert.match(maleNonePolite, /never mix in female ค่ะ\/คะ/);
+  assert.match(maleNonePolite, /Estonian → Thai spoken guidance/);
+  assert.match(maleNonePolite, /noh/);
+  assert.match(maleNonePolite, /eks/);
+  assert.match(maleNonePolite, /\bju\b/);
+  assert.match(maleNonePolite, /"kas" questions/);
+  assert.match(maleNonePolite, /sina/);
+  assert.match(maleNonePolite, /teie/);
+  assert.match(maleNonePolite, /poolteist/);
+  assert.match(maleNonePolite, /decimal comma/);
+  assert.match(maleNonePolite, /euros/);
+
+  const femaleNonePolite = buildNativeTranslationPrompt({
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'female',
+    partnerProfile: { politeParticle: 'none', register: 'formal', customGlossary: {} },
+  });
+  assert.match(femaleNonePolite, /statements end with ค่ะ/);
+  assert.match(femaleNonePolite, /questions end with คะ/);
+  assert.match(femaleNonePolite, /soft requests end with นะคะ/);
+  assert.match(femaleNonePolite, /never mix in male ครับ/);
+
+  const neutralNonePolite = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'neutral',
+    partnerProfile: { politeParticle: 'none', register: 'polite', customGlossary: {} },
+  });
+  assert.match(neutralNonePolite, /stays naturally polite/);
+  assert.match(neutralNonePolite, /never mix male and female particles/);
+  assert.doesNotMatch(neutralNonePolite, /Estonian → Thai spoken guidance/);
+
+  const coupleElders = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+  });
+  assert.match(coupleElders, /respectful ครับ\/ค่ะ endings remain allowed when addressing elders/i);
+
+  const etLive = buildLiveInterpreterInstruction({
+    direction: 'et-to-th',
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'female',
+    thSpeakerGender: 'male',
+  });
+  assert.match(etLive, /ESTONIAN → THAI SPOKEN GUIDANCE/);
+  assert.match(etLive, /poolteist/);
+  assert.match(etLive, /statements use ครับ male \/ ค่ะ female/);
+  assert.match(etLive, /questions use ครับ male \/ คะ female/);
+  assert.match(etLive, /soft requests use นะครับ \/ นะคะ/);
+  assert.match(etLive, /never mix male and female particles/);
+});
+
 test('isSameLanguageEcho and prepareLiveTurnCommit reject untranslated same-language echoes', () => {
   assert.equal(isSameLanguageEcho('Are you hungry?', 'Are you hungry?', 'en'), true);
   assert.equal(isSameLanguageEcho('หิวข้าวหรือยัง', 'หิวแล้วค่ะ', 'en'), true);
