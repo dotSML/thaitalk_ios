@@ -10,6 +10,7 @@ import {
   type GeminiLiveDuplexBridgeOptions,
   type OpenGeminiLiveDuplexSessionParams,
 } from './geminiLiveDuplexBridge.ts';
+import { LIVE_AUDIO_HOLD_BUDGET_MS } from './liveOutputGate.ts';
 import type { ConnectUnifiedLiveBridgeOptions } from './liveBridgeTypes.ts';
 
 class FakeDuplexSession implements DuplexSessionLike {
@@ -197,7 +198,22 @@ function makeOptions(
 }
 
 async function flush(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  // Drain pending microtasks (async iterator delivery, send promises) without a fixed wall-clock sleep.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}`);
 }
 
 test('Duplex bridge forwards audio, maps transcripts/audio into turns, emits complete, and closes cleanly', async () => {
@@ -292,7 +308,11 @@ test('Duplex bridge forwards audio, maps transcripts/audio into turns, emits com
     targetLang: 'en',
   });
 
-  await new Promise((resolve) => setTimeout(resolve, 800));
+  await waitForCondition(
+    () => captured.turnCompletes.length === 1,
+    2_000,
+    'model turn completion'
+  );
   assert.equal(captured.turnCompletes.length, 1);
   assert.equal(captured.turnCompletes[0]?.turnId, 1);
   assert.equal(captured.turnCompletes[0]?.empty, false);
@@ -392,13 +412,18 @@ test('Duplex bridge drops trailing audio for a cancelled turn and starts fresh a
     stream_id: 's2',
     data: 'TkVX',
   });
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await waitForCondition(
+    () => captured.audioChunks.length === 2,
+    1_500,
+    'fresh-turn audio chunk'
+  );
   assert.equal(captured.audioChunks.length, 2);
   assert.notEqual(captured.audioChunks[1]?.turnId, firstTurnId);
   controller.close();
 });
 
-test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with zero output/audio', async () => {
+test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with zero output/audio', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = new FakeDuplexSession('int_guard');
   const opened: OpenGeminiLiveDuplexSessionParams[] = [];
   const { options, captured } = makeOptions([first], opened, {
@@ -470,7 +495,7 @@ test('Duplex bridge rejects meta-commentary, echo, and unvalidated audio with ze
   first.push({ event_type: 'output.audio.start', stream_id: 's3' });
   first.push({ event_type: 'output.audio.append', stream_id: 's3', data: 'T1JQ' });
   first.push({ event_type: 'output.audio.stop', stream_id: 's3' });
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  t.mock.timers.tick(LIVE_AUDIO_HOLD_BUDGET_MS);
   assert.equal(captured.audioChunks.length, 0);
   controller.close();
 });
@@ -502,7 +527,12 @@ test('Duplex bridge returns restart acks for config updates and reconnects on go
   assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
 
   first.push({ goAway: { timeLeft: '10s' } });
-  await new Promise((resolve) => setTimeout(resolve, 260));
+  await waitForCondition(
+    () => opened.length === 2,
+    1_500,
+    'goAway reconnect opening'
+  );
+  await flush();
   assert.equal(opened.length, 2);
   assert.equal(opened[1]?.interactionId, 'int_cfg');
   assert.equal(captured.closes.length, 0);
@@ -518,7 +548,12 @@ test('Duplex bridge reconnects to the same interaction id on requires_reconnecti
 
   first.push({ event_type: 'interaction.requires_reconnection' });
   await flush();
-  await new Promise((resolve) => setTimeout(resolve, 280));
+  await waitForCondition(
+    () => opened.length === 2,
+    1_500,
+    'requires_reconnection reopen'
+  );
+  await flush();
   assert.equal(opened.length, 2);
   assert.equal(opened[1]?.interactionId, 'int_resume');
   assert.equal(captured.runtimeErrors.length, 0);
@@ -540,7 +575,16 @@ test('Duplex bridge sends silence keepalive while connected and idle', async () 
   const opened: OpenGeminiLiveDuplexSessionParams[] = [];
   const { options } = makeOptions([first], opened);
   const controller = await connectGeminiLiveDuplexBridge(options);
-  await new Promise((resolve) => setTimeout(resolve, 460));
+  await waitForCondition(
+    () =>
+      first.sent.some(
+        (event) =>
+          event.event_type === 'input.audio.append' &&
+          typeof event.data === 'string'
+      ),
+    1_500,
+    'silence keepalive frame'
+  );
   const keepalive = first.sent.find(
     (event) =>
       event.event_type === 'input.audio.append' &&

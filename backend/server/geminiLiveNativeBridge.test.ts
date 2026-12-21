@@ -11,6 +11,7 @@ import {
   type GeminiLiveNativeSessionLike,
   type OpenGeminiLiveNativeSessionParams,
 } from './geminiLiveNativeBridge.ts';
+import { LIVE_AUDIO_HOLD_BUDGET_MS } from './liveOutputGate.ts';
 
 interface FakeNativeSession extends GeminiLiveNativeSessionLike {
   sent: Array<Record<string, unknown>>;
@@ -147,6 +148,20 @@ function emit(
   callbacks.onmessage({ serverContent: content } as unknown as LiveServerMessage);
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
 test('Live 1 Full bridge config, audio forwarding, transcripts, audio, and turn completion', async () => {
   const session = makeFakeSession();
   const opened: OpenGeminiLiveNativeSessionParams[] = [];
@@ -229,7 +244,8 @@ test('Live 1 Full bridge config, audio forwarding, transcripts, audio, and turn 
   assert.equal(session.closed, true);
 });
 
-test('Live 1 Full bridge holds audio until matching output transcript validates, drops unvalidated audio, and resamples 8 kHz input', async () => {
+test('Live 1 Full bridge holds audio until matching output transcript validates, drops unvalidated audio, and resamples 8 kHz input', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const session = makeFakeSession();
   const opened: OpenGeminiLiveNativeSessionParams[] = [];
   const { options, captured } = makeOptions(session, opened, {
@@ -275,7 +291,7 @@ test('Live 1 Full bridge holds audio until matching output transcript validates,
   emit(openedParams.callbacks, {
     modelTurn: { parts: [{ inlineData: { data: 'T1JPVw==' } }] },
   });
-  await new Promise((resolve) => setTimeout(resolve, 520));
+  t.mock.timers.tick(LIVE_AUDIO_HOLD_BUDGET_MS);
   assert.equal(captured.audio.length, 1);
   controller.close();
 });
@@ -403,7 +419,11 @@ test('Live 1 Full bridge drops audio after client cancel and emits an empty comp
   emit(openedParams.callbacks, {
     inputTranscription: { text: 'Noise' },
   });
-  await new Promise((resolve) => setTimeout(resolve, 1600));
+  await waitForCondition(
+    () => captured.completes.length === 1,
+    2_500,
+    'input-only turn completion'
+  );
   assert.equal(captured.completes.length, 1);
   assert.equal(captured.completes[0]?.empty, true);
 

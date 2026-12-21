@@ -34,6 +34,47 @@ async function closeServer(server: http.Server): Promise<void> {
   });
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  if (predicate()) return;
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+function createDeferredGateQueue(): {
+  wait: () => Promise<void>;
+  release: () => void;
+} {
+  const pending: Array<() => void> = [];
+  let permits = 0;
+  return {
+    wait(): Promise<void> {
+      if (permits > 0) {
+        permits -= 1;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        pending.push(resolve);
+      });
+    },
+    release(): void {
+      const resolve = pending.shift();
+      if (resolve) {
+        resolve();
+      } else {
+        permits += 1;
+      }
+    },
+  };
+}
+
 function errorText(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
@@ -1261,8 +1302,20 @@ test('liveBridge parses ?simultaneous=1, applies sessionInit/memoryUpdate simult
         >;
         preReadyFrames.push(parsed);
         if (parsed.type === 'ready') {
-          // Wait for the buffered pre-ready memoryUpdate to be replayed/acknowledged
-          setTimeout(() => ws.close(1000), 80);
+          // Close only after the buffered pre-ready memoryUpdate has been replayed.
+          void waitForCondition(
+            () => memoryUpdates.some((u) => u.simultaneousSpeech === false),
+            1_500,
+            'pre-ready memoryUpdate replay'
+          ).then(
+            () => {
+              if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+            },
+            (err) => {
+              reject(err);
+              ws.terminate();
+            }
+          );
         }
       });
       ws.on('close', () => resolve());
@@ -1747,13 +1800,14 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
   const server = http.createServer();
   const receivedUpdates: Array<Partial<ServerDevConfig>> = [];
   let capturedInitDevConfig: Partial<ServerDevConfig> | undefined;
+  const unifiedGate = createDeferredGateQueue();
 
   const cleanup = attachLiveTranslateWebSocket(server, {
     getSonioxApiKey: () => 'sk_test_valid',
     getGeminiApiKey: () => 'gm_test_valid',
     connectUnified: async (opts) => {
       capturedInitDevConfig = opts.params.devConfig;
-      await new Promise((r) => setTimeout(r, 30));
+      await unifiedGate.wait();
       const mock = createMockController(
         'soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts'
       );
@@ -1792,6 +1846,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
         let ackCount = 0;
+        let gateReleased = false;
         const ws = new WebSocket(
           `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
@@ -1804,6 +1859,8 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
               devConfig: { echoGuardEnabled: false },
             })
           );
+          // Ping/pong is an ordered server-receipt barrier for the frames above.
+          ws.send(JSON.stringify({ type: 'ping' }));
         });
         ws.on('message', (raw) => {
           const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
@@ -1811,6 +1868,10 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
             unknown
           >;
           collected.push(parsed);
+          if (parsed.type === 'pong' && !gateReleased) {
+            gateReleased = true;
+            unifiedGate.release();
+          }
           if (parsed.type === 'devConfigAck') {
             ackCount += 1;
             if (ackCount === 1) {
@@ -1864,6 +1925,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
     const disabledFrames = await new Promise<Array<Record<string, unknown>>>(
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
+        let gateReleased = false;
         const ws = new WebSocket(
           `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
@@ -1877,6 +1939,7 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
               },
             })
           );
+          ws.send(JSON.stringify({ type: 'ping' }));
         });
         ws.on('message', (raw) => {
           const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
@@ -1884,6 +1947,10 @@ test('liveBridge buffers pre-ready devConfigUpdate, hot-updates post-ready with 
             unknown
           >;
           collected.push(parsed);
+          if (parsed.type === 'pong' && !gateReleased) {
+            gateReleased = true;
+            unifiedGate.release();
+          }
           if (parsed.type === 'ready') {
             ws.send(
               JSON.stringify({
@@ -2028,11 +2095,12 @@ test('liveBridge sends devConfigAck for control updates whose bridge returns pen
 test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate, contextSeed) and applies them after ready', async () => {
   const server = http.createServer();
   let bridgeEvents: string[] = [];
+  const unifiedGate = createDeferredGateQueue();
   const cleanup = attachLiveTranslateWebSocket(server, {
     getSonioxApiKey: () => 'sk_test_valid',
     getGeminiApiKey: () => 'gm_test_valid',
     connectUnified: async () => {
-      await new Promise((r) => setTimeout(r, 40));
+      await unifiedGate.wait();
       const mock = createMockController('gemini-4-helium');
       bridgeEvents = mock.events;
       return mock.controller;
@@ -2044,6 +2112,7 @@ test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate
     const frames = await new Promise<Array<Record<string, unknown>>>(
       (resolve, reject) => {
         const collected: Array<Record<string, unknown>> = [];
+        let gateReleased = false;
         const ws = new WebSocket(
           `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&direction=auto&awaitInit=1`
         );
@@ -2053,12 +2122,32 @@ test('liveBridge buffers pre-ready control frames (toneUpdate, voiceOutputUpdate
           ws.send(JSON.stringify({ type: 'toneUpdate', tone: 'polite' }));
           ws.send(JSON.stringify({ type: 'voiceOutputUpdate', muted: true }));
           ws.send(JSON.stringify({ type: 'contextSeed', turns: [{ speaker: 'en', originalText: 'Hi', translatedText: 'สวัสดี' }] }));
+          ws.send(JSON.stringify({ type: 'ping' }));
         });
         ws.on('message', (raw) => {
           const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
           collected.push(parsed);
+          if (parsed.type === 'pong' && !gateReleased) {
+            gateReleased = true;
+            unifiedGate.release();
+          }
           if (parsed.type === 'ready') {
-            setTimeout(() => ws.close(1000), 30);
+            void waitForCondition(
+              () =>
+                bridgeEvents.includes('tone:polite') &&
+                bridgeEvents.includes('muted:true') &&
+                bridgeEvents.some((e) => e.startsWith('seed:')),
+              1_500,
+              'pre-ready controls applied'
+            ).then(
+              () => {
+                if (ws.readyState === WebSocket.OPEN) ws.close(1000);
+              },
+              (err) => {
+                reject(err);
+                ws.terminate();
+              }
+            );
           }
         });
         ws.on('close', () => resolve(collected));
@@ -2299,10 +2388,11 @@ test('liveBridge negotiates binaryAudio=1, reports capability on ready, and rout
       ws.on('error', reject);
     });
     ws.send(Buffer.from('KPA1'));
-    const deadline = Date.now() + 1000;
-    while (receivedFrames.length === 0 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await waitForCondition(
+      () => receivedFrames.length > 0,
+      1_500,
+      'binary frame forwarded'
+    );
 
     assert.equal(capturedBinaryAudio, true);
     assert.equal(ready.binaryAudio, true);
