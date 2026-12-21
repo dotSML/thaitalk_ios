@@ -2977,3 +2977,70 @@ test('buildSonioxToGeminiLiveSystemInstruction appends relationship preset polic
   assert.match(toTh, /Relationship preset \(partner, female speaker\)/);
   assert.doesNotMatch(toTh, /Estonian address form/);
 });
+
+test('buildSonioxToGeminiLiveSystemInstruction stays compact while strengthening Thai prices/times, code-switching, short replies, and spoken Estonian guidance', () => {
+  const enToTh = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'en',
+    tone: 'couple',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-th',
+  });
+  const etToTh = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-th',
+  });
+  const thToEn = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'en',
+    tone: 'couple',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-partner',
+  });
+  const thToEt = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'couple',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-partner',
+  });
+  const gatheringEt = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'couple',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    gatheringMode: true,
+  });
+
+  // Prompt-tightening regression budgets (baselines before Sprint 5: 3113 / 3597 / 2580 / 2710 / 3806 chars).
+  assert.ok(enToTh.length < 2750, `enToTh bloated to ${enToTh.length} chars`);
+  assert.ok(etToTh.length < 3200, `etToTh bloated to ${etToTh.length} chars`);
+  assert.ok(thToEn.length < 2400, `thToEn bloated to ${thToEn.length} chars`);
+  assert.ok(thToEt.length < 2600, `thToEt bloated to ${thToEt.length} chars`);
+  assert.ok(gatheringEt.length < 3600, `gatheringEt bloated to ${gatheringEt.length} chars`);
+
+  for (const sys of [enToTh, etToTh, thToEn, thToEt]) {
+    assert.match(sys, /250 baht ↔ สองร้อยห้าสิบบาท/);
+    assert.match(sys, /สามทุ่ม ↔ 9 PM \/ kell üheksa õhtul/);
+    assert.match(sys, /บ่ายสอง ↔ 2 PM/);
+    assert.match(sys, /ตีห้า ↔ 5 AM/);
+    assert.match(sys, /no "three knocks"/);
+    assert.match(sys, /Code-switching: translate EN loanwords\/brands naturally/);
+    assert.match(sys, /"สั่ง Grab ให้หน่อย", "saada mulle location"/);
+    assert.match(sys, /Short 1–3 word replies/);
+    assert.match(sys, /oota korra, jah sobib/);
+  }
+
+  assert.match(etToTh, /6b\. Estonian → Thai/);
+  assert.doesNotMatch(enToTh, /Estonian → Thai/);
+  assert.match(thToEt, /6\. For Estonian output, speak idiomatic native Estonian \(never Finnish\), colloquial; use sina/);
+  assert.match(enToTh, /never speak English/);
+  assert.match(etToTh, /never speak Estonian/);
+  assert.match(thToEn, /never speak Thai/);
+  // To-partner prompts must stay free of Thai pronoun/particle priming while keeping Thai time decoding.
+  assert.doesNotMatch(thToEn, /เค้า\/เธอ|คุณ\/ฉัน|ครับ\/ค่ะ/);
+  assert.doesNotMatch(thToEt, /เค้า\/เธอ|คุณ\/ฉัน|ครับ\/ค่ะ/);
+});
