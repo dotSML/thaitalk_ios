@@ -1430,3 +1430,262 @@ test('SonioxSttSession close timeout falls back to terminating when finished nev
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('SonioxSttSession sendAudioPcm16 streams raw PCM buffers without base64 round-trip and preserves truncation/callback parity', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const receivedBinary: Buffer[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) {
+          receivedBinary.push(rawDataToBuffer(raw));
+          return;
+        }
+        const text = wsRawDataToUtf8(raw);
+        if (text.startsWith('{')) {
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_pcm16',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'en-to-th',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      teardownTimeoutMs: 50,
+      maxBufferedBytes: 512_000,
+    });
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+    await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
+
+    const sentCallbacks: Array<{ payload: Buffer; now: number }> = [];
+    const onPcmSent = (payload: Buffer, now: number) => {
+      sentCallbacks.push({ payload, now });
+    };
+
+    // Invalid/empty/odd-only/oversized PCM must not reach upstream or callbacks.
+    session.sendAudioPcm16(Buffer.alloc(0), onPcmSent);
+    session.sendAudioPcm16(Buffer.alloc(1, 0x7f), onPcmSent);
+    session.sendAudioPcm16(Buffer.alloc(262_146, 0x7f), onPcmSent);
+    assert.equal(sentCallbacks.length, 0);
+
+    const pcmA = Buffer.from(
+      Array.from({ length: 3200 }, (_, i) => (i * 11 + 3) & 0xff)
+    );
+    // 5 bytes -> trailing odd byte truncated to 4 bytes via zero-copy subarray.
+    const pcmOdd = Buffer.from([0x10, 0x20, 0x30, 0x40, 0x55]);
+
+    session.sendAudioPcm16(pcmA, onPcmSent);
+    session.sendAudioPcm16(pcmOdd, onPcmSent);
+
+    await waitForCondition(
+      () => receivedBinary.length >= 2,
+      1_000,
+      'PCM16 binary frames reach upstream'
+    );
+    assert.equal(receivedBinary.length, 2);
+    assert.equal(receivedBinary[0]!.equals(pcmA), true);
+    assert.equal(receivedBinary[1]!.length, 4);
+    assert.equal(receivedBinary[1]!.equals(pcmOdd.subarray(0, 4)), true);
+    assert.equal(receivedBinary[1]!.equals(pcmOdd), false);
+
+    assert.equal(sentCallbacks.length, 2);
+    // Even-length payload is forwarded by identity: no base64 decode/re-encode copy.
+    assert.strictEqual(sentCallbacks[0]!.payload, pcmA);
+    assert.equal(sentCallbacks[0]!.now > 0, true);
+    const truncated = sentCallbacks[1]!.payload;
+    assert.equal(truncated.length, 4);
+    assert.equal(truncated.buffer, pcmOdd.buffer);
+    assert.equal(truncated.byteOffset, pcmOdd.byteOffset);
+    assert.equal(truncated.equals(pcmOdd.subarray(0, 4)), true);
+    assert.equal(sentCallbacks[1]!.now >= sentCallbacks[0]!.now, true);
+
+    session.noteFinalAudioProcMs(10);
+    const lag = session.getCurrentSttLagMs();
+    // (3200 + 4) bytes / (16000 * 2 / 1000) bytes-per-ms = 100.125ms sent.
+    assert.equal(Math.abs(lag - 90.125) < 0.001, true, `unexpected stt lag ${lag}`);
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SonioxSttSession sendAudioPcm16 preserves upstream backpressure guard and throttled queue_busy health event', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  let receivedBinaryFrames = 0;
+  const healthEvents: Array<Record<string, unknown>> = [];
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) {
+          receivedBinaryFrames += 1;
+          return;
+        }
+        const text = wsRawDataToUtf8(raw);
+        if (text.startsWith('{')) {
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_pcm16_backpressure',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'en-to-th',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      teardownTimeoutMs: 50,
+      maxBufferedBytes: 1,
+    });
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: (event) =>
+        healthEvents.push(event as unknown as Record<string, unknown>),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+    await waitForCondition(() => sockets.length >= 1, 1_000, 'STT socket open');
+
+    const pcm = Buffer.alloc(65_536, 0x10);
+    let callbackCount = 0;
+    for (let i = 0; i < 64; i++) {
+      session.sendAudioPcm16(pcm, () => {
+        callbackCount += 1;
+      });
+    }
+    await waitForCondition(
+      () => callbackCount > 0 && receivedBinaryFrames === callbackCount,
+      1_000,
+      'accepted PCM16 frames delivered upstream'
+    );
+
+    const queueBusy = healthEvents.filter(
+      (e) => e.code === 'queue_busy' && e.severity === 'warn'
+    );
+    assert.ok(
+      receivedBinaryFrames < 64,
+      `Expected PCM16 backpressure to drop frames, got ${receivedBinaryFrames}/64`
+    );
+    assert.equal(callbackCount, receivedBinaryFrames);
+    assert.equal(queueBusy.length, 1, 'Expected throttled single queue_busy health event');
+    assert.equal(
+      queueBusy[0]!.message,
+      'Upstream speech connection is busy — skipped queued audio to stay live.'
+    );
+    assert.ok(
+      typeof queueBusy[0]!.detail === 'string' &&
+        queueBusy[0]!.detail.includes('sonioxWsBufferedBytes=')
+    );
+    assert.ok(
+      warnings.some((w) =>
+        /Dropping upstream audio due to Soniox WS backpressure/i.test(w)
+      )
+    );
+  } finally {
+    console.warn = origWarn;
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

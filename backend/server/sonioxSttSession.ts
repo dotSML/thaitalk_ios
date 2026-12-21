@@ -20,6 +20,7 @@ export const SONIOX_STT_ASR_STALL_TIMEOUT_MS = 12_000;
 export const SONIOX_STT_MAX_PROCESSING_LAG_MS = 8_000;
 const SONIOX_STT_LAG_RECYCLE_TICKS = 2;
 const MAX_AUDIO_BASE64_LENGTH = 262_144; // ~196 KB PCM frame ceiling per WS message
+const MAX_AUDIO_PCM16_BYTES = 262_144; // 256 KiB raw PCM ceiling (mirrors KPA1 max payload)
 export const MAX_SONIOX_WS_BUFFERED_BYTES = 96_000;
 const SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
 const STT_REFRESH_IDLE_DELAY_MS = 1_200;
@@ -1198,57 +1199,52 @@ export class SonioxSttSession implements LiveSttSession {
     );
   }
 
-  sendAudioBase64(
-    base64Pcm: string,
-    onPcmSent?: (pcm: Buffer, now: number) => void
-  ): void {
+  private recordUpstreamBackpressureDrop(): void {
+    this.droppedUpstreamAudioFrames += 1;
+    const now = Date.now();
     if (
-      this.closed ||
-      this.isAborted() ||
-      !base64Pcm ||
-      base64Pcm.length > MAX_AUDIO_BASE64_LENGTH
+      this.lastUpstreamDropHealthAt === 0 ||
+      now - this.lastUpstreamDropHealthAt >=
+        SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS
     ) {
-      return;
+      this.lastUpstreamDropHealthAt = now;
+      console.warn(
+        `${this.logPrefix} Dropping upstream audio due to Soniox WS backpressure (bufferedAmount=${this.activeWs.bufferedAmount}, limit=${this.maxBufferedBytes}, dropped=${this.droppedUpstreamAudioFrames}).`
+      );
+      this.handlers?.onHealthEvent({
+        code: 'queue_busy',
+        severity: 'warn',
+        message:
+          'Upstream speech connection is busy — skipped queued audio to stay live.',
+        detail: `sonioxWsBufferedBytes=${this.activeWs.bufferedAmount} dropped=${this.droppedUpstreamAudioFrames}`,
+      });
     }
+  }
 
+  private gateUpstreamAudioSend(): { accepted: boolean; wsOpen: boolean } {
     const wsOpen = this.activeWs.readyState === WebSocket.OPEN;
     if (!wsOpen && !this.canQueueDuringNativeRecovery()) {
-      return;
+      return { accepted: false, wsOpen };
     }
-
     if (wsOpen && this.activeWs.bufferedAmount > this.maxBufferedBytes) {
-      this.droppedUpstreamAudioFrames += 1;
-      const now = Date.now();
-      if (
-        this.lastUpstreamDropHealthAt === 0 ||
-        now - this.lastUpstreamDropHealthAt >=
-          SONIOX_AUDIO_DROP_HEALTH_THROTTLE_MS
-      ) {
-        this.lastUpstreamDropHealthAt = now;
-        console.warn(
-          `${this.logPrefix} Dropping upstream audio due to Soniox WS backpressure (bufferedAmount=${this.activeWs.bufferedAmount}, limit=${this.maxBufferedBytes}, dropped=${this.droppedUpstreamAudioFrames}).`
-        );
-        this.handlers?.onHealthEvent({
-          code: 'queue_busy',
-          severity: 'warn',
-          message:
-            'Upstream speech connection is busy — skipped queued audio to stay live.',
-          detail: `sonioxWsBufferedBytes=${this.activeWs.bufferedAmount} dropped=${this.droppedUpstreamAudioFrames}`,
-        });
-      }
-      return;
+      this.recordUpstreamBackpressureDrop();
+      return { accepted: false, wsOpen };
     }
+    return { accepted: true, wsOpen };
+  }
 
-    const pcmBuffer = Buffer.from(base64Pcm, 'base64');
+  private sendValidatedPcm16(
+    pcm: Buffer,
+    wsOpen: boolean,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void {
     // PCM16LE requires 2 bytes per sample; truncate any stray trailing odd byte
     // so Soniox never shifts sample alignment into permanent static.
-    const evenByteLength = pcmBuffer.length & ~1;
+    const evenByteLength = pcm.length & ~1;
     if (evenByteLength <= 0) return;
 
     const payload =
-      evenByteLength === pcmBuffer.length
-        ? pcmBuffer
-        : pcmBuffer.subarray(0, evenByteLength);
+      evenByteLength === pcm.length ? pcm : pcm.subarray(0, evenByteLength);
     try {
       if (wsOpen) {
         this.activeWs.send(payload);
@@ -1272,6 +1268,34 @@ export class SonioxSttSession implements LiveSttSession {
     } catch {
       // Ignore send race while socket is closing
     }
+  }
+
+  sendAudioPcm16(
+    pcm: Buffer,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void {
+    if (this.closed || this.isAborted() || !Buffer.isBuffer(pcm)) return;
+    if (pcm.length <= 0) return;
+    if (pcm.length > MAX_AUDIO_PCM16_BYTES) return;
+    const gate = this.gateUpstreamAudioSend();
+    if (!gate.accepted) return;
+    this.sendValidatedPcm16(pcm, gate.wsOpen, onPcmSent);
+  }
+
+  sendAudioBase64(
+    base64Pcm: string,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void {
+    if (this.closed || this.isAborted() || !base64Pcm) return;
+    if (base64Pcm.length > MAX_AUDIO_BASE64_LENGTH) return;
+    // Preserve original order: reject on closed/backpressure BEFORE decoding.
+    const gate = this.gateUpstreamAudioSend();
+    if (!gate.accepted) return;
+    this.sendValidatedPcm16(
+      Buffer.from(base64Pcm, 'base64'),
+      gate.wsOpen,
+      onPcmSent
+    );
   }
 
   sendFinalize(): boolean {
