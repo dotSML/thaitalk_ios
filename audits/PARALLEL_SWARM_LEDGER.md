@@ -910,19 +910,54 @@ Wave 3 integrated the Wave 2 contracts/manifests/CI/backend/catalog work onto
 ### Config flags and defaults (Wave 3 cumulative)
 
 - Build profile: CI `build_profile=sideload|signed`; release helper `--profile`
-  / `KHUU_BUILD_PROFILE` / `SIDELOAD_PROFILE` (default `sideload`; signed full
-  entitlements vs empty sideload plists selected by `project.yml`).
+  / `KHUU_BUILD_PROFILE` / `SIDELOAD_PROFILE=true|false` (default `sideload`;
+  signed full entitlements vs empty sideload plists selected by `project.yml`).
 - Notifications: `ENABLE_APNS=false` default (realtime-only, zero outbound
   push); optional `APNS_WEBHOOK_URL` / `APNS_BEARER_TOKEN` /
   `APNS_WEBHOOK_TIMEOUT_MS`.
-- Walkie policy defaults: `WALKIE_ROOM_IDLE_TTL_MS` (24h), `WALKIE_ROOM_MAX_LIFETIME_MS`
-  (7d), `WALKIE_MAX_MESSAGES_PER_ROOM` (200), `WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS`
-  (150000 ms); values clamped/validated.
+- Walkie policy defaults: `WALKIE_ROOM_IDLE_TTL_MS` (alias `WALKIE_ROOM_TTL_MS`;
+  24h), `WALKIE_ROOM_MAX_LIFETIME_MS` (7d), `WALKIE_MAX_MESSAGES_PER_ROOM` (200),
+  `WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS` (150000 ms); values
+  clamped/validated.
 - Metrics: `/metrics` bearer auth via `METRICS_TOKEN` or
   `KHUU_METRICS_TOKEN` (dev/test open; production loopback/private trusted IP
   fallback when unset).
 - Binary audio: live WS query `binaryAudio=1` (client default enabled, dev
-  toggle can disable; server confirms via additive ready metadata).
+  toggle can disable; server confirms via additive ready metadata; server
+  global kill switch `WS_BINARY_AUDIO=0|false|off|no` forces v1 JSON frames).
+
+### Remote macOS CI & IPA Verification (Final)
+
+Final verified code commit: `a4c35f8` on branch `swarm/post-pwa-resilience`
+(workflow_dispatch `publish_release=false`, `build_profile=sideload`).
+
+CI fix history discovered by remote verification:
+- `50751319458` failed app compile: internal `OfflineSpeechTiming.downloadMs`
+  referenced from public default argument → fixed in `3379c78` (also added
+  `SIDELOAD_PROFILE`, `WALKIE_ROOM_TTL_MS`, `WS_BINARY_AUDIO` aliases).
+- `50752018444` failed app compile: invalid SwiftUI
+  `.frame(width:minHeight:)` overloads in Track E views → fixed 14 occurrences
+  in `860d31d`.
+- `50752454259` failed KhuuTests compile: missing
+  `LiveActivityController.hasActiveHeartbeatForTesting` test seam → restored in
+  `4307c1e`.
+- `50753114549` hit Swift type-checker timeout in `PartnerPaneView` body →
+  split body into typed helper subviews/modifier steps in `a4c35f8`.
+
+**Final remote CI run `50753778403` — PASSED both jobs:**
+- `Contracts, Scripts & Backend Verification`: PASS (contract checks, backend
+  lint, `npm run eval:gate`, backend tests).
+- `Build & Unsigned IPA (macos-26 / Xcode 26)`: PASS (XcodeGen project
+  generation, entitlement/privacy plist validation, KhuuCore SwiftPM tests,
+  `KhuuTests` on iOS 26.2+ Simulator, Release archive + unsigned `Khuu.ipa`).
+- Downloaded `Khuu-ipa` artifact verified: **3.1 MB**, SHA-256
+  `688e4e06a7fda84a9324244f1af241e4b547347f9c1968d35d9089b459545518`;
+  contains `Payload/Khuu.app/Khuu`, `PlugIns/KhuuWidgets.appex/KhuuWidgets`,
+  `Assets.car`, app + widget `PrivacyInfo.xcprivacy` (app categories
+  UserDefaults/SystemBootTime/FileTimestamp), all 4 NotoSansThai fonts, all
+  `en`/`et`/`th` `lproj/{Pane,Walkie,Spine}.strings`, version `1.9.88` build
+  `102`, URL scheme `khuu`, `CFBundleLocalizations=["en","et","th"]`,
+  `ITSAppUsesNonExemptEncryption=false`.
 
 ### Final Commit SHA Map
 
@@ -940,7 +975,11 @@ Wave 3 integrated the Wave 2 contracts/manifests/CI/backend/catalog work onto
 | Track H — negotiated binary WS audio framing | `f73d6b3` |
 | Wave 2 ledger | `be72b4a` |
 | Wave 3A — integration, manifests, CI, backend, catalogs | `ca07661` |
-| Wave 3B — final iOS integration (this commit) | recorded in orchestrator final handoff (SHA not embeddable in itself) |
+| Wave 3B — final iOS integration | `e1cc7a5` |
+| Wave 3 fixes — iOS default arg + env aliases | `3379c78` |
+| Wave 3 fixes — SwiftUI frame modifiers | `860d31d` |
+| Wave 3 fixes — LiveActivity test seam | `4307c1e` |
+| Wave 3 fixes — PartnerPaneView type-check split (final verified code) | `a4c35f8` |
 
-Remote macOS CI is pending after this commit and will be appended by the
-orchestrator once verified.
+Remote macOS CI run `50753778403` PASSED on `a4c35f8`; final ledger/CI-results
+commit is documentation-only.
