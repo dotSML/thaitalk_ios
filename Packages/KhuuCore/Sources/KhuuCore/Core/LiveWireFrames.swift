@@ -1083,6 +1083,21 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
         )
     }
 
+    /// Parses additive `binaryAudio` / `binaryAudioCapability.negotiated` fields from a
+    /// raw `ready` frame JSON without changing the frozen `ServerLiveFrame.ready` arity.
+    /// Missing, false, non-ready, or malformed payloads conservatively fall back to JSON.
+    public static func readyNegotiatesBinaryAudio(from data: Data) -> Bool {
+        guard let payload = try? JSONDecoder().decode(
+            ReadyBinaryAudioNegotiationPayload.self,
+            from: data
+        ) else {
+            return false
+        }
+        return payload.type == "ready"
+            && payload.binaryAudio == true
+            && payload.binaryAudioCapability?.negotiated == true
+    }
+
     private static func appendUInt16LE(_ data: inout Data, _ value: UInt16) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
@@ -1099,6 +1114,16 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
             | (UInt32(bytes[offset + 2]) << 16)
             | (UInt32(bytes[offset + 3]) << 24)
     }
+}
+
+private struct ReadyBinaryAudioNegotiationPayload: Decodable {
+    struct Capability: Decodable {
+        let negotiated: Bool?
+    }
+
+    let type: String?
+    let binaryAudio: Bool?
+    let binaryAudioCapability: Capability?
 }
 
 // MARK: - Walkie REST & WebSocket DTOs

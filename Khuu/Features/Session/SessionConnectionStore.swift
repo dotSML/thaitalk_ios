@@ -18,6 +18,8 @@ public final class SessionConnectionStore {
     public internal(set) var activeHealthBanner: LiveHealthEvent? = nil
     public internal(set) var authUnauthorized: Bool = false
     public internal(set) var isStreamStalled: Bool = false
+    public internal(set) var lastRecoveryPhase: WebSocketRecoveryPhase = .idle
+    public internal(set) var lastRecoveryMessage: String? = nil
     public internal(set) var preferredAudioProfile: KhuuAudioProfile
 
     @ObservationIgnored var onUnauthorized: (() -> Void)?
@@ -389,7 +391,8 @@ public final class SessionConnectionStore {
             textOnly: !currentSettings.autoPlayAudio,
             devConfig: effectiveServerDevConfig(),
             partnerProfile: currentSettings.partnerProfile,
-            simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech
+            simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech,
+            binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true
         )
         sessionOptionsSnapshot.withLock { $0 = options }
         return options
@@ -397,12 +400,41 @@ public final class SessionConnectionStore {
 
     // MARK: - Stream Watchdog
 
+    /// Records a valid inbound server frame for both translation-stall tracking and
+    /// connected-socket liveness. Malformed frames must never call this.
     func noteServerFrameReceived(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
         let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
         let wasStalled = streamWatchdog.noteServerFrame(nowMs: safeNowMs)
         if wasStalled || isStreamStalled {
             isStreamStalled = false
             diagnostics.isStreamStalled = false
+        }
+    }
+
+    /// Application-layer pongs prove only socket liveness; they refresh the connected
+    /// socket liveness clock without masking an upstream translation stall.
+    func noteSocketInbound(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
+        guard ws.currentRecoverySnapshot().phase == .connected else { return }
+        _ = streamWatchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: safeNowMs,
+            nowMs: safeNowMs
+        )
+    }
+
+    /// Applies additive client recovery snapshots: clears transient stall/reconnect UI
+    /// when the socket is closed or retries are exhausted while preserving active session data.
+    func applyRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
+        lastRecoveryPhase = snapshot.phase
+        lastRecoveryMessage = snapshot.message
+        guard snapshot.shouldClearTransientState || snapshot.isTerminal else { return }
+        isStreamStalled = false
+        diagnostics.isStreamStalled = false
+        diagnostics.reconnectAttempts = 0
+        streamWatchdog.reset()
+        if liveState == .connecting || liveState == .reconnecting {
+            liveState = .idle
         }
     }
 
@@ -418,7 +450,12 @@ public final class SessionConnectionStore {
             isStreamStalled = decision.stalled
             diagnostics.isStreamStalled = decision.stalled
         }
-        if decision.shouldForceReconnect {
+        let recoveryPhase = ws.currentRecoverySnapshot().phase
+        let socketDecision = streamWatchdog.evaluateSocketLiveness(
+            isConnected: liveMode != nil && recoveryPhase == .connected,
+            nowMs: nowMs
+        )
+        if decision.shouldForceReconnect || socketDecision.shouldForceReconnect {
             ws.forceReconnect(reason: .watchdog)
         }
     }

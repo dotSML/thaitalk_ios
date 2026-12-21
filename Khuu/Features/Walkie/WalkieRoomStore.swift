@@ -740,6 +740,24 @@ public final class WalkieRoomStore {
                 self.connectionState = state
             }
         }
+        ws.onRecoveryStateChange = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.applyRecoverySnapshot(snapshot)
+            }
+        }
+    }
+
+    /// Clears transient room-operation/socket spinners and voice send state when the
+    /// client reports a closed/idle or terminal recovery snapshot. Active room data,
+    /// messages, membership, and room credentials are intentionally preserved.
+    internal func applyRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
+        guard snapshot.shouldClearTransientState || snapshot.isTerminal else { return }
+        isCreatingRoom = false
+        isJoiningRoom = false
+        if room == nil || snapshot.isTerminal {
+            connectionState = .disconnected
+        }
+        voice?.clearTransientRecoveryState()
     }
 
     private func handleWalkieEvent(_ event: WalkieServerEvent, sessionId: UInt64) {

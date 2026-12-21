@@ -111,6 +111,8 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
         var onReconnecting: (@Sendable (Int) -> Void)?
+        var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
+        var recoverySnapshot = WebSocketRecoverySnapshot(phase: .idle)
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var connectedOptions: [LiveSessionStartOptions] = []
         var updatedOptions: [LiveSessionStartOptions] = []
@@ -136,6 +138,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         get { lock.withLockUnchecked { $0.onReconnecting } }
         set { lock.withLockUnchecked { $0.onReconnecting = newValue } }
     }
+    var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { lock.withLockUnchecked { $0.onRecoveryStateChange } }
+        set { lock.withLockUnchecked { $0.onRecoveryStateChange = newValue } }
+    }
     var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
         get { lock.withLockUnchecked { $0.optionsProvider } }
         set { lock.withLockUnchecked { $0.optionsProvider = newValue } }
@@ -145,6 +151,22 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var updatedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.updatedOptions } }
     var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
     var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
+
+    func setRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
+        lock.withLockUnchecked { $0.recoverySnapshot = snapshot }
+    }
+
+    func emitRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
+        let callback = lock.withLockUnchecked { state -> (@Sendable (WebSocketRecoverySnapshot) -> Void)? in
+            state.recoverySnapshot = snapshot
+            return state.onRecoveryStateChange
+        }
+        callback?(snapshot)
+    }
+
+    func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
+        lock.withLockUnchecked { $0.recoverySnapshot }
+    }
 
     func connect(options: LiveSessionStartOptions) {
         lock.withLockUnchecked { $0.connectedOptions.append(options) }
@@ -750,6 +772,139 @@ final class ConversationViewModelTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(vm.isStreamStalled)
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
+    }
+
+    func testRecoverySnapshotClearsWedgedConnectingStateAndStalledFlags() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .connecting)
+
+        vm.isStreamStalled = true
+        var diagnostics = vm.diagnostics
+        diagnostics.isStreamStalled = true
+        diagnostics.reconnectAttempts = 3
+        vm.diagnostics = diagnostics
+
+        // Reconnecting snapshot keeps transient connecting state intact.
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(phase: .reconnecting, attempt: 2, maxAttempts: 5)
+        )
+        try? await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(vm.liveState, .connecting)
+        XCTAssertTrue(vm.isStreamStalled)
+        XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .reconnecting)
+
+        // Terminal exhaustion clears stalled/reconnect spinner state and wedged connecting.
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(
+                phase: .degraded,
+                attempt: 5,
+                maxAttempts: 5,
+                message: "Connection lost. Unable to reconnect."
+            )
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertFalse(vm.isStreamStalled)
+        XCTAssertFalse(vm.diagnostics.isStreamStalled)
+        XCTAssertEqual(vm.diagnostics.reconnectAttempts, 0)
+        XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .degraded)
+        XCTAssertEqual(
+            vm.sessionConnection.lastRecoveryMessage,
+            "Connection lost. Unable to reconnect."
+        )
+
+        // Disconnect after the snapshot still tears down the active session with the reason.
+        env.ws.onDisconnected?("Connection lost. Unable to reconnect.")
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(vm.errorMessage, "Connection lost. Unable to reconnect.")
+    }
+
+    func testSocketLivenessWatchdogForcesReconnectOnlyWhenRecoveryPhaseConnected() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        let before = env.ws.forceReconnectCount
+        let nowMs = Date().timeIntervalSince1970 * 1000
+
+        // Default fake snapshot is idle: never force reconnect while not negotiated/connected.
+        vm.evaluateStreamWatchdog(nowMs: nowMs + 120_000)
+        XCTAssertEqual(env.ws.forceReconnectCount, before)
+
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected))
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+
+        let readyMs = Date().timeIntervalSince1970 * 1000
+        vm.evaluateStreamWatchdog(nowMs: readyMs + 36_000)
+        XCTAssertGreaterThan(env.ws.forceReconnectCount, before)
+
+        // A fresh valid inbound frame refreshes socket liveness again.
+        let afterForce = env.ws.forceReconnectCount
+        env.ws.onFrame?(.pong)
+        try? await Task.sleep(for: .milliseconds(25))
+        let pongMs = Date().timeIntervalSince1970 * 1000
+        vm.evaluateStreamWatchdog(nowMs: pongMs + 1_000)
+        XCTAssertEqual(env.ws.forceReconnectCount, afterForce)
+    }
+
+    func testStartOptionsBinaryAudioFollowsDevSettingDefaultingEnabled() throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let defaultOptions = vm.sessionConnection.buildSessionStartOptions(
+            direction: .auto,
+            turnMode: "auto"
+        )
+        XCTAssertTrue(defaultOptions.binaryAudioEnabled)
+        let defaultURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: defaultOptions
+            )
+        )
+        XCTAssertTrue((defaultURL.query ?? "").contains("binaryAudio=1"))
+
+        vm.devSettings.enabled = true
+        vm.devSettings.client.binaryAudioEnabled = false
+        let disabledOptions = vm.sessionConnection.buildSessionStartOptions(
+            direction: .auto,
+            turnMode: "auto"
+        )
+        XCTAssertFalse(disabledOptions.binaryAudioEnabled)
+        let disabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: disabledOptions
+            )
+        )
+        XCTAssertFalse((disabledURL.query ?? "").contains("binaryAudio="))
+
+        // Disabling dev settings falls back to the enabled-by-default production behavior.
+        vm.devSettings.enabled = false
+        let reenabled = vm.sessionConnection.buildSessionStartOptions(
+            direction: .auto,
+            turnMode: "auto"
+        )
+        XCTAssertTrue(reenabled.binaryAudioEnabled)
     }
 
     private func makeCaptureEvent(frames: [String]) -> CaptureFrameEvent {

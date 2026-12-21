@@ -34,6 +34,7 @@ public struct DevSettingsSheet: View {
             || shouldShow("VPIO Auto Gain Control (AGC)", isModified: draftClient.voiceProcessingAGC != d.voiceProcessingAGC)
             || shouldShow("Neural SoundAnalysis VAD", isModified: draftClient.neuralVadEnabled != d.neuralVadEnabled)
             || shouldShow("Ambient Noise Auto-Detect", isModified: draftClient.ambientSoundAnalysisEnabled != d.ambientSoundAnalysisEnabled)
+            || shouldShow("Binary WebSocket Audio", isModified: draftClient.binaryAudioEnabled != d.binaryAudioEnabled)
             || shouldShow("Whisper Safe Mode", isModified: draftClient.whisperSafeMode != d.whisperSafeMode)
             || shouldShow("High-Pass Cutoff", isModified: !DevSettingCatalog.approxEqual(draftClient.highPassCutoffHz, d.highPassCutoffHz))
             || shouldShow("Output Bus Gain", isModified: !DevSettingCatalog.approxEqual(draftClient.outputBusGain, d.outputBusGain))
@@ -115,6 +116,10 @@ public struct DevSettingsSheet: View {
                         toggleRow("Ambient Noise Auto-Detect", isModified: draftClient.ambientSoundAnalysisEnabled != defaultClient.ambientSoundAnalysisEnabled,
                                   isOn: $draftClient.ambientSoundAnalysisEnabled) {
                             draftClient.ambientSoundAnalysisEnabled = defaultClient.ambientSoundAnalysisEnabled
+                        }
+                        toggleRow("Binary WebSocket Audio", isModified: draftClient.binaryAudioEnabled != defaultClient.binaryAudioEnabled,
+                                  isOn: $draftClient.binaryAudioEnabled) {
+                            draftClient.binaryAudioEnabled = defaultClient.binaryAudioEnabled
                         }
                         pickerRow("Whisper Safe Mode", isModified: draftClient.whisperSafeMode != defaultClient.whisperSafeMode,
                                   selection: $draftClient.whisperSafeMode, options: [("auto", "Auto"), ("on", "On"), ("off", "Off")]) {
@@ -494,6 +499,7 @@ public enum DevSettingCatalog {
         if !approxEqual(client.bargeInFadeOutMs, defC.bargeInFadeOutMs) { count += 1 }
         if !approxEqual(client.playbackFirstBurstCushionMs, defC.playbackFirstBurstCushionMs) { count += 1 }
         if !approxEqual(client.simultaneousSpeakerDuckGain, defC.simultaneousSpeakerDuckGain) { count += 1 }
+        if client.binaryAudioEnabled != defC.binaryAudioEnabled { count += 1 }
 
         if server.maxEndpointDelayMs != nil { count += 1 }
         if server.sonioxRegion != nil { count += 1 }

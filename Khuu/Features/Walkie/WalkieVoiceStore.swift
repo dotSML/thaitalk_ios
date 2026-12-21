@@ -507,6 +507,15 @@ public final class WalkieVoiceStore {
         lastAutoPlayedMessageId = nil
     }
 
+    /// Clears only in-flight send/finish UI state after a terminal socket failure.
+    /// Active capture/replay and room-owned data stay untouched.
+    internal func clearTransientRecoveryState() {
+        guard isSending || activeSendToken != nil else { return }
+        sendGeneration &+= 1
+        activeSendToken = nil
+        isSending = false
+    }
+
     internal func flushForTermination() {
         recordingCapTask?.cancel()
         recordingCapTask = nil

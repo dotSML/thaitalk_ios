@@ -801,3 +801,146 @@ Tracks F–H ran concurrently in isolated git worktrees based on Wave 1 final
 <!-- Later waves/tracks: append below using `## Wave N — <title>` and
 `### Track <X> — <title>` sections. Do not rewrite Wave 0 evidence or the two
 imported root docs' provenance; update PRIORITIZED_BACKLOG.md in Wave 3. -->
+
+---
+
+## Wave 3 — Integration, Manifest Registration & Verification
+
+Wave 3 integrated the Wave 2 contracts/manifests/CI/backend/catalog work onto
+`main` as Wave 3A (`ca07661`) and completed the final iOS wiring as Wave 3B
+(this commit). Historical Wave 0–2 sections above are retained unchanged.
+
+### Wave 3A — Integration, manifests, CI, backend and catalogs (`ca07661`)
+
+- **Contracts/CI/packaging:** contract checker and unit tests extended for
+  signed/sideload entitlements, widget App Group, privacy manifests and
+  encryption declaration; root/backend checker parity kept; CI adds offline
+  eval gates (`npm run eval:gate`), Xcode project sideload exclusions and
+  explicit PrivacyInfo resource phases; `scripts/linux/SIDELOADING.md`
+  documents entitlement/profile/privacy behavior.
+- **Catalogs:** 49 missing localized fallback keys (38 Pane + 11 Spine) added
+  with en/et/th translations while preserving existing values; `Pane.xcstrings`
+  and `Spine.xcstrings` updated.
+- **Backend integration:** `liveBridge.ts` parses exact `binaryAudio=1`, passes
+  negotiation into `connectUnified`, routes inbound binary WS frames through
+  `sendBinaryAudioFrame`, emits additive ready `binaryAudio` /
+  `binaryAudioCapability` (protocol `kpa1`), validates upgrade headers/origins
+  and connection guard slots; metrics producers wired for TTFT, turn duration,
+  active WS sessions, reconnect count, guardrail interventions and active
+  rooms; `WalkieStore.countRooms()` added.
+- **Verification (3A):** backend 477 server + 54 eval tests PASS, `npm run
+  eval:gate` PASS, root/backend contract checks PASS, Docker smoke PASS,
+  KhuuCore 223 tests / 29 suites PASS, `make preflight` PASS.
+
+### Wave 3B — Final iOS integration (`this commit`)
+
+- **Recovery hooks (Track B wiring):**
+  - `ConversationViewModel.wireCallbacks` subscribes to
+    `LiveWebSocketProviding.onRecoveryStateChange`; `SessionConnectionStore`
+    records `lastRecoveryPhase` / `lastRecoveryMessage` and
+    `applyRecoverySnapshot(_:)` clears `isStreamStalled`,
+    `diagnostics.isStreamStalled`, reconnect attempts and the stream watchdog on
+    terminal/idle snapshots, resetting wedged `.connecting`/`.reconnecting`
+    states to `.idle` while preserving active session data.
+    `handleSocketDisconnected` still tears down a session whose state was
+    cleared by the terminal snapshot, and fatal error frames remain surfaced
+    after snapshot clearing.
+  - `SessionConnectionStore.evaluateStreamWatchdog` now evaluates
+    `LiveStreamWatchdog.evaluateSocketLiveness(isConnected:lastInboundAtMs:nowMs:)`
+    using `ws.currentRecoverySnapshot().phase == .connected` (fake/default idle
+    snapshots never force reconnect). `noteServerFrameReceived` refreshes both
+    translation-stall and socket liveness; `handleServerFrame(.pong)` calls
+    `noteSocketInbound()` so pongs refresh socket liveness without masking an
+    upstream translation stall. Force decisions call
+    `ws.forceReconnect(reason: .watchdog)`.
+  - `WalkieRoomStore` subscribes to `WalkieWebSocketProviding.onRecoveryStateChange`;
+    `applyRecoverySnapshot(_:)` clears wedged `isCreatingRoom`/`isJoiningRoom`
+    spinners, sets `connectionState = .disconnected` when there is no room or
+    the snapshot is terminal, and asks `WalkieVoiceStore` to clear in-flight
+    send/finish state without touching room/message/membership data or active
+    capture/replay.
+- **Negotiated binary audio (Track H wiring):**
+  - `LiveSessionStartOptions` gains trailing default
+    `binaryAudioEnabled: Bool = true`; `SessionConnectionStore.buildSessionStartOptions`
+    passes `devSettings.enabled ? devSettings.client.binaryAudioEnabled : true`;
+    `ClientDevConfig` encodes/decodes `binaryAudioEnabled` with legacy default
+    `true`; `DevSettingsSheet` exposes the "Binary WebSocket Audio" Audio &
+    Output toggle and includes it in `hasMatchingAudioRows` and
+    `DevSettingCatalog.modifiedCount` (30 tracked settings).
+  - `LiveWebSocketClient.buildWebSocketURL` appends `binaryAudio=1` when enabled
+    and omits it when disabled.
+  - Raw ready JSON is parsed for additive `binaryAudio == true` and
+    `binaryAudioCapability.negotiated == true` (tolerant of absent/false/
+    malformed/non-ready payloads); `ServerLiveFrame.ready` enum arity and v1 JSON
+    frames are unchanged. Binary mode is enabled only when options allow it and
+    the server confirms; negotiation resets on new socket, failure,
+    config/sample-rate change, `connect`/`disconnect` and option toggle.
+  - `BufferedOutboundFrame` carries optional `binaryPayload: Data?` and accounts
+    for binary payload bytes/emptiness in the bounded ring buffer while keeping
+    the JSON text fallback. On negotiated `.audio` sends, the client builds a
+    monotonic-sequence `LiveBinaryAudioFrame` and transmits `.data(binaryPayload)`
+    with JSON fallback for controls, unnegotiated/encoding failures, and
+    reconnect replay before renegotiation; FIFO ordering, requeue, health and
+    drop counters are preserved.
+- **Sideload/App Group audit:** verified `KhuuSharedWidgetState` candidates,
+  container/keychain fallback returns nil/false without container or
+  entitlement, `CarPlayWidgetSyncController` calls
+  `isStoreAvailableProvider()` before all sync/write/reload/heartbeat paths, and
+  `LiveActivityController` Track F capability/degraded guards cover start/
+  update/retry/heartbeat. Added regression tests for unavailable widget store
+  and degraded Live Activity; no production hardening patch was required.
+- **Verification (3B, local):**
+  - `swift test --package-path Packages/KhuuCore`: **226 tests / 30 suites
+    PASS** (223 baseline + 3 new tests for dev config defaults, ready
+    negotiation parser, and binary ring-buffer accounting).
+  - `swiftc -parse` over all changed Swift files PASS; `make swift-parse` PASS.
+  - `make preflight` PASS: root contract checker (9 fixtures + Swift/iOS
+    packaging checks), root 20 CI unit tests, backend contract checker (9
+    fixtures + TS route checks), backend 8 CI unit tests, shell syntax, YAML
+    validation, Swift parse; ShellCheck not installed locally (CI-enforced).
+  - `cd backend && npm run lint && npm test && npm run eval:gate`: PASS; **477
+    server + 54 eval tests** PASS; offline gate PASS (72 cases, 76 references,
+    datasets hash `1633923fea6605b0ef5d7b5d243ab2adf04d5574832259d58b481bf6b9cee822`).
+  - `python3 scripts/ci/check_contracts.py` PASS; `git diff --check` clean;
+    frozen `contracts/fixtures/v1/*` unchanged.
+  - Local Linux host cannot compile/run iOS app/widget/SwiftUI/`KhuuTests`;
+    remote macOS CI must regenerate the Xcode project and compile/test all
+    targets (including the new `KhuuTests` coverage) before release.
+
+### Config flags and defaults (Wave 3 cumulative)
+
+- Build profile: CI `build_profile=sideload|signed`; release helper `--profile`
+  / `KHUU_BUILD_PROFILE` / `SIDELOAD_PROFILE` (default `sideload`; signed full
+  entitlements vs empty sideload plists selected by `project.yml`).
+- Notifications: `ENABLE_APNS=false` default (realtime-only, zero outbound
+  push); optional `APNS_WEBHOOK_URL` / `APNS_BEARER_TOKEN` /
+  `APNS_WEBHOOK_TIMEOUT_MS`.
+- Walkie policy defaults: `WALKIE_ROOM_IDLE_TTL_MS` (24h), `WALKIE_ROOM_MAX_LIFETIME_MS`
+  (7d), `WALKIE_MAX_MESSAGES_PER_ROOM` (200), `WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS`
+  (150000 ms); values clamped/validated.
+- Metrics: `/metrics` bearer auth via `METRICS_TOKEN` or
+  `KHUU_METRICS_TOKEN` (dev/test open; production loopback/private trusted IP
+  fallback when unset).
+- Binary audio: live WS query `binaryAudio=1` (client default enabled, dev
+  toggle can disable; server confirms via additive ready metadata).
+
+### Final Commit SHA Map
+
+| Wave / Track | Main commit |
+|---|---|
+| Wave 0 reconciliation ledger seed | `4eec5d4` |
+| Track A — Soniox auth handshake & stream recovery | `e23291c` |
+| Track B — iOS WebSocket reconnect/recovery APIs | `af7f7ae` |
+| Track C — iOS 26 SpeechAnalyzer offline path | `7a36c2a` |
+| Track D — privacy manifests & signed/sideload entitlements | `7299c65` |
+| Track E — Thai typography & accessibility sweep | `a50484e` |
+| Wave 1 ledger | `f000de1` |
+| Track F — Walkie session policy & gated notifications | `8f7b077` |
+| Track G — metrics registry & offline eval gate | `36393e8` |
+| Track H — negotiated binary WS audio framing | `f73d6b3` |
+| Wave 2 ledger | `be72b4a` |
+| Wave 3A — integration, manifests, CI, backend, catalogs | `ca07661` |
+| Wave 3B — final iOS integration (this commit) | recorded in orchestrator final handoff (SHA not embeddable in itself) |
+
+Remote macOS CI is pending after this commit and will be appended by the
+orchestrator once verified.

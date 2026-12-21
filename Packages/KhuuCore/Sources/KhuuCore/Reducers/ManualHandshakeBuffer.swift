@@ -228,6 +228,7 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
 /// Metadata for one outbound WebSocket frame buffered during a transient reconnect window.
 public struct BufferedOutboundFrame: Sendable, Equatable {
     public let payload: String
+    public let binaryPayload: Data?
     public let isAudio: Bool
     public let isTurnBoundary: Bool
     public let byteCount: Int
@@ -240,14 +241,38 @@ public struct BufferedOutboundFrame: Sendable, Equatable {
         isTurnBoundary: Bool = false,
         byteCount: Int? = nil,
         durationMs: Double = 0,
-        sequence: UInt64 = 0
+        sequence: UInt64 = 0,
+        binaryPayload: Data? = nil
     ) {
         self.payload = payload
+        self.binaryPayload = binaryPayload
         self.isAudio = isAudio
         self.isTurnBoundary = isTurnBoundary
-        self.byteCount = max(0, byteCount ?? payload.utf8.count)
+        let defaultByteCount = binaryPayload?.count ?? payload.utf8.count
+        self.byteCount = max(0, byteCount ?? defaultByteCount)
         self.durationMs = (durationMs.isFinite && durationMs > 0) ? durationMs : 0
         self.sequence = sequence
+    }
+
+    /// Label-order convenience matching `payload, binaryPayload, isAudio` call sites.
+    public init(
+        payload: String,
+        binaryPayload: Data?,
+        isAudio: Bool,
+        isTurnBoundary: Bool = false,
+        byteCount: Int? = nil,
+        durationMs: Double = 0,
+        sequence: UInt64 = 0
+    ) {
+        self.init(
+            payload: payload,
+            isAudio: isAudio,
+            isTurnBoundary: isTurnBoundary,
+            byteCount: byteCount,
+            durationMs: durationMs,
+            sequence: sequence,
+            binaryPayload: binaryPayload
+        )
     }
 }
 
@@ -368,8 +393,12 @@ public struct BoundedOutboundRingBuffer: Sendable, Equatable {
         )
     }
 
+    private static func hasContent(_ frame: BufferedOutboundFrame) -> Bool {
+        !frame.payload.isEmpty || !(frame.binaryPayload?.isEmpty ?? true)
+    }
+
     public mutating func append(_ frame: BufferedOutboundFrame) {
-        guard !frame.payload.isEmpty else { return }
+        guard Self.hasContent(frame) else { return }
         if frame.byteCount > maxBytes
             || (frame.isAudio && frame.durationMs > maxDurationMs) {
             recordDrop(frame)
@@ -387,7 +416,7 @@ public struct BoundedOutboundRingBuffer: Sendable, Equatable {
         guard !incoming.isEmpty else { return }
         var merged: [BufferedOutboundFrame] = []
         merged.reserveCapacity(incoming.count + count)
-        merged.append(contentsOf: incoming.filter { !$0.payload.isEmpty })
+        merged.append(contentsOf: incoming.filter { Self.hasContent($0) })
         if head < storage.count {
             merged.append(contentsOf: storage[head...])
         }

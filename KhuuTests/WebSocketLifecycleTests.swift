@@ -5,7 +5,10 @@ import os
 @testable import Khuu
 
 final class WebSocketLifecycleTests: XCTestCase {
-    private func makeLiveOptions(gathering: Bool = false) -> LiveSessionStartOptions {
+    private func makeLiveOptions(
+        gathering: Bool = false,
+        binaryAudioEnabled: Bool = true
+    ) -> LiveSessionStartOptions {
         LiveSessionStartOptions(
             direction: .auto,
             partnerLang: .et,
@@ -26,7 +29,8 @@ final class WebSocketLifecycleTests: XCTestCase {
             ambientNoisy: true,
             gatheringMode: gathering,
             gatheringAutoClone: true,
-            textOnly: false
+            textOnly: false,
+            binaryAudioEnabled: binaryAudioEnabled
         )
     }
 
@@ -48,6 +52,7 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertTrue(query.contains("ambientNoisy=1"))
         XCTAssertTrue(query.contains("gathering=1"))
         XCTAssertTrue(query.contains("awaitInit=1"))
+        XCTAssertTrue(query.contains("binaryAudio=1"))
 
         let httpLiveURL = try XCTUnwrap(
             LiveWebSocketClient.buildWebSocketURL(
@@ -423,6 +428,112 @@ final class WebSocketLifecycleTests: XCTestCase {
             WalkieWebSocketClient.decodeServerEvent(from: Data(#"{"type":"pong"}"#.utf8)),
             WalkieServerEvent.pong
         )
+    }
+
+    func testLiveWebSocketURLBinaryAudioQueryReflectsOption() throws {
+        let enabledOptions = makeLiveOptions()
+        XCTAssertTrue(enabledOptions.binaryAudioEnabled)
+        let enabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: enabledOptions
+            )
+        )
+        XCTAssertTrue((enabledURL.query ?? "").contains("binaryAudio=1"))
+
+        let disabledOptions = makeLiveOptions(binaryAudioEnabled: false)
+        XCTAssertFalse(disabledOptions.binaryAudioEnabled)
+        let disabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: disabledOptions
+            )
+        )
+        let disabledQuery = disabledURL.query ?? ""
+        XCTAssertFalse(disabledQuery.contains("binaryAudio="))
+        XCTAssertTrue(disabledQuery.contains("awaitInit=1"))
+    }
+
+    func testReadyBinaryAudioNegotiationParsesRawReadyJSON() {
+        let negotiated = """
+        {"type":"ready","model":"soniox","direction":"auto","binaryAudio":true,"binaryAudioCapability":{"protocol":"kpa1","version":1,"negotiated":true,"sampleRate":16000,"frameHeaderBytes":20,"maxFrameBytes":262164,"maxPayloadBytes":262144}}
+        """
+        XCTAssertTrue(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(from: Data(negotiated.utf8))
+        )
+
+        let declined = #"{"type":"ready","model":"soniox","binaryAudio":false,"binaryAudioCapability":{"negotiated":false}}"#
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(from: Data(declined.utf8))
+        )
+
+        let binaryTrueCapabilityFalse = #"{"type":"ready","binaryAudio":true,"binaryAudioCapability":{"negotiated":false}}"#
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(
+                from: Data(binaryTrueCapabilityFalse.utf8)
+            )
+        )
+
+        let binaryFalseCapabilityTrue = #"{"type":"ready","binaryAudio":false,"binaryAudioCapability":{"negotiated":true}}"#
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(
+                from: Data(binaryFalseCapabilityTrue.utf8)
+            )
+        )
+
+        let absent = #"{"type":"ready","model":"soniox"}"#
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(from: Data(absent.utf8))
+        )
+
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(
+                from: Data(#"{"type":"ready","binaryAudio":"yes","binaryAudioCapability":{"negotiated":true}}"#.utf8)
+            )
+        )
+        XCTAssertFalse(
+            LiveWebSocketClient.readyNegotiatesBinaryAudio(from: Data("not-json".utf8))
+        )
+    }
+
+    func testOutboundBinaryAudioFrameRoundTripsWithJSONFallback() throws {
+        let pcm = Data((0..<640).map { UInt8(truncatingIfNeeded: $0 * 13) })
+        let base64 = pcm.base64EncodedString()
+        let binaryFrame = try LiveBinaryAudioFrame.fromBase64PCM(
+            base64,
+            sampleRate: 8_000,
+            sequence: 17
+        )
+        let encoded = binaryFrame.encode()
+        let decoded = try LiveBinaryAudioFrame.decode(encoded)
+        XCTAssertEqual(decoded, binaryFrame)
+        XCTAssertEqual(decoded.sampleRate, 8_000)
+        XCTAssertEqual(decoded.sequence, 17)
+        XCTAssertEqual(decoded.pcm16LE, pcm)
+        XCTAssertEqual(
+            try decoded.clientLiveFrame.encodeJSON(),
+            try ClientLiveFrame.audio(base64Pcm: base64).encodeJSON()
+        )
+        XCTAssertEqual(
+            try decoded.encodeClientJSON(),
+            try ClientLiveFrame.audio(base64Pcm: base64).encodeJSON()
+        )
+
+        let buffered = BufferedOutboundFrame(
+            payload: try ClientLiveFrame.audio(base64Pcm: base64).encodeJSON(),
+            isAudio: true,
+            byteCount: encoded.count,
+            durationMs: BoundedOutboundRingBuffer.estimatedPcmDurationMs(
+                base64: base64,
+                sampleRate: 8_000
+            ),
+            sequence: 1,
+            binaryPayload: encoded
+        )
+        XCTAssertEqual(buffered.binaryPayload, encoded)
+        // Flat (non-framed) KPA1 payload is exactly header + PCM bytes.
+        XCTAssertEqual(encoded.count, LiveBinaryAudioFrame.headerByteCount + pcm.count)
+        XCTAssertLessThan(encoded.count, buffered.payload.utf8.count)
     }
 
     func testClientsEmitDegradedAndIdleRecoverySnapshotsWithoutRealSockets() {

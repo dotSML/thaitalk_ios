@@ -1211,6 +1211,12 @@ public final class ConversationViewModel {
                 self?.handleSocketDisconnected(reason: reason)
             }
         }
+        ws.onRecoveryStateChange = { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.sessionConnection.applyRecoverySnapshot(snapshot)
+            }
+        }
         let optionsSnapshot = sessionConnection.sessionOptionsSnapshot
         ws.optionsProvider = {
             optionsSnapshot.withLock { state in
@@ -1279,10 +1285,25 @@ public final class ConversationViewModel {
     }
 
     private func handleServerFrame(_ frame: ServerLiveFrame) {
-        guard liveMode != nil && liveState != .idle else { return }
+        guard liveMode != nil else { return }
         // Application-layer pong frames prove only the socket is alive; they must not mask
         // an upstream translation stall or flicker the reconnect watchdog banner.
-        if case .pong = frame { return }
+        if case .pong = frame {
+            guard liveState != .idle else { return }
+            sessionConnection.noteSocketInbound()
+            return
+        }
+        if liveState == .idle {
+            // A terminal recovery snapshot may already have cleared a wedged
+            // connecting/reconnecting state; still surface fatal server errors.
+            if case .error(let message, let fatal) = frame {
+                errorMessage = message
+                if fatal {
+                    stopLiveSession()
+                }
+            }
+            return
+        }
         sessionConnection.noteServerFrameReceived()
 
         switch frame {
@@ -1692,7 +1713,18 @@ public final class ConversationViewModel {
     }
 
     private func handleSocketDisconnected(reason: String?) {
-        guard liveMode != nil && liveState != .idle else { return }
+        guard liveMode != nil else { return }
+        if liveState == .idle {
+            // Recovery snapshot already cleared the wedged connecting/reconnecting state;
+            // still tear down the live session and surface the disconnect reason.
+            if let reason, !reason.isEmpty {
+                errorMessage = reason
+            } else if errorMessage == nil {
+                errorMessage = "Live connection lost. Tap Live to reconnect."
+            }
+            stopLiveSession()
+            return
+        }
 
         if liveMode == "manual" {
             // While user is still speaking, do NOT submit partial audio or stop the session;

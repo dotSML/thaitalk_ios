@@ -283,6 +283,7 @@ final class NativeAudioUpgradeTests: XCTestCase {
         XCTAssertTrue(dev.voiceProcessingAGC)
         XCTAssertTrue(dev.neuralVadEnabled)
         XCTAssertTrue(dev.ambientSoundAnalysisEnabled)
+        XCTAssertTrue(dev.binaryAudioEnabled)
     }
 
 

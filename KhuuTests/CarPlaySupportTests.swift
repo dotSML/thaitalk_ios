@@ -548,6 +548,53 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertFalse(bus.dispatch(.stopLive))
     }
 
+    @MainActor
+    func testCarPlayWidgetSyncAndLiveActivityDegradeSafelyWithoutStoreOrCapability() async {
+        let writes = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let unavailableWidgetSync = CarPlayWidgetSyncController(
+            isStoreAvailableProvider: { false },
+            writeHandler: { _ in
+                writes.withLock { $0 += 1 }
+                return true
+            },
+            readHandler: { nil },
+            reloadHandler: { reloads.withLock { $0 += 1 } }
+        )
+        let snapshot = makeKhuuCarPlaySnapshot()
+        unavailableWidgetSync.sync(
+            snapshot: snapshot,
+            previousTurn: nil,
+            isSessionActive: true,
+            immediate: true
+        )
+        unavailableWidgetSync.markSessionEnded(lastSnapshot: snapshot, previousTurn: nil)
+        unavailableWidgetSync.markSessionEndedForAppTermination()
+        unavailableWidgetSync.markSessionEndedIfIdle()
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(writes.withLock { $0 }, 0)
+        XCTAssertEqual(reloads.withLock { $0 }, 0)
+        XCTAssertFalse(unavailableWidgetSync.hasPendingTrailingFlushForTesting)
+        XCTAssertFalse(unavailableWidgetSync.hasActiveHeartbeatForTesting)
+
+        let liveActivity = LiveActivityController()
+        liveActivity.activitiesEnabledProviderForTesting = { false }
+        liveActivity.frequentPushesEnabledProviderForTesting = { false }
+        let status = liveActivity.capabilityStatus
+        XCTAssertEqual(status.deliveryMode, .unavailable)
+        XCTAssertFalse(status.activitiesEnabled)
+        XCTAssertTrue(status.isDegraded)
+        XCTAssertTrue(status.usesAudioSessionFallbackCues)
+        XCTAssertFalse(status.remotePushSupported)
+        XCTAssertTrue(liveActivity.isDegradedMode)
+
+        liveActivity.start(snapshot: snapshot)
+        liveActivity.update(snapshot: makeKhuuCarPlaySnapshot(isMuted: true), immediate: true)
+        liveActivity.retryStartIfNeeded(snapshot: snapshot)
+        XCTAssertFalse(liveActivity.hasPendingTrailingFlushForTesting)
+        XCTAssertFalse(liveActivity.hasActiveHeartbeatForTesting)
+    }
+
     private func makeKhuuCarPlaySnapshot(
         isMuted: Bool = false,
         originalText: String = "Where is the station?",

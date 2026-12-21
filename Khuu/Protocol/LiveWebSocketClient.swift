@@ -28,6 +28,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let walkieMemberToken: String?
     public let partnerProfile: PartnerProfile?
     public let simultaneousSpeech: Bool
+    public let binaryAudioEnabled: Bool
 
     public init(
         direction: LiveDirection,
@@ -54,7 +55,8 @@ public struct LiveSessionStartOptions: Sendable {
         devConfig: ServerDevConfig? = nil,
         walkieMemberToken: String? = nil,
         partnerProfile: PartnerProfile? = nil,
-        simultaneousSpeech: Bool = false
+        simultaneousSpeech: Bool = false,
+        binaryAudioEnabled: Bool = true
     ) {
         self.direction = direction
         self.partnerLang = partnerLang
@@ -81,6 +83,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.walkieMemberToken = walkieMemberToken
         self.partnerProfile = partnerProfile
         self.simultaneousSpeech = simultaneousSpeech
+        self.binaryAudioEnabled = binaryAudioEnabled
     }
 }
 
@@ -172,6 +175,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         )
         var inFlightFrames: [BufferedOutboundFrame] = []
         var nextFrameSequence: UInt64 = 0
+        var binaryAudioNegotiated: Bool = false
+        var nextBinaryAudioSequence: UInt32 = 0
         var turnReplayGuard = TurnReplayGuard(maxEntries: 512)
         var recoveryPhase: WebSocketRecoveryPhase = .idle
         var recoveryMessage: String?
@@ -302,7 +307,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     public func updateOptions(_ options: LiveSessionStartOptions) {
         lock.withLock { state in
             if !state.isExplicitlyClosed {
+                let previous = state.lastOptions
                 state.lastOptions = options
+                if previous?.binaryAudioEnabled != options.binaryAudioEnabled
+                    || previous?.inputSampleRate != options.inputSampleRate {
+                    state.binaryAudioNegotiated = false
+                }
             }
         }
     }
@@ -334,6 +344,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.nextFrameSequence = 0
+            state.binaryAudioNegotiated = false
+            state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .connecting
             state.recoveryMessage = nil
@@ -398,6 +410,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.handshakePending = false
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.binaryAudioNegotiated = false
+            state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .idle
             state.recoveryMessage = nil
@@ -445,6 +459,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingReady = false
             state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
+            state.binaryAudioNegotiated = false
             state.recoveryPhase = .reconnecting
             state.recoveryMessage = nil
             // Keep bounded outbound PCM/manual boundaries so a transient network return
@@ -524,10 +539,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.reconnectSleepTask = nil
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
+            state.binaryAudioNegotiated = false
             if configReconnect {
                 // Sample-rate/server-config changes invalidate previously captured PCM.
                 state.outboundBuffer.reset()
                 state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.nextBinaryAudioSequence = 0
                 state.turnReplayGuard.reset()
             } else {
                 Self.requeueInFlightFramesLocked(&state)
@@ -584,7 +601,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         _ state: inout State,
         task: URLSessionWebSocketTask,
         generation: UInt64
-    ) -> (TaskBox, UInt64, BufferedOutboundFrame)? {
+    ) -> (TaskBox, UInt64, BufferedOutboundFrame, Bool)? {
         guard !state.handshakePending,
               state.inFlightSends < Self.maxInFlightSends,
               let next = state.outboundBuffer.popFirst() else {
@@ -592,7 +609,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
         state.inFlightSends += 1
         state.inFlightFrames.append(next)
-        return (TaskBox(task), generation, next)
+        let useBinary = state.binaryAudioNegotiated && next.binaryPayload != nil
+        return (TaskBox(task), generation, next, useBinary)
     }
 
     private static func classifyFrame(
@@ -618,7 +636,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     public func send(_ frame: ClientLiveFrame) {
         guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
-        let target: (TaskBox, UInt64, BufferedOutboundFrame)? = lock.withLock { state in
+        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
             guard !state.isExplicitlyClosed else { return nil }
             let canBufferForReconnect = state.task != nil
                 || state.recoveryPhase == .connecting
@@ -628,14 +646,29 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 ? state.lastSocketInputSampleRate
                 : 16_000
             let metadata = Self.classifyFrame(frame, sampleRate: sampleRate)
+            var binaryPayload: Data?
+            if metadata.isAudio,
+               state.binaryAudioNegotiated,
+               case .audio(let base64) = frame {
+                let nextSequence = state.nextBinaryAudioSequence &+ 1
+                if let binary = try? LiveBinaryAudioFrame.fromBase64PCM(
+                    base64,
+                    sampleRate: sampleRate,
+                    sequence: nextSequence
+                ) {
+                    binaryPayload = binary.encode()
+                    state.nextBinaryAudioSequence = nextSequence
+                }
+            }
             state.nextFrameSequence &+= 1
             let buffered = BufferedOutboundFrame(
                 payload: text,
                 isAudio: metadata.isAudio,
                 isTurnBoundary: metadata.isTurnBoundary,
-                byteCount: text.utf8.count,
+                byteCount: binaryPayload?.count ?? text.utf8.count,
                 durationMs: metadata.durationMs,
-                sequence: state.nextFrameSequence
+                sequence: state.nextFrameSequence,
+                binaryPayload: binaryPayload
             )
             state.outboundBuffer.append(buffered)
             guard let task = state.task, !state.handshakePending else { return nil }
@@ -645,20 +678,31 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 generation: state.activeGeneration
             )
         }
-        guard let (box, gen, buffered) = target else { return }
-        transmit(buffered, box: box, generation: gen)
+        guard let (box, gen, buffered, useBinary) = target else { return }
+        transmit(buffered, box: box, generation: gen, useBinary: useBinary)
     }
 
-    private func transmit(_ frame: BufferedOutboundFrame, box: TaskBox, generation: UInt64) {
+    private func transmit(
+        _ frame: BufferedOutboundFrame,
+        box: TaskBox,
+        generation: UInt64,
+        useBinary: Bool
+    ) {
         sendCallQueue.async { [weak self] in
             guard let self else { return }
-            box.task.send(.string(frame.payload)) { [weak self] err in
+            let message: URLSessionWebSocketTask.Message
+            if useBinary, let binaryPayload = frame.binaryPayload {
+                message = .data(binaryPayload)
+            } else {
+                message = .string(frame.payload)
+            }
+            box.task.send(message) { [weak self] err in
                 guard let self else { return }
                 if let err {
                     self.handleSendError(err, task: box.task, generation: generation)
                     return
                 }
-                let next: (TaskBox, UInt64, BufferedOutboundFrame)? = self.lock.withLock { state in
+                let next: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = self.lock.withLock { state in
                     guard state.activeGeneration == generation,
                           state.task === box.task else { return nil }
                     if let index = state.inFlightFrames.firstIndex(where: {
@@ -675,7 +719,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     )
                 }
                 if let next {
-                    self.transmit(next.2, box: next.0, generation: next.1)
+                    self.transmit(
+                        next.2,
+                        box: next.0,
+                        generation: next.1,
+                        useBinary: next.3
+                    )
                 }
             }
         }
@@ -717,6 +766,14 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         if options.simultaneousSpeech {
             items.append(URLQueryItem(name: "simultaneous", value: "1"))
         }
+        if options.binaryAudioEnabled {
+            items.append(
+                URLQueryItem(
+                    name: LiveBinaryAudioFrame.queryParameterName,
+                    value: LiveBinaryAudioFrame.negotiatedQueryValue
+                )
+            )
+        }
         return KhuuURLBuilder.buildWebSocketURL(
             baseURLString: baseURLString,
             path: "/ws/live-translate",
@@ -739,6 +796,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         try? ServerLiveFrame.decode(from: data)
     }
 
+    /// Parses additive ready-frame binary-audio negotiation metadata while leaving
+    /// the frozen `ServerLiveFrame.ready` enum shape unchanged.
+    internal static func readyNegotiatesBinaryAudio(from data: Data) -> Bool {
+        LiveBinaryAudioFrame.readyNegotiatesBinaryAudio(from: data)
+    }
+
     private func openSocket(options: LiveSessionStartOptions, generation: UInt64) {
         let baseURL = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = (baseURL?.isEmpty == false) ? baseURL! : LocalPersistence.defaultServerURL
@@ -751,6 +814,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.awaitingReady = false
                 state.outboundBuffer.reset()
                 state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.binaryAudioNegotiated = false
                 state.recoveryPhase = .degraded
                 state.recoveryMessage = "Invalid server URL."
                 let snapshot = Self.recoverySnapshot(
@@ -797,6 +861,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = true
+            state.binaryAudioNegotiated = false
             // A new socket is a new server bridge/turn-id session; stale replay signatures
             // from the previous connection must not suppress its first legitimate turn.
             state.turnReplayGuard.reset()
@@ -837,7 +902,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     }
                 }
             }
-            let next: (TaskBox, UInt64, BufferedOutboundFrame)? = self.lock.withLock { state in
+            let next: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = self.lock.withLock { state in
                 guard state.activeGeneration == generation,
                       !state.isExplicitlyClosed,
                       state.task === taskBox.task else { return nil }
@@ -845,7 +910,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 return Self.dequeueFrameLocked(&state, task: taskBox.task, generation: generation)
             }
             if let next {
-                self.transmit(next.2, box: next.0, generation: next.1)
+                self.transmit(
+                    next.2,
+                    box: next.0,
+                    generation: next.1,
+                    useBinary: next.3
+                )
             }
         }
 
@@ -931,6 +1001,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     continue
                 }
 
+                let readyBinaryAudioNegotiated: Bool
+                if case .ready = frame {
+                    readyBinaryAudioNegotiated = Self.readyNegotiatesBinaryAudio(from: data)
+                } else {
+                    readyBinaryAudioNegotiated = false
+                }
+
                 struct InboundDecision {
                     let callback: (@Sendable (ServerLiveFrame) -> Void)?
                     let recoverySnapshot: WebSocketRecoverySnapshot?
@@ -960,6 +1037,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.lastServerErrorMessage = nil
                         state.recoveryPhase = .connected
                         state.recoveryMessage = nil
+                        state.binaryAudioNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
+                            && readyBinaryAudioNegotiated
                         recoverySnapshot = Self.recoverySnapshot(
                             phase: .connected,
                             attempt: state.reconnectAttempt
@@ -977,6 +1056,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                             state.handshakeWatchdogTask = nil
                             state.outboundBuffer.clearQueue()
                             state.inFlightFrames.removeAll(keepingCapacity: false)
+                            state.binaryAudioNegotiated = false
                             state.recoveryPhase = .degraded
                             state.recoveryMessage = message
                             recoverySnapshot = Self.recoverySnapshot(
@@ -1200,6 +1280,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingReady = false
             state.socketOpenedAtUptime = 0
             state.inFlightSends = 0
+            state.binaryAudioNegotiated = false
             let prevTask = state.task
             state.task = nil
             state.receiveLoopTask = nil

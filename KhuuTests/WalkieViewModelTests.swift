@@ -9,6 +9,8 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         var createdPartnerLanguage: PartnerLanguage?
         var updatedRoomPartnerLanguage: PartnerLanguage?
         var sendDelayMs: Int = 0
+        var createDelayMs: Int = 0
+        var joinDelayMs: Int = 0
         var sendDelayOverrides: [String: Int] = [:]
         var ttsGenders: [SpeakerGender] = []
         var postedMessageIds: [String] = []
@@ -40,6 +42,8 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     func setBaseURL(_ url: String) { lock.withLockUnchecked { $0.baseURLString = url } }
     func setCreateMemberToken(_ token: String?) { lock.withLockUnchecked { $0.createMemberToken = token } }
     func setJoinMemberToken(_ token: String?) { lock.withLockUnchecked { $0.joinMemberToken = token } }
+    func setCreateDelay(ms: Int) { lock.withLockUnchecked { $0.createDelayMs = ms } }
+    func setJoinDelay(ms: Int) { lock.withLockUnchecked { $0.joinDelayMs = ms } }
 
     func currentBaseURLString() -> String { lock.withLockUnchecked { $0.baseURLString } }
     func currentAPIToken() -> String { "tok" }
@@ -85,6 +89,8 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         tone: ToneRegister,
         partnerLanguage: PartnerLanguage
     ) async throws -> WalkieRoomResponseDTO {
+        let delayMs = lock.withLockUnchecked { $0.createDelayMs }
+        if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
         let createToken = lock.withLockUnchecked { state -> String? in
             state.createdPartnerLanguage = partnerLanguage
             return state.createMemberToken
@@ -125,6 +131,8 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         uiLocale: LanguageCode,
         gender: SpeakerGender
     ) async throws -> WalkieRoomResponseDTO {
+        let delayMs = lock.withLockUnchecked { $0.joinDelayMs }
+        if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
         let joinToken = lock.withLockUnchecked { state -> String? in
             state.lastJoinMemberToken = memberToken
             return state.joinMemberToken
@@ -216,6 +224,7 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
     private struct State {
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
+        var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
         var presences: [WalkieMemberStatus] = []
         var connectedRoomCodes: [String] = []
         var connectedMemberTokens: [String] = []
@@ -232,11 +241,20 @@ private final class FakeWalkieWS: WalkieWebSocketProviding, @unchecked Sendable 
         get { lock.withLockUnchecked { $0.onStateChange } }
         set { lock.withLockUnchecked { $0.onStateChange = newValue } }
     }
+    var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { lock.withLockUnchecked { $0.onRecoveryStateChange } }
+        set { lock.withLockUnchecked { $0.onRecoveryStateChange = newValue } }
+    }
 
     var presences: [WalkieMemberStatus] { lock.withLockUnchecked { $0.presences } }
     var connectedRoomCodes: [String] { lock.withLockUnchecked { $0.connectedRoomCodes } }
     var connectedMemberTokens: [String] { lock.withLockUnchecked { $0.connectedMemberTokens } }
     var disconnectCount: Int { lock.withLockUnchecked { $0.disconnectCount } }
+
+    func emitRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
+        let callback = lock.withLockUnchecked { $0.onRecoveryStateChange }
+        callback?(snapshot)
+    }
 
     func connect(roomCode: String, memberToken: String) {
         lock.withLockUnchecked { state in
@@ -364,6 +382,73 @@ final class WalkieViewModelTests: XCTestCase {
             micPermissionProvider: micPermissionProvider ?? { true }
         )
         return Env(vm: vm, api: api, ws: ws, engine: engine, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
+    }
+
+    func testRecoverySnapshotClearsTransientRoomAndVoiceStateOnTerminalFailure() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+
+        await env.vm.createRoom(roomName: "Room", partnerLanguage: .en)
+        let roomCode = env.vm.room?.roomCode
+        XCTAssertNotNil(roomCode)
+        env.ws.onStateChange?(.connected)
+        try? await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(env.vm.connectionState, .connected)
+
+        let sendToken = env.vm.voiceStore.beginSend()
+        XCTAssertTrue(env.vm.isSending)
+
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(
+                phase: .degraded,
+                attempt: 8,
+                maxAttempts: 8,
+                message: "Unable to reconnect."
+            )
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.vm.connectionState, .disconnected)
+        XCTAssertFalse(env.vm.isSending)
+        XCTAssertEqual(env.vm.room?.roomCode, roomCode)
+
+        // A stale send completion after recovery cannot clear a newer send state.
+        env.vm.voiceStore.endSend(
+            token: sendToken,
+            expectedSession: env.vm.roomStore.roomSessionId
+        )
+        XCTAssertFalse(env.vm.isSending)
+    }
+
+    func testRecoverySnapshotClearsWedgedCreateAndJoinSpinners() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+
+        env.api.setCreateDelay(ms: 150)
+        let createTask = Task { @MainActor in
+            await env.vm.createRoom(roomName: "Room", partnerLanguage: .en)
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(env.vm.isCreatingRoom)
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(phase: .degraded, attempt: 8, maxAttempts: 8)
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(env.vm.isCreatingRoom)
+        await createTask.value
+        XCTAssertNotNil(env.vm.room)
+
+        env.api.setJoinDelay(ms: 150)
+        let joinTask = Task { @MainActor in
+            await env.vm.joinRoom(code: "KH7M4P")
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(env.vm.isJoiningRoom)
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(phase: .idle)
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(env.vm.isJoiningRoom)
+        await joinTask.value
     }
 
     func testRoomSessionIdPreventsStaleWSEventsAndSlowRESTFromResurrectingLeftRoom() async {

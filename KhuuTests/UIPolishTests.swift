@@ -179,7 +179,7 @@ final class UIPolishTests: XCTestCase {
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "TOO_LONG_CODE"))
     }
 
-    func testDevSettingCatalogModifiedCountCoversAll29SettingsAndFloatEpsilon() {
+    func testDevSettingCatalogModifiedCountCoversAll30SettingsAndFloatEpsilon() {
         var client = ClientDevConfig()
         var server = ServerDevConfig()
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
@@ -189,7 +189,7 @@ final class UIPolishTests: XCTestCase {
         client.outputBusGain -= 1e-7
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
 
-        // Flip all 22 client settings + all 7 server settings = 29 total
+        // Flip all 23 client settings + all 7 server settings = 30 total
         client.echoCancellation = false
         client.voiceProcessingAGC = false
         client.neuralVadEnabled = false
@@ -212,6 +212,7 @@ final class UIPolishTests: XCTestCase {
         client.ttsOnsetRampMs = 150
         client.bargeInFadeOutMs = 40
         client.playbackFirstBurstCushionMs = 130
+        client.binaryAudioEnabled = false
 
         server.maxEndpointDelayMs = 1500
         server.sonioxRegion = "eu"
@@ -221,7 +222,7 @@ final class UIPolishTests: XCTestCase {
         server.echoGuardEnabled = false
         server.bargeInEnabled = true
 
-        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 29)
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 30)
     }
 
     func testSampleRateFormattingIncludes44Point1kHz() {

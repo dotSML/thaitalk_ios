@@ -1089,6 +1089,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var bargeInFadeOutMs: Double = 25
     public var playbackFirstBurstCushionMs: Double = 110
     public var simultaneousSpeakerDuckGain: Double = 0.62
+    public var binaryAudioEnabled: Bool = true
 
     public init() {}
 
@@ -1117,6 +1118,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         case bargeInFadeOutMs
         case playbackFirstBurstCushionMs
         case simultaneousSpeakerDuckGain
+        case binaryAudioEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -1149,6 +1151,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         simultaneousSpeakerDuckGain = rawSimultaneousSpeakerDuckGain.isFinite
             ? min(1.0, max(0.35, rawSimultaneousSpeakerDuckGain))
             : 0.62
+        binaryAudioEnabled = try c.decodeIfPresent(Bool.self, forKey: .binaryAudioEnabled) ?? true
     }
 }
 
