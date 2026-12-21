@@ -30,6 +30,17 @@ import {
 } from './shared/utils/gatheringLogic.ts';
 import { getLiveModelSpec, parseLiveModel } from './shared/utils/liveModels.ts';
 import {
+  LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_AUDIO_VERSION,
+  MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+  MAX_LIVE_WS_BASE64_AUDIO_CHARS,
+  MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+  parseLiveBinaryAudioFrame,
+  type LiveBinaryAudioFrameInput,
+  type LiveBinaryAudioFrameParseRejectionReason,
+} from './httpSecurity.ts';
+import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
+import {
   parseGlossaryTerms,
   type ClientPlaybackStateEvent,
   type SanitizedAmbientUpdate,
@@ -123,6 +134,151 @@ const PROVISIONAL_EMIT_THROTTLE_MS = 100;
 const ECHO_OSCILLATION_RETENTION_MS = 10_000;
 const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
 const SIMULTANEOUS_ECHO_COOLDOWN_MS = 45_000;
+
+export type UnifiedLiveBridgeOptions = ConnectUnifiedLiveBridgeOptions & {
+  /**
+   * Negotiated `binaryAudio=1` client capability. When true the bridge accepts
+   * KPA1 raw PCM16LE binary audio frames in addition to v1 JSON base64 audio.
+   * Defaults to false so existing JSON framing is unchanged.
+   */
+  binaryAudio?: boolean;
+};
+
+export interface LiveBinaryAudioCapability {
+  readonly protocol: 'kpa1';
+  readonly version: number;
+  readonly negotiated: boolean;
+  readonly sampleRate: 8000 | 16000;
+  readonly frameHeaderBytes: number;
+  readonly maxFrameBytes: number;
+  readonly maxPayloadBytes: number;
+  readonly maxBase64Chars: number;
+}
+
+export type LiveBinaryAudioRejectionReason =
+  | 'not_negotiated'
+  | 'closed'
+  | 'rate_limited'
+  | 'sample_rate_mismatch'
+  | LiveBinaryAudioFrameParseRejectionReason;
+
+export type LiveBinaryAudioIngestResult =
+  | {
+      accepted: true;
+      payloadBytes: number;
+      sampleRate: number;
+      sequence: number;
+    }
+  | {
+      accepted: false;
+      reason: LiveBinaryAudioRejectionReason;
+      retryAfterMs?: number;
+    };
+
+export interface UnifiedLiveBridgeController
+  extends SonioxLiveBridgeController {
+  /** True only when binary audio framing was negotiated for this session. */
+  readonly binaryAudio?: boolean;
+  /** Additive capability metadata surfaced on the bridge result / ready frame. */
+  readonly binaryAudioCapability?: LiveBinaryAudioCapability;
+  /**
+   * Ingests one client binary frame. Malformed/oversized/unnegotiated frames
+   * are rejected before any upstream STT send occurs.
+   */
+  sendBinaryAudioFrame?: (
+    frame: LiveBinaryAudioFrameInput
+  ) => LiveBinaryAudioIngestResult;
+}
+
+type LiveBinaryAudioControllerSurface = SonioxLiveBridgeController & {
+  readonly binaryAudio: boolean;
+  readonly binaryAudioCapability: LiveBinaryAudioCapability;
+  sendBinaryAudioFrame: (frame: LiveBinaryAudioFrameInput) => LiveBinaryAudioIngestResult;
+};
+
+export const MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND = 250;
+const LIVE_BINARY_AUDIO_RATE_WINDOW_MS = 1_000;
+
+function createLiveBinaryAudioCapability(
+  negotiated: boolean,
+  sampleRate: 8000 | 16000
+): LiveBinaryAudioCapability {
+  return {
+    protocol: 'kpa1',
+    version: LIVE_BINARY_AUDIO_VERSION,
+    negotiated,
+    sampleRate,
+    frameHeaderBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+    maxFrameBytes: MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+    maxPayloadBytes: MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+    maxBase64Chars: MAX_LIVE_WS_BASE64_AUDIO_CHARS,
+  };
+}
+
+function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
+  controller: T,
+  params: {
+    binaryAudio: boolean;
+    sampleRate: 8000 | 16000;
+    isClosed: () => boolean;
+  }
+): T & LiveBinaryAudioControllerSurface {
+  const binaryAudioCapability = createLiveBinaryAudioCapability(
+    params.binaryAudio,
+    params.sampleRate
+  );
+  const frameRateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND,
+    windowMs: LIVE_BINARY_AUDIO_RATE_WINDOW_MS,
+    maxKeys: 4,
+  });
+  let locallyClosed = false;
+  const originalClose = controller.close.bind(controller);
+  const sendBinaryAudioFrame = (
+    data: LiveBinaryAudioFrameInput
+  ): LiveBinaryAudioIngestResult => {
+    if (!params.binaryAudio) {
+      return { accepted: false, reason: 'not_negotiated' };
+    }
+    if (locallyClosed || params.isClosed()) {
+      return { accepted: false, reason: 'closed' };
+    }
+    const verdict = frameRateLimiter.check('session');
+    if (!verdict.allowed) {
+      return {
+        accepted: false,
+        reason: 'rate_limited',
+        retryAfterMs: verdict.retryAfterMs,
+      };
+    }
+    const parsed = parseLiveBinaryAudioFrame(data);
+    if (!parsed.ok) {
+      return { accepted: false, reason: parsed.reason };
+    }
+    if (parsed.sampleRate !== params.sampleRate) {
+      return { accepted: false, reason: 'sample_rate_mismatch' };
+    }
+    // Reuse the exact base64/v1 ingestion path so ring buffers, echo tracker
+    // timing, and Soniox upstream ordering stay byte-for-byte equivalent.
+    controller.sendAudioBase64(parsed.pcm.toString('base64'));
+    return {
+      accepted: true,
+      payloadBytes: parsed.payloadBytes,
+      sampleRate: parsed.sampleRate,
+      sequence: parsed.sequence,
+    };
+  };
+  return Object.assign(controller, {
+    binaryAudio: params.binaryAudio,
+    binaryAudioCapability,
+    sendBinaryAudioFrame,
+    close: () => {
+      if (locallyClosed) return;
+      locallyClosed = true;
+      originalClose();
+    },
+  });
+}
 
 export function alignUncertainSpans(
   text: string,
@@ -308,26 +464,49 @@ interface RecentSpokenOutput {
  *   - `gemini-4-helium` | `gemini-4-neon` | `claude-haiku-5-5` | `gpt-6-luna-fast` -> `LlmTurnTranslator`
  */
 export async function connectUnifiedLiveBridge(
-  options: ConnectUnifiedLiveBridgeOptions
-): Promise<SonioxLiveBridgeController> {
+  options: UnifiedLiveBridgeOptions
+): Promise<UnifiedLiveBridgeController> {
   const { apiKey, params, isAborted } = options;
   const modelSpec = getLiveModelSpec(parseLiveModel(params.liveModel));
+  const binaryAudioRequested = options.binaryAudio === true;
+  const requestedInputSampleRate: 8000 | 16000 =
+    params.inputSampleRate === 8000 ? 8000 : 16000;
   if (modelSpec.pipeline === 'gemini-live-translate') {
-    return connectGeminiLiveTranslateBridge(options);
+    return attachBinaryAudioSupport(
+      await connectGeminiLiveTranslateBridge(options),
+      {
+        binaryAudio: binaryAudioRequested,
+        sampleRate: requestedInputSampleRate,
+        isClosed: () => isAborted(),
+      }
+    );
   }
   if (modelSpec.pipeline === 'gemini-live-duplex') {
-    return connectGeminiLiveDuplexBridge(options);
+    return attachBinaryAudioSupport(
+      await connectGeminiLiveDuplexBridge(options),
+      {
+        binaryAudio: binaryAudioRequested,
+        sampleRate: requestedInputSampleRate,
+        isClosed: () => isAborted(),
+      }
+    );
   }
   if (modelSpec.pipeline === 'gemini-live-native-full') {
-    return connectGeminiLiveNativeBridge(options);
+    return attachBinaryAudioSupport(
+      await connectGeminiLiveNativeBridge(options),
+      {
+        binaryAudio: binaryAudioRequested,
+        sampleRate: requestedInputSampleRate,
+        isClosed: () => isAborted(),
+      }
+    );
   }
   if (modelSpec.pipeline === 'apple-offline') {
     throw new Error(
       'Apple Offline translation runs on-device and does not open a server live WebSocket.'
     );
   }
-  const inputSampleRate: 8000 | 16000 =
-    params.inputSampleRate === 8000 ? 8000 : 16000;
+  const inputSampleRate: 8000 | 16000 = requestedInputSampleRate;
   const gatheringMode = Boolean(options.gatheringMode ?? params.gatheringMode);
   const requestedStt = parseLiveStt(params.liveStt ?? DEFAULT_LIVE_STT);
   const effectiveStt: LiveSttBackend =
@@ -2069,12 +2248,23 @@ export async function connectUnifiedLiveBridge(
     armFinalizeTimer(emitEmptyIfMissing);
   };
 
-  return {
+  const controller: SonioxLiveBridgeController = {
     get model() {
       return translator.modelName;
     },
     sendAudioBase64: (base64Pcm: string) => {
       if (closed || isAborted()) return;
+      // Keep every accepted base64 audio chunk (and any re-encoded JSON
+      // envelope) safely below the Soniox hard 2,097,144-byte ceiling.
+      if (base64Pcm.length > MAX_LIVE_WS_BASE64_AUDIO_CHARS) return;
+      const base64Padding = base64Pcm.endsWith('==')
+        ? 2
+        : base64Pcm.endsWith('=')
+          ? 1
+          : 0;
+      const estimatedDecodedBytes =
+        Math.floor(base64Pcm.length / 4) * 3 - base64Padding;
+      if (estimatedDecodedBytes > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
       sttSession.sendAudioBase64(base64Pcm, (payload, now) => {
         if (pcmRingBuffer) {
           pcmRingBuffer.pushPcm(payload, {
@@ -2399,4 +2589,9 @@ export async function connectUnifiedLiveBridge(
       sttSession.close();
     },
   };
+  return attachBinaryAudioSupport(controller, {
+    binaryAudio: binaryAudioRequested,
+    sampleRate: inputSampleRate,
+    isClosed: () => closed || isAborted(),
+  });
 }

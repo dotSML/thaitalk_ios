@@ -896,6 +896,211 @@ public enum ServerLiveFrame: Sendable, Equatable {
     }
 }
 
+// MARK: - Negotiated KPA1 raw PCM16LE binary audio frames
+
+public enum LiveBinaryAudioFrameCodecError: Error, Equatable, Sendable {
+    case invalidMagic
+    case unsupportedVersion(UInt8)
+    case unsupportedFrameType(UInt8)
+    case unsupportedFlags(UInt16)
+    case unsupportedSampleRate(UInt32)
+    case invalidPayloadLength(UInt32)
+    case oversizedPayload(Int, max: Int)
+    case oddPayloadLength(Int)
+    case payloadLengthMismatch(expected: Int, actual: Int)
+    case truncatedFrame(expected: Int, actual: Int)
+    case invalidBase64
+}
+
+/// Deterministic raw PCM16LE audio chunk frame for negotiated `binaryAudio=1` WebSockets.
+/// Wire layout matches backend `httpSecurity.ts` KPA1 parser:
+/// 0..3 "KPA1", 4 version=1, 5 frame type=1, 6..7 flags=0,
+/// 8..11 sampleRate LE (8000|16000), 12..15 sequence LE,
+/// 16..19 payload byte count LE, 20.. raw PCM16LE payload.
+public struct LiveBinaryAudioFrame: Sendable, Equatable {
+    public static let magicBytes: [UInt8] = [0x4B, 0x50, 0x41, 0x31] // "KPA1"
+    public static let magicString = "KPA1"
+    public static let version: UInt8 = 1
+    public static let pcm16FrameType: UInt8 = 1
+    public static let headerByteCount = 20
+    public static let supportedSampleRates: [Int] = [8_000, 16_000]
+    public static let maxPayloadBytes = 256 * 1024
+    public static let maxFrameBytes = headerByteCount + maxPayloadBytes
+    public static let queryParameterName = "binaryAudio"
+    public static let negotiatedQueryValue = "1"
+
+    public let sampleRate: Int
+    public let sequence: UInt32
+    public let pcm16LE: Data
+
+    public init(
+        sampleRate: Int = 16_000,
+        sequence: UInt32 = 0,
+        pcm16LE: Data
+    ) throws {
+        guard Self.supportedSampleRates.contains(sampleRate) else {
+            throw LiveBinaryAudioFrameCodecError.unsupportedSampleRate(
+                UInt32(clamping: sampleRate)
+            )
+        }
+        guard !pcm16LE.isEmpty else {
+            throw LiveBinaryAudioFrameCodecError.invalidPayloadLength(0)
+        }
+        guard pcm16LE.count % 2 == 0 else {
+            throw LiveBinaryAudioFrameCodecError.oddPayloadLength(pcm16LE.count)
+        }
+        guard pcm16LE.count <= Self.maxPayloadBytes else {
+            throw LiveBinaryAudioFrameCodecError.oversizedPayload(
+                pcm16LE.count,
+                max: Self.maxPayloadBytes
+            )
+        }
+        self.sampleRate = sampleRate
+        self.sequence = sequence
+        self.pcm16LE = pcm16LE
+    }
+
+    public var base64PCM: String {
+        pcm16LE.base64EncodedString()
+    }
+
+    public var clientLiveFrame: ClientLiveFrame {
+        .audio(base64Pcm: base64PCM)
+    }
+
+    public func encodeClientJSON() throws -> String {
+        try clientLiveFrame.encodeJSON()
+    }
+
+    public func encode() -> Data {
+        var frame = Data(capacity: Self.headerByteCount + pcm16LE.count)
+        frame.append(contentsOf: Self.magicBytes)
+        frame.append(Self.version)
+        frame.append(Self.pcm16FrameType)
+        Self.appendUInt16LE(&frame, 0)
+        Self.appendUInt32LE(&frame, UInt32(sampleRate))
+        Self.appendUInt32LE(&frame, sequence)
+        Self.appendUInt32LE(&frame, UInt32(pcm16LE.count))
+        frame.append(pcm16LE)
+        return frame
+    }
+
+    public static func encode(
+        pcm16LE: Data,
+        sampleRate: Int = 16_000,
+        sequence: UInt32 = 0
+    ) throws -> Data {
+        try LiveBinaryAudioFrame(
+            sampleRate: sampleRate,
+            sequence: sequence,
+            pcm16LE: pcm16LE
+        ).encode()
+    }
+
+    public static func decode(_ data: Data) throws -> LiveBinaryAudioFrame {
+        let bytes = [UInt8](data)
+        let actualCount = bytes.count
+        if actualCount == 0 {
+            throw LiveBinaryAudioFrameCodecError.truncatedFrame(
+                expected: headerByteCount,
+                actual: 0
+            )
+        }
+        guard actualCount >= headerByteCount else {
+            throw LiveBinaryAudioFrameCodecError.truncatedFrame(
+                expected: headerByteCount,
+                actual: actualCount
+            )
+        }
+        guard actualCount <= maxFrameBytes else {
+            throw LiveBinaryAudioFrameCodecError.oversizedPayload(
+                actualCount - headerByteCount,
+                max: maxPayloadBytes
+            )
+        }
+        guard bytes[0] == magicBytes[0],
+              bytes[1] == magicBytes[1],
+              bytes[2] == magicBytes[2],
+              bytes[3] == magicBytes[3] else {
+            throw LiveBinaryAudioFrameCodecError.invalidMagic
+        }
+        guard bytes[4] == version else {
+            throw LiveBinaryAudioFrameCodecError.unsupportedVersion(bytes[4])
+        }
+        guard bytes[5] == pcm16FrameType else {
+            throw LiveBinaryAudioFrameCodecError.unsupportedFrameType(bytes[5])
+        }
+        let flags = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+        guard flags == 0 else {
+            throw LiveBinaryAudioFrameCodecError.unsupportedFlags(flags)
+        }
+        let rawSampleRate = readUInt32LE(bytes, 8)
+        guard supportedSampleRates.contains(Int(rawSampleRate)) else {
+            throw LiveBinaryAudioFrameCodecError.unsupportedSampleRate(rawSampleRate)
+        }
+        let sequence = readUInt32LE(bytes, 12)
+        let rawPayloadLength = readUInt32LE(bytes, 16)
+        guard rawPayloadLength > 0 else {
+            throw LiveBinaryAudioFrameCodecError.invalidPayloadLength(rawPayloadLength)
+        }
+        guard rawPayloadLength <= UInt32(maxPayloadBytes) else {
+            throw LiveBinaryAudioFrameCodecError.oversizedPayload(
+                Int(rawPayloadLength),
+                max: maxPayloadBytes
+            )
+        }
+        let payloadLength = Int(rawPayloadLength)
+        guard payloadLength % 2 == 0 else {
+            throw LiveBinaryAudioFrameCodecError.oddPayloadLength(payloadLength)
+        }
+        let remaining = actualCount - headerByteCount
+        guard payloadLength == remaining else {
+            throw LiveBinaryAudioFrameCodecError.payloadLengthMismatch(
+                expected: payloadLength,
+                actual: remaining
+            )
+        }
+        let payload = Data(bytes[headerByteCount..<actualCount])
+        return try LiveBinaryAudioFrame(
+            sampleRate: Int(rawSampleRate),
+            sequence: sequence,
+            pcm16LE: payload
+        )
+    }
+
+    public static func fromBase64PCM(
+        _ base64: String,
+        sampleRate: Int = 16_000,
+        sequence: UInt32 = 0
+    ) throws -> LiveBinaryAudioFrame {
+        guard let pcm = PCMCodec.pcm16Data(fromBase64: base64) else {
+            throw LiveBinaryAudioFrameCodecError.invalidBase64
+        }
+        return try LiveBinaryAudioFrame(
+            sampleRate: sampleRate,
+            sequence: sequence,
+            pcm16LE: pcm
+        )
+    }
+
+    private static func appendUInt16LE(_ data: inout Data, _ value: UInt16) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+}
+
 // MARK: - Walkie REST & WebSocket DTOs
 
 public struct WalkieRoomResponseDTO: Codable, Sendable, Equatable {

@@ -18,6 +18,15 @@ import type {
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
 import {
+  LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_AUDIO_MAGIC,
+  LIVE_BINARY_AUDIO_VERSION,
+  MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+  MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+  wsRawDataToUtf8,
+} from './httpSecurity.ts';
+import {
+  MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND,
   MAX_PENDING_TURNS_PER_LANE,
   MAX_SONIOX_WS_BUFFERED_BYTES,
   SONIOX_STT_ASR_STALL_TIMEOUT_MS,
@@ -25,7 +34,6 @@ import {
   connectUnifiedLiveBridge,
   resetSonioxSttRegionPreferenceForTests,
 } from './unifiedLiveBridge.ts';
-import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import {
   SONIOX_TTS_STREAM_ABSOLUTE_MAX_TIMEOUT_MS,
   SONIOX_TTS_STREAM_MAX_TIMEOUT_MS,
@@ -6962,9 +6970,10 @@ async function createMockSonioxSttServer(): Promise<{
   server.on('upgrade', (_req, socket, head) => {
     wss.handleUpgrade(_req, socket, head, (ws) => {
       clientWs = ws;
-      ws.on('message', (raw) => {
-        const text = wsRawDataToUtf8(raw);
-        if (text.startsWith('{')) {
+      ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const text = wsRawDataToUtf8(raw);
+      if (text.startsWith('{')) {
           const msg = JSON.parse(text) as Record<string, unknown>;
           if (msg.type === 'ping') {
             ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
@@ -11096,5 +11105,205 @@ test('SonioxTtsWebSocketClient refreshes rolling maxTimer on multi-clause append
     client?.close();
     wss.close();
     await closeServer(server);
+  }
+});
+
+function buildTestBinaryAudioFrame(
+  pcm: Buffer,
+  options: {
+    magic?: string;
+    version?: number;
+    frameType?: number;
+    flags?: number;
+    sampleRate?: number;
+    sequence?: number;
+    payloadLength?: number;
+  } = {}
+): Buffer {
+  const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
+  header.write(options.magic ?? LIVE_BINARY_AUDIO_MAGIC, 0, 'ascii');
+  header[4] = options.version ?? LIVE_BINARY_AUDIO_VERSION;
+  header[5] = options.frameType ?? 1;
+  header.writeUInt16LE(options.flags ?? 0, 6);
+  header.writeUInt32LE(options.sampleRate ?? 16_000, 8);
+  header.writeUInt32LE(options.sequence ?? 0, 12);
+  header.writeUInt32LE(options.payloadLength ?? pcm.length, 16);
+  return Buffer.concat([header, pcm]);
+}
+
+function wsRawMessageBuffer(raw: Buffer | ArrayBuffer | Buffer[]): Buffer {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (Array.isArray(raw)) return Buffer.concat(raw);
+  return Buffer.from(raw);
+}
+
+test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON base64 audio, rejects malformed/oversized/rate-limited frames before upstream, and ignores binary frames when not negotiated', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const sttServer = await createMockSonioxSttServer();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  let plainController: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  const connectTestController = async (
+    binaryAudio?: boolean
+  ): Promise<Awaited<ReturnType<typeof connectUnifiedLiveBridge>>> =>
+    connectUnifiedLiveBridge({
+      apiKey: 'sk_test_binary_audio',
+      params: makeFastBaseParams({
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [sttServer.wsUrl],
+      ...(binaryAudio === true ? { binaryAudio: true } : {}),
+    });
+
+  try {
+    controller = await connectTestController(true);
+    assert.equal(controller.binaryAudio, true);
+    const sendBinaryFrame = controller.sendBinaryAudioFrame;
+    assert.ok(sendBinaryFrame);
+    assert.deepEqual(controller.binaryAudioCapability, {
+      protocol: 'kpa1',
+      version: LIVE_BINARY_AUDIO_VERSION,
+      negotiated: true,
+      sampleRate: 16_000,
+      frameHeaderBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+      maxFrameBytes: MAX_LIVE_BINARY_AUDIO_FRAME_BYTES,
+      maxPayloadBytes: MAX_LIVE_WS_BINARY_AUDIO_BYTES,
+      maxBase64Chars: 349_528,
+    });
+
+    const sttWs = requireWs(sttServer.getClientSocket(), 'negotiated STT');
+    const upstreamAudio: Buffer[] = [];
+    sttWs.on('message', (raw, isBinary) => {
+      if (!isBinary) return;
+      upstreamAudio.push(wsRawMessageBuffer(raw));
+    });
+
+    const pcmA = Buffer.from(
+      Array.from({ length: 3200 }, (_, i) => (i * 13 + 5) & 0xff)
+    );
+    const pcmB = Buffer.alloc(1600, 0x2a);
+    const pcmC = Buffer.from(
+      Array.from({ length: 960 }, (_, i) => (i * 7 + 9) & 0xff)
+    );
+
+    assert.deepEqual(
+      sendBinaryFrame(buildTestBinaryAudioFrame(pcmA, { sequence: 1 })),
+      { accepted: true, payloadBytes: 3200, sampleRate: 16_000, sequence: 1 }
+    );
+    controller.sendAudioBase64(pcmB.toString('base64'));
+    assert.deepEqual(
+      sendBinaryFrame(buildTestBinaryAudioFrame(pcmC, { sequence: 2 })),
+      { accepted: true, payloadBytes: 960, sampleRate: 16_000, sequence: 2 }
+    );
+    await waitForCondition(
+      () => upstreamAudio.length >= 3,
+      2_000,
+      'binary and JSON audio reach upstream'
+    );
+    assert.deepEqual(upstreamAudio.slice(0, 3), [pcmA, pcmB, pcmC]);
+
+    const countBeforeInvalid = upstreamAudio.length;
+    assert.deepEqual(
+      sendBinaryFrame(buildTestBinaryAudioFrame(pcmA, { magic: 'BAD!' })),
+      { accepted: false, reason: 'invalid_magic' }
+    );
+    assert.deepEqual(
+      sendBinaryFrame(buildTestBinaryAudioFrame(Buffer.alloc(3, 0x11))),
+      { accepted: false, reason: 'odd_pcm16_length' }
+    );
+    assert.deepEqual(
+      sendBinaryFrame(
+        buildTestBinaryAudioFrame(
+          Buffer.alloc(MAX_LIVE_WS_BINARY_AUDIO_BYTES + 2, 0x11)
+        )
+      ),
+      { accepted: false, reason: 'oversized_frame' }
+    );
+    assert.deepEqual(
+      sendBinaryFrame(
+        buildTestBinaryAudioFrame(Buffer.alloc(4, 0x11), {
+          payloadLength: 300_000,
+        })
+      ),
+      { accepted: false, reason: 'oversized_payload' }
+    );
+    assert.deepEqual(
+      sendBinaryFrame(buildTestBinaryAudioFrame(pcmA, { sampleRate: 8_000 })),
+      { accepted: false, reason: 'sample_rate_mismatch' }
+    );
+    assert.deepEqual(sendBinaryFrame(Buffer.alloc(0)), {
+      accepted: false,
+      reason: 'empty',
+    });
+    assert.deepEqual(sendBinaryFrame(new Uint8Array(3)), {
+      accepted: false,
+      reason: 'truncated_header',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(upstreamAudio.length, countBeforeInvalid);
+
+    // A 256 KiB + 2 raw PCM byte base64 string fits the char cap exactly
+    // (349,528 chars) but exceeds the decoded 256 KiB raw ceiling and must be dropped.
+    const oversizedBase64 = Buffer.alloc(
+      MAX_LIVE_WS_BINARY_AUDIO_BYTES + 2,
+      0x11
+    ).toString('base64');
+    assert.equal(oversizedBase64.length, 349_528);
+    controller.sendAudioBase64(oversizedBase64);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(upstreamAudio.length, countBeforeInvalid);
+
+    let observedRateLimit = false;
+    for (let i = 0; i <= MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND; i += 1) {
+      const result = sendBinaryFrame(Buffer.alloc(0));
+      if (!result.accepted && result.reason === 'rate_limited') {
+        observedRateLimit = true;
+        break;
+      }
+    }
+    assert.equal(observedRateLimit, true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(upstreamAudio.length, countBeforeInvalid);
+
+    controller.close();
+    controller = null;
+
+    plainController = await connectTestController(false);
+    assert.equal(plainController.binaryAudio, false);
+    assert.equal(plainController.binaryAudioCapability?.negotiated, false);
+    const plainSendBinaryFrame = plainController.sendBinaryAudioFrame;
+    assert.ok(plainSendBinaryFrame);
+    const plainSttWs = requireWs(sttServer.getClientSocket(), 'plain STT');
+    const plainUpstreamAudio: Buffer[] = [];
+    plainSttWs.on('message', (raw, isBinary) => {
+      if (!isBinary) return;
+      plainUpstreamAudio.push(wsRawMessageBuffer(raw));
+    });
+    assert.deepEqual(
+      plainSendBinaryFrame(buildTestBinaryAudioFrame(pcmA, { sequence: 1 })),
+      { accepted: false, reason: 'not_negotiated' }
+    );
+    plainController.sendAudioBase64(pcmB.toString('base64'));
+    await waitForCondition(
+      () => plainUpstreamAudio.length >= 1,
+      2_000,
+      'v1 JSON audio still reaches upstream without binary negotiation'
+    );
+    assert.deepEqual(plainUpstreamAudio, [pcmB]);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(plainUpstreamAudio.length, 1);
+  } finally {
+    controller?.close();
+    plainController?.close();
+    await sttServer.close();
   }
 });

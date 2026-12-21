@@ -1,7 +1,11 @@
 import crypto from 'crypto';
 import type http from 'http';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import { resolveTrustedClientIp } from './shared/utils/requestResilience.ts';
+import {
+  SlidingWindowRateLimiter,
+  isAllowedWebSocketOrigin,
+  resolveTrustedClientIp,
+} from './shared/utils/requestResilience.ts';
 
 const WALKIE_COOKIE_NAME = 'khuu_walkie_token';
 const WALKIE_COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
@@ -236,4 +240,684 @@ export function wsRawDataToUtf8(raw: Buffer | ArrayBuffer | Buffer[]): string {
   if (Buffer.isBuffer(raw)) return raw.toString('utf8');
   if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8');
   return Buffer.from(raw).toString('utf8');
+}
+
+// MARK: - WebSocket framing, origin, upgrade, and connection hardening
+
+/**
+ * Soniox enforces a hard 2,097,144-byte WebSocket message/stream ceiling. The
+ * live gateway caps inbound frames at 512 KiB and negotiated KPA1 binary audio
+ * payloads at 256 KiB, so every accepted input stays far below that ceiling
+ * both as raw bytes (262,144 <= 2,097,144, ~8x headroom) and if re-encoded as
+ * base64 JSON (`ceil(262,144 / 3) * 4 = 349,528` base64 chars + envelope <=
+ * 350,552 bytes, ~6x below 2,097,144 and below the 524,288 inbound frame cap).
+ */
+export const SONIOX_WS_HARD_MAX_PAYLOAD_BYTES = 2_097_144;
+export const MAX_LIVE_WS_INBOUND_FRAME_BYTES = 512 * 1024;
+export const MAX_LIVE_WS_BINARY_AUDIO_BYTES = 256 * 1024;
+
+/**
+ * KPA1 raw PCM16LE binary audio frame header (20 bytes, little-endian):
+ *   0..3   magic "KPA1"
+ *   4      version (1)
+ *   5      frame type (1 = PCM16LE audio)
+ *   6..7   flags / reserved (must be 0)
+ *   8..11  sample rate in Hz (8000 or 16000)
+ *   12..15 sequence number (client-defined monotonic metadata)
+ *   16..19 payload byte length (must equal remaining bytes)
+ *   20..   raw little-endian PCM16 payload (non-empty, even length)
+ */
+export const LIVE_BINARY_AUDIO_MAGIC = 'KPA1';
+export const LIVE_BINARY_AUDIO_VERSION = 1;
+export const LIVE_BINARY_AUDIO_TYPE_PCM16LE = 1;
+export const LIVE_BINARY_AUDIO_HEADER_BYTES = 20;
+export const MAX_LIVE_BINARY_AUDIO_FRAME_BYTES =
+  LIVE_BINARY_AUDIO_HEADER_BYTES + MAX_LIVE_WS_BINARY_AUDIO_BYTES;
+export const LIVE_BINARY_AUDIO_SUPPORTED_SAMPLE_RATES: readonly number[] =
+  Object.freeze([8_000, 16_000]);
+export const MAX_LIVE_WS_BASE64_AUDIO_CHARS =
+  4 * Math.ceil(MAX_LIVE_WS_BINARY_AUDIO_BYTES / 3);
+export const MAX_LIVE_WS_BASE64_JSON_ENVELOPE_BYTES =
+  MAX_LIVE_WS_BASE64_AUDIO_CHARS + 1024;
+
+const STRICT_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const WEBSOCKET_KEY_RE = /^[A-Za-z0-9+/]{16,128}={0,2}$/;
+const BEARER_TOKEN_RE = /^Bearer [\x21-\x7E]+$/;
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : fallback;
+}
+
+function hasUnsafeHeaderCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export type LiveWsInboundFrameSizeResult =
+  | { ok: true; maxBytes: number }
+  | {
+      ok: false;
+      reason: 'empty' | 'oversized';
+      maxBytes: number;
+      actualBytes: number;
+    };
+
+export function validateLiveWsInboundFrameSize(
+  byteLength: number,
+  options?: { maxFrameBytes?: number }
+): LiveWsInboundFrameSizeResult {
+  const maxBytes = positiveInteger(
+    options?.maxFrameBytes,
+    MAX_LIVE_WS_INBOUND_FRAME_BYTES
+  );
+  const actualBytes = Number.isFinite(byteLength) ? Math.max(0, Math.floor(byteLength)) : 0;
+  if (actualBytes <= 0) {
+    return { ok: false, reason: 'empty', maxBytes, actualBytes };
+  }
+  if (actualBytes > maxBytes) {
+    return { ok: false, reason: 'oversized', maxBytes, actualBytes };
+  }
+  return { ok: true, maxBytes };
+}
+
+export type LiveWsBase64AudioValidation =
+  | { ok: true; decodedBytes: number; maxBytes: number }
+  | {
+      ok: false;
+      reason: 'empty' | 'invalid_base64' | 'odd_pcm16' | 'oversized';
+      maxBytes: number;
+      decodedBytes?: number;
+    };
+
+export function validateLiveWsBase64Audio(
+  base64: string,
+  options?: { maxDecodedBytes?: number }
+): LiveWsBase64AudioValidation {
+  const maxBytes = positiveInteger(
+    options?.maxDecodedBytes,
+    MAX_LIVE_WS_BINARY_AUDIO_BYTES
+  );
+  const trimmed = base64.trim();
+  if (!trimmed) return { ok: false, reason: 'empty', maxBytes };
+  if (trimmed.length % 4 !== 0 || !STRICT_BASE64.test(trimmed)) {
+    return { ok: false, reason: 'invalid_base64', maxBytes };
+  }
+  const padding = trimmed.endsWith('==')
+    ? 2
+    : trimmed.endsWith('=')
+      ? 1
+      : 0;
+  const decodedBytes = (trimmed.length / 4) * 3 - padding;
+  if (decodedBytes <= 0) {
+    return { ok: false, reason: 'invalid_base64', maxBytes, decodedBytes: 0 };
+  }
+  if (decodedBytes > maxBytes) {
+    return { ok: false, reason: 'oversized', maxBytes, decodedBytes };
+  }
+  if (decodedBytes % 2 !== 0) {
+    return { ok: false, reason: 'odd_pcm16', maxBytes, decodedBytes };
+  }
+  return { ok: true, decodedBytes, maxBytes };
+}
+
+export type LiveBinaryAudioFrameInput =
+  | Buffer
+  | Uint8Array
+  | ArrayBuffer
+  | readonly Buffer[];
+
+function toBufferView(input: LiveBinaryAudioFrameInput): Buffer | null {
+  if (Buffer.isBuffer(input)) return input;
+  if (Array.isArray(input)) return Buffer.concat(input);
+  if (input instanceof ArrayBuffer) return Buffer.from(input);
+  if (ArrayBuffer.isView(input)) {
+    return Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  }
+  return null;
+}
+
+export type LiveBinaryAudioFrameParseRejectionReason =
+  | 'invalid_input'
+  | 'empty'
+  | 'oversized_frame'
+  | 'truncated_header'
+  | 'invalid_magic'
+  | 'unsupported_version'
+  | 'unsupported_type'
+  | 'unsupported_flags'
+  | 'unsupported_sample_rate'
+  | 'invalid_payload_length'
+  | 'oversized_payload'
+  | 'odd_pcm16_length'
+  | 'payload_length_mismatch';
+
+export type LiveBinaryAudioFrameParseResult =
+  | {
+      ok: true;
+      sampleRate: number;
+      sequence: number;
+      payloadBytes: number;
+      totalBytes: number;
+      pcm: Buffer;
+    }
+  | {
+      ok: false;
+      reason: LiveBinaryAudioFrameParseRejectionReason;
+      maxFrameBytes: number;
+      maxPayloadBytes: number;
+      actualBytes?: number;
+    };
+
+export function parseLiveBinaryAudioFrame(
+  input: LiveBinaryAudioFrameInput,
+  options?: {
+    maxFrameBytes?: number;
+    maxPayloadBytes?: number;
+    allowedSampleRates?: readonly number[];
+  }
+): LiveBinaryAudioFrameParseResult {
+  const maxPayloadBytes = positiveInteger(
+    options?.maxPayloadBytes,
+    MAX_LIVE_WS_BINARY_AUDIO_BYTES
+  );
+  const maxFrameBytes =
+    options?.maxFrameBytes !== undefined
+      ? positiveInteger(options.maxFrameBytes, maxPayloadBytes + LIVE_BINARY_AUDIO_HEADER_BYTES)
+      : maxPayloadBytes + LIVE_BINARY_AUDIO_HEADER_BYTES;
+  const allowedSampleRates =
+    options?.allowedSampleRates ?? LIVE_BINARY_AUDIO_SUPPORTED_SAMPLE_RATES;
+  const fail = (
+    reason: LiveBinaryAudioFrameParseRejectionReason,
+    actualBytes?: number
+  ): LiveBinaryAudioFrameParseResult => ({
+    ok: false,
+    reason,
+    maxFrameBytes,
+    maxPayloadBytes,
+    ...(actualBytes !== undefined ? { actualBytes } : {}),
+  });
+
+  const buffer = toBufferView(input);
+  if (!buffer) return fail('invalid_input');
+  const actualBytes = buffer.length;
+  if (actualBytes <= 0) return fail('empty', actualBytes);
+  if (actualBytes > maxFrameBytes) return fail('oversized_frame', actualBytes);
+  if (actualBytes < LIVE_BINARY_AUDIO_HEADER_BYTES) {
+    return fail('truncated_header', actualBytes);
+  }
+  if (buffer.toString('ascii', 0, 4) !== LIVE_BINARY_AUDIO_MAGIC) {
+    return fail('invalid_magic', actualBytes);
+  }
+  if (buffer[4] !== LIVE_BINARY_AUDIO_VERSION) {
+    return fail('unsupported_version', actualBytes);
+  }
+  if (buffer[5] !== LIVE_BINARY_AUDIO_TYPE_PCM16LE) {
+    return fail('unsupported_type', actualBytes);
+  }
+  if (buffer.readUInt16LE(6) !== 0) {
+    return fail('unsupported_flags', actualBytes);
+  }
+  const sampleRate = buffer.readUInt32LE(8);
+  if (!allowedSampleRates.includes(sampleRate)) {
+    return fail('unsupported_sample_rate', actualBytes);
+  }
+  const sequence = buffer.readUInt32LE(12);
+  const payloadLength = buffer.readUInt32LE(16);
+  if (payloadLength <= 0) return fail('invalid_payload_length', actualBytes);
+  if (payloadLength > maxPayloadBytes) {
+    return fail('oversized_payload', actualBytes);
+  }
+  if (payloadLength % 2 !== 0) {
+    return fail('odd_pcm16_length', actualBytes);
+  }
+  const remainingBytes = actualBytes - LIVE_BINARY_AUDIO_HEADER_BYTES;
+  if (payloadLength !== remainingBytes) {
+    return fail('payload_length_mismatch', actualBytes);
+  }
+  return {
+    ok: true,
+    sampleRate,
+    sequence,
+    payloadBytes: payloadLength,
+    totalBytes: actualBytes,
+    pcm: Buffer.from(
+      buffer.subarray(
+        LIVE_BINARY_AUDIO_HEADER_BYTES,
+        LIVE_BINARY_AUDIO_HEADER_BYTES + payloadLength
+      )
+    ),
+  };
+}
+
+function readSingleHeader(
+  headers: { [key: string]: string | string[] | undefined },
+  name: string
+): { present: boolean; value: string | null } {
+  const raw = headers[name];
+  if (raw === undefined) return { present: false, value: null };
+  if (Array.isArray(raw)) {
+    return { present: true, value: raw.length === 1 ? raw[0] ?? null : null };
+  }
+  return { present: true, value: raw };
+}
+
+export function normalizeAllowedWsOrigins(rawEnv: string | undefined): string[] {
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of (rawEnv ?? '').split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      const normalized = parsed.origin.toLowerCase();
+      if (normalized === 'null' || seen.has(normalized)) continue;
+      seen.add(normalized);
+      origins.push(normalized);
+    } catch {
+      // Ignore malformed allowlist entries
+    }
+  }
+  return origins;
+}
+
+export type LiveWsOriginValidationResult =
+  | { allowed: true; reason: 'ok'; normalizedOrigin: string | null }
+  | {
+      allowed: false;
+      reason: 'missing_origin' | 'invalid_origin' | 'cross_origin';
+      normalizedOrigin?: string;
+    };
+
+export function validateLiveWsUpgradeOrigin(params: {
+  originHeader: string | string[] | undefined;
+  hostHeader: string | string[] | undefined;
+  allowedOriginsEnv?: string;
+  isProduction?: boolean;
+  /** Defaults to `!isProduction`: production requires an explicit Origin header. */
+  allowMissingOrigin?: boolean;
+}): LiveWsOriginValidationResult {
+  const isProduction = Boolean(params.isProduction);
+  const originRead = readSingleHeader(
+    { origin: params.originHeader },
+    'origin'
+  );
+  if (!originRead.present) {
+    const allowMissing = params.allowMissingOrigin ?? !isProduction;
+    return allowMissing
+      ? { allowed: true, reason: 'ok', normalizedOrigin: null }
+      : { allowed: false, reason: 'missing_origin' };
+  }
+  if (originRead.value === null) {
+    return { allowed: false, reason: 'invalid_origin' };
+  }
+  const origin = originRead.value.trim();
+  if (!origin || origin.length > 2048 || hasUnsafeHeaderCharacters(origin)) {
+    return { allowed: false, reason: 'invalid_origin' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return { allowed: false, reason: 'invalid_origin' };
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !parsed.hostname
+  ) {
+    return { allowed: false, reason: 'invalid_origin' };
+  }
+  const hostRead = readSingleHeader({ host: params.hostHeader }, 'host');
+  if (hostRead.present && hostRead.value === null) {
+    return { allowed: false, reason: 'invalid_origin' };
+  }
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  const normalizedEnv = normalizeAllowedWsOrigins(params.allowedOriginsEnv).join(
+    ','
+  );
+  const allowed = isAllowedWebSocketOrigin({
+    originHeader: origin,
+    hostHeader: hostRead.value ?? undefined,
+    allowedOriginsEnv: normalizedEnv,
+    isProduction,
+  });
+  if (!allowed) {
+    return { allowed: false, reason: 'cross_origin', normalizedOrigin };
+  }
+  return { allowed: true, reason: 'ok', normalizedOrigin };
+}
+
+export interface LiveWsUpgradeHeaderValidationOptions {
+  requireUpgradeHeader?: boolean;
+  requireConnectionUpgrade?: boolean;
+  requireWebSocketVersion?: boolean;
+  requireWebSocketKey?: boolean;
+  requireAuthorization?: boolean;
+  requireAuthToken?: boolean;
+  allowedContentTypes?: readonly string[];
+  maxHeaderValueLength?: number;
+}
+
+export type LiveWsUpgradeHeaderValidationResult =
+  | { ok: true }
+  | {
+      ok: false;
+      statusCode: 400 | 401 | 415 | 426;
+      reason:
+        | 'missing_upgrade_header'
+        | 'invalid_upgrade_header'
+        | 'missing_connection_header'
+        | 'invalid_connection_header'
+        | 'missing_websocket_version'
+        | 'invalid_websocket_version'
+        | 'unsupported_websocket_version'
+        | 'missing_websocket_key'
+        | 'invalid_websocket_key'
+        | 'invalid_content_type'
+        | 'unsupported_content_type'
+        | 'missing_authorization'
+        | 'invalid_authorization'
+        | 'invalid_auth_token'
+        | 'missing_auth_token';
+    };
+
+const DEFAULT_UPGRADE_CONTENT_TYPES: readonly string[] = Object.freeze([
+  'application/json',
+  'application/octet-stream',
+  'audio/pcm',
+]);
+
+export function validateLiveWsUpgradeHeaders(
+  headers: http.IncomingHttpHeaders,
+  options?: LiveWsUpgradeHeaderValidationOptions
+): LiveWsUpgradeHeaderValidationResult {
+  const requireUpgradeHeader = options?.requireUpgradeHeader ?? true;
+  const requireConnectionUpgrade = options?.requireConnectionUpgrade ?? true;
+  const requireWebSocketVersion = options?.requireWebSocketVersion ?? true;
+  const requireWebSocketKey = options?.requireWebSocketKey ?? true;
+  const requireAuthorization = options?.requireAuthorization ?? false;
+  const requireAuthToken = options?.requireAuthToken ?? false;
+  const allowedContentTypes =
+    options?.allowedContentTypes ?? DEFAULT_UPGRADE_CONTENT_TYPES;
+  const maxHeaderValueLength = positiveInteger(
+    options?.maxHeaderValueLength,
+    4096
+  );
+  const safeValue = (value: string | null): value is string =>
+    value !== null &&
+    value.length > 0 &&
+    value.length <= maxHeaderValueLength &&
+    !hasUnsafeHeaderCharacters(value);
+
+  const upgrade = readSingleHeader(headers, 'upgrade');
+  if (!upgrade.present) {
+    if (requireUpgradeHeader) {
+      return { ok: false, statusCode: 400, reason: 'missing_upgrade_header' };
+    }
+  } else if (
+    !safeValue(upgrade.value) ||
+    upgrade.value.trim().toLowerCase() !== 'websocket'
+  ) {
+    return { ok: false, statusCode: 400, reason: 'invalid_upgrade_header' };
+  }
+
+  const connection = readSingleHeader(headers, 'connection');
+  if (!connection.present) {
+    if (requireConnectionUpgrade) {
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'missing_connection_header',
+      };
+    }
+  } else {
+    if (!safeValue(connection.value)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'invalid_connection_header',
+      };
+    }
+    const connectionTokens = connection.value
+      .split(',')
+      .map((token) => token.trim().toLowerCase())
+      .filter(Boolean);
+    if (!connectionTokens.includes('upgrade')) {
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'invalid_connection_header',
+      };
+    }
+  }
+
+  const version = readSingleHeader(headers, 'sec-websocket-version');
+  if (!version.present) {
+    if (requireWebSocketVersion) {
+      return {
+        ok: false,
+        statusCode: 426,
+        reason: 'missing_websocket_version',
+      };
+    }
+  } else if (!safeValue(version.value)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      reason: 'invalid_websocket_version',
+    };
+  } else if (version.value.trim() !== '13') {
+    return {
+      ok: false,
+      statusCode: 426,
+      reason: 'unsupported_websocket_version',
+    };
+  }
+
+  const key = readSingleHeader(headers, 'sec-websocket-key');
+  if (!key.present) {
+    if (requireWebSocketKey) {
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'missing_websocket_key',
+      };
+    }
+  } else if (
+    !safeValue(key.value) ||
+    !WEBSOCKET_KEY_RE.test(key.value.trim())
+  ) {
+    return { ok: false, statusCode: 400, reason: 'invalid_websocket_key' };
+  }
+
+  const contentType = readSingleHeader(headers, 'content-type');
+  if (contentType.present) {
+    if (
+      !safeValue(contentType.value) ||
+      hasUnsafeHeaderCharacters(contentType.value)
+    ) {
+      return { ok: false, statusCode: 415, reason: 'invalid_content_type' };
+    }
+    const baseType = contentType.value
+      .split(';')[0]
+      ?.trim()
+      .toLowerCase();
+    if (!baseType || !allowedContentTypes.includes(baseType)) {
+      return { ok: false, statusCode: 415, reason: 'unsupported_content_type' };
+    }
+  }
+
+  const authorization = readSingleHeader(headers, 'authorization');
+  if (authorization.present) {
+    if (
+      !safeValue(authorization.value) ||
+      !BEARER_TOKEN_RE.test(authorization.value.trim())
+    ) {
+      return { ok: false, statusCode: 401, reason: 'invalid_authorization' };
+    }
+  } else if (requireAuthorization) {
+    return { ok: false, statusCode: 401, reason: 'missing_authorization' };
+  }
+
+  const walkieToken = readSingleHeader(headers, 'x-walkie-token');
+  if (walkieToken.present) {
+    if (
+      !safeValue(walkieToken.value) ||
+      !walkieToken.value.trim()
+    ) {
+      return { ok: false, statusCode: 401, reason: 'invalid_auth_token' };
+    }
+  }
+
+  if (requireAuthToken) {
+    const hasBearer = authorization.present && safeValue(authorization.value);
+    const hasWalkie =
+      walkieToken.present &&
+      safeValue(walkieToken.value) &&
+      Boolean(walkieToken.value.trim());
+    const cookies = parseCookieHeader(headers.cookie);
+    const cookieToken = cookies[WALKIE_COOKIE_NAME]?.trim();
+    const hasCookie =
+      typeof cookieToken === 'string' &&
+      cookieToken.length > 0 &&
+      cookieToken.length <= maxHeaderValueLength &&
+      !hasUnsafeHeaderCharacters(cookieToken);
+    if (!hasBearer && !hasWalkie && !hasCookie) {
+      return { ok: false, statusCode: 401, reason: 'missing_auth_token' };
+    }
+  }
+
+  return { ok: true };
+}
+
+export const DEFAULT_WS_MAX_TOTAL_CONNECTIONS = 100;
+export const DEFAULT_WS_MAX_CONNECTIONS_PER_IP = 8;
+export const DEFAULT_WS_UPGRADE_RATE_LIMIT_PER_IP = 180;
+export const DEFAULT_WS_UPGRADE_RATE_LIMIT_TOTAL = 1_800;
+export const DEFAULT_WS_UPGRADE_RATE_WINDOW_MS = 60_000;
+
+export interface WebSocketConnectionGuardOptions {
+  maxTotalConnections?: number;
+  maxConnectionsPerIp?: number;
+  upgradeRateLimitPerIp?: number;
+  upgradeRateLimitTotal?: number;
+  upgradeRateWindowMs?: number;
+  maxRateKeys?: number;
+}
+
+export type WebSocketConnectionAcquireResult =
+  | { allowed: true; release: () => void }
+  | {
+      allowed: false;
+      reason:
+        | 'per_ip_rate_limit'
+        | 'global_rate_limit'
+        | 'per_ip_connection_limit'
+        | 'global_connection_limit';
+      retryAfterMs?: number;
+    };
+
+/**
+ * Tracks per-IP/global WebSocket upgrade rate limits and concurrent connection
+ * slots. `acquire` returns an idempotent `release` callback for the caller to
+ * hook to socket close/error.
+ */
+export class WebSocketConnectionGuard {
+  private readonly maxTotalConnections: number;
+  private readonly maxConnectionsPerIp: number;
+  private readonly perIpLimiter: SlidingWindowRateLimiter;
+  private readonly globalLimiter: SlidingWindowRateLimiter;
+  private readonly activeByIp = new Map<string, number>();
+  private activeTotal = 0;
+
+  constructor(options: WebSocketConnectionGuardOptions = {}) {
+    this.maxTotalConnections = positiveInteger(
+      options.maxTotalConnections,
+      DEFAULT_WS_MAX_TOTAL_CONNECTIONS
+    );
+    this.maxConnectionsPerIp = positiveInteger(
+      options.maxConnectionsPerIp,
+      DEFAULT_WS_MAX_CONNECTIONS_PER_IP
+    );
+    const windowMs = positiveInteger(
+      options.upgradeRateWindowMs,
+      DEFAULT_WS_UPGRADE_RATE_WINDOW_MS
+    );
+    const maxKeys = positiveInteger(options.maxRateKeys, 1024);
+    this.perIpLimiter = new SlidingWindowRateLimiter({
+      maxRequests: positiveInteger(
+        options.upgradeRateLimitPerIp,
+        DEFAULT_WS_UPGRADE_RATE_LIMIT_PER_IP
+      ),
+      windowMs,
+      maxKeys,
+    });
+    this.globalLimiter = new SlidingWindowRateLimiter({
+      maxRequests: positiveInteger(
+        options.upgradeRateLimitTotal,
+        DEFAULT_WS_UPGRADE_RATE_LIMIT_TOTAL
+      ),
+      windowMs,
+      maxKeys,
+    });
+  }
+
+  acquire(ip: string, now: number = Date.now()): WebSocketConnectionAcquireResult {
+    const key = (ip.trim() || 'unknown').slice(0, 128);
+    const ipVerdict = this.perIpLimiter.check(key, now);
+    if (!ipVerdict.allowed) {
+      return {
+        allowed: false,
+        reason: 'per_ip_rate_limit',
+        retryAfterMs: ipVerdict.retryAfterMs,
+      };
+    }
+    const globalVerdict = this.globalLimiter.check('global', now);
+    if (!globalVerdict.allowed) {
+      return {
+        allowed: false,
+        reason: 'global_rate_limit',
+        retryAfterMs: globalVerdict.retryAfterMs,
+      };
+    }
+    if (this.activeTotal >= this.maxTotalConnections) {
+      return { allowed: false, reason: 'global_connection_limit' };
+    }
+    const currentIpCount = this.activeByIp.get(key) ?? 0;
+    if (currentIpCount >= this.maxConnectionsPerIp) {
+      return { allowed: false, reason: 'per_ip_connection_limit' };
+    }
+    this.activeTotal += 1;
+    this.activeByIp.set(key, currentIpCount + 1);
+    let released = false;
+    return {
+      allowed: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.activeTotal = Math.max(0, this.activeTotal - 1);
+        const next = (this.activeByIp.get(key) ?? 1) - 1;
+        if (next <= 0) {
+          this.activeByIp.delete(key);
+        } else {
+          this.activeByIp.set(key, next);
+        }
+      },
+    };
+  }
+
+  getStats(): {
+    activeTotalConnections: number;
+    activeConnectionsByIp: Record<string, number>;
+  } {
+    return {
+      activeTotalConnections: this.activeTotal,
+      activeConnectionsByIp: Object.fromEntries(this.activeByIp),
+    };
+  }
 }

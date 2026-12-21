@@ -160,6 +160,25 @@ public enum PCMCodec {
         return decodeInt16DataToFloat32(data)
     }
 
+    /// Strict base64 -> non-empty, even-byte PCM16LE fallback conversion used by
+    /// negotiated binary audio frame helpers (`LiveBinaryAudioFrame`).
+    public static func pcm16Data(fromBase64 base64: String) -> Data? {
+        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = Data(base64Encoded: trimmed),
+              data.count >= 2,
+              data.count % 2 == 0 else {
+            return nil
+        }
+        return data
+    }
+
+    /// Strict PCM16LE -> base64 JSON v1 fallback conversion.
+    public static func base64PCM16(fromPCM16Data data: Data) -> String? {
+        guard data.count >= 2, data.count % 2 == 0 else { return nil }
+        return data.base64EncodedString()
+    }
+
     public static func decodeWavToFloat32PCM(
         _ wavData: Data
     ) -> (samples: [Float], sampleRate: Double, channels: Int)? {

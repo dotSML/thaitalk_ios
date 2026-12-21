@@ -283,4 +283,283 @@ final class LiveWireFramesTests: XCTestCase {
             XCTFail("Expected .inputTranscript frame")
         }
     }
+
+    func testNegotiatedBinaryPCM16FrameRoundTripAndBase64JSONSizeSavings() throws {
+        XCTAssertEqual(LiveBinaryAudioFrame.magicString, "KPA1")
+        XCTAssertEqual(LiveBinaryAudioFrame.headerByteCount, 20)
+        XCTAssertEqual(LiveBinaryAudioFrame.maxPayloadBytes, 256 * 1024)
+        XCTAssertEqual(
+            LiveBinaryAudioFrame.maxFrameBytes,
+            LiveBinaryAudioFrame.headerByteCount + LiveBinaryAudioFrame.maxPayloadBytes
+        )
+        XCTAssertEqual(LiveBinaryAudioFrame.queryParameterName, "binaryAudio")
+        XCTAssertEqual(LiveBinaryAudioFrame.negotiatedQueryValue, "1")
+
+        let pcm = Data((0..<48_000).map { UInt8(truncatingIfNeeded: $0 * 31 + 7) })
+        let frame = try LiveBinaryAudioFrame(
+            sampleRate: 16_000,
+            sequence: 42,
+            pcm16LE: pcm
+        )
+        let binary = frame.encode()
+        XCTAssertEqual(binary.count, LiveBinaryAudioFrame.headerByteCount + pcm.count)
+        XCTAssertEqual(Array(binary.prefix(4)), Array("KPA1".utf8))
+        XCTAssertEqual(binary[4], 1) // version
+        XCTAssertEqual(binary[5], 1) // PCM16LE audio frame type
+        XCTAssertEqual([binary[6], binary[7]], [0, 0]) // flags
+        XCTAssertEqual(
+            [binary[8], binary[9], binary[10], binary[11]],
+            [0x80, 0x3E, 0, 0] // 16_000 little-endian
+        )
+        XCTAssertEqual(
+            [binary[12], binary[13], binary[14], binary[15]],
+            [42, 0, 0, 0]
+        )
+        XCTAssertEqual(
+            [binary[16], binary[17], binary[18], binary[19]],
+            [0x80, 0xBB, 0, 0] // 48_000 little-endian
+        )
+
+        let decoded = try LiveBinaryAudioFrame.decode(binary)
+        XCTAssertEqual(decoded, frame)
+        XCTAssertEqual(decoded.sampleRate, 16_000)
+        XCTAssertEqual(decoded.sequence, 42)
+        XCTAssertEqual(decoded.pcm16LE, pcm)
+
+        // Decode from a Data slice with a non-zero base index.
+        let prefixed = Data([0xAA]) + binary
+        let sliced = prefixed.dropFirst()
+        XCTAssertEqual(try LiveBinaryAudioFrame.decode(Data(sliced)), frame)
+
+        // 8 kHz variant and UInt32 sequence boundary values.
+        let binary8k = try LiveBinaryAudioFrame.encode(
+            pcm16LE: Data([0, 0, 1, 0]),
+            sampleRate: 8_000,
+            sequence: 0
+        )
+        let decoded8k = try LiveBinaryAudioFrame.decode(binary8k)
+        XCTAssertEqual(decoded8k.sampleRate, 8_000)
+        XCTAssertEqual(decoded8k.sequence, 0)
+        XCTAssertEqual(decoded8k.pcm16LE, Data([0, 0, 1, 0]))
+
+        // Base64/JSON v1 fallback equivalence.
+        let base64 = pcm.base64EncodedString()
+        XCTAssertEqual(frame.base64PCM, base64)
+        XCTAssertEqual(
+            try frame.clientLiveFrame.encodeJSON(),
+            try ClientLiveFrame.audio(base64Pcm: base64).encodeJSON()
+        )
+        let json = try frame.encodeClientJSON()
+        XCTAssertEqual(json, try ClientLiveFrame.audio(base64Pcm: base64).encodeJSON())
+        let jsonObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(jsonObject["audio"] as? String, base64)
+        XCTAssertNil(jsonObject["type"])
+        XCTAssertEqual(
+            try LiveBinaryAudioFrame.fromBase64PCM(
+                base64,
+                sampleRate: 16_000,
+                sequence: 42
+            ),
+            frame
+        )
+
+        // Raw PCM16 base64 expands by 33.3%; dropping base64 saves ~25% of the
+        // full v1 JSON envelope on the wire (48,020 binary vs 64,012 JSON bytes).
+        let base64Length = base64.utf8.count
+        XCTAssertEqual(base64Length, 64_000)
+        XCTAssertGreaterThanOrEqual(Double(base64Length) / Double(pcm.count), 1.333)
+        let jsonLength = Data(json.utf8).count
+        XCTAssertEqual(jsonLength, 64_012)
+        XCTAssertEqual(binary.count, 48_020)
+        XCTAssertLessThan(binary.count, jsonLength)
+        let wireSavings = Double(jsonLength - binary.count) / Double(jsonLength)
+        XCTAssertGreaterThan(wireSavings, 0.24)
+    }
+
+    func testNegotiatedBinaryPCM16FrameRejectsMalformedTruncatedOversizedAndInvalidInputs() throws {
+        let valid = try LiveBinaryAudioFrame(
+            sampleRate: 16_000,
+            sequence: 7,
+            pcm16LE: Data([1, 2, 3, 4])
+        ).encode()
+
+        func assertDecodeError(
+            _ data: Data,
+            _ expected: LiveBinaryAudioFrameCodecError,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            XCTAssertThrowsError(try LiveBinaryAudioFrame.decode(data), file: file, line: line) { error in
+                XCTAssertEqual(
+                    error as? LiveBinaryAudioFrameCodecError,
+                    expected,
+                    file: file,
+                    line: line
+                )
+            }
+        }
+
+        assertDecodeError(
+            Data(),
+            .truncatedFrame(expected: LiveBinaryAudioFrame.headerByteCount, actual: 0)
+        )
+        assertDecodeError(
+            valid.prefix(19),
+            .truncatedFrame(expected: LiveBinaryAudioFrame.headerByteCount, actual: 19)
+        )
+        assertDecodeError(
+            Data(count: LiveBinaryAudioFrame.maxFrameBytes + 1),
+            .oversizedPayload(
+                LiveBinaryAudioFrame.maxPayloadBytes + 1,
+                max: LiveBinaryAudioFrame.maxPayloadBytes
+            )
+        )
+
+        var badMagic = valid
+        badMagic[0] = 0x00
+        assertDecodeError(badMagic, .invalidMagic)
+
+        var badVersion = valid
+        badVersion[4] = 2
+        assertDecodeError(badVersion, .unsupportedVersion(2))
+
+        var badType = valid
+        badType[5] = 2
+        assertDecodeError(badType, .unsupportedFrameType(2))
+
+        var badFlags = valid
+        badFlags[6] = 1
+        assertDecodeError(badFlags, .unsupportedFlags(1))
+
+        var badSampleRate = valid
+        let sampleRate22k: UInt32 = 22_050
+        badSampleRate[8] = UInt8(sampleRate22k & 0xFF)
+        badSampleRate[9] = UInt8((sampleRate22k >> 8) & 0xFF)
+        badSampleRate[10] = 0
+        badSampleRate[11] = 0
+        assertDecodeError(badSampleRate, .unsupportedSampleRate(22_050))
+
+        var zeroPayloadLength = valid
+        zeroPayloadLength[16] = 0
+        zeroPayloadLength[17] = 0
+        zeroPayloadLength[18] = 0
+        zeroPayloadLength[19] = 0
+        assertDecodeError(zeroPayloadLength, .invalidPayloadLength(0))
+
+        var oversizedField = valid
+        let oversizedLength = UInt32(LiveBinaryAudioFrame.maxPayloadBytes + 2)
+        for offset in 0..<4 {
+            oversizedField[16 + offset] = UInt8(
+                truncatingIfNeeded: oversizedLength >> UInt32(offset * 8)
+            )
+        }
+        assertDecodeError(
+            oversizedField,
+            .oversizedPayload(
+                LiveBinaryAudioFrame.maxPayloadBytes + 2,
+                max: LiveBinaryAudioFrame.maxPayloadBytes
+            )
+        )
+
+        var oddFrame = Data(valid.prefix(LiveBinaryAudioFrame.headerByteCount))
+        oddFrame[16] = 3
+        oddFrame[17] = 0
+        oddFrame[18] = 0
+        oddFrame[19] = 0
+        oddFrame.append(contentsOf: [1, 2, 3])
+        assertDecodeError(oddFrame, .oddPayloadLength(3))
+
+        var lengthMismatch = valid
+        lengthMismatch[16] = 2
+        lengthMismatch[17] = 0
+        lengthMismatch[18] = 0
+        lengthMismatch[19] = 0
+        assertDecodeError(
+            lengthMismatch,
+            .payloadLengthMismatch(expected: 2, actual: 4)
+        )
+
+        XCTAssertThrowsError(try LiveBinaryAudioFrame(pcm16LE: Data())) { error in
+            XCTAssertEqual(error as? LiveBinaryAudioFrameCodecError, .invalidPayloadLength(0))
+        }
+        XCTAssertThrowsError(try LiveBinaryAudioFrame(pcm16LE: Data([1, 2, 3]))) { error in
+            XCTAssertEqual(error as? LiveBinaryAudioFrameCodecError, .oddPayloadLength(3))
+        }
+        XCTAssertThrowsError(
+            try LiveBinaryAudioFrame(
+                pcm16LE: Data(count: LiveBinaryAudioFrame.maxPayloadBytes + 2)
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? LiveBinaryAudioFrameCodecError,
+                .oversizedPayload(
+                    LiveBinaryAudioFrame.maxPayloadBytes + 2,
+                    max: LiveBinaryAudioFrame.maxPayloadBytes
+                )
+            )
+        }
+        XCTAssertThrowsError(
+            try LiveBinaryAudioFrame(sampleRate: 44_100, pcm16LE: Data([1, 2]))
+        ) { error in
+            XCTAssertEqual(
+                error as? LiveBinaryAudioFrameCodecError,
+                .unsupportedSampleRate(44_100)
+            )
+        }
+        XCTAssertThrowsError(try LiveBinaryAudioFrame.fromBase64PCM("not base64!!!")) { error in
+            XCTAssertEqual(error as? LiveBinaryAudioFrameCodecError, .invalidBase64)
+        }
+    }
+
+    func testNegotiatedBinaryAudioPreservesV1JSONFramesAndFixtures() throws {
+        // v1 fixture frame encodes/decodes unchanged even when all bytes are odd-length base64.
+        let v1FixtureJSON = try ClientLiveFrame.audio(base64Pcm: "AAAA").encodeJSON()
+        XCTAssertEqual(v1FixtureJSON, #"{"audio":"AAAA"}"#)
+        XCTAssertEqual(
+            try ServerLiveFrame.decode(
+                from: Data(#"{"type":"audio","audio":"AAAA","turnId":4,"targetLang":"th"}"#.utf8)
+            ),
+            .audio(base64Pcm24k: "AAAA", turnId: 4, targetLang: .th)
+        )
+
+        // Strict PCM16 binary/base64/JSON fallback conversion for even-byte chunks.
+        let pcm = Data([0x01, 0x02])
+        XCTAssertEqual(PCMCodec.pcm16Data(fromBase64: "AQI="), pcm)
+        XCTAssertNil(PCMCodec.pcm16Data(fromBase64: "AAAA"))
+        XCTAssertNil(PCMCodec.pcm16Data(fromBase64: ""))
+        XCTAssertNil(PCMCodec.pcm16Data(fromBase64: "!!!"))
+        XCTAssertEqual(PCMCodec.base64PCM16(fromPCM16Data: pcm), "AQI=")
+        XCTAssertNil(PCMCodec.base64PCM16(fromPCM16Data: Data([0x01])))
+        XCTAssertNil(PCMCodec.base64PCM16(fromPCM16Data: Data()))
+
+        let binary = try LiveBinaryAudioFrame(
+            sampleRate: 16_000,
+            sequence: 0,
+            pcm16LE: pcm
+        )
+        XCTAssertEqual(binary.base64PCM, "AQI=")
+        let v1JSON = #"{"audio":"AQI="}"#
+        XCTAssertEqual(try binary.encodeClientJSON(), v1JSON)
+        XCTAssertEqual(try binary.clientLiveFrame.encodeJSON(), v1JSON)
+        XCTAssertEqual(
+            try LiveBinaryAudioFrame.fromBase64PCM("AQI=").encodeClientJSON(),
+            v1JSON
+        )
+
+        // ServerLiveFrame decoding of additive ready fields stays backward-compatible.
+        let ready = try ServerLiveFrame.decode(
+            from: Data(
+                #"{"type":"ready","model":"soniox-stt-rt-v6+soniox-direct+soniox-tts-rt-v2","direction":"auto","turnMode":"auto","tone":"couple","liveModel":"soniox-direct","liveTts":"soniox-tts-rt-v2","sttRegion":"eu","binaryAudio":true,"binaryAudioCapability":{"protocol":"kpa1","version":1,"negotiated":true,"sampleRate":16000,"frameHeaderBytes":20,"maxFrameBytes":262164,"maxPayloadBytes":262144,"maxBase64Chars":349528}}"#.utf8
+            )
+        )
+        guard case .ready(let model, let liveModel, let liveTts, let sttRegion, _, _, _, _, _, _, _, _, _) = ready else {
+            return XCTFail("Expected ready")
+        }
+        XCTAssertEqual(model, "soniox-stt-rt-v6+soniox-direct+soniox-tts-rt-v2")
+        XCTAssertEqual(liveModel, .sonioxDirect)
+        XCTAssertEqual(liveTts, .sonioxTtsRtV2)
+        XCTAssertEqual(sttRegion, "eu")
+    }
 }
