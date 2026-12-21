@@ -170,6 +170,7 @@ public struct PartnerProfileCardView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                             .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+                        relationshipPresetSection
                         Picker(copy.registerLabel, selection: $partnerProfile.register) {
                             Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
                             Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
@@ -446,6 +447,73 @@ public struct PartnerProfileCardView: View {
             flushPendingNamePersist()
             commitGlossaryDraft(forcePersist: false)
         }
+    }
+
+    @ViewBuilder
+    private var relationshipPresetSection: some View {
+        HStack(spacing: 8) {
+            Text(copy.relationshipPresetLabel)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+            Spacer(minLength: 8)
+            Menu {
+                ForEach(RelationshipPreset.allCases) { preset in
+                    Button {
+                        partnerProfile.relationshipPreset = preset
+                        partnerProfile.register = preset.defaultThaiRegister
+                        if let particle = preset.defaultPoliteParticle(for: speakerGender) {
+                            partnerProfile.politeParticle = particle
+                        }
+                        onPersistSettings()
+                    } label: {
+                        if partnerProfile.relationshipPreset == preset {
+                            Label(copy.relationshipPresets[preset] ?? "", systemImage: "checkmark")
+                        } else {
+                            Text(copy.relationshipPresets[preset] ?? "")
+                        }
+                    }
+                }
+                if partnerProfile.relationshipPreset != nil {
+                    Divider()
+                    Button(role: .destructive) {
+                        partnerProfile.relationshipPreset = nil
+                        onPersistSettings()
+                    } label: {
+                        Text(copy.relationshipPresetClear)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(relationshipPresetDisplayName)
+                        .font(.caption.weight(.semibold))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(accentText)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+                .background(
+                    KhuuTheme.elevatedSurface(colorScheme),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            }
+            .accessibilityLabel(copy.relationshipPresetAria)
+            .accessibilityValue(relationshipPresetDisplayName)
+        }
+        if let preset = partnerProfile.relationshipPreset {
+            Text(copy.relationshipPresetHints[preset] ?? "")
+                .font(.caption2)
+                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
+        }
+    }
+
+    private var relationshipPresetDisplayName: String {
+        guard let preset = partnerProfile.relationshipPreset else {
+            return copy.relationshipPresetUnset
+        }
+        return copy.relationshipPresets[preset] ?? ""
     }
 
     private func formatGlossary(_ glossary: [String: String]) -> String {

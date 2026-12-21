@@ -340,23 +340,53 @@ public enum ThaiSpeechRegister: String, CaseIterable, Codable, Sendable, Identif
     public var id: String { rawValue }
 }
 
+public enum RelationshipPreset: String, CaseIterable, Codable, Sendable, Identifiable {
+    case partner
+    case friend
+    case elder
+    case service
+
+    public var id: String { rawValue }
+
+    /// Default Thai speech register for the preset (partner/friend casual, elder/service polite).
+    public var defaultThaiRegister: ThaiSpeechRegister {
+        switch self {
+        case .partner, .friend: return .casual
+        case .elder, .service: return .polite
+        }
+    }
+
+    /// Default polite particle for a known speaker gender; `nil` leaves the current particle untouched.
+    public func defaultPoliteParticle(for gender: SpeakerGender) -> ThaiPoliteParticle? {
+        switch gender {
+        case .male: return .khrap
+        case .female: return .kha
+        case .neutral: return nil
+        }
+    }
+}
+
 public struct PartnerProfile: Codable, Sendable, Equatable {
     public var politeParticle: ThaiPoliteParticle
     public var register: ThaiSpeechRegister
     public var customGlossary: [String: String]
+    /// Optional social relationship preset; `nil` preserves legacy behavior and is omitted on the wire.
+    public var relationshipPreset: RelationshipPreset?
 
     public init(
         politeParticle: ThaiPoliteParticle = .none,
         register: ThaiSpeechRegister = .casual,
-        customGlossary: [String: String] = [:]
+        customGlossary: [String: String] = [:],
+        relationshipPreset: RelationshipPreset? = nil
     ) {
         self.politeParticle = politeParticle
         self.register = register
         self.customGlossary = customGlossary
+        self.relationshipPreset = relationshipPreset
     }
 
     private enum CodingKeys: String, CodingKey {
-        case politeParticle, register, customGlossary
+        case politeParticle, register, customGlossary, relationshipPreset
     }
 
     public init(from decoder: Decoder) throws {
@@ -364,6 +394,8 @@ public struct PartnerProfile: Codable, Sendable, Equatable {
         politeParticle = try c.decodeIfPresent(ThaiPoliteParticle.self, forKey: .politeParticle) ?? .none
         register = try c.decodeIfPresent(ThaiSpeechRegister.self, forKey: .register) ?? .casual
         customGlossary = try c.decodeIfPresent([String: String].self, forKey: .customGlossary) ?? [:]
+        relationshipPreset = (try? c.decode(String.self, forKey: .relationshipPreset))
+            .flatMap(RelationshipPreset.init(rawValue:))
     }
 }
 
