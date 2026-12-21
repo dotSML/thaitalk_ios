@@ -922,6 +922,9 @@ async function handleClientConnection(
   let closingDown = false;
   let readySent = false;
   let sessionInitReceived = false;
+  let bridgeConnectStarted = false;
+  let pendingLateSessionInit: ReturnType<typeof sanitizeSessionInitFrame> | null =
+    null;
   let resolveSessionInit: (() => void) | null = null;
   let activeBridge: SonioxLiveBridgeController | null = null;
   let activeLiveModel: LiveModelId = params.liveModel;
@@ -1102,6 +1105,56 @@ async function handleClientConnection(
     }
   };
 
+  const applySessionInitToActiveBridge = (
+    bridge: SonioxLiveBridgeController,
+    sanitized: ReturnType<typeof sanitizeSessionInitFrame>
+  ) => {
+    const memoryUpdate: {
+      speakerMemory?: NonNullable<typeof sanitized.speakerMemory>;
+      sessionGlossary?: string;
+      scenePreset?: NonNullable<typeof sanitized.scenePreset>;
+      pausePacing?: NonNullable<typeof sanitized.pausePacing>;
+      simultaneousSpeech?: boolean;
+    } = {};
+    if (sanitized.speakerMemory) {
+      memoryUpdate.speakerMemory = sanitized.speakerMemory;
+    }
+    if (sanitized.sessionGlossary !== undefined) {
+      memoryUpdate.sessionGlossary = sanitized.sessionGlossary;
+    }
+    if (sanitized.scenePreset) {
+      memoryUpdate.scenePreset = sanitized.scenePreset;
+    }
+    if (sanitized.pausePacing) {
+      memoryUpdate.pausePacing = sanitized.pausePacing;
+    }
+    if (typeof sanitized.simultaneousSpeech === 'boolean') {
+      memoryUpdate.simultaneousSpeech = sanitized.simultaneousSpeech;
+    }
+    if (Object.keys(memoryUpdate).length > 0) {
+      sendDevConfigAck(bridge.updateMemory?.(memoryUpdate));
+    }
+    if (sanitized.recentContext.length > 0) {
+      bridge.onContextSeed(sanitized.recentContext);
+    }
+    if (sanitized.partnerProfile) {
+      sendDevConfigAck(
+        bridge.updatePartnerProfile?.(sanitized.partnerProfile)
+      );
+    }
+    if (sanitized.devConfig && isClientDevConfigEnabled()) {
+      const ack = bridge.updateDevConfig?.(sanitized.devConfig) ?? {
+        appliedDevConfig: sanitized.devConfig,
+        pendingRestartKeys: [],
+      };
+      sendJson({
+        type: 'devConfigAck',
+        appliedDevConfig: ack.appliedDevConfig,
+        pendingRestartKeys: ack.pendingRestartKeys,
+      });
+    }
+  };
+
   let missedClientPongs = 0;
   clientWs.on('pong', () => {
     missedClientPongs = 0;
@@ -1187,6 +1240,7 @@ async function handleClientConnection(
     pendingGatheringSpeakerUpdates.clear();
     pendingPreReadyDevConfigUpdate = null;
     pendingPreReadyControlFrames.length = 0;
+    pendingLateSessionInit = null;
     turnMetricsById.clear();
     clearInterval(keepaliveInterval);
     closeBridge();
@@ -1259,6 +1313,13 @@ async function handleClientConnection(
           }
           if (sanitized.devConfig && isClientDevConfigEnabled()) {
             params.devConfig = sanitized.devConfig;
+          }
+          if (activeBridge) {
+            applySessionInitToActiveBridge(activeBridge, sanitized);
+          } else if (bridgeConnectStarted) {
+            // Bridge handshake is in flight: replay these updates as soon as
+            // the controller exists so sessionInit is never lost.
+            pendingLateSessionInit = sanitized;
           }
           resolveSessionInit?.();
           resolveSessionInit = null;
@@ -1533,6 +1594,7 @@ async function handleClientConnection(
     const effectiveLiveTts = keyValidation.effectiveLiveTts;
     const effectiveLiveStt = keyValidation.effectiveLiveStt;
 
+    bridgeConnectStarted = true;
     const bridge = await connectUnified({
       apiKey: keyValidation.sonioxKey,
       ...(keyValidation.geminiKey
@@ -1760,6 +1822,11 @@ async function handleClientConnection(
     }
 
     activeBridge = bridge;
+    if (pendingLateSessionInit) {
+      const lateInit = pendingLateSessionInit;
+      pendingLateSessionInit = null;
+      applySessionInitToActiveBridge(bridge, lateInit);
+    }
     protocolGuard.markSetupComplete();
     if (!readySent && clientWs.readyState === WebSocket.OPEN) {
       readySent = true;

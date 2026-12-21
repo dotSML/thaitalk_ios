@@ -1084,6 +1084,7 @@ export class WalkieStore {
   createMessage(input: CreateWalkieMessageInput): {
     message: WalkieMessage;
     room: WalkieRoom;
+    replayed: boolean;
   } {
     const room = this.getRoomRow(input.roomCode);
     if (!room) {
@@ -1109,6 +1110,10 @@ export class WalkieStore {
       rawId && /^[a-zA-Z0-9_-]{1,128}$/.test(rawId)
         ? rawId
         : createReverseChronoMessageId(serverCreatedAtMs);
+    const senderDeviceId =
+      typeof input.senderDeviceId === 'string'
+        ? input.senderDeviceId.trim()
+        : '';
     const senderName = clampString(input.senderName || 'Khuu', 60) || 'Khuu';
     const phonetic = clampString(input.phonetic || '', 1000);
     const sourceLang = sanitizeLang(input.sourceLang, 'en');
@@ -1117,70 +1122,84 @@ export class WalkieStore {
     const inputMode = input.inputMode === 'text' ? 'text' : 'voice';
     const preview = clampString(translatedText, 240);
 
+    let replayed = false;
+    let replayedRow: MessageRow | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const collision = this.db
-        .prepare('SELECT room_code FROM walkie_messages WHERE id = ?')
-        .get(id) as { room_code?: string } | undefined;
+        .prepare('SELECT * FROM walkie_messages WHERE id = ?')
+        .get(id) as MessageRow | undefined;
       if (collision) {
-        throw new WalkieStoreError(
-          409,
-          'Message ID already exists. Retry with a new message ID.'
-        );
+        const sameSenderIdentity =
+          collision.room_code === room.room_code &&
+          collision.sender_slot === input.senderSlot &&
+          (senderDeviceId === '' ||
+            collision.sender_device_id === senderDeviceId);
+        if (!sameSenderIdentity) {
+          throw new WalkieStoreError(
+            409,
+            'Message ID already exists. Retry with a new message ID.'
+          );
+        }
+        // Idempotent replay: same room + sender retry after a lost HTTP
+        // response. Do not insert a duplicate or mutate room metadata.
+        replayed = true;
+        replayedRow = collision;
+        this.db.exec('COMMIT');
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO walkie_messages (
+               id, room_code, sender_slot, sender_device_id, sender_name,
+               source_lang, target_lang, original_text, translated_text,
+               phonetic, tone, input_mode, client_created_at_ms,
+               server_created_at_ms, updated_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            room.room_code,
+            input.senderSlot,
+            senderDeviceId,
+            senderName,
+            sourceLang,
+            targetLang,
+            originalText,
+            translatedText,
+            phonetic,
+            tone,
+            inputMode,
+            clientCreatedAtMs,
+            serverCreatedAtMs,
+            now
+          );
+
+        this.db
+          .prepare(
+            `UPDATE walkie_rooms
+             SET last_message_preview = ?, last_message_sender_slot = ?, updated_at_ms = ?
+             WHERE room_code = ?`
+          )
+          .run(preview, input.senderSlot, now, room.room_code);
+
+        // Keep message history bounded at the configured per-room policy limit.
+        this.db
+          .prepare(
+            `DELETE FROM walkie_messages
+             WHERE room_code = ? AND id NOT IN (
+               SELECT id FROM walkie_messages
+               WHERE room_code = ?
+               ORDER BY CASE WHEN server_created_at_ms > 0
+                             THEN server_created_at_ms
+                             ELSE client_created_at_ms END DESC,
+                        id DESC
+               LIMIT ?
+             )`
+          )
+          .run(room.room_code, room.room_code, this.policy.maxMessagesPerRoom);
+
+        this.db.exec('COMMIT');
       }
-
-      this.db
-        .prepare(
-          `INSERT INTO walkie_messages (
-             id, room_code, sender_slot, sender_device_id, sender_name,
-             source_lang, target_lang, original_text, translated_text,
-             phonetic, tone, input_mode, client_created_at_ms,
-             server_created_at_ms, updated_at_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          id,
-          room.room_code,
-          input.senderSlot,
-          input.senderDeviceId,
-          senderName,
-          sourceLang,
-          targetLang,
-          originalText,
-          translatedText,
-          phonetic,
-          tone,
-          inputMode,
-          clientCreatedAtMs,
-          serverCreatedAtMs,
-          now
-        );
-
-      this.db
-        .prepare(
-          `UPDATE walkie_rooms
-           SET last_message_preview = ?, last_message_sender_slot = ?, updated_at_ms = ?
-           WHERE room_code = ?`
-        )
-        .run(preview, input.senderSlot, now, room.room_code);
-
-      // Keep message history bounded at the configured per-room policy limit.
-      this.db
-        .prepare(
-          `DELETE FROM walkie_messages
-           WHERE room_code = ? AND id NOT IN (
-             SELECT id FROM walkie_messages
-             WHERE room_code = ?
-             ORDER BY CASE WHEN server_created_at_ms > 0
-                           THEN server_created_at_ms
-                           ELSE client_created_at_ms END DESC,
-                      id DESC
-             LIMIT ?
-           )`
-        )
-        .run(room.room_code, room.room_code, this.policy.maxMessagesPerRoom);
-
-      this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
       if (err instanceof WalkieStoreError) throw err;
@@ -1195,17 +1214,30 @@ export class WalkieStore {
     }
 
     const updatedRoom = this.getRoomRow(room.room_code);
+    if (!updatedRoom) {
+      throw new WalkieStoreError(500, 'Failed to load persisted walkie message.');
+    }
+
+    if (replayed && replayedRow) {
+      return {
+        message: mapMessageRow(replayedRow, updatedRoom),
+        room: mapRoomRow(updatedRoom),
+        replayed: true,
+      };
+    }
+
     const msgRow = this.db
       .prepare('SELECT * FROM walkie_messages WHERE id = ? AND room_code = ?')
       .get(id, room.room_code) as MessageRow | undefined;
 
-    if (!updatedRoom || !msgRow) {
+    if (!msgRow) {
       throw new WalkieStoreError(500, 'Failed to load persisted walkie message.');
     }
 
     return {
       message: mapMessageRow(msgRow, updatedRoom),
       room: mapRoomRow(updatedRoom),
+      replayed: false,
     };
   }
 

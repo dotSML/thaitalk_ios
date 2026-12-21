@@ -578,7 +578,7 @@ export function createWalkieHub(
               ? body.senderName.trim()
               : myMember?.displayName || 'Khuu';
 
-          const { message, room } = store.createMessage({
+          const { message, room, replayed } = store.createMessage({
             roomCode: member.roomCode,
             senderSlot: member.slot,
             senderDeviceId: member.deviceId,
@@ -598,6 +598,14 @@ export function createWalkieHub(
                 ? body.clientCreatedAtMs
                 : undefined,
           });
+
+          if (replayed) {
+            // Idempotent retry: the original request already broadcast and
+            // dispatched notifications. Return the existing message without
+            // replaying either side effect.
+            res.status(200).json({ message, room, replayed: true });
+            return;
+          }
 
           broadcastToRoom(member.roomCode, {
             type: 'messageCreated',

@@ -14,6 +14,7 @@ import type {
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
 import type { ServerDevConfig } from './shared/utils/devSettings.ts';
+import type { ContextMessage, PartnerProfile } from './shared/types/translator.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import { buildLiveSessionModelName } from './shared/utils/liveModels.ts';
 
@@ -2314,6 +2315,157 @@ test('liveBridge negotiates binaryAudio=1, reports capability on ready, and rout
     await new Promise<void>((resolve) => {
       ws.once('close', () => resolve());
       ws.close(1000);
+    });
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge propagates late sessionInit received after bridge connect into active bridge hooks', async () => {
+  const server = http.createServer();
+  const capturedInitParams: Array<{
+    vocabulary: string[];
+    glossary: string;
+    scenePreset: string;
+    recentContext: ContextMessage[];
+    partnerProfile?: PartnerProfile;
+    devConfig?: Partial<ServerDevConfig>;
+  }> = [];
+  const memoryUpdates: Array<Record<string, unknown>> = [];
+  const contextSeeds: ContextMessage[][] = [];
+  const partnerProfileUpdates: Array<PartnerProfile | null | undefined> = [];
+  const devConfigUpdates: Array<Partial<ServerDevConfig>> = [];
+
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      capturedInitParams.push({
+        vocabulary: opts.params.speakerMemory.vocabulary,
+        glossary: opts.params.sessionGlossary ?? '',
+        scenePreset: opts.params.scenePreset ?? '',
+        recentContext: opts.params.recentContext,
+        partnerProfile: opts.params.partnerProfile,
+        devConfig: opts.params.devConfig,
+      });
+      const mock = createMockController(
+        'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
+      );
+      return {
+        ...mock.controller,
+        updateMemory: (update) => {
+          memoryUpdates.push(update as Record<string, unknown>);
+        },
+        onContextSeed: (turns) => {
+          contextSeeds.push(turns);
+        },
+        updatePartnerProfile: (profile) => {
+          partnerProfileUpdates.push(profile);
+        },
+        updateDevConfig: (overrides) => {
+          devConfigUpdates.push(overrides);
+          return { appliedDevConfig: overrides, pendingRestartKeys: [] };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const collected: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&direction=auto&turnMode=auto`
+      );
+      ws.on('error', reject);
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        collected.push(parsed);
+        if (parsed.type === 'ready') {
+          // Bridge is now connected and active: send sessionInit late.
+          ws.send(
+            JSON.stringify({
+              type: 'sessionInit',
+              speakerMemory: {
+                vocabulary: ['Kadriorg', 'Tallinn'],
+                corrections: [],
+              },
+              sessionGlossary: 'Atorvastatin, Ibuprofen',
+              scenePreset: 'travel',
+              pausePacing: 'relaxed',
+              partnerProfile: {
+                politeParticle: 'khrap',
+                register: 'formal',
+                customGlossary: { 'Krung Thep': 'Bangkok' },
+              },
+              recentContext: [
+                {
+                  speaker: 'en',
+                  originalText: 'Where is the station?',
+                  translatedText: 'สถานีอยู่ที่ไหน',
+                },
+              ],
+              devConfig: {
+                echoGuardEnabled: false,
+                maxEndpointDelayMs: 900,
+              },
+            })
+          );
+        }
+        if (parsed.type === 'devConfigAck') {
+          ws.close(1000);
+        }
+      });
+      ws.on('close', () => resolve());
+    });
+
+    // Pre-connect bridge params reflect only URL defaults; late sessionInit
+    // must have been propagated via the active controller update hooks.
+    assert.deepEqual(capturedInitParams[0]?.vocabulary, []);
+    assert.equal(capturedInitParams[0]?.glossary, '');
+    assert.equal(capturedInitParams[0]?.scenePreset, 'everyday');
+    assert.deepEqual(capturedInitParams[0]?.recentContext, []);
+    assert.equal(capturedInitParams[0]?.partnerProfile, undefined);
+    assert.equal(capturedInitParams[0]?.devConfig, undefined);
+
+    const memoryUpdate = memoryUpdates.at(-1);
+    assert.ok(memoryUpdate, 'Expected late sessionInit to call updateMemory');
+    assert.deepEqual(memoryUpdate?.speakerMemory, {
+      vocabulary: ['Kadriorg', 'Tallinn'],
+      corrections: [],
+    });
+    assert.equal(memoryUpdate?.sessionGlossary, 'Atorvastatin, Ibuprofen');
+    assert.equal(memoryUpdate?.scenePreset, 'travel');
+    assert.equal(memoryUpdate?.pausePacing, 'relaxed');
+
+    assert.equal(contextSeeds.length, 1);
+    assert.deepEqual(contextSeeds[0], [
+      {
+        speaker: 'en',
+        originalText: 'Where is the station?',
+        translatedText: 'สถานีอยู่ที่ไหน',
+      },
+    ]);
+
+    assert.equal(partnerProfileUpdates.length, 1);
+    assert.deepEqual(partnerProfileUpdates[0], {
+      politeParticle: 'khrap',
+      register: 'formal',
+      customGlossary: { 'Krung Thep': 'Bangkok' },
+    });
+
+    assert.equal(devConfigUpdates.length, 1);
+    assert.equal(devConfigUpdates[0]?.echoGuardEnabled, false);
+    assert.equal(devConfigUpdates[0]?.maxEndpointDelayMs, 900);
+    const ack = collected.find((frame) => frame.type === 'devConfigAck');
+    assert.ok(ack, 'Expected devConfigAck for late sessionInit.devConfig');
+    assert.deepEqual(ack?.appliedDevConfig, {
+      echoGuardEnabled: false,
+      maxEndpointDelayMs: 900,
     });
   } finally {
     cleanup();
