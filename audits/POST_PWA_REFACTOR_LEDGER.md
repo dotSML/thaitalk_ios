@@ -493,4 +493,60 @@ is clean after commit.
 
 ---
 
+## Wave 2B — Audio Subsystem Decomposition
+
+- **Commit:** `03ae88a` (subject `refactor(wave-2b): decompose audio engine and route controller into components`).
+- `LiveAudioEngine.swift` 3,530 → 2,171 lines (−1,359);
+  `AudioRouteController.swift` 1,261 → 432 lines (−829); audio facades shrank
+  by 2,188 lines. New focused components under `Khuu/Audio/`:
+  - `AudioSessionCoordinator.swift` (1,042 lines): `@MainActor @Observable`
+    coordinator owning all AVAudioSession category/mode lifecycle, Bluetooth
+    HFP/A2DP + shared AirPods routing, CarPlay auto-profile handoff, hardware
+    input mute, interruption/media-services-reset recovery, route snapshots and
+    observer lifecycle. `AudioRouteController` delegates all session logic and
+    preserves public/test APIs.
+  - `AudioCapturePipeline.swift` (410 lines): tap install/remove via
+    `KhuuObjCExceptionCatcher`, tap buffer pool/recycling, hardware format
+    conversion (`makeAudioConverter`), DSP configuration/reset, high-pass
+    updates, idle-silence pause, and `AudioBufferTransferBox` handoff.
+  - `AudioPlaybackPipeline.swift` (1,240 lines): player nodes/routing, TTS PCM
+    enqueue/scheduling, replay/WAV playback, lane drain/grace finalization,
+    barge-in flush/fade, simultaneous ducking, captured-turn PCM, and echo-shield
+    reference feed.
+  - `AudioTelemetryPublisher.swift` (127 lines): throttled RMS/UI emission,
+    ambient analyzer/noise-floor tracking and ambient-noisy callbacks.
+- Public `LiveAudioEngineProviding`, `AudioCaptureConfig`, event/lease/callback
+  types and all `LiveAudioEngine`/`AudioRouteController` public/internal members
+  preserved as forwarding facades; static helpers (`sniffAudioFileExtension`,
+  `makeAudioConverter`, `safeStopAndTeardownEngine`, route statics) retained.
+  Real-time tap callbacks remain allocation/lock-light with no `@MainActor`
+  hops; ObjC exception catcher wrapping preserved around graph/tap mutations.
+- Added 4 targeted tests to `AudioEngineOwnershipLifecycleTests.swift`
+  (291 → 433 lines) covering new facade/component boundaries.
+- **Verification:** `swiftc -parse` over `Khuu/Audio/*.swift` + four allowed
+  test files PASS; `make swift-parse` PASS; `git diff --check` PASS; stale-
+  reference grep 0 unresolved. Full iOS compile requires remote macOS CI
+  (queued after this commit).
+
+---
+
+## Wave 1D Follow-up — Explicit Locale Bundle Resolution
+
+- **Commit:** `9894125` (`fix(wave-1d): resolve explicit locale bundles for
+  String Catalogs`).
+- Remote macOS CI compiled the app + String Catalogs successfully and exposed
+  that `String(localized:table:bundle:.main,locale:)` returned English for
+  explicit `et`/`th` locales in the simulator test host (3 assertions failed:
+  Estonian simultaneous-speech label, Thai simultaneous-speech label, Estonian
+  guardrail banner). The catalogs themselves compiled into
+  `en.lproj`/`et.lproj`/`th.lproj` (`Pane.strings`, `Walkie.strings`,
+  `Spine.strings`).
+- Added `localizedBundle(for:)` in `PaneCopy`, `WalkieCopy`, `SpineCopy` to
+  resolve the explicit `<lang>.lproj` bundle from `Bundle.main` and pass it as
+  `bundle:` to `String(localized:table:bundle:locale:)`, preserving the required
+  String Catalog lookup API and deterministic in-app language selection.
+- `swiftc -parse` + `make swift-parse` PASS; remote CI re-run pending.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->
