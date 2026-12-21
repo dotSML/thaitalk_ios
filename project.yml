@@ -41,6 +41,10 @@ targets:
         excludes:
           - App/Info.plist
           - App/Khuu.entitlements
+          - App/Khuu.Sideload.entitlements
+          - App/PrivacyInfo.xcprivacy
+      - path: Khuu/App/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: KhuuCore
       - target: KhuuWidgets
@@ -68,6 +72,10 @@ targets:
         excludes:
           - Info.plist
           - KhuuWidgets.entitlements
+          - KhuuWidgets.Sideload.entitlements
+          - PrivacyInfo.xcprivacy
+      - path: KhuuWidgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Khuu/Shared/KhuuLiveActivityAttributes.swift
       - path: Khuu/Shared/KhuuSharedWidgetState.swift
       - path: Khuu/Resources/Fonts

@@ -2236,3 +2236,87 @@ test('liveBridge supports OpenRouter GPT 6 Luna Fast with pre-flight key gate, T
     }
   }
 });
+
+test('liveBridge negotiates binaryAudio=1, reports capability on ready, and routes raw binary frames', async () => {
+  const server = http.createServer();
+  let capturedBinaryAudio: boolean | undefined;
+  const receivedFrames: Buffer[] = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      capturedBinaryAudio = opts.binaryAudio;
+      const base = createMockController(
+        'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
+      ).controller;
+      return {
+        ...base,
+        binaryAudio: opts.binaryAudio === true,
+        binaryAudioCapability: {
+          protocol: 'kpa1',
+          version: 1,
+          negotiated: opts.binaryAudio === true,
+          sampleRate: 16000,
+          frameHeaderBytes: 20,
+          maxFrameBytes: 262164,
+          maxPayloadBytes: 262144,
+          maxBase64Chars: 349528,
+        },
+        sendBinaryAudioFrame: (frame) => {
+          const buffer = Buffer.isBuffer(frame)
+            ? frame
+            : Array.isArray(frame)
+              ? Buffer.concat(frame)
+              : Buffer.from(frame as ArrayBuffer);
+          receivedFrames.push(buffer);
+          return {
+            accepted: true,
+            payloadBytes: buffer.length,
+            sampleRate: 16000,
+            sequence: 1,
+          };
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&binaryAudio=1`
+    );
+    const ready = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+          string,
+          unknown
+        >;
+        if (parsed.type === 'ready') {
+          resolve(parsed);
+        }
+      });
+      ws.on('error', reject);
+    });
+    ws.send(Buffer.from('KPA1'));
+    const deadline = Date.now() + 1000;
+    while (receivedFrames.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.equal(capturedBinaryAudio, true);
+    assert.equal(ready.binaryAudio, true);
+    assert.equal(
+      (ready.binaryAudioCapability as Record<string, unknown>)?.negotiated,
+      true
+    );
+    assert.equal(receivedFrames.length, 1);
+    assert.equal(receivedFrames[0]?.toString('ascii'), 'KPA1');
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});

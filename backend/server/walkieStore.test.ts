@@ -738,6 +738,22 @@ test('member token rotation and revocation invalidate old tokens while preservin
   }
 });
 
+test('WalkieStore.countRooms reports persisted room count for metrics', () => {
+  const store = new WalkieStore(':memory:', { env: {} });
+  try {
+    assert.equal(store.countRooms(), 0);
+    const created = store.createRoom({ displayName: 'Counter' });
+    assert.equal(store.countRooms(), 1);
+    store.joinRoom({ roomCode: created.room.roomCode, displayName: 'Partner' });
+    assert.equal(store.countRooms(), 1);
+    store.deleteRoom(created.room.roomCode, 'creator');
+    assert.equal(store.countRooms(), 0);
+  } finally {
+    store.close();
+  }
+  assert.equal(store.countRooms(), 0);
+});
+
 test('WalkieStore migrates a legacy user_version=2 database additively without losing members/messages', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-walkie-v2-'));
   const dbPath = path.join(tempDir, 'khuu.db');

@@ -57,6 +57,10 @@ jobs:
         working-directory: backend
         run: npm run lint
 
+      - name: Run offline eval gate
+        working-directory: backend
+        run: npm run eval:gate
+
       - name: Test backend
         working-directory: backend
         run: npm test

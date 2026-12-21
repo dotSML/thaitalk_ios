@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	KhuuWidgets sideload profile entitlements for Free Apple ID / SideStore /
+	iloader / Linux xtool builds. Intentionally empty: restricted App Group
+	entitlements are stripped because free-account provisioning cannot include
+	them. KhuuSharedWidgetState.swift resolves dynamic App Group candidates at
+	runtime (ALTAppGroups, group.<hostBundleID>, group.ee.personal.khuu) and
+	falls back to the shared Keychain path when no shared container is
+	available.
+	-->
+</dict>
+</plist>

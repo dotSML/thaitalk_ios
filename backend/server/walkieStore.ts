@@ -654,6 +654,31 @@ export class WalkieStore {
     }
   }
 
+  /**
+   * Read-only count of persisted Walkie rooms, used for the
+   * `khuu_walkie_active_rooms` Prometheus gauge.
+   */
+  countRooms(): number {
+    if (this.closed) return 0;
+    try {
+      const row = this.db
+        .prepare('SELECT COUNT(*) AS count FROM walkie_rooms')
+        .get() as { count?: number | bigint } | undefined;
+      const raw = row?.count;
+      const numeric = typeof raw === 'bigint' ? Number(raw) : raw;
+      if (
+        typeof numeric !== 'number' ||
+        !Number.isFinite(numeric) ||
+        numeric <= 0
+      ) {
+        return 0;
+      }
+      return Math.min(Math.floor(numeric), Number.MAX_SAFE_INTEGER);
+    } catch {
+      return 0;
+    }
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

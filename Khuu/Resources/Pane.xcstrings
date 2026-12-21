@@ -1,6 +1,644 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "pane.a11y.cancelLiveHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stops Auto Live and switches to Tap-to-Speak."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peatab automaatse otsetõlke ja lülitub koputades rääkimisele."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดโหมดแปลสดอัตโนมัติและเปลี่ยนเป็นแตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.a11y.checkMeaningHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back-translates this turn to check its meaning."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tõlgib selle vooru tagasi, et tähendust kontrollida."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แปลย้อนกลับรอบนี้เพื่อตรวจสอบความหมาย"
+          }
+        }
+      }
+    },
+    "pane.a11y.closeKeyboardHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Returns to hold-to-talk microphone controls."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naaseb mikrofoniga rääkimise juhtnuppude juurde."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กลับไปใช้ปุ่มไมโครโฟนแบบกดค้างเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.a11y.commitLiveHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finishes the current live turn now."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lõpetab praeguse otsetõlke vooru kohe."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จบรอบการแปลสดปัจจุบันทันที"
+          }
+        }
+      }
+    },
+    "pane.a11y.dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sulge"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิด"
+          }
+        }
+      }
+    },
+    "pane.a11y.fixHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edits this turn and remembers the correction."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muudab seda vooru ja jätab paranduse meelde."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แก้ไขรอบนี้และจำการแก้ไขไว้"
+          }
+        }
+      }
+    },
+    "pane.a11y.gatheringLiveHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starts or stops hands-free multi-speaker live translation."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alustab või peatab käed-vaba mitme kõneleja otsetõlke."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เริ่มหรือหยุดการแปลสดแบบหลายผู้พูดโดยไม่ต้องใช้มือ"
+          }
+        }
+      }
+    },
+    "pane.a11y.interruptHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stops playing audio so you can reply now."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peatab heli esitamise, et saaksid kohe vastata."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดเล่นเสียงเพื่อให้คุณตอบกลับได้ทันที"
+          }
+        }
+      }
+    },
+    "pane.a11y.manualMicHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap to start speaking; tap again to finish and translate."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Koputa rääkimise alustamiseks; lõpetamiseks ja tõlkimiseks koputa uuesti."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แตะเพื่อเริ่มพูด แตะอีกครั้งเพื่อจบและแปล"
+          }
+        }
+      }
+    },
+    "pane.a11y.moreActionsHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows slow playback, fix, and meaning check actions."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Näitab aeglase esituse, parandamise ja tähenduse kontrolli toiminguid."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แสดงการเล่นช้า การแก้ไข และการตรวจสอบความหมาย"
+          }
+        }
+      }
+    },
+    "pane.a11y.openKeyboardHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switches to typing instead of speaking."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lülitab rääkimise asemel klaviatuurile."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปลี่ยนไปใช้การพิมพ์แทนการพูด"
+          }
+        }
+      }
+    },
+    "pane.a11y.openProfileHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens speaker name, gender, voice, and saved words."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avab kõneleja nime, soo, hääle ja salvestatud sõnad."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดชื่อผู้พูด เพศ เสียง และคำที่บันทึกไว้"
+          }
+        }
+      }
+    },
+    "pane.a11y.openSettingsHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens live translation settings."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avab otsetõlke seaded."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดการตั้งค่าการแปลสด"
+          }
+        }
+      }
+    },
+    "pane.a11y.pauseMic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause microphone"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata mikrofon"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดไมโครโฟนชั่วคราว"
+          }
+        }
+      }
+    },
+    "pane.a11y.pauseMicHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pauses live microphone capture."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peatab mikrofoni otsesalvestuse."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดการบันทึกเสียงไมโครโฟนสดชั่วคราว"
+          }
+        }
+      }
+    },
+    "pane.a11y.replayHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plays the translated audio."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esitab tõlgitud heli."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เล่นเสียงที่แปลแล้ว"
+          }
+        }
+      }
+    },
+    "pane.a11y.replaySlowHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plays the translated audio slowly."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esitab tõlgitud heli aeglaselt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เล่นเสียงที่แปลแล้วแบบช้า"
+          }
+        }
+      }
+    },
+    "pane.a11y.resumeMic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume microphone"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jätka mikrofoni"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดไมโครโฟนต่อ"
+          }
+        }
+      }
+    },
+    "pane.a11y.resumeMicHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resumes live microphone capture."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jätkab mikrofoni otsesalvestust."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกเสียงไมโครโฟนสดต่อ"
+          }
+        }
+      }
+    },
+    "pane.a11y.swapSidesHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switches which side of the table each speaker is on."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vahetab kõnelejate pooli laua ääres."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สลับฝั่งของโต๊ะที่ผู้พูดแต่ละคนอยู่"
+          }
+        }
+      }
+    },
+    "pane.a11y.switchToPttHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stops Auto Live and switches to Tap-to-Speak."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peatab automaatse otsetõlke ja lülitub koputades rääkimisele."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดโหมดแปลสดอัตโนมัติและเปลี่ยนเป็นแตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.a11y.turnPosition": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn %lld of %lld"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voor %lld / %lld"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "รอบที่ %lld จาก %lld"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.active": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktiivne"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้งานอยู่"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.inactive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inactive"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mitteaktiivne"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่ได้ใช้งาน"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.muted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muted"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vaigistatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดเสียง"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.playing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Playing"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esitab"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังเล่น"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valmis"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พร้อม"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.recording": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recording"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestab"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังบันทึก"
+          }
+        }
+      }
+    },
+    "pane.a11y.value.unmuted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unmuted"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Heli sees"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดเสียง"
+          }
+        }
+      }
+    },
     "pane.addWordBtn": {
       "localizations": {
         "en": {
@@ -683,6 +1321,28 @@
         }
       }
     },
+    "pane.gathering.directionSuffix": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "↔ TH"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "↔ TH"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "↔ TH"
+          }
+        }
+      }
+    },
     "pane.gathering.distinctVoice": {
       "localizations": {
         "en": {
@@ -811,6 +1471,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "เสียงชั่วคราวจะถูกลบทันทีเมื่อจบการสนทนา"
+          }
+        }
+      }
+    },
+    "pane.gathering.geminiVoiceLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini Voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gemini hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียง Gemini"
           }
         }
       }
@@ -1101,6 +1783,28 @@
         }
       }
     },
+    "pane.gathering.sonioxVoiceLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox Voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียง Soniox"
+          }
+        }
+      }
+    },
     "pane.gathering.speakerGender": {
       "localizations": {
         "en": {
@@ -1229,6 +1933,138 @@
           "stringUnit": {
             "state": "translated",
             "value": "จับคู่เสียงแล้ว"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceProfileSection": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice Profile"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle profiil"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โปรไฟล์เสียง"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceStatus.cloned": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloned"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kloonitud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โคลนแล้ว"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceStatus.cloning": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloning"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kloonib"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังโคลน"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceStatus.failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ebaõnnestus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ล้มเหลว"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceStatus.preset": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preset"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eelseade"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ค่าที่ตั้งไว้"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceStatusLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Status"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Olek"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "สถานะ"
           }
         }
       }

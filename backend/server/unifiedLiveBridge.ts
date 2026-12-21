@@ -40,6 +40,7 @@ import {
   type LiveBinaryAudioFrameParseRejectionReason,
 } from './httpSecurity.ts';
 import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
+import { defaultMetricsRegistry } from './metrics.ts';
 import {
   parseGlossaryTerms,
   type ClientPlaybackStateEvent,
@@ -471,9 +472,22 @@ export async function connectUnifiedLiveBridge(
   const binaryAudioRequested = options.binaryAudio === true;
   const requestedInputSampleRate: 8000 | 16000 =
     params.inputSampleRate === 8000 ? 8000 : 16000;
+  // Direct gemini live pipelines emit onGuardrailEvent themselves rather than
+  // through the unified emitGuardrailEvent helper; count them once here.
+  const countedDirectOptions = {
+    ...options,
+    onGuardrailEvent: (event: LiveGuardrailEvent) => {
+      defaultMetricsRegistry.incGuardrailIntervention({
+        provider: modelSpec.provider,
+        reason: event.reason,
+        action: event.action,
+      });
+      options.onGuardrailEvent?.(event);
+    },
+  };
   if (modelSpec.pipeline === 'gemini-live-translate') {
     return attachBinaryAudioSupport(
-      await connectGeminiLiveTranslateBridge(options),
+      await connectGeminiLiveTranslateBridge(countedDirectOptions),
       {
         binaryAudio: binaryAudioRequested,
         sampleRate: requestedInputSampleRate,
@@ -483,7 +497,7 @@ export async function connectUnifiedLiveBridge(
   }
   if (modelSpec.pipeline === 'gemini-live-duplex') {
     return attachBinaryAudioSupport(
-      await connectGeminiLiveDuplexBridge(options),
+      await connectGeminiLiveDuplexBridge(countedDirectOptions),
       {
         binaryAudio: binaryAudioRequested,
         sampleRate: requestedInputSampleRate,
@@ -493,7 +507,7 @@ export async function connectUnifiedLiveBridge(
   }
   if (modelSpec.pipeline === 'gemini-live-native-full') {
     return attachBinaryAudioSupport(
-      await connectGeminiLiveNativeBridge(options),
+      await connectGeminiLiveNativeBridge(countedDirectOptions),
       {
         binaryAudio: binaryAudioRequested,
         sampleRate: requestedInputSampleRate,
@@ -698,6 +712,11 @@ export async function connectUnifiedLiveBridge(
       ...event,
       atMs: event.atMs ?? Date.now(),
     };
+    defaultMetricsRegistry.incGuardrailIntervention({
+      provider: modelSpec.provider,
+      reason: emitted.reason,
+      action: emitted.action,
+    });
     if (typeof emitted.turnId === 'number') {
       attachTurnTelemetry(emitted.turnId, {
         guardrailRejectCount,

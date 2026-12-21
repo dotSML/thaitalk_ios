@@ -9,9 +9,9 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 | `00-namespace.yaml` | — | Creates `khuu` namespace |
 | `01-ddns.yaml` | `default` | `cloudflare-ddns-khuu-sml` keeping `khuu.sml.ee` (`PROXIED="false"`) pointed to the homelab public IP |
 | `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) |
-| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. Pod template carries `prometheus.io/scrape`, `prometheus.io/port`, and `prometheus.io/path` annotations for `GET /metrics`. |
+| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, documents optional `WALKIE_*` session-policy overrides, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. Pod template carries `prometheus.io/scrape`, `prometheus.io/port`, and `prometheus.io/path` annotations for `GET /metrics`. |
 | `04-ingress.yaml` | `khuu` | Traefik (`kubernetesIngressNGINX`, `ingressClassName: nginx`) + `cert-manager` TLS (`khuu-sml-tls`) with 3600s WebSocket timeouts & 20 MiB upload cap |
-| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
+| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, optional `METRICS_TOKEN`/`KHUU_METRICS_TOKEN`, optional APNs webhook `ENABLE_APNS`/`APNS_WEBHOOK_URL`/`APNS_BEARER_TOKEN`/`APNS_WEBHOOK_TIMEOUT_MS`). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
 
 ## Deployment Policy (D6)
 
@@ -21,6 +21,19 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 - SQLite schema upgrades use additive `PRAGMA user_version` migrations only; do not rewrite the PVC database offline without a backup.
 - `ALLOW_WALKIE_TOKEN_FOR_AI` is a temporary staged-rollout bridge: leave `"0"` by default; set to `"1"` only while older clients still send Walkie member tokens to AI/live routes (a throttled warning is logged), then restore `"0"`.
 - Container smoke check (local or CI): `bash backend/scripts/ci/smoke_container.sh` builds the image and verifies `/api/health`, JSON 404 for unknown `/api/*`, fail-closed `/api/ready` without a token, and `/api/ready` 200 + `devConfigEnabled=false` with a token.
+
+## Walkie Session Policy & APNs Notifications
+
+Walkie rooms have built-in session governance defaults that can be overridden via `ConfigMap/khuu-config` or `Secret/khuu-secrets` (out-of-range numbers are clamped; invalid values fall back to defaults):
+
+| Variable | Default | Bounds | Purpose |
+| :--- | :--- | :--- | :--- |
+| `WALKIE_ROOM_IDLE_TTL_MS` | `86400000` (24h) | `60000`..`2592000000` (1m..30d) | Evict rooms idle past this duration |
+| `WALKIE_ROOM_MAX_LIFETIME_MS` | `604800000` (7d) | `60000`..`7776000000` (1m..90d) | Hard upper bound on room age |
+| `WALKIE_MAX_MESSAGES_PER_ROOM` | `200` | `1`..`2000` | Retained messages per room (oldest pruned first) |
+| `WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS` | `150000` (150s) | `60000`..`86400000` (1m..24h) | Mark silent members offline |
+
+APNs-style Walkie webhook notifications are **disabled by default** (`ENABLE_APNS` unset/false → realtime-only, zero outbound notification requests). Set `ENABLE_APNS="true"` plus `APNS_WEBHOOK_URL` (public `https://` URL; no credentials or private/loopback/local hostnames) and `APNS_BEARER_TOKEN` (no whitespace/control characters) in `Secret/khuu-secrets` to opt in. `APNS_WEBHOOK_TIMEOUT_MS` defaults to `5000` (clamped `10`..`30000`). Leave disabled for sideload/free-account deployments without APNs credentials.
 
 ## Prometheus Metrics
 

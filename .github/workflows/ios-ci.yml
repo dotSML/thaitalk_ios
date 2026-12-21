@@ -126,6 +126,7 @@ jobs:
             Khuu/App/Khuu.entitlements \
             Khuu/App/Khuu.Sideload.entitlements \
             KhuuWidgets/KhuuWidgets.entitlements \
+            KhuuWidgets/KhuuWidgets.Sideload.entitlements \
             Khuu/App/PrivacyInfo.xcprivacy \
             KhuuWidgets/PrivacyInfo.xcprivacy
 
@@ -241,9 +242,12 @@ jobs:
           mkdir -p dist
 
           echo "Archive build profile: ${BUILD_PROFILE}"
-          # Sideload builds override both app and widget targets to the empty
-          # Khuu.Sideload.entitlements so Free Apple ID / SideStore / iloader
-          # signing never inherits restricted entitlements. Signed builds keep
+          # Sideload builds override CODE_SIGN_ENTITLEMENTS globally (applies to
+          # both the app and widget targets) with the empty
+          # Khuu/App/Khuu.Sideload.entitlements so Free Apple ID / SideStore /
+          # iloader signing never inherits restricted entitlements.
+          # KhuuWidgets/KhuuWidgets.Sideload.entitlements is the matching empty
+          # widget plist for per-target signing setups. Signed builds keep
           # project.yml's target-specific full entitlements (Khuu.entitlements
           # and KhuuWidgets.entitlements); the CI archive stays unsigned for
           # packaging/verification until signing credentials are provided.
@@ -360,6 +364,10 @@ jobs:
       - name: Lint backend
         working-directory: backend
         run: npm run lint
+
+      - name: Run offline eval gate
+        working-directory: backend
+        run: npm run eval:gate
 
       - name: Test backend
         working-directory: backend

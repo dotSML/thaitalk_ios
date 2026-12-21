@@ -41,21 +41,24 @@ import {
   type ClientLiveFrame,
   type SanitizedGatheringSpeakerUpdate,
 } from './shared/utils/liveProtocolLogic.ts';
-import {
-  SlidingWindowRateLimiter,
-  isAllowedWebSocketOrigin,
-  safeWsSend,
-} from './shared/utils/requestResilience.ts';
+import { safeWsSend } from './shared/utils/requestResilience.ts';
 import { isSonioxLiveEnabled } from './shared/utils/sonioxLiveLogic.ts';
 import { parseSpeakerMemoryFromQuery } from './shared/utils/speakerMemoryLogic.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import { isGeminiConfigured } from './geminiClient.ts';
 import { isOpenRouterConfigured } from './openrouterClient.ts';
 import {
+  WebSocketConnectionGuard,
   getTrustedClientIpFromRequest,
   isServerProduction,
+  validateLiveWsUpgradeHeaders,
+  validateLiveWsUpgradeOrigin,
   wsRawDataToUtf8,
 } from './httpSecurity.ts';
+import {
+  defaultMetricsRegistry,
+  metricsLanguagePair,
+} from './metrics.ts';
 import type {
   LiveBargeInEvent,
   LiveDevConfigUpdateResult,
@@ -77,6 +80,26 @@ const MANUAL_LIVE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const MANUAL_LIVE_MAX_SESSION_AGE_MS = 30 * 60 * 1000;
 const SESSION_INIT_WAIT_MS = 1_500;
 const CLIENT_PING_INTERVAL_MS = 25_000;
+const BINARY_AUDIO_REJECT_LOG_THROTTLE_MS = 5_000;
+const MAX_TRACKED_TURN_METRICS = 256;
+
+// Shared gauge source across any attached live WebSocket gateways in the process.
+let activeLiveSessions = 0;
+
+function resolveLiveUpgradeHeaderStatusLine(
+  statusCode: 400 | 401 | 415 | 426
+): string {
+  switch (statusCode) {
+    case 400:
+      return '400 Bad Request';
+    case 401:
+      return '401 Unauthorized';
+    case 415:
+      return '415 Unsupported Media Type';
+    case 426:
+      return '426 Upgrade Required';
+  }
+}
 
 const KNOWN_LIVE_MODEL_ALIASES: ReadonlySet<string> = new Set([
   'fast',
@@ -190,6 +213,7 @@ interface ParsedLiveParams {
   gatheringAutoClone: boolean;
   textOnly: boolean;
   awaitInit: boolean;
+  binaryAudio: boolean;
   devConfig?: Partial<ServerDevConfig>;
 }
 
@@ -566,6 +590,7 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     gatheringAutoClone: url.searchParams.get('autoClone') === '1',
     textOnly: url.searchParams.get('textOnly') === '1',
     awaitInit: url.searchParams.get('awaitInit') === '1',
+    binaryAudio: url.searchParams.get('binaryAudio') === '1',
   };
 }
 
@@ -732,12 +757,12 @@ export function attachLiveTranslateWebSocket(
     noServer: true,
     maxPayload: WS_MAX_PAYLOAD_BYTES,
   });
-  const wsUpgradeLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 180,
-    windowMs: 60_000,
+  const wsConnectionGuard = new WebSocketConnectionGuard({
+    maxTotalConnections: MAX_CONCURRENT_LIVE_SESSIONS,
+    maxConnectionsPerIp: MAX_CONCURRENT_LIVE_SESSIONS_PER_IP,
+    upgradeRateLimitPerIp: 180,
+    upgradeRateWindowMs: 60_000,
   });
-  const activeConnectionsByIp = new Map<string, number>();
-  let activeTotalConnections = 0;
   const isProduction = isServerProduction();
   const readSonioxKey =
     options?.getSonioxApiKey ?? (() => process.env.SONIOX_API_KEY);
@@ -767,68 +792,69 @@ export function attachLiveTranslateWebSocket(
     }
     if (socket.destroyed) return;
 
+    const headerValidation = validateLiveWsUpgradeHeaders(request.headers);
+    if (!headerValidation.ok) {
+      rejectUpgrade(
+        resolveLiveUpgradeHeaderStatusLine(headerValidation.statusCode)
+      );
+      return;
+    }
+
     if (options?.verifyAuth && !options.verifyAuth(request)) {
       rejectUpgrade('401 Unauthorized');
       return;
     }
 
-    if (
-      !isAllowedWebSocketOrigin({
-        originHeader:
-          typeof request.headers.origin === 'string'
-            ? request.headers.origin
-            : undefined,
-        hostHeader:
-          typeof request.headers.host === 'string'
-            ? request.headers.host
-            : undefined,
-        allowedOriginsEnv: process.env.ALLOWED_WS_ORIGINS,
-        isProduction,
-      })
-    ) {
+    // Native iOS URLSessionWebSocketTask clients do not send an Origin header.
+    // Upgrade authentication (Bearer/walkie verifyAuth) is enforced above, so
+    // missing Origin is allowed while any present browser Origin is still
+    // strictly validated against host/allowlist in production.
+    const originValidation = validateLiveWsUpgradeOrigin({
+      originHeader: request.headers.origin,
+      hostHeader: request.headers.host,
+      allowedOriginsEnv: process.env.ALLOWED_WS_ORIGINS,
+      isProduction,
+      allowMissingOrigin: true,
+    });
+    if (!originValidation.allowed) {
       rejectUpgrade('403 Forbidden');
       return;
     }
 
     const clientIp = getTrustedClientIpFromRequest(request);
-    if (!wsUpgradeLimiter.check(clientIp).allowed) {
-      rejectUpgrade('429 Too Many Requests');
-      return;
-    }
-    if (activeTotalConnections >= MAX_CONCURRENT_LIVE_SESSIONS) {
-      rejectUpgrade('503 Service Unavailable');
-      return;
-    }
-    const currentIpCount = activeConnectionsByIp.get(clientIp) ?? 0;
-    if (currentIpCount >= MAX_CONCURRENT_LIVE_SESSIONS_PER_IP) {
-      rejectUpgrade('429 Too Many Requests');
-      return;
-    }
-
-    activeTotalConnections += 1;
-    activeConnectionsByIp.set(clientIp, currentIpCount + 1);
-    let released = false;
-    const releaseIpSlot = () => {
-      if (released) return;
-      released = true;
-      activeTotalConnections = Math.max(0, activeTotalConnections - 1);
-      const next = (activeConnectionsByIp.get(clientIp) ?? 1) - 1;
-      if (next <= 0) {
-        activeConnectionsByIp.delete(clientIp);
+    const acquired = wsConnectionGuard.acquire(clientIp);
+    if (!acquired.allowed) {
+      if (acquired.reason === 'global_connection_limit') {
+        rejectUpgrade('503 Service Unavailable');
       } else {
-        activeConnectionsByIp.set(clientIp, next);
+        rejectUpgrade('429 Too Many Requests');
       }
-    };
-    socket.once('close', releaseIpSlot);
+      return;
+    }
+    const releaseSlot = acquired.release;
+    socket.once('close', releaseSlot);
+    socket.once('error', releaseSlot);
 
     wss.handleUpgrade(request, socket, head, (ws) => {
-      ws.once('close', releaseIpSlot);
-      ws.once('error', releaseIpSlot);
+      ws.once('close', releaseSlot);
+      ws.once('error', releaseSlot);
       wss.emit('connection', ws, request);
     });
   });
 
   wss.on('connection', (clientWs: WebSocket, req: http.IncomingMessage) => {
+    activeLiveSessions += 1;
+    defaultMetricsRegistry.setWsActiveSessions(activeLiveSessions);
+    let sessionMetricReleased = false;
+    const releaseSessionMetric = () => {
+      if (sessionMetricReleased) return;
+      sessionMetricReleased = true;
+      activeLiveSessions = Math.max(0, activeLiveSessions - 1);
+      defaultMetricsRegistry.setWsActiveSessions(activeLiveSessions);
+    };
+    clientWs.once('close', releaseSessionMetric);
+    clientWs.once('error', releaseSessionMetric);
+
     void handleClientConnection(
       clientWs,
       req,
@@ -886,6 +912,90 @@ async function handleClientConnection(
   let resolveSessionInit: (() => void) | null = null;
   let activeBridge: SonioxLiveBridgeController | null = null;
   let activeLiveModel: LiveModelId = params.liveModel;
+  type TurnMetricState = {
+    firstInputAt: number;
+    firstOutputAt?: number;
+    sourceLang?: LanguageCode;
+    targetLang?: LanguageCode;
+  };
+  const turnMetricsById = new Map<number, TurnMetricState>();
+  const pruneTurnMetrics = () => {
+    while (turnMetricsById.size > MAX_TRACKED_TURN_METRICS) {
+      const oldest = turnMetricsById.keys().next().value;
+      if (oldest === undefined) break;
+      turnMetricsById.delete(oldest);
+    }
+  };
+  const resolveDefaultMetricLangs = (): {
+    sourceLang?: LanguageCode;
+    targetLang?: LanguageCode;
+  } => {
+    switch (direction) {
+      case 'en-to-th':
+        return { sourceLang: 'en', targetLang: 'th' };
+      case 'th-to-en':
+        return { sourceLang: 'th', targetLang: 'en' };
+      case 'et-to-th':
+        return { sourceLang: 'et', targetLang: 'th' };
+      case 'th-to-et':
+        return { sourceLang: 'th', targetLang: 'et' };
+      case 'auto':
+        return {};
+    }
+  };
+  const recordTurnMetricInput = (
+    turnId: number,
+    meta?: LiveInputTranscriptMeta
+  ) => {
+    const defaults = resolveDefaultMetricLangs();
+    const existing = turnMetricsById.get(turnId);
+    if (!existing) {
+      turnMetricsById.set(turnId, {
+        firstInputAt: Date.now(),
+        sourceLang: meta?.sourceLang ?? defaults.sourceLang,
+        targetLang: meta?.targetLang ?? defaults.targetLang,
+      });
+      pruneTurnMetrics();
+      return;
+    }
+    if (!existing.sourceLang && (meta?.sourceLang ?? defaults.sourceLang)) {
+      existing.sourceLang = meta?.sourceLang ?? defaults.sourceLang;
+    }
+    if (!existing.targetLang && (meta?.targetLang ?? defaults.targetLang)) {
+      existing.targetLang = meta?.targetLang ?? defaults.targetLang;
+    }
+  };
+  const recordTurnMetricOutput = (
+    turnId: number,
+    langs?: { sourceLang?: LanguageCode; targetLang?: LanguageCode }
+  ) => {
+    const entry = turnMetricsById.get(turnId);
+    if (!entry) return;
+    if (!entry.sourceLang && langs?.sourceLang) {
+      entry.sourceLang = langs.sourceLang;
+    }
+    if (!entry.targetLang && langs?.targetLang) {
+      entry.targetLang = langs.targetLang;
+    }
+    if (entry.firstOutputAt !== undefined) return;
+    entry.firstOutputAt = Date.now();
+    defaultMetricsRegistry.observeLiveTtft({
+      provider: getLiveModelSpec(activeLiveModel).provider,
+      languagePair: metricsLanguagePair(entry.sourceLang, entry.targetLang),
+      ttftMs: Math.max(0, entry.firstOutputAt - entry.firstInputAt),
+    });
+  };
+  const recordTurnMetricComplete = (turnId: number, empty?: boolean) => {
+    const entry = turnMetricsById.get(turnId);
+    if (!entry) return;
+    turnMetricsById.delete(turnId);
+    if (empty) return;
+    defaultMetricsRegistry.observeTurnTranslationDuration({
+      provider: getLiveModelSpec(activeLiveModel).provider,
+      languagePair: metricsLanguagePair(entry.sourceLang, entry.targetLang),
+      durationMs: Math.max(0, Date.now() - entry.firstInputAt),
+    });
+  };
   const pendingGatheringSpeakerUpdates = new Map<
     string,
     SanitizedGatheringSpeakerUpdate
@@ -913,6 +1023,17 @@ async function handleClientConnection(
 
   let droppedClientAudioChunks = 0;
   let lastClientAudioDropHealthAt = 0;
+  let lastBinaryFrameRejectLogAt = 0;
+  const logBinaryFrameRejected = (reason: string) => {
+    const now = Date.now();
+    if (now - lastBinaryFrameRejectLogAt < BINARY_AUDIO_REJECT_LOG_THROTTLE_MS) {
+      return;
+    }
+    lastBinaryFrameRejectLogAt = now;
+    console.warn(
+      `[LiveBridge] Dropped binary audio frame (${reason}).`
+    );
+  };
 
   const sendJson = (payload: Record<string, unknown>): boolean => {
     if (
@@ -1053,6 +1174,7 @@ async function handleClientConnection(
     pendingGatheringSpeakerUpdates.clear();
     pendingPreReadyDevConfigUpdate = null;
     pendingPreReadyControlFrames.length = 0;
+    turnMetricsById.clear();
     clearInterval(keepaliveInterval);
     closeBridge();
   };
@@ -1067,8 +1189,35 @@ async function handleClientConnection(
 
   clientWs.on('close', teardownClient);
 
-  clientWs.on('message', (raw) => {
+  clientWs.on('message', (raw, isBinary) => {
     missedClientPongs = 0;
+    if (isBinary) {
+      try {
+        if (
+          !activeBridge ||
+          typeof activeBridge.sendBinaryAudioFrame !== 'function'
+        ) {
+          logBinaryFrameRejected('binary audio is not active');
+          return;
+        }
+        const binaryFrame = Buffer.isBuffer(raw)
+          ? raw
+          : Array.isArray(raw)
+            ? raw
+            : Buffer.from(raw);
+        const result = activeBridge.sendBinaryAudioFrame(binaryFrame);
+        if (!result.accepted) {
+          logBinaryFrameRejected(result.reason);
+          return;
+        }
+        markActivity();
+      } catch (err) {
+        logBinaryFrameRejected(
+          err instanceof Error ? err.message : 'invalid binary frame'
+        );
+      }
+      return;
+    }
     try {
       const parsed: unknown = JSON.parse(wsRawDataToUtf8(raw));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
@@ -1376,6 +1525,7 @@ async function handleClientConnection(
       ...(keyValidation.geminiKey
         ? { geminiApiKey: keyValidation.geminiKey }
         : {}),
+      binaryAudio: params.binaryAudio,
       params: {
         direction: params.direction,
         partnerLang: params.partnerLang,
@@ -1417,6 +1567,7 @@ async function handleClientConnection(
         meta?: LiveInputTranscriptMeta
       ) => {
         markActivity();
+        recordTurnMetricInput(turnId, meta);
         sendJson({
           type: 'inputTranscript',
           text,
@@ -1456,6 +1607,7 @@ async function handleClientConnection(
         outputOptions?: { replaceText?: string }
       ) => {
         markActivity();
+        recordTurnMetricOutput(turnId, langs);
         const replaceText =
           typeof outputOptions?.replaceText === 'string' && outputOptions.replaceText
             ? outputOptions.replaceText
@@ -1471,18 +1623,21 @@ async function handleClientConnection(
             : {}),
         });
       },
-      onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) =>
-        sendJson({
+      onAudioChunk: (audio: string, turnId: number, targetLang?: LanguageCode) => {
+        recordTurnMetricOutput(turnId, targetLang ? { targetLang } : undefined);
+        return sendJson({
           type: 'audio',
           audio,
           turnId,
           ...(targetLang ? { targetLang } : {}),
-        }),
+        });
+      },
       onTurnComplete: (
         empty: boolean | undefined,
         turnId: number,
         meta?: LiveTurnCompleteMeta
       ) => {
+        recordTurnMetricComplete(turnId, empty);
         if (!empty) markActivity();
         protocolGuard.onServerTurnEnded();
         sendJson({
@@ -1634,6 +1789,10 @@ async function handleClientConnection(
         ...(effectiveLiveStt ? { liveStt: effectiveLiveStt } : {}),
         proModel: activeLiveModel,
         proTts: effectiveLiveTts,
+        binaryAudio: bridge.binaryAudio === true,
+        ...(bridge.binaryAudioCapability
+          ? { binaryAudioCapability: bridge.binaryAudioCapability }
+          : {}),
         ...(sttRegion ? { sttRegion } : {}),
         ...(appliedDevConfig && Object.keys(appliedDevConfig).length > 0
           ? { appliedDevConfig }

@@ -231,13 +231,19 @@ function buildLabels(
 
 class CounterFamily {
   private readonly series = new Map<string, SeriesRecord>();
+  readonly name: string;
+  readonly help: string;
+  private readonly labelNames: readonly string[];
 
   constructor(
-    readonly name: string,
-    readonly help: string,
-    private readonly labelNames: readonly string[],
+    name: string,
+    help: string,
+    labelNames: readonly string[],
     initializeUnlabeled = false
   ) {
+    this.name = name;
+    this.help = help;
+    this.labelNames = labelNames;
     if (initializeUnlabeled && labelNames.length === 0) {
       this.series.set('', { labels: {}, value: 0 });
     }
@@ -278,13 +284,19 @@ class CounterFamily {
 
 class GaugeFamily {
   private readonly series = new Map<string, SeriesRecord>();
+  readonly name: string;
+  readonly help: string;
+  private readonly labelNames: readonly string[];
 
   constructor(
-    readonly name: string,
-    readonly help: string,
-    private readonly labelNames: readonly string[],
+    name: string,
+    help: string,
+    labelNames: readonly string[],
     initializeUnlabeled = false
   ) {
+    this.name = name;
+    this.help = help;
+    this.labelNames = labelNames;
     if (initializeUnlabeled && labelNames.length === 0) {
       this.series.set('', { labels: {}, value: 0 });
     }
@@ -317,13 +329,22 @@ class GaugeFamily {
 
 class HistogramFamily {
   private readonly series = new Map<string, HistogramSeriesRecord>();
+  readonly name: string;
+  readonly help: string;
+  private readonly labelNames: readonly string[];
+  readonly buckets: readonly number[];
 
   constructor(
-    readonly name: string,
-    readonly help: string,
-    private readonly labelNames: readonly string[],
-    readonly buckets: readonly number[]
-  ) {}
+    name: string,
+    help: string,
+    labelNames: readonly string[],
+    buckets: readonly number[]
+  ) {
+    this.name = name;
+    this.help = help;
+    this.labelNames = labelNames;
+    this.buckets = buckets;
+  }
 
   observe(labels: Record<string, string>, rawValue: number): void {
     const value = sanitizeDurationMs(rawValue);

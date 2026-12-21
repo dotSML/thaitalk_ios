@@ -45,9 +45,27 @@ REQUIRED_BONJOUR_SERVICES = (
     "_khuu-walkie._udp",
 )
 
-ALLOWED_CARPLAY_ENTITLEMENT_KEYS = (
-    "com.apple.developer.carplay-voice-based-conversation",
+APP_GROUP_ENTITLEMENT_KEY = "com.apple.security.application-groups"
+CARPLAY_ENTITLEMENT_KEY = "com.apple.developer.carplay-voice-based-conversation"
+REQUIRED_APP_GROUP = "group.ee.personal.khuu"
+ALLOWED_APP_ENTITLEMENT_KEYS = (
+    CARPLAY_ENTITLEMENT_KEY,
+    APP_GROUP_ENTITLEMENT_KEY,
 )
+ALLOWED_WIDGET_ENTITLEMENT_KEYS = (APP_GROUP_ENTITLEMENT_KEY,)
+
+ALLOWED_PRIVACY_PURPOSES = (
+    "NSPrivacyCollectedDataTypePurposeAppFunctionality",
+    "NSPrivacyCollectedDataTypePurposeAnalytics",
+    "NSPrivacyCollectedDataTypePurposeProductPersonalization",
+    "NSPrivacyCollectedDataTypePurposeAdvertising",
+    "NSPrivacyCollectedDataTypePurposeOther",
+)
+REQUIRED_APP_PRIVACY_API_REASONS = {
+    "NSPrivacyAccessedAPICategoryUserDefaults": ("CA92.1",),
+    "NSPrivacyAccessedAPICategorySystemBootTime": ("35F9.1",),
+    "NSPrivacyAccessedAPICategoryFileTimestamp": ("C617.1",),
+}
 
 REQUIRED_FONT_FILES = (
     "NotoSansThai-Regular.ttf",
@@ -146,6 +164,178 @@ def _validate_ui_app_fonts(plist_data: dict[str, Any], plist_label: str, fonts_d
             errors.append(f"{plist_label} references missing font file on disk: {fonts_dir / entry}")
     return errors
 
+
+
+def _load_plist_dict(path: Path, label: str) -> tuple[dict[str, Any] | None, list[str]]:
+    if not path.is_file():
+        return None, [f"Missing {label}: {path}"]
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        return None, [f"Invalid plist in {label}: {exc}"]
+    if not isinstance(data, dict):
+        return None, [f"{label} must be a plist <dict/>"]
+    return data, []
+
+
+def _validate_app_entitlements(path: Path, label: str) -> list[str]:
+    ent, errors = _load_plist_dict(path, label)
+    if ent is None:
+        return errors
+    unexpected = sorted(set(ent.keys()) - set(ALLOWED_APP_ENTITLEMENT_KEYS))
+    if unexpected:
+        errors.append(
+            f"{label} may only contain {CARPLAY_ENTITLEMENT_KEY} and "
+            f"{APP_GROUP_ENTITLEMENT_KEY}; remove: {', '.join(unexpected)}"
+        )
+    if CARPLAY_ENTITLEMENT_KEY not in ent:
+        errors.append(
+            f"{label} missing required CarPlay entitlement: {CARPLAY_ENTITLEMENT_KEY}"
+        )
+    elif ent[CARPLAY_ENTITLEMENT_KEY] is not True:
+        errors.append(f"{label} {CARPLAY_ENTITLEMENT_KEY} must be boolean true")
+    if APP_GROUP_ENTITLEMENT_KEY not in ent:
+        errors.append(
+            f"{label} missing required App Group entitlement: {APP_GROUP_ENTITLEMENT_KEY}"
+        )
+    elif ent[APP_GROUP_ENTITLEMENT_KEY] != [REQUIRED_APP_GROUP]:
+        errors.append(
+            f"{label} {APP_GROUP_ENTITLEMENT_KEY} must be exactly "
+            f'["{REQUIRED_APP_GROUP}"]'
+        )
+    return errors
+
+
+def _validate_widget_entitlements(path: Path, label: str) -> list[str]:
+    ent, errors = _load_plist_dict(path, label)
+    if ent is None:
+        return errors
+    unexpected = sorted(set(ent.keys()) - set(ALLOWED_WIDGET_ENTITLEMENT_KEYS))
+    if unexpected:
+        errors.append(
+            f"{label} may only contain {APP_GROUP_ENTITLEMENT_KEY}; "
+            f"remove: {', '.join(unexpected)}"
+        )
+    if APP_GROUP_ENTITLEMENT_KEY not in ent:
+        errors.append(
+            f"{label} missing required App Group entitlement: {APP_GROUP_ENTITLEMENT_KEY}"
+        )
+    elif ent[APP_GROUP_ENTITLEMENT_KEY] != [REQUIRED_APP_GROUP]:
+        errors.append(
+            f"{label} {APP_GROUP_ENTITLEMENT_KEY} must be exactly "
+            f'["{REQUIRED_APP_GROUP}"]'
+        )
+    return errors
+
+
+def _validate_empty_entitlements(path: Path, label: str) -> list[str]:
+    ent, errors = _load_plist_dict(path, label)
+    if ent is None:
+        return errors
+    if len(ent) != 0:
+        keys = ", ".join(sorted(ent.keys()))
+        errors.append(f"{label} must be an empty <dict/>; remove: {keys}")
+    return errors
+
+
+def _validate_privacy_manifest(
+    path: Path,
+    label: str,
+    *,
+    is_widget: bool,
+) -> list[str]:
+    manifest, errors = _load_plist_dict(path, label)
+    if manifest is None:
+        return errors
+
+    if manifest.get("NSPrivacyTracking") is not False:
+        errors.append(f"{label} NSPrivacyTracking must be boolean false")
+    tracking_domains = manifest.get("NSPrivacyTrackingDomains")
+    if not isinstance(tracking_domains, list):
+        errors.append(f"{label} NSPrivacyTrackingDomains must be an array")
+    elif len(tracking_domains) != 0:
+        errors.append(f"{label} NSPrivacyTrackingDomains must be empty")
+
+    collected = manifest.get("NSPrivacyCollectedDataTypes")
+    if not isinstance(collected, list):
+        errors.append(f"{label} NSPrivacyCollectedDataTypes must be an array")
+    else:
+        if is_widget and len(collected) != 0:
+            errors.append(
+                f"{label} NSPrivacyCollectedDataTypes must be empty for the widget extension"
+            )
+        for index, entry in enumerate(collected):
+            prefix = f"{label} NSPrivacyCollectedDataTypes[{index}]"
+            if not isinstance(entry, dict):
+                errors.append(f"{prefix} must be a dictionary")
+                continue
+            data_type = entry.get("NSPrivacyCollectedDataType")
+            if not isinstance(data_type, str) or not data_type.strip():
+                errors.append(f"{prefix} missing NSPrivacyCollectedDataType")
+            for bool_key in (
+                "NSPrivacyCollectedDataTypeLinked",
+                "NSPrivacyCollectedDataTypeTracking",
+            ):
+                if not isinstance(entry.get(bool_key), bool):
+                    errors.append(f"{prefix} {bool_key} must be boolean")
+            if entry.get("NSPrivacyCollectedDataTypeTracking") is True:
+                errors.append(
+                    f"{prefix} NSPrivacyCollectedDataTypeTracking must be false "
+                    "when NSPrivacyTracking is false"
+                )
+            purposes = entry.get("NSPrivacyCollectedDataTypePurposes")
+            if not isinstance(purposes, list) or not purposes:
+                errors.append(
+                    f"{prefix} missing non-empty NSPrivacyCollectedDataTypePurposes array"
+                )
+                continue
+            for purpose in purposes:
+                if not isinstance(purpose, str) or purpose not in ALLOWED_PRIVACY_PURPOSES:
+                    errors.append(f"{prefix} has invalid purpose: {purpose!r}")
+
+    accessed = manifest.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(accessed, list):
+        errors.append(f"{label} NSPrivacyAccessedAPITypes must be an array")
+        accessed = []
+    else:
+        if is_widget and len(accessed) != 0:
+            errors.append(
+                f"{label} NSPrivacyAccessedAPITypes must be empty for the widget extension"
+            )
+        reasons_by_category: dict[str, set[str]] = {}
+        for index, entry in enumerate(accessed):
+            prefix = f"{label} NSPrivacyAccessedAPITypes[{index}]"
+            if not isinstance(entry, dict):
+                errors.append(f"{prefix} must be a dictionary")
+                continue
+            api_type = entry.get("NSPrivacyAccessedAPIType")
+            if not isinstance(api_type, str) or not api_type.strip():
+                errors.append(f"{prefix} missing NSPrivacyAccessedAPIType")
+                continue
+            reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
+            if (
+                not isinstance(reasons, list)
+                or not reasons
+                or not all(isinstance(reason, str) and reason.strip() for reason in reasons)
+            ):
+                errors.append(
+                    f"{prefix} NSPrivacyAccessedAPITypeReasons must be a non-empty list of strings"
+                )
+                continue
+            reasons_by_category.setdefault(api_type, set()).update(reasons)
+        if not is_widget:
+            for category, required_reasons in REQUIRED_APP_PRIVACY_API_REASONS.items():
+                if category not in reasons_by_category:
+                    errors.append(
+                        f"{label} NSPrivacyAccessedAPITypes missing required category: {category}"
+                    )
+                    continue
+                for reason in required_reasons:
+                    if reason not in reasons_by_category[category]:
+                        errors.append(
+                            f"{label} NSPrivacyAccessedAPITypes {category} missing required reason: {reason}"
+                        )
+    return errors
 
 
 def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
@@ -354,22 +544,16 @@ def validate_repo(repo_root: Path) -> list[str]:
     fonts_dir = repo_root / "Khuu" / "Resources" / "Fonts"
 
     entitlements_path = repo_root / "Khuu" / "App" / "Khuu.entitlements"
-    if not entitlements_path.is_file():
-        errors.append(f"Missing entitlements file: {entitlements_path}")
-    else:
-        ent = plistlib.loads(entitlements_path.read_bytes())
-        if not isinstance(ent, dict):
-            errors.append("Khuu.entitlements must be a plist <dict/>")
-        else:
-            unexpected = sorted(set(ent.keys()) - set(ALLOWED_CARPLAY_ENTITLEMENT_KEYS))
-            if unexpected:
-                errors.append(
-                    "Khuu.entitlements may only contain the CarPlay voice-based conversational entitlement; "
-                    f"remove: {', '.join(unexpected)}"
-                )
-            for key in ALLOWED_CARPLAY_ENTITLEMENT_KEYS:
-                if key in ent and ent[key] is not True:
-                    errors.append(f"Khuu.entitlements {key} must be boolean true")
+    errors.extend(_validate_app_entitlements(entitlements_path, "Khuu.entitlements"))
+
+    sideload_entitlements_path = (
+        repo_root / "Khuu" / "App" / "Khuu.Sideload.entitlements"
+    )
+    errors.extend(
+        _validate_empty_entitlements(
+            sideload_entitlements_path, "Khuu/App/Khuu.Sideload.entitlements"
+        )
+    )
 
     info_plist_path = repo_root / "Khuu" / "App" / "Info.plist"
     if not info_plist_path.is_file():
@@ -379,6 +563,10 @@ def validate_repo(repo_root: Path) -> list[str]:
         for key in REQUIRED_PRIVACY_KEYS:
             if not isinstance(info.get(key), str) or not info[key].strip():
                 errors.append(f"Info.plist missing privacy key: {key}")
+        if info.get("ITSAppUsesNonExemptEncryption") is not False:
+            errors.append(
+                "Info.plist must set ITSAppUsesNonExemptEncryption=false"
+            )
 
         bonjour = info.get("NSBonjourServices", [])
         if not isinstance(bonjour, list):
@@ -435,12 +623,34 @@ def validate_repo(repo_root: Path) -> list[str]:
                 )
 
     widget_ent_path = repo_root / "KhuuWidgets" / "KhuuWidgets.entitlements"
-    if not widget_ent_path.is_file():
-        errors.append(f"Missing widget entitlements file: {widget_ent_path}")
-    else:
-        w_ent = plistlib.loads(widget_ent_path.read_bytes())
-        if not isinstance(w_ent, dict) or len(w_ent) != 0:
-            errors.append("KhuuWidgets.entitlements must be an empty <dict/> for Free Apple ID / SideStore")
+    errors.extend(
+        _validate_widget_entitlements(widget_ent_path, "KhuuWidgets.entitlements")
+    )
+
+    widget_sideload_entitlements_path = (
+        repo_root / "KhuuWidgets" / "KhuuWidgets.Sideload.entitlements"
+    )
+    errors.extend(
+        _validate_empty_entitlements(
+            widget_sideload_entitlements_path,
+            "KhuuWidgets/KhuuWidgets.Sideload.entitlements",
+        )
+    )
+
+    errors.extend(
+        _validate_privacy_manifest(
+            repo_root / "Khuu" / "App" / "PrivacyInfo.xcprivacy",
+            "Khuu/App/PrivacyInfo.xcprivacy",
+            is_widget=False,
+        )
+    )
+    errors.extend(
+        _validate_privacy_manifest(
+            repo_root / "KhuuWidgets" / "PrivacyInfo.xcprivacy",
+            "KhuuWidgets/PrivacyInfo.xcprivacy",
+            is_widget=True,
+        )
+    )
 
     widget_info_path = repo_root / "KhuuWidgets" / "Info.plist"
     if not widget_info_path.is_file():

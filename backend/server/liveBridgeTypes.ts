@@ -1,6 +1,11 @@
 import type { GoogleGenAI, LiveServerMessage } from '@google/genai';
 import type { WebSocket } from 'ws';
 import type { OpenGeminiTranscribeSessionFn } from './geminiTranscribeSttSession.ts';
+import type { LiveBinaryAudioFrameInput } from './httpSecurity.ts';
+import type {
+  LiveBinaryAudioCapability,
+  LiveBinaryAudioIngestResult,
+} from './unifiedLiveBridge.ts';
 import type {
   ContextMessage,
   GatheringSpeakerProfile,
@@ -180,6 +185,14 @@ export interface SonioxLiveBridgeController {
   ) => LiveDevConfigUpdateResult;
   getAppliedDevConfig?: () => Partial<ServerDevConfig>;
   getSttRegion?: () => 'eu' | 'global' | null;
+  /** Additive negotiated `binaryAudio=1` capability state (Track H). */
+  readonly binaryAudio?: boolean;
+  /** Additive KPA1 capability metadata surfaced on the ready frame. */
+  readonly binaryAudioCapability?: LiveBinaryAudioCapability;
+  /** Ingests one client KPA1 binary audio frame; absent on legacy controllers. */
+  sendBinaryAudioFrame?: (
+    frame: LiveBinaryAudioFrameInput
+  ) => LiveBinaryAudioIngestResult;
   close: () => void;
 }
 
@@ -282,6 +295,8 @@ export interface ConnectUnifiedLiveBridgeOptions {
   apiKey: string;
   geminiApiKey?: string;
   params: SonioxLiveSessionParams;
+  /** Negotiated `binaryAudio=1` client capability; defaults to false. */
+  binaryAudio?: boolean;
   isAborted: () => boolean;
   onInputTranscript: (
     text: string,

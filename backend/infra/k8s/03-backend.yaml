@@ -15,6 +15,13 @@ data:
   DISABLE_CLIENT_DEV_CONFIG: "1"
   # Default deny Walkie member tokens on AI/live routes; set to "1" only as a temporary rollout bridge.
   ALLOW_WALKIE_TOKEN_FOR_AI: "0"
+  # Walkie session policy defaults are resolved in code; override here only when needed:
+  # WALKIE_ROOM_IDLE_TTL_MS: "86400000"               # 24h idle eviction (clamp 1m..30d)
+  # WALKIE_ROOM_MAX_LIFETIME_MS: "604800000"          # 7d hard room age cap (clamp 1m..90d)
+  # WALKIE_MAX_MESSAGES_PER_ROOM: "200"               # retained messages per room (clamp 1..2000)
+  # WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS: "150000" # offline presence timeout (clamp 1m..24h)
+  # Notification webhook is capability-gated and disabled unless ENABLE_APNS="true" with
+  # a public HTTPS APNS_WEBHOOK_URL and APNS_BEARER_TOKEN in Secret/khuu-secrets.
   APP_URL: "https://khuu.sml.ee"
   # Removed intentionally (BE-3): leave the Soniox WS URL and transcription fallback
   # model overrides unset so EU/Global regional hedging and in-code Helium fallback stay active.

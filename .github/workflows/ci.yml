@@ -109,6 +109,11 @@ jobs:
         working-directory: backend
         run: npm run lint
 
+      - name: Run offline eval gate
+        if: steps.backend-changes.outputs.changed == 'true'
+        working-directory: backend
+        run: npm run eval:gate
+
       - name: Test backend
         if: steps.backend-changes.outputs.changed == 'true'
         working-directory: backend

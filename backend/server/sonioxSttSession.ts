@@ -7,6 +7,7 @@ import {
   type SonioxStreamMessage,
 } from './shared/utils/sonioxLiveLogic.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
+import { defaultMetricsRegistry } from './metrics.ts';
 import type { LiveSttSession, SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { terminateSocketQuietly, type SonioxRegion } from './sonioxTtsClient.ts';
 
@@ -1945,6 +1946,7 @@ export class SonioxSttSession implements LiveSttSession {
     previousWs: WebSocket | null
   ): Promise<boolean> {
     if (!this.reconnectToken || !this.reconnectUrl) return false;
+    defaultMetricsRegistry.incSonioxReconnect();
     this.nativeRecoveryInFlight = true;
     let conn: VerifiedReconnectConnection | null = null;
     try {
@@ -2044,6 +2046,7 @@ export class SonioxSttSession implements LiveSttSession {
       // No usable reconnect metadata, or reconnect was rejected/timed out:
       // fall back to the normal fresh start handshake (without reconnect fields).
       this.resetRecoveryState();
+      defaultMetricsRegistry.incSonioxReconnect();
       const freshConfig = sanitizeSonioxStartConfig(this.buildStartConfig());
       const freshJson = JSON.stringify(freshConfig);
       this.handlers?.onBeforeAsrStallSwap();
@@ -2184,6 +2187,7 @@ export class SonioxSttSession implements LiveSttSession {
       const freshConfig =
         freshCandidateConfig ?? sanitizeSonioxStartConfig(this.buildStartConfig());
       const freshConfigJson = JSON.stringify(freshConfig);
+      defaultMetricsRegistry.incSonioxReconnect();
       const nextConn = await openSonioxSttWithFallback({
         apiKey: this.apiKey,
         startConfig: freshConfig,
