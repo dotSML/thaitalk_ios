@@ -98,6 +98,7 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     var onRttMeasured: (@Sendable (Double) -> Void)? { get set }
     var onDisconnected: (@Sendable (String?) -> Void)? { get set }
     var onReconnecting: (@Sendable (Int) -> Void)? { get set }
+    var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? { get set }
     var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? { get set }
 
     func connect(options: LiveSessionStartOptions)
@@ -107,11 +108,26 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     func forceReconnect()
     func forceReconnect(reason: LiveReconnectReason)
     func send(_ frame: ClientLiveFrame)
+    func currentRecoverySnapshot() -> WebSocketRecoverySnapshot
+    func outboundBufferHealth() -> OutboundBufferHealth
 }
 
 public extension LiveWebSocketProviding {
     func forceReconnect(reason: LiveReconnectReason) {
         forceReconnect()
+    }
+
+    var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
+        WebSocketRecoverySnapshot(phase: .idle)
+    }
+
+    func outboundBufferHealth() -> OutboundBufferHealth {
+        .empty
     }
 }
 
@@ -122,19 +138,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     private static let pingIntervalSeconds: Double = 25.0
     private static let pongTimeoutSeconds: Double = 10.0
     private static let maxInFlightSends = 8
-    private static let maxPendingAudioFrames = 64
-    private static let maxPendingAudioBytes = 120_000
-
-    private struct OutgoingFrame: Sendable {
-        let text: String
-        let isAudio: Bool
-        let byteLength: Int
-    }
+    private static let maxBufferedOutboundFrames = ManualTurnResilience.reconnectAudioMaxFrames
+    private static let maxBufferedOutboundBytes = ManualTurnResilience.reconnectAudioMaxBytes
+    private static let maxBufferedAudioDurationMs = ManualTurnResilience.reconnectAudioMaxDurationMs
 
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
         var receiveLoopTask: Task<Void, Never>?
         var pingLoopTask: Task<Void, Never>?
+        var handshakeWatchdogTask: Task<Void, Never>?
         var lastPingSentUptime: TimeInterval = 0
         var awaitingPongSinceUptime: TimeInterval? = nil
         var lastFrameReceivedUptime: TimeInterval = 0
@@ -146,16 +158,28 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
         var connectedAtUptime: TimeInterval = 0
+        var socketOpenedAtUptime: TimeInterval = 0
+        var awaitingReady: Bool = false
         var lastForceReconnectUptime: TimeInterval = 0
         var lastSocketInputSampleRate: Int = 0
         var lastServerErrorMessage: String?
         var inFlightSends: Int = 0
         var handshakePending: Bool = false
-        var pendingFrames: [OutgoingFrame] = []
+        var outboundBuffer = BoundedOutboundRingBuffer(
+            maxFrames: LiveWebSocketClient.maxBufferedOutboundFrames,
+            maxBytes: LiveWebSocketClient.maxBufferedOutboundBytes,
+            maxDurationMs: LiveWebSocketClient.maxBufferedAudioDurationMs
+        )
+        var inFlightFrames: [BufferedOutboundFrame] = []
+        var nextFrameSequence: UInt64 = 0
+        var turnReplayGuard = TurnReplayGuard(maxEntries: 512)
+        var recoveryPhase: WebSocketRecoveryPhase = .idle
+        var recoveryMessage: String?
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
         var onReconnecting: (@Sendable (Int) -> Void)?
+        var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
     }
 
     private let keychain: KeychainStore
@@ -185,9 +209,68 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         set { lock.withLock { $0.onReconnecting = newValue } }
     }
 
+    public var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { lock.withLock { $0.onRecoveryStateChange } }
+        set { lock.withLock { $0.onRecoveryStateChange = newValue } }
+    }
+
     public var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
         get { lock.withLock { $0.optionsProvider } }
         set { lock.withLock { $0.optionsProvider = newValue } }
+    }
+
+    public func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
+        lock.withLock { state in
+            WebSocketRecoverySnapshot(
+                phase: state.recoveryPhase,
+                attempt: state.reconnectAttempt,
+                maxAttempts: Self.maxReconnectAttempts,
+                retryDelaySeconds: nil,
+                isTerminal: state.recoveryPhase.isTerminal,
+                shouldClearTransientState: state.recoveryPhase.isTerminal
+                    || state.recoveryPhase == .idle,
+                message: state.recoveryMessage
+            )
+        }
+    }
+
+    public func outboundBufferHealth() -> OutboundBufferHealth {
+        lock.withLock { $0.outboundBuffer.health() }
+    }
+
+    private static func recoverySnapshot(
+        phase: WebSocketRecoveryPhase,
+        attempt: Int,
+        retryDelaySeconds: Double? = nil,
+        message: String? = nil
+    ) -> WebSocketRecoverySnapshot {
+        WebSocketRecoverySnapshot(
+            phase: phase,
+            attempt: attempt,
+            maxAttempts: maxReconnectAttempts,
+            retryDelaySeconds: retryDelaySeconds,
+            isTerminal: phase.isTerminal,
+            shouldClearTransientState: phase.isTerminal || phase == .idle,
+            message: message
+        )
+    }
+
+    private func isGenerationCurrent(_ generation: UInt64, requireOpen: Bool = false) -> Bool {
+        lock.withLock { state in
+            state.activeGeneration == generation && (!requireOpen || !state.isExplicitlyClosed)
+        }
+    }
+
+    private func emitRecoverySnapshot(
+        _ snapshot: WebSocketRecoverySnapshot,
+        generation: UInt64
+    ) {
+        let callback: (@Sendable (WebSocketRecoverySnapshot) -> Void)? = lock.withLock { state in
+            guard state.activeGeneration == generation,
+                  state.recoveryPhase == snapshot.phase else { return nil }
+            return state.onRecoveryStateChange
+        }
+        callback?(snapshot)
     }
 
     public init(keychain: KeychainStore, session: URLSession? = nil) {
@@ -210,7 +293,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     deinit {
-        shutdownWithoutCallbacks()
+        _ = shutdownWithoutCallbacks()
         if ownsSession {
             session.invalidateAndCancel()
         }
@@ -225,8 +308,14 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     public func connect(options: LiveSessionStartOptions) {
-        let (gen, oldTask, oldRecv, oldPing, oldSleep) = lock.withLock {
-            state -> (UInt64, URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+        let info: (
+            UInt64,
+            URLSessionWebSocketTask?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            Task<Void, Never>?,
+            Task<Void, Never>?
+        ) = lock.withLock { state in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = false
             state.didEmitFatalError = false
@@ -234,66 +323,112 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastOptions = options
             state.reconnectAttempt = 0
             state.connectedAtUptime = 0
+            state.socketOpenedAtUptime = 0
+            state.awaitingReady = false
             state.lastForceReconnectUptime = 0
             state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = false
-            state.pendingFrames.removeAll(keepingCapacity: false)
+            state.outboundBuffer.reset()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.nextFrameSequence = 0
+            state.turnReplayGuard.reset()
+            state.recoveryPhase = .connecting
+            state.recoveryMessage = nil
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
+            let h = state.handshakeWatchdogTask
             let s = state.reconnectSleepTask
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
+            state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
-            return (state.activeGeneration, t, r, p, s)
+            return (state.activeGeneration, t, r, p, h, s)
         }
+        let (gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep) = info
         oldSleep?.cancel()
         oldRecv?.cancel()
         oldPing?.cancel()
+        oldWatchdog?.cancel()
         oldTask?.cancel(with: .normalClosure, reason: nil)
+        emitRecoverySnapshot(
+            Self.recoverySnapshot(phase: .connecting, attempt: 0),
+            generation: gen
+        )
         openSocket(options: options, generation: gen)
     }
 
     public func disconnect() {
-        shutdownWithoutCallbacks()
+        let (generation, recoveryCb, snapshot) = shutdownWithoutCallbacks()
+        if isGenerationCurrent(generation, requireOpen: false) {
+            recoveryCb?(snapshot)
+        }
     }
 
-    private func shutdownWithoutCallbacks() {
-        let (task, recv, ping, sleepTask) = lock.withLock {
-            state -> (URLSessionWebSocketTask?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+    @discardableResult
+    private func shutdownWithoutCallbacks() -> (
+        UInt64,
+        (@Sendable (WebSocketRecoverySnapshot) -> Void)?,
+        WebSocketRecoverySnapshot
+    ) {
+        let (generation, task, recv, ping, watchdog, sleepTask, recoveryCb) = lock.withLock {
+            state -> (
+                UInt64,
+                URLSessionWebSocketTask?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                Task<Void, Never>?,
+                (@Sendable (WebSocketRecoverySnapshot) -> Void)?
+            ) in
             state.activeGeneration &+= 1
             state.isExplicitlyClosed = true
             state.lastOptions = nil
             state.connectedAtUptime = 0
+            state.socketOpenedAtUptime = 0
+            state.awaitingReady = false
             state.lastServerErrorMessage = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = false
-            state.pendingFrames.removeAll(keepingCapacity: false)
+            state.outboundBuffer.reset()
+            state.inFlightFrames.removeAll(keepingCapacity: false)
+            state.turnReplayGuard.reset()
+            state.recoveryPhase = .idle
+            state.recoveryMessage = nil
             let t = state.task
             let r = state.receiveLoopTask
             let p = state.pingLoopTask
+            let h = state.handshakeWatchdogTask
             let s = state.reconnectSleepTask
+            let recoveryCb = state.onRecoveryStateChange
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
+            state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
-            return (t, r, p, s)
+            return (state.activeGeneration, t, r, p, h, s, recoveryCb)
         }
         sleepTask?.cancel()
         recv?.cancel()
         ping?.cancel()
+        watchdog?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
+        return (generation, recoveryCb, Self.recoverySnapshot(phase: .idle, attempt: 0))
     }
 
     /// Cancels exponential backoff and reconnects immediately when NetworkMonitor sees connectivity return.
     public func reconnectNowIfWaiting() {
-        let retryInfo: (LiveSessionStartOptions, UInt64, Task<Void, Never>?)? = lock.withLock { state in
+        let retryInfo: (
+            LiveSessionStartOptions,
+            UInt64,
+            Task<Void, Never>?
+        )? = lock.withLock { state in
             guard !state.isExplicitlyClosed,
                   state.task == nil,
                   let fallback = state.lastOptions,
@@ -306,14 +441,23 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.reconnectSleepTask = nil
             state.reconnectAttempt = 0
             state.connectedAtUptime = 0
+            state.socketOpenedAtUptime = 0
+            state.awaitingReady = false
             state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
-            state.pendingFrames.removeAll(keepingCapacity: false)
+            state.recoveryPhase = .reconnecting
+            state.recoveryMessage = nil
+            // Keep bounded outbound PCM/manual boundaries so a transient network return
+            // resumes the in-flight utterance instead of discarding it.
             state.activeGeneration &+= 1
             return (opts, state.activeGeneration, sleepTask)
         }
         guard let (opts, gen, sleepTask) = retryInfo else { return }
         sleepTask?.cancel()
+        emitRecoverySnapshot(
+            Self.recoverySnapshot(phase: .reconnecting, attempt: 0),
+            generation: gen
+        )
         openSocket(options: opts, generation: gen)
     }
 
@@ -330,6 +474,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             Task<Void, Never>?,
             Task<Void, Never>?,
             Task<Void, Never>?,
+            Task<Void, Never>?,
             (@Sendable (Int) -> Void)?
         )? = lock.withLock { state in
             guard !state.isExplicitlyClosed,
@@ -339,41 +484,86 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let opts = state.optionsProvider?() ?? fallback
             let sampleRateChanged = state.lastSocketInputSampleRate != 0
                 && state.lastSocketInputSampleRate != opts.inputSampleRate
-            let bypassCooldown = reason == .serverConfigChanged
+            let configReconnect = reason == .serverConfigChanged
                 || reason == .sampleRateChanged
-                || reason == .networkChanged
+                || sampleRateChanged
+            // With no live socket (backoff wait or degraded/offline after budget exhaustion),
+            // always allow an immediate reopen on network-return/foreground/retry triggers.
+            let bypassCooldown = configReconnect || state.task == nil
             let nowUptime = ProcessInfo.processInfo.systemUptime
-            guard bypassCooldown || sampleRateChanged || WebSocketReconnectPolicy.shouldAllowForceReconnect(
+            let cooldownSeconds: Double
+            switch reason {
+            case .serverConfigChanged, .sampleRateChanged:
+                // Config/sample-rate transitions must apply immediately.
+                cooldownSeconds = 0
+            case .networkChanged:
+                cooldownSeconds = WebSocketReconnectPolicy.networkTransitionCooldownSeconds
+            case .userRequested, .watchdog:
+                cooldownSeconds = WebSocketReconnectPolicy.forceReconnectCooldownSeconds
+            }
+            guard bypassCooldown || WebSocketReconnectPolicy.shouldAllowForceReconnect(
                 lastForceReconnectUptime: state.lastForceReconnectUptime,
-                nowUptime: nowUptime
+                nowUptime: nowUptime,
+                cooldownSeconds: cooldownSeconds
             ) else { return nil }
             state.lastForceReconnectUptime = nowUptime
             state.lastOptions = opts
             state.connectedAtUptime = 0
+            state.socketOpenedAtUptime = 0
+            state.awaitingReady = false
             state.lastServerErrorMessage = nil
             let oldTask = state.task
             let oldRecv = state.receiveLoopTask
             let oldPing = state.pingLoopTask
+            let oldWatchdog = state.handshakeWatchdogTask
             let oldSleep = state.reconnectSleepTask
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
+            state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
+            if configReconnect {
+                // Sample-rate/server-config changes invalidate previously captured PCM.
+                state.outboundBuffer.reset()
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.turnReplayGuard.reset()
+            } else {
+                Self.requeueInFlightFramesLocked(&state)
+            }
             state.inFlightSends = 0
             state.handshakePending = false
-            state.pendingFrames.removeAll(keepingCapacity: false)
             state.reconnectAttempt = 1
+            state.recoveryPhase = .reconnecting
+            state.recoveryMessage = nil
             state.activeGeneration &+= 1
-            return (opts, state.activeGeneration, oldTask, oldRecv, oldPing, oldSleep, state.onReconnecting)
+            return (
+                opts,
+                state.activeGeneration,
+                oldTask,
+                oldRecv,
+                oldPing,
+                oldWatchdog,
+                oldSleep,
+                state.onReconnecting
+            )
         }
-        guard let (opts, gen, oldTask, oldRecv, oldPing, oldSleep, onReconnecting) = info else { return }
+        guard let (opts, gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep, onReconnecting) = info else {
+            return
+        }
         oldSleep?.cancel()
         oldRecv?.cancel()
         oldPing?.cancel()
+        oldWatchdog?.cancel()
         oldTask?.cancel(with: .goingAway, reason: nil)
-        onReconnecting?(1)
+        emitRecoverySnapshot(
+            Self.recoverySnapshot(phase: .reconnecting, attempt: 1),
+            generation: gen
+        )
+        if isGenerationCurrent(gen, requireOpen: true) {
+            onReconnecting?(1)
+        }
         openSocket(options: opts, generation: gen)
     }
 
@@ -383,87 +573,99 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         init(_ task: URLSessionWebSocketTask) { self.task = task }
     }
 
-    private static func appendPendingFrameLocked(
-        _ frame: OutgoingFrame,
-        into state: inout State
-    ) {
-        state.pendingFrames.append(frame)
-        guard frame.isAudio else { return }
-        var audioFrames = 0
-        var audioBytes = 0
-        for pending in state.pendingFrames where pending.isAudio {
-            audioFrames += 1
-            audioBytes += pending.byteLength
-        }
-        // Evict the OLDEST queued audio when backpressured so the upstream stream keeps
-        // the newest speech instead of accumulating seconds of stale audio or dropping
-        // the current utterance. Control frames remain ordered and are never evicted.
-        while audioFrames > Self.maxPendingAudioFrames
-            || (audioBytes > Self.maxPendingAudioBytes && audioFrames > 1) {
-            guard let idx = state.pendingFrames.firstIndex(where: { $0.isAudio }) else { break }
-            let removed = state.pendingFrames.remove(at: idx)
-            audioFrames -= 1
-            audioBytes -= removed.byteLength
-        }
+    private static func requeueInFlightFramesLocked(_ state: inout State) {
+        let inFlight = state.inFlightFrames
+        state.inFlightFrames.removeAll(keepingCapacity: false)
+        guard !inFlight.isEmpty else { return }
+        state.outboundBuffer.prepend(contentsOf: inFlight)
     }
 
     private static func dequeueFrameLocked(
         _ state: inout State,
         task: URLSessionWebSocketTask,
         generation: UInt64
-    ) -> (TaskBox, UInt64, String)? {
+    ) -> (TaskBox, UInt64, BufferedOutboundFrame)? {
         guard !state.handshakePending,
-              !state.pendingFrames.isEmpty,
-              state.inFlightSends < Self.maxInFlightSends else {
+              state.inFlightSends < Self.maxInFlightSends,
+              let next = state.outboundBuffer.popFirst() else {
             return nil
         }
-        let next = state.pendingFrames.removeFirst()
         state.inFlightSends += 1
-        return (TaskBox(task), generation, next.text)
+        state.inFlightFrames.append(next)
+        return (TaskBox(task), generation, next)
+    }
+
+    private static func classifyFrame(
+        _ frame: ClientLiveFrame,
+        sampleRate: Int
+    ) -> (isAudio: Bool, isTurnBoundary: Bool, durationMs: Double) {
+        switch frame {
+        case .audio(let base64):
+            return (
+                true,
+                false,
+                BoundedOutboundRingBuffer.estimatedPcmDurationMs(
+                    base64: base64,
+                    sampleRate: Double(max(1, sampleRate))
+                )
+            )
+        case .activityStart, .activityEnd, .audioStreamEnd:
+            return (false, true, 0)
+        default:
+            return (false, false, 0)
+        }
     }
 
     public func send(_ frame: ClientLiveFrame) {
-        guard let text = try? frame.encodeJSON() else { return }
-        let isAudio: Bool
-        if case .audio = frame {
-            isAudio = true
-        } else {
-            isAudio = false
-        }
-
-        let target: (TaskBox, UInt64, String)? = lock.withLock { state in
-            guard !state.isExplicitlyClosed, let task = state.task else { return nil }
-            Self.appendPendingFrameLocked(
-                OutgoingFrame(
-                    text: text,
-                    isAudio: isAudio,
-                    byteLength: isAudio ? text.utf8.count : 0
-                ),
-                into: &state
+        guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
+        let target: (TaskBox, UInt64, BufferedOutboundFrame)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed else { return nil }
+            let canBufferForReconnect = state.task != nil
+                || state.recoveryPhase == .connecting
+                || state.recoveryPhase == .reconnecting
+            guard canBufferForReconnect else { return nil }
+            let sampleRate = state.lastSocketInputSampleRate > 0
+                ? state.lastSocketInputSampleRate
+                : 16_000
+            let metadata = Self.classifyFrame(frame, sampleRate: sampleRate)
+            state.nextFrameSequence &+= 1
+            let buffered = BufferedOutboundFrame(
+                payload: text,
+                isAudio: metadata.isAudio,
+                isTurnBoundary: metadata.isTurnBoundary,
+                byteCount: text.utf8.count,
+                durationMs: metadata.durationMs,
+                sequence: state.nextFrameSequence
             )
-            guard !state.handshakePending else { return nil }
+            state.outboundBuffer.append(buffered)
+            guard let task = state.task, !state.handshakePending else { return nil }
             return Self.dequeueFrameLocked(
                 &state,
                 task: task,
                 generation: state.activeGeneration
             )
         }
-        guard let (box, gen, payload) = target else { return }
-        transmit(payload, box: box, generation: gen)
+        guard let (box, gen, buffered) = target else { return }
+        transmit(buffered, box: box, generation: gen)
     }
 
-    private func transmit(_ text: String, box: TaskBox, generation: UInt64) {
+    private func transmit(_ frame: BufferedOutboundFrame, box: TaskBox, generation: UInt64) {
         sendCallQueue.async { [weak self] in
             guard let self else { return }
-            box.task.send(.string(text)) { [weak self] err in
+            box.task.send(.string(frame.payload)) { [weak self] err in
                 guard let self else { return }
                 if let err {
                     self.handleSendError(err, task: box.task, generation: generation)
                     return
                 }
-                let next: (TaskBox, UInt64, String)? = self.lock.withLock { state in
+                let next: (TaskBox, UInt64, BufferedOutboundFrame)? = self.lock.withLock { state in
                     guard state.activeGeneration == generation,
                           state.task === box.task else { return nil }
+                    if let index = state.inFlightFrames.firstIndex(where: {
+                        $0.sequence == frame.sequence
+                    }) {
+                        state.inFlightFrames.remove(at: index)
+                    }
                     state.inFlightSends = max(0, state.inFlightSends - 1)
                     guard !state.isExplicitlyClosed, let task = state.task else { return nil }
                     return Self.dequeueFrameLocked(
@@ -524,26 +726,51 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     /// Computes jittered exponential backoff delay in seconds for reconnect attempt `attempt` (1-based).
     public static func reconnectBackoffSeconds(attempt: Int, jitterFactor: Double? = nil) -> Double {
-        let base = min(12.0, pow(1.6, Double(max(1, attempt))))
-        let jitter = jitterFactor ?? Double.random(in: 0.8...1.2)
-        return base * max(0.5, min(1.5, jitter))
+        WebSocketReconnectPolicy.backoffSeconds(
+            attempt: attempt,
+            maxDelaySeconds: 12.0,
+            jitterFactor: jitterFactor
+        )
+    }
+
+    /// Decodes one raw Live WS payload. Malformed frames return nil so callers only refresh
+    /// liveness/watchdogs after a successful decode.
+    internal static func decodeServerFrame(from data: Data) -> ServerLiveFrame? {
+        try? ServerLiveFrame.decode(from: data)
     }
 
     private func openSocket(options: LiveSessionStartOptions, generation: UInt64) {
         let baseURL = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = (baseURL?.isEmpty == false) ? baseURL! : LocalPersistence.defaultServerURL
         guard let url = Self.buildWebSocketURL(baseURLString: effectiveBase, options: options) else {
-            let cb = lock.withLock { state -> (@Sendable (String?) -> Void)? in
-                guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
+            let (cb, snapshot): ((@Sendable (String?) -> Void)?, WebSocketRecoverySnapshot?) = lock.withLock { state in
+                guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                    return (nil, nil)
+                }
                 state.isExplicitlyClosed = true
-                return state.onDisconnected
+                state.awaitingReady = false
+                state.outboundBuffer.reset()
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.recoveryPhase = .degraded
+                state.recoveryMessage = "Invalid server URL."
+                let snapshot = Self.recoverySnapshot(
+                    phase: .degraded,
+                    attempt: state.reconnectAttempt,
+                    message: "Invalid server URL."
+                )
+                return (state.onDisconnected, snapshot)
             }
-            cb?("Invalid server URL.")
+            if let snapshot {
+                emitRecoverySnapshot(snapshot, generation: generation)
+            }
+            if isGenerationCurrent(generation, requireOpen: false) {
+                cb?("Invalid server URL.")
+            }
             return
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = WebSocketReconnectPolicy.connectTimeoutSeconds
         if let token = keychain.readString(for: .backendAPIToken)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -563,12 +790,18 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let prev = state.task
             state.task = wsTask
             state.connectedAtUptime = 0
+            state.socketOpenedAtUptime = ProcessInfo.processInfo.systemUptime
+            state.awaitingReady = true
             state.lastSocketInputSampleRate = options.inputSampleRate
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = true
-            state.pendingFrames.removeAll(keepingCapacity: false)
+            // A new socket is a new server bridge/turn-id session; stale replay signatures
+            // from the previous connection must not suppress its first legitimate turn.
+            state.turnReplayGuard.reset()
+            // Deliberately keep outboundBuffer: PCM audio + manual turn boundaries buffered
+            // during a transient reconnect are flushed after sessionInit in FIFO order.
             return (true, prev)
         }
         displacedTask?.cancel(with: .goingAway, reason: nil)
@@ -604,7 +837,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     }
                 }
             }
-            let next: (TaskBox, UInt64, String)? = self.lock.withLock { state in
+            let next: (TaskBox, UInt64, BufferedOutboundFrame)? = self.lock.withLock { state in
                 guard state.activeGeneration == generation,
                       !state.isExplicitlyClosed,
                       state.task === taskBox.task else { return nil }
@@ -624,17 +857,23 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             guard let self else { return }
             await self.runPingLoop(task: taskBox.task, generation: generation)
         }
+        let handshakeTask = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.runHandshakeWatchdog(task: taskBox.task, generation: generation)
+        }
         let attached = lock.withLock { state -> Bool in
             guard state.activeGeneration == generation, !state.isExplicitlyClosed, state.task === wsTask else {
                 return false
             }
             state.receiveLoopTask = receiveTask
             state.pingLoopTask = pingTask
+            state.handshakeWatchdogTask = handshakeTask
             return true
         }
         if !attached {
             receiveTask.cancel()
             pingTask.cancel()
+            handshakeTask.cancel()
             wsTask.cancel(with: .normalClosure, reason: nil)
         }
     }
@@ -662,19 +901,20 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 @unknown default:
                     continue
                 }
-                let receivedAt = ProcessInfo.processInfo.systemUptime
-                lock.withLock { state in
-                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return }
-                    state.lastFrameReceivedUptime = receivedAt
+                // Decode BEFORE refreshing liveness so malformed/noise frames cannot reset
+                // pong, handshake, or stream watchdogs.
+                guard let frame = Self.decodeServerFrame(from: data) else {
+                    logger.debug("Ignoring malformed Live WebSocket frame")
+                    continue
                 }
-                guard let frame = try? ServerLiveFrame.decode(from: data) else { continue }
+                let receivedAt = ProcessInfo.processInfo.systemUptime
 
                 if case .pong = frame {
-                    let (rtt, rttCb, frameCb) = lock.withLock {
-                        state -> (Double?, (@Sendable (Double) -> Void)?, (@Sendable (ServerLiveFrame) -> Void)?) in
+                    let (rtt, rttCb, frameCb): (Double?, (@Sendable (Double) -> Void)?, (@Sendable (ServerLiveFrame) -> Void)?) = lock.withLock { state in
                         guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
                             return (nil, nil, nil)
                         }
+                        state.lastFrameReceivedUptime = receivedAt
                         state.awaitingPongSinceUptime = nil
                         let onFrame = state.onFrame
                         guard state.lastPingSentUptime > 0 else { return (nil, nil, onFrame) }
@@ -682,37 +922,132 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.lastPingSentUptime = 0
                         return (ms, state.onRttMeasured, onFrame)
                     }
-                    if let rtt {
+                    if let rtt, isGenerationCurrent(generation, requireOpen: false) {
                         rttCb?(rtt)
                     }
-                    frameCb?(frame)
+                    if isGenerationCurrent(generation, requireOpen: false) {
+                        frameCb?(frame)
+                    }
                     continue
                 }
 
-                let (callback, shouldTearDown) = lock.withLock {
-                    state -> ((@Sendable (ServerLiveFrame) -> Void)?, Bool) in
-                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return (nil, true) }
+                struct InboundDecision {
+                    let callback: (@Sendable (ServerLiveFrame) -> Void)?
+                    let recoverySnapshot: WebSocketRecoverySnapshot?
+                    let shouldTearDown: Bool
+                    let emitFrame: Bool
+                }
+
+                let decision = lock.withLock { state -> InboundDecision in
+                    guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                        return InboundDecision(
+                            callback: nil,
+                            recoverySnapshot: nil,
+                            shouldTearDown: true,
+                            emitFrame: false
+                        )
+                    }
+                    state.lastFrameReceivedUptime = receivedAt
+                    var recoverySnapshot: WebSocketRecoverySnapshot? = nil
                     if case .ready = frame {
                         // Do not reset the retry budget here: a server that sends ready and
                         // immediately drops would otherwise reconnect forever. The budget is
                         // only reset once the connection has stayed healthy (handleSocketFailure).
                         state.connectedAtUptime = ProcessInfo.processInfo.systemUptime
+                        state.awaitingReady = false
+                        state.handshakeWatchdogTask?.cancel()
+                        state.handshakeWatchdogTask = nil
                         state.lastServerErrorMessage = nil
+                        state.recoveryPhase = .connected
+                        state.recoveryMessage = nil
+                        recoverySnapshot = Self.recoverySnapshot(
+                            phase: .connected,
+                            attempt: state.reconnectAttempt
+                        )
                     }
                     if case .error(let message, let fatal) = frame {
                         state.lastServerErrorMessage = message
                         if fatal {
                             state.isExplicitlyClosed = true
                             state.didEmitFatalError = true
+                            state.awaitingReady = false
                             state.pingLoopTask?.cancel()
                             state.pingLoopTask = nil
-                            return (state.onFrame, true)
+                            state.handshakeWatchdogTask?.cancel()
+                            state.handshakeWatchdogTask = nil
+                            state.outboundBuffer.clearQueue()
+                            state.inFlightFrames.removeAll(keepingCapacity: false)
+                            state.recoveryPhase = .degraded
+                            state.recoveryMessage = message
+                            recoverySnapshot = Self.recoverySnapshot(
+                                phase: .degraded,
+                                attempt: state.reconnectAttempt,
+                                message: message
+                            )
+                            return InboundDecision(
+                                callback: state.onFrame,
+                                recoverySnapshot: recoverySnapshot,
+                                shouldTearDown: true,
+                                emitFrame: true
+                            )
                         }
                     }
-                    return (state.onFrame, false)
+                    if case .turnComplete(
+                        let empty,
+                        let turnId,
+                        let sourceLang,
+                        let targetLang,
+                        _,
+                        _,
+                        _,
+                        _,
+                        let speakerId,
+                        _,
+                        _,
+                        _,
+                        _,
+                        let turnSeq,
+                        let segmentId
+                    ) = frame {
+                        let trimmedSegment = segmentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasTurnIdentity = turnSeq != nil
+                            || (trimmedSegment?.isEmpty == false)
+                            || turnId > 0
+                        // Empty turnComplete frames are control signals and may repeat;
+                        // only real committed turns participate in replay deduplication.
+                        if !empty && hasTurnIdentity {
+                            let signature = "\(turnId)|\(turnSeq ?? -1)|\(trimmedSegment ?? "")|\(empty)|\(sourceLang?.rawValue ?? "")|\(targetLang?.rawValue ?? "")|\(speakerId ?? "")"
+                            if !state.turnReplayGuard.accept(
+                                turnId: turnId,
+                                turnSeq: turnSeq,
+                                segmentId: trimmedSegment,
+                                signature: signature
+                            ) {
+                                // Valid repeat within this server connection: keep liveness
+                                // but suppress a duplicate turn commit callback.
+                                return InboundDecision(
+                                    callback: nil,
+                                    recoverySnapshot: recoverySnapshot,
+                                    shouldTearDown: false,
+                                    emitFrame: false
+                                )
+                            }
+                        }
+                    }
+                    return InboundDecision(
+                        callback: state.onFrame,
+                        recoverySnapshot: recoverySnapshot,
+                        shouldTearDown: false,
+                        emitFrame: true
+                    )
                 }
-                callback?(frame)
-                if shouldTearDown {
+                if let snapshot = decision.recoverySnapshot {
+                    emitRecoverySnapshot(snapshot, generation: generation)
+                }
+                if decision.emitFrame, isGenerationCurrent(generation, requireOpen: false) {
+                    decision.callback?(frame)
+                }
+                if decision.shouldTearDown {
                     task.cancel(with: .normalClosure, reason: nil)
                     return
                 }
@@ -720,6 +1055,29 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 await handleSocketFailure(task: task, error: error, generation: generation)
                 return
             }
+        }
+    }
+
+    /// Bounded handshake watchdog: a socket that never delivers `ready` within
+    /// `WebSocketReconnectPolicy.handshakeTimeoutSeconds` is torn down so failure handling
+    /// schedules a reconnect instead of leaving the UI stuck in Connecting forever.
+    private func runHandshakeWatchdog(task: URLSessionWebSocketTask, generation: UInt64) async {
+        let timeout = max(0.1, WebSocketReconnectPolicy.handshakeTimeoutSeconds)
+        try? await Task.sleep(for: .seconds(timeout))
+        if Task.isCancelled { return }
+        let shouldAbort = lock.withLock { state -> Bool in
+            guard state.activeGeneration == generation,
+                  !state.isExplicitlyClosed,
+                  state.task === task,
+                  state.awaitingReady else { return false }
+            return WebSocketReconnectPolicy.handshakeTimedOut(
+                startedAtUptime: state.socketOpenedAtUptime,
+                nowUptime: ProcessInfo.processInfo.systemUptime
+            )
+        }
+        if shouldAbort {
+            logger.warning("Live WS handshake timed out after \(timeout)s; forcing reconnect")
+            task.cancel(with: .goingAway, reason: nil)
         }
     }
 
@@ -806,111 +1164,200 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
     private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error, generation: UInt64) async {
         let nonRetryableMessage = Self.isNonRetryableFailure(task: task, error: error)
+        let hasConnectivity = !WebSocketReconnectPolicy.isOfflineError(error)
 
         struct FailureDecision {
             let shouldReconnect: Bool
+            let shouldEmitTerminalCallbacks: Bool
             let attempt: Int
             let options: LiveSessionStartOptions?
             let oldTask: URLSessionWebSocketTask?
             let onReconnecting: (@Sendable (Int) -> Void)?
             let onDisconnected: (@Sendable (String?) -> Void)?
             let disconnectMessage: String?
+            let recoverySnapshot: WebSocketRecoverySnapshot?
         }
 
         let decision = lock.withLock { state -> FailureDecision in
             guard state.activeGeneration == generation else {
                 return FailureDecision(
                     shouldReconnect: false,
+                    shouldEmitTerminalCallbacks: false,
                     attempt: 0,
                     options: nil,
                     oldTask: nil,
                     onReconnecting: nil,
                     onDisconnected: nil,
-                    disconnectMessage: nil
+                    disconnectMessage: nil,
+                    recoverySnapshot: nil
                 )
             }
             state.pingLoopTask?.cancel()
             state.pingLoopTask = nil
+            state.handshakeWatchdogTask?.cancel()
+            state.handshakeWatchdogTask = nil
             state.awaitingPongSinceUptime = nil
+            state.awaitingReady = false
+            state.socketOpenedAtUptime = 0
             state.inFlightSends = 0
-            state.pendingFrames.removeAll(keepingCapacity: false)
             let prevTask = state.task
             state.task = nil
             state.receiveLoopTask = nil
             let nowUptime = ProcessInfo.processInfo.systemUptime
-            if WebSocketReconnectPolicy.shouldResetAttemptBudget(
-                connectedAtUptime: state.connectedAtUptime,
-                failedAtUptime: nowUptime
-            ) {
-                state.reconnectAttempt = 0
-            }
-            state.connectedAtUptime = 0
 
             // Do not overwrite fatal server errors or fire callbacks after explicit close.
             if state.isExplicitlyClosed || state.didEmitFatalError {
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.outboundBuffer.clearQueue()
                 return FailureDecision(
                     shouldReconnect: false,
+                    shouldEmitTerminalCallbacks: false,
                     attempt: state.reconnectAttempt,
                     options: nil,
                     oldTask: prevTask,
                     onReconnecting: nil,
                     onDisconnected: nil,
-                    disconnectMessage: nil
+                    disconnectMessage: nil,
+                    recoverySnapshot: nil
                 )
             }
 
             if let nonRetryableMessage {
                 state.isExplicitlyClosed = true
+                state.outboundBuffer.clearQueue()
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                state.recoveryPhase = .degraded
+                state.recoveryMessage = nonRetryableMessage
+                let snapshot = Self.recoverySnapshot(
+                    phase: .degraded,
+                    attempt: state.reconnectAttempt,
+                    message: nonRetryableMessage
+                )
                 return FailureDecision(
                     shouldReconnect: false,
+                    shouldEmitTerminalCallbacks: true,
                     attempt: state.reconnectAttempt,
                     options: nil,
                     oldTask: prevTask,
                     onReconnecting: nil,
                     onDisconnected: state.onDisconnected,
-                    disconnectMessage: nonRetryableMessage
+                    disconnectMessage: nonRetryableMessage,
+                    recoverySnapshot: snapshot
                 )
             }
 
-            guard let fallbackOpts = state.lastOptions,
-                  fallbackOpts.turnMode == "auto",
-                  state.reconnectAttempt < Self.maxReconnectAttempts else {
+            guard let fallbackOpts = state.lastOptions else {
+                let message = state.lastServerErrorMessage ?? error.localizedDescription
+                state.recoveryPhase = hasConnectivity ? .degraded : .offline
+                state.recoveryMessage = message
+                state.outboundBuffer.clearQueue()
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                let snapshot = Self.recoverySnapshot(
+                    phase: state.recoveryPhase,
+                    attempt: state.reconnectAttempt,
+                    message: message
+                )
                 return FailureDecision(
                     shouldReconnect: false,
+                    shouldEmitTerminalCallbacks: true,
                     attempt: state.reconnectAttempt,
                     options: nil,
                     oldTask: prevTask,
                     onReconnecting: nil,
                     onDisconnected: state.onDisconnected,
-                    disconnectMessage: state.lastServerErrorMessage ?? error.localizedDescription
+                    disconnectMessage: message,
+                    recoverySnapshot: snapshot
                 )
             }
 
-            state.reconnectAttempt += 1
+            let budgetDecision = WebSocketReconnectPolicy.reconnectDecision(
+                attempt: state.reconnectAttempt,
+                maxAttempts: Self.maxReconnectAttempts,
+                connectedAtUptime: state.connectedAtUptime,
+                failedAtUptime: nowUptime,
+                hasConnectivity: hasConnectivity,
+                reason: state.lastServerErrorMessage
+            )
+            state.connectedAtUptime = 0
+
+            guard fallbackOpts.turnMode == "auto", budgetDecision.shouldRetry else {
+                let message = budgetDecision.message
+                    ?? state.lastServerErrorMessage
+                    ?? error.localizedDescription
+                state.reconnectAttempt = budgetDecision.nextAttempt
+                state.recoveryPhase = fallbackOpts.turnMode == "auto"
+                    ? budgetDecision.phase
+                    : (hasConnectivity ? .degraded : .offline)
+                state.recoveryMessage = message
+                state.outboundBuffer.clearQueue()
+                state.inFlightFrames.removeAll(keepingCapacity: false)
+                let snapshot = Self.recoverySnapshot(
+                    phase: state.recoveryPhase,
+                    attempt: state.reconnectAttempt,
+                    message: message
+                )
+                return FailureDecision(
+                    shouldReconnect: false,
+                    shouldEmitTerminalCallbacks: true,
+                    attempt: state.reconnectAttempt,
+                    options: nil,
+                    oldTask: prevTask,
+                    onReconnecting: nil,
+                    onDisconnected: state.onDisconnected,
+                    disconnectMessage: message,
+                    recoverySnapshot: snapshot
+                )
+            }
+
+            state.reconnectAttempt = budgetDecision.nextAttempt
             let nextOpts = state.optionsProvider?() ?? fallbackOpts
             state.lastOptions = nextOpts
+            state.recoveryPhase = .reconnecting
+            state.recoveryMessage = nil
+            // Preserve in-flight frames (put them back ahead of newly buffered frames) and
+            // keep the bounded outbound ring intact while the socket is rebuilt.
+            Self.requeueInFlightFramesLocked(&state)
+            let backoffSeconds = Self.reconnectBackoffSeconds(attempt: budgetDecision.nextAttempt)
+            let snapshot = Self.recoverySnapshot(
+                phase: .reconnecting,
+                attempt: budgetDecision.nextAttempt,
+                retryDelaySeconds: backoffSeconds
+            )
             return FailureDecision(
                 shouldReconnect: true,
-                attempt: state.reconnectAttempt,
+                shouldEmitTerminalCallbacks: false,
+                attempt: budgetDecision.nextAttempt,
                 options: nextOpts,
                 oldTask: prevTask,
                 onReconnecting: state.onReconnecting,
                 onDisconnected: nil,
-                disconnectMessage: nil
+                disconnectMessage: nil,
+                recoverySnapshot: snapshot
             )
         }
 
         decision.oldTask?.cancel(with: .goingAway, reason: nil)
 
         guard decision.shouldReconnect else {
-            if let cb = decision.onDisconnected {
-                cb(decision.disconnectMessage)
+            guard decision.shouldEmitTerminalCallbacks else { return }
+            if let snapshot = decision.recoverySnapshot {
+                emitRecoverySnapshot(snapshot, generation: generation)
+            }
+            if isGenerationCurrent(generation, requireOpen: false) {
+                decision.onDisconnected?(decision.disconnectMessage)
             }
             return
         }
 
-        decision.onReconnecting?(decision.attempt)
-        let backoffSeconds = Self.reconnectBackoffSeconds(attempt: decision.attempt)
+        guard let opts = decision.options else { return }
+        let backoffSeconds = decision.recoverySnapshot?.retryDelaySeconds
+            ?? Self.reconnectBackoffSeconds(attempt: decision.attempt)
+        if let snapshot = decision.recoverySnapshot {
+            emitRecoverySnapshot(snapshot, generation: generation)
+        }
+        if isGenerationCurrent(generation, requireOpen: true) {
+            decision.onReconnecting?(decision.attempt)
+        }
         let sleepTask = Task<Void, Never> {
             try? await Task.sleep(for: .seconds(backoffSeconds))
         }
@@ -933,10 +1380,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.reconnectSleepTask = nil
             }
             guard state.activeGeneration == generation, !state.isExplicitlyClosed else { return nil }
-            let resolved = state.optionsProvider?() ?? state.lastOptions ?? decision.options
-            if let resolved {
-                state.lastOptions = resolved
-            }
+            let resolved = state.optionsProvider?() ?? state.lastOptions ?? opts
+            state.lastOptions = resolved
             return resolved
         }
         if let latestOptions {

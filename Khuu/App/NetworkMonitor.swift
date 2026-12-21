@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import UIKit
 
 public enum NetworkInterfaceKind: String, Sendable, Equatable {
     case wifi
@@ -68,7 +69,10 @@ public final class NetworkMonitor {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "ee.personal.khuu.network-monitor")
     private var pathSequence: UInt64 = 0
-    private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored private var debounceTask: Task<Void, Never>?
+    private var wasBackgrounded: Bool = false
+    @ObservationIgnored private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
 
     public init() {
         monitor.pathUpdateHandler = { [weak self] path in
@@ -77,7 +81,35 @@ public final class NetworkMonitor {
                 self?.enqueuePathUpdate(snapshot)
             }
         }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWillEnterForeground()
+            }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.wasBackgrounded = true
+            }
+        }
         monitor.start(queue: queue)
+    }
+
+    private func handleWillEnterForeground() {
+        let needsSocketRefresh = wasBackgrounded
+        wasBackgrounded = false
+        // A momentary background suspension can leave a WebSocket half-open while
+        // NWPathMonitor reports no interface change. Re-emit one interface change on
+        // foreground so consumers tear down/reconnect on their cooldown budget.
+        guard needsSocketRefresh, hasReceivedInitialPath, isConnected else { return }
+        onInterfaceChanged?(interfaceKind)
     }
 
     private func enqueuePathUpdate(_ snapshot: PathSnapshot) {
@@ -130,6 +162,12 @@ public final class NetworkMonitor {
     }
 
     deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
         monitor.cancel()
     }
 }

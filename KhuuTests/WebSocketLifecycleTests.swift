@@ -209,4 +209,293 @@ final class WebSocketLifecycleTests: XCTestCase {
         )
         XCTAssertFalse((coupledURL.query ?? "").contains("liveStt="))
     }
+
+    // MARK: - W2 connection-loss & session recovery hardening
+
+    func testReconnectPolicyFlappingCooldownAndTerminalDegradedOfflineTransitions() {
+        // Rapid interface flapping inside the network transition cooldown is coalesced,
+        // while a later change (or config/sample-rate bypass) is allowed.
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 10,
+                nowUptime: 10 + WebSocketReconnectPolicy.networkTransitionCooldownSeconds - 0.01,
+                cooldownSeconds: WebSocketReconnectPolicy.networkTransitionCooldownSeconds
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 10,
+                nowUptime: 10 + WebSocketReconnectPolicy.networkTransitionCooldownSeconds,
+                cooldownSeconds: WebSocketReconnectPolicy.networkTransitionCooldownSeconds
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 0,
+                nowUptime: 0
+            )
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 100,
+                nowUptime: 100.1
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.shouldAllowForceReconnect(
+                lastForceReconnectUptime: 100,
+                nowUptime: 100 + WebSocketReconnectPolicy.forceReconnectCooldownSeconds
+            )
+        )
+
+        // Flapping connections that never stay up for the stability window increment the
+        // attempt budget on every drop and never reset it from a premature ready/snapshot.
+        var attempt = 0
+        for expectedAttempt in 1...5 {
+            let decision = WebSocketReconnectPolicy.reconnectDecision(
+                attempt: attempt,
+                maxAttempts: 5,
+                connectedAtUptime: 1_000,
+                failedAtUptime: 1_000 + WebSocketReconnectPolicy.stableConnectionResetSeconds - 0.25,
+                hasConnectivity: true
+            )
+            XCTAssertTrue(decision.shouldRetry, "attempt \(expectedAttempt) must still retry")
+            XCTAssertEqual(decision.nextAttempt, expectedAttempt)
+            XCTAssertEqual(decision.phase, .reconnecting)
+            XCTAssertFalse(decision.isTerminal)
+            XCTAssertFalse(decision.shouldClearTransientState)
+            attempt = decision.nextAttempt
+        }
+
+        let exhaustedOnline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: attempt,
+            maxAttempts: 5,
+            connectedAtUptime: 0,
+            failedAtUptime: 1_100,
+            hasConnectivity: true,
+            reason: "Server unreachable"
+        )
+        XCTAssertFalse(exhaustedOnline.shouldRetry)
+        XCTAssertEqual(exhaustedOnline.phase, .degraded)
+        XCTAssertTrue(exhaustedOnline.isTerminal)
+        XCTAssertTrue(exhaustedOnline.shouldClearTransientState)
+        XCTAssertEqual(exhaustedOnline.message, "Server unreachable")
+
+        let exhaustedOffline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: attempt,
+            maxAttempts: 5,
+            connectedAtUptime: 0,
+            failedAtUptime: 1_100,
+            hasConnectivity: false
+        )
+        XCTAssertFalse(exhaustedOffline.shouldRetry)
+        XCTAssertEqual(exhaustedOffline.phase, .offline)
+        XCTAssertTrue(exhaustedOffline.isTerminal)
+        XCTAssertTrue(exhaustedOffline.shouldClearTransientState)
+        XCTAssertEqual(exhaustedOffline.message, "You're offline. Waiting for network.")
+
+        // A connection that stayed healthy past the stability window earns a fresh budget.
+        let stableReset = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 5,
+            maxAttempts: 5,
+            connectedAtUptime: 2_000,
+            failedAtUptime: 2_000 + WebSocketReconnectPolicy.stableConnectionResetSeconds,
+            hasConnectivity: true
+        )
+        XCTAssertTrue(stableReset.shouldRetry)
+        XCTAssertEqual(stableReset.nextAttempt, 1)
+        XCTAssertEqual(stableReset.phase, .reconnecting)
+
+        // Invalid clocks must not fabricate stable windows or terminal states.
+        let invalidClock = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 0,
+            maxAttempts: 5,
+            connectedAtUptime: .nan,
+            failedAtUptime: .infinity,
+            hasConnectivity: false
+        )
+        XCTAssertTrue(invalidClock.shouldRetry)
+    }
+
+    func testConnectAndHandshakeTimeoutsAreBoundedWithInvalidClockGuards() {
+        let started = 1_000.0
+        let handshake = WebSocketReconnectPolicy.handshakeTimeoutSeconds
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.handshakeTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + handshake - 0.01
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.handshakeTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + handshake
+            )
+        )
+        let connect = WebSocketReconnectPolicy.connectTimeoutSeconds
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.connectTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + connect - 0.01
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.connectTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + connect
+            )
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.hasTimedOut(
+                startedAtUptime: 0,
+                nowUptime: 1_000_000,
+                timeoutSeconds: 1
+            )
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.hasTimedOut(
+                startedAtUptime: started,
+                nowUptime: .nan,
+                timeoutSeconds: 1
+            )
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.hasTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + 10,
+                timeoutSeconds: -.infinity
+            )
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.hasTimedOut(
+                startedAtUptime: started,
+                nowUptime: started + 10,
+                timeoutSeconds: 0
+            )
+        )
+    }
+
+    func testOfflineErrorClassificationSeparatesDegradedFromOffline() {
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.isOfflineError(URLError(.notConnectedToInternet))
+        )
+        XCTAssertTrue(
+            WebSocketReconnectPolicy.isOfflineError(URLError(.networkConnectionLost))
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.isOfflineError(URLError(.timedOut))
+        )
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.isOfflineError(
+                NSError(domain: "ee.personal.khuu.tests", code: 1)
+            )
+        )
+        let offlineCode = URLError.Code.notConnectedToInternet.rawValue
+        XCTAssertTrue(WebSocketReconnectPolicy.isOfflineURLErrorCode(offlineCode))
+        XCTAssertFalse(
+            WebSocketReconnectPolicy.isOfflineURLErrorCode(URLError.Code.timedOut.rawValue)
+        )
+    }
+
+    func testMalformedFramesAreRejectedByClientDecodeSeams() {
+        XCTAssertNil(
+            LiveWebSocketClient.decodeServerFrame(from: Data("not-json".utf8))
+        )
+        XCTAssertNil(
+            LiveWebSocketClient.decodeServerFrame(
+                from: Data(#"{"type":"ready","model":42}"#.utf8)
+            )
+        )
+        XCTAssertEqual(
+            LiveWebSocketClient.decodeServerFrame(from: Data(#"{"type":"pong"}"#.utf8)),
+            ServerLiveFrame.pong
+        )
+
+        XCTAssertNil(
+            WalkieWebSocketClient.decodeServerEvent(from: Data("not-json".utf8))
+        )
+        XCTAssertNil(
+            WalkieWebSocketClient.decodeServerEvent(
+                from: Data(#"{"type":42}"#.utf8)
+            )
+        )
+        XCTAssertEqual(
+            WalkieWebSocketClient.decodeServerEvent(from: Data(#"{"type":"pong"}"#.utf8)),
+            WalkieServerEvent.pong
+        )
+    }
+
+    func testClientsEmitDegradedAndIdleRecoverySnapshotsWithoutRealSockets() {
+        let liveService = "ee.personal.khuu.tests.livews.recovery.\(UUID().uuidString)"
+        let liveKeychain = KeychainStore.inMemory(service: liveService)
+        defer { liveKeychain.delete(for: .serverBaseURL) }
+        try? liveKeychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+
+        let live = LiveWebSocketClient(keychain: liveKeychain)
+        let liveSnapshots = OSAllocatedUnfairLock<[WebSocketRecoverySnapshot]>(initialState: [])
+        live.onRecoveryStateChange = { snapshot in
+            liveSnapshots.withLock { $0.append(snapshot) }
+        }
+        live.connect(options: makeLiveOptions())
+
+        let liveAfterConnect = liveSnapshots.withLock { $0 }
+        XCTAssertEqual(
+            liveAfterConnect.map(\.phase),
+            [WebSocketRecoveryPhase.connecting, .degraded]
+        )
+        XCTAssertTrue(liveAfterConnect.last?.isTerminal == true)
+        XCTAssertTrue(liveAfterConnect.last?.shouldClearTransientState == true)
+        let currentLive = live.currentRecoverySnapshot()
+        XCTAssertEqual(currentLive.phase, .degraded)
+        XCTAssertTrue(currentLive.isTerminal)
+        XCTAssertTrue(currentLive.shouldClearTransientState)
+        XCTAssertEqual(currentLive.message, "Invalid server URL.")
+
+        live.disconnect()
+        XCTAssertEqual(
+            liveSnapshots.withLock { $0.last?.phase },
+            WebSocketRecoveryPhase.idle
+        )
+        XCTAssertTrue(liveSnapshots.withLock { $0.last?.shouldClearTransientState == true })
+        let liveBufferHealth = live.outboundBufferHealth()
+        XCTAssertEqual(liveBufferHealth.bufferedFrames, 0)
+        XCTAssertEqual(liveBufferHealth.droppedFrames, 0)
+        XCTAssertGreaterThan(liveBufferHealth.maxFrames, 0)
+        XCTAssertGreaterThan(liveBufferHealth.maxBytes, 0)
+
+        let walkieService = "ee.personal.khuu.tests.ws.recovery.\(UUID().uuidString)"
+        let walkieKeychain = KeychainStore.inMemory(service: walkieService)
+        defer { walkieKeychain.delete(for: .serverBaseURL) }
+        try? walkieKeychain.saveString("ftp://invalid-scheme.example", for: .serverBaseURL)
+
+        let walkie = WalkieWebSocketClient(keychain: walkieKeychain)
+        let walkieStates = OSAllocatedUnfairLock<[WalkieWSConnectionState]>(initialState: [])
+        let walkieSnapshots = OSAllocatedUnfairLock<[WebSocketRecoverySnapshot]>(initialState: [])
+        walkie.onStateChange = { state in
+            walkieStates.withLock { $0.append(state) }
+        }
+        walkie.onRecoveryStateChange = { snapshot in
+            walkieSnapshots.withLock { $0.append(snapshot) }
+        }
+        walkie.connect(roomCode: "KH7M4P", memberToken: "tok")
+
+        XCTAssertEqual(walkieStates.withLock { $0 }, [.connecting, .disconnected])
+        XCTAssertEqual(
+            walkieSnapshots.withLock { $0.map(\.phase) },
+            [WebSocketRecoveryPhase.connecting, .degraded]
+        )
+        let currentWalkie = walkie.currentRecoverySnapshot()
+        XCTAssertEqual(currentWalkie.phase, .degraded)
+        XCTAssertTrue(currentWalkie.isTerminal)
+        XCTAssertTrue(currentWalkie.shouldClearTransientState)
+        XCTAssertTrue(WalkieWSConnectionState.disconnected.isTerminal)
+        XCTAssertTrue(WalkieWSConnectionState.reconnecting.isRecovering)
+
+        walkie.disconnect()
+        XCTAssertEqual(
+            walkieSnapshots.withLock { $0.last?.phase },
+            WebSocketRecoveryPhase.idle
+        )
+        XCTAssertTrue(walkieSnapshots.withLock { $0.last?.shouldClearTransientState == true })
+    }
 }

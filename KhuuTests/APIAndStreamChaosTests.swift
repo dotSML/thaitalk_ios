@@ -729,4 +729,353 @@ final class APIAndStreamChaosTests: XCTestCase {
         walkie.disconnect()
         XCTAssertEqual(states.withLock { $0 }, [.disconnected])
     }
+
+    // MARK: - W2 reconnect buffering, replay guard & half-open socket recovery
+
+    func testReconnectOutboundRingBufferBoundsDropOldestAndPreservesTurnBoundaries() {
+        func audio(sequence: UInt64, byteCount: Int = 10, durationMs: Double = 20) -> BufferedOutboundFrame {
+            BufferedOutboundFrame(
+                payload: "audio-\(sequence)",
+                isAudio: true,
+                isTurnBoundary: false,
+                byteCount: byteCount,
+                durationMs: durationMs,
+                sequence: sequence
+            )
+        }
+
+        func control(sequence: UInt64, payload: String = "boundary", byteCount: Int = 5) -> BufferedOutboundFrame {
+            BufferedOutboundFrame(
+                payload: payload,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: byteCount,
+                durationMs: 0,
+                sequence: sequence
+            )
+        }
+
+        // Frame cap evicts the oldest audio while keeping manual turn boundaries in order.
+        var frameBounded = BoundedOutboundRingBuffer(maxFrames: 3, maxBytes: 1_000, maxDurationMs: 1_000)
+        frameBounded.append(control(sequence: 1, payload: "activityStart"))
+        frameBounded.append(audio(sequence: 2))
+        frameBounded.append(audio(sequence: 3))
+        frameBounded.append(audio(sequence: 4))
+        XCTAssertEqual(frameBounded.drain().map(\.sequence), [1, 3, 4])
+        let frameHealth = frameBounded.health()
+        XCTAssertEqual(frameHealth.bufferedFrames, 0)
+        XCTAssertEqual(frameHealth.droppedFrames, 1)
+        XCTAssertEqual(frameHealth.droppedBytes, 10)
+        XCTAssertEqual(frameHealth.droppedDurationMs, 20, accuracy: 0.001)
+        XCTAssertTrue(frameHealth.isOverflowed)
+        XCTAssertTrue(frameBounded.drain().isEmpty)
+        frameBounded.reset()
+        XCTAssertFalse(frameBounded.health().isOverflowed)
+        XCTAssertEqual(frameBounded.health().droppedFrames, 0)
+
+        // Byte cap also evicts oldest audio without dropping a manual boundary.
+        var byteBounded = BoundedOutboundRingBuffer(maxFrames: 10, maxBytes: 25, maxDurationMs: 1_000)
+        byteBounded.append(control(sequence: 1, payload: "activityStart", byteCount: 5))
+        byteBounded.append(audio(sequence: 2))
+        byteBounded.append(audio(sequence: 3))
+        byteBounded.append(audio(sequence: 4))
+        XCTAssertEqual(byteBounded.health().bufferedBytes, 25)
+        XCTAssertEqual(byteBounded.health().bufferedAudioFrames, 2)
+        XCTAssertEqual(byteBounded.health().bufferedControlFrames, 1)
+        XCTAssertEqual(byteBounded.health().droppedFrames, 1)
+        XCTAssertEqual(byteBounded.drain().map(\.sequence), [1, 3, 4])
+
+        // Duration cap keeps the newest bounded window of PCM audio.
+        var durationBounded = BoundedOutboundRingBuffer(maxFrames: 10, maxBytes: 1_000, maxDurationMs: 30)
+        durationBounded.append(audio(sequence: 1, durationMs: 20))
+        durationBounded.append(audio(sequence: 2, durationMs: 20))
+        XCTAssertEqual(durationBounded.health().bufferedDurationMs, 20, accuracy: 0.001)
+        durationBounded.append(audio(sequence: 3, durationMs: 10))
+        XCTAssertEqual(durationBounded.drain().map(\.sequence), [2, 3])
+
+        // A single frame larger than the whole budget is dropped safely and counted.
+        var oversized = BoundedOutboundRingBuffer(maxFrames: 10, maxBytes: 15, maxDurationMs: 100)
+        oversized.append(audio(sequence: 1, byteCount: 16))
+        XCTAssertTrue(oversized.isEmpty)
+        XCTAssertEqual(oversized.health().droppedFrames, 1)
+        XCTAssertTrue(oversized.health().isOverflowed)
+
+        // Requeueing in-flight frames ahead of newer buffered frames preserves FIFO order.
+        var replayBuffer = BoundedOutboundRingBuffer(maxFrames: 10, maxBytes: 1_000, maxDurationMs: 1_000)
+        replayBuffer.append(audio(sequence: 2))
+        replayBuffer.append(control(sequence: 3, payload: "activityEnd"))
+        replayBuffer.prepend(contentsOf: [
+            control(sequence: 0, payload: "activityStart"),
+            audio(sequence: 1),
+        ])
+        XCTAssertEqual(replayBuffer.drain().map(\.sequence), [0, 1, 2, 3])
+
+        // Duration estimation reuses the manual PCM16 helper and rejects malformed inputs.
+        let pcm640 = Data(count: 640).base64EncodedString()
+        XCTAssertEqual(ManualTurnResilience.estimateBase64DecodedByteCount(pcm640), 640)
+        XCTAssertEqual(
+            BoundedOutboundRingBuffer.estimatedPcmDurationMs(base64: pcm640, sampleRate: 16_000),
+            20,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            BoundedOutboundRingBuffer.estimatedPcmDurationMs(base64: "!!!!", sampleRate: 16_000),
+            0
+        )
+        XCTAssertEqual(
+            BoundedOutboundRingBuffer.estimatedPcmDurationMs(base64: pcm640, sampleRate: 0),
+            0
+        )
+    }
+
+    func testManualHandshakeBufferHealthTracksEvictionAndMalformedFrames() {
+        let buffer = ManualHandshakeBuffer()
+        buffer.reset(mode: "auto")
+        let frames: [String] = (0..<80).map { idx in
+            Data([UInt8(idx), 0]).base64EncodedString()
+        }
+        XCTAssertTrue(buffer.acceptCapturedFrames(frames).isEmpty)
+        let buffered = buffer.health()
+        XCTAssertEqual(buffered.mode, "auto")
+        XCTAssertEqual(buffered.bufferedFrames, 75)
+        XCTAssertEqual(buffered.bufferedBytes, 150)
+        XCTAssertEqual(buffered.droppedFrames, 5)
+        XCTAssertEqual(buffered.droppedBytes, 10)
+        XCTAssertEqual(buffered.maxBufferedFrames, 75)
+        XCTAssertEqual(buffered.maxBufferedBytes, 180_000)
+        XCTAssertFalse(buffered.isReady)
+
+        var controlDeliveries = 0
+        var sentChunks: [String] = []
+        buffer.markReadyAndDrain(
+            deliverControl: { controlDeliveries += 1 },
+            sendAudio: { sentChunks.append(contentsOf: $0) }
+        )
+        XCTAssertEqual(controlDeliveries, 1)
+        XCTAssertFalse(sentChunks.isEmpty)
+        let ready = buffer.health()
+        XCTAssertTrue(ready.isReady)
+        XCTAssertEqual(ready.bufferedFrames, 0)
+        XCTAssertEqual(ready.bufferedBytes, 0)
+        XCTAssertEqual(ready.coalescedChunksSent, sentChunks.count)
+        XCTAssertEqual(ready.droppedFrames, 5)
+        XCTAssertEqual(ready.droppedBytes, 10)
+        XCTAssertEqual(buffer.acceptCapturedFrames(["next"]), ["next"])
+
+        // Malformed base64 frames are counted and never emitted; pre-roll coalescing stays intact.
+        buffer.reset(mode: "manual")
+        XCTAssertTrue(buffer.acceptCapturedFrames(["AA==", "!!!!", "AAA="]).isEmpty)
+        var malformedChunks: [String] = []
+        buffer.markReadyAndDrain(deliverControl: {}, sendAudio: { malformedChunks = $0 })
+        XCTAssertEqual(malformedChunks.count, 1)
+        XCTAssertEqual(Data(base64Encoded: malformedChunks[0])?.count, 2)
+        let malformedHealth = buffer.health()
+        XCTAssertEqual(malformedHealth.malformedFramesDropped, 1)
+        XCTAssertTrue(malformedHealth.isReady)
+        XCTAssertEqual(malformedHealth.coalescedChunksSent, 1)
+    }
+
+    func testTurnReplayGuardDeduplicatesReplayedFramesAndResetsOnNewSession() {
+        XCTAssertEqual(
+            TurnReplayGuard.key(turnId: 1, turnSeq: 42, segmentId: "ignored"),
+            "seq:42"
+        )
+        XCTAssertEqual(
+            TurnReplayGuard.key(turnId: 1, turnSeq: nil, segmentId: " seg-9 "),
+            "seg:seg-9"
+        )
+        XCTAssertEqual(
+            TurnReplayGuard.key(turnId: 7, turnSeq: nil, segmentId: "  "),
+            "turn:7"
+        )
+
+        var guardState = TurnReplayGuard(maxEntries: 16)
+        let signature = "1|42||false|en|th|speaker-1"
+        XCTAssertTrue(
+            guardState.accept(
+                turnId: 1,
+                turnSeq: 42,
+                segmentId: nil,
+                signature: signature
+            )
+        )
+        // Same frame duplicated/replayed before a session reset must not commit twice.
+        XCTAssertFalse(
+            guardState.accept(
+                turnId: 1,
+                turnSeq: 42,
+                segmentId: nil,
+                signature: signature
+            )
+        )
+        // A changed signature for the same turn sequence is allowed to update the commit.
+        let enrichedSignature = "1|42||false|en|th|speaker-1|enriched"
+        XCTAssertTrue(
+            guardState.accept(
+                turnId: 1,
+                turnSeq: 42,
+                segmentId: nil,
+                signature: enrichedSignature
+            )
+        )
+        XCTAssertFalse(
+            guardState.accept(
+                turnId: 1,
+                turnSeq: 42,
+                segmentId: nil,
+                signature: enrichedSignature
+            )
+        )
+        // Segment-id identity is deduped when the server has no turn sequence.
+        let segmentSignature = "2||seg-1|false|en|th|"
+        XCTAssertTrue(
+            guardState.accept(
+                turnId: 2,
+                turnSeq: nil,
+                segmentId: "seg-1",
+                signature: segmentSignature
+            )
+        )
+        XCTAssertFalse(
+            guardState.accept(
+                turnId: 2,
+                turnSeq: nil,
+                segmentId: "seg-1",
+                signature: segmentSignature
+            )
+        )
+
+        // A brand-new session resets replay tracking and can commit matching sequences again.
+        guardState.reset()
+        XCTAssertTrue(
+            guardState.accept(
+                turnId: 1,
+                turnSeq: 42,
+                segmentId: nil,
+                signature: signature
+            )
+        )
+    }
+
+    func testSocketLivenessWatchdogDetectsHalfOpenSocketWithoutRenewal() {
+        var watchdog = LiveStreamWatchdog()
+        let baseline = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_000,
+            staleThresholdMs: 35_000,
+            forceReconnectAfterMs: 40_000
+        )
+        XCTAssertFalse(baseline.stale)
+        XCTAssertFalse(baseline.staleStateChanged)
+        XCTAssertFalse(baseline.shouldForceReconnect)
+
+        // Malformed frames never reach noteServerFrame/evaluate(observedInboundAtMs), so a
+        // half-open/captive socket becomes stale after the bounded threshold.
+        let stale = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            nowMs: 36_001,
+            staleThresholdMs: 35_000,
+            forceReconnectAfterMs: 40_000
+        )
+        XCTAssertTrue(stale.stale)
+        XCTAssertTrue(stale.staleStateChanged)
+        XCTAssertFalse(stale.shouldForceReconnect)
+
+        let forced = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            nowMs: 41_001,
+            staleThresholdMs: 35_000,
+            forceReconnectAfterMs: 40_000
+        )
+        XCTAssertTrue(forced.stale)
+        XCTAssertFalse(forced.staleStateChanged)
+        XCTAssertTrue(forced.shouldForceReconnect)
+
+        let duplicateForce = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            nowMs: 41_501,
+            staleThresholdMs: 35_000,
+            forceReconnectAfterMs: 40_000
+        )
+        XCTAssertTrue(duplicateForce.stale)
+        XCTAssertFalse(duplicateForce.shouldForceReconnect)
+
+        let recovered = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 42_000,
+            nowMs: 42_500,
+            staleThresholdMs: 35_000,
+            forceReconnectAfterMs: 40_000
+        )
+        XCTAssertFalse(recovered.stale)
+        XCTAssertTrue(recovered.staleStateChanged)
+        XCTAssertFalse(recovered.shouldForceReconnect)
+
+        let disconnected = watchdog.evaluateSocketLiveness(
+            isConnected: false,
+            nowMs: 50_000,
+            staleThresholdMs: 35_000
+        )
+        XCTAssertFalse(disconnected.stale)
+        XCTAssertFalse(disconnected.shouldForceReconnect)
+
+        _ = watchdog.noteServerFrame(nowMs: 60_000)
+        let healthy = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            nowMs: 61_000,
+            staleThresholdMs: 35_000
+        )
+        XCTAssertFalse(healthy.stale)
+        XCTAssertFalse(healthy.shouldForceReconnect)
+    }
+
+    func testReconnectBudgetExhaustionProducesDegradedSnapshotWithClearSignal() {
+        let online = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 8,
+            maxAttempts: 8,
+            connectedAtUptime: 0,
+            failedAtUptime: 50_000,
+            hasConnectivity: true,
+            reason: "Walkie unreachable"
+        )
+        XCTAssertFalse(online.shouldRetry)
+        XCTAssertTrue(online.isTerminal)
+        XCTAssertTrue(online.shouldClearTransientState)
+        XCTAssertEqual(online.nextAttempt, 8)
+        let onlineSnapshot = WebSocketRecoverySnapshot(
+            phase: online.phase,
+            attempt: online.nextAttempt,
+            maxAttempts: 8,
+            message: online.message
+        )
+        XCTAssertEqual(onlineSnapshot.phase, .degraded)
+        XCTAssertTrue(onlineSnapshot.isTerminal)
+        XCTAssertTrue(onlineSnapshot.shouldClearTransientState)
+        XCTAssertEqual(onlineSnapshot.message, "Walkie unreachable")
+
+        let offline = WebSocketReconnectPolicy.reconnectDecision(
+            attempt: 8,
+            maxAttempts: 8,
+            connectedAtUptime: 0,
+            failedAtUptime: 50_000,
+            hasConnectivity: false
+        )
+        let offlineSnapshot = WebSocketRecoverySnapshot(
+            phase: offline.phase,
+            attempt: offline.nextAttempt,
+            maxAttempts: 8,
+            message: offline.message
+        )
+        XCTAssertEqual(offlineSnapshot.phase, .offline)
+        XCTAssertTrue(offlineSnapshot.isTerminal)
+        XCTAssertTrue(offlineSnapshot.shouldClearTransientState)
+        XCTAssertEqual(offlineSnapshot.message, "You're offline. Waiting for network.")
+
+        // Walkie's exhaustion remains reviveable by reconnectNowIfNeeded/forceReconnect.
+        let exhausted = WalkieWebSocketClient.autoReconnectPolicy(attempt: 8, maxAttempts: 8)
+        XCTAssertTrue(exhausted.exhausted)
+        XCTAssertFalse(exhausted.shouldRetry)
+        XCTAssertFalse(exhausted.closesPermanently)
+    }
 }

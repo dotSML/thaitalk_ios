@@ -4,6 +4,27 @@ public struct StreamWatchdogDecision: Sendable, Equatable {
     public var stalled: Bool
     public var stallStateChanged: Bool
     public var shouldForceReconnect: Bool
+
+    public init(stalled: Bool, stallStateChanged: Bool, shouldForceReconnect: Bool) {
+        self.stalled = stalled
+        self.stallStateChanged = stallStateChanged
+        self.shouldForceReconnect = shouldForceReconnect
+    }
+}
+
+/// Decision for the connection-level half-open socket watchdog. Valid inbound frames
+/// (including pongs or queued TTS audio) refresh `lastInboundAtMs`; malformed frames must
+/// never call the refresh path.
+public struct SocketLivenessDecision: Sendable, Equatable {
+    public var stale: Bool
+    public var staleStateChanged: Bool
+    public var shouldForceReconnect: Bool
+
+    public init(stale: Bool, staleStateChanged: Bool, shouldForceReconnect: Bool) {
+        self.stale = stale
+        self.staleStateChanged = staleStateChanged
+        self.shouldForceReconnect = shouldForceReconnect
+    }
 }
 
 /// Pure stream-stall watchdog state machine extracted from `ConversationViewModel`.
@@ -16,6 +37,12 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
     public var stallThresholdMs: Double = 6_000
     public var forceReconnectAfterMs: Double = 15_000
 
+    /// Connection-level liveness tracking (independent of translation stall expectations).
+    public var lastInboundAtMs: Double = 0
+    public var isSocketStale: Bool = false
+    public var didForceReconnectForSocketStale: Bool = false
+    public var socketStaleThresholdMs: Double = 35_000
+
     public init() {}
 
     public mutating func reset() {
@@ -24,21 +51,99 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         stallFirstObservedAtMs = nil
         didForceReconnectForStall = false
         isStreamStalled = false
+        lastInboundAtMs = 0
+        isSocketStale = false
+        didForceReconnectForSocketStale = false
     }
 
     /// Returns true when the stalled state transitioned back to healthy.
     @discardableResult
     public mutating func noteServerFrame(nowMs: Double) -> Bool {
-        let safeNow = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
+        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
         lastServerFrameAtMs = safeNow
+        lastInboundAtMs = safeNow
         stallFirstObservedAtMs = nil
         didForceReconnectForStall = false
+        isSocketStale = false
+        didForceReconnectForSocketStale = false
         if awaitingServerSinceMs != nil {
             awaitingServerSinceMs = safeNow
         }
         let changed = isStreamStalled
         isStreamStalled = false
         return changed
+    }
+
+    /// Tracks a connected socket with no valid inbound frames (captive portal, half-open
+    /// Wi-Fi/cellular socket, suspended background path). Uses injected timestamps so tests
+    /// and the 500 ms watchdog tick stay deterministic; a non-finite `nowMs` falls back to
+    /// the monotonic uptime clock instead of wall-clock `Date`.
+    @discardableResult
+    public mutating func evaluateSocketLiveness(
+        isConnected: Bool,
+        lastInboundAtMs observedInboundAtMs: Double? = nil,
+        nowMs: Double,
+        staleThresholdMs: Double? = nil,
+        forceReconnectAfterMs: Double? = nil
+    ) -> SocketLivenessDecision {
+        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
+        if let observedInboundAtMs,
+           observedInboundAtMs.isFinite,
+           observedInboundAtMs > 0 {
+            lastInboundAtMs = max(lastInboundAtMs, observedInboundAtMs)
+        }
+        if !isConnected {
+            lastInboundAtMs = 0
+            let changed = isSocketStale
+            isSocketStale = false
+            didForceReconnectForSocketStale = false
+            return SocketLivenessDecision(
+                stale: false,
+                staleStateChanged: changed,
+                shouldForceReconnect: false
+            )
+        }
+        if lastInboundAtMs <= 0 {
+            if lastServerFrameAtMs > 0 && lastServerFrameAtMs.isFinite {
+                lastInboundAtMs = lastServerFrameAtMs
+            } else {
+                lastInboundAtMs = safeNow
+            }
+        }
+        let validThreshold: Double
+        if let staleThresholdMs, staleThresholdMs.isFinite, staleThresholdMs > 0 {
+            validThreshold = staleThresholdMs
+        } else {
+            validThreshold = socketStaleThresholdMs.isFinite && socketStaleThresholdMs > 0
+                ? socketStaleThresholdMs
+                : 35_000
+        }
+        let forceDeadline: Double
+        if let forceReconnectAfterMs, forceReconnectAfterMs.isFinite, forceReconnectAfterMs > 0 {
+            forceDeadline = max(validThreshold, forceReconnectAfterMs)
+        } else {
+            forceDeadline = validThreshold
+        }
+        let elapsed = safeNow - lastInboundAtMs
+        let stale = elapsed > validThreshold
+        let changed = stale != isSocketStale
+        if changed {
+            isSocketStale = stale
+        }
+        var shouldForceReconnect = false
+        if stale {
+            if elapsed > forceDeadline && !didForceReconnectForSocketStale {
+                didForceReconnectForSocketStale = true
+                shouldForceReconnect = true
+            }
+        } else {
+            didForceReconnectForSocketStale = false
+        }
+        return SocketLivenessDecision(
+            stale: stale,
+            staleStateChanged: changed,
+            shouldForceReconnect: shouldForceReconnect
+        )
     }
 
     public mutating func evaluate(
@@ -48,7 +153,7 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
         isVoiceDetected: Bool,
         nowMs: Double
     ) -> StreamWatchdogDecision {
-        let safeNow = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
+        let safeNow = nowMs.isFinite ? nowMs : KhuuTiming.monotonicNowMs
 
         func clearStall() -> StreamWatchdogDecision {
             awaitingServerSinceMs = nil

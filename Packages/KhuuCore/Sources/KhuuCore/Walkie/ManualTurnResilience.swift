@@ -39,6 +39,10 @@ public enum ManualTurnResilience {
     public static let manualPreReadyMaxMs = 30_000.0
     public static let manualRescueMaxMs = 60_000.0
     public static let minNonSilentMicRms = 0.00005
+    /// Bounds for the transient-reconnect outbound PCM/manual-boundary ring buffer.
+    public static let reconnectAudioMaxDurationMs = 10_000.0
+    public static let reconnectAudioMaxFrames = 512
+    public static let reconnectAudioMaxBytes = 512_000
 
     private static let permissionDeniedMessage = try! NSRegularExpression(
         pattern: "permission denied|not allowed",
@@ -99,6 +103,44 @@ public enum ManualTurnResilience {
             return 0
         }
         return (sampleCount / sampleRate) * 1000
+    }
+
+    /// Estimates decoded byte length from a valid Base64 payload without allocating decoded
+    /// Data. Malformed alphabet/padding inputs return 0 so health counters stay accurate.
+    public static func estimateBase64DecodedByteCount(_ base64: String) -> Int {
+        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let bytes = Array(trimmed.utf8)
+        guard bytes.count % 4 == 0 else { return 0 }
+        var padding = 0
+        for (index, byte) in bytes.enumerated() {
+            if byte == 61 { // "="
+                guard index >= bytes.count - 2, padding < 2 else { return 0 }
+                padding += 1
+            } else if (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122)
+                || (byte >= 48 && byte <= 57)
+                || byte == 43
+                || byte == 47 {
+                guard padding == 0 else { return 0 }
+            } else {
+                return 0
+            }
+        }
+        return (bytes.count / 4) * 3 - padding
+    }
+
+    /// Estimates the decoded PCM16 duration of a Base64 audio frame at `sampleRate`.
+    public static func estimatePcm16DurationMs(
+        base64: String,
+        sampleRate: Double = 16_000
+    ) -> Double {
+        let decodedBytes = estimateBase64DecodedByteCount(base64)
+        guard decodedBytes >= 2 else { return 0 }
+        return computePcm16FrameDurationMs(
+            sampleCount: Double(decodedBytes / 2),
+            sampleRate: sampleRate
+        )
     }
 
     public static func resolveManualReadyAction(
