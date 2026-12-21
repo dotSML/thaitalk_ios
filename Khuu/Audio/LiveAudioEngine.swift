@@ -1036,7 +1036,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         if let rescheduleMs = outcome.rescheduleMs {
             scheduleModelRespondingDeadlineCheck(generation: generation, delayMs: rescheduleMs)
         } else if outcome.expired {
-            Self.logger.info("modelResponding deadline expired; clearing stuck responding state")
+            Self.logger.notice("modelResponding deadline expired; clearing stuck responding state")
             emitEngineStateChanged()
         }
     }
@@ -1341,6 +1341,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     func ensureEnginePreparedOnQueue() throws -> AVAudioEngine {
+        // Drain any queued AVAudioSession configure/activate work before touching AVAudioEngine
+        // so the graph always observes the freshly configured session (never blocks main).
+        AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
         let (desiredAec, agcEnabled, isMuted) = stateStore.withLockUnchecked { state in
             (state.config.aecConfirmedOn, state.config.voiceProcessingAGC, state.isMuted)
         }
@@ -1669,6 +1672,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
             }
             guard snapshot.0, !snapshot.1, !snapshot.2, !snapshot.3 else { return }
+            Self.logger.notice("VPIO self-heal rebuilding engine graph (desired AEC active, VPIO inactive)")
             self.rebuildEnginePreservingStateOnQueue()
         }
         vpioRecoveryWorkItem = item
@@ -1765,6 +1769,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     // MARK: - Capture Lifecycle (audioQueue)
 
     private func startCaptureOnQueue(clearManualBuffer: Bool, retryAttempt: Int = 0) {
+        // Ensure the audio session FIFO finished configuring before installing the capture tap.
+        AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
 
@@ -1850,7 +1856,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     return
                 }
             }
-            Self.logger.info("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
+            Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
             emitEngineStateChanged()
         } catch {
             if retryAttempt == 0, Self.isRouteNotReadyError(error) {

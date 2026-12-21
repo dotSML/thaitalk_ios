@@ -340,6 +340,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     public func connect(options: LiveSessionStartOptions) {
+        logger.notice("Live WS connect requested (binaryAudio=\(options.binaryAudioEnabled, privacy: .public))")
         let info: (
             UInt64,
             URLSessionWebSocketTask?,
@@ -398,6 +399,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     public func disconnect() {
+        logger.notice("Live WS disconnect requested")
         let (generation, recoveryCb, snapshot) = shutdownWithoutCallbacks()
         if isGenerationCurrent(generation, requireOpen: false) {
             recoveryCb?(snapshot)
@@ -1148,7 +1150,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private func handleSendError(_ error: Error, task: URLSessionWebSocketTask, generation: UInt64) {
-        logger.debug("WS send error: \(error.localizedDescription, privacy: .public)")
+        logger.notice("Live WS send error: \(error.localizedDescription, privacy: .public)")
         let shouldAbortTask = lock.withLock { state in
             state.activeGeneration == generation && !state.isExplicitlyClosed && state.task === task
         }
@@ -1657,6 +1659,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         guard decision.shouldReconnect else {
             guard decision.shouldEmitTerminalCallbacks else { return }
             if let snapshot = decision.recoverySnapshot {
+                logger.warning(
+                    "Live WS connection ended (phase=\(snapshot.phase.rawValue, privacy: .public), attempt=\(snapshot.attempt, privacy: .public))"
+                )
                 emitRecoverySnapshot(snapshot, generation: generation)
             }
             if isGenerationCurrent(generation, requireOpen: false) {
@@ -1669,6 +1674,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         let backoffSeconds = decision.recoverySnapshot?.retryDelaySeconds
             ?? Self.reconnectBackoffSeconds(attempt: decision.attempt)
         if let snapshot = decision.recoverySnapshot {
+            logger.notice("Live WS reconnecting (attempt=\(snapshot.attempt, privacy: .public))")
             emitRecoverySnapshot(snapshot, generation: generation)
         }
         if isGenerationCurrent(generation, requireOpen: true) {

@@ -59,7 +59,7 @@ public final class HapticsController {
 
     private static func minimumIntervalMs(for cue: KhuuHapticCue) -> Double {
         switch cue {
-        case .speechGateOpened: return 800
+        case .speechGateOpened: return 1_500
         case .translationReceived: return 500
         case .bargeInInterrupt: return 250
         case .walkiePTTDown, .walkiePTTUp: return 150

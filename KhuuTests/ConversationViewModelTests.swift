@@ -2584,4 +2584,70 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, true)
     }
 
+
+    // MARK: - Sprint 6 manual turn defensive safety
+
+    func testManualTurnEmptyTurnCompleteAfterStreamedInputRunsRestFallbackAndPreservesTurn() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        env.ws.onFrame?(.inputTranscript(
+            text: "Where is the station?",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(vm.turns.isEmpty)
+
+        // Server emitted turnComplete(empty: true) after streaming inputTranscript
+        // (binary-audio activityEnd bug). Must NOT silently wipe the user's turn:
+        // submit the captured WAV through the REST fallback and commit the translation.
+        env.ws.onFrame?(.turnComplete(
+            empty: true,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(150))
+
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertEqual(vm.turns.count, 1)
+        XCTAssertEqual(vm.turns.last?.originalText, "Hello")
+        XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
+    }
+
 }

@@ -74,6 +74,27 @@ private final class AudioHardeningMixerBox: @unchecked Sendable {
     }
 }
 
+private final class AudioHardeningApplyGate: @unchecked Sendable {
+    private let startedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let release = DispatchSemaphore(value: 0)
+
+    var hasStarted: Bool {
+        startedLock.withLockUnchecked { $0 }
+    }
+
+    func markStarted() {
+        startedLock.withLockUnchecked { $0 = true }
+    }
+
+    func waitForRelease() {
+        release.wait()
+    }
+
+    func releaseNow() {
+        release.signal()
+    }
+}
+
 private struct AudioHardeningPlaybackEnv: Sendable {
     let pipeline: AudioPlaybackPipeline
     let store: AudioEngineStateStore
@@ -618,6 +639,104 @@ final class AudioPipelineHardeningTests: XCTestCase {
             config: config
         )
         XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
+    }
+
+
+    // MARK: - Sprint 6 AudioSession async IO queue
+
+    func testAudioSessionWaitForPendingSessionWorkOffMainThreadCompletes() {
+        let gate = AudioHardeningApplyGate()
+        DispatchQueue.global(qos: .userInitiated).async {
+            AudioSessionCoordinator.sessionIOQueue.async {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
+            gate.markStarted()
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while !gate.hasStarted && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertTrue(gate.hasStarted, "Off-main wait must drain queued session IO work and complete")
+    }
+
+    @MainActor
+    func testAsyncSessionDeactivateGenerationFenceNeverClobbersSubsequentApply() async {
+        let coordinator = AudioSessionCoordinator()
+        let gate = AudioHardeningApplyGate()
+        let applyCalls = OSAllocatedUnfairLock<[KhuuAudioProfile]>(initialState: [])
+        let applyCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let deactivateCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        coordinator.hardwareApplyOverrideForTesting = { profile, _ in
+            let call = applyCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            applyCalls.withLock { $0.append(profile) }
+            if call == 1 {
+                gate.markStarted()
+                gate.waitForRelease()
+            }
+            return HardwareApplyOutcome(
+                effectiveProfile: profile,
+                isDualRouteActive: false,
+                isSharedAirPodsSessionConfigured: false,
+                isSharedAirPodsStereoReady: nil,
+                fallbackNotice: nil,
+                errorMessage: nil,
+                cancelSharedAirPodsRechecks: false,
+                scheduleSharedAirPodsRecheck: false
+            )
+        }
+        coordinator.hardwareDeactivateOverrideForTesting = {
+            deactivateCalls.withLock { $0 += 1 }
+        }
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone))
+        XCTAssertTrue(coordinator.isSessionActive)
+
+        // Wait until the first hardware apply is in-flight on sessionIOQueue.
+        var waited = 0
+        while !gate.hasStarted && waited < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            waited += 1
+        }
+        XCTAssertTrue(gate.hasStarted)
+
+        // Deactivate while first apply is in-flight, then immediately start a newer apply.
+        coordinator.deactivate()
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertTrue(coordinator.ensureActive(profile: .headsetEarbuds))
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.activeProfile, .headsetEarbuds)
+
+        gate.releaseNow()
+
+        var applyWait = 0
+        while applyCalls.withLock({ $0.count }) < 2 && applyWait < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            applyWait += 1
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+
+        // The superseded deactivation must be generation-fenced and never run.
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 0)
+        // The newer apply's outcome remains authoritative.
+        XCTAssertEqual(applyCalls.withLock { $0 }, [.tabletopSpeakerphone, .headsetEarbuds])
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.activeProfile, .headsetEarbuds)
+        XCTAssertEqual(coordinator.effectiveProfile, .headsetEarbuds)
+
+        // A clean deactivate with no newer generation does execute hardware deactivation once.
+        coordinator.deactivate()
+        var deactivateWait = 0
+        while deactivateCalls.withLock({ $0 }) < 1 && deactivateWait < 200 {
+            try? await Task.sleep(for: .milliseconds(5))
+            deactivateWait += 1
+        }
+        XCTAssertEqual(deactivateCalls.withLock { $0 }, 1)
+        XCTAssertFalse(coordinator.isSessionActive)
     }
 
 }

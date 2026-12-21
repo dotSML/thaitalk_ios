@@ -1764,10 +1764,12 @@ public final class ConversationViewModel {
             playbackProgressTracker.updateText(turnId: turnId, text: completed.output)
             activeTurns = turnBuffer.getActiveTurns()
 
+            var didAppendTurn = false
             if !empty {
                 let cleanIn = completed.input.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanOut = completed.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanIn.isEmpty || !cleanOut.isEmpty {
+                    didAppendTurn = true
                     let resolvedLangs = LiveTurnLanguageResolver.resolveLanguages(
                         input: cleanIn,
                         output: cleanOut,
@@ -1820,8 +1822,7 @@ public final class ConversationViewModel {
                 activeManualFallbackTask = nil
                 manualCompletionDeadlineTask?.cancel()
                 manualCompletionDeadlineTask = nil
-                if completed.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   completed.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                if !didAppendTurn,
                    !isManualFallbackInFlight,
                    let speaker = activeManualSpeaker,
                    let wav = audioEngine.exportManualCaptureWavBase64() {

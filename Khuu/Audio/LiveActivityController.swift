@@ -1,6 +1,9 @@
 import ActivityKit
 import Foundation
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Pure throttling & deduplication gate preventing ActivityKit update budget exhaustion
 /// during rapid streaming partial transcripts while letting state/turn transitions flush immediately.
@@ -157,6 +160,7 @@ public final class LiveActivityController {
 
     internal var activitiesEnabledProviderForTesting: (@Sendable () -> Bool)?
     internal var frequentPushesEnabledProviderForTesting: (@Sendable () -> Bool)?
+    internal var isAppInForegroundProviderForTesting: (@Sendable () -> Bool)?
     internal var onUpdateSentForTesting: (@MainActor (KhuuLiveActivityAttributes.ContentState, Date) -> Void)?
 
     internal var hasPendingTrailingFlushForTesting: Bool {
@@ -248,6 +252,47 @@ public final class LiveActivityController {
 
     private func refreshUpdateGateCadence() {
         updateGate.minPartialIntervalMs = resolvedFrequentPushesEnabled() ? 1_200 : 2_500
+    }
+
+    private func isAppInForeground() -> Bool {
+        if let provider = isAppInForegroundProviderForTesting {
+            return provider()
+        }
+        #if canImport(UIKit)
+        return UIApplication.shared.applicationState == .active
+        #else
+        return false
+        #endif
+    }
+
+    /// Mirrors `LiveActivityUpdateGate` structural rules without mutating the gate.
+    /// VAD `.listening ↔ .speaking` flicker is soft; status/turn/language/mute transitions
+    /// are structural and must still reach ActivityKit even while foregrounded.
+    private func isStructuralActivityChange(
+        to state: KhuuLiveActivityAttributes.ContentState
+    ) -> Bool {
+        guard let prev = lastSubmittedState else { return true }
+        let prevBucket: KhuuActivityLiveStatus = prev.status == .speaking ? .listening : prev.status
+        let nextBucket: KhuuActivityLiveStatus = state.status == .speaking ? .listening : state.status
+        if prevBucket != nextBucket { return true }
+        if prev.turnSequence != state.turnSequence { return true }
+        let isFinalCommitOrTextChange =
+            (prev.isStreamingPartial && !state.isStreamingPartial) ||
+            (!state.isStreamingPartial && (
+                prev.translatedText != state.translatedText ||
+                prev.originalText != state.originalText ||
+                prev.phoneticText != state.phoneticText
+            ))
+        if isFinalCommitOrTextChange { return true }
+        if prev.sourceLangRaw != state.sourceLangRaw
+            || prev.targetLangRaw != state.targetLangRaw
+            || prev.isVoiceOutputEnabled != state.isVoiceOutputEnabled
+            || prev.toneRaw != state.toneRaw
+            || prev.isCarAudio != state.isCarAudio
+            || prev.isGathering != state.isGathering {
+            return true
+        }
+        return false
     }
 
     nonisolated private static func sanitizeActivityText(_ raw: String, maxBytes: Int) -> String {
@@ -362,6 +407,12 @@ public final class LiveActivityController {
             self.trailingTask = nil
             guard let flushed = self.pendingTrailingState, self.activeActivityId == activityId else { return }
             self.pendingTrailingState = nil
+            if self.isAppInForeground(),
+               !flushed.isCarAudio,
+               flushed.isStreamingPartial,
+               !self.isStructuralActivityChange(to: flushed) {
+                return
+            }
             let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
             switch self.updateGate.evaluate(
                 state: flushed,
@@ -572,6 +623,18 @@ public final class LiveActivityController {
         }
 
         refreshUpdateGateCadence()
+        // Foreground non-CarPlay streaming partials churn ActivityKit IPC (and watchdog
+        // errors) without the user seeing them; skip unless structural or explicit immediate.
+        if isAppInForeground(),
+           !nextState.isCarAudio,
+           nextState.isStreamingPartial,
+           !immediate,
+           !isStructuralActivityChange(to: nextState) {
+            trailingTask?.cancel()
+            trailingTask = nil
+            pendingTrailingState = nil
+            return
+        }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         switch updateGate.evaluate(state: nextState, immediate: immediate, nowMs: nowMs) {
         case .skipDuplicate:

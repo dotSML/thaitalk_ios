@@ -94,6 +94,14 @@ public struct CarPlayWidgetReloadGate: Sendable {
         lastSentAtMs = nil
     }
 
+    /// Read-only structural-change probe used by the controller to keep session/status
+    /// transitions flowing while skipping foreground non-CarPlay streaming partial churn.
+    func isStructuralChange(to payload: KhuuSharedWidgetPayload) -> Bool {
+        let next = NormalizedWidgetKey(payload)
+        guard let previous = lastSentKey else { return true }
+        return Self.isStructuralChange(from: previous, to: next)
+    }
+
     public mutating func evaluate(
         payload: KhuuSharedWidgetPayload,
         immediate: Bool,
@@ -254,6 +262,17 @@ public final class CarPlayWidgetSyncController {
             previousTurnTranslated: previous.translated,
             previousTurnOriginal: previous.original
         )
+        // Outside CarPlay, streaming partials only churn WidgetKit/chronod without the user
+        // seeing the widget. Skip them unless this is a structural transition (mute, reconnect,
+        // session start, turn boundary, etc.) or an explicit immediate sync.
+        if !payload.state.isCarAudio,
+           payload.state.isStreamingPartial,
+           !immediate,
+           !reloadGate.isStructuralChange(to: payload) {
+            cancelTrailingTask()
+            return
+        }
+
         let nowMs = Self.currentUptimeMs()
 
         switch reloadGate.evaluate(payload: payload, immediate: immediate, nowMs: nowMs) {
@@ -415,6 +434,9 @@ public final class CarPlayWidgetSyncController {
 
         var payload = pending
         payload.updatedAt = Date()
+        if !payload.state.isCarAudio, payload.state.isStreamingPartial {
+            return
+        }
         let nowMs = Self.currentUptimeMs()
 
         switch reloadGate.evaluate(

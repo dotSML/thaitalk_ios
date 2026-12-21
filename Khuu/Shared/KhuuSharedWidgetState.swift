@@ -87,12 +87,26 @@ public enum KhuuAppGroupConfig: Sendable {
         )
     }
 
+    private struct CachedContainer: Sendable {
+        let groupID: String
+        let url: URL
+    }
+
+    private static let cachedContainer = OSAllocatedUnfairLock<CachedContainer?>(initialState: nil)
+
     public static func resolvedContainer(
         fileManager: FileManager = .default,
         bundle: Bundle = .main
     ) -> (groupID: String, url: URL)? {
+        let isDefaultContext = (fileManager === FileManager.default) && (bundle === Bundle.main)
+        if isDefaultContext, let cached = cachedContainer.withLock({ $0 }) {
+            return (groupID: cached.groupID, url: cached.url)
+        }
         for groupID in candidateGroupIDs(bundle: bundle) {
             if let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+                if isDefaultContext {
+                    cachedContainer.withLock { $0 = CachedContainer(groupID: groupID, url: url) }
+                }
                 return (groupID, url)
             }
         }

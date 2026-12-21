@@ -602,7 +602,8 @@ final class CarPlaySupportTests: XCTestCase {
         phoneticText: String = "sà-thǎa-nii yùu thîi nǎi",
         isStreamingPartial: Bool = false,
         isPlayingAudio: Bool = false,
-        status: LiveStreamState? = nil
+        status: LiveStreamState? = nil,
+        isCarAudio: Bool = true
     ) -> CarPlaySurfaceSnapshot {
         CarPlaySurfaceSnapshot(
             status: status ?? (isMuted ? .muted : .listening),
@@ -617,8 +618,8 @@ final class CarPlaySupportTests: XCTestCase {
             phoneticText: phoneticText,
             tone: .couple,
             isGathering: false,
-            isCarAudio: true,
-            carPortName: "CarPlay",
+            isCarAudio: isCarAudio,
+            carPortName: isCarAudio ? "CarPlay" : nil,
             isVoiceOutputEnabled: false,
             isStreamingPartial: isStreamingPartial,
             turnSequence: 1
@@ -1079,4 +1080,145 @@ final class CarPlaySupportTests: XCTestCase {
             turnSequence: 1
         )
     }
+
+    @MainActor
+    func testCarPlayWidgetSyncControllerSkipsNonCarStreamingPartialsButDeliversFinalAndLifecycle() async {
+        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
+        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
+        let controller = CarPlayWidgetSyncController(
+            writeHandler: { payload in
+                written.withLock { $0.append(payload) }
+                stored.withLock { $0 = payload }
+                return true
+            },
+            readHandler: { stored.withLock { $0 } },
+            reloadHandler: { reloads.withLock { $0 += 1 } }
+        )
+
+        let base = makeKhuuCarPlaySnapshot(isStreamingPartial: false, isCarAudio: false)
+        controller.sync(snapshot: base, previousTurn: nil, isSessionActive: true, immediate: true)
+        await waitUntil { written.withLock { $0 }.count == 1 && reloads.withLock { $0 } == 1 }
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Streaming partial outside CarPlay must not write/reload or schedule trailing flush.
+        let partial = makeKhuuCarPlaySnapshot(
+            translatedText: "สถานี",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: partial, previousTurn: nil, isSessionActive: true, immediate: false)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Structural mute while streaming partial still delivers.
+        let mutedPartial = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            translatedText: "สถานี",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: mutedPartial, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 2 && reloads.withLock { $0 } == 2 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.status, .muted)
+
+        // Finalized turn commits outside CarPlay still deliver.
+        let finalized = makeKhuuCarPlaySnapshot(
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: finalized, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 3 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับ")
+
+        // Session end still writes the ended payload.
+        controller.markSessionEnded(lastSnapshot: finalized, previousTurn: nil)
+        await waitUntil { written.withLock { $0 }.count == 4 && reloads.withLock { $0 } == 4 }
+        XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, false)
+    }
+
+    @MainActor
+    func testLiveActivityControllerSkipsForegroundNonCarStreamingPartials() {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { true }
+        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
+        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+
+        let base = makeKhuuCarPlaySnapshot(isStreamingPartial: false, isCarAudio: false)
+        controller.seedActiveActivityForTesting(
+            id: "test-1",
+            initialState: LiveActivityController.makeContentState(from: base)
+        )
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+
+        // Foreground non-CarPlay streaming partials are skipped with no trailing flush.
+        let partial1 = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่ง",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.update(snapshot: partial1)
+        let partial2 = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่งสอง",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.update(snapshot: partial2)
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+
+        // Finalized turn still delivers immediately.
+        let finalized = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่งสองสาม",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.update(snapshot: finalized)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "หนึ่งสองสาม")
+
+        // Structural status change (muted) while streaming partial still delivers.
+        let mutedPartial = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            translatedText: "หนึ่งสองสาม",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.update(snapshot: mutedPartial)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 2)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .muted)
+
+        // Backgrounded streaming partials still flow (throttled/trailing path).
+        foreground.withLock { $0 = false }
+        let bgPartial = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่งสองสามสี่",
+            isStreamingPartial: true,
+            isCarAudio: false
+        )
+        controller.update(snapshot: bgPartial)
+        let backgroundDeliveredOrDeferred = controller.hasPendingTrailingFlushForTesting
+            || deliveries.withLock { $0 }.count > 2
+        XCTAssertTrue(backgroundDeliveredOrDeferred)
+
+        // CarPlay streaming partials still flow while foregrounded.
+        foreground.withLock { $0 = true }
+        let carPartial = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่งสองสามสี่ห้า",
+            isStreamingPartial: true,
+            isCarAudio: true
+        )
+        controller.update(snapshot: carPartial)
+        let carDeliveredOrDeferred = controller.hasPendingTrailingFlushForTesting
+            || deliveries.withLock { $0 }.count > 2
+        XCTAssertTrue(carDeliveredOrDeferred)
+    }
+
 }
