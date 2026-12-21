@@ -2650,4 +2650,80 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
     }
 
+
+    // MARK: - Sprint 7 diagnostics churn
+
+    func testSyncFrameDiagnosticsSkipsHudOnlyChurnWhenDevHudHiddenAndRestoresWhenVisible() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        XCTAssertFalse(vm.devSettings.enabled)
+        XCTAssertFalse(vm.devSettings.showHud)
+
+        vm.diagnostics.frameRms = 0.123
+        vm.diagnostics.noiseFloor = 0.005
+        vm.diagnostics.gateOpen = true
+        vm.diagnostics.shieldReason = "open"
+        vm.diagnostics.echoGateSuppressedMs = 42
+        vm.diagnostics.isAmbientNoisy = false
+        vm.diagnostics.sampleRateHz = 16_000
+        vm.diagnostics.clippingRatio = 0.01
+        vm.diagnostics.speechConfidence = 0.2
+        vm.diagnostics.rejectedNoiseConfidence = 0.3
+        vm.diagnostics.micLowWarning = false
+
+        let event = CaptureFrameEvent(
+            framesBase64: [],
+            sampleRate: 24_000,
+            frameRms: 0.9,
+            noiseFloor: 0.02,
+            gateOpen: false,
+            shielded: true,
+            shieldReason: .activePlayback,
+            peak: 0.9,
+            clippedSamples: 100,
+            clippingRatio: 0.5,
+            levelNormalized: 0.9,
+            speechConfidence: 0.1,
+            rejectedNoiseConfidence: 0.9,
+            isAmbientNoisy: true,
+            shouldUpdateUI: false
+        )
+
+        vm.sessionConnection.syncFrameDiagnostics(event)
+        XCTAssertTrue(vm.diagnostics.isAmbientNoisy)
+        XCTAssertEqual(vm.diagnostics.sampleRateHz, 24_000)
+        XCTAssertEqual(vm.diagnostics.frameRms, 0.123, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertTrue(vm.diagnostics.gateOpen)
+        XCTAssertEqual(vm.diagnostics.shieldReason, "open")
+        XCTAssertEqual(vm.diagnostics.echoGateSuppressedMs, 42, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.clippingRatio, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.speechConfidence, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.rejectedNoiseConfidence, 0.3, accuracy: 0.0001)
+        XCTAssertFalse(vm.diagnostics.micLowWarning)
+
+        // Repeated identical hidden-HUD frames must remain a no-op for HUD-only fields.
+        vm.diagnostics.frameRms = 0.456
+        vm.sessionConnection.syncFrameDiagnostics(event)
+        XCTAssertEqual(vm.diagnostics.frameRms, 0.456, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.echoGateSuppressedMs, 42, accuracy: 0.0001)
+
+        // With Dev HUD enabled + shown, the full 20Hz diagnostics sync updates every field.
+        vm.devSettings.enabled = true
+        vm.devSettings.showHud = true
+        vm.diagnostics.echoGateSuppressedMs = 0
+        vm.sessionConnection.syncFrameDiagnostics(event)
+        XCTAssertEqual(vm.diagnostics.frameRms, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.noiseFloor, 0.02, accuracy: 0.0001)
+        XCTAssertFalse(vm.diagnostics.gateOpen)
+        XCTAssertEqual(vm.diagnostics.shieldReason, EchoShieldReason.activePlayback.rawValue)
+        XCTAssertEqual(vm.diagnostics.sampleRateHz, 24_000)
+        XCTAssertEqual(vm.diagnostics.clippingRatio, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.speechConfidence, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(vm.diagnostics.rejectedNoiseConfidence, 0.9, accuracy: 0.0001)
+        XCTAssertTrue(vm.diagnostics.isAmbientNoisy)
+        XCTAssertEqual(vm.diagnostics.echoGateSuppressedMs, 20, accuracy: 0.0001)
+    }
+
 }

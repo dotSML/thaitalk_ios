@@ -289,6 +289,19 @@ public final class SessionConnectionStore {
     }
 
     func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
+        let hudVisible = devSettings.enabled && devSettings.showHud
+        guard hudVisible else {
+            // Dev HUD is hidden in normal use. Only propagate the two fields that affect
+            // non-HUD behavior, and only when they actually change, so frame telemetry
+            // cannot fire continuous @Observable notifications while the HUD is offscreen.
+            if diagnostics.isAmbientNoisy != event.isAmbientNoisy {
+                diagnostics.isAmbientNoisy = event.isAmbientNoisy
+            }
+            if diagnostics.sampleRateHz != event.sampleRate {
+                diagnostics.sampleRateHz = event.sampleRate
+            }
+            return
+        }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         let newShieldReason = event.shielded ? event.shieldReason.rawValue : "open"
         let micLowWarning = event.gateOpen && event.frameRms < 0.0025
@@ -300,9 +313,7 @@ public final class SessionConnectionStore {
             diagnostics.isAmbientNoisy != event.isAmbientNoisy ||
             diagnostics.sampleRateHz != event.sampleRate ||
             diagnostics.micLowWarning != micLowWarning
-        let hudVisible = devSettings.enabled && devSettings.showHud
-        let minIntervalMs = hudVisible ? 50.0 : 250.0
-        let continuousDue = nowMs - lastFrameDiagnosticsSyncUptimeMs >= minIntervalMs
+        let continuousDue = nowMs - lastFrameDiagnosticsSyncUptimeMs >= 50.0
         if event.shielded {
             pendingEchoGateSuppressedMs += 20
         }

@@ -797,6 +797,29 @@ final class AudioSessionCoordinator {
         )
     }
 
+    /// Runs the one-shot Shared AirPods negotiation pass on `sessionIOQueue` so the main
+    /// thread never blocks on `AVAudioSession` XPC. Returns nil when a newer hardware
+    /// operation superseded this recheck before it could touch the session.
+    private nonisolated static func configureSharedAirPodsOnSessionIOQueue(
+        intent: AudioCaptureIntent,
+        generationLock: OSAllocatedUnfairLock<UInt64>,
+        expectedGeneration: UInt64
+    ) async -> AudioRouteController.SharedAirPodsRouteState? {
+        await withCheckedContinuation { continuation in
+            sessionIOQueue.async {
+                guard generationLock.withLock({ $0 }) == expectedGeneration else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let state = try? configureSharedAirPods(
+                    session: AVAudioSession.sharedInstance(),
+                    intent: intent
+                )
+                continuation.resume(returning: state)
+            }
+        }
+    }
+
     private func liveSharedAirPodsRouteState() -> AudioRouteController.SharedAirPodsRouteState {
         if let override = sharedAirPodsRouteStateOverrideForTesting {
             return override()
@@ -828,12 +851,33 @@ final class AudioSessionCoordinator {
                       self.activeProfile == .sharedAirPods,
                       self.isSessionDesiredActive else { return }
 
-                let session = AVAudioSession.sharedInstance()
                 var routeState = self.liveSharedAirPodsRouteState()
                 if routeState == .headphoneConnectedWaitingForStereo, index == 1 {
                     // One extra negotiation pass for a slow HFP -> A2DP switch.
-                    if let nudged = try? Self.configureSharedAirPods(session: session, intent: self.activeCaptureIntent) {
-                        routeState = nudged
+                    if self.sessionActivationOverrideForTesting != nil {
+                        // Preserve the deterministic synchronous test path when activation is overridden.
+                        if let nudged = try? Self.configureSharedAirPods(
+                            session: AVAudioSession.sharedInstance(),
+                            intent: self.activeCaptureIntent
+                        ) {
+                            routeState = nudged
+                        }
+                    } else {
+                        let intent = self.activeCaptureIntent
+                        let expectedGen = self.hardwareOpGeneration.withLock { $0 }
+                        let nudged = await Self.configureSharedAirPodsOnSessionIOQueue(
+                            intent: intent,
+                            generationLock: self.hardwareOpGeneration,
+                            expectedGeneration: expectedGen
+                        )
+                        guard !Task.isCancelled,
+                              self.sharedAirPodsRecheckGeneration == generation,
+                              self.activeProfile == .sharedAirPods,
+                              self.isSessionDesiredActive,
+                              self.hardwareOpGeneration.withLock({ $0 }) == expectedGen else { return }
+                        if let nudged {
+                            routeState = nudged
+                        }
                     }
                 }
                 switch routeState {
@@ -854,7 +898,24 @@ final class AudioSessionCoordinator {
                         // No AirPods appeared during the grace window: hand back to the full
                         // tabletop speakerphone configuration.
                         self.isSharedAirPodsSessionConfigured = false
-                        try? Self.configureTabletopSpeakerphone(session: session, intent: self.activeCaptureIntent)
+                        if self.sessionActivationOverrideForTesting != nil {
+                            // Preserve the deterministic synchronous test path when activation is overridden.
+                            try? Self.configureTabletopSpeakerphone(
+                                session: AVAudioSession.sharedInstance(),
+                                intent: self.activeCaptureIntent
+                            )
+                        } else {
+                            let intent = self.activeCaptureIntent
+                            let expectedGen = self.hardwareOpGeneration.withLock { $0 }
+                            let generationLock = self.hardwareOpGeneration
+                            Self.sessionIOQueue.async {
+                                guard generationLock.withLock({ $0 }) == expectedGen else { return }
+                                try? Self.configureTabletopSpeakerphone(
+                                    session: AVAudioSession.sharedInstance(),
+                                    intent: intent
+                                )
+                            }
+                        }
                         self.sharedAirPodsRecheckTask = nil
                         self.refreshRouteSnapshot()
                         self.onRouteDidChange?()

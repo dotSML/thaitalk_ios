@@ -265,6 +265,46 @@ final class HardeningBatch6Tests: XCTestCase {
     }
 
     @MainActor
+    func testHapticsControllerThrottlesSpeechGateAndInvalidatesOffMain() {
+        let controller = HapticsController()
+        let dispatched = OSAllocatedUnfairLock<[KhuuHapticCue]>(initialState: [])
+        controller.onPlayDispatchedForTesting = { cue in
+            dispatched.withLock { $0.append(cue) }
+        }
+
+        controller.play(.speechGateOpened)
+        controller.play(.speechGateOpened)
+        XCTAssertEqual(
+            dispatched.withLock { $0 },
+            [.speechGateOpened],
+            "Duplicate speech-gate cue inside the 1.5s window must be dropped on MainActor"
+        )
+
+        controller.play(.translationReceived)
+        controller.play(.translationReceived)
+        XCTAssertEqual(
+            dispatched.withLock { $0 },
+            [.speechGateOpened, .translationReceived],
+            "Per-cue throttles must be tracked independently"
+        )
+
+        // Engine invalidation/restart must only enqueue work on the haptics queue and
+        // never block or crash the main thread.
+        controller.invalidateEngine()
+        HapticsController.waitForHapticsQueueForTesting()
+        controller.restartEngineIfNeeded()
+        HapticsController.waitForHapticsQueueForTesting()
+
+        controller.isEnabled = false
+        controller.play(.bargeInInterrupt)
+        XCTAssertEqual(
+            dispatched.withLock { $0 },
+            [.speechGateOpened, .translationReceived],
+            "Disabled haptics must drop cues before dispatching"
+        )
+    }
+
+    @MainActor
     func testToastItemEqualityIncludesCallbacks() {
         let base = ToastCenter.Item(id: "x", message: "Saved", onAction: {})
         XCTAssertEqual(base, base)

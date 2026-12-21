@@ -48,14 +48,22 @@ internal final class HapticEngineRunningTracker: @unchecked Sendable {
 }
 
 /// CoreHaptics engine with tactile voice-lifecycle cues and UIKit fallback.
-/// Defers engine startup until first cue or explicit foreground resume.
+/// Defers engine startup until first cue or explicit foreground resume. All `CHHapticEngine`
+/// creation/start/playback runs on a private serial queue so the main thread never blocks on
+/// CoreHaptics or `AVAudioSession` XPC.
 @MainActor
 public final class HapticsController {
     public var isEnabled: Bool = true
-    private var engine: CHHapticEngine?
-    private let runningTracker = HapticEngineRunningTracker()
     private let supportsHaptics: Bool
+    private let worker: CoreHapticsWorker
+    private let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var lastPlayedAtMs: [KhuuHapticCue: Double] = [:]
+    internal var onPlayDispatchedForTesting: (@Sendable (KhuuHapticCue) -> Void)?
+
+    nonisolated private static let hapticsQueue = DispatchQueue(
+        label: "ee.personal.khuu.haptics",
+        qos: .userInteractive
+    )
 
     private static func minimumIntervalMs(for cue: KhuuHapticCue) -> Double {
         switch cue {
@@ -69,29 +77,30 @@ public final class HapticsController {
     }
 
     public init() {
+        let tracker = HapticEngineRunningTracker()
         self.supportsHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
+        self.worker = CoreHapticsWorker(runningTracker: tracker, queue: Self.hapticsQueue)
     }
 
     public func restartEngineIfNeeded() {
         guard isEnabled, supportsHaptics else { return }
-        if engine == nil {
-            createEngineIfNeeded()
-        }
-        guard let engine, !runningTracker.isRunning(engine) else { return }
-        do {
-            try engine.start()
-            runningTracker.markRunning(engine)
-        } catch {
-            runningTracker.markStopped(engine)
-            self.engine = nil
+        let expectedGen = generationLock.withLock { $0 }
+        let genLock = generationLock
+        let worker = self.worker
+        Self.hapticsQueue.async {
+            guard genLock.withLock({ $0 }) == expectedGen else { return }
+            worker.startIfNeeded()
         }
     }
 
     /// Clears cached CoreHaptics engine state without any synchronous XPC.
     /// `play(_:)` lazily creates and starts a fresh engine on the next cue.
     public func invalidateEngine() {
-        runningTracker.reset()
-        engine = nil
+        generationLock.withLock { $0 &+= 1 }
+        let worker = self.worker
+        Self.hapticsQueue.async {
+            worker.invalidate()
+        }
     }
 
     public func play(_ cue: KhuuHapticCue) {
@@ -101,71 +110,32 @@ public final class HapticsController {
             return
         }
         lastPlayedAtMs[cue] = nowMs
+        onPlayDispatchedForTesting?(cue)
         guard supportsHaptics else {
             playFallbackUIKit(cue)
             return
         }
 
-        if engine == nil {
-            createEngineIfNeeded()
-        }
-        guard let engine else {
-            playFallbackUIKit(cue)
-            return
-        }
-
-        do {
-            if !runningTracker.isRunning(engine) {
-                try engine.start()
-                runningTracker.markRunning(engine)
+        let expectedGen = generationLock.withLock { $0 }
+        let genLock = generationLock
+        let worker = self.worker
+        Self.hapticsQueue.async { [weak self] in
+            guard genLock.withLock({ $0 }) == expectedGen else { return }
+            let didPlay = worker.play(cue: cue)
+            if !didPlay {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.playFallbackUIKit(cue)
+                }
             }
-            let pattern = try buildPattern(for: cue)
-            let player = try engine.makePlayer(with: pattern)
-            try player.start(atTime: CHHapticTimeImmediate)
-        } catch {
-            // Recreate cleanly on next cue after CoreHaptics / mediaserverd failure.
-            runningTracker.markStopped(engine)
-            self.engine = nil
-            playFallbackUIKit(cue)
         }
     }
 
-    private func createEngineIfNeeded() {
-        guard supportsHaptics else { return }
-        do {
-            let eng = try CHHapticEngine(audioSession: AVAudioSession.sharedInstance())
-            let engId = ObjectIdentifier(eng)
-            let tracker = runningTracker
-            eng.playsHapticsOnly = true
-            eng.isAutoShutdownEnabled = true
-            // Update the running identity synchronously on the CoreHaptics callback queue so a
-            // synchronous PTT-down haptic never observes a stale `true` before the MainActor hops,
-            // and a stale engine callback can never clear a newer engine's running state.
-            eng.stoppedHandler = { [weak self] reason in
-                tracker.markStopped(id: engId)
-                Task { @MainActor [weak self] in
-                    guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
-                    if reason != .idleTimeout {
-                        self.engine = nil
-                    }
-                }
-            }
-            eng.resetHandler = { [weak self] in
-                tracker.markStopped(id: engId)
-                Task { @MainActor [weak self] in
-                    guard let self, let current = self.engine, ObjectIdentifier(current) == engId else { return }
-                    self.engine = nil
-                }
-            }
-            self.engine = eng
-            tracker.reset()
-        } catch {
-            self.engine = nil
-            runningTracker.reset()
-        }
+    nonisolated static func waitForHapticsQueueForTesting() {
+        hapticsQueue.sync {}
     }
 
-    private func buildPattern(for cue: KhuuHapticCue) throws -> CHHapticPattern {
+    nonisolated static func buildPattern(for cue: KhuuHapticCue) throws -> CHHapticPattern {
         let events: [CHHapticEvent]
         switch cue {
         case .speechGateOpened:
@@ -311,6 +281,100 @@ public final class HapticsController {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         case .connectionWarning:
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+    }
+}
+
+// MARK: - Off-Main CoreHaptics Worker
+
+/// Owns the non-Sendable `CHHapticEngine` exclusively on `hapticsQueue`.
+private final class CoreHapticsWorker: @unchecked Sendable {
+    private let runningTracker: HapticEngineRunningTracker
+    private let queue: DispatchQueue
+    private var engine: CHHapticEngine?
+
+    init(runningTracker: HapticEngineRunningTracker, queue: DispatchQueue) {
+        self.runningTracker = runningTracker
+        self.queue = queue
+    }
+
+    func startIfNeeded() {
+        if engine == nil {
+            createEngineIfNeeded()
+        }
+        guard let engine else { return }
+        guard !runningTracker.isRunning(engine) else { return }
+        do {
+            try engine.start()
+            runningTracker.markRunning(engine)
+        } catch {
+            runningTracker.markStopped(engine)
+            self.engine = nil
+        }
+    }
+
+    func invalidate() {
+        runningTracker.reset()
+        engine = nil
+    }
+
+    func play(cue: KhuuHapticCue) -> Bool {
+        if engine == nil {
+            createEngineIfNeeded()
+        }
+        guard let engine else { return false }
+        do {
+            if !runningTracker.isRunning(engine) {
+                try engine.start()
+                runningTracker.markRunning(engine)
+            }
+            let pattern = try HapticsController.buildPattern(for: cue)
+            let player = try engine.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+            return true
+        } catch {
+            // Recreate cleanly on next cue after CoreHaptics / mediaserverd failure.
+            runningTracker.reset()
+            self.engine = nil
+            return false
+        }
+    }
+
+    private func createEngineIfNeeded() {
+        do {
+            let eng = try CHHapticEngine(audioSession: AVAudioSession.sharedInstance())
+            let engId = ObjectIdentifier(eng)
+            let tracker = runningTracker
+            let workerQueue = queue
+            eng.playsHapticsOnly = true
+            eng.isAutoShutdownEnabled = true
+            // Update running identity synchronously on the CoreHaptics callback queue so a
+            // stale engine callback can never clear a newer engine's running state; engine
+            // mutation hops back onto hapticsQueue so only one queue ever touches it.
+            eng.stoppedHandler = { [weak self] reason in
+                tracker.markStopped(id: engId)
+                let shouldClearEngine = reason != .idleTimeout
+                guard let self else { return }
+                workerQueue.async {
+                    guard let current = self.engine, ObjectIdentifier(current) == engId else { return }
+                    if shouldClearEngine {
+                        self.engine = nil
+                    }
+                }
+            }
+            eng.resetHandler = { [weak self] in
+                tracker.markStopped(id: engId)
+                guard let self else { return }
+                workerQueue.async {
+                    guard let current = self.engine, ObjectIdentifier(current) == engId else { return }
+                    self.engine = nil
+                }
+            }
+            self.engine = eng
+            tracker.reset()
+        } catch {
+            self.engine = nil
+            runningTracker.reset()
         }
     }
 }
