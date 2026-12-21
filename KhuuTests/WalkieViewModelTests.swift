@@ -1044,4 +1044,120 @@ final class WalkieViewModelTests: XCTestCase {
             .earbudsOnly
         )
     }
+
+    func testShareURLStringUsesNativeKhuuDeepLinkAndRoundTripsThroughQRParser() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        // No active room -> no share link is generated.
+        XCTAssertEqual(vm.shareURLString, "")
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: vm.shareURLString))
+
+        await vm.createRoom(roomName: "Trip")
+        XCTAssertEqual(vm.room?.roomCode, "KH7M4P")
+        XCTAssertEqual(vm.shareURLString, "khuu://walkie?room=KH7M4P")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: vm.shareURLString), "KH7M4P")
+        XCTAssertNil(QRScannerSheet.extractServerHost(from: vm.shareURLString))
+        XCTAssertFalse(vm.shareURLString.contains("mode=walkie"))
+        XCTAssertEqual(vm.roomStore.shareURLString, vm.shareURLString)
+        XCTAssertEqual(vm.roomStore.room?.roomCode, vm.room?.roomCode)
+        XCTAssertEqual(WalkieViewModel.nativePairingURLString(roomCode: " ab12cd "), "khuu://walkie?room=AB12CD")
+        XCTAssertEqual(WalkieViewModel.nativePairingURLString(roomCode: nil), "")
+        XCTAssertEqual(WalkieViewModel.nativePairingURLString(roomCode: "../../"), "")
+    }
+
+    func testQRScannerRoomCodeParsingAcceptsNativeLegacyAndBareCodesAndRejectsInvalid() {
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=kh7m4p"), "KH7M4P")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=XY789Z"), "XY789Z")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?mode=walkie&room=ab12cd"), "AB12CD")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "http://khuu.local:8080/?mode=walkie&room=XY789Z"), "XY789Z")
+        XCTAssertEqual(QRScannerSheet.extractRoomCode(from: "  kh7m4p \n"), "KH7M4P")
+
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "khuu://live?room=KH7M4P"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=KH7M4"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "khuu://walkie?room=KH7M4%2F"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "khuu://walkie"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?room=KH7M4P"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "https://khuu.sml.ee/?mode=walkie&room=../../"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "javascript:alert(1)?room=KH7M4P"))
+        XCTAssertNil(QRScannerSheet.extractRoomCode(from: "TOO_LONG_CODE"))
+    }
+
+    func testServerHostTracksConfiguredBaseURLAndValidatesLegacyQRHosts() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        XCTAssertEqual(vm.serverHost, "khuu.test")
+        XCTAssertEqual(vm.roomStore.serverHost, "khuu.test")
+
+        env.api.setBaseURL("https://other.test:8443/proxy")
+        XCTAssertEqual(vm.serverHost, "other.test")
+        XCTAssertEqual(
+            QRScannerSheet.extractServerHost(from: "https://other.test:8443/?mode=walkie&room=AB12CD"),
+            vm.serverHost
+        )
+
+        env.api.setBaseURL("khuu.sml.ee")
+        XCTAssertEqual(vm.serverHost, "khuu.sml.ee")
+
+        env.api.setBaseURL("")
+        XCTAssertNil(vm.serverHost)
+        env.api.setBaseURL("https://khuu.test")
+    }
+
+    func testFacadeForwardsPreferencesAndExposesNarrowStores() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.myName = "Alex"
+        vm.myLang = .et
+        vm.myGender = .female
+        vm.voiceAutoPlay = true
+        XCTAssertEqual(vm.roomStore.myName, "Alex")
+        XCTAssertEqual(vm.roomStore.myLang, .et)
+        XCTAssertEqual(vm.roomStore.myGender, .female)
+        XCTAssertTrue(vm.voiceStore.voiceAutoPlay)
+
+        vm.savePreferences()
+        XCTAssertEqual(env.persistence.loadWalkieMyName(), "Alex")
+        XCTAssertEqual(env.persistence.loadWalkieMyLang(), .et)
+        XCTAssertEqual(env.persistence.loadWalkieMyGender(), .female)
+        XCTAssertTrue(env.persistence.loadWalkieAutoPlay())
+
+        XCTAssertEqual(vm.isRecordingVoice, vm.voiceStore.isRecordingVoice)
+        XCTAssertEqual(vm.isSending, vm.voiceStore.isSending)
+        XCTAssertEqual(vm.audioLevel, vm.voiceStore.audioLevel)
+        XCTAssertEqual(vm.isVoiceDetected, vm.voiceStore.isVoiceDetected)
+        XCTAssertEqual(vm.connectionState, vm.roomStore.connectionState)
+        XCTAssertEqual(vm.errorMessage, vm.roomStore.errorMessage)
+    }
+
+    func testVoiceStoreMeterThresholdsAndResetForwardThroughFacade() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.voiceStore.updateMeter(level: 0.006, voiceDetected: true)
+        XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
+        XCTAssertTrue(vm.isVoiceDetected)
+
+        vm.voiceStore.updateMeter(level: 0.5, voiceDetected: false)
+        XCTAssertEqual(vm.audioLevel, 0.5, accuracy: 0.0001)
+        XCTAssertFalse(vm.isVoiceDetected)
+
+        vm.voiceStore.updateMeter(level: 0.505, voiceDetected: false)
+        XCTAssertEqual(vm.audioLevel, 0.5, accuracy: 0.0001)
+
+        vm.voiceStore.updateMeter(level: .nan, voiceDetected: true)
+        XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
+        XCTAssertTrue(vm.isVoiceDetected)
+
+        vm.voiceStore.updateMeter(level: 0.4, voiceDetected: true)
+        vm.voiceStore.resetMeter()
+        XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
+        XCTAssertFalse(vm.isVoiceDetected)
+    }
 }

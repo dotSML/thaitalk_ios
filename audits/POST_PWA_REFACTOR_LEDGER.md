@@ -630,4 +630,49 @@ is clean after commit.
 
 ---
 
+## Wave 3B — Walkie `@Observable` Split & Native Pairing Cleanup
+
+- **Commit:** `e25eb33` (subject `refactor(wave-3b): split WalkieViewModel and switch to native pairing links`).
+- `WalkieViewModel.swift` reduced 1,368 → 336 lines (−1,032 / 75.4%) and split
+  into two focused stores under `Khuu/Features/Walkie/`:
+  - `WalkieRoomStore.swift` (831 lines, `@MainActor @Observable`): room, slot,
+    members, messages, preferences (`myName`/`myLang`/`myGender`),
+    saved room code, visibility/presence, loading/connection/error state,
+    WebSocket binding/events/reconnect, room/message operations, notifications,
+    token/scope/session generations (`@ObservationIgnored`), native
+    `shareURLString`/`serverHost`/`nativePairingURLString(roomCode:)`.
+  - `WalkieVoiceStore.swift` (651 lines, `@MainActor @Observable`): recording,
+    sending, replay state, recording/send tasks and generations, audio meter
+    (`audioLevel`/`isVoiceDetected` with 0.012 epsilon), WAV LRU cache, auto-play,
+    audio engine ownership/route activation, capture frames, interruption/media
+    reset/route hooks; internal tasks/caches/generations `@ObservationIgnored`.
+  - `WalkieViewModel` is a 336-line coordinating facade exposing `roomStore` /
+    `voiceStore` and forwarding every existing public/internal property/method
+    (including compatibility computed `audioLevel`/`isVoiceDetected` for the
+    forbidden `AudioBarsView` leaf); stores linked via strong/weak references to
+    avoid cycles.
+- Native pairing cleanup:
+  - `shareURLString` now generates `khuu://walkie?room=XXXXXX` via
+    `URLComponents` (uppercase valid room code; empty string when no valid room
+    code so QR/share are suppressed). Removed dead web-PWA
+    `/?mode=walkie&room=` invite URL generation.
+  - Added `serverHost` computed from normalized API base URL; `WalkiePairingView`
+    now uses it as `expectedServerHost` so native `khuu://` QR links pass host
+    checks while legacy http(s) cross-server warnings still work.
+  - `WalkieShareSheet` QR/ShareLink use native URI; `QRScannerSheet` retains
+    native-first parsing plus legacy http(s) `mode=walkie&room=` and bare 6-char
+    codes; `NearbyWalkieDiscovery` audited (no web invite links).
+- Updated allowed Walkie views (`WalkieRoomView`, `WalkieComposerDockView`,
+  `WalkieMessageFeedView`, `WalkiePairingView`, `WalkieShareSheet`) to read
+  narrow stores; docs updated in `QRScannerSheet`/`WalkieWebSocketClient`.
+- Tests: `WalkieViewModelTests.swift` +116 lines covering native QR/deep-link
+  payload generation/round-trip parsing, legacy parsing/bare codes, invalid
+  scheme/code rejection, and server host behavior.
+- **Verification:** `swiftc -parse` over modified/new Walkie files + tests PASS;
+  `make swift-parse` PASS; `swift test --package-path Packages/KhuuCore` PASS
+  (220 tests/29 suites); `git diff --check` PASS; Linux Observation macro
+  typecheck PASS. Remote macOS CI pending.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

@@ -29,27 +29,30 @@ public struct WalkieMessageFeedView: View {
         self.onEditMessage = onEditMessage
     }
 
+    private var roomStore: WalkieRoomStore { walkieVM.roomStore }
+    private var voiceStore: WalkieVoiceStore { walkieVM.voiceStore }
+
     private var hasPartner: Bool {
-        walkieVM.partnerMember != nil || !(walkieVM.room?.partnerUid.isEmpty ?? true)
+        roomStore.partnerMember != nil || !(roomStore.room?.partnerUid.isEmpty ?? true)
     }
 
     private var lastMyMessageId: String? {
-        walkieVM.messages.last(where: { $0.senderSlot == walkieVM.mySlot })?.id
+        roomStore.messages.last(where: { $0.senderSlot == roomStore.mySlot })?.id
     }
 
     private var lastPartnerMessageId: String? {
-        walkieVM.messages.last(where: { $0.senderSlot != walkieVM.mySlot })?.id
+        roomStore.messages.last(where: { $0.senderSlot != roomStore.mySlot })?.id
     }
 
     public var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if walkieVM.messages.isEmpty {
+                    if roomStore.messages.isEmpty {
                         emptyStateCard
                     }
 
-                    ForEach(Array(walkieVM.messages.enumerated()), id: \.element.id) { idx, msg in
+                    ForEach(Array(roomStore.messages.enumerated()), id: \.element.id) { idx, msg in
                         if shouldShowDaySeparator(at: idx) {
                             daySeparator(ms: msg.clientCreatedAtMs)
                         }
@@ -66,9 +69,9 @@ public struct WalkieMessageFeedView: View {
                     }
 
                     TimelineView(.periodic(from: .now, by: 5)) { ctx in
-                        if let partner = walkieVM.partnerMember,
-                           walkieVM.partnerPresence(at: ctx.date) == .speaking ||
-                           walkieVM.partnerPresence(at: ctx.date) == .translating {
+                        if let partner = roomStore.partnerMember,
+                           roomStore.partnerPresence(at: ctx.date) == .speaking ||
+                           roomStore.partnerPresence(at: ctx.date) == .translating {
                             partnerActivityPill(partner)
                                 .id("partner-activity")
                         }
@@ -80,15 +83,15 @@ public struct WalkieMessageFeedView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
-            .animation(reduceMotion ? nil : .snappy, value: walkieVM.messages.count)
-            .onChange(of: walkieVM.messages.last?.id) { _, last in
+            .animation(reduceMotion ? nil : .snappy, value: roomStore.messages.count)
+            .onChange(of: roomStore.messages.last?.id) { _, last in
                 if let last {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                         proxy.scrollTo(last, anchor: .bottom)
                     }
                 }
             }
-            .onChange(of: walkieVM.partnerMember?.status) { _, status in
+            .onChange(of: roomStore.partnerMember?.status) { _, status in
                 if status == .speaking || status == .translating {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
                         proxy.scrollTo("partner-activity", anchor: .bottom)
@@ -109,7 +112,7 @@ public struct WalkieMessageFeedView: View {
                 .font(.title2.weight(.bold))
                 .foregroundStyle(.white)
                 .frame(width: 52, height: 52)
-                .background(KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .background(KhuuTheme.accentFill(for: roomStore.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
                 .accessibilityHidden(true)
 
             Text(copy.emptyRoomTitle)
@@ -131,7 +134,7 @@ public struct WalkieMessageFeedView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme), in: Capsule())
+                        .background(KhuuTheme.accentFill(for: roomStore.myLang, colorScheme), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
@@ -145,8 +148,8 @@ public struct WalkieMessageFeedView: View {
 
     private func shouldShowDaySeparator(at index: Int) -> Bool {
         if index == 0 { return true }
-        let prev = Date(timeIntervalSince1970: walkieVM.messages[index - 1].clientCreatedAtMs / 1000)
-        let curr = Date(timeIntervalSince1970: walkieVM.messages[index].clientCreatedAtMs / 1000)
+        let prev = Date(timeIntervalSince1970: roomStore.messages[index - 1].clientCreatedAtMs / 1000)
+        let curr = Date(timeIntervalSince1970: roomStore.messages[index].clientCreatedAtMs / 1000)
         return !Calendar.current.isDate(prev, inSameDayAs: curr)
     }
 
@@ -163,14 +166,14 @@ public struct WalkieMessageFeedView: View {
     // MARK: - Bubble
 
     private func messageBubble(_ msg: WalkieMessage) -> some View {
-        let isMine = msg.senderSlot == walkieVM.mySlot
+        let isMine = msg.senderSlot == roomStore.mySlot
         let bubbleFill = isMine
-            ? KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme)
+            ? KhuuTheme.accentFill(for: roomStore.myLang, colorScheme)
             : KhuuTheme.walkieIncomingBubble(colorScheme)
         let primaryColor: Color = isMine ? .white : KhuuTheme.primaryText(colorScheme)
         let secondaryColor: Color = isMine ? .white.opacity(0.82) : KhuuTheme.secondaryText(colorScheme)
-        let isPlaying = walkieVM.replayingMessageId == msg.id
-        let isSlowPlaying = isPlaying && walkieVM.replayingSlow
+        let isPlaying = voiceStore.replayingMessageId == msg.id
+        let isSlowPlaying = isPlaying && voiceStore.replayingSlow
 
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: 22,
@@ -219,9 +222,9 @@ public struct WalkieMessageFeedView: View {
 
                     Button {
                         if isPlaying && !isSlowPlaying {
-                            walkieVM.stopReplay()
+                            voiceStore.stopReplay()
                         } else {
-                            Task { await walkieVM.replayMessage(msg, slow: false) }
+                            Task { await voiceStore.replayMessage(msg, slow: false) }
                         }
                     } label: {
                         Label(
@@ -244,9 +247,9 @@ public struct WalkieMessageFeedView: View {
 
                     Button {
                         if isSlowPlaying {
-                            walkieVM.stopReplay()
+                            voiceStore.stopReplay()
                         } else {
-                            Task { await walkieVM.replayMessage(msg, slow: true) }
+                            Task { await voiceStore.replayMessage(msg, slow: true) }
                         }
                     } label: {
                         Image(systemName: isSlowPlaying ? "stop.fill" : "tortoise.fill")

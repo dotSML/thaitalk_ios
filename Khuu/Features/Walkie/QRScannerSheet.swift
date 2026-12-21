@@ -2,7 +2,8 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Camera QR code scanner for joining a 6-character ASCII Walkie room code or deep-link URL.
+/// Camera QR code scanner for joining a native `khuu://walkie?room=XXXXXX` QR code,
+/// a legacy web-PWA invite URL, or a bare 6-character ASCII Walkie room code.
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -196,9 +197,11 @@ public struct QRScannerSheet: View {
     }
 
     /// Extracts and validates a 6-character ASCII `A-Z0-9` Walkie room code from either:
-    /// - A `khuu://` deep link containing `?room=XXXXXX`
-    /// - An `http(s)://` URL containing both `mode=walkie` and `room=XXXXXX`
+    /// - A native `khuu://walkie?room=XXXXXX` deep link (preferred pairing format)
+    /// - A legacy `http(s)://` URL containing both `mode=walkie` and `room=XXXXXX`
     /// - A bare 6-character ASCII `A-Z0-9` code
+    /// Any other scheme, non-`walkie` `khuu://` host, missing/duplicate-invalid query, or
+    /// invalid room code is rejected.
     nonisolated public static func extractRoomCode(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

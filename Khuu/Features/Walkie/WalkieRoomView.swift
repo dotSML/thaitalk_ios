@@ -48,20 +48,22 @@ public struct WalkieRoomView: View {
         self.onBack = onBack
     }
 
+    private var roomStore: WalkieRoomStore { walkieVM.roomStore }
+
     private var copy: WalkieCopy {
-        WalkieCopy.make(locale: walkieVM.myLang)
+        WalkieCopy.make(locale: roomStore.myLang)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             roomHeader
 
-            if walkieVM.connectionState == .reconnecting || walkieVM.connectionState == .disconnected {
+            if roomStore.connectionState == .reconnecting || roomStore.connectionState == .disconnected {
                 KhuuAlertBanner(
                     tone: .warning,
                     icon: "wifi.exclamationmark",
-                    message: walkieVM.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle,
-                    actions: [.init(id: "reconnect-walkie", copy.reconnectBtn) { walkieVM.reconnectNowIfNeeded() }]
+                    message: roomStore.connectionState == .reconnecting ? copy.reconnectingBanner : copy.offlineTitle,
+                    actions: [.init(id: "reconnect-walkie", copy.reconnectBtn) { roomStore.reconnectNowIfNeeded() }]
                 )
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
@@ -74,7 +76,7 @@ public struct WalkieRoomView: View {
                 hapticsEnabled: hapticsEnabled,
                 onOpenShare: { activeSheet = .share },
                 onEditMessage: { msg in
-                    walkieVM.dismissError()
+                    roomStore.dismissError()
                     activeSheet = .edit(msg)
                     editDraft = msg.originalText
                 }
@@ -108,10 +110,10 @@ public struct WalkieRoomView: View {
             case .edit(let msg):
                 NavigationStack {
                     Form {
-                        if let error = walkieVM.errorMessage {
+                        if let error = roomStore.errorMessage {
                             Section {
                                 KhuuAlertBanner(tone: .error, message: error) {
-                                    walkieVM.dismissError()
+                                    roomStore.dismissError()
                                 }
                             }
                             .listRowInsets(EdgeInsets())
@@ -132,7 +134,7 @@ public struct WalkieRoomView: View {
                                 isSavingEdit = true
                                 editSaveTask?.cancel()
                                 editSaveTask = Task { @MainActor in
-                                    let ok = await walkieVM.correctMessage(msg, correctedOriginal: editDraft, speakerMemory: speakerMemory)
+                                    let ok = await roomStore.correctMessage(msg, correctedOriginal: editDraft, speakerMemory: speakerMemory)
                                     guard !Task.isCancelled else { return }
                                     isSavingEdit = false
                                     if ok {
@@ -220,15 +222,15 @@ public struct WalkieRoomView: View {
             HStack(spacing: 6) {
                 Menu {
                     Picker(copy.yourLanguageLabel, selection: Binding(
-                        get: { walkieVM.myLang },
-                        set: { walkieVM.setMyLang($0) }
+                        get: { roomStore.myLang },
+                        set: { roomStore.setMyLang($0) }
                     )) {
                         Text(copy.myLangThai).tag(LanguageCode.th)
                         Text(copy.myLangEnglish).tag(LanguageCode.en)
                         Text(copy.myLangEstonian).tag(LanguageCode.et)
                     }
                 } label: {
-                    Text(walkieVM.myLang.rawValue.uppercased())
+                    Text(roomStore.myLang.rawValue.uppercased())
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                         .frame(minWidth: 44, minHeight: 44)
@@ -246,7 +248,7 @@ public struct WalkieRoomView: View {
                         }
                     default:
                         Task {
-                            notifStatus = await walkieVM.requestNotificationPermission()
+                            notifStatus = await roomStore.requestNotificationPermission()
                         }
                     }
                 } label: {
@@ -279,8 +281,8 @@ public struct WalkieRoomView: View {
     }
 
     private func presenceBadge(at date: Date) -> some View {
-        let presence = walkieVM.partnerPresence(at: date)
-        let partnerNameRaw = walkieVM.partnerMember?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let presence = roomStore.partnerPresence(at: date)
+        let partnerNameRaw = roomStore.partnerMember?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let partnerName = partnerNameRaw.isEmpty ? copy.partnerFallback : partnerNameRaw
 
         let dotColor: Color = {
@@ -303,7 +305,7 @@ public struct WalkieRoomView: View {
         }()
 
         return VStack(spacing: 2) {
-            Text(walkieVM.room?.name.isEmpty == false ? (walkieVM.room?.name ?? copy.defaultRoomName) : copy.defaultRoomName)
+            Text(roomStore.room?.name.isEmpty == false ? (roomStore.room?.name ?? copy.defaultRoomName) : copy.defaultRoomName)
                 .font(.subheadline.weight(.bold))
                 .lineLimit(1)
 

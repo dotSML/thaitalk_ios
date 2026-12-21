@@ -32,12 +32,14 @@ public struct WalkiePairingView: View {
         self.onBack = onBack
     }
 
+    private var roomStore: WalkieRoomStore { walkieVM.roomStore }
+
     private var copy: WalkieCopy {
-        WalkieCopy.make(locale: walkieVM.myLang)
+        WalkieCopy.make(locale: roomStore.myLang)
     }
 
     private var expectedServerHost: String? {
-        URL(string: walkieVM.shareURLString)?.host?.lowercased()
+        roomStore.serverHost
     }
 
     public var body: some View {
@@ -62,7 +64,7 @@ public struct WalkiePairingView: View {
                             ForEach(nearby.discoveredRooms) { item in
                                 Button {
                                     roomCodeInput = item.roomCode
-                                    Task { await walkieVM.joinRoom(code: item.roomCode) }
+                                    Task { await roomStore.joinRoom(code: item.roomCode) }
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: "iphone.radiowaves.left.and.right")
@@ -93,8 +95,8 @@ public struct WalkiePairingView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(walkieVM.isLoading)
-                                .opacity(walkieVM.isLoading ? 0.6 : 1.0)
+                                .disabled(roomStore.isLoading)
+                                .opacity(roomStore.isLoading ? 0.6 : 1.0)
                             }
                         }
                     } else if nearbyDiscovery?.localNetworkDenied == true {
@@ -112,10 +114,10 @@ public struct WalkiePairingView: View {
                         )
                     }
 
-                    if let savedCode = walkieVM.savedRoomCode,
+                    if let savedCode = roomStore.savedRoomCode,
                        NearbyWalkieDiscovery.isValidRoomCode(savedCode) {
                         Button {
-                            Task { await walkieVM.joinRoom(code: savedCode) }
+                            Task { await roomStore.joinRoom(code: savedCode) }
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "arrow.uturn.forward.circle.fill")
@@ -126,10 +128,10 @@ public struct WalkiePairingView: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 50)
                             .background(KhuuTheme.successFill(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .opacity(walkieVM.isLoading ? 0.6 : 1.0)
+                            .opacity(roomStore.isLoading ? 0.6 : 1.0)
                         }
                         .buttonStyle(.plain)
-                        .disabled(walkieVM.isLoading)
+                        .disabled(roomStore.isLoading)
                     }
 
                     identityCard
@@ -146,7 +148,7 @@ public struct WalkiePairingView: View {
             nearbyDiscovery?.startBrowsing()
         }
         .onDisappear {
-            walkieVM.savePreferences()
+            roomStore.savePreferences()
             nearbyDiscovery?.stopBrowsing()
         }
         .sheet(isPresented: $showQRScanner) {
@@ -165,7 +167,7 @@ public struct WalkiePairingView: View {
             ) { code in
                 roomCodeInput = code
                 showQRScanner = false
-                Task { await walkieVM.joinRoom(code: code) }
+                Task { await roomStore.joinRoom(code: code) }
             }
         }
     }
@@ -173,7 +175,7 @@ public struct WalkiePairingView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Button {
-                walkieVM.savePreferences()
+                roomStore.savePreferences()
                 onBack()
             } label: {
                 HStack(spacing: 5) {
@@ -194,8 +196,8 @@ public struct WalkiePairingView: View {
             Spacer()
 
             Picker(copy.yourLanguageLabel, selection: Binding(
-                get: { walkieVM.myLang },
-                set: { walkieVM.setMyLang($0) }
+                get: { roomStore.myLang },
+                set: { roomStore.setMyLang($0) }
             )) {
                 Text("ไทย").tag(LanguageCode.th)
                 Text("EN").tag(LanguageCode.en)
@@ -219,7 +221,7 @@ public struct WalkiePairingView: View {
                 .font(.title2.weight(.bold))
                 .foregroundStyle(.white)
                 .frame(width: 48, height: 48)
-                .background(KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(KhuuTheme.accentFill(for: roomStore.myLang, colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .accessibilityHidden(true)
 
             Text(copy.pairingTitle)
@@ -245,9 +247,9 @@ public struct WalkiePairingView: View {
 
             HStack(spacing: 8) {
                 ForEach(LanguageCode.allCases) { lang in
-                    let selected = walkieVM.myLang == lang
+                    let selected = roomStore.myLang == lang
                     Button {
-                        walkieVM.setMyLang(lang)
+                        roomStore.setMyLang(lang)
                     } label: {
                         Text(langLabel(lang))
                             .font(.subheadline.weight(.bold))
@@ -263,7 +265,7 @@ public struct WalkiePairingView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
-            .sensoryFeedback(.selection, trigger: walkieVM.myLang) { _, _ in hapticsEnabled }
+            .sensoryFeedback(.selection, trigger: roomStore.myLang) { _, _ in hapticsEnabled }
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(copy.yourNameLabel)
@@ -271,9 +273,9 @@ public struct WalkiePairingView: View {
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 TextField(copy.yourNamePlaceholder, text: $walkieVM.myName)
                     .font(.body)
-                    .onChange(of: walkieVM.myName) { _, newValue in
+                    .onChange(of: roomStore.myName) { _, newValue in
                         if newValue.count > 40 {
-                            walkieVM.myName = String(newValue.prefix(40))
+                            roomStore.myName = String(newValue.prefix(40))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -286,12 +288,12 @@ public struct WalkiePairingView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 Picker(copy.genderLabel, selection: Binding(
-                    get: { walkieVM.myGender },
-                    set: { walkieVM.setMyGender($0) }
+                    get: { roomStore.myGender },
+                    set: { roomStore.setMyGender($0) }
                 )) {
                     ForEach(SpeakerGender.allCases) { gender in
                         Text(gender.symbol)
-                            .accessibilityLabel(gender.shortLabel(for: walkieVM.myLang))
+                            .accessibilityLabel(gender.shortLabel(for: roomStore.myLang))
                             .tag(gender)
                     }
                 }
@@ -331,7 +333,7 @@ public struct WalkiePairingView: View {
 
             Button {
                 Task {
-                    await walkieVM.createRoom(
+                    await roomStore.createRoom(
                         roomName: roomNameInput,
                         partnerLanguage: partnerLanguage,
                         tone: defaultTone
@@ -339,7 +341,7 @@ public struct WalkiePairingView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    if walkieVM.isCreatingRoom {
+                    if roomStore.isCreatingRoom {
                         ProgressView().controlSize(.small).tint(.white)
                         Text(copy.creatingRoom)
                             .font(.body.weight(.bold))
@@ -353,10 +355,10 @@ public struct WalkiePairingView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
                 .background(KhuuTheme.accentFill(for: .th, colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .opacity(walkieVM.isLoading ? 0.6 : 1.0)
+                .opacity(roomStore.isLoading ? 0.6 : 1.0)
             }
             .buttonStyle(.plain)
-            .disabled(walkieVM.isLoading)
+            .disabled(roomStore.isLoading)
         }
         .padding(16)
         .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -417,12 +419,12 @@ public struct WalkiePairingView: View {
                 .accessibilityLabel(copy.scanTitle)
             }
 
-            let canJoin = NearbyWalkieDiscovery.isValidRoomCode(roomCodeInput) && !walkieVM.isLoading
+            let canJoin = NearbyWalkieDiscovery.isValidRoomCode(roomCodeInput) && !roomStore.isLoading
             Button {
-                Task { await walkieVM.joinRoom(code: roomCodeInput) }
+                Task { await roomStore.joinRoom(code: roomCodeInput) }
             } label: {
                 HStack(spacing: 8) {
-                    if walkieVM.isJoiningRoom {
+                    if roomStore.isJoiningRoom {
                         ProgressView().controlSize(.small).tint(.white)
                         Text(copy.joiningRoom)
                             .font(.body.weight(.bold))

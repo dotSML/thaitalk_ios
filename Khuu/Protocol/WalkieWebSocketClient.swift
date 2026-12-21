@@ -9,7 +9,7 @@ public enum WalkieWSConnectionState: String, Sendable, Equatable {
     case reconnecting
 }
 
-/// Protocol seam allowing deterministic unit testing of `WalkieViewModel` without live sockets.
+/// Protocol seam allowing deterministic unit testing of `WalkieRoomStore`/`WalkieViewModel` without live sockets.
 public protocol WalkieWebSocketProviding: AnyObject, Sendable {
     var onEvent: (@Sendable (WalkieServerEvent) -> Void)? { get set }
     var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)? { get set }

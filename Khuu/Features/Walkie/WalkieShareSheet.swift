@@ -28,24 +28,26 @@ public struct WalkieShareSheet: View {
         self.hapticsEnabled = hapticsEnabled
     }
 
+    private var roomStore: WalkieRoomStore { walkieVM.roomStore }
+
     private var copy: WalkieCopy {
-        WalkieCopy.make(locale: walkieVM.myLang)
+        WalkieCopy.make(locale: roomStore.myLang)
     }
 
     public var body: some View {
         NavigationStack {
             Form {
-                if let error = walkieVM.errorMessage {
+                if let error = roomStore.errorMessage {
                     Section {
                         KhuuAlertBanner(tone: .error, message: error) {
-                            walkieVM.dismissError()
+                            roomStore.dismissError()
                         }
                     }
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                 }
 
-                if let room = walkieVM.room {
+                if let room = roomStore.room {
                     Section(copy.roomCodeLabel) {
                         VStack(spacing: 12) {
                             if let qrImage = cachedQRImage {
@@ -72,7 +74,7 @@ public struct WalkieShareSheet: View {
                                             nearbyDiscovery.startAdvertising(
                                                 roomCode: room.roomCode,
                                                 roomName: room.name,
-                                                hostName: walkieVM.myName
+                                                hostName: roomStore.myName
                                             )
                                         } else {
                                             nearbyDiscovery.stopAdvertising()
@@ -126,7 +128,7 @@ public struct WalkieShareSheet: View {
                                 .buttonStyle(.bordered)
                                 .sensoryFeedback(.success, trigger: copiedCode) { _, _ in hapticsEnabled }
 
-                                if let url = URL(string: walkieVM.shareURLString) {
+                                if let url = URL(string: roomStore.shareURLString) {
                                     ShareLink(item: url) {
                                         Label(copy.shareLink, systemImage: "square.and.arrow.up")
                                     }
@@ -146,13 +148,13 @@ public struct WalkieShareSheet: View {
                                 guard !isSavingName else { return }
                                 isSavingName = true
                                 Task {
-                                    let saved = await walkieVM.renameRoom(roomNameDraft)
+                                    let saved = await roomStore.renameRoom(roomNameDraft)
                                     isSavingName = false
-                                    if saved, let updatedRoom = walkieVM.room, broadcastNearby {
+                                    if saved, let updatedRoom = roomStore.room, broadcastNearby {
                                         nearbyDiscovery?.startAdvertising(
                                             roomCode: updatedRoom.roomCode,
                                             roomName: updatedRoom.name,
-                                            hostName: walkieVM.myName
+                                            hostName: roomStore.myName
                                         )
                                     }
                                 }
@@ -170,12 +172,12 @@ public struct WalkieShareSheet: View {
                             guard !isCyclingTone else { return }
                             isCyclingTone = true
                             Task {
-                                await walkieVM.cycleRoomTone()
+                                await roomStore.cycleRoomTone()
                                 isCyclingTone = false
                             }
                         } label: {
                             HStack {
-                                Label(room.tone.label(for: walkieVM.myLang), systemImage: KhuuTheme.toneIconName(room.tone))
+                                Label(room.tone.label(for: roomStore.myLang), systemImage: KhuuTheme.toneIconName(room.tone))
                                     .foregroundStyle(KhuuTheme.toneColor(room.tone))
                                 Spacer()
                                 if isCyclingTone {
@@ -202,7 +204,7 @@ public struct WalkieShareSheet: View {
                                 guard !isClearingMessages else { return }
                                 isClearingMessages = true
                                 Task {
-                                    let ok = await walkieVM.clearMessages()
+                                    let ok = await roomStore.clearMessages()
                                     isClearingMessages = false
                                     if ok {
                                         dismiss()
@@ -213,7 +215,7 @@ public struct WalkieShareSheet: View {
 
                         Button {
                             Task {
-                                await walkieVM.leaveRoomAsync(forgetSaved: false)
+                                await roomStore.leaveRoomAsync(forgetSaved: false)
                                 dismiss()
                             }
                         } label: {
@@ -228,7 +230,7 @@ public struct WalkieShareSheet: View {
                         .confirmationDialog(copy.forgetRoomConfirm, isPresented: $showForgetConfirm, titleVisibility: .visible) {
                             Button(copy.forgetRoomBtn, role: .destructive) {
                                 Task {
-                                    await walkieVM.leaveRoomAsync(forgetSaved: true)
+                                    await roomStore.leaveRoomAsync(forgetSaved: true)
                                     dismiss()
                                 }
                             }
@@ -244,11 +246,11 @@ public struct WalkieShareSheet: View {
                 }
             }
             .onAppear {
-                roomNameDraft = walkieVM.room?.name ?? ""
-                refreshCachedQR(for: walkieVM.shareURLString)
+                roomNameDraft = roomStore.room?.name ?? ""
+                refreshCachedQR(for: roomStore.shareURLString)
                 broadcastNearby = false
             }
-            .onChange(of: walkieVM.shareURLString) { _, newURL in
+            .onChange(of: roomStore.shareURLString) { _, newURL in
                 refreshCachedQR(for: newURL)
             }
             .onDisappear {

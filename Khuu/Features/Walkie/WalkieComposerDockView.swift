@@ -23,11 +23,13 @@ public struct WalkieComposerDockView: View {
         self.copy = copy
     }
 
-    private var accentFill: Color { KhuuTheme.accentFill(for: walkieVM.myLang, colorScheme) }
+    private var roomStore: WalkieRoomStore { walkieVM.roomStore }
+    private var voiceStore: WalkieVoiceStore { walkieVM.voiceStore }
+    private var accentFill: Color { KhuuTheme.accentFill(for: roomStore.myLang, colorScheme) }
 
     public var body: some View {
         VStack(spacing: 8) {
-            if showKeyboard && !walkieVM.isRecordingVoice {
+            if showKeyboard && !voiceStore.isRecordingVoice {
                 HStack(spacing: 8) {
                     Button {
                         showKeyboard = false
@@ -52,10 +54,10 @@ public struct WalkieComposerDockView: View {
                         .frame(height: 46)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-                    let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !walkieVM.isSending
+                    let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !voiceStore.isSending
                     Button(action: submitText) {
                         Group {
-                            if walkieVM.isSending {
+                            if voiceStore.isSending {
                                 ProgressView().controlSize(.mini).tint(.white)
                             } else {
                                 Image(systemName: "arrow.up")
@@ -74,10 +76,10 @@ public struct WalkieComposerDockView: View {
             } else {
                 HStack(spacing: 10) {
                     // Leading: Cancel while recording, else Auto-Voice toggle synced to server
-                    if walkieVM.isRecordingVoice {
+                    if voiceStore.isRecordingVoice {
                         Button {
                             resetGestureState()
-                            walkieVM.cancelVoiceRecording()
+                            voiceStore.cancelVoiceRecording()
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.subheadline.weight(.bold))
@@ -89,24 +91,24 @@ public struct WalkieComposerDockView: View {
                         .accessibilityLabel(copy.cancelBtn)
                     } else {
                         Button {
-                            Task { await walkieVM.toggleVoiceAutoPlay() }
+                            Task { await voiceStore.toggleVoiceAutoPlay() }
                         } label: {
-                            Image(systemName: walkieVM.voiceAutoPlay ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                            Image(systemName: voiceStore.voiceAutoPlay ? "speaker.wave.2.fill" : "speaker.slash.fill")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(walkieVM.voiceAutoPlay ? accentFill : KhuuTheme.secondaryText(colorScheme))
+                                .foregroundStyle(voiceStore.voiceAutoPlay ? accentFill : KhuuTheme.secondaryText(colorScheme))
                                 .frame(width: 48, height: 52)
                                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(walkieVM.voiceAutoPlay ? copy.voiceAutoOn : copy.voiceAutoOff)
-                        .accessibilityAddTraits(walkieVM.voiceAutoPlay ? .isSelected : [])
+                        .accessibilityLabel(voiceStore.voiceAutoPlay ? copy.voiceAutoOn : copy.voiceAutoOff)
+                        .accessibilityAddTraits(voiceStore.voiceAutoPlay ? .isSelected : [])
                     }
 
                     // Center: Hold-to-Talk / Tap-latch PTT button
                     pttBar
 
                     // Trailing: Keyboard toggle
-                    if !walkieVM.isRecordingVoice {
+                    if !voiceStore.isRecordingVoice {
                         Button {
                             showKeyboard = true
                         } label: {
@@ -115,10 +117,10 @@ public struct WalkieComposerDockView: View {
                                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                                 .frame(width: 48, height: 52)
                                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .opacity(walkieVM.isSending ? 0.45 : 1.0)
+                                .opacity(voiceStore.isSending ? 0.45 : 1.0)
                         }
                         .buttonStyle(.plain)
-                        .disabled(walkieVM.isSending)
+                        .disabled(voiceStore.isSending)
                         .accessibilityLabel(copy.openKeyboardAria)
                     }
                 }
@@ -145,8 +147,8 @@ public struct WalkieComposerDockView: View {
     }
 
     private var pttBar: some View {
-        let isRec = walkieVM.isRecordingVoice
-        let isSending = walkieVM.isSending
+        let isRec = voiceStore.isRecordingVoice
+        let isSending = voiceStore.isSending
 
         return ZStack {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -179,7 +181,7 @@ public struct WalkieComposerDockView: View {
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 2)
-                        if let started = walkieVM.recordingStartedAt {
+                        if let started = voiceStore.recordingStartedAt {
                             Text(timerInterval: started...Date.distantFuture, countsDown: false)
                                 .font(.caption.monospacedDigit().weight(.bold))
                                 .foregroundStyle(.white.opacity(0.85))
@@ -209,9 +211,9 @@ public struct WalkieComposerDockView: View {
                 .onChanged { value in
                     guard !isSending else { return }
                     if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered && !dragCancelActive {
-                        if !walkieVM.isRecordingVoice {
+                        if !voiceStore.isRecordingVoice {
                             startedDuringThisPress = true
-                            Task { await walkieVM.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
+                            Task { await voiceStore.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
                             holdTimerTask = Task {
                                 try? await Task.sleep(for: .milliseconds(500))
                                 guard !Task.isCancelled else { return }
@@ -219,7 +221,7 @@ public struct WalkieComposerDockView: View {
                             }
                         }
                     }
-                    if walkieVM.isRecordingVoice || startedDuringThisPress {
+                    if voiceStore.isRecordingVoice || startedDuringThisPress {
                         dragCancelActive = value.translation.height < -60
                     }
                 }
@@ -230,10 +232,10 @@ public struct WalkieComposerDockView: View {
         .accessibilityLabel(isRec ? copy.tapToSend : copy.holdOrTapToTalk)
         .accessibilityAction {
             guard !isSending else { return }
-            if walkieVM.isRecordingVoice {
-                Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+            if voiceStore.isRecordingVoice {
+                Task { await voiceStore.finishVoiceRecording(speakerMemory: speakerMemory) }
             } else {
-                Task { await walkieVM.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
+                Task { await voiceStore.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
             }
         }
     }
@@ -244,19 +246,19 @@ public struct WalkieComposerDockView: View {
         let shouldCancel = dragCancelActive
         resetGestureState()
 
-        guard !walkieVM.isSending else { return }
+        guard !voiceStore.isSending else { return }
         if shouldCancel {
-            walkieVM.cancelVoiceRecording()
+            voiceStore.cancelVoiceRecording()
             return
         }
         if wasStartedThisPress {
-            if wasHold && walkieVM.isRecordingVoice {
-                Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+            if wasHold && voiceStore.isRecordingVoice {
+                Task { await voiceStore.finishVoiceRecording(speakerMemory: speakerMemory) }
             }
             // If released < 500ms, stay latched in recording mode (tap-to-talk).
-        } else if walkieVM.isRecordingVoice {
+        } else if voiceStore.isRecordingVoice {
             // Second tap while latched sends the voice message.
-            Task { await walkieVM.finishVoiceRecording(speakerMemory: speakerMemory) }
+            Task { await voiceStore.finishVoiceRecording(speakerMemory: speakerMemory) }
         }
     }
 
@@ -270,9 +272,9 @@ public struct WalkieComposerDockView: View {
 
     private func submitText() {
         let clean = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !walkieVM.isSending else { return }
+        guard !clean.isEmpty, !voiceStore.isSending else { return }
         Task {
-            let sent = await walkieVM.sendTextMessage(clean, speakerMemory: speakerMemory)
+            let sent = await roomStore.sendTextMessage(clean, speakerMemory: speakerMemory)
             // Only clear if the user hasn't started typing a different draft while awaiting send.
             if sent && draftText.trimmingCharacters(in: .whitespacesAndNewlines) == clean {
                 draftText = ""
@@ -281,8 +283,9 @@ public struct WalkieComposerDockView: View {
     }
 }
 
-/// Leaf view isolating 20 Hz `WalkieViewModel.audioLevel` / `isVoiceDetected` observation
-/// so PTT meter updates never re-render the entire Walkie composer dock.
+/// Leaf view isolating 20 Hz audio meter observation through the facade's compatibility
+/// forwarding (`audioLevel` / `isVoiceDetected` -> `WalkieVoiceStore`) so PTT meter
+/// updates never re-render the entire Walkie composer dock.
 private struct WalkieLiveAudioBarsView: View {
     @Bindable var walkieVM: WalkieViewModel
     let barHeight: CGFloat
