@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import struct
 import sys
 from pathlib import Path
@@ -443,6 +444,273 @@ def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
     return errors
 
 
+SWIFT_DEFAULT_ARG_SCAN_DIRS = (
+    ("Khuu",),
+    ("Packages", "KhuuCore", "Sources"),
+)
+
+_SWIFT_DECL_MODIFIERS = (
+    "public",
+    "open",
+    "package",
+    "internal",
+    "private",
+    "fileprivate",
+    "final",
+    "indirect",
+    "nonisolated",
+    "distributed",
+    "frozen",
+)
+
+_SWIFT_TYPE_DECL_RE = re.compile(
+    r"(?m)^[ \t]*(?P<attrs>(?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)*)"
+    r"(?P<mods>(?:(?:"
+    + "|".join(_SWIFT_DECL_MODIFIERS)
+    + r")\b\s+)*)"
+    r"(?P<kind>enum|struct|class|actor)\b"
+    r"(?![ \t]+(?:func|var|let|subscript|init)\b)"
+    r"[ \t]+(?P<name>[A-Za-z_]\w*)"
+)
+
+_SWIFT_PUBLIC_CALLABLE_RE = re.compile(
+    r"\bpublic\s+"
+    r"(?:(?:static|final|mutating|nonmutating|class|override|convenience|required|dynamic|"
+    r"nonisolated|distributed|async|rethrows)\s+)*"
+    r"(?P<kind>func|init)\b"
+)
+
+
+def _strip_swift_comments_and_strings(source: str) -> str:
+    """Blank out Swift comments and string literals while preserving newlines."""
+    out = list(source)
+    length = len(source)
+    i = 0
+
+    def blank(start: int, end: int) -> None:
+        for idx in range(start, min(end, length)):
+            if out[idx] != "\n":
+                out[idx] = " "
+
+    while i < length:
+        ch = source[i]
+        if ch == "/" and i + 1 < length and source[i + 1] == "/":
+            start = i
+            while i < length and source[i] != "\n":
+                i += 1
+            blank(start, i)
+            continue
+        if ch == "/" and i + 1 < length and source[i + 1] == "*":
+            start = i
+            depth = 1
+            i += 2
+            while i < length and depth > 0:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            blank(start, i)
+            continue
+        if ch == "#":
+            j = i
+            while j < length and source[j] == "#":
+                j += 1
+            if j < length and source[j] == '"':
+                hashes = j - i
+                start = i
+                quote_pos = j
+                multiline = source.startswith('"""', quote_pos)
+                body_start = quote_pos + (3 if multiline else 1)
+                delimiter = ('"""' if multiline else '"') + "#" * hashes
+                end = source.find(delimiter, body_start)
+                i = length if end == -1 else end + len(delimiter)
+                blank(start, i)
+                continue
+            i += 1
+            continue
+        if ch == '"':
+            start = i
+            multiline = source.startswith('"""', i)
+            if multiline:
+                i += 3
+                while i < length:
+                    if source.startswith('"""', i):
+                        i += 3
+                        break
+                    if source[i] == "\\":
+                        i += 2
+                        continue
+                    i += 1
+            else:
+                i += 1
+                while i < length:
+                    if source[i] == "\\":
+                        i += 2
+                        continue
+                    if source[i] == '"':
+                        i += 1
+                        break
+                    if source[i] == "\n":
+                        break
+                    i += 1
+            blank(start, i)
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _line_number_at(source: str, offset: int) -> int:
+    return source.count("\n", 0, offset) + 1
+
+
+def _split_swift_params(
+    stripped: str, start: int, end: int
+) -> list[tuple[str, int]]:
+    """Split a Swift parameter list on top-level commas.
+
+    Returns (fragment, absolute_offset) pairs.
+    """
+    params: list[tuple[str, int]] = []
+    depth = 0
+    frag_start = start
+    for idx in range(start, end):
+        ch = stripped[idx]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            params.append((stripped[frag_start:idx], frag_start))
+            frag_start = idx + 1
+    params.append((stripped[frag_start:end], frag_start))
+    return params
+
+
+def _find_swift_default_expression(
+    fragment: str,
+) -> tuple[str, int] | None:
+    """Return (expression, relative_offset_in_fragment) for a parameter default."""
+    depth = 0
+    for idx, ch in enumerate(fragment):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "=" and depth == 0:
+            prev_ch = fragment[idx - 1] if idx > 0 else ""
+            next_ch = fragment[idx + 1] if idx + 1 < len(fragment) else ""
+            if next_ch == "=" or prev_ch in "=!<>":
+                continue
+            if prev_ch == "-" or prev_ch == "+":
+                continue
+            expr = fragment[idx + 1 :].lstrip()
+            if not expr:
+                continue
+            leading = len(fragment[idx + 1 :]) - len(expr)
+            return expr, idx + 1 + leading
+    return None
+
+
+def _swift_default_argument_visibility_errors(source: str, label: str) -> list[str]:
+    """Flag public func/init defaults referencing non-public same-file types.
+
+    `swiftc -parse` on Linux does not enforce access-level checks for default
+    argument expressions, so macOS CI fails later with errors like
+    `public func` referencing an `internal enum`. This check catches those
+    before push.
+    """
+    stripped = _strip_swift_comments_and_strings(source)
+    errors: list[str] = []
+
+    public_types: set[str] = set()
+    usable_from_inline_types: set[str] = set()
+    non_public_types: set[str] = set()
+
+    for match in _SWIFT_TYPE_DECL_RE.finditer(stripped):
+        attrs = " ".join(match.group("attrs").split())
+        mods = set(match.group("mods").split())
+        name = match.group("name")
+        if mods & {"public", "open"}:
+            public_types.add(name)
+        elif mods & {"internal", "private", "fileprivate"}:
+            if "@usableFromInline" in attrs:
+                usable_from_inline_types.add(name)
+            else:
+                non_public_types.add(name)
+
+    blocked_types = non_public_types - public_types - usable_from_inline_types
+    if not blocked_types:
+        return errors
+
+    for match in _SWIFT_PUBLIC_CALLABLE_RE.finditer(stripped):
+        paren_start = stripped.find("(", match.end())
+        if paren_start == -1:
+            continue
+        header_between = stripped[match.end() : paren_start]
+        if any(ch in header_between for ch in "{};\n"):
+            continue
+        depth = 0
+        paren_end = -1
+        for idx in range(paren_start, len(stripped)):
+            ch = stripped[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    paren_end = idx
+                    break
+        if paren_end == -1:
+            continue
+
+        for fragment, fragment_offset in _split_swift_params(
+            stripped, paren_start + 1, paren_end
+        ):
+            default = _find_swift_default_expression(fragment)
+            if default is None:
+                continue
+            expr, rel_offset = default
+            expr_offset = fragment_offset + rel_offset
+            line = _line_number_at(stripped, expr_offset)
+            snippet = " ".join(expr.split())
+            if len(snippet) > 80:
+                snippet = snippet[:77] + "..."
+            for ref in re.finditer(
+                r"(?<![\w.])([A-Za-z_]\w*)\s*(?=[.(])", expr
+            ):
+                type_name = ref.group(1)
+                if type_name not in blocked_types:
+                    continue
+                errors.append(
+                    f"{label}:{line}: public {match.group('kind')} default argument "
+                    f"'{snippet}' references non-public type '{type_name}' "
+                    f"(declare it public/open or @usableFromInline)"
+                )
+
+    return errors
+
+
+def _validate_swift_default_argument_visibility(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    for parts in SWIFT_DEFAULT_ARG_SCAN_DIRS:
+        scan_root = repo_root.joinpath(*parts)
+        if not scan_root.is_dir():
+            continue
+        for path in sorted(scan_root.rglob("*.swift")):
+            try:
+                source = path.read_text(encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"Cannot read Swift source {path}: {exc}")
+                continue
+            label = path.relative_to(repo_root).as_posix()
+            errors.extend(_swift_default_argument_visibility_errors(source, label))
+    return errors
+
+
 def validate_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
@@ -678,6 +946,10 @@ def validate_repo(repo_root: Path) -> list[str]:
 
     icon_path = assets_root / "AppIcon.appiconset" / "AppIcon-1024.png"
     errors.extend(_validate_png_icon(icon_path))
+
+    # 9. Verify public default arguments do not reference non-public Swift types.
+    # Linux `swiftc -parse` cannot catch Swift 6 access-level leaks in default args.
+    errors.extend(_validate_swift_default_argument_visibility(repo_root))
 
     return errors
 
