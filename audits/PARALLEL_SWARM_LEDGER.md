@@ -643,6 +643,161 @@ track.
 
 ---
 
+## Wave 2 — Walkie Policy, Observability/Evals & Binary Transport (Parallel Tracks F–H)
+
+Tracks F–H ran concurrently in isolated git worktrees based on Wave 1 final
+(`f000de1`) and were cherry-picked onto `main` (disjoint paths, zero conflicts).
+
+### Track F — Walkie Session Policy Management & Capability-Gated Notifications
+
+- **Main commit:** `8f7b077` (`feat(track-f): add Walkie session policy and capability-gated notifications`; worktree `swarm/wave2-f` @ `b58f08f`).
+- Files (7, +2,558/−29): `backend/server/{walkieStore,walkieBridge,pushService}.ts` + tests, `Khuu/Audio/LiveActivityController.swift`.
+- **Env-configurable policy** (typed/clamped/default-safe; injectable `{policy, env, now}`):
+  - `WALKIE_ROOM_IDLE_TTL_MS` default 24h (1m..30d; legacy bridge 30d → 24h default);
+  - `WALKIE_ROOM_MAX_LIFETIME_MS` default 7d (1m..90d hard cap even active);
+  - `WALKIE_MAX_MESSAGES_PER_ROOM` default 200 (1..2000);
+  - `WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS` default 150000ms (1m..24h).
+  - `cleanupExpiredRooms()` runs stale-presence expiry + idle/max-lifetime
+    eviction; bridge timer broadcasts `memberUpdated` offline + `roomDeleted` and
+    closes sockets; legacy `deleteAbandonedRooms()` preserved. WS pong/inbound
+    refresh heartbeat via `touchMemberPresence`; snapshots expire stale presence;
+    retention uses policy for pruning/snapshot reads. Additive SQLite migration
+    `user_version` 3 adds `walkie_members.token_revoked_at_ms` + cleanup indexes
+    (v2→v3 upgrade tested). Token rotation/revocation:
+    `rotateMemberToken()`/`revokeMemberToken()` + authenticated routes
+    `POST /api/walkie/rooms/:code/token/rotate` and `/token/revoke`; revoked tokens
+    fail verification immediately and partner sockets close.
+- **Notification policy:** default (`ENABLE_APNS` unset/false) realtime-only:
+  zero outbound calls; preserves `pushEnabled:false` fixture shape. Optional
+  `ENABLE_APNS=true` uses new `pushService.ts` webhook stub gated on
+  `APNS_WEBHOOK_URL` (HTTPS only, public host, no credentials/control chars),
+  `APNS_BEARER_TOKEN`, `APNS_WEBHOOK_TIMEOUT_MS` (default 5000, 10..30000);
+  exports `isApnsEnabled`, `isApnsConfigured`, `resolveApnsConfig`,
+  `getNotificationPolicy`, `sendWalkieNotification` returning structured
+  `disabled|unconfigured|invalid_input|timeout|network_error|http_error|malformed_response|provider_rejected`;
+  sanitized payload + bearer + optional `Idempotency-Key`; bridge fires
+  non-blocking only when partner exists and has no active WS socket. No
+  VAPID/Web Push/`/api/push` restoration; no new deps. `LiveActivityController`
+  adds `LiveActivityCapabilityStatus`, `capabilityStatus`, `isDegradedMode`,
+  local-only `pushType:nil` reporting + degraded guards clearing pending starts/
+  trailing flushes; existing APIs preserved.
+- **Verification:** `npm ci`; `npx tsc --noEmit`; `npm run lint`; `npm test`
+  459 server + 50 eval PASS (17 new); backend contract check PASS; frozen
+  fixtures unchanged; `swiftc -parse LiveActivityController.swift`; `make
+  swift-parse`; `swift test --package-path Packages/KhuuCore` 223/29 PASS;
+  `git diff --check`. Root contract check expected fail on Track D entitlements.
+- **Wave 3 coupling:** document env vars in `.env.example`/k8s secrets;
+  entitlement checker update; real APNs relay/human CML-32 remains out of scope.
+
+### Track G — Automated Translation Eval Gate & K8s Prometheus Observability
+
+- **Main commit:** `36393e8` (`feat(track-g): add metrics registry and offline eval gate`; worktree `swarm/wave2-g` @ `8d6ad1f`).
+- Files (12, +2,679/−6): new `backend/server/metrics.ts`/`metrics.test.ts`, new `backend/evals/lib/offlineGate.ts`/`.test.ts`, updated `apiRoutes.ts`/test, `backend/evals/validate.ts`, `backend/infra/k8s/{03-backend.yaml,README.md,secret.example.yaml}`, `backend/.env.example`.
+- **Metrics:** zero-dependency `MetricsRegistry`/`createMetricsRegistry` +
+  `defaultMetricsRegistry`/`metricsRegistry`/`resetDefaultMetrics`: histograms
+  `khuu_live_ttft_ms` and `khuu_turn_translation_duration_ms` (provider +
+  normalized language pair labels, cumulative buckets/sum/count, bounded label
+  allowlists collapsing unknown→`other`); gauges/counters
+  `khuu_ws_active_sessions`, `khuu_soniox_reconnect_total`,
+  `khuu_guardrail_intervention_total{action,provider,reason}`,
+  `khuu_walkie_active_rooms`. Deterministic Prometheus text exposition with
+  escaping/NaN/Inf handling; ignores negative/non-finite observations.
+- **Endpoint/security:** `GET /metrics` root route in `apiRoutes.ts` with
+  `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`;
+  bearer token `METRICS_TOKEN` (precedence) or `KHUU_METRICS_TOKEN` constant-time
+  SHA-256 compare; if unset, allowed in dev/test and production loopback/private
+  trusted client IP only (public 403); optional `getWalkieActiveRooms` callback
+  updates gauge read-only; `registerApiRoutes` source-compatible (`metrics`
+  optional). Instrumented allowed routes: `/api/tts`, `/api/translate`,
+  `/api/voice-turn` guardrail rejection counters + turn duration histograms.
+- **K8s/env:** pod template annotations `prometheus.io/scrape=true`,
+  `prometheus.io/port=3000`, `prometheus.io/path=/metrics`; README scrape/auth
+  docs; secret example optional `METRICS_TOKEN`; `.env.example` docs token
+  precedence/IP gating.
+- **Offline eval gate:** `backend/evals/lib/offlineGate.ts` + `validate.ts
+  --offline-gate`; checks all 3 datasets (`en-th`, `et-th`, `personal`) for
+  schema/load/hash/determinism/duplicates/references/status/pairs/directions/
+  counts; guardrail false-positive over 76 references + 9 curated safe fixtures;
+  explicit rejection fixtures for all 6 reasons; deterministic scorer references
+  + invariants; phonetic response contract; adapter registry; no network/API
+  keys. `validate.ts` plain behavior unchanged. Deterministic byte-identical
+  output on repeated runs; `npm run eval:validate -- --offline-gate` works.
+- **Verification:** `npm ci`; `npx tsc --noEmit`; `npm run lint`; `npm test`
+  452 server + 54 eval PASS; backend contract PASS; YAML parse PASS; `git diff
+  --check`. Root contract expected fail on Track D entitlements.
+- **Wave 3 coupling:** add `backend/package.json` script
+  `"eval:gate": "tsx evals/validate.ts --offline-gate"`; add CI steps in
+  `ci.yml`/`ios-ci.yml`; wire producer calls (`setWsActiveSessions`,
+  `observeLiveTtft`, `observeTurnTranslationDuration`,
+  `incGuardrailIntervention`, `incSonioxReconnect`, `setWalkieActiveRooms`/
+  `getWalkieActiveRooms`) into `unifiedLiveBridge.ts`, `liveBridge.ts`,
+  `sonioxSttSession.ts`, `walkieStore.ts`/`server.ts`.
+
+### Track H — Negotiated Binary WebSocket Audio Framing & Backend Lockfile Hygiene
+
+- **Main commit:** `f73d6b3` (`feat(track-h): add negotiated binary websocket audio framing`; worktree `swarm/wave2-h` @ `fc573b6`).
+- Files (7, +2,047/−13): `backend/server/{httpSecurity,unifiedLiveBridge}.ts` + tests, `Packages/KhuuCore/Sources/KhuuCore/Core/{LiveWireFrames,PCMCodec}.swift`, `KhuuTests/LiveWireFramesTests.swift`. `package.json`/lock unchanged.
+- **Lockfile hygiene:** all runtime/dev deps verified used; `npm
+  install --package-lock-only --ignore-scripts` zero diff; clean `npm ci` (212
+  packages); `npm ls --depth=0` clean; `npm audit --omit=dev` and `npm audit` =
+  0 vulnerabilities.
+- **WS hardening (`httpSecurity.ts`):** constants
+  `SONIOX_WS_HARD_MAX_PAYLOAD_BYTES=2,097,144`,
+  `MAX_LIVE_WS_INBOUND_FRAME_BYTES=512 KiB`,
+  `MAX_LIVE_WS_BINARY_AUDIO_BYTES=256 KiB`,
+  `MAX_LIVE_BINARY_AUDIO_FRAME_BYTES=20+256 KiB`,
+  `MAX_LIVE_WS_BASE64_AUDIO_CHARS=349,528`,
+  `MAX_LIVE_WS_BASE64_JSON_ENVELOPE_BYTES=350,552`; helpers
+  `validateLiveWsInboundFrameSize`, `validateLiveWsBase64Audio`,
+  `parseLiveBinaryAudioFrame`; strict origin normalization/validation
+  (`normalizeAllowedWsOrigins`, `validateLiveWsUpgradeOrigin` with production
+  missing-origin rejection by default); `validateLiveWsUpgradeHeaders`
+  (RFC6455 upgrade/connection/version/key + content-type/auth syntax checks);
+  `WebSocketConnectionGuard` per-IP/global rate limits (default 180/min/IP,
+  1800/min global, 8/IP concurrent, 100 total) with idempotent release/stats.
+  `unifiedLiveBridge.ts` validates binary frames/rate/sample-rate and drops
+  oversized base64/JSON before upstream.
+- **KPA1 binary framing:** 20-byte little-endian header: magic `"KPA1"`,
+  version 1, frame type 1 (PCM16LE audio), flags/reserved 0, sampleRate
+  UInt32 (8000/16000), sequence UInt32, payloadLength UInt32, then non-empty
+  even PCM16LE payload ≤262,144 bytes. Swift `LiveBinaryAudioFrame`
+  (`Sendable`, validated throwing init, `encode`/`decode`, `encode(pcm16LE:)`,
+  `fromBase64PCM`, `base64PCM`, `clientLiveFrame`, `encodeClientJSON`, query
+  constants `binaryAudio`/`1`), `LiveBinaryAudioFrameCodecError`, strict
+  `PCMCodec.pcm16Data(fromBase64:)`/`base64PCM16(fromPCM16Data:)`; existing
+  JSON frame APIs/fixtures unchanged. Measured 48,000-byte PCM: v1 JSON 64,012
+  bytes vs KPA1 48,020 bytes (~25% full-frame / eliminates 33.3% base64 expansion).
+  `connectUnifiedLiveBridge` accepts `binaryAudio?: boolean`, returns additive
+  `binaryAudio`, `binaryAudioCapability` (protocol `kpa1`, negotiated, sampleRate,
+  limits) and `sendBinaryAudioFrame` (accepts only negotiated; converts to
+  base64 through existing pipeline preserving order/ring/echo/turn semantics;
+  not-negotiated returns `{accepted:false,reason:'not_negotiated'}`; malformed/
+  oversized/rate-limited rejected before upstream). Applies across Soniox spine
+  and delegated pipelines.
+- **Verification:** `npm ci`; `npx tsc --noEmit`; `npm run lint`; `npm test`
+  448 server + 50 eval PASS (6 new); `npx tsx evals/validate.ts` PASS; backend
+  contract PASS; `swift test --package-path Packages/KhuuCore` 223/29 PASS;
+  `make swift-parse` PASS; `swiftc -typecheck LiveWireFramesTests.swift` PASS;
+  temp Linux probe ran 8/8 LiveWireFrames tests incl 3 new binary tests; `git
+  diff --check`; frozen fixtures unchanged.
+- **Wave 3 coupling (forbidden files):** `liveBridge.ts`: add
+  `binaryAudio` parsed from exact `binaryAudio=1`, pass to
+  `connectUnified`, route binary WS messages to
+  `activeBridge.sendBinaryAudioFrame(raw)`, add additive `binaryAudio`/
+  `binaryAudioCapability` to ready frame, wire upgrade header/origin/guard
+  helpers (mind native `URLSessionWebSocketTask` missing Origin policy);
+  `liveBridgeTypes.ts` additive fields; `LiveWebSocketClient.swift`:
+  `binaryAudioEnabled` option/query `binaryAudio=1`, parse ready negotiation,
+  buffer/send `.audio` as binary KPA1 after negotiation with JSON fallback,
+  preserve FIFO/reconnect replay; `SessionConnectionStore.swift` pass setting;
+  `KhuuModels`/`DevSettingsSheet` toggle default enabled once capability
+  confirmed; client→server only (downstream audio remains JSON). Residual:
+  production origin policy must account for native URLSession missing Origin;
+  strict header validation vs proxies; 250 frames/sec per-session binary rate
+  limit; tune if chunking changes.
+
+---
+
 <!-- Later waves/tracks: append below using `## Wave N — <title>` and
 `### Track <X> — <title>` sections. Do not rewrite Wave 0 evidence or the two
 imported root docs' provenance; update PRIORITIZED_BACKLOG.md in Wave 3. -->
