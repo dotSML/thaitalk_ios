@@ -344,7 +344,7 @@ public enum TranslationGuardrail {
     }
 
     private static func hasRepeatingLoop(_ output: String) -> Bool {
-        if output.range(of: #"([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}"#, options: [.regularExpression]) != nil {
+        if hasRepeatedThaiRun(output) {
             return true
         }
         if output.range(of: #"([A-Za-z]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
@@ -366,6 +366,42 @@ public enum TranslationGuardrail {
                     let next = tokens[(start + repeats * span)..<(start + (repeats + 1) * span)]
                     let base = tokens[start..<(start + span)]
                     if Array(next) == Array(base) { repeats += 1 } else { break }
+                }
+                if repeats >= 3 { return true }
+            }
+        }
+        return false
+    }
+
+    /// Deterministic cross-platform replacement for the ICU backreference regex
+    /// `([\u0E00-\u0E7F]{2,16})(?:\s*\1){2,}`. macOS and Linux ICU builds differ on
+    /// `\u` escapes inside character classes, so scan Thai scalar runs directly.
+    private static func hasRepeatedThaiRun(_ output: String) -> Bool {
+        let scalars = Array(output.unicodeScalars)
+        func isThai(_ scalar: Unicode.Scalar) -> Bool {
+            scalar.value >= 0x0E00 && scalar.value <= 0x0E7F
+        }
+        guard scalars.count >= 6 else { return false }
+        for start in 0..<scalars.count {
+            guard isThai(scalars[start]) else { continue }
+            let maxLength = min(16, scalars.count - start)
+            guard maxLength >= 2 else { continue }
+            for length in 2...maxLength {
+                let groupEnd = start + length
+                let group = scalars[start..<groupEnd]
+                guard group.allSatisfy(isThai) else { break }
+                var cursor = groupEnd
+                var repeats = 1
+                while repeats < 3 {
+                    var probe = cursor
+                    while probe < scalars.count, scalars[probe].properties.isWhitespace {
+                        probe += 1
+                    }
+                    let probeEnd = probe + length
+                    guard probeEnd <= scalars.count else { break }
+                    guard scalars[probe..<probeEnd].elementsEqual(group) else { break }
+                    repeats += 1
+                    cursor = probeEnd
                 }
                 if repeats >= 3 { return true }
             }

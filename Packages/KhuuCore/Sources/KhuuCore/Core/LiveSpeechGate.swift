@@ -113,6 +113,31 @@ public final class LiveSpeechGate: Sendable {
         let sentAsSilence: Bool
     }
 
+    private enum GatePhase: Equatable, Sendable {
+        case idle
+        case open(hangoverRemainingMs: Double)
+        case closedAfterSpeech
+
+        var isOpen: Bool {
+            if case .open = self { return true }
+            return false
+        }
+
+        var hasSpeechInTurn: Bool {
+            switch self {
+            case .idle: return false
+            case .open, .closedAfterSpeech: return true
+            }
+        }
+
+        var lastFrameActiveSpeech: Bool { isOpen }
+
+        var hangoverRemainingMs: Double {
+            if case .open(let remaining) = self { return remaining }
+            return 0
+        }
+    }
+
     private struct State: Sendable {
         var config = LiveSpeechGateConfig()
         var preRoll: [PreRollEntry] = []
@@ -121,11 +146,8 @@ public final class LiveSpeechGate: Sendable {
         /// Repaid by suppressing an equal amount of subsequent idle silence so the upstream
         /// audio clock never drifts ahead of real time (which would accumulate STT lag).
         var pendingSilenceSkipSamples: Int = 0
-        var hangoverRemainingMs: Double = 0
+        var phase: GatePhase = .idle
         var consecutiveSoftMs: Double = 0
-        var gateOpen: Bool = false
-        var hasSpeechInTurn: Bool = false
-        var lastFrameActiveSpeech: Bool = false
         var lastGateOpenAtMs: Double = 0
         var wasPlaybackActive: Bool = false
     }
@@ -165,11 +187,8 @@ public final class LiveSpeechGate: Sendable {
             state.preRoll.removeAll()
             state.preRollSamples = 0
             state.pendingSilenceSkipSamples = 0
-            state.hangoverRemainingMs = 0
+            state.phase = .idle
             state.consecutiveSoftMs = 0
-            state.gateOpen = false
-            state.hasSpeechInTurn = false
-            state.lastFrameActiveSpeech = false
             state.lastGateOpenAtMs = 0
             state.wasPlaybackActive = false
         }
@@ -182,31 +201,34 @@ public final class LiveSpeechGate: Sendable {
             // Debts from a flushed pre-roll must not skip silence frames after the
             // shield reset boundary (the upstream clock restarts cleanly here).
             state.pendingSilenceSkipSamples = 0
-            state.hangoverRemainingMs = 0
             state.consecutiveSoftMs = 0
-            state.gateOpen = false
-            state.lastFrameActiveSpeech = false
+            let hadSpeech = state.phase.hasSpeechInTurn
+            state.phase = hadSpeech ? .closedAfterSpeech : .idle
             state.wasPlaybackActive = false
         }
     }
 
     public func onTurnCompleted() {
         lock.withLock { state in
-            state.hasSpeechInTurn = state.lastFrameActiveSpeech
+            // turnComplete during an open gate or hangover preserves speech for the
+            // ongoing turn; once the gate is fully closed, the next turn starts clean.
+            if !state.phase.isOpen {
+                state.phase = .idle
+            }
         }
     }
 
     public var isGateOpen: Bool {
-        lock.withLock { $0.gateOpen }
+        lock.withLock { $0.phase.isOpen }
     }
 
     public var hasSentSpeechSinceTurnReset: Bool {
-        lock.withLock { $0.hasSpeechInTurn }
+        lock.withLock { $0.phase.hasSpeechInTurn }
     }
 
     public func hasRecentSpeechActivity(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000, windowMs: Double = 5000) -> Bool {
         lock.withLock { state in
-            if state.hasSpeechInTurn || state.gateOpen { return true }
+            if state.phase.hasSpeechInTurn || state.phase.isOpen { return true }
             guard state.lastGateOpenAtMs > 0 else { return false }
             return (nowMs - state.lastGateOpenAtMs) <= windowMs
         }
@@ -274,7 +296,7 @@ public final class LiveSpeechGate: Sendable {
             let effectivePreRollMs = pickNonNeg(input.config?.preRollMs, state.config.preRollMs) ?? Self.preRollMs
             let effectiveMinOnsetMs = pickNonNeg(input.config?.minOnsetMs, state.config.minOnsetMs) ?? Self.softOnsetMs
 
-            let safeNowMs = input.nowMs.isFinite ? input.nowMs : ProcessInfo.processInfo.systemUptime * 1000.0
+            let safeNowMs = input.nowMs.isFinite ? input.nowMs : KhuuTiming.monotonicNowMs
             let frameRms = input.frameRms.isFinite ? input.frameRms : 0.0
             let safeSampleRate = (input.sampleRate.isFinite && input.sampleRate > 0) ? input.sampleRate : 16_000.0
             let safeSamples = max(80, input.samplesLength > 0 ? input.samplesLength : 320)
@@ -308,7 +330,7 @@ public final class LiveSpeechGate: Sendable {
                 Int(round(Double(maxPlaybackPreRollSamples16k) * preRollScale))
             )
 
-            let wasOpenAtStart = state.gateOpen
+            let wasOpenAtStart = state.phase.isOpen
 
             if input.playbackActive && !state.wasPlaybackActive {
                 state.consecutiveSoftMs = 0
@@ -316,18 +338,21 @@ public final class LiveSpeechGate: Sendable {
                     let removed = state.preRoll.removeFirst()
                     state.preRollSamples = max(0, state.preRollSamples - removed.samples)
                 }
-                if state.gateOpen {
+                if case .open(let hangoverRemainingMs) = state.phase {
                     if input.simultaneousMode {
                         // Mid-utterance simultaneous playback start: clamp hangover smoothly
                         // instead of closing on a transient inter-syllable dip.
-                        state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
+                        state.phase = .open(
+                            hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
+                        )
                     } else {
                         let isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold
                         if isLoudBargeIn {
-                            state.hangoverRemainingMs = min(state.hangoverRemainingMs, effectivePlaybackHangoverMs)
+                            state.phase = .open(
+                                hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
+                            )
                         } else {
-                            state.hangoverRemainingMs = 0
-                            state.gateOpen = false
+                            state.phase = .closedAfterSpeech
                         }
                     }
                 }
@@ -349,7 +374,7 @@ public final class LiveSpeechGate: Sendable {
 
             let activeSpeechDetected: Bool
             if input.playbackActive {
-                activeSpeechDetected = state.gateOpen
+                activeSpeechDetected = state.phase.isOpen
                     ? ((!input.isRejectedNoise || strongForegroundRms) && frameRms >= activeThreshold)
                     : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
             } else {
@@ -361,12 +386,11 @@ public final class LiveSpeechGate: Sendable {
             }
 
             if activeSpeechDetected {
-                let wasClosed = !state.gateOpen
-                state.gateOpen = true
-                state.hasSpeechInTurn = true
-                state.lastFrameActiveSpeech = true
+                let wasClosed = !state.phase.isOpen
+                state.phase = .open(
+                    hangoverRemainingMs: input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
+                )
                 state.lastGateOpenAtMs = safeNowMs
-                state.hangoverRemainingMs = input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
 
                 if wasClosed && !state.preRoll.isEmpty {
                     var flushed = state.preRoll.map(\.pcmBase64)
@@ -399,16 +423,16 @@ public final class LiveSpeechGate: Sendable {
                 )
             }
 
-            if state.hangoverRemainingMs > 0 {
-                state.hangoverRemainingMs = max(0, state.hangoverRemainingMs - hangoverStepMs)
-                if state.hangoverRemainingMs > 0 {
-                    state.gateOpen = true
+            if case .open(var hangoverRemainingMs) = state.phase, hangoverRemainingMs > 0 {
+                hangoverRemainingMs = max(0, hangoverRemainingMs - hangoverStepMs)
+                if hangoverRemainingMs > 0 {
+                    state.phase = .open(hangoverRemainingMs: hangoverRemainingMs)
                     state.lastGateOpenAtMs = safeNowMs
                     return .direct(
                         SpeechGateFrameResult(
                             framesToSend: [input.pcmBase64],
                             gateOpen: true,
-                            hasSpeechInTurn: state.hasSpeechInTurn
+                            hasSpeechInTurn: state.phase.hasSpeechInTurn
                         )
                     )
                 }
@@ -417,13 +441,12 @@ public final class LiveSpeechGate: Sendable {
             // Only clear active-frame speech after hangover frames have been emitted:
             // a turnComplete arriving during hangover must preserve hasSpeechInTurn
             // instead of treating emitted hangover audio as silence.
-            state.lastFrameActiveSpeech = false
             let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
-            state.gateOpen = false
+            state.phase = state.phase.hasSpeechInTurn ? .closedAfterSpeech : .idle
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 
             if willApplyBoundaryFade {
-                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.hasSpeechInTurn)
+                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.phase.hasSpeechInTurn)
             }
 
             // Repay pre-roll audio sent ahead of real time by skipping idle silence frames.
@@ -460,7 +483,7 @@ public final class LiveSpeechGate: Sendable {
                     SpeechGateFrameResult(
                         framesToSend: [],
                         gateOpen: false,
-                        hasSpeechInTurn: state.hasSpeechInTurn
+                        hasSpeechInTurn: state.phase.hasSpeechInTurn
                     )
                 )
             }
@@ -469,7 +492,7 @@ public final class LiveSpeechGate: Sendable {
                 SpeechGateFrameResult(
                     framesToSend: [input.silenceBase64],
                     gateOpen: false,
-                    hasSpeechInTurn: state.hasSpeechInTurn
+                    hasSpeechInTurn: state.phase.hasSpeechInTurn
                 )
             )
         }

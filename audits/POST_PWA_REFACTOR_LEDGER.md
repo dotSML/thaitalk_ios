@@ -454,4 +454,43 @@ is clean after commit.
 
 ---
 
+## Wave 2A — KhuuCore Idiomatic Swift 6 Pass
+
+- **Commit:** `4dcb77b` + orchestrator cross-platform guardrail fix, subject
+  `refactor(wave-2a): modernize KhuuCore state machines for Swift 6`.
+- `KhuuStateLock` now uses `Synchronization.Mutex` (non-copyable, no lock
+  copying) with a private `@unchecked Sendable` state box owned exclusively by
+  the mutex; package macOS minimum raised to 15.0 for Mutex availability while
+  iOS stays 18.0. Swift 6 language mode + strict concurrency complete verified.
+- Replaced loosely typed flags/strings with exhaustive Sendable enums:
+  - `LiveSessionMode` (`idle`/`auto`/`manual`) in lifecycle reducer with
+    `LifecycleSnapshot.mode` String facade + typed `typedMode`/`apply(mode:)`
+    bridge and invalid-start noop semantics preserved.
+  - `SonioxTurnMode` (`auto`/`manual`) + internal `TurnConfiguration`
+    (`manual`/`auto(splitOnSpeakerChange:)`), `PendingFlushState`,
+    `ProvisionalEmissionState` in `SonioxLiveTurnAssembler` with string init
+    facade preserved.
+  - `SpokenOutputPlaybackState`, `QueuedTurnCompletion`, `ActiveTurnState` in
+    `SonioxDuplexLogic`.
+  - `ShieldPhase`/`ShieldCause` in `AdaptiveEchoShield`.
+  - `GatePhase` in `LiveSpeechGate`.
+  - `LiveTurnSnapshot.OutputState` in `LiveTurnBuffer`.
+  - `SpeakerVoiceLifecycle` in `GatheringSpeakerRegistry`.
+  - Added `KhuuTiming` monotonic/wall-clock + `Duration` ms bridge; parity-
+    sensitive floating-point reducer arithmetic intentionally unchanged.
+- New `Wave2AStateMachineTests.swift` (10 tests) covers typed transitions.
+- **Orchestrator remote-CI/hardening fix:** Wave 1 remote macOS CI exposed
+  `PostParityInvariantTests` Thai repetition-loop failure on macOS (`\u0E00`
+  ICU regex escape behavior differed from Linux). Replaced the Thai ICU
+  backreference regex in `TranslationGuardrail.hasRepeatingLoop` with a
+  deterministic scalar-run scanner `hasRepeatedThaiRun`, preserving detection
+  and removing cross-platform ICU regex divergence.
+- **Verification:** `swift test --package-path Packages/KhuuCore` PASS — 220
+  tests in 29 suites; `swift build --package-path Packages/KhuuCore -Xswiftc
+  -strict-concurrency=complete` PASS (0 warnings, also with `--build-tests`);
+  `make swift-parse` PASS; Khuu call-site audit read-only confirmed public
+  signatures intact. Remote macOS CI re-run required after this commit.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

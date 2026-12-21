@@ -56,6 +56,11 @@ public struct SonioxStreamMessage: Sendable, Equatable {
     }
 }
 
+public enum SonioxTurnMode: String, CaseIterable, Sendable, Equatable {
+    case auto
+    case manual
+}
+
 public struct CompletedSonioxTurn: Sendable, Equatable {
     public var text: String
     public var unemittedInputDelta: String?
@@ -169,10 +174,23 @@ public final class SonioxLiveTurnAssembler {
     public static let provisionalMaxTokens = 15
     public static let provisionalMaxChars = 120
 
-    private var turnMode: String
-    private let partnerLang: PartnerLanguage
-    private var splitOnSpeakerChange: Bool
+    private enum TurnConfiguration: Equatable {
+        case manual
+        case auto(splitOnSpeakerChange: Bool)
+    }
 
+    private enum PendingFlushState: Equatable {
+        case none
+        case pending
+    }
+
+    private enum ProvisionalEmissionState: Equatable {
+        case none
+        case emitted(String)
+    }
+
+    private var configuration: TurnConfiguration
+    private let partnerLang: PartnerLanguage
     private var finalizedOriginal = ""
     private var provisionalOriginal = ""
     private var finalizedTranslation = ""
@@ -181,25 +199,53 @@ public final class SonioxLiveTurnAssembler {
     private var langWeights = OrderedWeights()
     private var provisionalLangWeights = OrderedWeights()
     private var activeFinalizedSpeaker: String?
-    private var lastEmittedProvisional = ""
-    private var pendingFlush = false
+    private var lastEmittedProvisional: ProvisionalEmissionState = .none
+    private var pendingFlush: PendingFlushState = .none
+
+    /// Typed mode parsed from the legacy string initializer. Unknown strings preserve
+    /// historical behavior and are treated as `.manual`.
+    public var mode: SonioxTurnMode {
+        switch configuration {
+        case .manual: return .manual
+        case .auto: return .auto
+        }
+    }
 
     public init(
         turnMode: String,
         partnerLang: PartnerLanguage = .en,
         splitOnSpeakerChange: Bool = false
     ) {
-        self.turnMode = turnMode
+        let parsedMode = SonioxTurnMode(rawValue: turnMode) ?? .manual
+        self.configuration = parsedMode == .auto
+            ? .auto(splitOnSpeakerChange: splitOnSpeakerChange)
+            : .manual
         self.partnerLang = partnerLang
-        self.splitOnSpeakerChange = turnMode == "auto" && splitOnSpeakerChange
+    }
+
+    public convenience init(
+        turnMode: SonioxTurnMode,
+        partnerLang: PartnerLanguage = .en,
+        splitOnSpeakerChange: Bool = false
+    ) {
+        self.init(
+            turnMode: turnMode.rawValue,
+            partnerLang: partnerLang,
+            splitOnSpeakerChange: splitOnSpeakerChange
+        )
     }
 
     public func setSplitOnSpeakerChange(_ enabled: Bool) {
-        splitOnSpeakerChange = turnMode == "auto" && enabled
+        switch configuration {
+        case .manual:
+            configuration = .manual
+        case .auto:
+            configuration = .auto(splitOnSpeakerChange: enabled)
+        }
     }
 
     public func markPendingFlush() {
-        pendingFlush = true
+        pendingFlush = .pending
     }
 
     public func hasPendingText() -> Bool {
@@ -220,7 +266,7 @@ public final class SonioxLiveTurnAssembler {
         provisionalTranslation = ""
         provisionalTokenTexts = []
         provisionalLangWeights.clear()
-        lastEmittedProvisional = ""
+        lastEmittedProvisional = .none
     }
 
     public func resetTurn() {
@@ -232,8 +278,8 @@ public final class SonioxLiveTurnAssembler {
         langWeights.clear()
         provisionalLangWeights.clear()
         activeFinalizedSpeaker = nil
-        lastEmittedProvisional = ""
-        pendingFlush = false
+        lastEmittedProvisional = .none
+        pendingFlush = .none
     }
 
     private func pickDominantLangHint(finalizedOnly: Bool = false) -> String? {
@@ -295,13 +341,13 @@ public final class SonioxLiveTurnAssembler {
         let tokens = msg.tokens ?? []
         if tokens.isEmpty {
             var retractedProvisional = false
-            if hasTokensArray && !pendingFlush {
+            if hasTokensArray && pendingFlush == .none {
                 provisionalOriginal = ""
                 provisionalTranslation = ""
                 provisionalTokenTexts = []
                 provisionalLangWeights.clear()
-                if !lastEmittedProvisional.isEmpty {
-                    lastEmittedProvisional = ""
+                if case .emitted = lastEmittedProvisional {
+                    lastEmittedProvisional = .none
                     retractedProvisional = true
                 }
             }
@@ -309,7 +355,10 @@ public final class SonioxLiveTurnAssembler {
             return result
         }
 
-        let hadEmittedProvisional = !lastEmittedProvisional.isEmpty
+        let hadEmittedProvisional: Bool = {
+            if case .emitted = lastEmittedProvisional { return true }
+            return false
+        }()
 
         var inputDelta = ""
         var postCompleteInputDelta = ""
@@ -393,14 +442,14 @@ public final class SonioxLiveTurnAssembler {
             if text.isEmpty { continue }
 
             if text == "<end>" {
-                if turnMode == "auto" {
+                if case .auto = configuration {
                     completeAtBoundary("endpoint", false)
                 }
                 continue
             }
             if text == "<fin>" {
                 sawFinalizeAck = true
-                if pendingFlush {
+                if pendingFlush == .pending {
                     completeAtBoundary("finalize", true)
                 }
                 continue
@@ -423,8 +472,11 @@ public final class SonioxLiveTurnAssembler {
             }()
             let isFinalSpeechWithSpeaker = tok.isFinal && speaker != nil && AssemblerText.contains(AssemblerText.alnum, text)
 
-            if turnMode == "auto" &&
-                splitOnSpeakerChange &&
+            let shouldSplitOnSpeakerChange: Bool = {
+                if case .auto(let split) = configuration { return split }
+                return false
+            }()
+            if shouldSplitOnSpeakerChange &&
                 isFinalSpeechWithSpeaker &&
                 activeFinalizedSpeaker != nil &&
                 activeFinalizedSpeaker != speaker &&
@@ -513,9 +565,9 @@ public final class SonioxLiveTurnAssembler {
             hadEmittedProvisional
 
         if let provisionalText {
-            lastEmittedProvisional = provisionalText
+            lastEmittedProvisional = .emitted(provisionalText)
         } else if completedTurn != nil || !inputDelta.isEmpty || provisionalRetracted {
-            lastEmittedProvisional = ""
+            lastEmittedProvisional = .none
         }
 
         result.inputDelta = inputDelta
@@ -549,7 +601,7 @@ public final class SonioxLiveTurnAssembler {
         finalizedTranslation = ""
         langWeights.clear()
         activeFinalizedSpeaker = nil
-        pendingFlush = false
+        pendingFlush = .none
 
         if text.isEmpty { return nil }
         return CompletedSonioxTurn(

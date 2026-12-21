@@ -319,6 +319,41 @@ public struct GatheringSpeakerUpdate: Sendable, Equatable {
     }
 }
 
+private struct SpeakerEnrollmentState {
+    var sampleRate: Double?
+    var chunks: [Data] = []
+    var bytes: Int = 0
+    var durationMs: Double = 0
+}
+
+private enum SpeakerVoiceLifecycle {
+    case preset(SpeakerEnrollmentState)
+    case cloning(SpeakerEnrollmentState)
+    case cloned(voiceId: String)
+    case failed
+
+    var status: GatheringSpeakerVoiceStatus {
+        switch self {
+        case .preset: return .preset
+        case .cloning: return .cloning
+        case .cloned: return .cloned
+        case .failed: return .failed
+        }
+    }
+
+    var clonedVoiceId: String? {
+        if case .cloned(let voiceId) = self { return voiceId }
+        return nil
+    }
+
+    var isActiveClone: Bool {
+        switch self {
+        case .cloning, .cloned: return true
+        case .preset, .failed: return false
+        }
+    }
+}
+
 private struct InternalSpeakerState {
     var speakerId: String
     var ordinal: Int
@@ -331,14 +366,9 @@ private struct InternalSpeakerState {
     var pitchSamplesHz: [Double] = []
     var geminiVoiceName: String
     var sonioxVoiceName: String
-    var clonedVoiceId: String?
-    var voiceStatus: GatheringSpeakerVoiceStatus = .preset
+    var voice: SpeakerVoiceLifecycle
     var colorIndex: Int
     var speechDurationMs: Double = 0
-    var enrollmentSampleRate: Double?
-    var enrollmentChunks: [Data] = []
-    var enrollmentBytes: Int = 0
-    var enrollmentDurationMs: Double = 0
 }
 
 /// Mirrors `GatheringSpeakerRegistry` in `backend/src/utils/gatheringLogic.ts`.
@@ -386,8 +416,8 @@ public final class GatheringSpeakerRegistry {
             estimatedPitchHz: entry.estimatedPitchHz,
             geminiVoiceName: entry.geminiVoiceName,
             sonioxVoiceName: entry.sonioxVoiceName,
-            clonedVoiceId: entry.clonedVoiceId,
-            voiceStatus: entry.voiceStatus,
+            clonedVoiceId: entry.voice.clonedVoiceId,
+            voiceStatus: entry.voice.status,
             colorIndex: entry.colorIndex,
             speechDurationMs: jsRound(entry.speechDurationMs)
         )
@@ -444,7 +474,7 @@ public final class GatheringSpeakerRegistry {
         for id in speakerOrder {
             if let excludeSpeakerId, id == excludeSpeakerId { continue }
             guard let state = speakers[id] else { continue }
-            if state.voiceStatus == .cloning || state.voiceStatus == .cloned { count += 1 }
+            if state.voice.isActiveClone { count += 1 }
         }
         return count
     }
@@ -482,14 +512,9 @@ public final class GatheringSpeakerRegistry {
             pitchSamplesHz: [],
             geminiVoiceName: geminiVoiceName,
             sonioxVoiceName: sonioxVoiceName,
-            clonedVoiceId: nil,
-            voiceStatus: .preset,
+            voice: .preset(SpeakerEnrollmentState()),
             colorIndex: (ordinal - 1) % GatheringVoices.speakerColorCount,
-            speechDurationMs: 0,
-            enrollmentSampleRate: nil,
-            enrollmentChunks: [],
-            enrollmentBytes: 0,
-            enrollmentDurationMs: 0
+            speechDurationMs: 0
         )
         speakers[speakerId] = entry
         speakerOrder.append(speakerId)
@@ -530,24 +555,25 @@ public final class GatheringSpeakerRegistry {
             let chunkDurationMs = (Double(evenBytes) / 2 / validSampleRate) * 1000
             entry.speechDurationMs += chunkDurationMs
 
-            if entry.voiceStatus == .preset {
-                if let prevRate = entry.enrollmentSampleRate, prevRate != validSampleRate {
-                    entry.enrollmentChunks = []
-                    entry.enrollmentBytes = 0
-                    entry.enrollmentDurationMs = 0
+            if case .preset(var enrollment) = entry.voice {
+                if let prevRate = enrollment.sampleRate, prevRate != validSampleRate {
+                    enrollment.chunks = []
+                    enrollment.bytes = 0
+                    enrollment.durationMs = 0
                 }
-                entry.enrollmentSampleRate = validSampleRate
+                enrollment.sampleRate = validSampleRate
                 let maxEnrollmentBytes = Int(floor((GatheringVoices.cloneMaxAudioMs / 1000) * validSampleRate)) * 2
-                let remainingBytes = maxEnrollmentBytes - entry.enrollmentBytes
+                let remainingBytes = maxEnrollmentBytes - enrollment.bytes
                 if remainingBytes >= 2 {
                     let takeBytes = min(evenBytes, remainingBytes - (remainingBytes % 2))
                     if takeBytes > 0 {
-                        entry.enrollmentChunks.append(pcm.subdata(in: 0..<takeBytes))
-                        entry.enrollmentBytes += takeBytes
-                        entry.enrollmentDurationMs =
-                            (Double(entry.enrollmentBytes) / 2 / validSampleRate) * 1000
+                        enrollment.chunks.append(pcm.subdata(in: 0..<takeBytes))
+                        enrollment.bytes += takeBytes
+                        enrollment.durationMs =
+                            (Double(enrollment.bytes) / 2 / validSampleRate) * 1000
                     }
                 }
+                entry.voice = .preset(enrollment)
             }
 
             if let estimatedPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(pcm16: pcm, sampleRate: validSampleRate) {
@@ -586,13 +612,17 @@ public final class GatheringSpeakerRegistry {
         }
 
         speakers[entry.speakerId] = entry
-        let readyForClone =
-            entry.voiceStatus == .preset &&
-            entry.enrollmentDurationMs >= cloneMinSpeechMs &&
-            countActiveClones() < maxClonedSpeakers
-        let enrollmentBytes = readyForClone
-            ? entry.enrollmentChunks.reduce(0) { $0 + $1.count }
-            : 0
+        let readyForClone: Bool
+        let enrollmentBytes: Int
+        if case .preset(let enrollment) = entry.voice,
+           enrollment.durationMs >= cloneMinSpeechMs,
+           countActiveClones() < maxClonedSpeakers {
+            readyForClone = true
+            enrollmentBytes = enrollment.chunks.reduce(0) { $0 + $1.count }
+        } else {
+            readyForClone = false
+            enrollmentBytes = 0
+        }
         return RecordSpeakerSpeechResult(
             profile: toProfile(entry),
             changed: changed,
@@ -641,9 +671,16 @@ public final class GatheringSpeakerRegistry {
     public func markCloning(_ speakerId: String) -> Bool {
         let normalized = normalizeSpeakerId(speakerId)
         guard var entry = speakers[normalized] else { return false }
-        if entry.voiceStatus == .cloning || entry.voiceStatus == .cloned { return false }
+        if entry.voice.isActiveClone { return false }
         if countActiveClones() >= maxClonedSpeakers { return false }
-        entry.voiceStatus = .cloning
+        switch entry.voice {
+        case .preset(let enrollment):
+            entry.voice = .cloning(enrollment)
+        case .failed:
+            entry.voice = .cloning(SpeakerEnrollmentState())
+        case .cloning, .cloned:
+            return false
+        }
         speakers[normalized] = entry
         return true
     }
@@ -653,11 +690,7 @@ public final class GatheringSpeakerRegistry {
         let cleanVoiceId = clonedVoiceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var entry = speakers[normalized], !cleanVoiceId.isEmpty else { return false }
         if countActiveClones(excludeSpeakerId: entry.speakerId) >= maxClonedSpeakers { return false }
-        entry.clonedVoiceId = cleanVoiceId
-        entry.voiceStatus = .cloned
-        entry.enrollmentChunks = []
-        entry.enrollmentBytes = 0
-        entry.enrollmentDurationMs = 0
+        entry.voice = .cloned(voiceId: cleanVoiceId)
         speakers[normalized] = entry
         return true
     }
@@ -665,11 +698,7 @@ public final class GatheringSpeakerRegistry {
     public func markCloneFailed(_ speakerId: String) -> Bool {
         let normalized = normalizeSpeakerId(speakerId)
         guard var entry = speakers[normalized] else { return false }
-        entry.clonedVoiceId = nil
-        entry.voiceStatus = .failed
-        entry.enrollmentChunks = []
-        entry.enrollmentBytes = 0
-        entry.enrollmentDurationMs = 0
+        entry.voice = .failed
         speakers[normalized] = entry
         return true
     }

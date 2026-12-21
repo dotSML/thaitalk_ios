@@ -31,12 +31,28 @@ public struct LifecycleBufferedTurn: Sendable, Equatable {
     public var output: String
 }
 
+public enum LiveSessionMode: String, CaseIterable, Codable, Sendable, Equatable {
+    case idle
+    case auto
+    case manual
+
+    /// Only `auto` and `manual` are valid live session start modes.
+    public var isStartable: Bool {
+        self == .auto || self == .manual
+    }
+}
+
 public struct LifecycleSnapshot: Sendable, Equatable {
     public var mode: String
     public var buffered: [LifecycleBufferedTurn]
     public var committed: [CommittedLiveTurn]
     public var pendingPhonetics: [Int]
     public var latePhoneticsDropped: Int
+
+    /// Typed facade over the legacy `mode` string while keeping wire compatibility.
+    public var typedMode: LiveSessionMode {
+        LiveSessionMode(rawValue: mode) ?? .idle
+    }
 }
 
 public struct LifecycleStepResult: Sendable, Equatable {
@@ -61,7 +77,7 @@ public enum LiveSessionLifecycleEvent: Sendable, Equatable {
 /// enrichment sublines are still active or in flight.
 public final class LiveSessionLifecycleReducer {
     private let buffer = LiveTurnBuffer()
-    private var mode = "idle"
+    private var mode: LiveSessionMode = .idle
     private var partnerLang: PartnerLanguage
     private var committed: [CommittedLiveTurn] = []
     private var pendingPhonetics: Set<Int> = []
@@ -71,6 +87,12 @@ public final class LiveSessionLifecycleReducer {
     /// that predate explicit partner language plumbing.
     public init(partnerLang: PartnerLanguage = .en) {
         self.partnerLang = partnerLang
+    }
+
+    /// Typed bridge over the string-based `start(mode:)` event case.
+    @discardableResult
+    public func apply(mode: LiveSessionMode, partnerLang: PartnerLanguage? = nil) -> LifecycleStepResult {
+        apply(.start(mode: mode.rawValue, partnerLang: partnerLang))
     }
 
     public func snapshot() -> LifecycleSnapshot {
@@ -83,7 +105,7 @@ public final class LiveSessionLifecycleReducer {
             )
         }
         return LifecycleSnapshot(
-            mode: mode,
+            mode: mode.rawValue,
             buffered: buffered,
             committed: committed,
             pendingPhonetics: pendingPhonetics.sorted(),
@@ -96,20 +118,20 @@ public final class LiveSessionLifecycleReducer {
         var effects: [String] = []
         switch event {
         case .start(let nextMode, let nextPartnerLang):
-            if nextMode == "auto" || nextMode == "manual" {
-                mode = nextMode
-                if let nextPartnerLang { partnerLang = nextPartnerLang }
-                buffer.clear()
-                committed = []
-                pendingPhonetics = []
-                latePhoneticsDropped = 0
-                effects = ["session_started"]
-            } else {
+            guard let parsedMode = LiveSessionMode(rawValue: nextMode), parsedMode.isStartable else {
                 effects = ["noop"]
+                return LifecycleStepResult(snapshot: snapshot(), effects: effects)
             }
+            mode = parsedMode
+            if let nextPartnerLang { partnerLang = nextPartnerLang }
+            buffer.clear()
+            committed = []
+            pendingPhonetics = []
+            latePhoneticsDropped = 0
+            effects = ["session_started"]
 
         case .inputTranscript(let turnId, let text):
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["ignore_idle"]
             } else {
                 // Never create an empty turn entry from an empty transcript frame.
@@ -120,7 +142,7 @@ public final class LiveSessionLifecycleReducer {
             }
 
         case .interimTranscript(let turnId, let text):
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["ignore_idle"]
             } else {
                 // Empty interim text clears an existing provisional tail but must not
@@ -132,7 +154,7 @@ public final class LiveSessionLifecycleReducer {
             }
 
         case .outputTranscript(let turnId, let text):
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["ignore_idle"]
             } else {
                 if !text.isEmpty || buffer.getTurn(turnId) != nil {
@@ -142,7 +164,7 @@ public final class LiveSessionLifecycleReducer {
             }
 
         case .turnComplete(let turnId, let hintSource, let hintTarget, let speaker):
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["ignore_idle"]
             } else {
                 let completed = buffer.completeTurnOrDrain(turnId: turnId, drainWhenMissing: false)
@@ -151,13 +173,7 @@ public final class LiveSessionLifecycleReducer {
                 if cleanOutput.isEmpty {
                     effects = ["drop_empty"]
                 } else {
-                    let speakerCode: LanguageCode?
-                    switch speaker {
-                    case "en": speakerCode = .en
-                    case "et": speakerCode = .et
-                    case "th": speakerCode = .th
-                    default: speakerCode = nil
-                    }
+                    let speakerCode = speaker.flatMap(LanguageCode.init(rawValue:))
                     let partnerCode: LanguageCode = partnerLang == .et ? .et : .en
                     let resolved = LiveTurnLanguageResolver.resolveLanguages(
                         input: cleanInput,
@@ -202,25 +218,25 @@ public final class LiveSessionLifecycleReducer {
             }
 
         case .becameIdle:
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["noop"]
             } else {
                 let cancelled = pendingPhonetics.count
                 buffer.clear()
                 pendingPhonetics.removeAll()
-                mode = "idle"
+                mode = .idle
                 effects = ["clear_interim", "cancel_phonetic:\(cancelled)", "became_idle"]
             }
 
         case .stop:
-            if mode == "idle" {
+            if mode == .idle {
                 effects = ["noop"]
             } else {
                 let activeCount = buffer.getActiveTurns().count
                 let cancelled = pendingPhonetics.count
                 buffer.clear()
                 pendingPhonetics.removeAll()
-                mode = "idle"
+                mode = .idle
                 effects = ["discard_buffered:\(activeCount)", "cancel_phonetic:\(cancelled)", "stop_live"]
             }
         }

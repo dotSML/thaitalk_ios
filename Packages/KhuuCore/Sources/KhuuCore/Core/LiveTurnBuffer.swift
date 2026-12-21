@@ -29,20 +29,78 @@ public struct LiveTurnInputMetadata: Sendable, Equatable {
 }
 
 public struct LiveTurnSnapshot: Sendable, Equatable, Identifiable {
+    private enum OutputState: Sendable, Equatable {
+        case empty
+        case committed(String)
+        case volatileTail(String)
+        case mixed(committed: String, volatileTail: String)
+
+        init(committed: String, volatileTail: String) {
+            switch (committed.isEmpty, volatileTail.isEmpty) {
+            case (true, true):
+                self = .empty
+            case (true, false):
+                self = .volatileTail(volatileTail)
+            case (false, true):
+                self = .committed(committed)
+            case (false, false):
+                self = .mixed(committed: committed, volatileTail: volatileTail)
+            }
+        }
+
+        var committedText: String {
+            switch self {
+            case .empty, .volatileTail:
+                return ""
+            case .committed(let committed):
+                return committed
+            case .mixed(let committed, _):
+                return committed
+            }
+        }
+
+        var volatileTailText: String {
+            switch self {
+            case .empty, .committed:
+                return ""
+            case .volatileTail(let tail):
+                return tail
+            case .mixed(_, let tail):
+                return tail
+            }
+        }
+    }
+
     public var id: Int { turnId }
     public let turnId: Int
     public var input: String
     public var provisionalInput: String?
+    private var outputState: OutputState
     /// Immutable prefix locked from finalized (`is_final: true`) tokens.
-    public var committedText: String
+    public var committedText: String {
+        get { outputState.committedText }
+        set {
+            outputState = OutputState(
+                committed: newValue,
+                volatileTail: outputState.volatileTailText
+            )
+        }
+    }
     /// Speculative non-final suffix rendered muted and debounced by the UI.
-    public var volatileTailText: String
+    public var volatileTailText: String {
+        get { outputState.volatileTailText }
+        set {
+            outputState = OutputState(
+                committed: outputState.committedText,
+                volatileTail: newValue
+            )
+        }
+    }
     /// Backwards-compatible combined output (committed + speculative tail).
     public var output: String {
-        get { committedText + volatileTailText }
+        get { outputState.committedText + outputState.volatileTailText }
         set {
-            committedText = newValue
-            volatileTailText = ""
+            outputState = OutputState(committed: newValue, volatileTail: "")
         }
     }
     public var turnSeq: Int?
@@ -79,8 +137,7 @@ public struct LiveTurnSnapshot: Sendable, Equatable, Identifiable {
         self.turnId = turnId
         self.input = input
         self.provisionalInput = provisionalInput
-        self.committedText = output
-        self.volatileTailText = ""
+        self.outputState = OutputState(committed: output, volatileTail: "")
         self.turnSeq = turnSeq
         self.segmentId = segmentId
         self.sourceLang = sourceLang
@@ -499,7 +556,7 @@ public final class LiveTurnBuffer: Sendable {
                     turn.speakerColorIndex != nil ||
                     turn.speakerVoiceStatus != nil
             }
-            let updatedAtMs = drained.map(\.updatedAtMs).max() ?? Date().timeIntervalSince1970 * 1000
+            let updatedAtMs = drained.map(\.updatedAtMs).max() ?? KhuuTiming.wallClockNowMs
 
             return LiveTurnSnapshot(
                 turnId: turnId ?? drained.last?.turnId ?? 0,

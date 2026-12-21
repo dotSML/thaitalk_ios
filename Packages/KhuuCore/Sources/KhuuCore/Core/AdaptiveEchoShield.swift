@@ -78,11 +78,81 @@ public final class AdaptiveEchoShield: Sendable {
     /// Post-drain residual echo gate window for half-duplex / external-replay playback.
     public static let postPlaybackGateDefaultMs: Double = 360
 
+    private enum ShieldCause: Equatable, Sendable {
+        case activePlayback
+        case forcedHold
+        case decayTail(quietMsAfterPlayback: Double)
+
+        var reason: EchoShieldReason {
+            switch self {
+            case .activePlayback: return .activePlayback
+            case .forcedHold, .decayTail: return .decayTail
+            }
+        }
+
+        var quietMsAfterPlayback: Double {
+            if case .decayTail(let quietMs) = self { return quietMs }
+            return 0
+        }
+    }
+
+    private enum ShieldPhase: Equatable, Sendable {
+        case open(
+            lastPlaybackEndedAtMs: Double,
+            clearedPlaybackEndedAtMs: Double,
+            quietMsAfterPlayback: Double
+        )
+        case shielded(
+            cause: ShieldCause,
+            lastPlaybackEndedAtMs: Double,
+            clearedPlaybackEndedAtMs: Double
+        )
+        case postPlaybackDisarmed(
+            lastPlaybackEndedAtMs: Double,
+            clearedPlaybackEndedAtMs: Double
+        )
+
+        var lastPlaybackEndedAtMs: Double {
+            switch self {
+            case .open(let last, _, _),
+                 .shielded(_, let last, _),
+                 .postPlaybackDisarmed(let last, _):
+                return last
+            }
+        }
+
+        var clearedPlaybackEndedAtMs: Double {
+            switch self {
+            case .open(_, let cleared, _),
+                 .shielded(_, _, let cleared),
+                 .postPlaybackDisarmed(_, let cleared):
+                return cleared
+            }
+        }
+
+        var quietMsAfterPlayback: Double {
+            switch self {
+            case .open(_, _, let quiet):
+                return quiet
+            case .shielded(let cause, _, _):
+                return cause.quietMsAfterPlayback
+            case .postPlaybackDisarmed:
+                return 0
+            }
+        }
+
+        var wasShielded: Bool {
+            if case .shielded = self { return true }
+            return false
+        }
+    }
+
     private struct State: Sendable {
-        var quietMsAfterPlayback: Double = 0
-        var wasShielded: Bool = false
-        var clearedPlaybackEndedAtMs: Double = 0
-        var lastPlaybackEndedAtMs: Double = 0
+        var phase: ShieldPhase = .open(
+            lastPlaybackEndedAtMs: 0,
+            clearedPlaybackEndedAtMs: 0,
+            quietMsAfterPlayback: 0
+        )
         var decayMinMs: Double = AdaptiveEchoShield.decayMinDefaultMs
         var decayMaxMs: Double = AdaptiveEchoShield.decayMaxDefaultMs
     }
@@ -131,10 +201,11 @@ public final class AdaptiveEchoShield: Sendable {
 
     public func reset() {
         lock.withLock { state in
-            state.quietMsAfterPlayback = 0
-            state.wasShielded = false
-            state.clearedPlaybackEndedAtMs = 0
-            state.lastPlaybackEndedAtMs = 0
+            state.phase = .open(
+                lastPlaybackEndedAtMs: 0,
+                clearedPlaybackEndedAtMs: 0,
+                quietMsAfterPlayback: 0
+            )
         }
     }
 
@@ -143,12 +214,14 @@ public final class AdaptiveEchoShield: Sendable {
     /// cannot re-arm the decay tail on the next capture frame.
     public func disarmPostPlaybackGate(playbackEndedAtMs: Double? = nil) {
         lock.withLock { state in
-            let observed = playbackEndedAtMs ?? state.lastPlaybackEndedAtMs
-            state.quietMsAfterPlayback = 0
-            state.wasShielded = false
-            state.clearedPlaybackEndedAtMs = max(
-                state.clearedPlaybackEndedAtMs,
+            let observed = playbackEndedAtMs ?? state.phase.lastPlaybackEndedAtMs
+            let clearedThroughMs = max(
+                state.phase.clearedPlaybackEndedAtMs,
                 observed.isFinite ? observed : 0
+            )
+            state.phase = .postPlaybackDisarmed(
+                lastPlaybackEndedAtMs: state.phase.lastPlaybackEndedAtMs,
+                clearedPlaybackEndedAtMs: clearedThroughMs
             )
         }
     }
@@ -169,13 +242,23 @@ public final class AdaptiveEchoShield: Sendable {
             let safeFrameDurationMs = (input.frameDurationMs.isFinite && input.frameDurationMs > 0) ? input.frameDurationMs : 20.0
             let decayMinMs = state.decayMinMs.isFinite ? max(0, state.decayMinMs) : Self.decayMinDefaultMs
             let decayMaxMs = state.decayMaxMs.isFinite ? max(decayMinMs, state.decayMaxMs) : Self.decayMaxDefaultMs
+
+            let currentPhase = state.phase
+            let wasShielded = currentPhase.wasShielded
+            var lastPlaybackEndedAtMs = currentPhase.lastPlaybackEndedAtMs
+            var clearedPlaybackEndedAtMs = currentPhase.clearedPlaybackEndedAtMs
+            var quietMsAfterPlayback = currentPhase.quietMsAfterPlayback
+
             if playbackEndedAt.isFinite && playbackEndedAt > 0 {
-                state.lastPlaybackEndedAtMs = playbackEndedAt
+                lastPlaybackEndedAtMs = playbackEndedAt
             }
 
             if input.turnMode == "manual" {
-                state.quietMsAfterPlayback = 0
-                state.wasShielded = false
+                state.phase = .open(
+                    lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                    clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs,
+                    quietMsAfterPlayback: 0
+                )
                 return EchoShieldDecision(shielded: false, reason: .open, justReopened: false)
             }
 
@@ -191,46 +274,74 @@ public final class AdaptiveEchoShield: Sendable {
                 input.isExternalPlaybackActive
 
             if hasActivePlayback {
-                state.quietMsAfterPlayback = 0
-                state.wasShielded = true
+                state.phase = .shielded(
+                    cause: .activePlayback,
+                    lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                    clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
+                )
                 return EchoShieldDecision(shielded: true, reason: .activePlayback, justReopened: false)
             }
 
             if nowMs < forcedHoldUntilMs {
-                state.quietMsAfterPlayback = 0
-                state.wasShielded = true
-                return EchoShieldDecision(shielded: true, reason: .decayTail, justReopened: false)
+                state.phase = .shielded(
+                    cause: .forcedHold,
+                    lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                    clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
+                )
+                return EchoShieldDecision(
+                    shielded: true,
+                    reason: EchoShieldReason.decayTail,
+                    justReopened: false
+                )
             }
 
-            if playbackEndedAt > 0 && playbackEndedAt != state.clearedPlaybackEndedAtMs {
+            if playbackEndedAt > 0 && playbackEndedAt != clearedPlaybackEndedAtMs {
                 let elapsed = nowMs - playbackEndedAt
                 if elapsed < decayMinMs {
-                    state.quietMsAfterPlayback = 0
-                    state.wasShielded = true
-                    return EchoShieldDecision(shielded: true, reason: .decayTail, justReopened: false)
+                    state.phase = .shielded(
+                        cause: .decayTail(quietMsAfterPlayback: 0),
+                        lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                        clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
+                    )
+                    return EchoShieldDecision(
+                        shielded: true,
+                        reason: EchoShieldReason.decayTail,
+                        justReopened: false
+                    )
                 }
 
                 if elapsed < decayMaxMs {
                     let settledThreshold = max(noiseFloor * 1.65, 0.01)
                     if frameRms <= settledThreshold {
-                        state.quietMsAfterPlayback += safeFrameDurationMs
+                        quietMsAfterPlayback += safeFrameDurationMs
                     } else {
-                        state.quietMsAfterPlayback = 0
+                        quietMsAfterPlayback = 0
                     }
 
-                    if state.quietMsAfterPlayback < Self.decayQuietMs {
-                        state.wasShielded = true
-                        return EchoShieldDecision(shielded: true, reason: .decayTail, justReopened: false)
+                    if quietMsAfterPlayback < Self.decayQuietMs {
+                        state.phase = .shielded(
+                            cause: .decayTail(quietMsAfterPlayback: quietMsAfterPlayback),
+                            lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                            clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs
+                        )
+                        return EchoShieldDecision(
+                            shielded: true,
+                            reason: EchoShieldReason.decayTail,
+                            justReopened: false
+                        )
                     }
                 }
 
-                state.clearedPlaybackEndedAtMs = playbackEndedAt
-                state.quietMsAfterPlayback = 0
+                clearedPlaybackEndedAtMs = playbackEndedAt
+                quietMsAfterPlayback = 0
             }
 
-            let justReopened = state.wasShielded
-            state.wasShielded = false
-            return EchoShieldDecision(shielded: false, reason: .open, justReopened: justReopened)
+            state.phase = .open(
+                lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,
+                clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs,
+                quietMsAfterPlayback: quietMsAfterPlayback
+            )
+            return EchoShieldDecision(shielded: false, reason: .open, justReopened: wasShielded)
         }
     }
 }

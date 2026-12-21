@@ -240,17 +240,26 @@ public struct SpokenOutputEchoTrackerOptions {
     }
 }
 
+private enum SpokenOutputPlaybackState: Equatable {
+    case noAudio
+    case active
+    case confirmed
+    case cancelled
+}
+
 private struct SpokenOutputEntry {
     var turnId: Int
     var lane: SpeechLaneId
     var text: String = ""
-    var hasAudio: Bool = false
+    var playback: SpokenOutputPlaybackState = .noAudio
     var emitOrder: Int = 0
     var durationMs: Double = 0
     var firstAudioAt: Double = 0
     var playbackEndAt: Double = 0
-    var clientEndedConfirmed: Bool = false
-    var cancelled: Bool = false
+
+    var hasAudio: Bool { playback != .noAudio }
+    var clientEndedConfirmed: Bool { playback == .confirmed || playback == .cancelled }
+    var cancelled: Bool { playback == .cancelled }
 }
 
 /// Mirrors `SpokenOutputEchoTracker` in `backend/src/utils/sonioxDuplexLogic.ts`.
@@ -347,14 +356,14 @@ public final class SpokenOutputEchoTracker {
         let safeDuration = max(0, durationMs)
         mutate(turnId) { entry in
             if !entry.hasAudio {
-                entry.hasAudio = true
-                audioEmitSeq += 1
-                entry.emitOrder = audioEmitSeq
+                entry.emitOrder = {
+                    audioEmitSeq += 1
+                    return audioEmitSeq
+                }()
                 entry.firstAudioAt = max(now, startAt - leadMs)
             }
+            entry.playback = .active
             entry.durationMs += safeDuration
-            entry.clientEndedConfirmed = false
-            entry.cancelled = false
             playbackCursor = startAt + safeDuration
             entry.playbackEndAt = playbackCursor
         }
@@ -377,7 +386,7 @@ public final class SpokenOutputEchoTracker {
         if targetId == nil {
             for id in order {
                 guard let entry = entries[id] else { continue }
-                if entry.hasAudio && !entry.clientEndedConfirmed && !entry.cancelled {
+                if entry.playback == .active {
                     targetId = id
                 }
             }
@@ -388,8 +397,7 @@ public final class SpokenOutputEchoTracker {
 
         var updated = target
         updated.firstAudioAt = updated.firstAudioAt > 0 ? min(updated.firstAudioAt, audibleAt) : audibleAt
-        updated.clientEndedConfirmed = false
-        updated.cancelled = false
+        updated.playback = .active
         if let remainingMs, remainingMs.isFinite, remainingMs > 0 {
             let candidateEnd = now + remainingMs + clientHardwareTailMs
             if candidateEnd > updated.playbackEndAt {
@@ -415,18 +423,18 @@ public final class SpokenOutputEchoTracker {
 
         if let turnId, var exact = entries[turnId], exact.hasAudio {
             exact.playbackEndAt = actualEndAt
-            exact.clientEndedConfirmed = true
+            exact.playback = exact.playback == .cancelled ? .cancelled : .confirmed
             entries[turnId] = exact
             for id in order {
                 guard var entry = entries[id], id != turnId else { continue }
-                if entry.hasAudio && !entry.clientEndedConfirmed && entry.emitOrder > 0 && entry.emitOrder < exact.emitOrder {
+                if entry.playback == .active && entry.emitOrder > 0 && entry.emitOrder < exact.emitOrder {
                     entry.playbackEndAt = min(entry.playbackEndAt, actualEndAt)
-                    entry.clientEndedConfirmed = true
+                    entry.playback = .confirmed
                     entries[id] = entry
                 }
             }
             let laterQueued = order.compactMap { entries[$0] }
-                .filter { $0.hasAudio && !$0.clientEndedConfirmed && !$0.cancelled && $0.emitOrder > exact.emitOrder }
+                .filter { $0.playback == .active && $0.emitOrder > exact.emitOrder }
                 .sorted { $0.emitOrder < $1.emitOrder }
             var reflowCursor = actualEndAt
             let leadMs = max(networkLeadMs, clientHardwareTailMs)
@@ -444,9 +452,9 @@ public final class SpokenOutputEchoTracker {
         } else {
             for id in order {
                 guard var entry = entries[id] else { continue }
-                if entry.hasAudio && !entry.clientEndedConfirmed && entry.firstAudioAt <= now {
+                if entry.playback == .active && entry.firstAudioAt <= now {
                     entry.playbackEndAt = min(entry.playbackEndAt, actualEndAt)
-                    entry.clientEndedConfirmed = true
+                    entry.playback = .confirmed
                     entries[id] = entry
                 }
             }
@@ -455,7 +463,7 @@ public final class SpokenOutputEchoTracker {
         var maxRemainingActiveEnd = 0.0
         for id in order {
             guard let entry = entries[id] else { continue }
-            if entry.hasAudio && !entry.clientEndedConfirmed && !entry.cancelled {
+            if entry.playback == .active {
                 maxRemainingActiveEnd = max(maxRemainingActiveEnd, entry.playbackEndAt)
             }
         }
@@ -473,8 +481,7 @@ public final class SpokenOutputEchoTracker {
                 if entry.playbackEndAt > now {
                     entry.playbackEndAt = now
                 }
-                entry.clientEndedConfirmed = true
-                entry.cancelled = true
+                entry.playback = .cancelled
                 entries[id] = entry
             }
         }
@@ -726,31 +733,54 @@ public struct SpokenAudioTurnSequencerCallbacks {
     }
 }
 
+private enum QueuedTurnCompletion: Equatable {
+    case pending
+    case completed(empty: Bool?)
+}
+
 private struct QueuedSpokenTurn {
     var order: Int
     var chunks: [String] = []
-    var completed: QueuedCompletion?
+    var completion: QueuedTurnCompletion = .pending
 }
 
-private struct QueuedCompletion {
-    let empty: Bool?
+private enum ActiveTurnState: Equatable {
+    case idle
+    case speaking(turnId: Int)
 }
 
 /// Mirrors `SpokenAudioTurnSequencer` in `backend/src/utils/sonioxDuplexLogic.ts`.
 public final class SpokenAudioTurnSequencer {
     private static let maxQueuedChunksPerTurn = 4000
     private let callbacks: SpokenAudioTurnSequencerCallbacks
-    private var current: Int?
+    private var activeTurn: ActiveTurnState = .idle
     private var queued: [Int: QueuedSpokenTurn] = [:]
     private var queuedChunkCount = 0
     private var orderSeq = 0
     private var advancing = false
 
+    private var current: Int? {
+        get {
+            if case .speaking(let turnId) = activeTurn { return turnId }
+            return nil
+        }
+        set {
+            if let turnId = newValue {
+                activeTurn = .speaking(turnId: turnId)
+            } else {
+                activeTurn = .idle
+            }
+        }
+    }
+
     public init(callbacks: SpokenAudioTurnSequencerCallbacks) {
         self.callbacks = callbacks
     }
 
-    public var speakingTurnId: Int? { current }
+    public var speakingTurnId: Int? {
+        if case .speaking(let turnId) = activeTurn { return turnId }
+        return nil
+    }
     public var hasQueuedAudio: Bool { !queued.isEmpty }
 
     public func pushAudio(turnId: Int, chunk: String) {
@@ -780,7 +810,7 @@ public final class SpokenAudioTurnSequencer {
             return
         }
         if queued[turnId] != nil {
-            queued[turnId]!.completed = QueuedCompletion(empty: empty)
+            queued[turnId]!.completion = .completed(empty: empty)
             return
         }
         callbacks.emitComplete(turnId, empty)
@@ -807,9 +837,9 @@ public final class SpokenAudioTurnSequencer {
                 if current != nextId { break }
                 callbacks.emitAudio(nextId, chunk)
             }
-            if let completed = entry.completed, current == nextId {
+            if case .completed(let empty) = entry.completion, current == nextId {
                 current = nil
-                callbacks.emitComplete(nextId, completed.empty)
+                callbacks.emitComplete(nextId, empty)
             }
         }
     }
@@ -842,8 +872,8 @@ public final class SpokenAudioTurnSequencer {
         queuedChunkCount = 0
         for (id, entry) in pendingQueued {
             cancelled.append(id)
-            if let completed = entry.completed {
-                callbacks.emitComplete(id, completed.empty)
+            if case .completed(let empty) = entry.completion {
+                callbacks.emitComplete(id, empty)
             }
         }
         return cancelled
