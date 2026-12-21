@@ -1281,6 +1281,10 @@ async function handleClientConnection(
     missedClientPongs = 0;
     if (isBinary) {
       try {
+        if (!protocolGuard.isSetupComplete()) {
+          logBinaryFrameRejected('setup not complete');
+          return;
+        }
         if (
           !activeBridge ||
           typeof activeBridge.sendBinaryAudioFrame !== 'function'
@@ -1298,6 +1302,7 @@ async function handleClientConnection(
           logBinaryFrameRejected(result.reason);
           return;
         }
+        protocolGuard.recordBinaryAudioBytes(result.payloadBytes);
         markActivity();
       } catch (err) {
         logBinaryFrameRejected(

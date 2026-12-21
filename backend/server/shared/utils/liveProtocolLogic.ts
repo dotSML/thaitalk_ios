@@ -175,6 +175,10 @@ export const MAX_CONTEXT_SEED_TURNS = 4;
 export const MAX_CONTEXT_SEED_TEXT_CHARS = 200;
 const MAX_CONTEXT_SEED_SCAN = 50;
 const MAX_AUDIO_FRAME_BYTES = 131_072;
+const MAX_PROTOCOL_BINARY_AUDIO_BYTES = Math.max(
+  MAX_AUDIO_FRAME_BYTES,
+  262_144
+);
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /**
@@ -727,6 +731,32 @@ export class LiveSessionProtocolGuard {
     if (this.turnMode === 'manual') {
       this.audioBytesInTurn = 0;
     }
+  }
+
+  /**
+   * Records PCM16LE byte volume from an accepted binary KPA1 frame so manual
+   * `activityEnd` (and auto `audioStreamEnd`) see real audio activity just like
+   * legacy JSON base64 `{ audio }` frames.
+   */
+  recordBinaryAudioBytes(byteLen: number): boolean {
+    if (!this.setupComplete) {
+      return false;
+    }
+    if (
+      typeof byteLen !== 'number' ||
+      !Number.isFinite(byteLen) ||
+      byteLen < 2 ||
+      byteLen % 2 !== 0 ||
+      byteLen > MAX_PROTOCOL_BINARY_AUDIO_BYTES
+    ) {
+      return false;
+    }
+    if (this.turnMode === 'manual' && !this.activityOpen) {
+      this.activityOpen = true;
+      this.audioBytesInTurn = 0;
+    }
+    this.audioBytesInTurn += byteLen;
+    return true;
   }
 
   handleClientFrame(frame: ClientLiveFrame): LiveGuardResult {

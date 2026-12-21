@@ -979,3 +979,57 @@ test('playback_progress sanitizes bounds and text and is ignored before setupCom
     undefined
   );
 });
+
+test('manual mode recordBinaryAudioBytes opens activity and lets activityEnd emit trailing silence plus activityEnd without empty completion', () => {
+  const guard = new LiveSessionProtocolGuard('manual');
+  guard.markSetupComplete();
+
+  assert.equal(guard.recordBinaryAudioBytes(3200), true);
+  assert.equal(guard.isActivityOpen(), true);
+  assert.equal(guard.getAudioBytesInTurn(), 3200);
+
+  const endRes = guard.handleClientFrame({ type: 'activityEnd' });
+  assert.equal(endRes.emitEmptyTurnComplete, undefined);
+  assert.equal(endRes.inputs.length, 2);
+  const pad = endRes.inputs[0];
+  assert.ok(pad && 'audio' in pad);
+  if (pad && 'audio' in pad) {
+    assert.equal(
+      estimateBase64ByteLength(pad.audio.data),
+      Math.max(MIN_MANUAL_TURN_AUDIO_BYTES - 3200, TRAILING_LOOKAHEAD_SILENCE_BYTES)
+    );
+  }
+  assert.deepEqual(endRes.inputs[1], { activityEnd: {} });
+  assert.equal(guard.isActivityOpen(), false);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+});
+
+test('auto mode recordBinaryAudioBytes lets audioStreamEnd emit audioStreamEnd', () => {
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+
+  assert.equal(guard.recordBinaryAudioBytes(3200), true);
+  assert.equal(guard.getAudioBytesInTurn(), 3200);
+
+  const endRes = guard.handleClientFrame({ type: 'audioStreamEnd' });
+  assert.deepEqual(endRes.inputs, [{ audioStreamEnd: true }]);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+});
+
+test('recordBinaryAudioBytes rejects frames before setupComplete and invalid sizes while accepting 262144-byte KPA1 payloads', () => {
+  const guard = new LiveSessionProtocolGuard('manual');
+  assert.equal(guard.recordBinaryAudioBytes(3200), false);
+  assert.equal(guard.isActivityOpen(), false);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+
+  guard.markSetupComplete();
+  assert.equal(guard.recordBinaryAudioBytes(1), false);
+  assert.equal(guard.recordBinaryAudioBytes(3), false);
+  assert.equal(guard.recordBinaryAudioBytes(0), false);
+  assert.equal(guard.recordBinaryAudioBytes(Number.NaN), false);
+  assert.equal(guard.recordBinaryAudioBytes(262_146), false);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+
+  assert.equal(guard.recordBinaryAudioBytes(262_144), true);
+  assert.equal(guard.getAudioBytesInTurn(), 262_144);
+});

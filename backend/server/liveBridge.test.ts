@@ -16,9 +16,14 @@ import type {
 import type { ServerDevConfig } from './shared/utils/devSettings.ts';
 import type { ContextMessage, PartnerProfile } from './shared/types/translator.ts';
 import {
+  LIVE_BINARY_AUDIO_HEADER_BYTES,
+  LIVE_BINARY_AUDIO_MAGIC,
+  LIVE_BINARY_AUDIO_TYPE_PCM16LE,
+  LIVE_BINARY_AUDIO_VERSION,
   LIVE_BINARY_TTS_HEADER_BYTES,
   LIVE_BINARY_TTS_MAGIC,
   LIVE_BINARY_TTS_SAMPLE_RATE,
+  parseLiveBinaryAudioFrame,
   parseLiveBinaryTtsFrame,
   wsRawDataToUtf8,
 } from './httpSecurity.ts';
@@ -2724,6 +2729,138 @@ test('liveBridge legacy clients without binaryTts=1 omit ready.binaryTts and rec
       audio: 'AQIDBA==',
       turnId: 4,
       targetLang: 'th',
+    });
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+
+test('liveBridge manual turnMode with binaryAudio=1 forwards binary audio into protocol guard so activityEnd triggers trailing silence and activityEnd without empty turnComplete', async () => {
+  const server = http.createServer();
+  const events: string[] = [];
+  const receivedBinaryFrames: Buffer[] = [];
+  const serverFrames: Array<Record<string, unknown>> = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      const base = createMockController(
+        'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
+      );
+      return {
+        ...base.controller,
+        binaryAudio: opts.binaryAudio === true,
+        binaryAudioCapability: {
+          protocol: 'kpa1',
+          version: 1,
+          negotiated: opts.binaryAudio === true,
+          sampleRate: 16000,
+          frameHeaderBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+          maxFrameBytes: LIVE_BINARY_AUDIO_HEADER_BYTES + 262144,
+          maxPayloadBytes: 262144,
+          maxBase64Chars: 349528,
+        },
+        sendBinaryAudioFrame: (frame) => {
+          const buffer = Buffer.isBuffer(frame)
+            ? frame
+            : Array.isArray(frame)
+              ? Buffer.concat(frame)
+              : Buffer.from(frame as ArrayBuffer);
+          receivedBinaryFrames.push(buffer);
+          const parsed = parseLiveBinaryAudioFrame(buffer);
+          if (!parsed.ok) {
+            return { accepted: false, reason: parsed.reason };
+          }
+          return {
+            accepted: true,
+            payloadBytes: parsed.payloadBytes,
+            sampleRate: parsed.sampleRate,
+            sequence: parsed.sequence,
+          };
+        },
+        onActivityEnd: () => {
+          events.push('activityEnd');
+        },
+        sendAudioBase64: (b64) => {
+          events.push(`audio:${b64.length}`);
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+
+  const buildKpa1Frame = (sequence: number, pcmBytes: number): Buffer => {
+    const pcm = Buffer.alloc(pcmBytes, 0x21);
+    const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
+    header.write(LIVE_BINARY_AUDIO_MAGIC, 0, 'ascii');
+    header[4] = LIVE_BINARY_AUDIO_VERSION;
+    header[5] = LIVE_BINARY_AUDIO_TYPE_PCM16LE;
+    header.writeUInt16LE(0, 6);
+    header.writeUInt32LE(16000, 8);
+    header.writeUInt32LE(sequence, 12);
+    header.writeUInt32LE(pcm.length, 16);
+    return Buffer.concat([header, pcm]);
+  };
+
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&direction=auto&turnMode=manual&binaryAudio=1`
+    );
+    let ready = false;
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) return;
+      const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+      serverFrames.push(parsed);
+      if (parsed.type === 'ready') {
+        ready = true;
+      }
+    });
+    await waitForCondition(() => ready, 1_500, 'manual binary ready');
+
+    ws.send(buildKpa1Frame(1, 3200));
+    ws.send(buildKpa1Frame(2, 3200));
+    await waitForCondition(
+      () => receivedBinaryFrames.length === 2,
+      1_500,
+      'binary KPA1 frames forwarded'
+    );
+    assert.equal(receivedBinaryFrames.length, 2);
+    assert.equal(
+      receivedBinaryFrames[0]?.toString('ascii', 0, 4),
+      LIVE_BINARY_AUDIO_MAGIC
+    );
+    assert.equal(receivedBinaryFrames[0]?.length, LIVE_BINARY_AUDIO_HEADER_BYTES + 3200);
+
+    ws.send(JSON.stringify({ type: 'activityEnd' }));
+    await waitForCondition(
+      () => events.includes('activityEnd'),
+      1_500,
+      'manual binary activityEnd forwarded'
+    );
+    const activityEndIdx = events.indexOf('activityEnd');
+    const trailingSilenceIdx = events.findIndex(
+      (event, index) =>
+        index < activityEndIdx &&
+        event.startsWith('audio:') &&
+        Number(event.slice('audio:'.length)) > 0
+    );
+    assert.ok(
+      trailingSilenceIdx >= 0,
+      `expected trailing silence audio forwarded before activityEnd, got events=${JSON.stringify(events)}`
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      serverFrames.some(
+        (frame) => frame.type === 'turnComplete' && frame.empty === true
+      ),
+      false,
+      'manual binary turn must not trigger immediate empty turnComplete'
+    );
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
     });
   } finally {
     cleanup();
