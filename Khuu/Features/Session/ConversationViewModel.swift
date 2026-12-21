@@ -1031,7 +1031,12 @@ public final class ConversationViewModel {
 
         handshakeBuffer.reset(mode: nil)
         wsCallbackEpoch.withLock { $0 &+= 1 }
-        audioCallbackEpoch.withLock { $0 &+= 1 }
+        // Preserve audio callback epoch while intentionally draining trailing buffered TTS
+        // (`flushPlayback == false && hasPendingOrActiveLivePlayback`) so the final
+        // `onPlaybackStateChanged(isPlaying: false)` still deactivates the audio session.
+        if flushPlayback || !hasPendingOrActiveLivePlayback {
+            audioCallbackEpoch.withLock { $0 &+= 1 }
+        }
         ws.disconnect()
         if flushPlayback {
             offlineService?.stopSpeaking()
