@@ -51,32 +51,47 @@ public struct AudioBarsView: View {
     }
 }
 
-/// Leaf view isolating `ConversationViewModel.audioLevel` & `isVoiceDetected` observation
-/// so 20 Hz microphone level updates never trigger re-renders in parent Face-to-Face / Spine screens.
+/// Leaf view isolating `AudioMeterStore` observation so 20–60 Hz microphone level
+/// updates never trigger re-renders in parent Face-to-Face / Spine screens.
 public struct LiveAudioBarsView: View {
-    public let vm: ConversationViewModel
+    public let meter: AudioMeterStore
     public let color: Color
     public let active: Bool
     public let barHeight: CGFloat
 
+    public init(
+        meter: AudioMeterStore,
+        color: Color,
+        active: Bool = true,
+        barHeight: CGFloat = 16
+    ) {
+        self.meter = meter
+        self.color = color
+        self.active = active
+        self.barHeight = barHeight
+    }
+
+    /// Source-compatible initializer for callers that still hold the session facade.
     public init(
         vm: ConversationViewModel,
         color: Color,
         active: Bool = true,
         barHeight: CGFloat = 16
     ) {
-        self.vm = vm
-        self.color = color
-        self.active = active
-        self.barHeight = barHeight
+        self.init(
+            meter: vm.audioMeter,
+            color: color,
+            active: active,
+            barHeight: barHeight
+        )
     }
 
     public var body: some View {
         AudioBarsView(
-            level: vm.audioLevel,
+            level: meter.audioLevel,
             color: color,
             active: active,
-            voiceDetected: vm.isVoiceDetected,
+            voiceDetected: meter.isVoiceDetected,
             barHeight: barHeight
         )
     }

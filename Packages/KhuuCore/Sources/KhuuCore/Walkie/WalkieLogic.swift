@@ -57,7 +57,9 @@ public struct WalkieSlotParams: Sendable, Equatable {
     }
 }
 
-/// Mirrors `backend/src/utils/walkieLogic.ts` helpers used by the parity harness.
+/// Mirrors `backend/server/shared/utils/walkieLogic.ts` helpers.
+/// `parseWalkieDeepLink` intentionally retains legacy `?mode=walkie&room=` parsing
+/// for pre-native http(s) QR links; native share links use `khuu://walkie?room=`.
 public enum WalkieLogic {
     private static let roomCodeRegex = try! NSRegularExpression(pattern: "^[A-Z0-9]{6}$")
     private static let deviceIdRegex = try! NSRegularExpression(pattern: "^dev_[a-z0-9]{10}$")
@@ -108,6 +110,8 @@ public enum WalkieLogic {
         return plusFixed.removingPercentEncoding ?? plusFixed
     }
 
+    /// Legacy web-invite URL generator retained for compatibility with pre-native
+    /// links; native pairing uses `khuu://walkie?room=XXXXXX` (`WalkieRoomStore`).
     public static func buildWalkieInviteUrl(origin: String, roomCode: String) -> String {
         var cleanOrigin = origin
         while cleanOrigin.hasSuffix("/") { cleanOrigin.removeLast() }

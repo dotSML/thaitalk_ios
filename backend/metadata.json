@@ -1,6 +1,0 @@
-{
-  "name": "Khuu — Real-Time English, Estonian & Thai Voice Translator",
-  "description": "Real-time English, Estonian, and Thai voice interpreter PWA with face-to-face live translation, 2-phone walkie-talkie rooms, phonetic guides, and Live Companion.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

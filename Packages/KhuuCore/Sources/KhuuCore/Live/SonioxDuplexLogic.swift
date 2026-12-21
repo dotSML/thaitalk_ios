@@ -11,7 +11,7 @@ public enum SonioxLaneId: String, Sendable, Equatable {
     case all
 }
 
-/// Mirrors `calibrateTokenConfidence` in `backend/src/utils/confidenceCalibration.ts`.
+/// Mirrors `calibrateTokenConfidence` in `backend/server/shared/utils/confidenceCalibration.ts`.
 public enum ConfidenceCalibration {
     public static let defaultLangTemperatures: [LanguageCode: Double] = [
         .th: 1.3,
@@ -262,7 +262,7 @@ private struct SpokenOutputEntry {
     var cancelled: Bool { playback == .cancelled }
 }
 
-/// Mirrors `SpokenOutputEchoTracker` in `backend/src/utils/sonioxDuplexLogic.ts`.
+/// Mirrors `SpokenOutputEchoTracker` in `backend/server/shared/utils/sonioxDuplexLogic.ts`.
 public final class SpokenOutputEchoTracker {
     private let now: () -> Double
     private let partnerLang: PartnerLanguage
@@ -749,7 +749,7 @@ private enum ActiveTurnState: Equatable {
     case speaking(turnId: Int)
 }
 
-/// Mirrors `SpokenAudioTurnSequencer` in `backend/src/utils/sonioxDuplexLogic.ts`.
+/// Mirrors `SpokenAudioTurnSequencer` in `backend/server/shared/utils/sonioxDuplexLogic.ts`.
 public final class SpokenAudioTurnSequencer {
     private static let maxQueuedChunksPerTurn = 4000
     private let callbacks: SpokenAudioTurnSequencerCallbacks
@@ -847,7 +847,7 @@ public final class SpokenAudioTurnSequencer {
     /// Cancels only `turnId`'s spoken audio: if it is currently speaking, clears the current
     /// slot and advances to the next queued turn; if it is queued, removes only that turn
     /// without disturbing `current` or other queued turns. Mirrors
-    /// `SpokenAudioTurnSequencer.cancelTurn` in `backend/src/utils/sonioxDuplexLogic.ts`.
+    /// `SpokenAudioTurnSequencer.cancelTurn` in `backend/server/shared/utils/sonioxDuplexLogic.ts`.
     public func cancelTurn(turnId: Int) -> Bool {
         if current == turnId {
             current = nil

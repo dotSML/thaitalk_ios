@@ -10,7 +10,7 @@ public extension Color {
     }
 }
 
-/// Exact Tailwind v4 color tokens mirrored from the Khuu React PWA.
+/// Exact Tailwind v4 color tokens mirrored from the original Khuu design system.
 public enum Tw {
     public static let teal50  = Color(hex: 0xF0FDFA)
     public static let teal200 = Color(hex: 0x99F6E4)
@@ -101,7 +101,7 @@ public enum KhuuTheme {
     public static let emerald = Tw.emerald600
     public static let dangerRed = Tw.rose600
 
-    // Gathering 6-Speaker Palette (PWA order: violet, sky, amber, rose, emerald, indigo — no teal so Thai side stays distinct)
+    // Gathering 6-Speaker Palette (violet, sky, amber, rose, emerald, indigo — no teal so Thai side stays distinct)
     public static let speakerPalette: [Color] = [
         Tw.violet600,
         Tw.sky600,

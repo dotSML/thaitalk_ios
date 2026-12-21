@@ -150,7 +150,7 @@ private struct RootContentView: View {
             case .faceToFace:
                 FaceToFaceScreen(
                     vm: container.conversationVM,
-                    walkieRoomPaired: container.walkieVM.room != nil || container.walkieVM.savedRoomCode != nil,
+                    walkieRoomPaired: container.walkieRoom.room != nil || container.walkieRoom.savedRoomCode != nil,
                     onOpenWalkie: { container.openWalkieMode() },
                     onOpenLiveSettings: { container.showLiveSettingsSheet = true },
                     onOpenServerSettings: { container.showServerSetupSheet = true },
@@ -165,7 +165,7 @@ private struct RootContentView: View {
                     onOpenDevSettings: { container.showDevSettingsSheet = true }
                 )
             case .walkie:
-                if container.walkieVM.room != nil {
+                if container.walkieRoom.room != nil {
                     WalkieRoomView(
                         walkieVM: container.walkieVM,
                         nearbyDiscovery: container.nearbyDiscovery,
@@ -195,19 +195,19 @@ private struct RootContentView: View {
         .onChange(of: container.conversationVM.settings.gatheringMode) { _, enabled in
             if container.screenMode != .walkie {
                 container.screenMode = enabled ? .gathering : .faceToFace
-                container.conversationVM.syncAudioConfig()
+                container.sessionConnection.syncAudioConfig()
             }
         }
-        .onChange(of: container.conversationVM.authUnauthorized) { _, unauthorized in
+        .onChange(of: container.sessionConnection.authUnauthorized) { _, unauthorized in
             if unauthorized {
                 container.showServerSetupSheet = true
             }
         }
         .onChange(of: container.networkMonitor.isConnected) { _, connected in
-            let copy = WalkieCopy.make(locale: container.walkieVM.myLang)
+            let copy = WalkieCopy.make(locale: container.walkieRoom.myLang)
             if !connected {
                 let onDeviceNotice: String
-                switch container.walkieVM.myLang {
+                switch container.walkieRoom.myLang {
                 case .th: onDeviceNotice = "แปลออฟไลน์ในเครื่อง EN↔TH พร้อมใช้งาน"
                 case .et: onDeviceNotice = "Seadmesisene EN↔TH tõlge aktiivne"
                 case .en: onDeviceNotice = "On-device EN↔TH active"
@@ -227,7 +227,7 @@ private struct RootContentView: View {
                 container.toastCenter.dismiss(id: "offline")
             }
         }
-        .onChange(of: container.conversationVM.errorMessage) { _, msg in
+        .onChange(of: container.sessionConnection.errorMessage) { _, msg in
             if let msg {
                 container.toastCenter.show(.init(
                     id: "live-error",
@@ -235,8 +235,8 @@ private struct RootContentView: View {
                     tone: .error,
                     placement: .top,
                     onDismiss: { [weak container] in
-                        if container?.conversationVM.errorMessage == msg {
-                            container?.conversationVM.dismissError()
+                        if container?.sessionConnection.errorMessage == msg {
+                            container?.sessionConnection.dismissError()
                         }
                     }
                 ))
@@ -244,7 +244,7 @@ private struct RootContentView: View {
                 container.toastCenter.dismiss(id: "live-error")
             }
         }
-        .onChange(of: container.walkieVM.errorMessage) { _, msg in
+        .onChange(of: container.walkieRoom.errorMessage) { _, msg in
             if let msg {
                 container.toastCenter.show(.init(
                     id: "walkie-error",
@@ -252,8 +252,8 @@ private struct RootContentView: View {
                     tone: .error,
                     placement: .top,
                     onDismiss: { [weak container] in
-                        if container?.walkieVM.errorMessage == msg {
-                            container?.walkieVM.dismissError()
+                        if container?.walkieRoom.errorMessage == msg {
+                            container?.walkieRoom.dismissError()
                         }
                     }
                 ))

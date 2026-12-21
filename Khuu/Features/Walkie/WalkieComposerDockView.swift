@@ -176,7 +176,7 @@ public struct WalkieComposerDockView: View {
                             .foregroundStyle(.white)
                             .thaiText(lineSpacing: 2)
                     } else {
-                        WalkieLiveAudioBarsView(walkieVM: walkieVM, barHeight: 16)
+                        WalkieLiveAudioBarsView(voiceStore: voiceStore, barHeight: 16)
                         Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(.white)
@@ -283,19 +283,18 @@ public struct WalkieComposerDockView: View {
     }
 }
 
-/// Leaf view isolating 20 Hz audio meter observation through the facade's compatibility
-/// forwarding (`audioLevel` / `isVoiceDetected` -> `WalkieVoiceStore`) so PTT meter
-/// updates never re-render the entire Walkie composer dock.
+/// Leaf view isolating 20 Hz audio meter observation directly on `WalkieVoiceStore`
+/// so PTT meter updates never re-render the entire Walkie composer dock.
 private struct WalkieLiveAudioBarsView: View {
-    @Bindable var walkieVM: WalkieViewModel
+    let voiceStore: WalkieVoiceStore
     let barHeight: CGFloat
 
     var body: some View {
         AudioBarsView(
-            level: walkieVM.audioLevel,
+            level: voiceStore.audioLevel,
             color: .white,
             active: true,
-            voiceDetected: walkieVM.isVoiceDetected,
+            voiceDetected: voiceStore.isVoiceDetected,
             barHeight: barHeight
         )
     }

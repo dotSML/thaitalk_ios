@@ -1,6 +1,6 @@
 
 /// Public pure helpers for ordering, upserting, and localizing Walkie messages.
-/// Mirrors `backend/src/utils/walkieLogic.ts` and is shared by the app and parity harness.
+/// Mirrors `backend/server/shared/utils/walkieLogic.ts` and is shared by the app.
 public enum WalkieMessageStore {
     /// Sorts chronologically (oldest first) with id tie-break and keeps the most recent `maxCount`.
     public static func sortedMessages(_ input: [WalkieMessage], maxCount: Int = 250) -> [WalkieMessage] {
@@ -29,7 +29,7 @@ public enum WalkieMessageStore {
 }
 
 public extension WalkieLogic {
-    /// Backwards-compatible facade kept on `WalkieLogic` for existing callers and parity harnesses.
+    /// Backwards-compatible facade kept on `WalkieLogic` for existing callers.
     static func sortedMessages(_ input: [WalkieMessage], maxCount: Int = 250) -> [WalkieMessage] {
         WalkieMessageStore.sortedMessages(input, maxCount: maxCount)
     }

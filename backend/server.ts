@@ -52,7 +52,7 @@ async function startServer() {
   const walkieStore = new WalkieStore(path.join(dataDir, 'khuu.db'));
   const walkieHub = createWalkieHub(walkieStore);
 
-  registerApiRoutes(app, { rootDir: __dirname, isProduction, walkieStore });
+  registerApiRoutes(app, { walkieStore });
   walkieHub.registerRoutes(app);
 
   // Return structured 404 JSON for unknown /api/* routes

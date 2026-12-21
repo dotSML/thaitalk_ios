@@ -393,12 +393,9 @@ image_exact_paths = {
     "backend/package.json",
     "backend/package-lock.json",
     "backend/server.ts",
-    "backend/index.html",
     "backend/tsconfig.json",
-    "backend/vite.config.ts",
-    "backend/firebase-applet-config.json",
 }
-image_prefixes = ("backend/server/", "backend/src/", "backend/public/")
+image_prefixes = ("backend/server/",)
 
 def affects_image(path):
     return path in image_exact_paths or path.startswith(image_prefixes)

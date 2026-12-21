@@ -144,8 +144,6 @@ function enforceAiRateLimit(req: Request, res: Response): boolean {
 export function registerApiRoutes(
   app: Express,
   options: {
-    rootDir: string;
-    isProduction: boolean;
     walkieStore?: WalkieStore;
   }
 ): void {

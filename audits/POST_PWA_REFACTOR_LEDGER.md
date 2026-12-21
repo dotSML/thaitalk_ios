@@ -676,3 +676,196 @@ is clean after commit.
 ---
 
 <!-- Later waves: append below using ## Wave N — <title> sections. -->
+
+---
+
+## Wave 4 — Final Integration, Dead-Code Sweep & Verification
+
+- **Commit subject:** `refactor(wave-4): final integration, dead-code sweep and verification`
+  (final SHA is not embeddable in its own commit; recorded in the SHA map below).
+- **Scope:** wire decomposed stores through app composition, remove stale PWA/config/docs
+  references, sweep dead symbols, harden the flaky backend recycle test, and run the full
+  local verification suite.
+
+### 4.1 Deleted Files & New Module Boundaries
+
+**Deleted across the refactor (since base `2af6bbd`):**
+
+- Wave 1A — 142 tracked PWA/Vite/Firebase files: `backend/src/**` (129),
+  `backend/public/**` (7), `backend/index.html`, `backend/vite.config.ts`,
+  `backend/server/devViteShim.ts`, `backend/firestore.rules`,
+  `backend/firebase-applet-config.json`, `backend/firebase-blueprint.json`.
+- Wave 1B — 13 JSONL parity fixtures (2.1 MB), `ParityScenarioDriver.swift`,
+  `ParityTraceReplayTests.swift`, `backend/scripts/generate_parity_traces.ts`, and
+  `backend/scripts/generate_parity_traces.test.ts`.
+- Wave 1C — duplicate `backend/contracts/fixtures/v1/` (9 fixtures); root
+  `contracts/fixtures/v1/` is the single source of truth.
+- Wave 2C — `backend/server/pushService.ts` and `pushService.test.ts` (Web Push/VAPID
+  endpoints, delivery and credential handling removed; `pushEnabled: false` DTO field
+  retained for v1 contract compatibility).
+- Wave 4 — stale PWA-only `backend/metadata.json` (AI Studio manifest) and
+  `backend/security_spec.md` (Firestore rules spec); removed their stale ignore/config
+  references (`backend/.dockerignore`, `backend/.gitignore`, `dev-dist` lint/tsconfig
+  ignores, `.env.example` AI Studio wording).
+
+**New module boundaries:**
+
+- **KhuuCore Swift 6 state machines (Wave 2A):** `KhuuStateLock` backed by
+  `Synchronization.Mutex`; `KhuuTiming` monotonic/wall-clock + `Duration` bridge;
+  `LiveSessionMode` + `LifecycleSnapshot.typedMode`/`apply(mode:)`,
+  `SonioxTurnMode` + internal `TurnConfiguration`, `PendingFlushState`,
+  `ProvisionalEmissionState`; `ShieldPhase`/`ShieldCause` (`AdaptiveEchoShield`),
+  `GatePhase` (`LiveSpeechGate`), `LiveTurnSnapshot.OutputState`, `SpeakerVoiceLifecycle`,
+  `SpokenOutputPlaybackState`/`QueuedTurnCompletion`/`ActiveTurnState`; macOS minimum
+  raised to 15.0 while iOS stays 18.0. Package test suite: 221 tests in 29 suites.
+- **Audio subsystem (Wave 2B):** `LiveAudioEngine` 3,530 → 2,171 lines and
+  `AudioRouteController` 1,261 → 432 lines as forwarding facades over
+  `AudioSessionCoordinator` (1,042), `AudioCapturePipeline` (410),
+  `AudioPlaybackPipeline` (1,240), and `AudioTelemetryPublisher` (127). Shared
+  `LiveAudioEngine`/`AudioRouteController` remain owned by `AppContainer`.
+- **Conversation session stores (Wave 3A):** `ConversationViewModel` 3,243 → 1,991
+  lines as coordinating facade over `SessionConnectionStore` (930),
+  `TranscriptStageStore` (908), `AudioMeterStore` (36), and `SurfaceSyncCoordinator`
+  (182); `AudioMeterLeaves.swift` isolates leaf meter reads.
+- **Walkie stores (Wave 3B):** `WalkieViewModel` 1,368 → 336 lines as coordinating
+  facade over `WalkieRoomStore` (831) and `WalkieVoiceStore` (651); native
+  `khuu://walkie?room=XXXXXX` share/QR links, `serverHost` host validation, and legacy
+  http(s) QR parsing retained intentionally.
+- **Native String Catalogs (Wave 1D + locale fix):** `Pane.xcstrings` (217 keys),
+  `Walkie.xcstrings` (88), `Spine.xcstrings` (23) = 328 keys with `en`/`et`/`th`
+  translations; thin source-compatible copy wrappers resolve explicit `<lang>.lproj`
+  bundles.
+
+**Total LOC delta from base `2af6bbd` (working tree at Wave 4 commit):**
+311 files changed, **+22,776 / −77,003 (net −54,227 lines)**. By area:
+`backend/` +2,474 / −64,075 (net −61,601), `Khuu` + `KhuuTests` + `KhuuWidgets`
++15,914 / −6,908 (net +9,006), `Packages/KhuuCore` +3,508 / −5,898 (net −2,390),
+plus ledger/scripts/contracts/root configs.
+
+### 4.2 App Composition & Transitional Shim Audit
+
+- Added narrow store accessors on `AppContainer`:
+  `sessionConnection`, `transcriptStage`, `audioMeter`, `surfaceSync`, `walkieRoom`,
+  `walkieVoice`. `AppContainer` and `KhuuApp` now read/wire these stores directly
+  (session callbacks, error/auth observation, walkie room/presence, surface retry,
+  memory-pressure trims, audio route/network callbacks); existing `conversationVM` /
+  `walkieVM` facade properties remain for views/tests/previews.
+- `KhuuAppIntents.swift` and `Khuu/CarPlay/*` have no direct ViewModel references
+  (intents use persistence/API directly; CarPlay reads `KhuuCarPlayAppBridge` fed by
+  `SurfaceSyncCoordinator`), so no speculative changes were made.
+- Verified `Khuu/App/Info.plist` already registers `CFBundleURLSchemes = ["khuu"]`
+  with role `Editor`; no duplicate scheme added.
+- `LiveAudioBarsView` now observes `AudioMeterStore` directly (new `meter:` initializer;
+  source-compatible `vm:` initializer retained). Private `WalkieLiveAudioBarsView`
+  observes `WalkieVoiceStore` directly. Public `ConversationViewModel.audioLevel` /
+  `isVoiceDetected` and `WalkieViewModel.audioLevel` / `isVoiceDetected` forwarding
+  properties are retained as documented public facade APIs (used by tests/previews and
+  likely external callers); no public API was removed.
+- Legacy http(s) `mode=walkie&room=` parsing remains intentionally in `QRScannerSheet`,
+  `KhuuCore.WalkieLogic.parseWalkieDeepLink`, and backend
+  `shared/utils/walkieLogic.ts` (documented in source); legacy `buildWalkieInviteUrl`
+  helpers remain annotated for compatibility and are not used by native share/QR
+  generation.
+
+### 4.3 Stale PWA/Config/Docs Cleanup
+
+- `.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh`:
+  `image_exact_paths` now only `backend/{Dockerfile,.dockerignore,package.json,
+  package-lock.json,server.ts,tsconfig.json}`; `image_prefixes = ("backend/server/",)`.
+  Removed deleted `index.html`, `vite.config.ts`, `firebase-applet-config.json`,
+  `src/**`, `public/**`.
+- `.agents/skills/build-and-download-ipa/SKILL.md` updated to the same image-affecting
+  path list. `bash -n` PASS.
+- `backend/server/apiRoutes.ts` / `backend/server.ts`: removed unused `rootDir` and
+  `isProduction` options from `registerApiRoutes`; `apiRoutes.test.ts` updated (no
+  behavior change; production auth tests still set `NODE_ENV`).
+- Updated stale KhuuCore doc comments from `backend/src/utils/...` to
+  `backend/server/shared/utils/...`, removed parity-harness wording, and cleaned stale
+  PWA wording in Swift design/view comments.
+- Tracked-repo stale-reference scan now finds only intentional legacy parser/generator
+  fixtures and tests plus the local `.vapid-keys.json` ignore guard.
+
+### 4.4 Dead-Symbol Sweep
+
+- Audited Wave 2A modernized KhuuCore types (`KhuuTiming` clock/Duration helpers,
+  `LiveSessionMode` + typed bridge, `SonioxTurnMode` + typed initializer, enum state
+  machines) — all remain referenced; no dead symbols found.
+- Expanded `Packages/KhuuCore/Tests/KhuuCoreTests/DeadCoreApiTests.swift` with
+  `wave2AModernizedTypeBridges` covering `KhuuTiming`, `LiveSessionMode`,
+  `LiveSessionLifecycleReducer` typed transitions, and `SonioxTurnMode` parsing.
+- Scanned new Wave 2B–3B audio/session/walkie stores and facades for unreferenced
+  members/private helpers — none found. Backend `httpSecurity` cookie/member-token
+  helpers remain live through `walkieBridge`; no contract-required endpoints/fields
+  removed. All 9 v1 fixtures remain byte-identical and `check_contracts.py` passes.
+
+### 4.5 Flaky Backend Test Investigation & Hardening
+
+- **Failure:** remote CI run `50704274770` failed `verify-linux` in
+  `backend/server/unifiedLiveBridge.test.ts` test
+  `Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRingBuffer on asr_stall and defers memory_refresh if speech starts mid-handshake`
+  (`expected speaker 2 gender female, got neutral`; local pass).
+- **Root cause (test timing race, not production):** Part A waited only for the server
+  WebSocket `upgrade` event (`stallSockets.length >= 2`) and flush completion before
+  sending post-stall 220 Hz PCM. The server-side upgrade fires before
+  `openSonioxSttWithFallback` verifies/commits the replacement socket and before
+  `onBeforeSocketCommit` clears `pcmRingBuffer`; PCM sent in that window is dropped
+  (old socket terminated for `asr_stall`) or cleared (Part B `memory_refresh`), leaving
+  an empty clean slice and a `neutral` speaker profile. Part B had the same race for
+  socket #3 and used the default 6 s keepalive interval.
+- **Fix:** test now counts pings per mock socket and waits for the second ping on the
+  replacement socket (the first post-commit keepalive ping, after the handshake ping)
+  before sending post-swap PCM; Part B sets `sttPingIntervalMs: 30` to make that
+  deterministic. No assertions weakened and no production behavior changed.
+- **Evidence:** 20/20 isolated hardened test runs PASS; full backend suite PASS twice
+  (435 server + 50 eval each time).
+
+### 4.6 Wave 4 Verification Record
+
+| Command | Result |
+|---|---|
+| `cd backend && npm ci` | **PASS** — 212 packages added, 213 audited, 0 vulnerabilities |
+| `cd backend && npm run lint` | **PASS** — `tsc --noEmit`, `oxlint --type-aware`, `eslint .` clean |
+| `cd backend && npm test` (run 1) | **PASS** — 435 server + 50 eval tests, 0 failures |
+| `cd backend && npm test` (run 2) | **PASS** — 435 server + 50 eval tests, 0 failures |
+| `cd backend && npx tsx evals/validate.ts` | **PASS** — 72 cases (46 en-th, 26 et-th), hash `1633923fea6605b0ef5d7b5d243ab2adf04d5574832259d58b481bf6b9cee822` |
+| `python3 scripts/ci/check_contracts.py` | **PASS** — 9 fixtures + Swift/iOS packaging checks |
+| `python3 -m unittest discover -s scripts/ci -p "test_*.py" -v` | **PASS** — 15 tests OK |
+| `python3 backend/scripts/ci/check_contracts.py` | **PASS** — 9 fixtures + TS backend route checks |
+| `python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v` | **PASS** — 8 tests OK |
+| `bash backend/scripts/ci/smoke_container.sh khuu-smoke:wave4` | **PASS** — image built; fail-closed + auth container smoke checks passed |
+| `swift test --package-path Packages/KhuuCore` | **PASS** — 221 tests in 29 suites, 0 failures (2 known disabled BUG-002/BUG-003 skipped) |
+| `make swift-parse` | **PASS** — `Swift parse check PASSED.` |
+| `make preflight` | **PASS** — contract-check + Swift parse + YAML validation; `shellcheck` not installed locally (Makefile fallback; enforced in GitHub Actions CI) |
+| `bash -n .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh` | **PASS** |
+| `git diff --check` | **PASS** — no whitespace errors |
+| `git diff 2af6bbd -- contracts/fixtures/v1` | **EMPTY** — frozen v1 fixtures unchanged |
+
+**Remote macOS CI:** run `50700745238` **PASSED** for Wave 2B + Wave 1D locale fix
+(all `KhuuTests` + archive). Wave 3A, Wave 3B, and Wave 4 macOS CI runs are dispatched
+by the orchestrator after this commit; their results are to be appended after final
+dispatch. No local macOS archive/build was claimed.
+
+### 4.7 Final Commit SHA Map
+
+The wave ledger sections above retain the original commit IDs recorded at the time of
+each wave; amended/rebased final SHAs are:
+
+| Wave | Subject | Final SHA |
+|---|---|---|
+| Base | `chore(release): v1.9.88` | `2af6bbd` |
+| Wave 0 | `refactor(wave-0): rescue server shared modules and record pre-flight` | `9b6a642` |
+| Wave 1B | `refactor(wave-1b): retire JSONL parity harness after harvesting invariants` | `2e968d5` |
+| Wave 1C | `refactor(wave-1c): consolidate contract fixtures and clean PWA CI steps` | `470529f` |
+| Wave 1A | `refactor(wave-1a): excise PWA, Vite and Firebase client layers` | `d5b7393` |
+| Wave 1D | `refactor(wave-1d): migrate Swift UI copy to String Catalogs` | `4df90f3` |
+| Wave 1D locale fix | `fix(wave-1d): resolve explicit locale bundles for String Catalogs` | `6e31a96` |
+| Wave 2A | `refactor(wave-2a): modernize KhuuCore state machines for Swift 6` | `0528d53` |
+| Wave 2B | `refactor(wave-2b): decompose audio engine and route controller into components` | `03ae88a` |
+| Wave 2C | `refactor(wave-2c): prune PWA live-bridge flags, push service and unused endpoints` | `a3dbdba` |
+| Wave 3A | `refactor(wave-3a): split ConversationViewModel into observable session stores` | `de411b7` |
+| Wave 3B | `refactor(wave-3b): split WalkieViewModel and switch to native pairing links` | `ed7d803` |
+| Wave 4 | `refactor(wave-4): final integration, dead-code sweep and verification` | *(this commit; SHA not embeddable in itself)* |
+
+**Remote CI status:** run `50700745238` PASSED (Wave 2B + locale fix + full `KhuuTests`
+/archive). Wave 3A / Wave 3B / Wave 4 remote macOS CI results to be appended by the
+orchestrator after final dispatch.

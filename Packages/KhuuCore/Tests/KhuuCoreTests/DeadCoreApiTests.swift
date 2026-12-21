@@ -112,6 +112,31 @@ struct DeadCoreApiTests {
         #expect(sentData == [Data([1, 2]), Data([3, 4])])
     }
 
+    @Test("Wave 2A modernized timing and typed mode bridges remain live and deterministic")
+    func wave2AModernizedTypeBridges() {
+        // KhuuTiming clock helpers and Duration bridge.
+        #expect(KhuuTiming.monotonicNowMs > 0)
+        #expect(KhuuTiming.wallClockNowMs > 0)
+        #expect(abs(KhuuTiming.milliseconds(from: .milliseconds(250)) - 250) < 1e-9)
+        #expect(abs(KhuuTiming.milliseconds(from: .seconds(1)) - 1_000) < 1e-9)
+
+        // LiveSessionMode typed bridge keeps wire-string compatibility.
+        #expect(LiveSessionMode.allCases == [.idle, .auto, .manual])
+        #expect(LiveSessionMode(rawValue: "manual")?.isStartable == true)
+        #expect(LiveSessionMode(rawValue: "idle")?.isStartable == false)
+        let reducer = LiveSessionLifecycleReducer()
+        let started = reducer.apply(mode: .auto)
+        #expect(started.effects == ["session_started"])
+        #expect(started.snapshot.typedMode == .auto)
+        #expect(reducer.apply(.stop).snapshot.typedMode == .idle)
+
+        // SonioxTurnMode typed initializer matches legacy string parsing.
+        #expect(SonioxTurnMode.allCases == [.auto, .manual])
+        #expect(SonioxLiveTurnAssembler(turnMode: .auto).mode == .auto)
+        #expect(SonioxLiveTurnAssembler(turnMode: .manual).mode == .manual)
+        #expect(SonioxLiveTurnAssembler(turnMode: "bogus").mode == .manual)
+    }
+
     @Test("LiveAudioMeterState and throttle handle non-finite and state transitions")
     func liveAudioMeterAndThrottle() {
         var meter = LiveAudioMeterState(noiseFloor: 0.01)

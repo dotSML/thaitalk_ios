@@ -13,7 +13,7 @@ public struct UncertainTextSegment: Sendable, Equatable, Identifiable {
 }
 
 /// UTF-16 code-unit segmenter matching JS `string.slice(start, end)` offsets in
-/// `segmentTextWithUncertainSpans` (`backend/src/utils/faceToFaceLogic.ts`).
+/// `segmentTextWithUncertainSpans` (`backend/server/shared/utils/`).
 public enum UncertainTextSegmenter {
     public static let defaultConfidenceThreshold: Double = 0.75
     private static let maxDriftChars = 32

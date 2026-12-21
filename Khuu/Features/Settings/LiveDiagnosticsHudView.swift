@@ -2,7 +2,7 @@ import KhuuCore
 import SwiftUI
 import UIKit
 
-/// Expandable developer diagnostics HUD matching the PWA's LiveDiagnosticsHud.
+/// Expandable developer diagnostics HUD.
 public struct LiveDiagnosticsHudView: View {
     @Bindable public var vm: ConversationViewModel
     public let audioRoute: AudioRouteController

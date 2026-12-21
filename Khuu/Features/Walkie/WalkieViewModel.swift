@@ -167,14 +167,14 @@ public final class WalkieViewModel {
         voiceStore.replayingSlow
     }
 
-    /// Compatibility forwarding for leaf audio bar views: reading this computed
-    /// property observes `voiceStore.audioLevel` updates.
+    /// Public facade forwarding retained for tests/previews and source compatibility;
+    /// leaf audio views read `WalkieVoiceStore` directly to isolate meter updates.
     public var audioLevel: Double {
         voiceStore.audioLevel
     }
 
-    /// Compatibility forwarding for leaf audio bar views: reading this computed
-    /// property observes `voiceStore.isVoiceDetected` updates.
+    /// Public facade forwarding retained for tests/previews and source compatibility;
+    /// leaf audio views read `WalkieVoiceStore` directly to isolate meter updates.
     public var isVoiceDetected: Bool {
         voiceStore.isVoiceDetected
     }

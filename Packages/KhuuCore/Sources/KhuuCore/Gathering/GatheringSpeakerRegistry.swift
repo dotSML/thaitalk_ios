@@ -371,7 +371,7 @@ private struct InternalSpeakerState {
     var speechDurationMs: Double = 0
 }
 
-/// Mirrors `GatheringSpeakerRegistry` in `backend/src/utils/gatheringLogic.ts`.
+/// Mirrors `GatheringSpeakerRegistry` in `backend/server/shared/utils/gatheringLogic.ts`.
 public final class GatheringSpeakerRegistry {
     private let maxClonedSpeakers: Int
     private var cloneMinSpeechMs: Double

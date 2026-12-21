@@ -5312,16 +5312,20 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
   const stallServer = http.createServer();
   const stallWss = new WebSocketServer({ noServer: true });
   const stallSockets: WebSocket[] = [];
+  const stallPingCounts: number[] = [];
 
   stallServer.on('upgrade', (_req, socket, head) => {
     stallWss.handleUpgrade(_req, socket, head, (ws) => {
+      const idx = stallSockets.length;
       stallSockets.push(ws);
+      stallPingCounts[idx] = 0;
       ws.on('message', (raw, isBinary) => {
         if (isBinary) return;
         const text = wsRawDataToUtf8(raw);
         if (!text.startsWith('{')) return;
         const msg = JSON.parse(text) as Record<string, unknown>;
         if (msg.type === 'ping') {
+          stallPingCounts[idx] = (stallPingCounts[idx] ?? 0) + 1;
           ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
         }
       });
@@ -5418,6 +5422,16 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
     clearInterval(stallAudioTimer);
     stallAudioTimer = null;
 
+    // Socket #2's upgrade event fires before the replacement handshake commits and
+    // clears pcmRingBuffer. Wait for the first post-commit keepalive ping (the second
+    // ping on socket #2, after the initial handshake ping) so the 220 Hz PCM below is
+    // guaranteed to be accepted by the committed socket and kept in the ring buffer.
+    await waitForCondition(
+      () => (stallPingCounts[1] ?? 0) >= 2,
+      2_000,
+      'replacement STT socket #2 committed before sending post-stall PCM'
+    );
+
     // Socket #1's partial turn must have been flushed cleanly against oldWs's 125 Hz male PCM!
     assert.equal(stallPrompts[0], 'Tere, mina olen siin');
     const spk1AfterStall = stallSpeakers.find((s) => s.speakerId === '1');
@@ -5468,6 +5482,7 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
   const refreshWss = new WebSocketServer({ noServer: true });
   const refreshSockets: WebSocket[] = [];
   const refreshStartPayloads: Array<Record<string, unknown>> = [];
+  const refreshPingCounts: number[] = [];
   const socketClosedFlags: boolean[] = [];
   let pendingSecondPong: (() => void) | null = null;
 
@@ -5475,6 +5490,7 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
     refreshWss.handleUpgrade(_req, socket, head, (ws) => {
       const idx = refreshSockets.length;
       refreshSockets.push(ws);
+      refreshPingCounts[idx] = 0;
       socketClosedFlags[idx] = false;
       ws.on('close', () => {
         socketClosedFlags[idx] = true;
@@ -5487,6 +5503,7 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
         if (msg.model) {
           refreshStartPayloads.push(msg);
         } else if (msg.type === 'ping') {
+          refreshPingCounts[idx] = (refreshPingCounts[idx] ?? 0) + 1;
           if (idx === 1) {
             // Hold socket #2 verification handshake open so speech arrives mid-handshake
             pendingSecondPong = () => {
@@ -5527,6 +5544,7 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
       onRuntimeError: () => {},
       onRuntimeClose: () => {},
       sttCandidateUrls: [`ws://127.0.0.1:${refreshPort}/transcribe-websocket`],
+      sttPingIntervalMs: 30,
       sttRefreshIdleDelayMs: 120,
       sttVerifyTimeoutMs: 2_000,
       streamTextTranslation: async (p) => {
@@ -5595,6 +5613,13 @@ test('Pro Live recycleSonioxSttSocket flushes laneRouter before clearing pcmRing
       () => refreshSockets.length === 3 && socketClosedFlags[0] === true,
       2_000,
       'deferred memory_refresh completed on socket #3 once quiet'
+    );
+    // Wait for socket #3's post-commit keepalive ping before sending PCM so the new
+    // stream's ring-buffer clear cannot race ahead of the 125 Hz audio.
+    await waitForCondition(
+      () => (refreshPingCounts[2] ?? 0) >= 2,
+      2_000,
+      'deferred memory_refresh socket #3 committed before sending post-refresh PCM'
     );
     const ctx3 = refreshStartPayloads[refreshStartPayloads.length - 1]?.context as {
       terms?: string[];

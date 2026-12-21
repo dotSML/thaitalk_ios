@@ -1,7 +1,7 @@
 import KhuuCore
 import SwiftUI
 
-/// Walkie-Talkie message feed with day separators, PWA-styled bubbles, partner speaking pill, and localized empty state.
+/// Walkie-Talkie message feed with day separators, bubbles, partner speaking pill, and localized empty state.
 public struct WalkieMessageFeedView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

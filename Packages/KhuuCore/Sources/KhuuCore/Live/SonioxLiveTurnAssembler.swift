@@ -169,7 +169,7 @@ private enum AssemblerText {
 
 /// Stateful per-session assembler converted from Soniox Realtime v6 token frames into
 /// incremental finalized input deltas, bounded provisional text, and completed turns.
-/// Mirrors `SonioxLiveTurnAssembler` in `backend/src/utils/sonioxLiveLogic.ts`.
+/// Mirrors `SonioxLiveTurnAssembler` in `backend/server/shared/utils/sonioxLiveLogic.ts`.
 public final class SonioxLiveTurnAssembler {
     public static let provisionalMaxTokens = 15
     public static let provisionalMaxChars = 120

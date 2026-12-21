@@ -88,6 +88,7 @@ export function parseWalkieDeepLink(search: string): WalkieDeepLink {
   };
 }
 
+/** Legacy web-invite URL helper retained for old links/tests; native pairing uses `khuu://walkie?room=XXXXXX`. */
 export function buildWalkieInviteUrl(origin: string, roomCode: string): string {
   const cleanOrigin = (origin || '').replace(/\/+$/, '');
   const cleanCode = normalizeRoomCode(roomCode);

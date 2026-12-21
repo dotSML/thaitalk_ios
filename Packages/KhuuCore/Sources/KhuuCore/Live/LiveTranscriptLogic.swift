@@ -1,7 +1,7 @@
 import Foundation
 
 /// Deterministic Swift mirror of the transcript cleaning helpers in
-/// `backend/src/utils/liveTranscriptLogic.ts` used by the parity harness.
+/// `backend/server/shared/utils/liveTranscriptLogic.ts`.
 ///
 /// Language detection / direction resolution lives in `LiveTurnLanguageResolver`
 /// (single canonical implementation shared with `LiveSessionLifecycleReducer` and

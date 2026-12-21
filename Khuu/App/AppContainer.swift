@@ -55,9 +55,20 @@ public final class AppContainer {
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
+    /// Narrow observable stores owned by the session/walkie facades. App-level
+    /// composition reads these directly so isolated state (connection, transcript,
+    /// audio meter, surface sync, room, voice) does not require observing the
+    /// coordinating ViewModels.
+    public var sessionConnection: SessionConnectionStore { conversationVM.sessionConnection }
+    public var transcriptStage: TranscriptStageStore { conversationVM.transcriptStage }
+    public var audioMeter: AudioMeterStore { conversationVM.audioMeter }
+    public var surfaceSync: SurfaceSyncCoordinator { conversationVM.surfaceSync }
+    public var walkieRoom: WalkieRoomStore { walkieVM.roomStore }
+    public var walkieVoice: WalkieVoiceStore { walkieVM.voiceStore }
+
     public var screenMode: AppScreenMode = .faceToFace {
         didSet {
-            walkieVM.isWalkieVisible = (screenMode == .walkie)
+            walkieRoom.isWalkieVisible = (screenMode == .walkie)
         }
     }
     public var activeSheet: AppRootSheet? = nil
@@ -163,15 +174,15 @@ public final class AppContainer {
         if conversationVM.settings.gatheringMode {
             screenMode = .gathering
         }
-        walkieVM.isWalkieVisible = (screenMode == .walkie)
-        conversationVM.onServerSettingsChanged = { [weak self] in
-            self?.walkieVM.handleServerSettingsChanged()
+        walkieRoom.isWalkieVisible = (screenMode == .walkie)
+        sessionConnection.onServerSettingsChanged = { [weak self] in
+            self?.walkieRoom.handleServerSettingsChanged()
         }
-        conversationVM.onUnauthorized = { [weak self] in
+        sessionConnection.onUnauthorized = { [weak self] in
             self?.showServerSetupSheet = true
         }
-        walkieVM.onUnauthorized = { [weak self] in
-            self?.conversationVM.handleUnauthorized()
+        walkieRoom.onUnauthorized = { [weak self] in
+            self?.sessionConnection.handleUnauthorized()
         }
 
         wireSystemIntegrations()
@@ -185,8 +196,8 @@ public final class AppContainer {
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
         await offlineService.refreshPackStatus()
-        await conversationVM.refreshCapabilities()
-        if (conversationVM.authUnauthorized || (api.currentAPIToken().isEmpty && conversationVM.capabilities == nil)) && networkMonitor.isConnected {
+        await sessionConnection.refreshCapabilities()
+        if (sessionConnection.authUnauthorized || (api.currentAPIToken().isEmpty && sessionConnection.capabilities == nil)) && networkMonitor.isConnected {
             showServerSetupSheet = true
         }
         isAppLaunched = true
@@ -207,8 +218,8 @@ public final class AppContainer {
 
     public func returnToFaceToFace() {
         let comingFromGathering = (screenMode == .gathering)
-        walkieVM.cancelVoiceRecording()
-        walkieVM.stopReplay()
+        walkieVoice.cancelVoiceRecording()
+        walkieVoice.stopReplay()
         sharedAudioEngine.stopAll()
         conversationVM.bindAudioEngineCallbacks()
         if comingFromGathering {
@@ -221,7 +232,7 @@ public final class AppContainer {
         } else {
             screenMode = .faceToFace
         }
-        conversationVM.syncAudioConfig()
+        sessionConnection.syncAudioConfig()
     }
 
     public func handleDeepLink(_ url: URL) {
@@ -234,12 +245,12 @@ public final class AppContainer {
                     returnToFaceToFace()
                 }
                 screenMode = conversationVM.settings.gatheringMode ? .gathering : .faceToFace
-                conversationVM.syncAudioConfig()
+                sessionConnection.syncAudioConfig()
                 return
             }
             if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
                 openWalkieMode()
-                Task { await walkieVM.joinRoom(code: code) }
+                Task { await walkieRoom.joinRoom(code: code) }
             }
             return
         }
@@ -250,18 +261,18 @@ public final class AppContainer {
               currentHost == linkHost else { return }
         if let code = QRScannerSheet.extractRoomCode(from: url.absoluteString) {
             openWalkieMode()
-            Task { await walkieVM.joinRoom(code: code) }
+            Task { await walkieRoom.joinRoom(code: code) }
         }
     }
 
     public func handleSceneDidBecomeActive() {
         audioRoute.refreshRouteSnapshot()
         audioRoute.syncAutoCarAudioProfileIfNeeded()
-        conversationVM.retryLiveActivityStartIfNeeded()
+        surfaceSync.retryLiveActivityStartIfNeeded()
         nearbyDiscovery.resumeIfNeeded()
-        walkieVM.isWalkieVisible = (screenMode == .walkie)
-        walkieVM.reconnectNowIfNeeded()
-        if conversationVM.isAutoLiveActive || conversationVM.liveMode == "manual" || walkieVM.isRecordingVoice {
+        walkieRoom.isWalkieVisible = (screenMode == .walkie)
+        walkieRoom.reconnectNowIfNeeded()
+        if sessionConnection.isAutoLiveActive || sessionConnection.liveMode == "manual" || walkieVoice.isRecordingVoice {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         if isAppLaunched {
@@ -275,7 +286,7 @@ public final class AppContainer {
     public func handleSceneDidEnterBackground() {
         // Keep active background audio running, but allow display sleep while screen is off/backgrounded
         UIApplication.shared.isIdleTimerDisabled = false
-        walkieVM.isWalkieVisible = false
+        walkieRoom.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
         persistence.flushPendingWrites()
     }
@@ -285,26 +296,26 @@ public final class AppContainer {
         audioRoute.onRouteDidChange = { [weak self] in
             guard let self else { return }
             if self.screenMode == .walkie {
-                self.walkieVM.handleAudioRouteDidChange()
+                self.walkieVoice.handleAudioRouteDidChange()
             } else {
-                self.conversationVM.handleAudioRouteDidChange()
+                self.sessionConnection.handleAudioRouteDidChange()
             }
         }
         audioRoute.onAutoCarProfileChanged = { [weak self] connected, portName in
-            self?.conversationVM.handleAutoCarProfileChanged(connected: connected, portName: portName)
+            self?.sessionConnection.handleAutoCarProfileChanged(connected: connected, portName: portName)
         }
         audioRoute.onHardwareMuteChanged = { [weak self] muted in
             guard let self else { return }
             if self.screenMode != .walkie {
-                self.conversationVM.setMicMuted(muted)
+                self.sessionConnection.setMicMuted(muted)
             }
         }
         audioRoute.onInterruptionChanged = { [weak self] began, shouldResume in
             guard let self else { return }
             if self.screenMode == .walkie {
-                self.walkieVM.handleAudioInterruption(began: began, shouldResume: shouldResume)
+                self.walkieVoice.handleAudioInterruption(began: began, shouldResume: shouldResume)
             } else {
-                self.conversationVM.handleAudioInterruption(began: began, shouldResume: shouldResume)
+                self.sessionConnection.handleAudioInterruption(began: began, shouldResume: shouldResume)
             }
         }
         audioRoute.onMediaServicesReset = { [weak self] in
@@ -312,29 +323,29 @@ public final class AppContainer {
             self.sharedAudioEngine.stopAll()
             self.haptics.invalidateEngine()
             if self.screenMode == .walkie {
-                self.walkieVM.handleMediaServicesReset()
+                self.walkieVoice.handleMediaServicesReset()
             } else {
-                self.conversationVM.handleMediaServicesReset()
+                self.sessionConnection.handleMediaServicesReset()
             }
         }
 
         // Network recovery & interface transition wiring
         networkMonitor.onBecameOnline = { [weak self] in
             guard let self else { return }
-            self.conversationVM.handleNetworkBecameOnline()
-            self.walkieVM.handleNetworkInterfaceChanged()
-            Task { await self.conversationVM.refreshCapabilities() }
+            self.sessionConnection.handleNetworkBecameOnline()
+            self.walkieRoom.handleNetworkInterfaceChanged()
+            Task { await self.sessionConnection.refreshCapabilities() }
         }
         networkMonitor.onInterfaceChanged = { [weak self] _ in
             guard let self else { return }
-            self.conversationVM.handleNetworkInterfaceChanged()
-            self.walkieVM.handleNetworkInterfaceChanged()
+            self.sessionConnection.handleNetworkInterfaceChanged()
+            self.walkieRoom.handleNetworkInterfaceChanged()
         }
 
         // Only toast genuinely new incoming Walkie messages while outside Walkie screen (never on snapshot loads).
-        walkieVM.onIncomingPartnerMessage = { [weak self] msg in
+        walkieRoom.onIncomingPartnerMessage = { [weak self] msg in
             guard let self, self.screenMode != .walkie else { return }
-            let copy = WalkieCopy.make(locale: self.walkieVM.myLang)
+            let copy = WalkieCopy.make(locale: self.walkieRoom.myLang)
             let sender = msg.senderName.isEmpty ? copy.partnerFallback : msg.senderName
             self.toastCenter.show(.init(
                 id: "walkie-incoming-\(msg.id)",
@@ -358,18 +369,18 @@ public final class AppContainer {
             guard let self, self.screenMode != .walkie else { return false }
             switch action {
             case .startLive:
-                guard !self.conversationVM.isAutoLiveActive else { return false }
+                guard !self.sessionConnection.isAutoLiveActive else { return false }
                 Task { @MainActor [weak self] in
                     await self?.conversationVM.startAutoLive()
                 }
             case .toggleMute:
-                guard self.conversationVM.isAutoLiveActive else { return false }
+                guard self.sessionConnection.isAutoLiveActive else { return false }
                 self.conversationVM.toggleMute()
             case .replayLast:
-                guard self.conversationVM.liveMode != nil else { return false }
+                guard self.sessionConnection.liveMode != nil else { return false }
                 self.conversationVM.replayLastIncomingTurn()
             case .stopLive:
-                guard self.conversationVM.liveMode != nil else { return false }
+                guard self.sessionConnection.liveMode != nil else { return false }
                 self.conversationVM.stopLiveSession()
             }
             return true
@@ -381,16 +392,16 @@ public final class AppContainer {
             }
             self.audioRoute.refreshRouteSnapshot()
             self.audioRoute.syncAutoCarAudioProfileIfNeeded()
-            if !self.conversationVM.isAutoLiveActive {
+            if !self.sessionConnection.isAutoLiveActive {
                 await self.conversationVM.startAutoLive()
             }
-            return self.conversationVM.isAutoLiveActive
+            return self.sessionConnection.isAutoLiveActive
         }
         KhuuLiveActivityActionBus.shared.onUnhandledWidgetAction = { [weak self] _ in
-            guard let self, self.conversationVM.liveMode == nil else { return }
+            guard let self, self.sessionConnection.liveMode == nil else { return }
             self.carPlayWidgetSync.markSessionEnded(
                 lastSnapshot: nil,
-                previousTurn: self.conversationVM.turns.last
+                previousTurn: self.transcriptStage.turns.last
             )
         }
 
@@ -401,7 +412,7 @@ public final class AppContainer {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.walkieVM.flushOfflinePresenceForTermination()
+                    self?.walkieRoom.flushOfflinePresenceForTermination()
                     self?.offlineService.cancelPendingWork()
                     self?.persistence.flushPendingWrites()
                     self?.liveActivity.endForAppTermination()
@@ -417,8 +428,8 @@ public final class AppContainer {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.conversationVM.trimCachesForMemoryPressure()
-                    self?.walkieVM.trimCachesForMemoryPressure()
+                    self?.transcriptStage.trimCachesForMemoryPressure()
+                    self?.walkieVoice.trimCachesForMemoryPressure()
                 }
             }
         )
@@ -434,7 +445,7 @@ public final class AppContainer {
                 conversationVM.setGatheringMode(false)
             }
             screenMode = .faceToFace
-            if !conversationVM.isAutoLiveActive {
+            if !sessionConnection.isAutoLiveActive {
                 Task { await conversationVM.startAutoLive() }
             }
         case .startGathering:
@@ -445,13 +456,13 @@ public final class AppContainer {
                 conversationVM.setGatheringMode(true)
             }
             screenMode = .gathering
-            if !conversationVM.isAutoLiveActive {
+            if !sessionConnection.isAutoLiveActive {
                 Task { await conversationVM.startAutoLive() }
             }
         case .openWalkie:
             openWalkieMode()
-            if walkieVM.room == nil, let saved = walkieVM.savedRoomCode, !saved.isEmpty {
-                Task { await walkieVM.joinRoom(code: saved) }
+            if walkieRoom.room == nil, let saved = walkieRoom.savedRoomCode, !saved.isEmpty {
+                Task { await walkieRoom.joinRoom(code: saved) }
             }
         }
     }

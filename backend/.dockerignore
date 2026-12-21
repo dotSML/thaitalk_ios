@@ -2,7 +2,6 @@
 .github
 node_modules
 dist
-dev-dist
 data
 infra
 scripts
@@ -12,4 +11,3 @@ contracts
 .env*
 !.env.example
 AUDIT_REPORT.md
-security_spec.md

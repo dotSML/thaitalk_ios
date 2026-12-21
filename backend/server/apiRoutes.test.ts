@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
 import { registerApiRoutes, sanitizeAudioMimeType } from './apiRoutes.ts';
@@ -9,7 +8,7 @@ import { WalkieStore } from './walkieStore.ts';
 
 async function withTestServer(
   run: (baseUrl: string) => Promise<void>,
-  options?: { isProduction?: boolean; walkieStore?: WalkieStore }
+  options?: { walkieStore?: WalkieStore }
 ): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
@@ -18,8 +17,6 @@ async function withTestServer(
   app.use(express.json({ limit: '512kb' }));
 
   registerApiRoutes(app, {
-    rootDir: path.resolve(import.meta.dirname, '..'),
-    isProduction: options?.isProduction ?? false,
     walkieStore: options?.walkieStore,
   });
   app.all('/api/*', (_req, res) => {
@@ -494,8 +491,7 @@ test('production server without KHUU_API_TOKEN fails closed: health 200, ready 5
         const unknownRes = await fetch(`${baseUrl}/api/unknown-route`);
         assert.equal(unknownRes.status, 404);
         assert.match(unknownRes.headers.get('content-type') ?? '', /application\/json/);
-      },
-      { isProduction: true }
+      }
     );
 
     process.env.KHUU_API_TOKEN = 'production-ready-token';
@@ -509,8 +505,7 @@ test('production server without KHUU_API_TOKEN fails closed: health 200, ready 5
           headers: { Authorization: 'Bearer production-ready-token' },
         });
         assert.equal(capRes.status, 200);
-      },
-      { isProduction: true }
+      }
     );
   } finally {
     if (prevNodeEnv === undefined) delete process.env.NODE_ENV;

@@ -1,7 +1,7 @@
 import KhuuCore
 import SwiftUI
 
-/// In-pane localized speaker configuration overlay matching the PWA's PartnerProfileCard (rotates with its pane).
+/// In-pane localized speaker configuration overlay (rotates with its pane).
 public struct PartnerProfileCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase

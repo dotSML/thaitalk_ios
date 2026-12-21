@@ -29,7 +29,7 @@ public enum ManualReadyAction: String, Sendable, Equatable {
     case streamLive = "stream-live"
 }
 
-/// Mirrors `backend/src/utils/manualTurnResilience.ts`.
+/// Mirrors `backend/server/shared/utils/` manual turn resilience logic.
 public enum ManualTurnResilience {
     public static let getUserMediaTimeoutMs = 6000.0
     public static let getUserMediaRetryDelayMs = 250.0

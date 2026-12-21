@@ -3,7 +3,8 @@ import SwiftUI
 import UIKit
 
 /// Camera QR code scanner for joining a native `khuu://walkie?room=XXXXXX` QR code,
-/// a legacy web-PWA invite URL, or a bare 6-character ASCII Walkie room code.
+/// a legacy pre-native http(s) invite URL (intentionally still parsed), or a bare
+/// 6-character ASCII Walkie room code.
 public struct QRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase

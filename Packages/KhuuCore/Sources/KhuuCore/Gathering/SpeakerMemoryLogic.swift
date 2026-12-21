@@ -24,7 +24,7 @@ public struct RawSpeakerMemory: Sendable, Equatable {
     }
 }
 
-/// Mirrors speaker-memory helpers in `backend/src/utils/speakerMemoryLogic.ts`.
+/// Mirrors speaker-memory helpers in `backend/server/shared/utils/speakerMemoryLogic.ts`.
 public enum SpeakerMemoryLogic {
     public static let maxVocabulary = 40
     public static let maxCorrections = 12

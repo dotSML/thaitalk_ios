@@ -108,10 +108,9 @@ rollout, and verifies `/api/health` and `/api/ready`.
      run: queries the currently deployed image from
      `deployment/khuu` on the Kubernetes host, resolves its `sha-<short>` (or
      release tag) to a git commit, and compares backend image-affecting paths
-     (`Dockerfile`, `server.ts`, `server/**`, `src/**`, `public/**`,
-     `index.html`, `tsconfig.json`, `vite.config.ts`,
-     `firebase-applet-config.json`, and `package.json`/`package-lock.json`
-     ignoring version-only sync) between that deployed commit and the release
+     (`Dockerfile`, `.dockerignore`, `server.ts`, `server/**`,
+     `tsconfig.json`, and `package.json`/`package-lock.json` ignoring
+     version-only sync) between that deployed commit and the release
      commit. If the deployed commit cannot be resolved, it fails safe and
      treats the backend as needing an update.
    - If the backend is unchanged, skips backend build/deploy and reports why. If
