@@ -81,6 +81,9 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         var lastFrameReceivedUptime: TimeInterval = 0
         var recoveryPhase: WebSocketRecoveryPhase = .idle
         var recoveryMessage: String?
+        /// Latest requested presence; re-asserted after every reconnect `snapshot` so the
+        /// partner never sees a stale `speaking`/`online`/`offline` status.
+        var pendingPresence: WalkieMemberStatus? = nil
         var onEvent: (@Sendable (WalkieServerEvent) -> Void)?
         var onStateChange: (@Sendable (WalkieWSConnectionState) -> Void)?
         var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
@@ -251,6 +254,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.awaitingPongSinceUptime = nil
             state.recoveryPhase = .connecting
             state.recoveryMessage = nil
+            state.pendingPresence = nil
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
@@ -318,6 +322,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
             state.lastFrameReceivedUptime = 0
             state.recoveryPhase = .idle
             state.recoveryMessage = nil
+            state.pendingPresence = nil
             let t = state.task
             let r = state.receiveTask
             let p = state.pingTask
@@ -455,6 +460,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
         let target: (TaskBox, UInt64)? = lock.withLock { state in
+            state.pendingPresence = status
             guard !state.isClosed, let task = state.task else { return nil }
             return (TaskBox(task), state.generation)
         }
@@ -471,6 +477,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
         guard let data = try? JSONEncoder().encode(PresencePayload(status: status)),
               let text = String(data: data, encoding: .utf8) else { return }
         let task: URLSessionWebSocketTask? = lock.withLock { state in
+            state.pendingPresence = status
             guard !state.isClosed else { return nil }
             return state.task
         }
@@ -640,6 +647,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                     let connectedCb: (@Sendable (WalkieWSConnectionState) -> Void)?
                     let eventCb: (@Sendable (WalkieServerEvent) -> Void)?
                     let recoverySnapshot: WebSocketRecoverySnapshot?
+                    let pendingPresenceToFlush: WalkieMemberStatus?
                     let emitEvent: Bool
                 }
 
@@ -649,12 +657,14 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                             connectedCb: nil,
                             eventCb: nil,
                             recoverySnapshot: nil,
+                            pendingPresenceToFlush: nil,
                             emitEvent: false
                         )
                     }
                     state.lastFrameReceivedUptime = receivedAt
                     var connectedCb: (@Sendable (WalkieWSConnectionState) -> Void)? = nil
                     var recoverySnapshot: WebSocketRecoverySnapshot? = nil
+                    var pendingPresenceToFlush: WalkieMemberStatus? = nil
                     if case .snapshot = event {
                         // Keep the retry budget bounded across flapping connections; it is only
                         // reset after a stable window in scheduleReconnect.
@@ -670,6 +680,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                             phase: .connected,
                             attempt: state.reconnectAttempt
                         )
+                        pendingPresenceToFlush = state.pendingPresence
                     }
                     if case .error(let message) = event {
                         state.lastServerErrorMessage = message
@@ -678,6 +689,7 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                         connectedCb: connectedCb,
                         eventCb: state.onEvent,
                         recoverySnapshot: recoverySnapshot,
+                        pendingPresenceToFlush: pendingPresenceToFlush,
                         emitEvent: true
                     )
                 }
@@ -686,6 +698,19 @@ public final class WalkieWebSocketClient: WalkieWebSocketProviding, @unchecked S
                 }
                 if let connectedCb = decision.connectedCb {
                     emitStateIfCurrent(connectedCb, .connected, generation: generation)
+                }
+                // Re-assert the latest requested presence after reconnect snapshot so the partner
+                // never sees a stale status; any presence sent in response to the snapshot event
+                // below lands after this and wins.
+                if let pending = decision.pendingPresenceToFlush,
+                   let payloadData = try? JSONEncoder().encode(PresencePayload(status: pending)),
+                   let payloadText = String(data: payloadData, encoding: .utf8) {
+                    let box = TaskBox(task)
+                    task.send(.string(payloadText)) { [weak self] err in
+                        if let err {
+                            self?.handleSendError(err, task: box.task, generation: generation)
+                        }
+                    }
                 }
                 if decision.emitEvent, isGenerationCurrent(generation, requireOpen: false) {
                     decision.eventCb?(event)

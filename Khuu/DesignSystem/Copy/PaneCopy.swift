@@ -191,6 +191,12 @@ public struct PaneCopy: Sendable {
     public let registerFormal: String
     public let politeParticleLabel: String
     public let politeParticleNone: String
+    public let relationshipPresetLabel: String
+    public let relationshipPresetUnset: String
+    public let relationshipPresetClear: String
+    public let relationshipPresetAria: String
+    public let relationshipPresets: [RelationshipPreset: String]
+    public let relationshipPresetHints: [RelationshipPreset: String]
     public let customGlossaryPlaceholder: String
     public let saveProfile: String
     public let checkMeaningLabel: String
@@ -416,6 +422,22 @@ public struct PaneCopy: Sendable {
             registerFormal: String(localized: "pane.registerFormal", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             politeParticleLabel: String(localized: "pane.politeParticleLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             politeParticleNone: String(localized: "pane.politeParticleNone", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            relationshipPresetLabel: String(localized: "pane.relationshipPresetLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            relationshipPresetUnset: String(localized: "pane.relationshipPresetUnset", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            relationshipPresetClear: String(localized: "pane.relationshipPresetClear", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            relationshipPresetAria: String(localized: "pane.relationshipPresetAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            relationshipPresets: [
+                .partner: String(localized: "pane.relationshipPreset.partner", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .friend: String(localized: "pane.relationshipPreset.friend", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .elder: String(localized: "pane.relationshipPreset.elder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .service: String(localized: "pane.relationshipPreset.service", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            ],
+            relationshipPresetHints: [
+                .partner: String(localized: "pane.relationshipPresetHint.partner", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .friend: String(localized: "pane.relationshipPresetHint.friend", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .elder: String(localized: "pane.relationshipPresetHint.elder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+                .service: String(localized: "pane.relationshipPresetHint.service", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            ],
             customGlossaryPlaceholder: String(localized: "pane.customGlossaryPlaceholder", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             saveProfile: String(localized: "pane.saveProfile", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             checkMeaningLabel: String(localized: "pane.checkMeaningLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
