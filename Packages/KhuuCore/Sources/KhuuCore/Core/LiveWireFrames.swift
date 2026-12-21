@@ -1116,6 +1116,228 @@ public struct LiveBinaryAudioFrame: Sendable, Equatable {
     }
 }
 
+// MARK: - Negotiated KPT1 raw PCM16LE 24 kHz binary TTS frames
+
+public enum LiveBinaryTtsFrameCodecError: Error, Equatable, Sendable {
+    case invalidMagic
+    case unsupportedVersion(UInt8)
+    case unsupportedFrameType(UInt8)
+    case invalidTargetLangCode(UInt8)
+    case unsupportedFlags(UInt8)
+    case unsupportedSampleRate(UInt32)
+    case invalidPayloadLength(UInt32)
+    case oversizedPayload(Int, max: Int)
+    case oddPayloadLength(Int)
+    case payloadLengthMismatch(expected: Int, actual: Int)
+    case truncatedFrame(expected: Int, actual: Int)
+    case invalidTurnId(Int)
+}
+
+/// Deterministic raw PCM16LE 24 kHz TTS downlink frame for negotiated `binaryTts=1` WebSockets.
+/// Wire layout (20-byte little-endian header):
+/// 0..3 "KPT1", 4 version=1, 5 frame type=1, 6 targetLangCode (0 nil, 1 en, 2 th, 3 et),
+/// 7 flags=0, 8..11 sampleRate LE (24000), 12..15 turnId LE, 16..19 payloadLength LE,
+/// 20.. raw PCM16LE 24 kHz audio bytes.
+public struct LiveBinaryTtsFrame: Sendable, Equatable {
+    public static let magicBytes: [UInt8] = [0x4B, 0x50, 0x54, 0x31] // "KPT1"
+    public static let magicString = "KPT1"
+    public static let version: UInt8 = 1
+    public static let pcm16FrameType: UInt8 = 1
+    public static let headerByteCount = 20
+    public static let supportedSampleRates: [Int] = [24_000]
+    public static let maxPayloadBytes = 512 * 1024
+    public static let maxFrameBytes = headerByteCount + maxPayloadBytes
+    public static let queryParameterName = "binaryTts"
+    public static let negotiatedQueryValue = "1"
+
+    public let sampleRate: Int
+    public let turnId: Int
+    public let targetLang: LanguageCode?
+    public let pcm16LE: Data
+
+    public init(
+        sampleRate: Int = 24_000,
+        turnId: Int,
+        targetLang: LanguageCode? = nil,
+        pcm16LE: Data
+    ) throws {
+        guard Self.supportedSampleRates.contains(sampleRate) else {
+            throw LiveBinaryTtsFrameCodecError.unsupportedSampleRate(
+                UInt32(clamping: sampleRate)
+            )
+        }
+        guard turnId >= 0, UInt64(turnId) <= UInt64(UInt32.max) else {
+            throw LiveBinaryTtsFrameCodecError.invalidTurnId(turnId)
+        }
+        guard !pcm16LE.isEmpty else {
+            throw LiveBinaryTtsFrameCodecError.invalidPayloadLength(0)
+        }
+        guard pcm16LE.count % 2 == 0 else {
+            throw LiveBinaryTtsFrameCodecError.oddPayloadLength(pcm16LE.count)
+        }
+        guard pcm16LE.count <= Self.maxPayloadBytes else {
+            throw LiveBinaryTtsFrameCodecError.oversizedPayload(
+                pcm16LE.count,
+                max: Self.maxPayloadBytes
+            )
+        }
+        self.sampleRate = sampleRate
+        self.turnId = turnId
+        self.targetLang = targetLang
+        self.pcm16LE = pcm16LE
+    }
+
+    public static func hasMagicPrefix(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        return data.withUnsafeBytes { raw in
+            guard raw.count >= 4 else { return false }
+            return raw[0] == magicBytes[0]
+                && raw[1] == magicBytes[1]
+                && raw[2] == magicBytes[2]
+                && raw[3] == magicBytes[3]
+        }
+    }
+
+    public var durationMs: Int {
+        Int((Double(pcm16LE.count / 2) * 1000.0 / Double(sampleRate)).rounded())
+    }
+
+    public func encode() -> Data {
+        var frame = Data(capacity: Self.headerByteCount + pcm16LE.count)
+        frame.append(contentsOf: Self.magicBytes)
+        frame.append(Self.version)
+        frame.append(Self.pcm16FrameType)
+        frame.append(Self.targetLangCode(for: targetLang))
+        frame.append(0) // flags
+        Self.appendUInt32LE(&frame, UInt32(sampleRate))
+        Self.appendUInt32LE(&frame, UInt32(turnId))
+        Self.appendUInt32LE(&frame, UInt32(pcm16LE.count))
+        frame.append(pcm16LE)
+        return frame
+    }
+
+    public static func decode(_ data: Data) throws -> LiveBinaryTtsFrame {
+        let bytes = [UInt8](data)
+        let actualCount = bytes.count
+        if actualCount == 0 {
+            throw LiveBinaryTtsFrameCodecError.truncatedFrame(
+                expected: headerByteCount,
+                actual: 0
+            )
+        }
+        guard actualCount >= headerByteCount else {
+            throw LiveBinaryTtsFrameCodecError.truncatedFrame(
+                expected: headerByteCount,
+                actual: actualCount
+            )
+        }
+        guard actualCount <= maxFrameBytes else {
+            throw LiveBinaryTtsFrameCodecError.oversizedPayload(
+                actualCount - headerByteCount,
+                max: maxPayloadBytes
+            )
+        }
+        guard bytes[0] == magicBytes[0],
+              bytes[1] == magicBytes[1],
+              bytes[2] == magicBytes[2],
+              bytes[3] == magicBytes[3] else {
+            throw LiveBinaryTtsFrameCodecError.invalidMagic
+        }
+        guard bytes[4] == version else {
+            throw LiveBinaryTtsFrameCodecError.unsupportedVersion(bytes[4])
+        }
+        guard bytes[5] == pcm16FrameType else {
+            throw LiveBinaryTtsFrameCodecError.unsupportedFrameType(bytes[5])
+        }
+        let rawLangCode = bytes[6]
+        let targetLang: LanguageCode?
+        switch rawLangCode {
+        case 0: targetLang = nil
+        case 1: targetLang = .en
+        case 2: targetLang = .th
+        case 3: targetLang = .et
+        default:
+            throw LiveBinaryTtsFrameCodecError.invalidTargetLangCode(rawLangCode)
+        }
+        let flags = bytes[7]
+        guard flags == 0 else {
+            throw LiveBinaryTtsFrameCodecError.unsupportedFlags(flags)
+        }
+        let rawSampleRate = readUInt32LE(bytes, 8)
+        guard supportedSampleRates.contains(Int(rawSampleRate)) else {
+            throw LiveBinaryTtsFrameCodecError.unsupportedSampleRate(rawSampleRate)
+        }
+        let rawTurnId = readUInt32LE(bytes, 12)
+        let rawPayloadLength = readUInt32LE(bytes, 16)
+        guard rawPayloadLength > 0 else {
+            throw LiveBinaryTtsFrameCodecError.invalidPayloadLength(rawPayloadLength)
+        }
+        guard rawPayloadLength <= UInt32(maxPayloadBytes) else {
+            throw LiveBinaryTtsFrameCodecError.oversizedPayload(
+                Int(rawPayloadLength),
+                max: maxPayloadBytes
+            )
+        }
+        let payloadLength = Int(rawPayloadLength)
+        guard payloadLength % 2 == 0 else {
+            throw LiveBinaryTtsFrameCodecError.oddPayloadLength(payloadLength)
+        }
+        let remaining = actualCount - headerByteCount
+        guard payloadLength == remaining else {
+            throw LiveBinaryTtsFrameCodecError.payloadLengthMismatch(
+                expected: payloadLength,
+                actual: remaining
+            )
+        }
+        let payload = Data(bytes[headerByteCount..<actualCount])
+        return try LiveBinaryTtsFrame(
+            sampleRate: Int(rawSampleRate),
+            turnId: Int(rawTurnId),
+            targetLang: targetLang,
+            pcm16LE: payload
+        )
+    }
+
+    /// Parses additive `binaryTts` from a raw `ready` frame JSON without changing the frozen
+    /// `ServerLiveFrame.ready` arity. Missing, false, non-ready, or malformed payloads
+    /// conservatively fall back to JSON v1 audio frames.
+    public static func readyNegotiatesBinaryTts(from data: Data) -> Bool {
+        guard let payload = try? JSONDecoder().decode(
+            ReadyBinaryTtsNegotiationPayload.self,
+            from: data
+        ) else {
+            return false
+        }
+        return payload.type == "ready" && payload.binaryTts == true
+    }
+
+    private static func targetLangCode(for lang: LanguageCode?) -> UInt8 {
+        switch lang {
+        case .none: return 0
+        case .some(.en): return 1
+        case .some(.th): return 2
+        case .some(.et): return 3
+        }
+    }
+
+    private static func appendUInt32LE(_ data: inout Data, _ value: UInt32) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+}
+
+private struct ReadyBinaryTtsNegotiationPayload: Decodable {
+    let type: String?
+    let binaryTts: Bool?
+}
+
 private struct ReadyBinaryAudioNegotiationPayload: Decodable {
     struct Capability: Decodable {
         let negotiated: Bool?

@@ -108,6 +108,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
 private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendable {
     private struct State {
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
+        var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
         var onReconnecting: (@Sendable (Int) -> Void)?
@@ -126,6 +127,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var onFrame: (@Sendable (ServerLiveFrame) -> Void)? {
         get { lock.withLockUnchecked { $0.onFrame } }
         set { lock.withLockUnchecked { $0.onFrame = newValue } }
+    }
+    var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)? {
+        get { lock.withLockUnchecked { $0.onBinaryAudio } }
+        set { lock.withLockUnchecked { $0.onBinaryAudio = newValue } }
     }
     var onRttMeasured: (@Sendable (Double) -> Void)? {
         get { lock.withLockUnchecked { $0.onRttMeasured } }
@@ -2247,6 +2252,237 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveState, .connecting)
         XCTAssertTrue(vm.isAutoLiveActive)
         XCTAssertEqual(env.ws.connectedOptions.count, 1)
+    }
+
+
+    // MARK: - Sprint 5: KPT1 binary TTS downlink
+
+    func testBinaryTtsCallbackEnqueuesRawPCMWithoutBase64AndTracksProgress() async throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+
+        // 960 bytes @ 24 kHz = 480 samples = exactly 20 ms.
+        let pcm = Data(repeating: 0x33, count: 960)
+        let frame = try LiveBinaryTtsFrame(
+            sampleRate: 24_000,
+            turnId: 5,
+            targetLang: .th,
+            pcm16LE: pcm
+        )
+        env.ws.onBinaryAudio?(frame)
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, 1)
+        XCTAssertEqual(env.engine.enqueuedPCM16.first?.turnId, 5)
+        XCTAssertEqual(env.engine.enqueuedPCM16.first?.pcmByteCount, 960)
+        XCTAssertEqual(env.engine.enqueuedPCM16.first?.bus, .defaultBus)
+        XCTAssertEqual(env.engine.enqueueBase64Count, 0, "KPT1 must not round-trip through Base64 enqueue")
+        XCTAssertFalse(env.ws.sentFrames.contains { sent in
+            if case .audio = sent { return true }
+            return false
+        }, "KPT1 binary TTS must not emit legacy Base64 .audio frames")
+        XCTAssertEqual(vm.activePlaybackTargetLang, .th)
+
+        // Fallback path: targetLang unknown and uncached -> MainActor enqueues raw fallback (never dropped).
+        let fallbackPCM = Data(repeating: 0x44, count: 640)
+        let unknownLangFrame = try LiveBinaryTtsFrame(
+            sampleRate: 24_000,
+            turnId: 8,
+            targetLang: nil,
+            pcm16LE: fallbackPCM
+        )
+        env.ws.onBinaryAudio?(unknownLangFrame)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, 2)
+        XCTAssertEqual(env.engine.enqueuedPCM16.last?.turnId, 8)
+        XCTAssertEqual(env.engine.enqueuedPCM16.last?.pcmByteCount, 640)
+        XCTAssertEqual(env.engine.enqueueBase64Count, 0)
+
+        // Playback progress duration matches the raw 24 kHz binary byte count.
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 120
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: false,
+            isSpeakerAudible: false,
+            remainingMs: 0,
+            hardwareTailMs: 120
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let progressFrames = env.ws.sentFrames.compactMap { sent -> (turnId: Int, durationMs: Int, playedMs: Int)? in
+            if case .playbackProgress(let turnId, let playedMs, let durationMs, _, _, _) = sent,
+               let turnId, let playedMs, let durationMs {
+                return (turnId, durationMs, playedMs)
+            }
+            return nil
+        }
+        XCTAssertTrue(
+            progressFrames.contains { $0.turnId == 5 && $0.durationMs == 20 },
+            "Expected 20 ms duration for 960-byte KPT1 chunk, got \(progressFrames)"
+        )
+    }
+
+    func testBinaryTtsRespectsBargeInAndTurnCompleteGateClosure() async throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let pcm = Data(repeating: 0x11, count: 320)
+        let frame1 = try LiveBinaryTtsFrame(turnId: 1, targetLang: .th, pcm16LE: pcm)
+        env.ws.onBinaryAudio?(frame1)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1])
+
+        // Barge-in closes the fast-path gate synchronously for turn 1.
+        env.ws.onFrame?(.bargeIn(turnId: 1, sourceLang: .en, text: nil))
+        env.ws.onBinaryAudio?(frame1)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1])
+
+        // A fresh turn still fast-enqueues.
+        let frame2 = try LiveBinaryTtsFrame(turnId: 2, targetLang: .th, pcm16LE: pcm)
+        env.ws.onBinaryAudio?(frame2)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
+
+        // turnComplete closes the gate for turn 2 so trailing KPT1 chunks are dropped.
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        env.ws.onBinaryAudio?(frame2)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
+    }
+
+    func testBinaryTtsStaleEpochFrameAfterTeardownIsDropped() async throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let frame = try LiveBinaryTtsFrame(
+            turnId: 9,
+            targetLang: .th,
+            pcm16LE: Data(repeating: 0x55, count: 640)
+        )
+        // Yield event under the current epoch, then advance the epoch before MainActor consumes it.
+        env.ws.onBinaryAudio?(frame)
+        vm.stopLiveSession()
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, 1, "Only the pre-teardown fast enqueue may run")
+        XCTAssertNil(vm.activePlaybackTargetLang)
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertFalse(env.ws.sentFrames.contains { sent in
+            if case .playbackProgress = sent { return true }
+            return false
+        }, "Stale-epoch binary TTS must not emit playback progress")
+    }
+
+    func testStaleAudioEngineCallbacksAfterTeardownCannotClobberNewSession() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let staleError = env.engine.onEngineError
+        let stalePlayback = env.engine.onPlaybackStateChanged
+        let staleAmbient = env.engine.onAmbientNoisyChanged
+        let staleMuted = env.engine.onMutedSpeechDetected
+
+        vm.stopLiveSession()
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        vm.errorMessage = nil
+        vm.diagnostics.isAmbientNoisy = false
+
+        staleError?("stale capture failure")
+        stalePlayback?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 10,
+            hardwareTailMs: 0
+        ))
+        staleAmbient?(true)
+        staleMuted?()
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertNil(vm.errorMessage, "Stale engine error callback must not clobber the new session")
+        XCTAssertFalse(vm.isPlayingLiveAudio, "Stale playback callback must not clobber the new session")
+        XCTAssertFalse(vm.diagnostics.isAmbientNoisy, "Stale ambient callback must not clobber the new session")
     }
 
 }

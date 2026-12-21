@@ -98,6 +98,7 @@ public enum LiveReconnectReason: Sendable, Equatable {
 /// Protocol seam allowing deterministic unit testing of `ConversationViewModel` without real sockets.
 public protocol LiveWebSocketProviding: AnyObject, Sendable {
     var onFrame: (@Sendable (ServerLiveFrame) -> Void)? { get set }
+    var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)? { get set }
     var onRttMeasured: (@Sendable (Double) -> Void)? { get set }
     var onDisconnected: (@Sendable (String?) -> Void)? { get set }
     var onReconnecting: (@Sendable (Int) -> Void)? { get set }
@@ -122,6 +123,12 @@ public extension LiveWebSocketProviding {
     }
 
     var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    /// Default no-op binary TTS hook so existing fakes/mocks compile unchanged.
+    var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)? {
         get { nil }
         set {}
     }
@@ -183,11 +190,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var inFlightFrames: [BufferedOutboundFrame] = []
         var nextFrameSequence: UInt64 = 0
         var binaryAudioNegotiated: Bool = false
+        var binaryTtsNegotiated: Bool = false
         var nextBinaryAudioSequence: UInt32 = 0
         var turnReplayGuard = TurnReplayGuard(maxEntries: 512)
         var recoveryPhase: WebSocketRecoveryPhase = .idle
         var recoveryMessage: String?
         var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
+        var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)?
         var onRttMeasured: (@Sendable (Double) -> Void)?
         var onDisconnected: (@Sendable (String?) -> Void)?
         var onReconnecting: (@Sendable (Int) -> Void)?
@@ -204,6 +213,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     public var onFrame: (@Sendable (ServerLiveFrame) -> Void)? {
         get { lock.withLock { $0.onFrame } }
         set { lock.withLock { $0.onFrame = newValue } }
+    }
+
+    public var onBinaryAudio: (@Sendable (LiveBinaryTtsFrame) -> Void)? {
+        get { lock.withLock { $0.onBinaryAudio } }
+        set { lock.withLock { $0.onBinaryAudio = newValue } }
     }
 
     public var onRttMeasured: (@Sendable (Double) -> Void)? {
@@ -319,6 +333,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 if previous?.binaryAudioEnabled != options.binaryAudioEnabled
                     || previous?.inputSampleRate != options.inputSampleRate {
                     state.binaryAudioNegotiated = false
+                    state.binaryTtsNegotiated = false
                 }
             }
         }
@@ -352,6 +367,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.nextFrameSequence = 0
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .connecting
@@ -418,6 +434,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             state.nextBinaryAudioSequence = 0
             state.turnReplayGuard.reset()
             state.recoveryPhase = .idle
@@ -467,6 +484,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             state.recoveryPhase = .reconnecting
             state.recoveryMessage = nil
             // Keep bounded outbound PCM/manual boundaries so a transient network return
@@ -547,6 +565,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             if configReconnect {
                 // Sample-rate/server-config changes invalidate previously captured PCM.
                 state.outboundBuffer.reset()
@@ -941,6 +960,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     value: LiveBinaryAudioFrame.negotiatedQueryValue
                 )
             )
+            items.append(
+                URLQueryItem(
+                    name: LiveBinaryTtsFrame.queryParameterName,
+                    value: LiveBinaryTtsFrame.negotiatedQueryValue
+                )
+            )
         }
         return KhuuURLBuilder.buildWebSocketURL(
             baseURLString: baseURLString,
@@ -970,6 +995,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         LiveBinaryAudioFrame.readyNegotiatesBinaryAudio(from: data)
     }
 
+    internal static func readyNegotiatesBinaryTts(from data: Data) -> Bool {
+        LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: data)
+    }
+
     private func openSocket(options: LiveSessionStartOptions, generation: UInt64) {
         let baseURL = keychain.readString(for: .serverBaseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = (baseURL?.isEmpty == false) ? baseURL! : LocalPersistence.defaultServerURL
@@ -983,6 +1012,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.outboundBuffer.reset()
                 state.inFlightFrames.removeAll(keepingCapacity: false)
                 state.binaryAudioNegotiated = false
+                state.binaryTtsNegotiated = false
                 state.recoveryPhase = .degraded
                 state.recoveryMessage = "Invalid server URL."
                 let snapshot = Self.recoverySnapshot(
@@ -1030,6 +1060,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.inFlightSends = 0
             state.handshakePending = true
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             // A new socket is a new server bridge/turn-id session; stale replay signatures
             // from the previous connection must not suppress its first legitimate turn.
             state.turnReplayGuard.reset()
@@ -1135,6 +1166,35 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 case .string(let text):
                     data = Data(text.utf8)
                 case .data(let raw):
+                    if LiveBinaryTtsFrame.hasMagicPrefix(raw) {
+                        guard let ttsFrame = try? LiveBinaryTtsFrame.decode(raw) else {
+                            logger.debug("Ignoring malformed KPT1 frame")
+                            continue
+                        }
+                        let receivedAt = ProcessInfo.processInfo.systemUptime
+                        let callbacks: (
+                            (@Sendable (LiveBinaryTtsFrame) -> Void)?,
+                            (@Sendable (ServerLiveFrame) -> Void)?
+                        ) = lock.withLock { state in
+                            guard state.activeGeneration == generation, !state.isExplicitlyClosed else {
+                                return (nil, nil)
+                            }
+                            state.lastFrameReceivedUptime = receivedAt
+                            return (state.onBinaryAudio, state.onFrame)
+                        }
+                        if let onBinaryAudio = callbacks.0 {
+                            onBinaryAudio(ttsFrame)
+                        } else if let onFrame = callbacks.1 {
+                            onFrame(
+                                .audio(
+                                    base64Pcm24k: ttsFrame.pcm16LE.base64EncodedString(),
+                                    turnId: ttsFrame.turnId,
+                                    targetLang: ttsFrame.targetLang
+                                )
+                            )
+                        }
+                        continue
+                    }
                     data = raw
                 @unknown default:
                     continue
@@ -1170,10 +1230,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 }
 
                 let readyBinaryAudioNegotiated: Bool
+                let readyBinaryTtsNegotiated: Bool
                 if case .ready = frame {
                     readyBinaryAudioNegotiated = Self.readyNegotiatesBinaryAudio(from: data)
+                    readyBinaryTtsNegotiated = Self.readyNegotiatesBinaryTts(from: data)
                 } else {
                     readyBinaryAudioNegotiated = false
+                    readyBinaryTtsNegotiated = false
                 }
 
                 struct InboundDecision {
@@ -1207,6 +1270,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.recoveryMessage = nil
                         state.binaryAudioNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
                             && readyBinaryAudioNegotiated
+                        state.binaryTtsNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
+                            && readyBinaryTtsNegotiated
                         recoverySnapshot = Self.recoverySnapshot(
                             phase: .connected,
                             attempt: state.reconnectAttempt
@@ -1225,6 +1290,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                             state.outboundBuffer.clearQueue()
                             state.inFlightFrames.removeAll(keepingCapacity: false)
                             state.binaryAudioNegotiated = false
+                            state.binaryTtsNegotiated = false
                             state.recoveryPhase = .degraded
                             state.recoveryMessage = message
                             recoverySnapshot = Self.recoverySnapshot(
@@ -1449,6 +1515,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.socketOpenedAtUptime = 0
             state.inFlightSends = 0
             state.binaryAudioNegotiated = false
+            state.binaryTtsNegotiated = false
             let prevTask = state.task
             state.task = nil
             state.receiveLoopTask = nil

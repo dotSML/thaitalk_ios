@@ -723,4 +723,51 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertEqual(provider.sentFrames.count, 1, "Empty PCM must be ignored")
     }
 
+
+    func testLiveWebSocketURLBinaryTtsQueryMirrorsBinaryAudioOption() throws {
+        let enabledOptions = makeLiveOptions(binaryAudioEnabled: true)
+        let enabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: enabledOptions
+            )
+        )
+        let enabledQuery = enabledURL.query ?? ""
+        XCTAssertTrue(enabledQuery.contains("binaryAudio=1"))
+        XCTAssertTrue(enabledQuery.contains("binaryTts=1"))
+
+        let disabledOptions = makeLiveOptions(binaryAudioEnabled: false)
+        let disabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: disabledOptions
+            )
+        )
+        let disabledQuery = disabledURL.query ?? ""
+        XCTAssertFalse(disabledQuery.contains("binaryAudio="))
+        XCTAssertFalse(disabledQuery.contains("binaryTts="))
+        XCTAssertTrue(disabledQuery.contains("awaitInit=1"))
+    }
+
+    func testReadyBinaryTtsNegotiationParsesRawReadyJSON() {
+        let enabled = #"{"type":"ready","model":"soniox","direction":"auto","binaryTts":true}"#
+        XCTAssertTrue(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data(enabled.utf8)))
+        XCTAssertTrue(LiveWebSocketClient.readyNegotiatesBinaryTts(from: Data(enabled.utf8)))
+
+        let disabled = #"{"type":"ready","model":"soniox","binaryTts":false}"#
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data(disabled.utf8)))
+
+        let absent = #"{"type":"ready","model":"soniox"}"#
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data(absent.utf8)))
+
+        let nonReady = #"{"type":"pong","binaryTts":true}"#
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data(nonReady.utf8)))
+
+        let malformedBool = #"{"type":"ready","binaryTts":"true"}"#
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data(malformedBool.utf8)))
+
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data("not-json".utf8)))
+        XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data()))
+    }
+
 }

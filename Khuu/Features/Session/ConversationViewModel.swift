@@ -50,6 +50,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private var isAutoLivePausedForOffline = false
     @ObservationIgnored private var lastUserToggleStopUptime: Double = 0
     @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
+    @ObservationIgnored private let audioCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private let inboundAudioGate = KhuuStateLock(initialState: InboundAudioGateState())
     @ObservationIgnored private var inboundConsumerTask: Task<Void, Never>?
     @ObservationIgnored private let inboundStream: AsyncStream<InboundEvent>
@@ -1030,6 +1031,7 @@ public final class ConversationViewModel {
 
         handshakeBuffer.reset(mode: nil)
         wsCallbackEpoch.withLock { $0 &+= 1 }
+        audioCallbackEpoch.withLock { $0 &+= 1 }
         ws.disconnect()
         if flushPlayback {
             offlineService?.stopSpeaking()
@@ -1159,13 +1161,21 @@ public final class ConversationViewModel {
     }
 
     public func bindAudioEngineCallbacks() {
+        let callbackEpochLock = audioCallbackEpoch
+        let callbackEpoch = callbackEpochLock.withLock { state -> UInt64 in
+            state &+= 1
+            return state
+        }
         let callbacks = AudioEngineCallbacks(
             onCaptureFrame: { [weak self] event in
-                self?.handleCaptureFrameFromAudioThread(event)
+                guard let self,
+                      callbackEpochLock.withLock({ $0 }) == callbackEpoch else { return }
+                self.handleCaptureFrameFromAudioThread(event, callbackEpoch: callbackEpoch)
             },
             onPlaybackStateChanged: { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
                 self.isPlayingLiveAudio = event.isPlaying
                 self.diagnostics.playbackUnderrunCount = event.underrunCount
                 if self.isAutoLiveActive {
@@ -1204,12 +1214,16 @@ public final class ConversationViewModel {
             },
             onEngineError: { [weak self] msg in
                 Task { @MainActor [weak self] in
-                    self?.errorMessage = msg
+                    guard let self,
+                          self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
+                    self.errorMessage = msg
                 }
             },
             onMutedSpeechDetected: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.isAutoLiveActive, self.isMicMuted else { return }
+                guard let self,
+                      self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch,
+                      self.isAutoLiveActive, self.isMicMuted else { return }
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
                 guard nowMs - self.lastMutedToastAtMs > 6_000 else { return }
                 self.lastMutedToastAtMs = nowMs
@@ -1225,7 +1239,8 @@ public final class ConversationViewModel {
             },
             onAmbientNoisyChanged: { [weak self] isNoisy in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch else { return }
                     self.diagnostics.isAmbientNoisy = isNoisy
                     if !self.devSettings.enabled || self.devSettings.client.whisperSafeMode == "auto" {
                         self.syncAudioConfig()
@@ -1244,7 +1259,9 @@ public final class ConversationViewModel {
             },
             onStateChanged: { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self, self.audioEngineLease != nil, self.liveMode != nil else { return }
+                    guard let self,
+                          self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch,
+                          self.audioEngineLease != nil, self.liveMode != nil else { return }
                     self.syncAudioConfig()
                 }
             }
@@ -1254,6 +1271,7 @@ public final class ConversationViewModel {
 
     /// Releases the shared engine callback slots so another screen can take ownership safely.
     public func releaseAudioEngineOwnership() {
+        audioCallbackEpoch.withLock { $0 &+= 1 }
         guard let lease = audioEngineLease else { return }
         audioEngineLease = nil
         audioEngine.releaseOwnership(lease)
@@ -1275,6 +1293,26 @@ public final class ConversationViewModel {
                 case .frame(let frame, let audioFastEnqueued, let epoch):
                     guard self.wsCallbackEpoch.withLock({ $0 }) == epoch else { continue }
                     self.handleServerFrame(frame, audioFastEnqueued: audioFastEnqueued)
+                case .binaryAudio(
+                    let turnId,
+                    let targetLang,
+                    let pcmByteCount,
+                    let sampleRate,
+                    let fallbackPCM,
+                    let audioFastEnqueued,
+                    let epoch
+                ):
+                    guard self.wsCallbackEpoch.withLock({ $0 }) == epoch,
+                          self.liveMode != nil,
+                          self.liveState != .idle else { continue }
+                    self.handleBinaryAudioFrame(
+                        turnId: turnId,
+                        targetLang: targetLang,
+                        pcmByteCount: pcmByteCount,
+                        sampleRate: sampleRate,
+                        fallbackPCM: fallbackPCM,
+                        audioFastEnqueued: audioFastEnqueued
+                    )
                 }
             }
         }
@@ -1286,6 +1324,25 @@ public final class ConversationViewModel {
                 engine: engine
             )
             continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued, epoch: capturedEpoch))
+        }
+        ws.onBinaryAudio = { ttsFrame in
+            let capturedEpoch = epochLock.withLock { $0 }
+            let audioFastEnqueued = InboundAudioFastPath.ingestBinary(
+                frame: ttsFrame,
+                gate: gate,
+                engine: engine
+            )
+            continuation.yield(
+                .binaryAudio(
+                    turnId: ttsFrame.turnId,
+                    targetLang: ttsFrame.targetLang,
+                    pcmByteCount: ttsFrame.pcm16LE.count,
+                    sampleRate: ttsFrame.sampleRate,
+                    fallbackPCM: audioFastEnqueued ? nil : ttsFrame.pcm16LE,
+                    audioFastEnqueued: audioFastEnqueued,
+                    epoch: capturedEpoch
+                )
+            )
         }
         ws.onRttMeasured = { [weak self] rttMs in
             let capturedEpoch = epochLock.withLock { $0 }
@@ -1387,7 +1444,10 @@ public final class ConversationViewModel {
         }
     }
 
-    private nonisolated func handleCaptureFrameFromAudioThread(_ event: CaptureFrameEvent) {
+    private nonisolated func handleCaptureFrameFromAudioThread(
+        _ event: CaptureFrameEvent,
+        callbackEpoch: UInt64
+    ) {
         if !event.framesPCM16.isEmpty {
             let toSendPCM16 = handshakeBuffer.acceptCapturedPCM16Frames(event.framesPCM16)
             for chunk in toSendPCM16 {
@@ -1401,7 +1461,9 @@ public final class ConversationViewModel {
         }
         guard event.shouldUpdateUI else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.liveMode != nil else { return }
+            guard let self,
+                  self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch,
+                  self.liveMode != nil else { return }
             self.updateAudioLevel(event.levelNormalized)
             self.updateVoiceDetected(event.gateOpen && !event.shielded)
             self.syncFrameDiagnostics(event)
@@ -1829,11 +1891,33 @@ public final class ConversationViewModel {
         transcriptStage.holdFinalizedTurnBriefly()
     }
 
-    private func noteLivePlaybackChunk(turnId: Int, base64Pcm24k: String, targetLang: LanguageCode?) {
-        guard liveMode != nil else { return }
-        if let targetLang {
-            activePlaybackTargetLang = targetLang
+    private func handleBinaryAudioFrame(
+        turnId: Int,
+        targetLang: LanguageCode?,
+        pcmByteCount: Int,
+        sampleRate: Int,
+        fallbackPCM: Data?,
+        audioFastEnqueued: Bool
+    ) {
+        sessionConnection.noteServerFrameReceived()
+        guard settings.autoPlayAudio, !isInterrupted else { return }
+        let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
+        guard !blocked else { return }
+        audioEngine.setModelResponding(true)
+        let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
+        noteLivePlaybackByteCount(
+            turnId: turnId,
+            byteCount: pcmByteCount,
+            sampleRate: sampleRate,
+            targetLang: resolvedTarget
+        )
+        if !audioFastEnqueued, let fallbackPCM, !fallbackPCM.isEmpty {
+            let bus = resolveDualRouteBus(for: resolvedTarget)
+            audioEngine.enqueueLivePCM24k(pcm16LE: fallbackPCM, turnId: turnId, bus: bus)
         }
+    }
+
+    private func noteLivePlaybackChunk(turnId: Int, base64Pcm24k: String, targetLang: LanguageCode?) {
         // Decode byte count from Base64 length without allocating/decoding PCM on the MainActor.
         let clean = base64Pcm24k.trimmingCharacters(in: .whitespacesAndNewlines)
         let padding: Int
@@ -1845,7 +1929,26 @@ public final class ConversationViewModel {
             padding = 0
         }
         let byteCount = max(0, (clean.utf8.count / 4) * 3 - padding)
-        let chunkMs = Int((Double(byteCount / 2) * 1000.0 / 24_000.0).rounded())
+        noteLivePlaybackByteCount(
+            turnId: turnId,
+            byteCount: byteCount,
+            sampleRate: 24_000,
+            targetLang: targetLang
+        )
+    }
+
+    private func noteLivePlaybackByteCount(
+        turnId: Int,
+        byteCount: Int,
+        sampleRate: Int,
+        targetLang: LanguageCode?
+    ) {
+        guard liveMode != nil else { return }
+        if let targetLang {
+            activePlaybackTargetLang = targetLang
+        }
+        let safeRate = sampleRate > 0 ? sampleRate : 24_000
+        let chunkMs = Int((Double(byteCount / 2) * 1000.0 / Double(safeRate)).rounded())
         let outputText = turnBuffer.getTurn(turnId)?.output
         playbackProgressTracker.recordChunk(
             turnId: turnId,
@@ -2276,6 +2379,15 @@ private struct PendingManualFallback: Sendable {
 
 private enum InboundEvent: Sendable {
     case frame(ServerLiveFrame, audioFastEnqueued: Bool, epoch: UInt64)
+    case binaryAudio(
+        turnId: Int,
+        targetLang: LanguageCode?,
+        pcmByteCount: Int,
+        sampleRate: Int,
+        fallbackPCM: Data?,
+        audioFastEnqueued: Bool,
+        epoch: UInt64
+    )
 }
 
 private struct InboundAudioGateState: Sendable {
@@ -2365,6 +2477,41 @@ private enum InboundAudioFastPath {
 
         default:
             return false
+        }
+    }
+
+    /// Zero-copy KPT1 binary TTS fast path: enqueues raw PCM16LE directly into the engine.
+    static func ingestBinary(
+        frame: LiveBinaryTtsFrame,
+        gate: KhuuStateLock<InboundAudioGateState>,
+        engine: any LiveAudioEngineProviding
+    ) -> Bool {
+        let turnId = frame.turnId
+        if let targetLang = frame.targetLang {
+            gate.withLock { state in
+                cacheTarget(&state, turnId: turnId, targetLang: targetLang)
+            }
+        }
+        let eligible = gate.withLock { state -> Bool in
+            state.liveModeActive
+                && state.autoPlayAudio
+                && !state.isInterrupted
+                && !state.blockedTurnIds.contains(turnId)
+                && (frame.targetLang != nil || state.turnTargetLang[turnId] != nil)
+        }
+        guard eligible else { return false }
+        return gate.withLock { state in
+            guard state.liveModeActive,
+                  state.autoPlayAudio,
+                  !state.isInterrupted,
+                  !state.blockedTurnIds.contains(turnId),
+                  let resolvedTarget = frame.targetLang ?? state.turnTargetLang[turnId] else {
+                return false
+            }
+            let bus = resolveBus(targetLang: resolvedTarget, state: state)
+            engine.setModelResponding(true)
+            engine.enqueueLivePCM24k(pcm16LE: frame.pcm16LE, turnId: turnId, bus: bus)
+            return true
         }
     }
 
