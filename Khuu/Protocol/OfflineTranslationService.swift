@@ -882,7 +882,7 @@ public final class OfflineTranslationService: NSObject, AVSpeechSynthesizerDeleg
     @discardableResult
     public func prepareOfflineSpeechAssets(
         for languages: [LanguageCode] = LanguageCode.allCases,
-        timeoutMs: Int = OfflineSpeechTiming.downloadMs
+        timeoutMs: Int = 180_000 // OfflineSpeechTiming.downloadMs
     ) async -> [OfflineSpeechPreparationResult] {
         let uniqueLanguages = Self.normalizedLanguages(languages)
         guard !uniqueLanguages.isEmpty, !Task.isCancelled else { return [] }

@@ -89,7 +89,8 @@ rollout, and verifies `/api/health` and `/api/ready`.
      empty `Khuu/App/Khuu.Sideload.entitlements` (Free Apple ID / SideStore /
      iloader safe); `signed` keeps the full `Khuu/App/Khuu.entitlements` App
      Groups + CarPlay entitlements and `KhuuWidgets/KhuuWidgets.entitlements`.
-     Can also be set with `KHUU_BUILD_PROFILE`.
+     Can also be set with `KHUU_BUILD_PROFILE`, or `SIDELOAD_PROFILE=true|false`
+     when `KHUU_BUILD_PROFILE` is unset (`true` → sideload, `false` → signed).
    - `--reuse-latest` — reuse a successful `ios-ci.yml` run for the target commit
      when available.
    - `--dry-run` — print the release/build plan (including the backend check and

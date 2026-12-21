@@ -26,7 +26,20 @@ EXPLICIT_VERSION=""
 REUSE_LATEST="false"
 PUBLISH_RELEASE="true"
 DRY_RUN="false"
-BUILD_PROFILE="${KHUU_BUILD_PROFILE:-sideload}"
+if [[ -n "${KHUU_BUILD_PROFILE:-}" ]]; then
+  BUILD_PROFILE="${KHUU_BUILD_PROFILE}"
+elif [[ -n "${SIDELOAD_PROFILE:-}" ]]; then
+  case "$(printf '%s' "${SIDELOAD_PROFILE}" | tr '[:upper:]' '[:lower:]')" in
+    true|1|yes|on) BUILD_PROFILE="sideload" ;;
+    false|0|no|off) BUILD_PROFILE="signed" ;;
+    *)
+      echo "ERROR: SIDELOAD_PROFILE must be true|false (got '${SIDELOAD_PROFILE}')." >&2
+      exit 1
+      ;;
+  esac
+else
+  BUILD_PROFILE="sideload"
+fi
 
 usage() {
   cat <<EOF
@@ -66,6 +79,7 @@ Environment overrides:
   KHUU_GH_REPO              GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
   KHUU_RELEASE_BRANCH       Release branch to commit/push and build (default: main)
   KHUU_BUILD_PROFILE        Entitlements profile: sideload|signed (default: sideload)
+  SIDELOAD_PROFILE          Boolean alias when KHUU_BUILD_PROFILE is unset: true=sideload, false=signed
   KHUU_BACKEND_DEPLOY_HOST  SSH target for kubectl (default: stenmladm@10.73.20.20)
   KHUU_BACKEND_NAMESPACE    Kubernetes namespace (default: khuu)
   KHUU_BACKEND_DEPLOYMENT   Kubernetes deployment (default: khuu)

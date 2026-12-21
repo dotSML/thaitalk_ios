@@ -221,6 +221,18 @@ function isClientDevConfigEnabled(): boolean {
   return process.env.DISABLE_CLIENT_DEV_CONFIG !== '1';
 }
 
+/**
+ * Server-side global kill switch for negotiated KPA1 binary audio framing.
+ * Defaults enabled; set WS_BINARY_AUDIO=0|false|off|no to force v1 JSON audio.
+ */
+export function isWsBinaryAudioEnabled(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  const raw = env.WS_BINARY_AUDIO?.trim().toLowerCase();
+  if (!raw) return true;
+  return raw !== '0' && raw !== 'false' && raw !== 'off' && raw !== 'no';
+}
+
 export interface AttachLiveTranslateOptions {
   getSonioxApiKey?: () => string | undefined;
   getGeminiApiKey?: () => string | undefined;
@@ -590,7 +602,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     gatheringAutoClone: url.searchParams.get('autoClone') === '1',
     textOnly: url.searchParams.get('textOnly') === '1',
     awaitInit: url.searchParams.get('awaitInit') === '1',
-    binaryAudio: url.searchParams.get('binaryAudio') === '1',
+    binaryAudio:
+      isWsBinaryAudioEnabled() && url.searchParams.get('binaryAudio') === '1',
   };
 }
 

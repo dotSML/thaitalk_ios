@@ -93,7 +93,7 @@ function sanitizePolicyOverride(
  * Resolves typed Walkie session policy from environment variables. Invalid
  * values fall back to safe defaults; numeric out-of-range values are clamped.
  *
- * - WALKIE_ROOM_IDLE_TTL_MS (default 24h, clamp 1m..30d)
+ * - WALKIE_ROOM_IDLE_TTL_MS (default 24h, clamp 1m..30d; alias WALKIE_ROOM_TTL_MS)
  * - WALKIE_ROOM_MAX_LIFETIME_MS (default 7d, clamp 1m..90d)
  * - WALKIE_MAX_MESSAGES_PER_ROOM (default 200, clamp 1..2000)
  * - WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS (default 150s, clamp 1m..24h)
@@ -103,7 +103,7 @@ export function resolveWalkiePolicyConfig(
 ): WalkiePolicyConfig {
   return {
     roomIdleTtlMs: parseBoundedIntEnv(
-      env.WALKIE_ROOM_IDLE_TTL_MS,
+      env.WALKIE_ROOM_IDLE_TTL_MS ?? env.WALKIE_ROOM_TTL_MS,
       DEFAULT_WALKIE_POLICY_CONFIG.roomIdleTtlMs,
       POLICY_ENV_BOUNDS.roomIdleTtlMs
     ),
