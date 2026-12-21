@@ -190,7 +190,7 @@ test('Walkie REST + /ws/walkie supports host auth, partner QR join without globa
   }
 });
 
-test('Walkie bridge redacts push credentials, requires current token for partner rotation, and deletes only for creator', async () => {
+test('Walkie bridge ignores legacy push updates, requires current token for partner rotation, and deletes only for creator', async () => {
   const prevToken = process.env.KHUU_API_TOKEN;
   process.env.KHUU_API_TOKEN = 'walkie-bridge-hardening-token';
   try {
@@ -226,7 +226,6 @@ test('Walkie bridge redacts push credentials, requires current token for partner
       assert.equal(joinRes.status, 200);
       const joined = (await joinRes.json()) as { memberToken: string };
 
-      const endpoint = 'https://fcm.googleapis.com/fcm/send/bridge-push-endpoint-123456';
       const patchRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/member`, {
         method: 'PATCH',
         headers: {
@@ -234,8 +233,10 @@ test('Walkie bridge redacts push credentials, requires current token for partner
           'X-Walkie-Token': joined.memberToken,
         },
         body: JSON.stringify({
+          displayName: 'May Updated',
+          // Legacy PWA push fields must be ignored and never persisted/exposed.
           pushEnabled: true,
-          pushEndpoint: endpoint,
+          pushEndpoint: 'https://fcm.googleapis.com/fcm/send/bridge-push-endpoint-123456',
           pushP256dh: 'bridge-secret-p256dh',
           pushAuth: 'bridge-secret-auth',
         }),
@@ -246,6 +247,15 @@ test('Walkie bridge redacts push credentials, requires current token for partner
       assert.equal(patchRaw.includes('pushP256dh'), false);
       assert.equal(patchRaw.includes('pushAuth'), false);
       assert.equal(patchRaw.includes('bridge-secret-p256dh'), false);
+      const patched = JSON.parse(patchRaw) as { member: { displayName?: string; pushEnabled?: boolean } };
+      assert.equal(patched.member.displayName, 'May Updated');
+      assert.equal(patched.member.pushEnabled, false);
+
+      const pushTestRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/push/test`, {
+        method: 'POST',
+        headers: { 'X-Walkie-Token': joined.memberToken },
+      });
+      assert.equal(pushTestRes.status, 404);
 
       const snapshotRes = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
         headers: { 'X-Walkie-Token': created.memberToken },
@@ -272,6 +282,7 @@ test('Walkie bridge redacts push credentials, requires current token for partner
       });
       const wsMembers = snapshotEvent.members as Record<string, Record<string, unknown>>;
       for (const member of Object.values(wsMembers)) {
+        assert.equal(member.pushEnabled, false);
         assert.equal('pushEndpoint' in member, false);
         assert.equal('pushP256dh' in member, false);
         assert.equal('pushAuth' in member, false);

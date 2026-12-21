@@ -479,24 +479,11 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   const parseGender = (raw: string | null): SpeakerGender =>
     raw === 'male' || raw === 'female' ? raw : 'neutral';
 
-  const rawModel = (
-    url.searchParams.get('liveModel') ??
-    url.searchParams.get('model') ??
-    url.searchParams.get('proModel') ??
-    ''
-  ).trim();
-  const rawTts = (
-    url.searchParams.get('liveTts') ??
-    url.searchParams.get('tts') ??
-    url.searchParams.get('proTts') ??
-    ''
-  ).trim();
-  const rawEngine = (url.searchParams.get('engine') ?? '').trim().toLowerCase();
-  const rawStt = (
-    url.searchParams.get('liveStt') ??
-    url.searchParams.get('stt') ??
-    ''
-  ).trim();
+  // Canonical native-app query params only; dead PWA aliases (engine/model/
+  // proModel/tts/proTts/stt) are intentionally ignored.
+  const rawModel = (url.searchParams.get('liveModel') ?? '').trim();
+  const rawTts = (url.searchParams.get('liveTts') ?? '').trim();
+  const rawStt = (url.searchParams.get('liveStt') ?? '').trim();
 
   let liveModel: LiveModelId;
   let liveTts: LiveTtsBackend;
@@ -512,15 +499,6 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
         `[LiveBridge] Unknown liveModel "${rawModel.slice(0, 48)}"; falling back to ${DEFAULT_LIVE_MODEL}.`
       );
     }
-    liveTts = parseLiveTts(rawTts || undefined);
-  } else if (rawEngine === 'fast') {
-    liveModel = 'soniox_sts_v6';
-    liveTts = parseLiveTts(rawTts || 'soniox-tts-rt-v2');
-  } else if (rawEngine === 'regular') {
-    liveModel = 'gemini_live_translate';
-    liveTts = parseLiveTts(rawTts || undefined);
-  } else if (rawEngine === 'pro') {
-    liveModel = DEFAULT_LIVE_MODEL;
     liveTts = parseLiveTts(rawTts || undefined);
   } else {
     // Default to the zero-drift Soniox + optional schema-locked register polish spine.

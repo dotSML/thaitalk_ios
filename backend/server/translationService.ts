@@ -1790,7 +1790,7 @@ export async function transcribeVoiceAudio(params: {
   const cleanMimeType =
     typeof params.mimeType === 'string'
       ? params.mimeType.split(';')[0]
-      : 'audio/webm';
+      : 'audio/wav';
 
   const transcribeParts = [
     {

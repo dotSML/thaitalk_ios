@@ -27,31 +27,21 @@ import type {
 } from './shared/types/translator.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import {
-  getServerReleaseInfo,
   isGeminiConfigured,
   mapGeminiError,
 } from './geminiClient.ts';
 import { isOpenRouterConfigured } from './openrouterClient.ts';
 import {
   asyncRoute,
-  clearSessionCookieHeader,
   createResponseAbortController,
-  createSessionCookieHeader,
   extractWalkieMemberToken,
   getTrustedClientIpFromRequest,
-  isApiAuthConfigured,
   isAuthorizedApiRequest,
   isLegacyWalkieTokenForAiAllowed,
   isProductionAuthMisconfigured,
-  verifyApiToken,
-  verifyFirebaseBearerAuth,
   warnLegacyWalkieTokenUse,
 } from './httpSecurity.ts';
 import type { WalkieStore } from './walkieStore.ts';
-import {
-  getVapidPublicKeyInfo,
-  sendWalkiePushNotification,
-} from './pushService.ts';
 import {
   TranslationGuardrailError,
   enrichThaiPhonetics,
@@ -63,7 +53,6 @@ import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrai
 
 const MAX_VOICE_AUDIO_BASE64_LENGTH = 16_000_000; // ~12 MB raw audio ceiling
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
-  'audio/webm',
   'audio/wav',
   'audio/wave',
   'audio/x-wav',
@@ -117,24 +106,14 @@ function sanitizeIncomingContextHistory(
   return clean;
 }
 
-function sanitizeAudioMimeType(raw: unknown): string {
-  if (typeof raw !== 'string') return 'audio/webm';
+export function sanitizeAudioMimeType(raw: unknown): string {
+  if (typeof raw !== 'string') return 'audio/wav';
   const base = (raw.split(';')[0] ?? '').trim().toLowerCase();
-  return ALLOWED_AUDIO_MIME_TYPES.has(base) ? base : 'audio/webm';
+  return ALLOWED_AUDIO_MIME_TYPES.has(base) ? base : 'audio/wav';
 }
 
 const aiRouteRateLimiter = new SlidingWindowRateLimiter({
   maxRequests: 240,
-  windowMs: 60_000,
-});
-
-const pushIpRateLimiter = new SlidingWindowRateLimiter({
-  maxRequests: 40,
-  windowMs: 60_000,
-});
-
-const pushEndpointRateLimiter = new SlidingWindowRateLimiter({
-  maxRequests: 20,
   windowMs: 60_000,
 });
 
@@ -170,11 +149,6 @@ export function registerApiRoutes(
     walkieStore?: WalkieStore;
   }
 ): void {
-  const sessionLoginRateLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 10,
-    windowMs: 60_000,
-  });
-
   const isAuthorizedForAiOrLive = (req: Request): boolean => {
     if (isAuthorizedApiRequest(req)) return true;
     if (isProductionAuthMisconfigured()) return false;
@@ -231,64 +205,6 @@ export function registerApiRoutes(
       return;
     }
     res.json({ ok: true, providers, walkieDb });
-  });
-
-  app.get('/api/auth/status', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    const configured = isApiAuthConfigured();
-    const misconfigured = isProductionAuthMisconfigured();
-    const authRequired = configured || misconfigured;
-    const authenticated = configured
-      ? isAuthorizedApiRequest(req)
-      : !misconfigured;
-    res.json({ authRequired, authenticated });
-  });
-
-  app.post('/api/auth/session', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    if (
-      !enforceLimiter(
-        sessionLoginRateLimiter,
-        getTrustedClientIpFromRequest(req),
-        res,
-        'Too many login attempts. Please wait a moment and try again.'
-      )
-    ) {
-      return;
-    }
-    if (isProductionAuthMisconfigured()) {
-      res.status(503).json({
-        ok: false,
-        error: 'Server auth not configured.',
-        authRequired: true,
-      });
-      return;
-    }
-    if (!isApiAuthConfigured()) {
-      res.json({ ok: true, authRequired: false, authenticated: true });
-      return;
-    }
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const token = typeof body.token === 'string' ? body.token : '';
-    if (!verifyApiToken(token)) {
-      res.status(401).json({
-        ok: false,
-        error: 'Invalid access token.',
-        authRequired: true,
-      });
-      return;
-    }
-    res.setHeader(
-      'Set-Cookie',
-      createSessionCookieHeader(token, options.isProduction)
-    );
-    res.json({ ok: true, authRequired: true, authenticated: true });
-  });
-
-  app.delete('/api/auth/session', (_req, res) => {
-    res.set('Cache-Control', 'no-store');
-    res.setHeader('Set-Cookie', clearSessionCookieHeader(options.isProduction));
-    res.json({ ok: true });
   });
 
   app.get('/api/live-capabilities', (req, res) => {
@@ -354,136 +270,6 @@ export function registerApiRoutes(
       devConfigEnabled: process.env.DISABLE_CLIENT_DEV_CONFIG !== '1',
     });
   });
-
-  app.get('/api/version', (_req, res) => {
-    res.set({
-      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
-      Pragma: 'no-cache',
-      Expires: '0',
-    });
-    res.json(getServerReleaseInfo(options.rootDir, options.isProduction));
-  });
-
-  app.get('/api/push/vapid-public-key', (_req, res) => {
-    try {
-      res.set('Cache-Control', 'no-store');
-      res.json(getVapidPublicKeyInfo());
-    } catch {
-      res.status(500).json({ error: 'VAPID push keys unavailable.' });
-    }
-  });
-
-  app.post('/api/push/send', asyncRoute(async (req, res) => {
-    if (
-      !enforceLimiter(
-        pushIpRateLimiter,
-        getTrustedClientIpFromRequest(req),
-        res,
-        'Too many push requests. Please wait a moment and try again.'
-      )
-    ) {
-      return;
-    }
-
-    if (isProductionAuthMisconfigured()) {
-      return res.status(503).json({
-        ok: false,
-        error: 'Server auth not configured.',
-      });
-    }
-
-    // Walkie member tokens are never accepted here: require configured API auth
-    // (Bearer/cookie) or a verified Firebase ID token.
-    const hasApiAuth =
-      isApiAuthConfigured() && isAuthorizedApiRequest(req);
-    if (!hasApiAuth) {
-      const authResult = await verifyFirebaseBearerAuth(req, options.rootDir);
-      if (!authResult.ok) {
-        return res
-          .status(authResult.status ?? 401)
-          .json({ ok: false, error: authResult.error || 'Authentication required.' });
-      }
-    }
-
-    try {
-      const {
-        endpoint,
-        title,
-        body,
-        roomCode,
-        lang = 'en',
-        tag = 'khuu-msg',
-        forceShow = false,
-      } = req.body ?? {};
-
-      if (
-        typeof endpoint !== 'string' ||
-        typeof title !== 'string' ||
-        typeof body !== 'string' ||
-        typeof roomCode !== 'string'
-      ) {
-        return res.status(400).json({ ok: false, error: 'Invalid push payload.' });
-      }
-
-      // Never trust caller-supplied endpoint/keys: resolve the stored subscription
-      // for the supplied room and deliver using server-held credentials only.
-      const subscription = options.walkieStore?.findPushSubscriptionByEndpoint(
-        roomCode,
-        endpoint
-      );
-      if (!subscription) {
-        return res.status(403).json({
-          ok: false,
-          error: 'Push endpoint is not registered for this room.',
-        });
-      }
-
-      if (
-        !enforceLimiter(
-          pushEndpointRateLimiter,
-          subscription.endpoint.slice(0, 128),
-          res,
-          'Too many notifications sent to this device. Please wait a moment.'
-        )
-      ) {
-        return;
-      }
-
-      const cleanLang: LanguageCode =
-        lang === 'th' ? 'th' : lang === 'et' ? 'et' : 'en';
-
-      const result = await sendWalkiePushNotification({
-        endpoint: subscription.endpoint,
-        p256dh: subscription.p256dh,
-        auth: subscription.auth,
-        title,
-        body,
-        roomCode: subscription.roomCode,
-        lang: cleanLang,
-        tag: typeof tag === 'string' ? tag : 'khuu-msg',
-        forceShow: Boolean(forceShow),
-      });
-
-      if (result.expired) {
-        try {
-          options.walkieStore?.upsertMember({
-            roomCode: subscription.roomCode,
-            slot: subscription.slot,
-            pushEnabled: false,
-          });
-        } catch {
-          // Room/member may have been deleted concurrently
-        }
-      }
-
-      if (!result.ok && !result.expired) {
-        return res.status(400).json(result);
-      }
-      return res.json(result);
-    } catch {
-      return res.status(500).json({ ok: false, error: 'Push send failed.' });
-    }
-  }));
 
   // Native English/Estonian <-> Thai text translation
   app.post('/api/translate', asyncRoute(async (req, res) => {
@@ -557,7 +343,7 @@ export function registerApiRoutes(
     try {
       const {
         audioBase64,
-        mimeType = 'audio/webm',
+        mimeType = 'audio/wav',
         sourceLang = 'en',
         targetLang = 'th',
         partnerLanguage,

@@ -54,7 +54,6 @@ run_container() {
     -e PORT=3000
     -e TRUST_PROXY=1
     -e KHUU_DATA_DIR=/app/data
-    -e VAPID_KEYS_PATH=/app/data/.vapid-keys.json
     -e DISABLE_CLIENT_DEV_CONFIG=1
   )
   if [[ -n "${token}" ]]; then

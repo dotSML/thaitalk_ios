@@ -10,7 +10,6 @@ data:
   PORT: "3000"
   TRUST_PROXY: "1"
   KHUU_DATA_DIR: "/app/data"
-  VAPID_KEYS_PATH: "/app/data/.vapid-keys.json"
   ALLOWED_WS_ORIGINS: "https://khuu.sml.ee"
   # Production hardening (BE-3): clients cannot override server model/echo/TTS/timeout settings.
   DISABLE_CLIENT_DEV_CONFIG: "1"

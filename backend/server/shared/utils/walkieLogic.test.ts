@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildLocalizedPushNotification,
   buildRoomAllowedUids,
   buildWalkieInviteUrl,
   clampString,
@@ -9,7 +8,6 @@ import {
   formatWalkieActionError,
   generateDeviceId,
   generateRoomCode,
-  isAllowedPushEndpoint,
   isPartnerOnlineRecently,
   isValidDeviceId,
   isValidRoomCode,
@@ -18,11 +16,7 @@ import {
   parseWalkieDeepLink,
   resolveMyWalkieSlot,
   resolveWalkieLanguages,
-  resolveWalkieRecipientLang,
   resolveWalkieTextDirection,
-  sanitizeVapidKey,
-  sanitizeVapidSubject,
-  selectWalkieNotificationText,
   shouldSendWalkieOnRelease,
   shouldUseAutoLiveDirectionForWalkie,
 } from './walkieLogic.ts';
@@ -59,84 +53,6 @@ test('parseWalkieDeepLink and buildWalkieInviteUrl handle QR and notification ta
 
   const invalid = parseWalkieDeepLink('?room=bad');
   assert.deepEqual(invalid, { openWalkie: false, roomCode: null });
-});
-
-test('buildLocalizedPushNotification localizes titles and bodies for Thai, English, and Estonian recipients', () => {
-  const thPush = buildLocalizedPushNotification({
-    recipientLocale: 'th',
-    senderName: 'Laur',
-    translatedText: 'กินข้าวหรือยังครับ',
-    roomCode: 'KH7M4P',
-    messageId: 'msg_123',
-  });
-  assert.equal(thPush.title, 'Laur ส่งข้อความ · Khuu');
-  assert.equal(thPush.body, 'กินข้าวหรือยังครับ');
-  assert.equal(thPush.lang, 'th');
-  assert.equal(thPush.roomCode, 'KH7M4P');
-
-  const enPush = buildLocalizedPushNotification({
-    recipientLocale: 'en',
-    senderName: 'Ploy',
-    translatedText: 'I miss you so much!',
-    roomCode: 'KH7M4P',
-    messageId: 'msg_124',
-  });
-  assert.equal(enPush.title, 'Ploy · Khuu');
-  assert.equal(enPush.body, 'I miss you so much!');
-  assert.equal(enPush.lang, 'en');
-
-  const etPush = buildLocalizedPushNotification({
-    recipientLocale: 'et',
-    senderName: 'Ploy',
-    translatedText: 'Igatsen sind väga!',
-    roomCode: 'KH7M4P',
-    messageId: 'msg_125',
-  });
-  assert.equal(etPush.title, 'Ploy saatis sõnumi · Khuu');
-  assert.equal(etPush.lang, 'et');
-});
-
-test('isAllowedPushEndpoint accepts official browser push services and blocks SSRF targets', () => {
-  assert.equal(
-    isAllowedPushEndpoint('https://web.push.apple.com/QABCD1234567890'),
-    true
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://fcm.googleapis.com/fcm/send/e1234567890'),
-    true
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://updates.push.services.mozilla.com/wpush/v2/abc123'),
-    true
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://wns2-bl2p.notify.windows.com/w/?token=abc'),
-    true
-  );
-
-  assert.equal(isAllowedPushEndpoint('http://fcm.googleapis.com/fcm/send/abc'), false);
-  assert.equal(isAllowedPushEndpoint('https://127.0.0.1/push'), false);
-  assert.equal(isAllowedPushEndpoint('https://169.254.169.254/latest/meta-data/'), false);
-  assert.equal(isAllowedPushEndpoint('https://localhost:3000/api/health'), false);
-  assert.equal(isAllowedPushEndpoint('https://evil.example.com/push.apple.com'), false);
-  assert.equal(isAllowedPushEndpoint('javascript:alert(1)'), false);
-  // Parser-differential SSRF guards: embedded tabs/newlines, empty DNS labels, non-prod hosts
-  assert.equal(
-    isAllowedPushEndpoint('https://fcm.google\tapis.com/fcm/send/1234567890'),
-    false
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://fcm.googleapis.com/fcm/send/1234\n5678'),
-    false
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://a..push.apple.com/QABCD1234567890'),
-    false
-  );
-  assert.equal(
-    isAllowedPushEndpoint('https://updates-autopush.dev.mozaws.net/wpush/v2/abc'),
-    false
-  );
 });
 
 test('resolveWalkieLanguages, hold-to-talk, presence, and clampString behave accurately', () => {
@@ -251,31 +167,6 @@ test('mergeWalkieMessages deduplicates optimistic and remote snapshots in chrono
   );
 });
 
-test('sanitizeVapidSubject and sanitizeVapidKey handle markdown links, quotes, and fallback cleanly', () => {
-  assert.equal(
-    sanitizeVapidSubject('[https://thaitalk.ai.studio](https://thaitalk.ai.studio)'),
-    'https://thaitalk.ai.studio'
-  );
-  assert.equal(
-    sanitizeVapidSubject('  "mailto:hello@khuu.app"  '),
-    'mailto:hello@khuu.app'
-  );
-  assert.equal(
-    sanitizeVapidSubject('not-a-valid-subject'),
-    'mailto:notifications@khuu.app'
-  );
-  assert.equal(
-    sanitizeVapidSubject('http://insecure.example.com'),
-    'mailto:notifications@khuu.app'
-  );
-
-  assert.equal(
-    sanitizeVapidKey('"BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U="'),
-    'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U'
-  );
-  assert.equal(sanitizeVapidKey('short'), '');
-});
-
 test('resolveWalkieTextDirection detects Thai or Latin script even when phone toggle is mismatched', () => {
   // Girlfriend on an English-OS iPhone (myLang === 'en') types Thai -> must translate TH -> EN/ET, never EN -> TH!
   assert.deepEqual(
@@ -317,89 +208,6 @@ test('resolveWalkieTextDirection detects Thai or Latin script even when phone to
 
   assert.equal(shouldUseAutoLiveDirectionForWalkie('en', 'en'), true);
   assert.equal(shouldUseAutoLiveDirectionForWalkie('th', 'en'), false);
-});
-
-test('resolveWalkieRecipientLang and selectWalkieNotificationText ensure notifications arrive in recipient language', () => {
-  // Normal GF (TH) -> BF (EN)
-  const recipientEn = resolveWalkieRecipientLang({
-    partnerLang: 'en',
-    partnerUiLocale: 'en',
-    messageSourceLang: 'th',
-    originalText: 'คิดถึงนะ',
-    roomPartnerLanguage: 'en',
-  });
-  assert.equal(recipientEn, 'en');
-
-  const normalSelection = selectWalkieNotificationText({
-    originalText: 'คิดถึงนะ',
-    translatedText: 'I miss you!',
-    sourceLang: 'th',
-    targetLang: 'en',
-    recipientLang: recipientEn,
-    partnerNonThaiLang: 'en',
-  });
-  assert.equal(normalSelection.text, 'I miss you!');
-  assert.equal(normalSelection.needsTranslation, false);
-
-  // Edge case 1: translatedText accidentally ended up as raw Thai while recipient wants English
-  const thaiInTranslated = selectWalkieNotificationText({
-    originalText: 'คิดถึงนะ',
-    translatedText: 'คิดถึงนะ',
-    sourceLang: 'th',
-    targetLang: 'en',
-    recipientLang: 'en',
-    partnerNonThaiLang: 'en',
-  });
-  assert.equal(thaiInTranslated.needsTranslation, true);
-  assert.equal(thaiInTranslated.sourceLangForTranslation, 'th');
-  assert.equal(thaiInTranslated.targetLangForTranslation, 'en');
-
-  // Edge case 2: GF's phone had myLang='en' when sending Thai, so sourceLang was wrongly saved as 'en'
-  const mislabeledRecipient = resolveWalkieRecipientLang({
-    partnerLang: 'en',
-    partnerUiLocale: 'en',
-    messageSourceLang: 'en',
-    originalText: 'หิวข้าวแล้วอ่ะ',
-    roomPartnerLanguage: 'en',
-  });
-  assert.equal(mislabeledRecipient, 'en');
-
-  const mislabeledSelection = selectWalkieNotificationText({
-    originalText: 'หิวข้าวแล้วอ่ะ',
-    translatedText: 'หิวข้าวแล้วอ่ะ',
-    sourceLang: 'en',
-    targetLang: 'th',
-    recipientLang: mislabeledRecipient,
-    partnerNonThaiLang: 'en',
-  });
-  assert.equal(mislabeledSelection.needsTranslation, true);
-  assert.equal(mislabeledSelection.sourceLangForTranslation, 'th');
-  assert.equal(mislabeledSelection.targetLangForTranslation, 'en');
-
-  // Edge case 3: Swapped original/translated fields (translatedText is Thai, originalText is already English)
-  const swappedSelection = selectWalkieNotificationText({
-    originalText: 'Dinner is ready!',
-    translatedText: 'กับข้าวเสร็จแล้วนะ',
-    sourceLang: 'en',
-    targetLang: 'th',
-    recipientLang: 'en',
-    partnerNonThaiLang: 'en',
-  });
-  assert.equal(swappedSelection.text, 'Dinner is ready!');
-  assert.equal(swappedSelection.needsTranslation, false);
-
-  // Edge case 4 (AUD-064d): Estonian recipient must NOT get English translatedText when sourceLang === 'th'
-  const etFromEnTranslated = selectWalkieNotificationText({
-    originalText: 'คิดถึงนะ',
-    translatedText: 'I miss you!',
-    sourceLang: 'th',
-    targetLang: 'en',
-    recipientLang: 'et',
-    partnerNonThaiLang: 'et',
-  });
-  assert.equal(etFromEnTranslated.needsTranslation, true);
-  assert.equal(etFromEnTranslated.sourceLangForTranslation, 'th');
-  assert.equal(etFromEnTranslated.targetLangForTranslation, 'et');
 });
 
 test('parseWalkieDeepLink rejects over-long codes, resolveMyWalkieSlot blocks 3rd-device hijack, and formatWalkieActionError masks permission strings', () => {

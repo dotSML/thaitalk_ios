@@ -15,8 +15,7 @@ USER node
 ENV NODE_ENV=production \
     PORT=3000 \
     TRUST_PROXY=1 \
-    KHUU_DATA_DIR=/app/data \
-    VAPID_KEYS_PATH=/app/data/.vapid-keys.json
+    KHUU_DATA_DIR=/app/data
 
 EXPOSE 3000
 

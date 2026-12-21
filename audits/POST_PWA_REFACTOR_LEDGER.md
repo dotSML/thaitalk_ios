@@ -549,4 +549,43 @@ is clean after commit.
 
 ---
 
+## Wave 2C — Backend Live Bridge & Push Pruning
+
+- **Commit:** `b878b8b` + orchestrator manifest/config integration patch,
+  subject `refactor(wave-2c): prune PWA live-bridge flags, push service and unused endpoints`.
+- Removed Web Push: deleted `backend/server/pushService.ts` and
+  `pushService.test.ts`; removed `web-push` imports and `/api/push/vapid-public-key`,
+  `/api/push/send`, `/api/walkie/rooms/:code/push/test`, background push delivery
+  in `walkieBridge.ts`, push credential storage/lookup in `walkieStore.ts`, and
+  VAPID/notification helpers from `shared/utils/walkieLogic.ts`. Preserved public
+  `pushEnabled: false` member DTO field for v1 fixture compatibility and kept
+  legacy SQLite columns untouched for old-DB compatibility.
+- Removed unused PWA HTTP/auth endpoints: `/api/auth/session` (POST/DELETE),
+  `/api/auth/status`, `/api/version`, and `getServerReleaseInfo`; removed
+  session-cookie/Firebase ID-token verification helpers from `httpSecurity.ts`
+  (Bearer `KHUU_API_TOKEN`, fail-closed production behavior, `x-walkie-token`,
+  legacy Walkie rollout flag, security headers preserved).
+- Removed dead legacy PWA WebSocket query aliases (`engine`, `model`, `proModel`,
+  `tts`, `proTts`, `stt`) from `liveBridge.ts`; canonical `liveModel`/`liveTts`/
+  `liveStt` + iOS params retained and all `ready` output fields preserved
+  (`proModel`, `proTts`, `engineSubMode`, etc.; `engineSubMode: legacy` retained
+  only for still-reachable `llm-tts` models).
+- Removed browser `audio/webm` workaround from `apiRoutes.ts` and
+  `translationService.ts`; audio MIME default is now `audio/wav`.
+- Added regression tests for removed endpoints/aliases and rejected webm;
+  updated push/auth/live-bridge tests. Eval adapter tests/`validate.ts` pass.
+- **Orchestrator integration patch (out-of-scope coupling):** removed `web-push`
+  + `@types/web-push` from `backend/package.json` and regenerated
+  `package-lock.json` (0 web-push entries, `npm ci` 0 vulnerabilities); removed
+  VAPID env/docs from `Dockerfile`, `backend/.env.example`,
+  `backend/scripts/ci/smoke_container.sh`, `backend/infra/k8s/{03-backend.yaml,
+  secret.example.yaml,README.md}`; removed deleted Firebase/firestore/VAPID lines
+  from `backend/.dockerignore` and updated k8s README PWA wording.
+- **Verification:** `npm ci` PASS; `npm run lint` PASS; `npm test` PASS (435
+  server + 50 eval tests, 0 failures); root + backend contract checks + unit tests
+  PASS; `npx tsx evals/validate.ts` PASS (72 cases); Docker smoke
+  `khuu-smoke:wave2c-integrated` PASS. All 9 contract fixtures untouched.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

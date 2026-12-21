@@ -1,6 +1,6 @@
 # Khuu Homelab Kubernetes Deployment (`k8s-01`, `https://khuu.sml.ee`)
 
-Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified live bridge + self-hosted SQLite WAL Walkie-Talkie hub + companion Web PWA) onto the single-node `kubeadm` cluster (`10.73.20.20`) serviced by Traefik (`ingressClassName: nginx`), `cert-manager` (`letsencrypt-prod`), and `local-path` storage.
+Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified live bridge + self-hosted SQLite WAL Walkie-Talkie hub) onto the single-node `kubeadm` cluster (`10.73.20.20`) serviced by Traefik (`ingressClassName: nginx`), `cert-manager` (`letsencrypt-prod`), and `local-path` storage.
 
 ## Manifest Inventory
 
@@ -8,10 +8,10 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 | :--- | :--- | :--- |
 | `00-namespace.yaml` | — | Creates `khuu` namespace |
 | `01-ddns.yaml` | `default` | `cloudflare-ddns-khuu-sml` keeping `khuu.sml.ee` (`PROXIED="false"`) pointed to the homelab public IP |
-| `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) and `.vapid-keys.json` |
+| `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) |
 | `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. |
 | `04-ingress.yaml` | `khuu` | Traefik (`kubernetesIngressNGINX`, `ingressClassName: nginx`) + `cert-manager` TLS (`khuu-sml-tls`) with 3600s WebSocket timeouts & 20 MiB upload cap |
-| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` & VAPID keys). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
+| `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
 
 ## Deployment Policy (D6)
 
@@ -20,7 +20,7 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 - Single-replica `strategy: Recreate` means each rollout has brief downtime — deploy in low-use windows.
 - SQLite schema upgrades use additive `PRAGMA user_version` migrations only; do not rewrite the PVC database offline without a backup.
 - `ALLOW_WALKIE_TOKEN_FOR_AI` is a temporary staged-rollout bridge: leave `"0"` by default; set to `"1"` only while older clients still send Walkie member tokens to AI/live routes (a throttled warning is logged), then restore `"0"`.
-- Container smoke check (local or CI): `bash backend/scripts/ci/smoke_container.sh` builds the image and verifies `/api/health`, JSON 404 for unknown `/api/*`, Firebase config presence, fail-closed `/api/ready` without a token, and `/api/ready` 200 + `devConfigEnabled=false` with a token.
+- Container smoke check (local or CI): `bash backend/scripts/ci/smoke_container.sh` builds the image and verifies `/api/health`, JSON 404 for unknown `/api/*`, fail-closed `/api/ready` without a token, and `/api/ready` 200 + `devConfigEnabled=false` with a token.
 
 ## Apply Order (`stenmladm@10.73.20.20`)
 
@@ -46,7 +46,6 @@ ssh stenmladm@10.73.20.20 '
     --from-literal=GEMINI_API_KEY="<YOUR_GEMINI_KEY>" \
     --from-literal=ANTHROPIC_API_KEY="" \
     --from-literal=OPENROUTER_API_KEY="" \
-    --from-literal=VAPID_SUBJECT="mailto:notifications@sml.ee" \
     --dry-run=client -o yaml | kubectl apply -f -
   kubectl -n khuu rollout restart deploy/khuu
 '
@@ -111,7 +110,6 @@ ssh stenmladm@10.73.20.20 '
     --from-literal=GEMINI_API_KEY="<YOUR_GEMINI_KEY>" \
     --from-literal=ANTHROPIC_API_KEY="" \
     --from-literal=OPENROUTER_API_KEY="" \
-    --from-literal=VAPID_SUBJECT="mailto:notifications@sml.ee" \
     --dry-run=client -o yaml | kubectl apply -f -
 '
 ```

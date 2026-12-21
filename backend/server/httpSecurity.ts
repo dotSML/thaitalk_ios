@@ -1,17 +1,10 @@
 import crypto from 'crypto';
 import type http from 'http';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import {
-  fetchWithTimeout,
-  resolveTrustedClientIp,
-} from './shared/utils/requestResilience.ts';
+import { resolveTrustedClientIp } from './shared/utils/requestResilience.ts';
 
-const FIREBASE_CERTS_URL =
-  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
-const SESSION_COOKIE_NAME = 'khuu_session';
 const WALKIE_COOKIE_NAME = 'khuu_walkie_token';
-const SESSION_COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
-const SESSION_COOKIE_CONTEXT = 'khuu-web-session-v1';
+const WALKIE_COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 30; // 30 days
 
 export function isApiAuthConfigured(): boolean {
   const raw = process.env.KHUU_API_TOKEN;
@@ -72,13 +65,6 @@ export function verifyApiToken(candidate: string | null | undefined): boolean {
   );
 }
 
-function computeSessionCookieValue(secret: string): string {
-  return crypto
-    .createHmac('sha256', secret)
-    .update(SESSION_COOKIE_CONTEXT, 'utf8')
-    .digest('base64url');
-}
-
 export function parseCookieHeader(
   cookieHeader: string | string[] | undefined
 ): Record<string, string> {
@@ -99,38 +85,6 @@ export function parseCookieHeader(
   return out;
 }
 
-export function createSessionCookieHeader(
-  token: string,
-  isProduction: boolean
-): string {
-  const value = computeSessionCookieValue(token.trim());
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${value}`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}`,
-  ];
-  if (isProduction) {
-    parts.push('Secure');
-  }
-  return parts.join('; ');
-}
-
-export function clearSessionCookieHeader(isProduction: boolean): string {
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=0',
-  ];
-  if (isProduction) {
-    parts.push('Secure');
-  }
-  return parts.join('; ');
-}
-
 export function createWalkieTokenCookieHeader(
   memberToken: string,
   isProduction: boolean
@@ -140,24 +94,12 @@ export function createWalkieTokenCookieHeader(
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
-    `Max-Age=${SESSION_COOKIE_MAX_AGE_SEC}`,
+    `Max-Age=${WALKIE_COOKIE_MAX_AGE_SEC}`,
   ];
   if (isProduction) {
     parts.push('Secure');
   }
   return parts.join('; ');
-}
-
-export function verifySessionCookie(
-  cookieHeader: string | string[] | undefined
-): boolean {
-  const configured = process.env.KHUU_API_TOKEN?.trim();
-  if (!configured) return !isServerProduction();
-  const cookies = parseCookieHeader(cookieHeader);
-  const candidate = cookies[SESSION_COOKIE_NAME];
-  if (!candidate) return false;
-  const expected = computeSessionCookieValue(configured);
-  return crypto.timingSafeEqual(sha256Buffer(candidate), sha256Buffer(expected));
 }
 
 export function extractBearerToken(
@@ -190,10 +132,7 @@ export function isAuthorizedApiRequest(
 ): boolean {
   if (!isApiAuthConfigured()) return !isServerProduction();
   const bearer = extractBearerToken(req);
-  if (bearer && verifyApiToken(bearer)) {
-    return true;
-  }
-  return verifySessionCookie(req.headers.cookie);
+  return Boolean(bearer && verifyApiToken(bearer));
 }
 
 export function requireApiAuth(
@@ -283,228 +222,6 @@ export function securityHeadersMiddleware(
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
   next();
-}
-
-export interface FirebaseIdTokenVerificationResult {
-  ok: boolean;
-  uid?: string;
-  status?: number;
-  error?: string;
-}
-
-interface CertCache {
-  certs: Record<string, string>;
-  fetchedAtMs: number;
-  expiresAtMs: number;
-}
-
-let cachedCerts: CertCache | null = null;
-
-export function loadFirebaseProjectId(_rootDir: string): string | null {
-  const projectId = process.env.FIREBASE_PROJECT_ID?.trim();
-  if (!projectId || projectId === 'remixed-project-id') return null;
-  return projectId;
-}
-
-function parseMaxAgeSeconds(cacheControl: string | null): number {
-  if (!cacheControl) return 3600;
-  const match = /max-age=(\d+)/i.exec(cacheControl);
-  const rawSeconds = match?.[1];
-  if (!rawSeconds) return 3600;
-  const seconds = Number.parseInt(rawSeconds, 10);
-  if (!Number.isFinite(seconds)) return 3600;
-  return Math.max(60, Math.min(21600, seconds));
-}
-
-async function fetchGoogleFirebaseCerts(
-  forceRefresh = false
-): Promise<Record<string, string>> {
-  const now = Date.now();
-  if (
-    cachedCerts &&
-    !forceRefresh &&
-    now < cachedCerts.expiresAtMs
-  ) {
-    return cachedCerts.certs;
-  }
-  if (
-    cachedCerts &&
-    forceRefresh &&
-    now - cachedCerts.fetchedAtMs < 30_000
-  ) {
-    return cachedCerts.certs;
-  }
-
-  const resp = await fetchWithTimeout(FIREBASE_CERTS_URL, { method: 'GET' }, 6_000);
-  if (!resp.ok) {
-    try {
-      await resp.body?.cancel();
-    } catch {
-      // Ignore cancel error
-    }
-    if (cachedCerts) {
-      return cachedCerts.certs;
-    }
-    throw new Error(`Failed to fetch Firebase auth certificates (${resp.status}).`);
-  }
-  const parsed = (await resp.json()) as Record<string, unknown>;
-  const certs: Record<string, string> = {};
-  for (const [kid, pem] of Object.entries(parsed)) {
-    if (typeof pem === 'string' && pem.includes('BEGIN CERTIFICATE')) {
-      certs[kid] = pem;
-    }
-  }
-  if (Object.keys(certs).length === 0) {
-    throw new Error('No valid Firebase auth certificates received.');
-  }
-  const maxAgeSec = parseMaxAgeSeconds(resp.headers.get('cache-control'));
-  cachedCerts = {
-    certs,
-    fetchedAtMs: now,
-    expiresAtMs: now + maxAgeSec * 1000,
-  };
-  return certs;
-}
-
-function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
-  try {
-    const raw = Buffer.from(segment, 'base64url').toString('utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-export async function verifyFirebaseIdToken(
-  token: string,
-  options: {
-    projectId: string;
-    nowSec?: number;
-    loadCerts?: (forceRefresh: boolean) => Promise<Record<string, string>>;
-  }
-): Promise<FirebaseIdTokenVerificationResult> {
-  const clean = token.trim();
-  if (!clean || clean.length > 8192) {
-    return { ok: false, status: 401, error: 'Missing or invalid authentication token.' };
-  }
-  const parts = clean.split('.');
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-    return { ok: false, status: 401, error: 'Malformed authentication token.' };
-  }
-
-  const [headerB64, payloadB64, sigB64] = parts;
-  const header = decodeBase64UrlJson(headerB64);
-  const payload = decodeBase64UrlJson(payloadB64);
-  if (!header || !payload) {
-    return { ok: false, status: 401, error: 'Invalid authentication token encoding.' };
-  }
-
-  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid.trim()) {
-    return { ok: false, status: 401, error: 'Unsupported authentication token algorithm.' };
-  }
-
-  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
-  const expectedIssuer = `https://securetoken.google.com/${options.projectId}`;
-  if (payload.aud !== options.projectId || payload.iss !== expectedIssuer) {
-    return { ok: false, status: 401, error: 'Authentication token project mismatch.' };
-  }
-  if (
-    typeof payload.sub !== 'string' ||
-    payload.sub.length < 1 ||
-    payload.sub.length > 128
-  ) {
-    return { ok: false, status: 401, error: 'Authentication token missing subject.' };
-  }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    return { ok: false, status: 401, error: 'Authentication token expired.' };
-  }
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-    return { ok: false, status: 401, error: 'Authentication token issued in the future.' };
-  }
-  if (payload.auth_time !== undefined) {
-    if (
-      typeof payload.auth_time !== 'number' ||
-      !Number.isFinite(payload.auth_time) ||
-      payload.auth_time > nowSec + 300
-    ) {
-      return { ok: false, status: 401, error: 'Authentication token has an invalid auth_time.' };
-    }
-    const MAX_AUTH_AGE_SEC = 7 * 24 * 60 * 60;
-    if (nowSec - payload.auth_time > MAX_AUTH_AGE_SEC) {
-      return { ok: false, status: 401, error: 'Authentication session is too old. Sign in again.' };
-    }
-  }
-  if (payload.email_verified !== true) {
-    return { ok: false, status: 403, error: 'Verified Google account required.' };
-  }
-
-  const loadCerts = options.loadCerts ?? fetchGoogleFirebaseCerts;
-  let certs: Record<string, string>;
-  try {
-    certs = await loadCerts(false);
-    if (!certs[header.kid]) {
-      certs = await loadCerts(true);
-    }
-  } catch {
-    return {
-      ok: false,
-      status: 503,
-      error: 'Authentication verification service temporarily unavailable.',
-    };
-  }
-
-  const certPem = certs[header.kid];
-  if (!certPem) {
-    return { ok: false, status: 401, error: 'Unknown authentication signing key.' };
-  }
-
-  try {
-    const signature = Buffer.from(sigB64, 'base64url');
-    const valid = crypto.verify(
-      'RSA-SHA256',
-      Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
-      certPem,
-      signature
-    );
-    if (!valid) {
-      return { ok: false, status: 401, error: 'Invalid authentication token signature.' };
-    }
-  } catch {
-    return { ok: false, status: 401, error: 'Authentication signature verification failed.' };
-  }
-
-  return { ok: true, uid: payload.sub };
-}
-
-export async function verifyFirebaseBearerAuth(
-  req: Request,
-  rootDir: string
-): Promise<FirebaseIdTokenVerificationResult> {
-  const authHeader = req.headers.authorization;
-  if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, error: 'Sign in with Google to send push notifications.' };
-  }
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    return { ok: false, status: 401, error: 'Sign in with Google to send push notifications.' };
-  }
-  const parts = token.split('.');
-  if (parts.length !== 3 || parts.some((part) => part.length === 0)) {
-    return { ok: false, status: 401, error: 'Malformed authentication token.' };
-  }
-  const projectId = loadFirebaseProjectId(rootDir);
-  if (!projectId) {
-    return {
-      ok: false,
-      status: 503,
-      error: 'Firebase authentication is not configured.',
-    };
-  }
-  return verifyFirebaseIdToken(token, { projectId });
 }
 
 export function asyncRoute(

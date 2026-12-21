@@ -165,7 +165,7 @@ test('liveBridge maps Soniox 401 handshake errors truthfully to Soniox (never bl
   }
 });
 
-test('liveBridge routes legacy ?engine=fast|regular|pro, legacy default, and canonical ?liveModel=&liveTts= through connectUnified and honors awaitInit sessionInit', async () => {
+test('liveBridge routes zero-drift default and canonical ?liveModel=&liveTts= through connectUnified, ignores dead PWA query aliases, and honors awaitInit sessionInit', async () => {
   const server = http.createServer();
   const captured: Array<{
     liveModel: string;
@@ -218,7 +218,7 @@ test('liveBridge routes legacy ?engine=fast|regular|pro, legacy default, and can
   const port = await listenEphemeral(server);
 
   try {
-    // 1. Omitted engine & liveModel -> zero-drift default Soniox Gemini Polish, honors awaitInit sessionInit + control frames
+    // 1. Omitted liveModel/liveTts -> zero-drift default Soniox Gemini Polish, honors awaitInit sessionInit + control frames
     const regularFrames = await new Promise<Array<Record<string, unknown>>>(
       (resolve, reject) => {
         const frames: Array<Record<string, unknown>> = [];
@@ -272,6 +272,7 @@ test('liveBridge routes legacy ?engine=fast|regular|pro, legacy default, and can
     assert.equal(ready0?.liveTts, 'soniox-tts-rt-v2');
     assert.equal(ready0?.proModel, 'soniox_gemini_polish');
     assert.equal(ready0?.proTts, 'soniox-tts-rt-v2');
+    assert.equal(ready0?.engineSubMode, 'register_polished');
     assert.ok(
       regularFrames.some(
         (f) => f.type === 'outputTranscript' && f.text === 'สวัสดี'
@@ -285,62 +286,44 @@ test('liveBridge routes legacy ?engine=fast|regular|pro, legacy default, and can
     assert.ok(regularMock.events.includes('tone:polite'));
     assert.ok(regularMock.events.includes('muted:true'));
 
-    // 2. Legacy ?engine=fast -> Soniox STS v6 + soniox-tts-rt-v2
-    const fastReady = await openForReady(
-      port,
-      'engine=fast&direction=auto&turnMode=auto'
-    );
-    assert.equal(captured[1]?.liveModel, 'soniox_sts_v6');
-    assert.equal(captured[1]?.liveTts, 'soniox-tts-rt-v2');
-    assert.equal(
-      fastReady.model,
-      'soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2'
-    );
-    assert.equal(fastReady.liveModel, 'soniox_sts_v6');
-    assert.equal(fastReady.liveTts, 'soniox-tts-rt-v2');
-
-    // 3. Legacy ?engine=regular -> Gemini Live Translate (coupled native voice)
-    const legacyRegReady = await openForReady(port, 'engine=regular');
-    assert.equal(captured[2]?.liveModel, 'gemini_live_translate');
-    assert.equal(captured[2]?.liveTts, 'soniox-tts-rt-v2');
-    assert.equal(legacyRegReady.model, 'gemini-live-translate');
-
-    // 4. Legacy ?engine=pro -> zero-drift default Soniox Gemini Polish
-    const legacyProReady = await openForReady(port, 'engine=pro');
-    assert.equal(captured[3]?.liveModel, 'soniox_gemini_polish');
-    assert.equal(captured[3]?.liveTts, 'soniox-tts-rt-v2');
-    assert.equal(
-      legacyProReady.model,
-      'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
-    );
-
-    // 5. Canonical ?liveModel=soniox-direct&liveTts=gemini-3.8-tts
+    // 2. Canonical ?liveModel=soniox-direct&liveTts=gemini-3.8-tts
     const directGeminiReady = await openForReady(
       port,
       'liveModel=soniox-direct&liveTts=gemini-3.8-tts'
     );
-    assert.equal(captured[4]?.liveModel, 'soniox-direct');
-    assert.equal(captured[4]?.liveTts, 'gemini-3.8-tts');
+    assert.equal(captured[1]?.liveModel, 'soniox-direct');
+    assert.equal(captured[1]?.liveTts, 'gemini-3.8-tts');
     assert.equal(
       directGeminiReady.model,
       'soniox-stt-rt-v6+soniox-direct+gemini-3.8-tts'
     );
 
-    // 6. Aliases ?model=haiku&tts=soniox
-    const aliasReady = await openForReady(port, 'model=haiku&tts=soniox');
-    assert.equal(captured[5]?.liveModel, 'claude-haiku-5-5');
-    assert.equal(captured[5]?.liveTts, 'soniox-tts-rt-v2');
+    // 3. Canonical params still accept value aliases (?liveModel=haiku&liveTts=soniox)
+    const aliasReady = await openForReady(port, 'liveModel=haiku&liveTts=soniox');
+    assert.equal(captured[2]?.liveModel, 'claude-haiku-5-5');
+    assert.equal(captured[2]?.liveTts, 'soniox-tts-rt-v2');
     assert.equal(
       aliasReady.model,
       'soniox-stt-rt-v6+claude-haiku-5-5+soniox-tts-rt-v2'
     );
+
+    // 4. Dead PWA query aliases are ignored and fall back to canonical defaults
+    const legacyAliasReady = await openForReady(
+      port,
+      'engine=fast&model=haiku&proModel=gemini-4-helium&tts=gemini-3.8&proTts=soniox&stt=gemini'
+    );
+    assert.equal(captured[3]?.liveModel, 'soniox_gemini_polish');
+    assert.equal(captured[3]?.liveTts, 'soniox-tts-rt-v2');
+    assert.equal(legacyAliasReady.liveModel, 'soniox_gemini_polish');
+    assert.equal(legacyAliasReady.liveTts, 'soniox-tts-rt-v2');
+    assert.equal(legacyAliasReady.proModel, 'soniox_gemini_polish');
+    assert.equal(legacyAliasReady.proTts, 'soniox-tts-rt-v2');
   } finally {
     cleanup();
     await closeServer(server);
   }
 });
-
-test('liveBridge enforces pre-flight 1008 key checks across zero-drift and legacy models', async () => {
+test('liveBridge enforces pre-flight 1008 key checks across zero-drift and canonical models', async () => {
   // Part A: Soniox-only server (NO Gemini key, NO Anthropic key)
   {
     const server = http.createServer();
@@ -403,16 +386,12 @@ test('liveBridge enforces pre-flight 1008 key checks across zero-drift and legac
       );
       assert.equal(defaultReady.liveModel, 'soniox_gemini_polish');
       assert.equal(defaultReady.liveTts, 'soniox-tts-rt-v2');
-      const legacyPro = await openForReady(port, 'engine=pro');
-      assert.equal(legacyPro.liveModel, 'soniox_gemini_polish');
-
       // 4. Gemini-required engines fail fast with 1008 + GEMINI_API_KEY
       for (const query of [
         'liveModel=gemini_live_translate',
         'liveModel=gemini-4-live',
         'liveModel=gemini-4-helium',
         'liveModel=gemini-4-neon',
-        'engine=regular',
       ]) {
         const res = await openForClose(port, query);
         assert.equal(res.code, 1008, `Expected 1008 for ${query}`);
@@ -443,7 +422,6 @@ test('liveBridge enforces pre-flight 1008 key checks across zero-drift and legac
         { liveModel: 'soniox-direct', liveTts: 'soniox-tts-rt-v2' },
         { liveModel: 'soniox-direct', liveTts: 'soniox-tts-rt-v2' },
         { liveModel: 'soniox_sts_v6', liveTts: 'soniox-tts-rt-v2' },
-        { liveModel: 'soniox_gemini_polish', liveTts: 'soniox-tts-rt-v2' },
         { liveModel: 'soniox_gemini_polish', liveTts: 'soniox-tts-rt-v2' },
         { liveModel: 'soniox_gemini_polish', liveTts: 'soniox-tts-rt-v2' },
       ]);
@@ -504,7 +482,7 @@ test('liveBridge maps mid-session GEMINI_API_KEY runtime auth errors to fatal Ge
   }
 });
 
-test('liveBridge routes engine=pro to connectUnified, honors sessionInit and control frames, and attributes Gemini vs Soniox 401 cleanly', async () => {
+test('liveBridge routes canonical liveModel to connectUnified, honors sessionInit and control frames, and attributes Gemini vs Soniox 401 cleanly', async () => {
   const server = http.createServer();
   const capturedPro: Array<{
     enName: string;
@@ -551,7 +529,7 @@ test('liveBridge routes engine=pro to connectUnified, honors sessionInit and con
       (resolve, reject) => {
         const frames: Array<Record<string, unknown>> = [];
         const ws = new WebSocket(
-          `ws://127.0.0.1:${port}/ws/live-translate?engine=pro&direction=auto&turnMode=manual&awaitInit=1`
+          `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&direction=auto&turnMode=manual&awaitInit=1`
         );
         ws.on('open', () => {
           ws.send(
@@ -658,7 +636,7 @@ test('liveBridge sanitizes liveModel/proModel via allowlist, gates provider-spec
         (resolve, reject) => {
           const collected: Array<Record<string, unknown>> = [];
           const ws = new WebSocket(
-            `ws://127.0.0.1:${port}/ws/live-translate?engine=pro&proModel=claude-haiku-5-5&direction=auto&turnMode=auto`
+            `ws://127.0.0.1:${port}/ws/live-translate?liveModel=claude-haiku-5-5&direction=auto&turnMode=auto`
           );
           ws.on('message', (raw) => {
             const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
@@ -738,7 +716,7 @@ test('liveBridge sanitizes liveModel/proModel via allowlist, gates provider-spec
     try {
       const res = await openForClose(
         port,
-        'engine=pro&proModel=claude-haiku-5-5'
+        'liveModel=claude-haiku-5-5'
       );
       assert.equal(unifiedCalled, false);
       assert.equal(res.code, 1008);
@@ -775,7 +753,7 @@ test('liveBridge sanitizes liveModel/proModel via allowlist, gates provider-spec
     try {
       const ready = await openForReady(
         port,
-        'engine=pro&proModel=claude-opus-99/../../evil'
+        'liveModel=claude-opus-99/../../evil'
       );
       assert.equal(seenModels[0], 'soniox_gemini_polish');
       assert.equal(ready.liveModel, 'soniox_gemini_polish');
@@ -797,7 +775,7 @@ test('liveBridge sanitizes liveModel/proModel via allowlist, gates provider-spec
   }
 });
 
-test('liveBridge parses liveTts/proTts canonical IDs, aliases, and unknown values safely and emits ready.liveTts/proTts', async () => {
+test('liveBridge parses canonical liveTts IDs, value aliases, and unknown values safely and emits ready.liveTts/proTts', async () => {
   const server = http.createServer();
   const capturedParams: Array<{ liveModel: string; liveTts: string }> = [];
 
@@ -841,13 +819,19 @@ test('liveBridge parses liveTts/proTts canonical IDs, aliases, and unknown value
     );
     assert.equal(capturedParams[0]?.liveTts, 'soniox-tts-rt-v2');
 
-    // 2. Alias ?proTts=SONIOX -> no unknown warning
-    const sonioxAlias = await openForReady(port, 'engine=pro&proTts=SONIOX');
+    // 2. Canonical param with value alias ?liveTts=SONIOX -> no unknown warning
+    const sonioxAlias = await openForReady(
+      port,
+      'liveModel=gemini-4-helium&liveTts=SONIOX'
+    );
     assert.equal(sonioxAlias.liveTts, 'soniox-tts-rt-v2');
     assert.equal(capturedParams[1]?.liveTts, 'soniox-tts-rt-v2');
 
-    // 3. Alias ?tts=gemini-3.8 -> no unknown warning
-    const geminiAlias = await openForReady(port, 'engine=pro&tts=gemini-3.8');
+    // 3. Canonical param with value alias ?liveTts=gemini-3.8 -> no unknown warning
+    const geminiAlias = await openForReady(
+      port,
+      'liveModel=gemini-4-helium&liveTts=gemini-3.8'
+    );
     assert.equal(geminiAlias.liveTts, 'gemini-3.8-tts');
     assert.equal(capturedParams[2]?.liveTts, 'gemini-3.8-tts');
     assert.equal(warnings.length, 0);
@@ -867,12 +851,15 @@ test('liveBridge parses liveTts/proTts canonical IDs, aliases, and unknown value
       'Expected unknown liveTts warning to be bounded'
     );
 
-    // 5. Legacy ?engine=fast&proTts=soniox emits unified ready fields
-    const fastReady = await openForReady(port, 'engine=fast&proTts=soniox');
-    assert.equal(fastReady.liveModel, 'soniox_sts_v6');
-    assert.equal(fastReady.liveTts, 'soniox-tts-rt-v2');
-    assert.equal(fastReady.proModel, 'soniox_sts_v6');
-    assert.equal(fastReady.proTts, 'soniox-tts-rt-v2');
+    // 5. Dead legacy aliases (?engine=fast&proTts=soniox) are ignored and keep defaults
+    const legacyIgnoredReady = await openForReady(
+      port,
+      'engine=fast&proTts=soniox'
+    );
+    assert.equal(legacyIgnoredReady.liveModel, 'soniox_gemini_polish');
+    assert.equal(legacyIgnoredReady.liveTts, 'soniox-tts-rt-v2');
+    assert.equal(legacyIgnoredReady.proModel, 'soniox_gemini_polish');
+    assert.equal(legacyIgnoredReady.proTts, 'soniox-tts-rt-v2');
   } finally {
     console.warn = origWarn;
     cleanup();
@@ -2154,7 +2141,7 @@ test('liveBridge supports OpenRouter GPT 6 Luna Fast with pre-flight key gate, T
         'soniox-stt-rt-v6+gpt-6-luna-fast+soniox-tts-rt-v2'
       );
 
-      const aliasReady = await openForReady(port, 'proModel=luna-fast');
+      const aliasReady = await openForReady(port, 'liveModel=luna-fast');
       assert.equal(aliasReady.liveModel, 'gpt-6-luna-fast');
       assert.equal(aliasReady.liveTts, 'soniox-tts-rt-v2');
 

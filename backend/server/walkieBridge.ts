@@ -15,11 +15,8 @@ import {
   safeWsSend,
 } from './shared/utils/requestResilience.ts';
 import {
-  buildLocalizedPushNotification,
   isValidRoomCode,
   normalizeRoomCode,
-  resolveWalkieRecipientLang,
-  selectWalkieNotificationText,
 } from './shared/utils/walkieLogic.ts';
 import {
   asyncRoute,
@@ -30,7 +27,6 @@ import {
   requireApiAuth,
   wsRawDataToUtf8,
 } from './httpSecurity.ts';
-import { sendWalkiePushNotification } from './pushService.ts';
 import {
   WalkieStoreError,
   type WalkieMemberAuthContext,
@@ -134,10 +130,6 @@ export function createWalkieHub(
     maxRequests: 60,
     windowMs: 60_000,
   });
-  const pushTestRateLimiter = new SlidingWindowRateLimiter({
-    maxRequests: 10,
-    windowMs: 60_000,
-  });
 
   const enforceLimiter = (
     limiter: SlidingWindowRateLimiter,
@@ -180,20 +172,6 @@ export function createWalkieHub(
       roomSockets.delete(entry.roomCode);
     }
     return slotStillConnected;
-  };
-
-  const hasActiveSocketForSlot = (
-    roomCode: string,
-    slot: WalkieMemberSlot
-  ): boolean => {
-    const set = roomSockets.get(roomCode);
-    if (!set) return false;
-    for (const entry of set) {
-      if (entry.slot === slot && entry.ws.readyState === WebSocket.OPEN) {
-        return true;
-      }
-    }
-    return false;
   };
 
   const safeBroadcastSend = (ws: WebSocket, raw: string): boolean => {
@@ -419,13 +397,6 @@ export function createWalkieHub(
               typeof body.voiceAutoPlay === 'boolean'
                 ? body.voiceAutoPlay
                 : undefined,
-            pushEnabled:
-              typeof body.pushEnabled === 'boolean' ? body.pushEnabled : undefined,
-            pushEndpoint:
-              typeof body.pushEndpoint === 'string' ? body.pushEndpoint : undefined,
-            pushP256dh:
-              typeof body.pushP256dh === 'string' ? body.pushP256dh : undefined,
-            pushAuth: typeof body.pushAuth === 'string' ? body.pushAuth : undefined,
           });
           broadcastToRoom(member.roomCode, {
             type: 'memberUpdated',
@@ -483,70 +454,6 @@ export function createWalkieHub(
             message,
             room,
           });
-
-          // Deliver Web Push in background to partner PWA when partner has push enabled and is not actively connected
-          const otherSlot: WalkieMemberSlot =
-            member.slot === 'creator' ? 'partner' : 'creator';
-          const partner = snapshotBefore?.members[otherSlot];
-          const partnerPush = store.getMemberPushSubscription(
-            member.roomCode,
-            otherSlot
-          );
-          if (
-            partner?.pushEnabled &&
-            partnerPush &&
-            (!hasActiveSocketForSlot(member.roomCode, otherSlot) ||
-              partner.status === 'offline')
-          ) {
-            const recipientLang = resolveWalkieRecipientLang({
-              partnerLang: partner.lang,
-              partnerUiLocale: partner.uiLocale,
-              messageSourceLang: message.sourceLang,
-              originalText: message.originalText,
-              roomPartnerLanguage: room.partnerLanguage,
-            });
-            const selected = selectWalkieNotificationText({
-              originalText: message.originalText,
-              translatedText: message.translatedText,
-              sourceLang: message.sourceLang,
-              targetLang: message.targetLang,
-              recipientLang,
-              partnerNonThaiLang: room.partnerLanguage,
-            });
-            const pushPayload = buildLocalizedPushNotification({
-              recipientLocale: partner.uiLocale,
-              senderName: message.senderName,
-              translatedText: selected.text || message.translatedText,
-              roomCode: room.roomCode,
-              messageId: message.id,
-            });
-            void sendWalkiePushNotification({
-              endpoint: partnerPush.endpoint,
-              p256dh: partnerPush.p256dh,
-              auth: partnerPush.auth,
-              title: pushPayload.title,
-              body: pushPayload.body,
-              roomCode: pushPayload.roomCode,
-              lang: pushPayload.lang,
-              tag: pushPayload.tag,
-            })
-              .then((result) => {
-                if (result.expired) {
-                  try {
-                    store.upsertMember({
-                      roomCode: room.roomCode,
-                      slot: otherSlot,
-                      pushEnabled: false,
-                    });
-                  } catch {
-                    // Ignore if room was deleted
-                  }
-                }
-              })
-              .catch(() => {
-                // Non-blocking push delivery
-              });
-          }
 
           res.status(201).json({ message, room });
         } catch (err) {
@@ -651,53 +558,6 @@ export function createWalkieHub(
       })
     );
 
-    app.post(
-      '/api/walkie/rooms/:code/push/test',
-      asyncRoute(async (req, res) => {
-        const member = requireMemberAuth(req, res);
-        if (!member) return;
-        const ip = getTrustedClientIpFromRequest(req);
-        if (
-          !enforceLimiter(
-            pushTestRateLimiter,
-            `${ip}:${member.roomCode}`,
-            res,
-            'Too many test notifications. Please wait a moment.'
-          )
-        ) {
-          return;
-        }
-        const snapshot = store.getRoomSnapshot(member.roomCode);
-        const me = snapshot?.members[member.slot];
-        const myPush = store.getMemberPushSubscription(
-          member.roomCode,
-          member.slot
-        );
-        if (!me || !me.pushEnabled || !myPush) {
-          res.status(400).json({ ok: false, error: 'Push notifications are not enabled on this device.' });
-          return;
-        }
-        const payload = buildLocalizedPushNotification({
-          recipientLocale: me.uiLocale,
-          senderName: me.displayName || 'Khuu',
-          translatedText: 'Test notification from Khuu Walkie-Talkie',
-          roomCode: member.roomCode,
-          messageId: `test_${Date.now()}`,
-        });
-        const result = await sendWalkiePushNotification({
-          endpoint: myPush.endpoint,
-          p256dh: myPush.p256dh,
-          auth: myPush.auth,
-          title: payload.title,
-          body: payload.body,
-          roomCode: payload.roomCode,
-          lang: payload.lang,
-          tag: `khuu-test-${Date.now()}`,
-          forceShow: true,
-        });
-        res.json(result);
-      })
-    );
   };
 
   const roomCleanupIntervalMs =

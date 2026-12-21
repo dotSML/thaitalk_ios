@@ -44,13 +44,8 @@ export interface WalkieRoomMember {
   gender: SpeakerGender;
   status: WalkieMemberStatus;
   voiceAutoPlay: boolean;
+  /** Retained for wire compatibility; Web Push is no longer supported. */
   pushEnabled: boolean;
-  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
-  pushEndpoint?: string;
-  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
-  pushP256dh?: string;
-  /** Server-internal only; omitted from all REST/WS payloads returned to clients. */
-  pushAuth?: string;
   lastSeenAtMs: number;
   updatedAtMs: number;
 }

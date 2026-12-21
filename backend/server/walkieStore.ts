@@ -22,7 +22,6 @@ import {
   generateRoomCode,
   isValidDeviceId,
   isValidRoomCode,
-  normalizeAllowedPushEndpoint,
   normalizeRoomCode,
 } from './shared/utils/walkieLogic.ts';
 
@@ -37,14 +36,6 @@ export interface WalkieMemberAuthContext {
   roomCode: string;
   slot: WalkieMemberSlot;
   deviceId: string;
-}
-
-export interface WalkiePushSubscription {
-  roomCode: string;
-  slot: WalkieMemberSlot;
-  endpoint: string;
-  p256dh: string;
-  auth: string;
 }
 
 export interface WalkieRoomSnapshot {
@@ -83,10 +74,6 @@ export interface UpsertMemberInput {
   gender?: SpeakerGender;
   status?: WalkieMemberStatus;
   voiceAutoPlay?: boolean;
-  pushEnabled?: boolean;
-  pushEndpoint?: string;
-  pushP256dh?: string;
-  pushAuth?: string;
 }
 
 export interface CreateWalkieMessageInput {
@@ -139,10 +126,6 @@ interface MemberRow {
   gender: string;
   status: string;
   voice_auto_play: number;
-  push_enabled: number;
-  push_endpoint: string;
-  push_p256dh: string;
-  push_auth: string;
   last_seen_at_ms: number;
   updated_at_ms: number;
 }
@@ -248,18 +231,17 @@ function mapMemberRow(row: MemberRow): WalkieRoomMember {
     gender: sanitizeGender(row.gender),
     status: sanitizeStatus(row.status),
     voiceAutoPlay: row.voice_auto_play === 1,
-    pushEnabled: row.push_enabled === 1,
-    pushEndpoint: row.push_endpoint,
-    pushP256dh: row.push_p256dh,
-    pushAuth: row.push_auth,
+    // Web Push is PWA-only and no longer supported by the server; keep the
+    // contract field for wire compatibility with existing clients/fixtures.
+    pushEnabled: false,
     lastSeenAtMs: row.last_seen_at_ms,
     updatedAtMs: row.updated_at_ms,
   };
 }
 
 /**
- * Returns the client-facing member view: push credentials stay server-internal
- * and are never serialized into REST/WS payloads.
+ * Returns the client-facing member view. Web Push credentials are no longer
+ * stored or serialized; legacy DB columns remain untouched for compatibility.
  */
 function toPublicMember(member: WalkieRoomMember): WalkieRoomMember {
   return {
@@ -547,9 +529,8 @@ export class WalkieStore {
           `INSERT INTO walkie_members (
              room_code, slot, device_id, token_hash, display_name,
              lang, ui_locale, gender, status, voice_auto_play,
-             push_enabled, push_endpoint, push_p256dh, push_auth,
              last_seen_at_ms, updated_at_ms
-           ) VALUES (?, 'creator', ?, ?, ?, ?, ?, ?, 'online', 1, 0, '', '', '', ?, ?)`
+           ) VALUES (?, 'creator', ?, ?, ?, ?, ?, ?, 'online', 1, ?, ?)`
         )
         .run(roomCode, deviceId, tokenHash, displayName, lang, uiLocale, gender, now, now);
 
@@ -667,9 +648,8 @@ export class WalkieStore {
           `INSERT INTO walkie_members (
              room_code, slot, device_id, token_hash, display_name,
              lang, ui_locale, gender, status, voice_auto_play,
-             push_enabled, push_endpoint, push_p256dh, push_auth,
              last_seen_at_ms, updated_at_ms
-           ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, 0, '', '', '', ?, ?)`
+           ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, ?, ?)`
         )
         .run(
           cleanCode,
@@ -756,59 +736,6 @@ export class WalkieStore {
     };
   }
 
-  getMemberPushSubscription(
-    roomCode: string,
-    slot: WalkieMemberSlot
-  ): WalkiePushSubscription | null {
-    const cleanCode = normalizeRoomCode(roomCode);
-    if (!isValidRoomCode(cleanCode)) return null;
-    const row = this.db
-      .prepare('SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?')
-      .get(cleanCode, slot) as MemberRow | undefined;
-    if (!row || row.push_enabled !== 1) return null;
-    const endpoint = normalizeAllowedPushEndpoint(row.push_endpoint);
-    const p256dh = clampString(row.push_p256dh, 256);
-    const auth = clampString(row.push_auth, 128);
-    if (!endpoint || !p256dh || !auth) return null;
-    return {
-      roomCode: row.room_code,
-      slot,
-      endpoint,
-      p256dh,
-      auth,
-    };
-  }
-
-  findPushSubscriptionByEndpoint(
-    roomCode: string,
-    endpoint: string
-  ): WalkiePushSubscription | null {
-    const cleanCode = normalizeRoomCode(roomCode);
-    if (!isValidRoomCode(cleanCode)) return null;
-    const normalizedEndpoint = normalizeAllowedPushEndpoint(endpoint);
-    if (!normalizedEndpoint) return null;
-    const rows = this.db
-      .prepare(
-        'SELECT * FROM walkie_members WHERE room_code = ? AND push_enabled = 1'
-      )
-      .all(cleanCode) as unknown as MemberRow[];
-    for (const row of rows) {
-      const storedEndpoint = normalizeAllowedPushEndpoint(row.push_endpoint);
-      if (storedEndpoint !== normalizedEndpoint) continue;
-      const p256dh = clampString(row.push_p256dh, 256);
-      const auth = clampString(row.push_auth, 128);
-      if (!p256dh || !auth) continue;
-      return {
-        roomCode: row.room_code,
-        slot: row.slot === 'partner' ? 'partner' : 'creator',
-        endpoint: storedEndpoint,
-        p256dh,
-        auth,
-      };
-    }
-    return null;
-  }
-
   updateRoomMeta(
     roomCode: string,
     patch: {
@@ -887,36 +814,11 @@ export class WalkieStore {
           : 0
         : existing.voice_auto_play;
 
-    let nextPushEnabled = existing.push_enabled;
-    let nextPushEndpoint = existing.push_endpoint;
-    let nextPushP256dh = existing.push_p256dh;
-    let nextPushAuth = existing.push_auth;
-
-    if (typeof input.pushEnabled === 'boolean') {
-      if (!input.pushEnabled) {
-        nextPushEnabled = 0;
-        nextPushEndpoint = '';
-        nextPushP256dh = '';
-        nextPushAuth = '';
-      } else if (typeof input.pushEndpoint === 'string') {
-        const safeEndpoint = normalizeAllowedPushEndpoint(input.pushEndpoint);
-        const safeP256dh = clampString(input.pushP256dh || '', 256);
-        const safeAuth = clampString(input.pushAuth || '', 128);
-        if (safeEndpoint && safeP256dh && safeAuth) {
-          nextPushEnabled = 1;
-          nextPushEndpoint = safeEndpoint;
-          nextPushP256dh = safeP256dh;
-          nextPushAuth = safeAuth;
-        }
-      }
-    }
-
     this.db
       .prepare(
         `UPDATE walkie_members
          SET display_name = ?, lang = ?, ui_locale = ?, gender = ?,
              status = ?, voice_auto_play = ?,
-             push_enabled = ?, push_endpoint = ?, push_p256dh = ?, push_auth = ?,
              last_seen_at_ms = ?, updated_at_ms = ?
          WHERE room_code = ? AND slot = ?`
       )
@@ -927,10 +829,6 @@ export class WalkieStore {
         nextGender,
         nextStatus,
         nextAutoPlay,
-        nextPushEnabled,
-        nextPushEndpoint,
-        nextPushP256dh,
-        nextPushAuth,
         now,
         now,
         cleanCode,

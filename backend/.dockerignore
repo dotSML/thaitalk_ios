@@ -11,8 +11,5 @@ contracts
 *.test.ts
 .env*
 !.env.example
-.vapid-keys.json
 AUDIT_REPORT.md
 security_spec.md
-firebase-blueprint.json
-firestore.rules

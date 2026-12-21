@@ -173,7 +173,7 @@ test('joinRoom only rotates an existing partner token when the current token is 
   }
 });
 
-test('room/member snapshots omit push credentials while internal lookup still works', () => {
+test('room/member snapshots keep compatibility pushEnabled=false and ignore legacy push inputs', () => {
   const store = new WalkieStore(':memory:');
   try {
     const created = store.createRoom({
@@ -181,16 +181,12 @@ test('room/member snapshots omit push credentials while internal lookup still wo
       displayName: 'Alex',
       lang: 'en',
     });
-    const endpoint = 'https://fcm.googleapis.com/fcm/send/registered-endpoint-123456';
     const updated = store.upsertMember({
       roomCode: created.room.roomCode,
       slot: 'creator',
-      pushEnabled: true,
-      pushEndpoint: endpoint,
-      pushP256dh: 'p256dh-secret-value',
-      pushAuth: 'auth-secret-value',
+      displayName: 'Alex Updated',
     });
-    assert.equal(updated.pushEnabled, true);
+    assert.equal(updated.pushEnabled, false);
     assert.equal('pushEndpoint' in updated, false);
     assert.equal('pushP256dh' in updated, false);
     assert.equal('pushAuth' in updated, false);
@@ -198,45 +194,10 @@ test('room/member snapshots omit push credentials while internal lookup still wo
     const snapshot = store.getRoomSnapshot(created.room.roomCode);
     const member = snapshot?.members.creator;
     assert.ok(member);
+    assert.equal(member.pushEnabled, false);
     assert.equal('pushEndpoint' in member, false);
     assert.equal('pushP256dh' in member, false);
     assert.equal('pushAuth' in member, false);
-    const serialized = JSON.stringify(snapshot);
-    assert.equal(serialized.includes('p256dh-secret-value'), false);
-    assert.equal(serialized.includes('auth-secret-value'), false);
-    assert.equal(serialized.includes(endpoint), false);
-
-    assert.deepEqual(
-      store.getMemberPushSubscription(created.room.roomCode, 'creator'),
-      {
-        roomCode: created.room.roomCode,
-        slot: 'creator',
-        endpoint,
-        p256dh: 'p256dh-secret-value',
-        auth: 'auth-secret-value',
-      }
-    );
-    assert.deepEqual(
-      store.findPushSubscriptionByEndpoint(created.room.roomCode, endpoint),
-      {
-        roomCode: created.room.roomCode,
-        slot: 'creator',
-        endpoint,
-        p256dh: 'p256dh-secret-value',
-        auth: 'auth-secret-value',
-      }
-    );
-    assert.equal(
-      store.findPushSubscriptionByEndpoint(
-        created.room.roomCode,
-        'https://fcm.googleapis.com/fcm/send/other-endpoint-654321'
-      ),
-      null
-    );
-    assert.equal(
-      store.findPushSubscriptionByEndpoint('ZZZZZZ', endpoint),
-      null
-    );
   } finally {
     store.close();
   }
