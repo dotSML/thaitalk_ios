@@ -31,6 +31,7 @@ public final class WalkieVoiceStore {
     @ObservationIgnored private let roomStore: WalkieRoomStore
 
     @ObservationIgnored private var audioEngineLease: AudioEngineOwnershipLease?
+    @ObservationIgnored private let audioCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private var preferredAudioProfile: KhuuAudioProfile = .tabletopSpeakerphone
     @ObservationIgnored private var isStartingRecording: Bool = false
     @ObservationIgnored private var recordingGeneration: UInt64 = 0
@@ -134,6 +135,20 @@ public final class WalkieVoiceStore {
         if isVoiceDetected { isVoiceDetected = false }
     }
 
+    /// Invalidates callbacks leased to the current recording so late engine-thread callbacks
+    /// from a previous room / recording / ownership lease are deterministically ignored.
+    @discardableResult
+    private func advanceAudioCallbackEpoch() -> UInt64 {
+        audioCallbackEpoch.withLock { epoch in
+            epoch &+= 1
+            return epoch
+        }
+    }
+
+    private func isCurrentAudioCallbackEpoch(_ epoch: UInt64) -> Bool {
+        audioCallbackEpoch.withLock { $0 } == epoch
+    }
+
     // MARK: - Send Lifecycle
 
     internal func beginSend() -> UInt64 {
@@ -200,11 +215,15 @@ public final class WalkieVoiceStore {
         cfg.turnMode = "manual"
         cfg.hardwareTailMs = audioRoute.outputLatencyMs
         cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        let expectedEpoch = advanceAudioCallbackEpoch()
         let callbacks = AudioEngineCallbacks(
             onCaptureFrame: { [weak self] event in
                 guard event.shouldUpdateUI else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.roomStore.roomSessionId == expectedSession, self.isRecordingVoice else { return }
+                    guard let self,
+                          self.isCurrentAudioCallbackEpoch(expectedEpoch),
+                          self.roomStore.roomSessionId == expectedSession,
+                          self.isRecordingVoice else { return }
                     self.updateMeter(
                         level: event.levelNormalized,
                         voiceDetected: event.gateOpen && !event.shielded
@@ -213,7 +232,9 @@ public final class WalkieVoiceStore {
             },
             onEngineError: { [weak self] msg in
                 Task { @MainActor [weak self] in
-                    guard let self, self.roomStore.roomSessionId == expectedSession else { return }
+                    guard let self,
+                          self.isCurrentAudioCallbackEpoch(expectedEpoch),
+                          self.roomStore.roomSessionId == expectedSession else { return }
                     self.roomStore.errorMessage = msg
                     if self.isRecordingVoice || self.isStartingRecording {
                         self.cancelVoiceRecording(sendPresence: true)
@@ -251,6 +272,7 @@ public final class WalkieVoiceStore {
 
     internal func cancelVoiceRecording(sendPresence: Bool) {
         recordingGeneration &+= 1
+        _ = advanceAudioCallbackEpoch()
         recordingCapTask?.cancel()
         recordingCapTask = nil
         let wasStarting = isStartingRecording
@@ -292,6 +314,7 @@ public final class WalkieVoiceStore {
         // awaited start instead of launching an orphan recording once permission resolves.
         if isStartingRecording && !isRecordingVoice {
             recordingGeneration &+= 1
+            _ = advanceAudioCallbackEpoch()
             isStartingRecording = false
             recordingCapTask?.cancel()
             recordingCapTask = nil
@@ -300,6 +323,7 @@ public final class WalkieVoiceStore {
         guard isRecordingVoice, let room = roomStore.room, let token = roomStore.activeMemberToken else { return }
         let expectedSession = roomStore.roomSessionId
         let expectedLease = audioEngineLease
+        _ = advanceAudioCallbackEpoch()
         isRecordingVoice = false
         recordingStartedAt = nil
         resetMeter()
@@ -315,11 +339,15 @@ public final class WalkieVoiceStore {
 
         // Drain audioQueue + dspQueue cleanly so the final words are never clipped before WAV export.
         let wavBase64 = await audioEngine.stopCaptureAndExportManualWavBase64()
+        // Abort stale finish continuations if the room changed or a newer recording started
+        // while the export was in flight; never release a newer recording's ownership lease.
+        guard roomStore.roomSessionId == expectedSession,
+              !isRecordingVoice,
+              !isStartingRecording else { return }
         if let lease = expectedLease, audioEngineLease == lease {
             audioEngineLease = nil
             audioEngine.releaseOwnership(lease)
         }
-        guard roomStore.roomSessionId == expectedSession else { return }
         maybeDeactivateAudioSessionIfIdle()
         guard let wavBase64 else {
             if roomStore.roomSessionId == expectedSession {
@@ -495,7 +523,11 @@ public final class WalkieVoiceStore {
               !isRecordingVoice, !isStartingRecording, !isSending,
               lastAutoPlayedMessageId != msg.id else { return }
         lastAutoPlayedMessageId = msg.id
-        Task { [weak self] in await self?.replayMessage(msg, slow: false) }
+        let expectedSession = roomStore.roomSessionId
+        Task { @MainActor [weak self] in
+            guard let self, self.roomStore.roomSessionId == expectedSession else { return }
+            await self.replayMessage(msg, slow: false)
+        }
     }
 
     // MARK: - Cache & Lifecycle
@@ -506,6 +538,7 @@ public final class WalkieVoiceStore {
 
     internal func resetForRoomTeardown() {
         recordingGeneration &+= 1
+        _ = advanceAudioCallbackEpoch()
         sendGeneration &+= 1
         activeSendToken = nil
 
@@ -545,6 +578,7 @@ public final class WalkieVoiceStore {
     }
 
     internal func flushForTermination() {
+        _ = advanceAudioCallbackEpoch()
         recordingCapTask?.cancel()
         recordingCapTask = nil
         voiceAutoPlaySyncTask?.cancel()
@@ -613,6 +647,7 @@ public final class WalkieVoiceStore {
     }
 
     private func releaseAudioEngineOwnership() {
+        _ = advanceAudioCallbackEpoch()
         guard let lease = audioEngineLease else { return }
         audioEngineLease = nil
         audioEngine.releaseOwnership(lease)

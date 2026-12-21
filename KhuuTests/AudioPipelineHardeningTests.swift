@@ -1,0 +1,490 @@
+import AVFAudio
+import Foundation
+import KhuuCore
+import os
+import XCTest
+@testable import Khuu
+
+private final class AudioHardeningCounter: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(uncheckedState: 0)
+
+    var value: Int {
+        lock.withLockUnchecked { $0 }
+    }
+
+    func increment() {
+        lock.withLockUnchecked { $0 += 1 }
+    }
+}
+
+private final class AudioHardeningBoolBox: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<Bool>
+
+    init(_ value: Bool) {
+        lock = OSAllocatedUnfairLock(uncheckedState: value)
+    }
+
+    var value: Bool {
+        get { lock.withLockUnchecked { $0 } }
+        set { lock.withLockUnchecked { $0 = newValue } }
+    }
+}
+
+private final class AudioHardeningDoubleBox: @unchecked Sendable {
+    private let lock: OSAllocatedUnfairLock<Double>
+
+    init(_ value: Double) {
+        lock = OSAllocatedUnfairLock(uncheckedState: value)
+    }
+
+    var value: Double {
+        get { lock.withLockUnchecked { $0 } }
+        set { lock.withLockUnchecked { $0 = newValue } }
+    }
+
+    func advance(by delta: Double) {
+        lock.withLockUnchecked { $0 += delta }
+    }
+}
+
+private final class AudioHardeningCallsBox: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(
+        uncheckedState: [(KhuuAudioProfile, AudioCaptureIntent)]()
+    )
+
+    var count: Int {
+        lock.withLockUnchecked { $0.count }
+    }
+
+    var values: [(KhuuAudioProfile, AudioCaptureIntent)] {
+        lock.withLockUnchecked { $0 }
+    }
+
+    func append(_ profile: KhuuAudioProfile, _ intent: AudioCaptureIntent) {
+        lock.withLockUnchecked { $0.append((profile, intent)) }
+    }
+}
+
+private final class AudioHardeningMixerBox: @unchecked Sendable {
+    let mixer = AVAudioMixerNode()
+
+    var volume: Float {
+        get { mixer.outputVolume }
+        set { mixer.outputVolume = newValue }
+    }
+}
+
+private struct AudioHardeningPlaybackEnv: Sendable {
+    let pipeline: AudioPlaybackPipeline
+    let store: AudioEngineStateStore
+    let audioQueue: DispatchQueue
+    let dspQueue: DispatchQueue
+}
+
+final class AudioPipelineHardeningTests: XCTestCase {
+
+    // MARK: - AudioSessionCoordinator
+
+    @MainActor
+    func testEnsureActiveIsIdempotentForMatchingProfileIntentAndReappliesAfterDeactivate() {
+        let coordinator = AudioSessionCoordinator()
+        let calls = AudioHardeningCallsBox()
+        coordinator.sessionActivationOverrideForTesting = { profile, intent in
+            calls.append(profile, intent)
+            return true
+        }
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .headsetEarbuds, intent: .handheldDirectional))
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertTrue(coordinator.isSessionDesiredActive)
+        XCTAssertTrue(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+
+        // Matching profile + intent while already active must not touch AVAudioSession again.
+        XCTAssertTrue(coordinator.ensureActive(profile: .headsetEarbuds, intent: .handheldDirectional))
+        XCTAssertEqual(calls.count, 1)
+
+        // Changing only the capture intent re-applies once.
+        XCTAssertTrue(coordinator.ensureActive(profile: .headsetEarbuds, intent: .tabletopFarField))
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.values.last?.0, .headsetEarbuds)
+        XCTAssertEqual(calls.values.last?.1, .tabletopFarField)
+
+        // setPreferredProfile on an already-active matching profile/intent is a no-op.
+        coordinator.setPreferredProfile(.headsetEarbuds, intent: .tabletopFarField)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(coordinator.activeProfile, .headsetEarbuds)
+        XCTAssertEqual(coordinator.effectiveProfile, .headsetEarbuds)
+
+        // Switching profile while active re-configures immediately.
+        coordinator.setPreferredProfile(.sharedAirPods, intent: .tabletopFarField)
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(coordinator.activeProfile, .sharedAirPods)
+        XCTAssertEqual(coordinator.effectiveProfile, .sharedAirPods)
+
+        coordinator.deactivate()
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionDesiredActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+
+        // After deactivation a matching request must re-apply cleanly.
+        XCTAssertTrue(coordinator.ensureActive(profile: .sharedAirPods, intent: .tabletopFarField))
+        XCTAssertEqual(calls.count, 4)
+        coordinator.deactivate()
+    }
+
+    @MainActor
+    func testFailedApplyClearsDesiredStateAndLaterRetries() {
+        let coordinator = AudioSessionCoordinator()
+        let shouldSucceed = AudioHardeningBoolBox(false)
+        let calls = AudioHardeningCounter()
+        coordinator.sessionActivationOverrideForTesting = { _, _ in
+            calls.increment()
+            return shouldSucceed.value
+        }
+
+        XCTAssertFalse(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionDesiredActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertNotNil(coordinator.lastError)
+
+        shouldSucceed.value = true
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertTrue(coordinator.isSessionActive)
+        XCTAssertTrue(coordinator.isSessionDesiredActive)
+        XCTAssertTrue(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertNil(coordinator.lastError)
+
+        // Idempotent once healthy.
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
+        XCTAssertEqual(calls.value, 2)
+        coordinator.deactivate()
+    }
+
+    @MainActor
+    func testDeactivateClearsActivityTokensAndDesiredState() {
+        let coordinator = AudioSessionCoordinator()
+        coordinator.sessionActivationOverrideForTesting = { _, _ in true }
+        let token = coordinator.beginAudioActivity()
+        XCTAssertTrue(coordinator.ensureActive(profile: .tabletopSpeakerphone, intent: .tabletopFarField))
+        XCTAssertEqual(coordinator.activeAudioActivityCount, 1)
+
+        coordinator.deactivate()
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionDesiredActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+        XCTAssertFalse(coordinator.hasActiveAudioActivity)
+        XCTAssertEqual(coordinator.activeAudioActivityCount, 0)
+
+        // Ending a stale token after deactivate is a safe no-op.
+        coordinator.endAudioActivity(token)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertEqual(coordinator.activeAudioActivityCount, 0)
+    }
+
+    @MainActor
+    func testSharedAirPodsWaitingRouteSchedulesSingleRecheckWithoutApplyThrash() {
+        let coordinator = AudioSessionCoordinator()
+        let uptime = AudioHardeningDoubleBox(1_000.0)
+        coordinator.uptimeProviderForTesting = { uptime.value }
+        let applyCount = AudioHardeningCounter()
+        coordinator.sessionActivationOverrideForTesting = { _, _ in
+            applyCount.increment()
+            return true
+        }
+        coordinator.sharedAirPodsRouteStateOverrideForTesting = { .headphoneConnectedWaitingForStereo }
+
+        XCTAssertTrue(coordinator.ensureActive(profile: .sharedAirPods, intent: .tabletopFarField))
+        XCTAssertEqual(applyCount.value, 1)
+        XCTAssertEqual(coordinator.effectiveProfile, .sharedAirPods)
+
+        let routeChangeNotifications = AudioHardeningCounter()
+        coordinator.onRouteDidChange = { routeChangeNotifications.increment() }
+
+        uptime.advance(by: 1.0) // move outside the self-apply suppression window
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue
+        )
+        XCTAssertEqual(applyCount.value, 1, "Mono HFP waiting must not re-run apply() while already configured")
+        XCTAssertNotNil(coordinator.fallbackNotice)
+        XCTAssertNotNil(coordinator.sharedAirPodsRecheckTaskForTesting)
+        let recheckTask = coordinator.sharedAirPodsRecheckTaskForTesting
+        XCTAssertGreaterThanOrEqual(routeChangeNotifications.value, 1)
+
+        // A second newDeviceAvailable notification while the recheck watcher is alive must not
+        // thrash apply() again.
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue
+        )
+        XCTAssertEqual(applyCount.value, 1)
+
+        coordinator.deactivate()
+        XCTAssertTrue(recheckTask?.isCancelled ?? false)
+        XCTAssertNil(coordinator.sharedAirPodsRecheckTaskForTesting)
+        XCTAssertNil(coordinator.fallbackNotice)
+        XCTAssertFalse(coordinator.isSessionDesiredActive)
+        XCTAssertFalse(coordinator.isSessionActive)
+        XCTAssertFalse(coordinator.isSessionConfiguredForEffectiveProfileForTesting)
+    }
+
+    @MainActor
+    func testDualRouteEligibilityMismatchReappliesOnRouteConfigurationChange() {
+        let coordinator = AudioSessionCoordinator()
+        let uptime = AudioHardeningDoubleBox(2_000.0)
+        coordinator.uptimeProviderForTesting = { uptime.value }
+        let eligible = AudioHardeningBoolBox(true)
+        coordinator.eligibleSecondaryDeviceOverrideForTesting = { eligible.value }
+        let applyCount = AudioHardeningCounter()
+        coordinator.sessionActivationOverrideForTesting = { _, _ in
+            applyCount.increment()
+            return true
+        }
+
+        coordinator.apply(profile: .dualRouteWhisper, intent: .tabletopFarField)
+        XCTAssertEqual(applyCount.value, 1)
+        XCTAssertTrue(coordinator.isDualRouteActive)
+
+        uptime.advance(by: 1.0)
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue
+        )
+        XCTAssertEqual(applyCount.value, 1, "Matching dual-route hardware must not re-apply")
+
+        eligible.value = false
+        coordinator.handleRouteChangeNotification(
+            reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue
+        )
+        XCTAssertEqual(applyCount.value, 2, "Route configuration changes must re-evaluate dual-route eligibility")
+        coordinator.deactivate()
+    }
+
+    // MARK: - AudioPlaybackPipeline
+
+    private func makePipeline() -> AudioHardeningPlaybackEnv {
+        let store = AudioEngineStateStore()
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.playback.audio")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.playback.dsp")
+        let pipeline = AudioPlaybackPipeline(
+            stateStore: store,
+            audioQueue: audioQueue,
+            dspQueue: dspQueue,
+            echoShield: AdaptiveEchoShield()
+        )
+        return AudioHardeningPlaybackEnv(
+            pipeline: pipeline,
+            store: store,
+            audioQueue: audioQueue,
+            dspQueue: dspQueue
+        )
+    }
+
+    func testBargeFadeInterruptedByNewChunkRestoresMixerVolumeAndKeepsFreshAudio() {
+        let env = makePipeline()
+        let mixerBox = AudioHardeningMixerBox()
+        env.audioQueue.sync {
+            mixerBox.volume = 1.0
+        }
+        env.store.withLockUnchecked { state in
+            state.speakerLane.turnActive = true
+            state.speakerLane.pendingChunks = [Data([1, 2, 3, 4])]
+            state.speakerLane.pendingSamples = 2
+        }
+
+        let fadedVolume = env.audioQueue.sync { () -> Float in
+            env.pipeline.beginBargeFadeFlushOnQueue(
+                mixer: mixerBox.mixer,
+                originalVolume: 1.0,
+                fadeMs: 300
+            )
+            return mixerBox.volume
+        }
+        XCTAssertLessThan(fadedVolume, 1.0)
+        XCTAssertGreaterThan(fadedVolume, 0.0)
+
+        // A fresh TTS chunk arriving during the fade completes the pending barge flush
+        // (enqueueLivePCM24kOnQueue calls finishPendingBargeFlushOnQueue before appending).
+        env.audioQueue.sync {
+            env.pipeline.finishPendingBargeFlushOnQueue()
+        }
+        XCTAssertEqual(env.audioQueue.sync { mixerBox.volume }, 1.0, accuracy: 0.0001)
+        let anyOldLaneActive = env.store.withLockUnchecked { state in
+            state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
+        }
+        XCTAssertFalse(anyOldLaneActive)
+
+        // New audio scheduled after the interrupted fade must survive the old fade deadline.
+        env.store.withLockUnchecked { state in
+            state.speakerLane.generation &+= 1
+            state.speakerLane.turnActive = true
+            state.speakerLane.pendingChunks = [Data([0x10, 0x20])]
+            state.speakerLane.pendingSamples = 1
+        }
+        Thread.sleep(forTimeInterval: 0.35)
+
+        XCTAssertEqual(env.audioQueue.sync { mixerBox.volume }, 1.0, accuracy: 0.0001)
+        let freshAudioIntact = env.store.withLockUnchecked { state in
+            state.speakerLane.turnActive && state.speakerLane.pendingChunks == [Data([0x10, 0x20])]
+        }
+        XCTAssertTrue(freshAudioIntact)
+    }
+
+    func testCancelPendingBargeFlushRestoresVolumeWithoutDelayedFadeSteps() {
+        let env = makePipeline()
+        let mixerBox = AudioHardeningMixerBox()
+        env.audioQueue.sync {
+            mixerBox.volume = 1.1
+        }
+        let fadedVolume = env.audioQueue.sync { () -> Float in
+            env.pipeline.beginBargeFadeFlushOnQueue(
+                mixer: mixerBox.mixer,
+                originalVolume: 1.1,
+                fadeMs: 300
+            )
+            return mixerBox.volume
+        }
+        XCTAssertLessThan(fadedVolume, 1.1)
+
+        env.audioQueue.sync {
+            env.pipeline.cancelPendingBargeFlushOnQueue(restoreVolume: true)
+        }
+        XCTAssertEqual(env.audioQueue.sync { mixerBox.volume }, 1.1, accuracy: 0.0001)
+
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertEqual(env.audioQueue.sync { mixerBox.volume }, 1.1, accuracy: 0.0001)
+    }
+
+    func testRestoredExtractedBurstPreservesPayloadAndOddByteOrdering() {
+        let env = makePipeline()
+        env.store.withLockUnchecked { state in
+            state.speakerLane.generation = 9
+            state.speakerLane.turnActive = true
+            state.speakerLane.oddByteRemainder = 0xAB
+            state.speakerLane.pendingChunks = []
+            state.speakerLane.pendingSamples = 0
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.restoreExtractedBurstOnQueue(
+                kind: .speaker,
+                expectedGeneration: 9,
+                wasAlreadyActive: false,
+                payload: Data([0x01, 0x02, 0x03, 0x04])
+            )
+        }
+
+        let lane = env.store.withLockUnchecked { $0.speakerLane }
+        XCTAssertEqual(lane.generation, 9)
+        XCTAssertFalse(lane.turnActive)
+        XCTAssertNil(lane.oddByteRemainder)
+        XCTAssertEqual(lane.pendingChunks.first, Data([0x01, 0x02, 0x03, 0x04, 0xAB]))
+        XCTAssertEqual(lane.pendingSamples, 2)
+
+        // Mismatched generations must never mutate a newer lane.
+        env.store.withLockUnchecked { state in
+            state.speakerLane.generation = 10
+            state.speakerLane.pendingChunks = []
+            state.speakerLane.pendingSamples = 0
+        }
+        env.audioQueue.sync {
+            env.pipeline.restoreExtractedBurstOnQueue(
+                kind: .speaker,
+                expectedGeneration: 9,
+                wasAlreadyActive: true,
+                payload: Data([0x05, 0x06])
+            )
+        }
+        let untouched = env.store.withLockUnchecked { state in
+            state.speakerLane.pendingChunks.isEmpty
+                && state.speakerLane.pendingSamples == 0
+                && state.speakerLane.generation == 10
+        }
+        XCTAssertTrue(untouched)
+    }
+
+    func testStaleReplayCompletionCannotClearNewerReplayState() {
+        let env = makePipeline()
+        let stale = AudioHardeningCounter()
+        let fresh = AudioHardeningCounter()
+
+        env.store.withLockUnchecked { state in
+            state.replayGeneration = 4
+            state.isExternalPlaying = true
+            state.pendingReplayCompletion = { stale.increment() }
+        }
+
+        // Buffer completion carrying an older replay generation is ignored.
+        env.audioQueue.sync {
+            env.pipeline.finishReplayBufferOnQueue(expectedGeneration: 3)
+        }
+        XCTAssertEqual(stale.value, 0)
+        let stillPending = env.store.withLockUnchecked { state in
+            state.isExternalPlaying && state.pendingReplayCompletion != nil
+        }
+        XCTAssertTrue(stillPending)
+
+        // Matching generation completes once and clears pending state.
+        env.store.withLockUnchecked { state in
+            state.pendingReplayCompletion = { fresh.increment() }
+        }
+        env.audioQueue.sync {
+            env.pipeline.finishReplayBufferOnQueue(expectedGeneration: 4)
+        }
+        XCTAssertEqual(fresh.value, 1)
+        XCTAssertEqual(stale.value, 0)
+        let cleared = env.store.withLockUnchecked { state in
+            !state.isExternalPlaying && state.pendingReplayCompletion == nil
+        }
+        XCTAssertTrue(cleared)
+
+        // stopReplay() invalidates the generation and drains the displaced completion once.
+        let stopped = AudioHardeningCounter()
+        env.store.withLockUnchecked { state in
+            state.isExternalPlaying = true
+            state.pendingReplayCompletion = { stopped.increment() }
+        }
+        env.audioQueue.sync {
+            env.pipeline.stopReplayOnQueue()
+        }
+        XCTAssertEqual(stopped.value, 1)
+        let stoppedGeneration = env.store.withLockUnchecked { $0.replayGeneration }
+
+        env.audioQueue.sync {
+            env.pipeline.finishReplayBufferOnQueue(expectedGeneration: stoppedGeneration - 1)
+        }
+        XCTAssertEqual(stopped.value, 1)
+        XCTAssertFalse(env.store.withLockUnchecked { $0.isExternalPlaying })
+    }
+
+    func testPlayWavDataDisplacesPendingCompletionEvenWithoutHost() {
+        let env = makePipeline()
+        let displaced = AudioHardeningCounter()
+        let current = AudioHardeningCounter()
+
+        env.store.withLockUnchecked { state in
+            state.replayGeneration = 2
+            state.isExternalPlaying = true
+            state.pendingReplayCompletion = { displaced.increment() }
+        }
+
+        env.audioQueue.sync {
+            env.pipeline.playWavDataOnQueue(
+                Data(),
+                playbackRate: 1.0,
+                bus: .defaultBus,
+                onComplete: { current.increment() }
+            )
+        }
+
+        XCTAssertEqual(displaced.value, 1)
+        XCTAssertEqual(current.value, 1)
+        let state = env.store.withLockUnchecked { state in
+            (state.replayGeneration, state.isExternalPlaying, state.pendingReplayCompletion == nil)
+        }
+        XCTAssertEqual(state.0, 3)
+        XCTAssertFalse(state.1)
+        XCTAssertTrue(state.2)
+    }
+}

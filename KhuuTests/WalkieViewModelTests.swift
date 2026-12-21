@@ -306,6 +306,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
         var autoCompletePlayback: Bool = true
         var lastPlaybackRate: Float? = nil
         var lastPlaybackBus: AudioOutputBus? = nil
+        var lastPlayWavCompletion: (@Sendable () -> Void)? = nil
         var manualWavBase64: String? = nil
         var stopExportCount: Int = 0
     }
@@ -324,6 +325,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     var playWavCallCount: Int { lock.withLockUnchecked { $0.playWavCallCount } }
     var lastPlaybackRate: Float? { lock.withLockUnchecked { $0.lastPlaybackRate } }
     var lastPlaybackBus: AudioOutputBus? { lock.withLockUnchecked { $0.lastPlaybackBus } }
+    var lastPlayWavCompletion: (@Sendable () -> Void)? { lock.withLockUnchecked { $0.lastPlayWavCompletion } }
     var stopExportCount: Int { lock.withLockUnchecked { $0.stopExportCount } }
 
     func setAutoCompletePlayback(_ enabled: Bool) {
@@ -364,6 +366,7 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
         let shouldComplete = lock.withLockUnchecked { state -> Bool in
             state.lastPlaybackRate = playbackRate
             state.lastPlaybackBus = bus
+            state.lastPlayWavCompletion = onComplete
             state.playWavCallCount += 1
             return state.autoCompletePlayback
         }
@@ -1422,6 +1425,197 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isSending)
         XCTAssertEqual(env.engine.startCaptureCount, 0)
         XCTAssertTrue(env.ws.presences.isEmpty)
+    }
+
+    // MARK: - Sprint 5: Stale Audio Callback Epochs
+
+    private func makeCaptureFrameEvent(levelNormalized: Double) -> CaptureFrameEvent {
+        CaptureFrameEvent(
+            framesBase64: [],
+            sampleRate: 24_000,
+            frameRms: max(0.01, levelNormalized),
+            noiseFloor: 0.01,
+            gateOpen: true,
+            shielded: false,
+            shieldReason: .open,
+            peak: Float(levelNormalized),
+            clippedSamples: 0,
+            clippingRatio: 0,
+            levelNormalized: levelNormalized,
+            speechConfidence: 0.9,
+            rejectedNoiseConfidence: 0.02,
+            isAmbientNoisy: false
+        )
+    }
+
+    func testStaleAudioCallbacksFromPriorRecordingCannotCorruptActiveRecording() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        let staleFrameHandler = env.engine.onCaptureFrame
+        let staleErrorHandler = env.engine.onEngineError
+        XCTAssertNotNil(staleFrameHandler)
+        XCTAssertNotNil(staleErrorHandler)
+
+        vm.cancelVoiceRecording()
+        XCTAssertFalse(vm.isRecordingVoice)
+
+        // Start a second recording in the same room/session: only the epoch changes.
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertEqual(env.engine.startCaptureCount, 2)
+        let stopCountBeforeStale = env.engine.stopCaptureCount
+
+        staleFrameHandler?(makeCaptureFrameEvent(levelNormalized: 0.85))
+        staleErrorHandler?("Stale microphone failure from previous lease")
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertTrue(vm.isRecordingVoice, "Stale lease error must not cancel the active PTT")
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
+        XCTAssertFalse(vm.isVoiceDetected)
+        XCTAssertEqual(env.engine.stopCaptureCount, stopCountBeforeStale)
+
+        // Fresh callbacks bound to the active recording epoch still update the meter.
+        env.engine.onCaptureFrame?(makeCaptureFrameEvent(levelNormalized: 0.7))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.audioLevel, 0.7, accuracy: 0.001)
+        XCTAssertTrue(vm.isVoiceDetected)
+
+        vm.cancelVoiceRecording()
+        XCTAssertFalse(vm.isRecordingVoice)
+    }
+
+    func testStaleAudioErrorFromPreviousRoomCannotSurfaceInNewRoom() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        let staleErrorHandler = env.engine.onEngineError
+        XCTAssertNotNil(staleErrorHandler)
+
+        await vm.joinRoom(code: "NEW666")
+        XCTAssertEqual(vm.room?.roomCode, "NEW666")
+        XCTAssertFalse(vm.isRecordingVoice)
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        let stopCountBeforeStale = env.engine.stopCaptureCount
+
+        staleErrorHandler?("Stale error from old room")
+        try? await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertTrue(vm.isRecordingVoice)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(env.engine.stopCaptureCount, stopCountBeforeStale)
+        vm.cancelVoiceRecording()
+    }
+
+    func testStaleReplayCompletionCannotClearNewerReplayState() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        env.engine.setAutoCompletePlayback(false)
+        let msg = WalkieMessage(
+            id: "m-replay-stale",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi",
+            translatedText: "สวัสดี",
+            clientCreatedAtMs: 1000
+        )
+
+        await vm.replayMessage(msg, slow: true)
+        XCTAssertEqual(vm.replayingMessageId, msg.id)
+        XCTAssertTrue(vm.replayingSlow)
+        let staleCompletion = env.engine.lastPlayWavCompletion
+        XCTAssertNotNil(staleCompletion)
+
+        // Supersede with a second replay of the same message (new replay generation).
+        await vm.replayMessage(msg, slow: false)
+        XCTAssertEqual(vm.replayingMessageId, msg.id)
+        XCTAssertFalse(vm.replayingSlow)
+        let activeCompletion = env.engine.lastPlayWavCompletion
+        XCTAssertNotNil(activeCompletion)
+        XCTAssertEqual(env.engine.playWavCallCount, 2)
+
+        staleCompletion?()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.replayingMessageId, msg.id, "Stale completion must not clear newer replay")
+        XCTAssertFalse(vm.replayingSlow)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 0)
+
+        activeCompletion?()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(vm.replayingMessageId)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+    }
+
+    func testStopReplayInvalidatesPendingWavCompletionBeforeNextReplay() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        env.engine.setAutoCompletePlayback(false)
+        let first = WalkieMessage(
+            id: "m-first",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "One",
+            translatedText: "หนึ่ง",
+            clientCreatedAtMs: 1000
+        )
+        let second = WalkieMessage(
+            id: "m-second",
+            senderUid: "p1",
+            senderSlot: .partner,
+            senderName: "May",
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Two",
+            translatedText: "สอง",
+            clientCreatedAtMs: 2000
+        )
+
+        await vm.replayMessage(first, slow: false)
+        let staleCompletion = env.engine.lastPlayWavCompletion
+        XCTAssertNotNil(staleCompletion)
+        vm.stopReplay()
+        XCTAssertNil(vm.replayingMessageId)
+
+        await vm.replayMessage(second, slow: true)
+        XCTAssertEqual(vm.replayingMessageId, second.id)
+        let activeCompletion = env.engine.lastPlayWavCompletion
+        XCTAssertNotNil(activeCompletion)
+
+        staleCompletion?()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.replayingMessageId, second.id)
+        XCTAssertTrue(vm.replayingSlow)
+
+        activeCompletion?()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(vm.replayingMessageId)
+        XCTAssertFalse(vm.replayingSlow)
     }
 
 }

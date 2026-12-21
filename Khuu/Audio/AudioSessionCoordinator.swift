@@ -88,6 +88,10 @@ final class AudioSessionCoordinator {
     /// Test seam so unit tests on headless CI Simulators can deterministically control
     /// whether `apply(profile:intent:)` succeeds or fails without depending on host audio hardware.
     var sessionActivationOverrideForTesting: ((KhuuAudioProfile, AudioCaptureIntent) -> Bool)? = nil
+    /// Test seams for deterministic route-state and clock control on headless CI Simulators.
+    var sharedAirPodsRouteStateOverrideForTesting: (() -> AudioRouteController.SharedAirPodsRouteState)? = nil
+    var eligibleSecondaryDeviceOverrideForTesting: (() -> Bool)? = nil
+    var uptimeProviderForTesting: (() -> TimeInterval)? = nil
 
     private let tokenBag = RouteObserverTokenBag()
     private var isSessionConfiguredForEffectiveProfile = false
@@ -106,6 +110,17 @@ final class AudioSessionCoordinator {
     private var isSharedAirPodsSessionConfigured = false
     private var activeActivityTokens: Set<UInt64> = []
     private var nextActivityTokenId: UInt64 = 0
+
+    private func currentUptime() -> TimeInterval {
+        if let provider = uptimeProviderForTesting {
+            return provider()
+        }
+        return ProcessInfo.processInfo.systemUptime
+    }
+
+    var sharedAirPodsRecheckTaskForTesting: Task<Void, Never>? { sharedAirPodsRecheckTask }
+    var micModeProbeCleanupTaskForTesting: Task<Void, Never>? { micModeProbeCleanupTask }
+    var isSessionConfiguredForEffectiveProfileForTesting: Bool { isSessionConfiguredForEffectiveProfile }
 
     init() {
         refreshRouteSnapshot()
@@ -295,12 +310,12 @@ final class AudioSessionCoordinator {
                     lastError = "Audio session unavailable."
                 }
             }
-            lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+            lastSelfApplyUptime = currentUptime()
             onRouteDidChange?()
             return
         }
 
-        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+        lastSelfApplyUptime = currentUptime()
 
         let session = AVAudioSession.sharedInstance()
         do {
@@ -402,7 +417,7 @@ final class AudioSessionCoordinator {
             attemptSessionDeactivation(session: session, context: "apply failure")
         }
 
-        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+        lastSelfApplyUptime = currentUptime()
         refreshRouteSnapshot()
         onRouteDidChange?()
     }
@@ -444,7 +459,7 @@ final class AudioSessionCoordinator {
 
     func setHardwareInputMuted(_ muted: Bool) {
         if #available(iOS 17.0, *) {
-            lastSelfMuteSet = (muted, ProcessInfo.processInfo.systemUptime)
+            lastSelfMuteSet = (muted, currentUptime())
             Self.hardwareMuteQueue.async {
                 try? AVAudioApplication.shared.setInputMuted(muted)
             }
@@ -602,6 +617,9 @@ final class AudioSessionCoordinator {
     }
 
     private func liveSharedAirPodsRouteState() -> AudioRouteController.SharedAirPodsRouteState {
+        if let override = sharedAirPodsRouteStateOverrideForTesting {
+            return override()
+        }
         let session = AVAudioSession.sharedInstance()
         return Self.sharedAirPodsRouteState(
             outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
@@ -723,6 +741,9 @@ final class AudioSessionCoordinator {
     }
 
     private func hasEligibleSecondaryDevice(session: AVAudioSession) -> Bool {
+        if let override = eligibleSecondaryDeviceOverrideForTesting {
+            return override()
+        }
         let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE, .usbAudio]
         let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio]
         let hasInput = session.availableInputs?.contains(where: { inputPorts.contains($0.portType) }) ?? false
@@ -948,25 +969,26 @@ final class AudioSessionCoordinator {
         )
     }
 
-    private func handleRouteChangeNotification(reasonRaw: UInt?) {
+    func handleRouteChangeNotification(reasonRaw: UInt?) {
         let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
         let prevSig = currentRouteSignature()
         refreshRouteSnapshot()
         let nextSig = currentRouteSignature()
 
-        // Suppress duplicate self-triggered bursts right after apply() when hardware route did not change
-        if let reason, (reason == .categoryChange || reason == .override) {
-            let elapsed = ProcessInfo.processInfo.systemUptime - lastSelfApplyUptime
+        // Suppress duplicate self-triggered bursts right after apply() when the hardware route
+        // signature did not actually change. This must cover every reason: re-activating the
+        // session during Shared AirPods fallback/A2DP negotiation can surface as
+        // newDeviceAvailable/routeConfigurationChange and otherwise loop apply().
+        if reason != nil {
+            let elapsed = currentUptime() - lastSelfApplyUptime
             if elapsed < 0.35 && prevSig == nextSig {
                 return
             }
         }
 
-        // Re-evaluate DualRoute Whisper when secondary earbuds connect or disconnect
-        if activeProfile == .dualRouteWhisper,
-           isSessionDesiredActive,
-           let reason,
-           (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) {
+        // Re-evaluate DualRoute Whisper whenever the eligible secondary hardware no longer
+        // matches the configured dual-route state, regardless of the route-change reason.
+        if activeProfile == .dualRouteWhisper, isSessionDesiredActive {
             let eligible = hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
             if eligible != isDualRouteActive {
                 apply(profile: .dualRouteWhisper, intent: activeCaptureIntent)
@@ -981,6 +1003,7 @@ final class AudioSessionCoordinator {
             let justConnected = reason == .newDeviceAvailable
             switch routeState {
             case .stereoReady:
+                cancelSharedAirPodsRechecks()
                 if effectiveProfile != .sharedAirPods {
                     apply(profile: .sharedAirPods, intent: activeCaptureIntent)
                     return
@@ -992,14 +1015,26 @@ final class AudioSessionCoordinator {
                     return
                 }
             case .headphoneConnectedWaitingForStereo:
-                if effectiveProfile != .sharedAirPods || justConnected {
+                if effectiveProfile != .sharedAirPods || (justConnected && sharedAirPodsRecheckTask == nil) {
                     apply(profile: .sharedAirPods, intent: activeCaptureIntent)
+                    return
+                }
+                if sharedAirPodsRecheckTask == nil {
+                    isSharedAirPodsStereoReady = false
+                    fallbackNotice = "Switching AirPods to stereo (A2DP)…"
+                    // Session is already configured for Shared AirPods; watch the HFP -> A2DP
+                    // negotiation instead of re-running apply() on every route notification.
+                    scheduleSharedAirPodsRecheck()
+                    onRouteDidChange?()
                     return
                 }
             case .noHeadphoneOutput:
                 if effectiveProfile == .sharedAirPods {
                     apply(profile: .sharedAirPods, intent: activeCaptureIntent)
                     return
+                }
+                if sharedAirPodsRecheckTask == nil && isSharedAirPodsSessionConfigured {
+                    scheduleSharedAirPodsRecheck()
                 }
             }
         }
@@ -1013,7 +1048,7 @@ final class AudioSessionCoordinator {
     private func handleHardwareMuteNotification(_ muted: Bool) {
         if let last = lastSelfMuteSet,
            last.muted == muted,
-           (ProcessInfo.processInfo.systemUptime - last.uptime) < 0.35 {
+           (currentUptime() - last.uptime) < 0.35 {
             lastSelfMuteSet = nil
             return
         }

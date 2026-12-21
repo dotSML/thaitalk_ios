@@ -276,7 +276,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         pendingBargeFlushRestoreVolume = nil
     }
 
-    private func finishPendingBargeFlushOnQueue() {
+    func finishPendingBargeFlushOnQueue() {
         guard pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil else { return }
         let mixer = pendingBargeFlushMixer
         let restoreVolume = pendingBargeFlushRestoreVolume
@@ -436,12 +436,56 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             setFlushWorkItem(nil, for: targetKind)
             schedulePendingLaneBuffersOnQueue(kind: targetKind)
         } else if flushWorkItem(for: targetKind) == nil {
-            let item = DispatchWorkItem { [weak self] in
-                self?.setFlushWorkItem(nil, for: targetKind)
-                self?.schedulePendingLaneBuffersOnQueue(kind: targetKind)
+            schedulePendingFlushOnQueue(
+                kind: targetKind,
+                delayMs: Int(max(60, cushionMs))
+            )
+        }
+    }
+
+    private func schedulePendingFlushOnQueue(kind: PlaybackLaneKind, delayMs: Int) {
+        guard flushWorkItem(for: kind) == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.setFlushWorkItem(nil, for: kind)
+            self.schedulePendingLaneBuffersOnQueue(kind: kind)
+        }
+        setFlushWorkItem(item, for: kind)
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(max(10, delayMs)), execute: item)
+    }
+
+    private func hasPendingLiveAudioOnQueue(kind: PlaybackLaneKind) -> Bool {
+        stateStore.withLockUnchecked { state in
+            let lane = self.laneState(in: &state, for: kind)
+            return !lane.pendingChunks.isEmpty || lane.oddByteRemainder != nil
+        }
+    }
+
+    private func schedulePendingFlushRetryOnQueue(kind: PlaybackLaneKind, delayMs: Int = 60) {
+        guard hasPendingLiveAudioOnQueue(kind: kind) else { return }
+        schedulePendingFlushOnQueue(kind: kind, delayMs: delayMs)
+    }
+
+    /// Puts an already-extracted burst back at the head of its lane without reordering the
+    /// odd-byte remainder. Must run on audioQueue.
+    func restoreExtractedBurstOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        wasAlreadyActive: Bool,
+        payload: Data
+    ) {
+        stateStore.withLockUnchecked { state in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == expectedGeneration else { return }
+            lane.turnActive = wasAlreadyActive
+            var restoredPayload = payload
+            if let remainder = lane.oddByteRemainder {
+                restoredPayload.append(remainder)
+                lane.oddByteRemainder = nil
             }
-            setFlushWorkItem(item, for: targetKind)
-            audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(max(60, cushionMs))), execute: item)
+            lane.pendingChunks.insert(restoredPayload, at: 0)
+            lane.pendingSamples += restoredPayload.count / 2
+            self.setLaneState(lane, in: &state, for: kind)
         }
     }
 
@@ -449,7 +493,10 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         guard let host = self.host else { return }
         do {
             let eng = try host.ensureEnginePreparedOnQueue()
-            guard eng.isRunning else { return }
+            guard eng.isRunning else {
+                schedulePendingFlushRetryOnQueue(kind: kind)
+                return
+            }
         } catch {
             host.emitEngineError("Playback engine error: \(error.localizedDescription)")
             return
@@ -526,21 +573,17 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             )
         }
 
-        let rollbackExtractedBurst: (UInt64, Bool) -> Void = { expectedGeneration, wasAlreadyActive in
-            self.stateStore.withLockUnchecked { state in
-                var lane = self.laneState(in: &state, for: kind)
-                guard lane.generation == expectedGeneration else { return }
-                lane.turnActive = wasAlreadyActive
-                self.setLaneState(lane, in: &state, for: kind)
-            }
-        }
-
         guard let burst else { return }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(burst.sampleCount)),
               let outPtr = buffer.floatChannelData?[0] else {
-            // Extraction already consumed pendingChunks and set turnActive; roll back so a
-            // transient allocation failure cannot wedge the lane/speaker echo shield forever.
-            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
+            // Extraction already consumed pendingChunks and set turnActive; restore the burst so a
+            // transient allocation failure cannot wedge the lane/speaker echo shield or drop audio.
+            restoreExtractedBurstOnQueue(
+                kind: kind,
+                expectedGeneration: burst.expectedGeneration,
+                wasAlreadyActive: burst.wasAlreadyActive,
+                payload: burst.payload
+            )
             return
         }
 
@@ -563,7 +606,16 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
 
         guard let runningEngine = engine, runningEngine.isRunning else {
-            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
+            // The engine may stop asynchronously between preparation and commit (route/config
+            // change). Restore the extracted burst instead of dropping the turn's audio and
+            // schedule a short retry so the pending lane cannot wedge without a timer.
+            restoreExtractedBurstOnQueue(
+                kind: kind,
+                expectedGeneration: burst.expectedGeneration,
+                wasAlreadyActive: burst.wasAlreadyActive,
+                payload: burst.payload
+            )
+            schedulePendingFlushRetryOnQueue(kind: kind)
             return
         }
         let (committed, speakerAudible): (Bool, Bool) = stateStore.withLockUnchecked { state -> (Bool, Bool) in
@@ -800,7 +852,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         performLivePlaybackFlushStopOnQueue(mixer: nil, restoringVolume: nil)
     }
 
-    private func beginBargeFadeFlushOnQueue(
+    func beginBargeFadeFlushOnQueue(
         mixer: AVAudioMixerNode,
         originalVolume: Float,
         fadeMs: Double
@@ -1112,18 +1164,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
             node.play()
             node.scheduleBuffer(playbackBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                guard let self else { return }
-                let nowMs = Self.monotonicNowMs()
-                let completion = self.stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
-                    guard state.replayGeneration == expectedGen else { return nil }
-                    // externalPlaybackEndedAtMs already drives AdaptiveEchoShield decay.
-                    state.isExternalPlaying = false
-                    state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
-                    let cb = state.pendingReplayCompletion
-                    state.pendingReplayCompletion = nil
-                    return cb
-                }
-                completion?()
+                self?.finishReplayBufferOnQueue(expectedGeneration: expectedGen)
             }
         } catch {
             stateStore.withLockUnchecked { state in
@@ -1135,6 +1176,22 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             host.emitEngineError("Replay failed: \(error.localizedDescription)")
             onComplete?()
         }
+    }
+
+    /// Ignores late buffer completions from superseded replays so they cannot clear a newer
+    /// replay's pending completion or echo-shield state. Must run on audioQueue.
+    func finishReplayBufferOnQueue(expectedGeneration: UInt64) {
+        let nowMs = Self.monotonicNowMs()
+        let completion = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            guard state.replayGeneration == expectedGeneration else { return nil }
+            // externalPlaybackEndedAtMs already drives AdaptiveEchoShield decay.
+            state.isExternalPlaying = false
+            state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+            let cb = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            return cb
+        }
+        completion?()
     }
 
     func stopReplayOnQueue() {
