@@ -238,6 +238,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var playedWavCount: Int { lock.withLockUnchecked { $0.playedWavCount } }
     var stopAllCount: Int { lock.withLockUnchecked { $0.stopAllCount } }
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
+    var isMuted: Bool { lock.withLockUnchecked { $0.isMuted } }
     var configs: [AudioCaptureConfig] { lock.withLockUnchecked { $0.configs } }
     var lastConfig: AudioCaptureConfig? { configs.last }
     var enqueuedPCM16: [RecordedPCM16Enqueue] { lock.withLockUnchecked { $0.enqueuedPCM16 } }
