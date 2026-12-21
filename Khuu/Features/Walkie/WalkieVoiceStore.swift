@@ -37,7 +37,9 @@ public final class WalkieVoiceStore {
     @ObservationIgnored private var sendGeneration: UInt64 = 0
     @ObservationIgnored private var activeSendToken: UInt64? = nil
     @ObservationIgnored private var didActivateAudioRouteForWalkie: Bool = false
-    @ObservationIgnored private var recordingCapTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var recordingCapTask: Task<Void, Never>?
+    /// Test seam for the manual PCM capture cap; production defaults to 60 s.
+    @ObservationIgnored internal var recordingCapDurationMs: Int = 60_000
     @ObservationIgnored private var voiceAutoPlaySyncTask: Task<Void, Never>?
     @ObservationIgnored private var lastAutoPlayedMessageId: String? = nil
     @ObservationIgnored private var replayGeneration: UInt64 = 0
@@ -213,6 +215,9 @@ public final class WalkieVoiceStore {
                 Task { @MainActor [weak self] in
                     guard let self, self.roomStore.roomSessionId == expectedSession else { return }
                     self.roomStore.errorMessage = msg
+                    if self.isRecordingVoice || self.isStartingRecording {
+                        self.cancelVoiceRecording(sendPresence: true)
+                    }
                 }
             }
         )
@@ -226,14 +231,17 @@ public final class WalkieVoiceStore {
         isRecordingVoice = true
         ws.sendPresence(.speaking)
 
-        // Automatically finalize at the 60s manual PCM capture buffer cap.
+        // Automatically finalize at the manual PCM capture buffer cap.
+        let capDurationMs = recordingCapDurationMs
         recordingCapTask?.cancel()
         recordingCapTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(60))
+            try? await Task.sleep(for: .milliseconds(capDurationMs))
             guard !Task.isCancelled, let self,
                   self.roomStore.roomSessionId == expectedSession,
                   self.isRecordingVoice else { return }
-            await self.finishVoiceRecording(speakerMemory: speakerMemoryForCap)
+            // Clear the reference first and never cancel the task currently running the upload.
+            self.recordingCapTask = nil
+            await self.finishVoiceRecordingInternal(speakerMemory: speakerMemoryForCap, cancelCapTask: false)
         }
     }
 
@@ -272,8 +280,14 @@ public final class WalkieVoiceStore {
     }
 
     public func finishVoiceRecording(speakerMemory: SpeakerMemory) async {
-        recordingCapTask?.cancel()
-        recordingCapTask = nil
+        await finishVoiceRecordingInternal(speakerMemory: speakerMemory, cancelCapTask: true)
+    }
+
+    internal func finishVoiceRecordingInternal(speakerMemory: SpeakerMemory, cancelCapTask: Bool) async {
+        if cancelCapTask {
+            recordingCapTask?.cancel()
+            recordingCapTask = nil
+        }
         guard isRecordingVoice, let room = roomStore.room, let token = roomStore.activeMemberToken else { return }
         let expectedSession = roomStore.roomSessionId
         let expectedLease = audioEngineLease
@@ -298,7 +312,12 @@ public final class WalkieVoiceStore {
         }
         guard roomStore.roomSessionId == expectedSession else { return }
         maybeDeactivateAudioSessionIfIdle()
-        guard let wavBase64 else { return }
+        guard let wavBase64 else {
+            if roomStore.roomSessionId == expectedSession {
+                roomStore.errorMessage = "No audio was captured. Hold to talk and try again."
+            }
+            return
+        }
 
         let target = WalkieMessageStore.targetLanguage(for: roomStore.myLang, partnerLanguage: room.partnerLanguage)
         do {

@@ -15,6 +15,9 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
         var ttsGenders: [SpeakerGender] = []
         var postedMessageIds: [String] = []
         var postedMemberTokens: [String] = []
+        var voiceTurnDelayMs: Int = 0
+        var voiceSubmitStartedCount: Int = 0
+        var voiceSubmitObservedCancellation: Bool = false
         var baseURLString: String = "https://khuu.test"
         var lastJoinMemberToken: String? = nil
         var createMemberToken: String? = "member-tok-1"
@@ -28,7 +31,13 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     var ttsGenders: [SpeakerGender] { lock.withLockUnchecked { $0.ttsGenders } }
     var postedMessageIds: [String] { lock.withLockUnchecked { $0.postedMessageIds } }
     var postedMemberTokens: [String] { lock.withLockUnchecked { $0.postedMemberTokens } }
+    var voiceSubmitStartedCount: Int { lock.withLockUnchecked { $0.voiceSubmitStartedCount } }
+    var voiceSubmitObservedCancellation: Bool { lock.withLockUnchecked { $0.voiceSubmitObservedCancellation } }
     var lastJoinMemberToken: String? { lock.withLockUnchecked { $0.lastJoinMemberToken } }
+
+    func setVoiceTurnDelay(ms: Int) {
+        lock.withLockUnchecked { $0.voiceTurnDelayMs = ms }
+    }
 
     func setSendDelay(ms: Int, forText text: String? = nil) {
         lock.withLockUnchecked { state in
@@ -65,7 +74,27 @@ private final class FakeWalkieAPI: KhuuAPIProviding, @unchecked Sendable {
     }
 
     func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
-        VoiceTurnResponseDTO(transcript: "spoken", translation: "tx", phonetic: "", alternatives: [])
+        let delayMs = lock.withLockUnchecked { state -> Int in
+            state.voiceSubmitStartedCount += 1
+            return state.voiceTurnDelayMs
+        }
+        if Task.isCancelled {
+            lock.withLockUnchecked { $0.voiceSubmitObservedCancellation = true }
+            throw CancellationError()
+        }
+        if delayMs > 0 {
+            do {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            } catch {
+                lock.withLockUnchecked { $0.voiceSubmitObservedCancellation = true }
+                throw error
+            }
+        }
+        if Task.isCancelled {
+            lock.withLockUnchecked { $0.voiceSubmitObservedCancellation = true }
+            throw CancellationError()
+        }
+        return VoiceTurnResponseDTO(transcript: "spoken", translation: "tx", phonetic: "", alternatives: [])
     }
 
     func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?) {
@@ -277,6 +306,8 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
         var autoCompletePlayback: Bool = true
         var lastPlaybackRate: Float? = nil
         var lastPlaybackBus: AudioOutputBus? = nil
+        var manualWavBase64: String? = nil
+        var stopExportCount: Int = 0
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -293,9 +324,14 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     var playWavCallCount: Int { lock.withLockUnchecked { $0.playWavCallCount } }
     var lastPlaybackRate: Float? { lock.withLockUnchecked { $0.lastPlaybackRate } }
     var lastPlaybackBus: AudioOutputBus? { lock.withLockUnchecked { $0.lastPlaybackBus } }
+    var stopExportCount: Int { lock.withLockUnchecked { $0.stopExportCount } }
 
     func setAutoCompletePlayback(_ enabled: Bool) {
         lock.withLockUnchecked { $0.autoCompletePlayback = enabled }
+    }
+
+    func setManualWavBase64(_ value: String?) {
+        lock.withLockUnchecked { $0.manualWavBase64 = value }
     }
 
     func updateConfig(_ config: AudioCaptureConfig) {}
@@ -306,7 +342,12 @@ private final class StubWalkieAudioEngine: LiveAudioEngineProviding, @unchecked 
     func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
     func clearManualCaptureBuffer() {}
     func exportManualCaptureWavBase64() -> String? { nil }
-    func stopCaptureAndExportManualWavBase64() async -> String? { nil }
+    func stopCaptureAndExportManualWavBase64() async -> String? {
+        lock.withLockUnchecked { state -> String? in
+            state.stopExportCount += 1
+            return state.manualWavBase64
+        }
+    }
     func takeCapturedTurnPCM24k(turnId: Int) -> Data? { nil }
     func startCapture(clearManualBuffer: Bool) {
         lock.withLockUnchecked { $0.startCaptureCount += 1 }
@@ -1244,5 +1285,110 @@ final class WalkieViewModelTests: XCTestCase {
         vm.voiceStore.resetMeter()
         XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
         XCTAssertFalse(vm.isVoiceDetected)
+    }
+
+    // MARK: - Sprint 3 Lifecycle Hardening (Issues 5 & 6)
+
+    func testRecordingCapFinishesAndUploadsWithoutCancellingOwnTask() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        XCTAssertEqual(vm.voiceStore.recordingCapDurationMs, 60_000)
+        vm.voiceStore.recordingCapDurationMs = 50
+        env.engine.setManualWavBase64("UklGRg==")
+        env.api.setVoiceTurnDelay(ms: 120)
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+
+        var spins = 0
+        while vm.messages.isEmpty && spins < 200 {
+            try? await Task.sleep(for: .milliseconds(10))
+            spins += 1
+        }
+
+        XCTAssertEqual(vm.messages.count, 1)
+        XCTAssertEqual(env.api.voiceSubmitStartedCount, 1)
+        XCTAssertFalse(
+            env.api.voiceSubmitObservedCancellation,
+            "Cap task must not cancel the Task running its own upload"
+        )
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertNil(vm.recordingStartedAt)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertNil(vm.voiceStore.recordingCapTask)
+    }
+
+    func testManualFinishCancelsRecordingCapTask() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        vm.voiceStore.recordingCapDurationMs = 5_000
+        env.engine.setManualWavBase64("UklGRg==")
+
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        let capTask = vm.voiceStore.recordingCapTask
+        XCTAssertNotNil(capTask)
+
+        await vm.finishVoiceRecording(speakerMemory: SpeakerMemory())
+
+        XCTAssertTrue(capTask?.isCancelled ?? false)
+        XCTAssertNil(vm.voiceStore.recordingCapTask)
+        XCTAssertEqual(env.api.voiceSubmitStartedCount, 1)
+        XCTAssertEqual(vm.messages.count, 1)
+    }
+
+    func testEngineErrorDuringRecordingCancelsPTTAndSurfacesError() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+        let errorHandler = env.engine.onEngineError
+        XCTAssertNotNil(errorHandler)
+
+        errorHandler?("Microphone failure")
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertNil(vm.recordingStartedAt)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertNil(vm.voiceStore.recordingCapTask)
+        XCTAssertEqual(vm.audioLevel, 0, accuracy: 0.0001)
+        XCTAssertFalse(vm.isVoiceDetected)
+        XCTAssertEqual(vm.errorMessage, "Microphone failure")
+        XCTAssertEqual(env.engine.stopCaptureCount, 1)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
+        XCTAssertEqual(env.ws.presences.last?.rawValue, "online")
+    }
+
+    func testFinishWithNilCapturedAudioSurfacesErrorAndResetsSending() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        env.engine.setManualWavBase64(nil)
+        await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        XCTAssertTrue(vm.isRecordingVoice)
+
+        await vm.finishVoiceRecording(speakerMemory: SpeakerMemory())
+
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(vm.errorMessage, "No audio was captured. Hold to talk and try again.")
+        XCTAssertEqual(env.api.voiceSubmitStartedCount, 0)
+        XCTAssertEqual(env.engine.stopExportCount, 1)
+        XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
     }
 }

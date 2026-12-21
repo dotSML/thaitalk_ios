@@ -198,6 +198,20 @@ public final class TranscriptStageStore {
     }
 
     func clearTranscript() {
+        textWorkGeneration &+= 1
+        replayGeneration &+= 1
+        activePhoneticEnrichTask?.cancel()
+        activePhoneticEnrichTask = nil
+        finalizedHoldTask?.cancel()
+        finalizedHoldTask = nil
+        isHoldingFinalizedTurn = false
+        volatileDebounceTask?.cancel()
+        volatileDebounceTask = nil
+        checkingMeaningTurnId = nil
+        replayingTurnId = nil
+        replayingSlow = false
+        audioEngine.stopReplay()
+        offlineService?.stopSpeaking()
         turns.removeAll()
         committedTurnCount = 0
         turnsRevision &+= 1
@@ -259,9 +273,12 @@ public final class TranscriptStageStore {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let self else { return }
             self.volatileDebounceTask = nil
-            self.activeTurns = self.turnBuffer.getActiveTurns()
-            if self.sessionConnection.isAutoLiveActive {
-                self.syncCarPlaySurfacesHook(false)
+            let nextTurns = self.turnBuffer.getActiveTurns()
+            if nextTurns != self.activeTurns {
+                self.activeTurns = nextTurns
+                if self.sessionConnection.isAutoLiveActive {
+                    self.syncCarPlaySurfacesHook(false)
+                }
             }
         }
     }

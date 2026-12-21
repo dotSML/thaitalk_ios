@@ -1,11 +1,39 @@
 import KhuuCore
 import SwiftUI
 
+/// Pure resolution of a push-to-talk drag gesture release or system cancellation.
+/// A normal `DragGesture.onEnded` can submit; a `@GestureState` reset or lifecycle
+/// resign with `endedNormally == false` must cancel and never submit.
+enum PTTGestureOutcome: Sendable, Equatable {
+    case finishHold
+    case tapLatch
+    case secondTap
+    case cancel
+    case ignore
+
+    static func resolve(
+        startedDuringThisPress: Bool,
+        holdTriggered: Bool,
+        endedNormally: Bool,
+        dragCanceled: Bool,
+        isLatchedActive: Bool
+    ) -> PTTGestureOutcome {
+        if dragCanceled { return .cancel }
+        if startedDuringThisPress {
+            guard endedNormally else { return .cancel }
+            return holdTriggered ? .finishHold : .tapLatch
+        }
+        guard endedNormally, isLatchedActive else { return .ignore }
+        return .secondTap
+    }
+}
+
 /// Bottom dock for one F2F pane: pinned HealthBanner (bottom pane), PTT/hold-to-talk mic bar, Auto Live status bar, and text composer.
 public struct PartnerBottomDockView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     public let lang: LanguageCode
     public let copy: PaneCopy
@@ -48,6 +76,7 @@ public struct PartnerBottomDockView: View {
     @GestureState private var isPressingMic: Bool = false
     @State private var holdTriggered: Bool = false
     @State private var startedDuringThisPress: Bool = false
+    @State private var endedNormally: Bool = false
     @State private var holdTimerTask: Task<Void, Never>?
     @State private var showReadyFlash: Bool = false
     @State private var readyFlashTask: Task<Void, Never>?
@@ -181,10 +210,20 @@ public struct PartnerBottomDockView: View {
         }
         .onChange(of: isPressingMic) { wasPressing, nowPressing in
             if wasPressing && !nowPressing {
-                handleMicPressEndedOrCancelled()
+                // @GestureState resets on both normal release and system cancellation.
+                // Normal release is resolved synchronously in DragGesture.onEnded.
+                if !endedNormally {
+                    resolveMicPress(endedNormally: false)
+                }
+                endedNormally = false
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase != .active else { return }
+            cancelActivePressOnResign()
+        }
         .onDisappear {
+            endedNormally = false
             resetHoldGesture()
             readyFlashTask?.cancel()
             readyFlashTask = nil
@@ -417,6 +456,7 @@ public struct PartnerBottomDockView: View {
                         state = true
                     }
                     .onChanged { _ in
+                        if endedNormally { endedNormally = false }
                         guard !micDisabled && !isConnectingHere else { return }
                         if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered {
                             if isLiveSpeakingHere {
@@ -430,6 +470,10 @@ public struct PartnerBottomDockView: View {
                                 startHoldTimer()
                             }
                         }
+                    }
+                    .onEnded { _ in
+                        endedNormally = true
+                        resolveMicPress(endedNormally: true)
                     }
             )
             .accessibilityElement(children: .combine)
@@ -496,19 +540,33 @@ public struct PartnerBottomDockView: View {
         }
     }
 
-    private func handleMicPressEndedOrCancelled() {
-        let wasStartedHere = startedDuringThisPress
-        let wasHold = holdTriggered
+    private func resolveMicPress(endedNormally: Bool) {
+        let outcome = PTTGestureOutcome.resolve(
+            startedDuringThisPress: startedDuringThisPress,
+            holdTriggered: holdTriggered,
+            endedNormally: endedNormally,
+            dragCanceled: false,
+            isLatchedActive: isManualActiveForThisPane && liveState == .speaking
+        )
         resetHoldGesture()
 
-        guard !isManualBusyElsewhere && !isManualTranslating else { return }
-        if wasStartedHere {
-            if wasHold {
-                onManualPressEnd()
-            }
-        } else if isManualActiveForThisPane && liveState == .speaking {
+        switch outcome {
+        case .finishHold:
+            guard !isManualBusyElsewhere && !isManualTranslating else { return }
+            onManualPressEnd()
+        case .secondTap:
+            guard !isManualBusyElsewhere && !isManualTranslating else { return }
             onManualTap()
+        case .cancel:
+            onCancelManual()
+        case .tapLatch, .ignore:
+            break
         }
+    }
+
+    private func cancelActivePressOnResign() {
+        guard isPressingMic, startedDuringThisPress, !endedNormally else { return }
+        resolveMicPress(endedNormally: false)
     }
 
     private func resetHoldGesture() {

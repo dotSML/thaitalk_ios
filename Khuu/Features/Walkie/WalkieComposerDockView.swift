@@ -4,6 +4,7 @@ import SwiftUI
 /// Walkie-Talkie bottom composer dock: hold-to-talk + tap-latch mic, slide-up cancel, timer, rose halo, and collapsible keyboard.
 public struct WalkieComposerDockView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable public var walkieVM: WalkieViewModel
     public let speakerMemory: SpeakerMemory
     public let copy: WalkieCopy
@@ -14,6 +15,7 @@ public struct WalkieComposerDockView: View {
     @State private var holdTriggered: Bool = false
     @State private var dragCancelActive: Bool = false
     @State private var startedDuringThisPress: Bool = false
+    @State private var endedNormally: Bool = false
     @State private var holdTimerTask: Task<Void, Never>?
     @FocusState private var isComposerFocused: Bool
 
@@ -137,11 +139,20 @@ public struct WalkieComposerDockView: View {
         .onChange(of: isPressingPTT) { wasPressing, nowPressing in
             // System gesture interruption (e.g. notification pull-down, incoming call):
             // @GestureState resets cleanly to false even if DragGesture.onEnded never fires.
+            // Normal release is resolved synchronously in DragGesture.onEnded.
             if wasPressing && !nowPressing {
-                handlePressEndedOrCancelled()
+                if !endedNormally {
+                    resolvePress(endedNormally: false)
+                }
+                endedNormally = false
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            guard newPhase != .active else { return }
+            cancelActivePressOnResign()
+        }
         .onDisappear {
+            endedNormally = false
             resetGestureState()
         }
     }
@@ -209,6 +220,7 @@ public struct WalkieComposerDockView: View {
                     state = true
                 }
                 .onChanged { value in
+                    if endedNormally { endedNormally = false }
                     guard !isSending else { return }
                     if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered && !dragCancelActive {
                         if !voiceStore.isRecordingVoice {
@@ -225,6 +237,10 @@ public struct WalkieComposerDockView: View {
                         dragCancelActive = value.translation.height < -60
                     }
                 }
+                .onEnded { _ in
+                    endedNormally = true
+                    resolvePress(endedNormally: true)
+                }
         )
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
@@ -240,26 +256,31 @@ public struct WalkieComposerDockView: View {
         }
     }
 
-    private func handlePressEndedOrCancelled() {
-        let wasStartedThisPress = startedDuringThisPress
-        let wasHold = holdTriggered
-        let shouldCancel = dragCancelActive
+    private func resolvePress(endedNormally: Bool) {
+        let outcome = PTTGestureOutcome.resolve(
+            startedDuringThisPress: startedDuringThisPress,
+            holdTriggered: holdTriggered,
+            endedNormally: endedNormally,
+            dragCanceled: dragCancelActive,
+            isLatchedActive: voiceStore.isRecordingVoice
+        )
         resetGestureState()
 
-        guard !voiceStore.isSending else { return }
-        if shouldCancel {
-            voiceStore.cancelVoiceRecording()
-            return
-        }
-        if wasStartedThisPress {
-            if wasHold && voiceStore.isRecordingVoice {
-                Task { await voiceStore.finishVoiceRecording(speakerMemory: speakerMemory) }
-            }
-            // If released < 500ms, stay latched in recording mode (tap-to-talk).
-        } else if voiceStore.isRecordingVoice {
-            // Second tap while latched sends the voice message.
+        switch outcome {
+        case .finishHold, .secondTap:
+            guard !voiceStore.isSending else { return }
             Task { await voiceStore.finishVoiceRecording(speakerMemory: speakerMemory) }
+        case .cancel:
+            voiceStore.cancelVoiceRecording()
+        case .tapLatch, .ignore:
+            // If released < 500ms, stay latched in recording mode (tap-to-talk).
+            break
         }
+    }
+
+    private func cancelActivePressOnResign() {
+        guard isPressingPTT, startedDuringThisPress, !endedNormally else { return }
+        resolvePress(endedNormally: false)
     }
 
     private func resetGestureState() {

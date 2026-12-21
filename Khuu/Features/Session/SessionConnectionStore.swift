@@ -801,9 +801,12 @@ public final class SessionConnectionStore {
     func handleAudioInterruption(began: Bool, shouldResume: Bool) {
         if began {
             if isAutoLiveActive {
-                isInterrupted = true
+                stopReplayHook()
                 ws.send(.cancelPlayback(turnId: nil))
-                wasAutoMutedByInterruption = !isMicMuted
+                if !isInterrupted {
+                    wasAutoMutedByInterruption = !isMicMuted
+                }
+                isInterrupted = true
                 capturePausedByInterruption = true
                 isMicMuted = true
                 updateLiveState(.muted)
