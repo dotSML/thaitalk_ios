@@ -758,16 +758,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         expectedSampleRate: Int
     ) {
         let durationMs = Self.pcm16DurationMs(byteCount: pcmByteCount, sampleRate: expectedSampleRate)
-        var frameData = template
-        // Make the backing buffer uniquely mutable once outside the lock so patching the
-        // 4-byte sequence inside the lock never triggers a CoW allocation.
-        frameData.withUnsafeMutableBytes { _ in }
         let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
             guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else { return nil }
             guard state.binaryAudioNegotiated,
                   Self.currentSampleRateLocked(state) == expectedSampleRate else { return nil }
             let nextSequence = state.nextBinaryAudioSequence &+ 1
             state.nextBinaryAudioSequence = nextSequence
+            var frameData = template
             Self.patchBinaryAudioSequenceInPlace(&frameData, sequence: nextSequence)
             state.nextFrameSequence &+= 1
             let buffered = BufferedOutboundFrame(
