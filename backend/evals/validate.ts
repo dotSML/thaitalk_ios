@@ -8,25 +8,33 @@ import {
 } from './lib/cli.ts';
 import { loadDataset } from './lib/dataset.ts';
 import { loadEvalWavBuffer } from './lib/audio.ts';
+import {
+  formatOfflineEvalGateResult,
+  runOfflineEvalGate,
+} from './lib/offlineGate.ts';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const HELP_TEXT = `Khuu eval dataset validator
 
 Usage:
-  npm run eval:validate -- [--dataset <dir>] [--check-audio]
+  npm run eval:validate -- [--dataset <dir>] [--check-audio] [--offline-gate]
 
 Options:
   --dataset <dir>   Dataset directory containing cases/*.jsonl and audio/
                     (default: backend/evals; or KHUU_EVAL_DATA_DIR)
   --check-audio     Require every case with an audio path to have a valid
                     16 kHz mono 16-bit PCM WAV file
+  --offline-gate    Run the deterministic offline regression gate (dataset
+                    schema/hash/pair checks, reference scoring, guardrail
+                    false-positive/rejection fixtures, phonetic contracts,
+                    adapter invariants; no API keys or network calls)
   --help            Show this help
 `;
 
 function main(): void {
   const parsed = parseCliArgs(process.argv.slice(2), {
-    booleans: ['check-audio', 'help'],
+    booleans: ['check-audio', 'offline-gate', 'help'],
     values: ['dataset'],
   });
   if (cliGetBool(parsed, 'help')) {
@@ -79,6 +87,17 @@ function main(): void {
     console.error(`Dataset validation FAILED for ${datasetDir}:`);
     for (const error of errors) console.error(`  - ${error}`);
     process.exitCode = 1;
+    return;
+  }
+
+  if (cliGetBool(parsed, 'offline-gate')) {
+    const gateResult = runOfflineEvalGate(datasetDir);
+    if (!gateResult.ok) {
+      console.error(formatOfflineEvalGateResult(gateResult));
+      process.exitCode = 1;
+      return;
+    }
+    console.log(formatOfflineEvalGateResult(gateResult));
     return;
   }
 

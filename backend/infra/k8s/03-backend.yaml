@@ -39,6 +39,10 @@ spec:
     metadata:
       labels:
         app: khuu
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: "/metrics"
     spec:
       enableServiceLinks: false
       terminationGracePeriodSeconds: 30

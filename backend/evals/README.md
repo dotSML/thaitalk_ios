@@ -13,6 +13,11 @@ cd backend
 npm run eval:validate
 npm run eval:validate -- --dataset /path/to/my-evals --check-audio
 
+# Offline deterministic regression gate (no API keys, network, or live models)
+npx tsx evals/validate.ts --offline-gate
+npm run eval:validate -- --offline-gate
+npm run eval:validate -- --dataset /path/to/my-evals --offline-gate
+
 # 2. List available variants for a tier
 npm run eval -- --list-variants --tier text
 npm run eval -- --list-variants --tier live
@@ -34,6 +39,20 @@ npm run eval -- --tier live --variants soniox_gemini_polish,gemini_live_translat
 ```
 
 `--variants` accepts comma-separated values and may be repeated. See `--help` for all flags.
+
+## Offline deterministic gate
+
+`evals/validate.ts --offline-gate` runs a fail-fast, network-free regression gate over all three seed datasets (`cases/en-th.jsonl`, `cases/et-th.jsonl`, `cases/personal.jsonl`):
+
+- **dataset-schema**: strict `loadDataset` validation (unknown fields/types, duplicate IDs, references, expected statuses), deterministic reload/hash check, required file presence, pair/direction coverage (`en-th`, `et-th`, both directions), and pair counts.
+- **guardrail-false-positive**: every dataset reference plus curated EN/TH/ET safe translations must pass `evaluateTranslationGuardrail`.
+- **guardrail-rejections**: explicit fixtures must be rejected with each expected reason (`empty_output`, `length_ratio`, `script_purity`, `meta_commentary`, `parenthetical_gloss`, `repetition_loop`).
+- **scorer-references**: every reference translation must deterministically score 1.0 chrF with exact match, script purity, and required/glossary/forbidden term checks passing.
+- **scorer-invariants**: curated chrF/normalization/term/script/noop/ET-direction assertions catch scorer regressions independently of provider output.
+- **phonetic-contract**: `STRICT_TRANSLATION_RESPONSE_SCHEMA` keeps the `phonetic`/`alternatives` fields, and `parseTranslationResponse`/`safeParseJsonObject` phonetic parsing stays deterministic; `enrichThaiPhonetics` remains exported without calling it.
+- **adapter-registry**: default text/live variant selection, `apple_offline` rejection, and live model IDs stay intact.
+
+The gate exits non-zero and lists all check failures in a deterministic format. Use it in CI as a fast, API-key-free prerequisite to any live provider eval run.
 
 ## Tiers
 
@@ -180,7 +199,7 @@ Attempt errors are recorded per case and never abort the run unless `--fail-fast
 ```
 backend/evals/
   run.ts                    # main CLI
-  validate.ts               # dataset validator / coverage summary
+  validate.ts               # dataset validator / coverage summary / --offline-gate
   cases/*.jsonl             # seed dataset
   audio/README.md           # recording conversion instructions
   lib/
@@ -190,6 +209,7 @@ backend/evals/
     audio.ts                # RIFF/WAVE validation
     dataset.ts              # strict JSONL validation + hashing
     scorers.ts              # chrF, deterministic checks, WER/CER
+    offlineGate.ts          # fail-fast offline dataset/scorer/guardrail/phonetic gate
     judge.ts                # LLM judge prompt/schema/parser
     report.ts               # aggregates, slices, markdown, baseline diff
     runner.ts               # orchestration (variants/cases/repeats/errors)

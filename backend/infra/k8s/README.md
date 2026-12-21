@@ -9,7 +9,7 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 | `00-namespace.yaml` | — | Creates `khuu` namespace |
 | `01-ddns.yaml` | `default` | `cloudflare-ddns-khuu-sml` keeping `khuu.sml.ee` (`PROXIED="false"`) pointed to the homelab public IP |
 | `02-storage.yaml` | `khuu` | `1Gi` `ReadWriteOnce` `local-path` PVC (`khuu-data`) for `/app/data/khuu.db` (Walkie SQLite WAL) |
-| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. |
+| `03-backend.yaml` | `khuu` | `ConfigMap/khuu-config`, `Deployment/khuu` (`strategy: Recreate`, `docker.io/stenml/khuu`), and `Service/khuu:3000`. Sets `DISABLE_CLIENT_DEV_CONFIG="1"`, `ALLOW_WALKIE_TOKEN_FOR_AI="0"`, and intentionally leaves `SONIOX_WS_URL` / `KHUU_TRANSCRIBE_FALLBACK_MODEL` unset so EU/Global regional hedging and in-code Helium fallback stay active. Pod template carries `prometheus.io/scrape`, `prometheus.io/port`, and `prometheus.io/path` annotations for `GET /metrics`. |
 | `04-ingress.yaml` | `khuu` | Traefik (`kubernetesIngressNGINX`, `ingressClassName: nginx`) + `cert-manager` TLS (`khuu-sml-tls`) with 3600s WebSocket timeouts & 20 MiB upload cap |
 | `secret.example.yaml` | `khuu` | Template for `Secret/khuu-secrets` (`KHUU_API_TOKEN`, `SONIOX_API_KEY`, `GEMINI_API_KEY`, optional `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`). `KHUU_API_TOKEN` is required in production: if blank, the server fails closed (`/api/ready` 503 with `reason`, protected API routes 503, protected WS upgrades rejected) while `/api/health` stays 200. |
 
@@ -21,6 +21,31 @@ Production Kubernetes manifests for deploying **ThaiTalk Khuu** (Node 24 unified
 - SQLite schema upgrades use additive `PRAGMA user_version` migrations only; do not rewrite the PVC database offline without a backup.
 - `ALLOW_WALKIE_TOKEN_FOR_AI` is a temporary staged-rollout bridge: leave `"0"` by default; set to `"1"` only while older clients still send Walkie member tokens to AI/live routes (a throttled warning is logged), then restore `"0"`.
 - Container smoke check (local or CI): `bash backend/scripts/ci/smoke_container.sh` builds the image and verifies `/api/health`, JSON 404 for unknown `/api/*`, fail-closed `/api/ready` without a token, and `/api/ready` 200 + `devConfigEnabled=false` with a token.
+
+## Prometheus Metrics
+
+`Deployment/khuu` exposes `GET /metrics` on port `3000` in Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`). The pod template includes the standard scrape annotations:
+
+```yaml
+annotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "3000"
+  prometheus.io/path: "/metrics"
+```
+
+Access policy:
+
+- Set `METRICS_TOKEN` (or the fallback `KHUU_METRICS_TOKEN`; `METRICS_TOKEN` wins when both are set) in `Secret/khuu-secrets` to require `Authorization: Bearer <token>` with constant-time comparison. With a token configured, Prometheus must send that bearer token (via its scrape `authorization` config or a sidecar proxy).
+- If neither metrics token is set, development/test scrapes are allowed and production scrapes are allowed only from loopback/private client IPs (`127.0.0.0/8`, RFC1918, IPv6 ULA/link-local, IPv4-mapped equivalents). Public production requests are rejected with `403`, so configure a token if Prometheus scrapes through a public/ingress path.
+- `/metrics` is a root path; unknown `/api/*` routes continue to return JSON `404`.
+- Metrics exported: `khuu_live_ttft_ms` and `khuu_turn_translation_duration_ms` histograms (labels `provider`, `language_pair`), `khuu_guardrail_intervention_total` counter (labels `provider`, `reason`, `action`), `khuu_soniox_reconnect_total` counter, `khuu_ws_active_sessions` gauge, and `khuu_walkie_active_rooms` gauge.
+
+Example scrape check from a private host (or with the token when configured):
+
+```bash
+curl -fsS http://<pod-ip>:3000/metrics
+curl -fsS -H "Authorization: Bearer <METRICS_TOKEN>" http://<pod-ip>:3000/metrics
+```
 
 ## Apply Order (`stenmladm@10.73.20.20`)
 

@@ -5,6 +5,12 @@ import {
 } from './shared/utils/translationLogic.ts';
 import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
 import {
+  defaultMetricsRegistry,
+  evaluateMetricsAccess,
+  metricsLanguagePair,
+  type MetricsRegistry,
+} from './metrics.ts';
+import {
   DEFAULT_LIVE_MODEL,
   DEFAULT_LIVE_TTS,
   LIVE_LLM_MODELS,
@@ -145,8 +151,32 @@ export function registerApiRoutes(
   app: Express,
   options: {
     walkieStore?: WalkieStore;
+    metrics?: MetricsRegistry;
+    /** Optional read-only callback for the Walkie room gauge (Wave 3 wiring). */
+    getWalkieActiveRooms?: () => number;
   }
 ): void {
+  const metrics = options.metrics ?? defaultMetricsRegistry;
+  const recordGuardrailIntervention = (provider: string, reason: unknown): void => {
+    metrics.incGuardrailIntervention(
+      provider,
+      typeof reason === 'string' && reason.trim() ? reason : 'other',
+      'rejected'
+    );
+  };
+  const recordTurnDuration = (
+    provider: string,
+    sourceLang: unknown,
+    targetLang: unknown,
+    startedAtMs: number
+  ): void => {
+    metrics.observeTurnTranslationDuration(
+      provider,
+      metricsLanguagePair(sourceLang, targetLang),
+      Math.max(0, Date.now() - startedAtMs)
+    );
+  };
+
   const isAuthorizedForAiOrLive = (req: Request): boolean => {
     if (isAuthorizedApiRequest(req)) return true;
     if (isProductionAuthMisconfigured()) return false;
@@ -174,6 +204,30 @@ export function registerApiRoutes(
     });
     return false;
   };
+
+  app.get('/metrics', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const access = evaluateMetricsAccess(req);
+    if (!access.allowed) {
+      if (access.status === 401) {
+        res.set('WWW-Authenticate', 'Bearer');
+      }
+      res.status(access.status ?? 403).json({
+        error: access.error ?? 'Metrics access denied.',
+        ...(access.authRequired ? { authRequired: true } : {}),
+      });
+      return;
+    }
+    if (options.getWalkieActiveRooms) {
+      try {
+        metrics.setWalkieActiveRooms(options.getWalkieActiveRooms());
+      } catch {
+        // Scraping must not fail because an optional gauge source throws.
+      }
+    }
+    res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.status(200).end(metrics.render());
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -274,6 +328,9 @@ export function registerApiRoutes(
     if (!enforceApiAuth(req, res)) return;
     if (!enforceAiRateLimit(req, res)) return;
     const { signal, cleanup } = createResponseAbortController(res);
+    let metricsSourceLang: unknown;
+    let metricsTargetLang: unknown;
+    let translationStartedAt: number | null = null;
     try {
       const {
         text,
@@ -298,11 +355,21 @@ export function registerApiRoutes(
           .json({ error: 'Message is too long (maximum 2,000 characters).' });
       }
 
+      const partnerForMetrics: PartnerLanguage =
+        partnerLanguage === 'et' ? 'et' : 'en';
+      metricsSourceLang =
+        parseLanguageCode(sourceLang) ??
+        detectPrimaryLanguage(text.trim(), partnerForMetrics);
+      metricsTargetLang =
+        parseLanguageCode(targetLang) ??
+        (metricsSourceLang === 'th' ? partnerForMetrics : 'th');
+      const startedAt = Date.now();
+      translationStartedAt = startedAt;
       const result = await generateNativeTranslation({
         text: text.trim(),
         sourceLang: parseLanguageCode(sourceLang),
         targetLang: parseLanguageCode(targetLang),
-        partnerLanguage: partnerLanguage === 'et' ? 'et' : 'en',
+        partnerLanguage: partnerForMetrics,
         tone: parseTone(tone),
         speakerGender: parseGender(speakerGender, 'neutral'),
         contextHistory: sanitizeIncomingContextHistory(contextHistory, 6),
@@ -316,10 +383,29 @@ export function registerApiRoutes(
       });
 
       if (signal.aborted || res.writableEnded) return;
+      metricsSourceLang = result.detectedSourceLang ?? metricsSourceLang;
+      metricsTargetLang = result.targetLang ?? metricsTargetLang;
+      recordTurnDuration(
+        'gemini',
+        metricsSourceLang,
+        metricsTargetLang,
+        startedAt
+      );
+      translationStartedAt = null;
       return res.json(result);
     } catch (err) {
       if (signal.aborted || res.writableEnded) return;
+      if (translationStartedAt !== null) {
+        recordTurnDuration(
+          'gemini',
+          metricsSourceLang,
+          metricsTargetLang,
+          translationStartedAt
+        );
+        translationStartedAt = null;
+      }
       if (err instanceof TranslationGuardrailError) {
+        recordGuardrailIntervention('gemini', err.reason);
         return res.status(422).json({
           error:
             'Translation was withheld because it failed deterministic safety validation.',
@@ -338,6 +424,20 @@ export function registerApiRoutes(
     if (!enforceAiRateLimit(req, res)) return;
     const { signal, cleanup } = createResponseAbortController(res);
     const startedAt = Date.now();
+    let metricsSourceLang: unknown;
+    let metricsTargetLang: unknown;
+    let pipelineStartedAt: number | null = null;
+    const recordPipelineDuration = (): void => {
+      if (pipelineStartedAt === null) return;
+      const metricStart = pipelineStartedAt;
+      pipelineStartedAt = null;
+      recordTurnDuration(
+        'gemini',
+        metricsSourceLang,
+        metricsTargetLang,
+        metricStart
+      );
+    };
     try {
       const {
         audioBase64,
@@ -396,8 +496,15 @@ export function registerApiRoutes(
       const cleanPartnerProfile = sanitizePartnerProfile(
         partnerProfile ?? partner_profile
       );
+      metricsSourceLang = isAutoSource
+        ? partnerLangForTurn === 'et'
+          ? 'et'
+          : 'en'
+        : cleanSource;
+      metricsTargetLang = cleanTarget;
 
       // Step 1: Accurate speech transcription with automatic hallucination self-healing
+      pipelineStartedAt = Date.now();
       const transcript = await transcribeVoiceAudio({
         audioBase64,
         mimeType: sanitizeAudioMimeType(mimeType),
@@ -414,6 +521,7 @@ export function registerApiRoutes(
       if (signal.aborted || res.writableEnded) return;
 
       if (!transcript || isForeignOrNoiseHallucination(transcript, partnerLangForTurn)) {
+        recordPipelineDuration();
         return res.status(422).json({
           error:
             "Couldn't catch clear speech over the background noise. Hold closer and try again.",
@@ -430,6 +538,8 @@ export function registerApiRoutes(
             ? partnerLangForTurn
             : 'th'
           : cleanTarget;
+      metricsSourceLang = effectiveSource;
+      metricsTargetLang = effectiveTarget;
 
       // Step 2: Native translation with full couple/cultural tone
       const translated = await generateNativeTranslation({
@@ -472,6 +582,7 @@ export function registerApiRoutes(
       }
 
       if (signal.aborted || res.writableEnded) return;
+      recordPipelineDuration();
       return res.json({
         transcript,
         ...translated,
@@ -480,7 +591,9 @@ export function registerApiRoutes(
       });
     } catch (err) {
       if (signal.aborted || res.writableEnded) return;
+      recordPipelineDuration();
       if (err instanceof TranslationGuardrailError) {
+        recordGuardrailIntervention('gemini', err.reason);
         return res.status(422).json({
           error:
             'Translation was withheld because it failed deterministic safety validation.',
@@ -529,6 +642,7 @@ export function registerApiRoutes(
         targetLang: targetForGuard,
       });
       if (!guardVerdict.ok) {
+        recordGuardrailIntervention('gemini', guardVerdict.reason);
         return res.status(422).json({
           error:
             'Speech synthesis aborted: the requested text failed deterministic translation safety validation.',
@@ -550,6 +664,7 @@ export function registerApiRoutes(
     } catch (err) {
       if (signal.aborted || res.writableEnded) return;
       if (err instanceof TranslationGuardrailError) {
+        recordGuardrailIntervention('gemini', err.reason);
         return res.status(422).json({
           error:
             'Speech synthesis aborted: the requested text failed deterministic translation safety validation.',

@@ -4,11 +4,39 @@ import test from 'node:test';
 import express from 'express';
 import { registerApiRoutes, sanitizeAudioMimeType } from './apiRoutes.ts';
 import { securityHeadersMiddleware } from './httpSecurity.ts';
+import {
+  createMetricsRegistry,
+  type MetricsRegistry,
+} from './metrics.ts';
 import { WalkieStore } from './walkieStore.ts';
+
+async function withEnv<T>(
+  overrides: Record<string, string | undefined>,
+  run: () => Promise<T>
+): Promise<T> {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 
 async function withTestServer(
   run: (baseUrl: string) => Promise<void>,
-  options?: { walkieStore?: WalkieStore }
+  options?: {
+    walkieStore?: WalkieStore;
+    metrics?: MetricsRegistry;
+    getWalkieActiveRooms?: () => number;
+  }
 ): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
@@ -18,6 +46,10 @@ async function withTestServer(
 
   registerApiRoutes(app, {
     walkieStore: options?.walkieStore,
+    ...(options?.metrics ? { metrics: options.metrics } : {}),
+    ...(options?.getWalkieActiveRooms
+      ? { getWalkieActiveRooms: options.getWalkieActiveRooms }
+      : {}),
   });
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
@@ -589,4 +621,228 @@ test('Walkie member tokens are rejected on AI routes by default and accepted onl
     if (prevFlag === undefined) delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
     else process.env.ALLOW_WALKIE_TOKEN_FOR_AI = prevFlag;
   }
+});
+
+test('GET /metrics serves Prometheus exposition with scrape headers and walkie gauge', async () => {
+  await withEnv(
+    {
+      NODE_ENV: 'development',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: undefined,
+    },
+    async () => {
+      const registry = createMetricsRegistry();
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/metrics`);
+          assert.equal(res.status, 200);
+          assert.equal(
+            res.headers.get('content-type'),
+            'text/plain; version=0.0.4; charset=utf-8'
+          );
+          assert.equal(res.headers.get('cache-control'), 'no-store');
+          const body = await res.text();
+          assert.match(body, /^# HELP khuu_live_ttft_ms /m);
+          assert.match(body, /^# TYPE khuu_live_ttft_ms histogram$/m);
+          assert.match(body, /^khuu_ws_active_sessions 0$/m);
+          assert.match(body, /^khuu_walkie_active_rooms 4$/m);
+
+          const missing = await fetch(`${baseUrl}/api/not-a-real-route`);
+          assert.equal(missing.status, 404);
+          assert.match(
+            missing.headers.get('content-type') ?? '',
+            /application\/json/
+          );
+        },
+        { metrics: registry, getWalkieActiveRooms: () => 4 }
+      );
+    }
+  );
+});
+
+test('GET /metrics requires bearer token when METRICS_TOKEN or KHUU_METRICS_TOKEN is configured', async () => {
+  await withEnv(
+    {
+      NODE_ENV: 'development',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: 'metrics-secret-token',
+      KHUU_METRICS_TOKEN: undefined,
+    },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const missing = await fetch(`${baseUrl}/metrics`);
+          assert.equal(missing.status, 401);
+          assert.equal(missing.headers.get('cache-control'), 'no-store');
+          assert.equal(missing.headers.get('www-authenticate'), 'Bearer');
+          const missingBody = (await missing.json()) as {
+            error?: string;
+            authRequired?: boolean;
+          };
+          assert.match(missingBody.error ?? '', /Authentication required/);
+          assert.equal(missingBody.authRequired, true);
+
+          const wrong = await fetch(`${baseUrl}/metrics`, {
+            headers: { Authorization: 'Bearer wrong-token' },
+          });
+          assert.equal(wrong.status, 401);
+
+          const ok = await fetch(`${baseUrl}/metrics`, {
+            headers: { Authorization: 'Bearer metrics-secret-token' },
+          });
+          assert.equal(ok.status, 200);
+          assert.match(
+            ok.headers.get('content-type') ?? '',
+            /^text\/plain; version=0\.0\.4; charset=utf-8$/
+          );
+          assert.match(await ok.text(), /^# HELP khuu_ws_active_sessions /m);
+        },
+        { metrics: createMetricsRegistry() }
+      );
+    }
+  );
+
+  await withEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      TRUST_PROXY: '1',
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: 'fallback-metrics-token',
+    },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const missing = await fetch(`${baseUrl}/metrics`);
+          assert.equal(missing.status, 401);
+
+          // Valid token authorizes scrapes even when the client IP is public.
+          const ok = await fetch(`${baseUrl}/metrics`, {
+            headers: {
+              Authorization: 'Bearer fallback-metrics-token',
+              'X-Forwarded-For': '203.0.113.10',
+            },
+          });
+          assert.equal(ok.status, 200);
+        },
+        { metrics: createMetricsRegistry() }
+      );
+    }
+  );
+});
+
+test('GET /metrics in production without token allows private clients and rejects public clients', async () => {
+  await withEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      TRUST_PROXY: '1',
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: undefined,
+    },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const loopback = await fetch(`${baseUrl}/metrics`);
+          assert.equal(loopback.status, 200);
+
+          const privateRes = await fetch(`${baseUrl}/metrics`, {
+            headers: { 'X-Forwarded-For': '10.73.20.15' },
+          });
+          assert.equal(privateRes.status, 200);
+
+          const publicRes = await fetch(`${baseUrl}/metrics`, {
+            headers: { 'X-Forwarded-For': '203.0.113.10' },
+          });
+          assert.equal(publicRes.status, 403);
+          assert.equal(publicRes.headers.get('cache-control'), 'no-store');
+          assert.match(
+            publicRes.headers.get('content-type') ?? '',
+            /application\/json/
+          );
+          const publicBody = (await publicRes.json()) as { error?: string };
+          assert.match(publicBody.error ?? '', /private or loopback/i);
+        },
+        { metrics: createMetricsRegistry() }
+      );
+    }
+  );
+});
+
+test('API routes record guardrail interventions and translation turn durations', async () => {
+  await withEnv(
+    {
+      NODE_ENV: 'development',
+      npm_lifecycle_event: undefined,
+      METRICS_TOKEN: undefined,
+      KHUU_METRICS_TOKEN: undefined,
+      GEMINI_API_KEY: undefined,
+    },
+    async () => {
+      const registry = createMetricsRegistry();
+      await withTestServer(
+        async (baseUrl) => {
+          const ttsRes = await fetch(`${baseUrl}/api/tts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'ความหมายแฝงของคำนี้คือความสุภาพและใช้กับผู้ชายในภาษาไทย',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(ttsRes.status, 422);
+          let body = registry.render();
+          assert.match(
+            body,
+            /^khuu_guardrail_intervention_total\{action="rejected",provider="gemini",reason="meta_commentary"\} 1$/m
+          );
+
+          // Missing provider configuration fails fast, but the attempted
+          // /api/translate and /api/voice-turn turns are still observed.
+          const translateRes = await fetch(`${baseUrl}/api/translate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: 'Hello there',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(translateRes.status, 503);
+          body = registry.render();
+          assert.match(
+            body,
+            /^khuu_turn_translation_duration_ms_count\{language_pair="en-th",provider="gemini"\} 1$/m
+          );
+          assert.match(
+            body,
+            /^khuu_turn_translation_duration_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 1$/m
+          );
+
+          const voiceRes = await fetch(`${baseUrl}/api/voice-turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: 'A'.repeat(64),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(voiceRes.status, 503);
+          body = registry.render();
+          assert.match(
+            body,
+            /^khuu_turn_translation_duration_ms_count\{language_pair="en-th",provider="gemini"\} 2$/m
+          );
+          assert.match(
+            body,
+            /^khuu_turn_translation_duration_ms_bucket\{language_pair="en-th",le="\+Inf",provider="gemini"\} 2$/m
+          );
+        },
+        { metrics: registry }
+      );
+    }
+  );
 });
