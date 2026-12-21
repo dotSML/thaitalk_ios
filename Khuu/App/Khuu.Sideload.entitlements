@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	Sideload profile entitlements for Free Apple ID / SideStore / iloader / Linux
+	xtool builds. Intentionally empty: restricted App Groups and CarPlay
+	entitlements are stripped because free-account provisioning cannot include
+	them, and the app does not use remote push (no aps-environment).
+
+	KhuuSharedWidgetState.swift resolves dynamic App Group candidates at runtime
+	(ALTAppGroups, group.<hostBundleID>, group.ee.personal.khuu) and falls back
+	gracefully when no shared container is available. iloader/SideStore may
+	provision a dynamic App Group during signing; see Wave 3 runtime fallback
+	audit.
+	-->
+</dict>
+</plist>

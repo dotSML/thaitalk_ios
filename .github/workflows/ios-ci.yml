@@ -25,10 +25,18 @@ on:
       - "scripts/ci/**"
   workflow_dispatch:
     inputs:
+      build_profile:
+        description: "Entitlements profile: sideload (Free Apple ID / SideStore / iloader) or signed (full paid entitlements)"
+        required: false
+        default: sideload
+        type: choice
+        options:
+          - sideload
+          - signed
       publish_release:
         description: "Publish GitHub Release + SideStore source.json to GitHub Pages"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -52,10 +60,34 @@ jobs:
       build_number: ${{ steps.meta.outputs.build_number }}
       tag: ${{ steps.meta.outputs.tag }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      build_profile: ${{ steps.profile.outputs.profile }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve build profile
+        id: profile
+        env:
+          INPUT_BUILD_PROFILE: ${{ inputs.build_profile }}
+        run: |
+          set -euo pipefail
+          PROFILE="${INPUT_BUILD_PROFILE:-sideload}"
+          case "${PROFILE}" in
+            sideload)
+              ENTITLEMENTS="Khuu/App/Khuu.Sideload.entitlements"
+              ;;
+            signed)
+              ENTITLEMENTS="Khuu/App/Khuu.entitlements"
+              ;;
+            *)
+              echo "ERROR: Invalid build_profile '${PROFILE}'. Expected 'sideload' or 'signed'." >&2
+              exit 1
+              ;;
+          esac
+          echo "Using build profile: ${PROFILE} (app entitlements: ${ENTITLEMENTS})"
+          echo "profile=${PROFILE}" >> "$GITHUB_OUTPUT"
+          echo "entitlements=${ENTITLEMENTS}" >> "$GITHUB_OUTPUT"
 
       - name: Select newest Xcode 26.2+
         run: |
@@ -86,6 +118,16 @@ jobs:
 
       - name: Generate Xcode project from project.yml
         run: xcodegen generate --spec project.yml
+
+      - name: Validate entitlements and privacy manifests
+        run: |
+          set -euo pipefail
+          plutil -lint \
+            Khuu/App/Khuu.entitlements \
+            Khuu/App/Khuu.Sideload.entitlements \
+            KhuuWidgets/KhuuWidgets.entitlements \
+            Khuu/App/PrivacyInfo.xcprivacy \
+            KhuuWidgets/PrivacyInfo.xcprivacy
 
       - name: Run KhuuCore SwiftPM parity tests
         run: swift test --package-path Packages/KhuuCore
@@ -134,6 +176,9 @@ jobs:
           echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
 
       - name: Run KhuuTests on iOS 26.2+ Simulator
+        env:
+          BUILD_PROFILE: ${{ steps.profile.outputs.profile }}
+          PROFILE_ENTITLEMENTS: ${{ steps.profile.outputs.entitlements }}
         run: |
           set -euo pipefail
           SIM_UDID="$(xcrun simctl list devices available iPhone --json | python3 -c '
@@ -156,7 +201,12 @@ jobs:
           print(candidates[0][2])
           ')"
           echo "Selected Simulator UDID: ${SIM_UDID}"
+          echo "Test build profile: ${BUILD_PROFILE}"
           rm -rf "${RUNNER_TEMP}/KhuuTests.xcresult"
+          ENTITLEMENTS_ARGS=()
+          if [[ "${BUILD_PROFILE}" == "sideload" ]]; then
+            ENTITLEMENTS_ARGS=(CODE_SIGN_ENTITLEMENTS="${PROFILE_ENTITLEMENTS}")
+          fi
           xcodebuild test \
             -project Khuu.xcodeproj \
             -scheme Khuu \
@@ -165,7 +215,8 @@ jobs:
             -resultBundlePath "${RUNNER_TEMP}/KhuuTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" \
+            ${ENTITLEMENTS_ARGS[@]+"${ENTITLEMENTS_ARGS[@]}"}
 
       - name: Upload KhuuTests xcresult on failure
         if: failure()
@@ -180,6 +231,8 @@ jobs:
         env:
           META_VERSION: ${{ steps.meta.outputs.version }}
           META_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          BUILD_PROFILE: ${{ steps.profile.outputs.profile }}
+          PROFILE_ENTITLEMENTS: ${{ steps.profile.outputs.entitlements }}
         run: |
           set -euo pipefail
           ARCHIVE_PATH="${RUNNER_TEMP}/Khuu.xcarchive"
@@ -187,6 +240,17 @@ jobs:
           rm -rf "${ARCHIVE_PATH}" "${PAYLOAD_DIR}" dist
           mkdir -p dist
 
+          echo "Archive build profile: ${BUILD_PROFILE}"
+          # Sideload builds override both app and widget targets to the empty
+          # Khuu.Sideload.entitlements so Free Apple ID / SideStore / iloader
+          # signing never inherits restricted entitlements. Signed builds keep
+          # project.yml's target-specific full entitlements (Khuu.entitlements
+          # and KhuuWidgets.entitlements); the CI archive stays unsigned for
+          # packaging/verification until signing credentials are provided.
+          ARCHIVE_ENTITLEMENTS_ARGS=()
+          if [[ "${BUILD_PROFILE}" == "sideload" ]]; then
+            ARCHIVE_ENTITLEMENTS_ARGS=(CODE_SIGN_ENTITLEMENTS="${PROFILE_ENTITLEMENTS}")
+          fi
           xcodebuild archive \
             -project Khuu.xcodeproj \
             -scheme Khuu \
@@ -198,7 +262,8 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=NO
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            ${ARCHIVE_ENTITLEMENTS_ARGS[@]+"${ARCHIVE_ENTITLEMENTS_ARGS[@]}"}
 
           mkdir -p "${PAYLOAD_DIR}"
           cp -R "${ARCHIVE_PATH}/Products/Applications/Khuu.app" "${PAYLOAD_DIR}/"

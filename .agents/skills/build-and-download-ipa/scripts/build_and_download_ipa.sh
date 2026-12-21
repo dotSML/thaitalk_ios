@@ -26,6 +26,7 @@ EXPLICIT_VERSION=""
 REUSE_LATEST="false"
 PUBLISH_RELEASE="true"
 DRY_RUN="false"
+BUILD_PROFILE="${KHUU_BUILD_PROFILE:-sideload}"
 
 usage() {
   cat <<EOF
@@ -36,7 +37,7 @@ Default release flow:
      (unless --no-bump/--version).
   2. Stages and commits ALL local changes to '${BRANCH}'.
   3. Pushes '${BRANCH}' to origin, then dispatches ios-ci.yml with
-     publish_release=true for the new commit.
+     publish_release=true and build_profile=${BUILD_PROFILE} for the new commit.
   4. Waits for the dispatched workflow run, then downloads + SHA-256 verifies
      the resulting IPA into:
        ${OUT_DIR}/Khuu.ipa
@@ -52,6 +53,9 @@ Options:
   --no-publish      Build without publishing a GitHub Release/SideStore feed
                     (implies --no-commit and skips backend deploy; dispatches
                     workflow_dispatch artifact build)
+  --profile PROFILE Entitlements profile: sideload (Free Apple ID/SideStore/
+                    iloader; empty Khuu.Sideload.entitlements) or signed (full
+                    Khuu.entitlements App Groups + CarPlay). Default: sideload
   --reuse-latest    Reuse the latest succeeded ios-ci.yml run for the target commit
                     instead of dispatching a new build
   --dry-run         Print the release/build plan without committing, pushing,
@@ -61,6 +65,7 @@ Options:
 Environment overrides:
   KHUU_GH_REPO              GitHub repository in owner/name format (default: dotSML/thaitalk_ios)
   KHUU_RELEASE_BRANCH       Release branch to commit/push and build (default: main)
+  KHUU_BUILD_PROFILE        Entitlements profile: sideload|signed (default: sideload)
   KHUU_BACKEND_DEPLOY_HOST  SSH target for kubectl (default: stenmladm@10.73.20.20)
   KHUU_BACKEND_NAMESPACE    Kubernetes namespace (default: khuu)
   KHUU_BACKEND_DEPLOYMENT   Kubernetes deployment (default: khuu)
@@ -94,6 +99,14 @@ while [[ $# -gt 0 ]]; do
       RELEASE_MODE="false"
       shift
       ;;
+    --profile)
+      if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "ERROR: --profile requires 'sideload' or 'signed'." >&2
+        exit 1
+      fi
+      BUILD_PROFILE="$2"
+      shift 2
+      ;;
     --reuse-latest)
       REUSE_LATEST="true"
       shift
@@ -125,6 +138,15 @@ fi
 if [[ "${RELEASE_MODE}" != "true" && ( -n "${EXPLICIT_VERSION}" || "${NO_BUMP}" == "true" ) ]]; then
   echo "ERROR: --version/--no-bump require the release flow (do not combine with --no-commit/--no-publish)." >&2
   exit 1
+fi
+if [[ "${BUILD_PROFILE}" != "sideload" && "${BUILD_PROFILE}" != "signed" ]]; then
+  echo "ERROR: --profile must be 'sideload' or 'signed' (got '${BUILD_PROFILE}')." >&2
+  exit 1
+fi
+if [[ "${BUILD_PROFILE}" == "signed" ]]; then
+  PROFILE_ENTITLEMENTS="Khuu/App/Khuu.entitlements"
+else
+  PROFILE_ENTITLEMENTS="Khuu/App/Khuu.Sideload.entitlements"
 fi
 
 for cmd in git gh python3; do
@@ -234,10 +256,11 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
     else
       echo "[DRY-RUN] Would update MARKETING_VERSION in project.yml to ${NEW_VERSION}."
     fi
+    echo "[DRY-RUN] Build profile: ${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})."
     echo "[DRY-RUN] Would stage ALL local changes: git add -A"
     echo "[DRY-RUN] Would commit with message: chore(release): v${NEW_VERSION}"
     echo "[DRY-RUN] Would push: git push origin HEAD:${BRANCH}"
-    echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true) and download dist/Khuu.ipa."
+    echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true, build_profile=${BUILD_PROFILE}) and download dist/Khuu.ipa."
     echo "[DRY-RUN] Would check the deployed backend image on ${BACKEND_DEPLOY_HOST}; if backend image inputs changed, would build/push ${BACKEND_IMAGE_REPO}:sha-<new-short> and roll out deployment/${BACKEND_DEPLOYMENT} in namespace ${BACKEND_NAMESPACE}."
     exit 0
   fi
@@ -284,9 +307,9 @@ print(m.group(1))
 ')"
 
 if [[ "${RELEASE_MODE}" == "true" ]]; then
-  echo "==> Target: pushed ${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}"
+  echo "==> Target: pushed ${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}, build_profile=${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})"
 else
-  echo "==> Target: origin/${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}"
+  echo "==> Target: origin/${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}, build_profile=${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})"
 fi
 
 RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
@@ -582,9 +605,9 @@ fi
 
 if [[ "${DRY_RUN}" == "true" ]]; then
   if [[ -n "${RUN_ID}" ]]; then
-    echo "[DRY-RUN] Would use existing run #${RUN_NUMBER} (ID ${RUN_ID}, tag v${BASE_VERSION}-build.${RUN_NUMBER})."
+    echo "[DRY-RUN] Would use existing run #${RUN_NUMBER} (ID ${RUN_ID}, tag v${BASE_VERSION}-build.${RUN_NUMBER}, build_profile=${BUILD_PROFILE})."
   else
-    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref ${BRANCH} -f publish_release=${PUBLISH_RELEASE}"
+    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref ${BRANCH} -f publish_release=${PUBLISH_RELEASE} -f build_profile=${BUILD_PROFILE}"
   fi
   exit 0
 fi
@@ -592,8 +615,8 @@ fi
 if [[ -z "${RUN_ID}" ]]; then
   RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
   PREV_MAX_ID="$(find_run max_id)"
-  echo "==> Dispatching fresh ${WORKFLOW_FILE} build on ${BRANCH} (publish_release=${PUBLISH_RELEASE})..."
-  gh workflow run "${WORKFLOW_FILE}" -R "${GH_REPO}" --ref "${BRANCH}" -f "publish_release=${PUBLISH_RELEASE}"
+  echo "==> Dispatching fresh ${WORKFLOW_FILE} build on ${BRANCH} (publish_release=${PUBLISH_RELEASE}, build_profile=${BUILD_PROFILE})..."
+  gh workflow run "${WORKFLOW_FILE}" -R "${GH_REPO}" --ref "${BRANCH}" -f "publish_release=${PUBLISH_RELEASE}" -f "build_profile=${BUILD_PROFILE}"
 
   echo "==> Waiting for GitHub Actions to create the new run..."
   for _ in $(seq 1 30); do
@@ -658,4 +681,4 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
 else
   echo "==> Backend: skipped (build-only mode)"
 fi
-echo "==> Done! Commit ${SHORT_SHA} | Run #${RUN_NUMBER} (${RUN_ID}) | Tag ${TAG} | IPA: ${OUT_DIR}/Khuu.ipa"
+echo "==> Done! Commit ${SHORT_SHA} | Run #${RUN_NUMBER} (${RUN_ID}) | Tag ${TAG} | Profile ${BUILD_PROFILE} | IPA: ${OUT_DIR}/Khuu.ipa"

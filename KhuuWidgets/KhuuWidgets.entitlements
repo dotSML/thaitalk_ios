@@ -2,6 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Intentionally empty (zero App Groups / paid entitlements) for Free Apple ID / iloader / SideStore signing compatibility. -->
+	<!--
+	Full / signed paid Apple Developer profile widget entitlements.
+
+	KhuuWidgets must share the App Group container "group.ee.personal.khuu"
+	with the Khuu app to read KhuuSharedWidgetPayload
+	(Khuu/Shared/KhuuSharedWidgetState.swift).
+
+	Sideload builds override CODE_SIGN_ENTITLEMENTS with the empty
+	Khuu/App/Khuu.Sideload.entitlements (see .github/workflows/ios-ci.yml) so
+	Free Apple ID / SideStore / iloader signing does not receive restricted
+	App Groups entitlements. Wave 3 project.yml profile wiring should split the
+	widget target to an empty sideload entitlements file as well.
+	-->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.ee.personal.khuu</string>
+	</array>
 </dict>
 </plist>

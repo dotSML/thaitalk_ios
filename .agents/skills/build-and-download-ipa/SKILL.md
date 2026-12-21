@@ -84,6 +84,12 @@ rollout, and verifies `/api/health` and `/api/ready`.
    - `--no-publish` — build without publishing a GitHub Release/SideStore feed;
      implies `--no-commit` and skips backend deploy; downloads the `Khuu-ipa`
      workflow artifact.
+   - `--profile sideload|signed` — choose the entitlements profile forwarded to
+     `ios-ci.yml` as `build_profile` (default: `sideload`). `sideload` applies the
+     empty `Khuu/App/Khuu.Sideload.entitlements` (Free Apple ID / SideStore /
+     iloader safe); `signed` keeps the full `Khuu/App/Khuu.entitlements` App
+     Groups + CarPlay entitlements and `KhuuWidgets/KhuuWidgets.entitlements`.
+     Can also be set with `KHUU_BUILD_PROFILE`.
    - `--reuse-latest` — reuse a successful `ios-ci.yml` run for the target commit
      when available.
    - `--dry-run` — print the release/build plan (including the backend check and
@@ -97,9 +103,13 @@ rollout, and verifies `/api/health` and `/api/ready`.
    - Stages all local changes with `git add -A`, commits with
      `chore(release): v<new-version>`, and pushes `HEAD:main` to `origin`.
    - Dispatches `ios-ci.yml` via `workflow_dispatch` with
-     `publish_release=true` for the new commit; main pushes alone only build and
-     upload the IPA artifact, and publishing is gated on the Linux contract /
-     backend verification job plus macOS build/test jobs.
+     `publish_release=true` and `build_profile=<sideload|signed>` (default
+     `sideload`) for the new commit; main pushes alone only build and upload the
+     IPA artifact, and publishing is gated on the Linux contract / backend
+     verification job plus macOS build/test jobs. Sideload builds override
+     `CODE_SIGN_ENTITLEMENTS` with the empty sideload plist; signed builds leave
+     the full signed entitlements in place while CI still archives unsigned for
+     packaging/verification.
    - Waits for the dispatched run and downloads the exact release tag
      `v<MARKETING_VERSION>-build.<RUN_NUMBER>` via
      `scripts/linux/install_local_ipa.sh` (strict SHA-256 verification against
@@ -128,6 +138,7 @@ rollout, and verifies `/api/health` and `/api/ready`.
 3. **Verify and report.**
    Confirm `dist/Khuu.ipa` exists and report:
    - Bumped version and release commit SHA (and that the working tree is clean)
+   - Build profile used (`sideload` or `signed`) and entitlement file
    - GitHub Actions run ID and release tag (e.g. `v1.9.62-build.20`)
    - Local file path (`dist/Khuu.ipa`) with clickable `file://` link, file size,
      and verified SHA-256

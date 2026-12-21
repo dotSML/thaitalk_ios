@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	KhuuWidgets privacy manifest.
+
+	The widget extension only renders live translation state shared by the Khuu
+	app through the App Group JSON payload / shared Keychain fallback and
+	ActivityKit attributes (KhuuSharedWidgetState.swift,
+	KhuuLiveActivityAttributes.swift, KhuuCarPlayLiveWidget.swift,
+	KhuuLiveActivityWidget.swift). It does not call any required-reason API
+	(UserDefaults, file timestamps, system boot time, disk space, or active
+	keyboards) and does not transmit data off device or collect data.
+	-->
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array/>
+</dict>
+</plist>
