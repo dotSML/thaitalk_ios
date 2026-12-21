@@ -578,8 +578,13 @@ export function resolveLaneAwareTurnLanguages(params: {
   }
 
   if (params.lane === 'partner') {
-    if (hasThai && !hasLatin) {
-      return { sourceLang: 'th', targetLang: params.partnerLang };
+    if (hasThai) {
+      // Pure Thai or a Thai-matrix code-switched turn ("ไป The Mall กัน") mis-tagged
+      // into the partner lane must still translate th -> partner, while genuinely
+      // partner-language utterances with Thai loanwords stay partner -> th.
+      if (detectPrimaryLanguage(trimmed, params.partnerLang) === 'th') {
+        return { sourceLang: 'th', targetLang: params.partnerLang };
+      }
     }
     return { sourceLang: params.partnerLang, targetLang: 'th' };
   }
@@ -3222,8 +3227,8 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
         : `Warm, friendly, natural conversational ${partnerName} suited for a group table conversation.`
       : params.tone === 'polite'
       ? partnerName === 'Estonian'
-        ? 'Polite, respectful everyday speech suited for a group gathering (in Thai: ครับ/นะครับ for a male speaker, ค่ะ/คะ/นะคะ for a female speaker, or natural polite Thai without forced gendered particles when gender is neutral; in Estonian: natural polite phrasing).'
-        : 'Polite, respectful everyday speech suited for a group gathering (in Thai: ครับ/นะครับ for a male speaker, ค่ะ/คะ/นะคะ for a female speaker, or natural polite Thai without forced gendered particles when gender is neutral).'
+        ? 'Polite, respectful everyday speech suited for a group gathering (in Thai: statements ครับ/ค่ะ, questions ครับ/คะ, soft requests นะครับ/นะคะ by speaker gender — never mix male and female particles, or natural polite Thai without forced gendered particles when gender is neutral; in Estonian: natural polite phrasing).'
+        : 'Polite, respectful everyday speech suited for a group gathering (in Thai: statements ครับ/ค่ะ, questions ครับ/คะ, soft requests นะครับ/นะคะ by speaker gender — never mix male and female particles, or natural polite Thai without forced gendered particles when gender is neutral).'
       : `Natural, friendly group-gathering conversational speech (in Thai: match ครับ/นะครับ for male or ค่ะ/คะ/นะคะ for female speakers when polite particles fit, or use relaxed natural Bangkok Thai particles like นะ/เลย/อะ when casual or neutral).`
     : params.directionLock === 'to-partner'
     ? params.tone === 'couple'
@@ -3237,13 +3242,13 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
       : `Relaxed, friendly casual everyday spoken ${partnerName}.`
     : params.tone === 'couple'
     ? partnerName === 'Estonian'
-      ? 'Warm, affectionate, natural everyday couple speech (in Thai: use natural couple pronouns เค้า/เธอ or natural pronoun omission and soft particles like นะ / จัง / เลย / อ่ะ — avoid stiff คุณ/ฉัน or formal ครับ/ค่ะ; in Estonian: warm everyday "sina" phrasing).'
-      : 'Warm, affectionate, natural everyday couple speech (use natural couple pronouns เค้า/เธอ or natural pronoun omission and soft Thai particles like นะ / จัง / เลย / อ่ะ — avoid stiff คุณ/ฉัน or formal ครับ/ค่ะ).'
+      ? 'Warm, affectionate, natural everyday couple speech (in Thai: use natural couple pronouns เค้า/เธอ or natural pronoun omission and soft particles like นะ / จัง / เลย / อ่ะ — avoid stiff คุณ/ฉัน or formal ครับ/ค่ะ in casual couple talk, though respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers; in Estonian: warm everyday "sina" phrasing).'
+      : 'Warm, affectionate, natural everyday couple speech (use natural couple pronouns เค้า/เธอ or natural pronoun omission and soft Thai particles like นะ / จัง / เลย / อ่ะ — avoid stiff คุณ/ฉัน or formal ครับ/ค่ะ in casual couple talk, though respectful ครับ/ค่ะ endings remain allowed when addressing elders or strangers).'
     : params.tone === 'polite'
     ? partnerName === 'Estonian'
-      ? 'Polite, gentle, respectful everyday speech (proper ครับ/นะครับ for male or ค่ะ/คะ/นะคะ for female in Thai; respectful "teie" where appropriate in Estonian).'
-      : 'Polite, gentle, respectful everyday speech (proper ครับ/นะครับ for male speaker or ค่ะ/คะ/นะคะ for female speaker in Thai).'
-    : 'Relaxed, friendly casual everyday speech (natural particles like นะ / เลย / อะ in Thai — no formal ครับ/ค่ะ).';
+      ? 'Polite, gentle, respectful everyday speech (in Thai: statements ครับ male / ค่ะ female, questions ครับ male / คะ female, soft requests นะครับ / นะคะ; never mix male and female particles; in Estonian: respectful "teie" where appropriate).'
+      : 'Polite, gentle, respectful everyday speech (in Thai: statements ครับ male / ค่ะ female, questions ครับ male / คะ female, soft requests นะครับ / นะคะ; never mix male and female particles).'
+    : 'Relaxed, friendly casual everyday speech (natural particles like นะ / เลย / อะ in Thai — no formal ครับ/ค่ะ in casual peer talk, though respectful endings remain allowed with elders).';
 
   const outputVerb = isTextOnly ? 'Output' : 'Speak';
   const outputVerbLower = isTextOnly ? 'output' : 'speak';
@@ -3269,10 +3274,10 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
 
   const enSpeakerParticleRule =
     params.enSpeakerGender === 'male'
-      ? 'The speaker is male (polite: ครับ/นะครับ; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ครับ; casual: relaxed นะ/เลย/อะ without formal ครับ).'
+      ? 'The speaker is male (polite: statements ครับ, questions ครับ, soft requests นะครับ; never use female ค่ะ/คะ; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ครับ in casual couple talk, though respectful ครับ/ค่ะ remain allowed with elders; casual: relaxed นะ/เลย/อะ without formal ครับ).'
       : params.enSpeakerGender === 'female'
-      ? 'The speaker is female (polite: ค่ะ/คะ/นะคะ; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ค่ะ; casual: relaxed นะ/เลย/อะ without formal ค่ะ).'
-      : 'Keep Thai pronouns and particles natural (polite: นะครับ/นะคะ; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ครับ/ค่ะ; casual: relaxed นะ/เลย/อะ).';
+      ? 'The speaker is female (polite: statements ค่ะ, questions คะ, soft requests นะคะ; never use male ครับ; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ค่ะ in casual couple talk, though respectful ครับ/ค่ะ remain allowed with elders; casual: relaxed นะ/เลย/อะ without formal ค่ะ).'
+      : 'Keep Thai pronouns and particles natural (polite: statements ครับ/ค่ะ, questions ครับ/คะ, soft requests นะครับ/นะคะ — never mix male and female particles; couple: warm เค้า/เธอ and soft นะ/จัง/เลย without stiff ครับ/ค่ะ in casual couple talk, though respectful endings remain allowed with elders; casual: relaxed นะ/เลย/อะ).';
 
   const thSpeakerRole =
     params.thSpeakerGender === 'male'
@@ -3330,6 +3335,11 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
   if (params.partnerLang === 'et' && params.directionLock !== 'to-th') {
     parts.push(
       `6. For Estonian output, ${isTextOnly ? 'write' : 'speak'} idiomatic, native Estonian (never Finnish)${isTextOnly ? '.' : ' with clear Estonian pronunciation.'}`
+    );
+  }
+  if (params.partnerLang === 'et' && params.directionLock !== 'to-partner') {
+    parts.push(
+      '6b. For Estonian → Thai output, render spoken Estonian particles/fillers naturally (noh → softener like นะ/นี่นะ, eks → tag question ใช่ไหม/หรือเปล่า, ju → emphasis แล้ว/เลย/นี่ไง); translate "kas" questions with Thai question particles (ไหม/หรือเปล่า) and preserve "?"; map "sina" to natural singular เธอ/แก/นาย per register and "teie" to respectful คุณ/พวกคุณ; adapt Estonian number/currency conventions naturally (poolteist → หนึ่งลูกครึ่ง or หนึ่งชั่วโมงครึ่ง as fitting, decimal comma 3,50 € → 3.50 ยูโร, euros → ยูโร) while preserving exact numeric values.'
     );
   }
 

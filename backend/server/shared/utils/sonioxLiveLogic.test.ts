@@ -351,6 +351,32 @@ test('buildSonioxToGeminiLiveSystemInstruction and turn prompt align couple/poli
     thToEt,
     '[Translate Thai -> Estonian | tone: couple]\n<source_utterance lang="th" target="et">กินข้าวหรือยังคะ</source_utterance>'
   );
+
+  const politeEtToThSys = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-th',
+  });
+  assert.match(politeEtToThSys, /statements ครับ male \/ ค่ะ female/);
+  assert.match(politeEtToThSys, /questions ครับ male \/ คะ female/);
+  assert.match(politeEtToThSys, /soft requests นะครับ \/ นะคะ/);
+  assert.match(politeEtToThSys, /never mix male and female particles/);
+  assert.match(politeEtToThSys, /Estonian → Thai/);
+  assert.match(politeEtToThSys, /noh/);
+  assert.match(politeEtToThSys, /eks/);
+  assert.match(politeEtToThSys, /poolteist/);
+  assert.match(politeEtToThSys, /decimal comma/);
+  assert.match(politeEtToThSys, /euros/);
+
+  const coupleEtToThSys = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'couple',
+    enSpeakerGender: 'female',
+    thSpeakerGender: 'male',
+  });
+  assert.match(coupleEtToThSys, /respectful ครับ\/ค่ะ endings remain allowed when addressing elders/);
 });
 
 test('resolveSonioxGeminiSlotPlan and pickSonioxGeminiSlotForTurn match Turn-by-Turn voices in Auto Live', () => {
@@ -1441,6 +1467,35 @@ test('resolveLaneAwareTurnLanguages re-routes pure script mismatches while keepi
       partnerLang: 'en',
     }),
     { sourceLang: 'th', targetLang: 'en' }
+  );
+  // Thai-matrix code-switching mis-tagged into the partner lane must re-route th -> partner
+  assert.deepEqual(
+    resolveLaneAwareTurnLanguages({
+      text: 'ไป The Mall กัน',
+      lane: 'partner',
+      direction: 'auto',
+      partnerLang: 'en',
+    }),
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.deepEqual(
+    resolveLaneAwareTurnLanguages({
+      text: 'ไป The Mall กัน',
+      lane: 'partner',
+      direction: 'auto',
+      partnerLang: 'et',
+    }),
+    { sourceLang: 'th', targetLang: 'et' }
+  );
+  // Partner-language matrix with a Thai loanword/fragment stays partner -> th
+  assert.deepEqual(
+    resolveLaneAwareTurnLanguages({
+      text: "Let's go to The Mall กับเพื่อน",
+      lane: 'partner',
+      direction: 'auto',
+      partnerLang: 'en',
+    }),
+    { sourceLang: 'en', targetLang: 'th' }
   );
 });
 

@@ -13,6 +13,8 @@ import {
   STRICT_TRANSLATION_RESPONSE_SCHEMA,
   TranslationGuardrailError,
   buildNativeTtsStyle,
+  buildThaiPhoneticSystemInstruction,
+  enrichThaiPhonetics,
   generateNativeTranslation,
   polishRegisterTranslation,
   streamLiveTextTranslation,
@@ -2219,6 +2221,44 @@ test('STRICT_TRANSLATION_RESPONSE_SCHEMA includes parsed phonetic/alternatives f
     'target_lang',
     'translation',
   ]);
+});
+
+test('enrichThaiPhonetics uses Estonian orthography guidance for et and English tone-mark guidance for en', async () => {
+  const etInstruction = buildThaiPhoneticSystemInstruction('et');
+  assert.match(etInstruction, /Estonian/);
+  assert.match(etInstruction, /õ, ä, ö, ü/);
+  assert.match(etInstruction, /hyphenated syllables/);
+  assert.match(etInstruction, /stress/i);
+  assert.match(etInstruction, /"khop-'khun mak"/);
+  assert.doesNotMatch(etInstruction, /[íěá]/u);
+
+  const enInstruction = buildThaiPhoneticSystemInstruction('en');
+  assert.match(enInstruction, /English phonetic reading/);
+  assert.match(enInstruction, /tone marks/);
+  assert.match(enInstruction, /"kít-těung jang loei ná"/);
+  assert.notEqual(etInstruction, enInstruction);
+
+  const calls: Array<{ model: string; config?: Record<string, unknown> }> = [];
+  const phonetic = await enrichThaiPhonetics({
+    thaiText: 'ขอบคุณมาก',
+    partnerLanguage: 'et',
+    aiClient: {
+      models: {
+        generateContent: async (req: unknown) => {
+          const payload = req as {
+            model: string;
+            config?: Record<string, unknown>;
+          };
+          calls.push(payload);
+          return { text: JSON.stringify({ phonetic: 'khop-khun mak' }) };
+        },
+      },
+    },
+  });
+  assert.equal(phonetic.phonetic, 'khop-khun mak');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.model, 'gemini-3.5-flash-lite');
+  assert.equal(calls[0]?.config?.systemInstruction, etInstruction);
 });
 
 test('generateNativeTranslation defaults to a distinct REST fallback model and honors fallbackModel config', async () => {

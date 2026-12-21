@@ -163,3 +163,73 @@ test('TranslationGuardrail allows Thailand, carries a bag, cultural centre, poli
   });
   assert.equal(natural.ok, true, `Natural 4-sentence Thai must pass: ${JSON.stringify(natural)}`);
 });
+
+test('TranslationGuardrail rejects Estonian meta-commentary, catches Estonian-diacritic loops, and calibrates TH->ET expansion', () => {
+  const metaCases = [
+    ['Hello', 'Tere. Tõlge: tere', 'et'],
+    ['Hi', 'Märkus: see on tervitus.', 'et'],
+    ['Hi', 'See tähendab tervitust.', 'et'],
+    ['Hi', 'Eesti keeles on see tervitus.', 'et'],
+  ] as const;
+  for (const [sourceText, outputText, targetLang] of metaCases) {
+    const verdict = evaluateTranslationGuardrail({ sourceText, outputText, targetLang });
+    assert.equal(verdict.ok, false, `Expected Estonian meta rejection for ${outputText}`);
+    assert.equal(verdict.reason, 'meta_commentary');
+  }
+
+  // A literal translation of a language question stays allowed (no false positive).
+  const literalQuestion = evaluateTranslationGuardrail({
+    sourceText: 'What is the meaning of see?',
+    outputText: 'Mida see tähendab?',
+    targetLang: 'et',
+    sourceLang: 'en',
+  });
+  assert.equal(literalQuestion.ok, true, JSON.stringify(literalQuestion));
+
+  for (const looped of ['tänatänatäna', 'õhtuõhtuõhtu']) {
+    const verdict = evaluateTranslationGuardrail({
+      sourceText: 'Thanks',
+      outputText: looped,
+      targetLang: 'et',
+    });
+    assert.equal(verdict.ok, false, `Expected repetition rejection for ${looped}`);
+    assert.equal(verdict.reason, 'repetition_loop');
+  }
+
+  // TH -> ET compact Thai legitimately expands >2.0x into agglutinative Estonian.
+  const thaiSource =
+    'วันนี้ฉันตื่นเช้ามากเพราะต้องไปส่งเพื่อนที่สนามบินแต่เช้า';
+  const etOutput =
+    'Täna ärkasin ma väga vara, sest pidin hommikul sõbra lennujaama viima ja seejärel kohe tööle minema, enne kui päike üldse tõusis.';
+  const ratio = Array.from(etOutput).length / Array.from(thaiSource).length;
+  assert.ok(ratio > 2.0 && ratio <= 2.4, `fixture ratio ${ratio.toFixed(2)} should sit between old and new ET ceilings`);
+  const etLong = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: etOutput,
+    targetLang: 'et',
+    sourceLang: 'th',
+  });
+  assert.equal(etLong.ok, true, JSON.stringify(etLong));
+
+  // Estonian output still rejects truly bloated TH -> ET expansions.
+  const etBloated = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: `${etOutput} ${etOutput}`,
+    targetLang: 'et',
+    sourceLang: 'th',
+  });
+  assert.equal(etBloated.ok, false);
+  assert.equal(etBloated.reason, 'length_ratio');
+
+  // TH -> EN keeps the tighter EN ceiling for the same source length.
+  const enOutput =
+    'Today I woke up very early because I had to take a friend to the airport in the morning and then go straight to work.';
+  const enLong = evaluateTranslationGuardrail({
+    sourceText: thaiSource,
+    outputText: enOutput,
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(enLong.ok, false);
+  assert.equal(enLong.reason, 'length_ratio');
+});
