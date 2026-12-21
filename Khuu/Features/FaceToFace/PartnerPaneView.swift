@@ -306,139 +306,188 @@ public struct PartnerPaneView: View {
         onToggleLiveMute()
     }
 
-    public var body: some View {
-        // When rotated 180° (top pane in vertical split), FaceToFaceScreen applies the top-bezel background
-        // outside `.rotationEffect` so the pane never bleeds over CenterControlSpineView.
-        let safeEdges: Edge.Set = isHorizontalSplit
+    private var safeEdges: Edge.Set {
+        isHorizontalSplit
             ? [.top, .bottom]
             : (isBottomPane ? .bottom : [])
-        let checkMeaningAction: (() -> Void)? = {
-            guard let onCheckMeaning, let turn = displayedTurn else { return nil }
-            return { onCheckMeaning(turn) }
-        }()
+    }
 
-        ZStack {
-            KhuuTheme.paneBackground(for: lang, colorScheme)
-                .ignoresSafeArea(edges: safeEdges)
+    private var checkMeaningAction: (() -> Void)? {
+        guard let onCheckMeaning, let turn = displayedTurn else { return nil }
+        return { onCheckMeaning(turn) }
+    }
 
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(
-                    KhuuTheme.turnBorderColor(borderState, lang: lang, colorScheme),
-                    lineWidth: borderState == .idle ? 0 : 2
-                )
-                .padding(.horizontal, hSizeClass == .regular ? 12 : 8)
-                .padding(.vertical, 6)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: borderState)
+    private var statusActionsView: some View {
+        PartnerStatusActionsView(
+            lang: lang,
+            copy: copy,
+            partnerLanguage: partnerLanguage,
+            speakerName: speakerName,
+            partnerName: partnerName,
+            speakerGender: speakerGender,
+            turns: turns,
+            selectedIndexFromEnd: $selectedIndexFromEnd,
+            displayedTurn: displayedTurn,
+            livePreview: livePreview,
+            isAutoLiveActive: isAutoLiveActive,
+            liveState: liveState,
+            isPlayingLiveAudio: isPlayingLiveAudio,
+            isManualActiveForThisPane: isManualActiveForThisPane,
+            isManualBusyElsewhere: isManualBusyElsewhere,
+            isManualTranslating: isManualTranslating,
+            isYourTurn: isYourTurn,
+            recordingElapsedSeconds: recordingElapsedSeconds,
+            isMicMuted: isMicMuted,
+            isVoiceDetected: isVoiceDetected,
+            audioMeter: audioMeter,
+            replayingTurnId: replayingTurnId,
+            replayingSlow: replayingSlow,
+            editingTurnId: paneState.editingTurnId,
+            backTranslationText: displayedTurn?.backTranslation,
+            isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
+            onOpenProfile: openProfile,
+            onChangePartnerLanguage: onChangePartnerLanguage,
+            onToggleLiveMute: onToggleLiveMute,
+            onInterruptLive: onInterruptLive,
+            onReplay: onReplay,
+            onBeginFix: beginFix,
+            onCheckMeaning: checkMeaningAction
+        )
+    }
 
-            VStack(spacing: hSizeClass == .regular ? 10 : 6) {
-                PartnerStatusActionsView(
-                    lang: lang,
-                    copy: copy,
-                    partnerLanguage: partnerLanguage,
-                    speakerName: speakerName,
-                    partnerName: partnerName,
-                    speakerGender: speakerGender,
-                    turns: turns,
-                    selectedIndexFromEnd: $selectedIndexFromEnd,
-                    displayedTurn: displayedTurn,
-                    livePreview: livePreview,
-                    isAutoLiveActive: isAutoLiveActive,
-                    liveState: liveState,
-                    isPlayingLiveAudio: isPlayingLiveAudio,
-                    isManualActiveForThisPane: isManualActiveForThisPane,
-                    isManualBusyElsewhere: isManualBusyElsewhere,
-                    isManualTranslating: isManualTranslating,
-                    isYourTurn: isYourTurn,
-                    recordingElapsedSeconds: recordingElapsedSeconds,
-                    isMicMuted: isMicMuted,
-                    isVoiceDetected: isVoiceDetected,
-                    audioMeter: audioMeter,
-                    replayingTurnId: replayingTurnId,
-                    replayingSlow: replayingSlow,
-                    editingTurnId: paneState.editingTurnId,
-                    backTranslationText: displayedTurn?.backTranslation,
-                    isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
-                    onOpenProfile: openProfile,
-                    onChangePartnerLanguage: onChangePartnerLanguage,
-                    onToggleLiveMute: onToggleLiveMute,
-                    onInterruptLive: onInterruptLive,
-                    onReplay: onReplay,
-                    onBeginFix: beginFix,
-                    onCheckMeaning: checkMeaningAction
-                )
+    private var turnStageView: some View {
+        PartnerTurnStageView(
+            lang: lang,
+            copy: copy,
+            isBottomPane: isBottomPane,
+            isHorizontalSplit: isHorizontalSplit,
+            isRotated: isTopPaneRotated,
+            panesSwapped: panesSwapped,
+            containerHeight: containerHeight,
+            displayedTurn: displayedTurn,
+            previousTurnSubtitle: previousTurnSubtitle,
+            livePreview: livePreview,
+            showPhonetics: showPhonetics,
+            isAutoLiveActive: isAutoLiveActive,
+            isManualActiveForThisPane: isManualActiveForThisPane,
+            isManualTranslating: isManualTranslating,
+            isYourTurn: isYourTurn,
+            confidenceThreshold: uncertainConfidenceThreshold,
+            editingTurnId: $paneState.editingTurnId,
+            editDraft: $paneState.editDraft,
+            isSavingFix: paneState.isSavingFix,
+            isFixFocused: $isFixFocused,
+            onBeginFix: beginFix,
+            onCancelFix: cancelFix,
+            onSaveFix: saveFix,
+            onSpeakAlternative: onSpeakAlternative,
+            onSwapSides: onSwapSides,
+            partnerLanguage: partnerLanguage,
+            onReplay: onReplay
+        )
+    }
 
-                PartnerTurnStageView(
-                    lang: lang,
-                    copy: copy,
-                    isBottomPane: isBottomPane,
-                    isHorizontalSplit: isHorizontalSplit,
-                    isRotated: isTopPaneRotated,
-                    panesSwapped: panesSwapped,
-                    containerHeight: containerHeight,
-                    displayedTurn: displayedTurn,
-                    previousTurnSubtitle: previousTurnSubtitle,
-                    livePreview: livePreview,
-                    showPhonetics: showPhonetics,
-                    isAutoLiveActive: isAutoLiveActive,
-                    isManualActiveForThisPane: isManualActiveForThisPane,
-                    isManualTranslating: isManualTranslating,
-                    isYourTurn: isYourTurn,
-                    confidenceThreshold: uncertainConfidenceThreshold,
-                    editingTurnId: $paneState.editingTurnId,
-                    editDraft: $paneState.editDraft,
-                    isSavingFix: paneState.isSavingFix,
-                    isFixFocused: $isFixFocused,
-                    onBeginFix: beginFix,
-                    onCancelFix: cancelFix,
-                    onSaveFix: saveFix,
-                    onSpeakAlternative: onSpeakAlternative,
-                    onSwapSides: onSwapSides,
-                    partnerLanguage: partnerLanguage,
-                    onReplay: onReplay
-                )
+    private var bottomDockView: some View {
+        PartnerBottomDockView(
+            lang: lang,
+            copy: copy,
+            isBottomPane: isBottomPane,
+            containerHeight: containerHeight,
+            isAutoLiveActive: isAutoLiveActive,
+            liveState: liveState,
+            isPlayingLiveAudio: isPlayingLiveAudio,
+            activePlaybackTargetLang: activePlaybackTargetLang,
+            isManualActiveForThisPane: isManualActiveForThisPane,
+            isManualBusyElsewhere: isManualBusyElsewhere,
+            isManualTranslating: isManualTranslating,
+            isYourTurn: isYourTurn,
+            recordingElapsedSeconds: recordingElapsedSeconds,
+            isMicMuted: isMicMuted,
+            isVoiceDetected: isVoiceDetected,
+            isSendingText: isSendingText,
+            audioLevel: audioLevel,
+            audioMeterVM: audioMeterVM,
+            audioMeter: audioMeter,
+            activeHealthBanner: activeHealthBanner,
+            showComposer: $paneState.showComposer,
+            draftText: $draftText,
+            isComposerFocused: $isComposerFocused,
+            onNeedsUprightEditing: onNeedsUprightEditing,
+            onManualTap: onManualTap,
+            onManualPressStart: onManualPressStart,
+            onManualPressEnd: onManualPressEnd,
+            onCancelManual: onCancelManual,
+            onToggleLiveMute: onToggleLiveMute,
+            onInterruptLive: onInterruptLive,
+            onCommitLiveTurn: onCommitLiveTurn,
+            onSendText: onSendText,
+            onDismissHealth: onDismissHealth,
+            onSwitchToPtt: onSwitchToPtt
+        )
+    }
 
-                PartnerBottomDockView(
-                    lang: lang,
-                    copy: copy,
-                    isBottomPane: isBottomPane,
-                    containerHeight: containerHeight,
-                    isAutoLiveActive: isAutoLiveActive,
-                    liveState: liveState,
-                    isPlayingLiveAudio: isPlayingLiveAudio,
-                    activePlaybackTargetLang: activePlaybackTargetLang,
-                    isManualActiveForThisPane: isManualActiveForThisPane,
-                    isManualBusyElsewhere: isManualBusyElsewhere,
-                    isManualTranslating: isManualTranslating,
-                    isYourTurn: isYourTurn,
-                    recordingElapsedSeconds: recordingElapsedSeconds,
-                    isMicMuted: isMicMuted,
-                    isVoiceDetected: isVoiceDetected,
-                    isSendingText: isSendingText,
-                    audioLevel: audioLevel,
-                    audioMeterVM: audioMeterVM,
-                    audioMeter: audioMeter,
-                    activeHealthBanner: activeHealthBanner,
-                    showComposer: $paneState.showComposer,
-                    draftText: $draftText,
-                    isComposerFocused: $isComposerFocused,
-                    onNeedsUprightEditing: onNeedsUprightEditing,
-                    onManualTap: onManualTap,
-                    onManualPressStart: onManualPressStart,
-                    onManualPressEnd: onManualPressEnd,
-                    onCancelManual: onCancelManual,
-                    onToggleLiveMute: onToggleLiveMute,
-                    onInterruptLive: onInterruptLive,
-                    onCommitLiveTurn: onCommitLiveTurn,
-                    onSendText: onSendText,
-                    onDismissHealth: onDismissHealth,
-                    onSwitchToPtt: onSwitchToPtt
-                )
+    private var paneContent: some View {
+        VStack(spacing: hSizeClass == .regular ? 10 : 6) {
+            statusActionsView
+            turnStageView
+            bottomDockView
+        }
+        .padding(.horizontal, hSizeClass == .regular ? 24 : 16)
+        .padding(.top, isBottomPane ? 12 : 14)
+        .padding(.bottom, isBottomPane ? 12 : 14)
+        .accessibilityHidden(paneState.showProfileCard)
+    }
+
+    private var profileCardOverlay: some View {
+        PartnerProfileCardView(
+            lang: lang,
+            copy: copy,
+            isBottomPane: isBottomPane,
+            isHorizontalSplit: isHorizontalSplit,
+            partnerLanguage: partnerLanguage,
+            speakerName: lang == .th ? $settings.thSpeakerName : $settings.enSpeakerName,
+            speakerGender: lang == .th ? $settings.thSpeakerGender : $settings.enSpeakerGender,
+            autoPlayAudio: $settings.autoPlayAudio,
+            appearance: $settings.appearance,
+            speakerMemory: $speakerMemory,
+            partnerProfile: $settings.partnerProfile,
+            onChangePartnerLanguage: onChangePartnerLanguage,
+            onSwapGenders: onSwapGenders,
+            onSwapSides: onSwapSides,
+            onOpenLiveSettings: onOpenLiveSettings,
+            onPersistSettings: onPersistSettings,
+            onPersistMemory: onPersistMemory,
+            onClose: {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
+                    paneState.showProfileCard = false
+                }
             }
-            .padding(.horizontal, hSizeClass == .regular ? 24 : 16)
-            .padding(.top, isBottomPane ? 12 : 14)
-            .padding(.bottom, isBottomPane ? 12 : 14)
-            .accessibilityHidden(paneState.showProfileCard)
+        )
+        .padding(16)
+        .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))
+    }
 
+    private var paneBackgroundView: some View {
+        KhuuTheme.paneBackground(for: lang, colorScheme)
+            .ignoresSafeArea(edges: safeEdges)
+    }
+
+    private var paneBorderView: some View {
+        RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .stroke(
+                KhuuTheme.turnBorderColor(borderState, lang: lang, colorScheme),
+                lineWidth: borderState == .idle ? 0 : 2
+            )
+            .padding(.horizontal, hSizeClass == .regular ? 12 : 8)
+            .padding(.vertical, 6)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: borderState)
+    }
+
+    private var paneZStack: some View {
+        ZStack {
+            paneBackgroundView
+            paneBorderView
+            paneContent
             if paneState.showProfileCard {
                 Color.black.opacity(0.24)
                     .ignoresSafeArea(edges: safeEdges)
@@ -448,44 +497,25 @@ public struct PartnerPaneView: View {
                         }
                     }
                     .accessibilityHidden(true)
-
-                PartnerProfileCardView(
-                    lang: lang,
-                    copy: copy,
-                    isBottomPane: isBottomPane,
-                    isHorizontalSplit: isHorizontalSplit,
-                    partnerLanguage: partnerLanguage,
-                    speakerName: lang == .th ? $settings.thSpeakerName : $settings.enSpeakerName,
-                    speakerGender: lang == .th ? $settings.thSpeakerGender : $settings.enSpeakerGender,
-                    autoPlayAudio: $settings.autoPlayAudio,
-                    appearance: $settings.appearance,
-                    speakerMemory: $speakerMemory,
-                    partnerProfile: $settings.partnerProfile,
-                    onChangePartnerLanguage: onChangePartnerLanguage,
-                    onSwapGenders: onSwapGenders,
-                    onSwapSides: onSwapSides,
-                    onOpenLiveSettings: onOpenLiveSettings,
-                    onPersistSettings: onPersistSettings,
-                    onPersistMemory: onPersistMemory,
-                    onClose: {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
-                            paneState.showProfileCard = false
-                        }
-                    }
-                )
-                .padding(16)
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))
+                profileCardOverlay
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
-        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(copy.sectionAria)
-        .accessibilityAction(named: Text(isHorizontalSplit ? copy.swapSidesHorizontal : copy.swapSides)) {
-            onSwapSides()
-        }
-        .if(replayableTurn != nil) { view in
+    }
+
+    private var accessiblePaneBase: some View {
+        paneZStack
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(copy.sectionAria)
+            .accessibilityAction(named: Text(isHorizontalSplit ? copy.swapSidesHorizontal : copy.swapSides)) {
+                onSwapSides()
+            }
+    }
+
+    private var paneWithReplayActions: some View {
+        accessiblePaneBase.if(replayableTurn != nil) { view in
             view
                 .accessibilityAction(named: Text(replayableTurnAria)) {
                     replayDisplayedTurn(slow: false)
@@ -494,56 +524,77 @@ public struct PartnerPaneView: View {
                     replayDisplayedTurn(slow: true)
                 }
         }
-        .if(canMovePrevious) { view in
+    }
+
+    private var paneWithPreviousAction: some View {
+        paneWithReplayActions.if(canMovePrevious) { view in
             view.accessibilityAction(named: Text(copy.prevTurnAria)) {
                 moveHistory(by: 1)
             }
         }
-        .if(canMoveNext) { view in
+    }
+
+    private var paneWithNextAction: some View {
+        paneWithPreviousAction.if(canMoveNext) { view in
             view.accessibilityAction(named: Text(copy.nextTurnAria)) {
                 moveHistory(by: -1)
             }
         }
-        .if(isAutoLiveActive) { view in
+    }
+
+    private var paneWithMicAction: some View {
+        paneWithNextAction.if(isAutoLiveActive) { view in
             view.accessibilityAction(
                 named: Text(isMicMuted ? copy.a11yResumeMicLabel : copy.a11yPauseMicLabel)
             ) {
                 toggleLiveMuteIfAvailable()
             }
         }
-        .if(activeHealthBanner != nil) { view in
+    }
+
+    private var paneWithHealthAction: some View {
+        paneWithMicAction.if(activeHealthBanner != nil) { view in
             view.accessibilityAction(named: Text(copy.dismissHealthAria)) {
                 onDismissHealth()
             }
         }
-        .if(onRequestClearConversation != nil && !turns.isEmpty) { view in
+    }
+
+    private var paneWithClearAction: some View {
+        paneWithHealthAction.if(onRequestClearConversation != nil && !turns.isEmpty) { view in
             view.accessibilityAction(named: Text(copy.gathering.clearHistoryAria)) {
                 requestClearConversation()
             }
         }
-        .onChange(of: isAutoLiveActive) { _, active in
-            if active { paneState.showComposer = false }
-        }
-        .onChange(of: selectedIndexFromEnd) { _, _ in
-            if paneState.editingTurnId != nil {
-                cancelFix()
+    }
+
+    public var body: some View {
+        // When rotated 180° (top pane in vertical split), FaceToFaceScreen applies the top-bezel background
+        // outside `.rotationEffect` so the pane never bleeds over CenterControlSpineView.
+        paneWithClearAction
+            .onChange(of: isAutoLiveActive) { _, active in
+                if active { paneState.showComposer = false }
             }
-        }
-        .onChange(of: turns.count) { _, _ in
-            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
-                cancelFix()
+            .onChange(of: selectedIndexFromEnd) { _, _ in
+                if paneState.editingTurnId != nil {
+                    cancelFix()
+                }
             }
-        }
-        .onChange(of: turns.first?.id) { _, _ in
-            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
-                cancelFix()
+            .onChange(of: turns.count) { _, _ in
+                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                    cancelFix()
+                }
             }
-        }
-        .onChange(of: turns.last?.id) { _, _ in
-            if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
-                cancelFix()
+            .onChange(of: turns.first?.id) { _, _ in
+                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                    cancelFix()
+                }
             }
-        }
+            .onChange(of: turns.last?.id) { _, _ in
+                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                    cancelFix()
+                }
+            }
     }
 
     // MARK: - Fix Flow
