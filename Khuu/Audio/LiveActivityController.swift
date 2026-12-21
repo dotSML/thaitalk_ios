@@ -84,12 +84,51 @@ public struct LiveActivityUpdateGate: Sendable {
     }
 }
 
+/// Capability/degraded-mode snapshot for local ActivityKit Live Activity cues.
+///
+/// Khuu only performs local ActivityKit updates (`pushType: nil`) and ships no
+/// paid APNs/remote-push entitlement, so sideloaded/free-account builds stay in
+/// `.localOnly` mode. When Live Activities are disabled by the system/user the
+/// status degrades so callers can rely on foreground/background audio session
+/// cues instead of issuing failing ActivityKit updates.
+public struct LiveActivityCapabilityStatus: Sendable, Equatable {
+    public enum DeliveryMode: String, Sendable, Equatable {
+        case localOnly
+        case unavailable
+    }
+
+    public let deliveryMode: DeliveryMode
+    public let activitiesEnabled: Bool
+    public let frequentPushesEnabled: Bool
+    public let remotePushSupported: Bool
+    public let isDegraded: Bool
+    public let usesAudioSessionFallbackCues: Bool
+
+    public init(
+        deliveryMode: DeliveryMode,
+        activitiesEnabled: Bool,
+        frequentPushesEnabled: Bool,
+        remotePushSupported: Bool = false,
+        isDegraded: Bool,
+        usesAudioSessionFallbackCues: Bool
+    ) {
+        self.deliveryMode = deliveryMode
+        self.activitiesEnabled = activitiesEnabled
+        self.frequentPushesEnabled = frequentPushesEnabled
+        self.remotePushSupported = remotePushSupported
+        self.isDegraded = isDegraded
+        self.usesAudioSessionFallbackCues = usesAudioSessionFallbackCues
+    }
+}
+
 /// Manages the ActivityKit Live Activity that mirrors Khuu onto the iOS 26 CarPlay Dashboard,
 /// Lock Screen, StandBy, and Dynamic Island — without restricted CarPlay entitlements or App Groups.
 @MainActor
 public final class LiveActivityController {
     nonisolated public static let staleIntervalSeconds: TimeInterval = 240
     nonisolated public static let mutedStaleIntervalSeconds: TimeInterval = 600
+    /// Remote ActivityKit push is intentionally unsupported (`pushType: nil`).
+    nonisolated public static let supportsRemotePushUpdates: Bool = false
     nonisolated private static let heartbeatIntervalSeconds: TimeInterval = 60
     nonisolated private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveActivityController")
 
@@ -154,6 +193,27 @@ public final class LiveActivityController {
 
     private func frequentPushesEnabled() -> Bool {
         frequentPushesEnabledProviderForTesting?() ?? ActivityAuthorizationInfo().frequentPushesEnabled
+    }
+
+    /// Current capability/degraded-mode status for local Live Activity cues.
+    public var capabilityStatus: LiveActivityCapabilityStatus {
+        let activities = activitiesEnabled()
+        let frequent = frequentPushesEnabled()
+        return LiveActivityCapabilityStatus(
+            deliveryMode: activities ? .localOnly : .unavailable,
+            activitiesEnabled: activities,
+            frequentPushesEnabled: frequent,
+            remotePushSupported: Self.supportsRemotePushUpdates,
+            isDegraded: !activities,
+            usesAudioSessionFallbackCues: !activities
+        )
+    }
+
+    /// True when Live Activities cannot be presented (e.g. disabled by the
+    /// system/user); callers should keep foreground/background audio session
+    /// cues working without expecting ActivityKit updates.
+    public var isDegradedMode: Bool {
+        !activitiesEnabled()
     }
 
     private func refreshUpdateGateCadence() {
@@ -357,7 +417,11 @@ public final class LiveActivityController {
 
     public func start(snapshot: CarPlaySurfaceSnapshot) {
         guard isEnabled else { return }
-        guard activitiesEnabled() else { return }
+        guard activitiesEnabled() else {
+            pendingStartSnapshot = nil
+            needsForegroundStartRetry = false
+            return
+        }
 
         suppressedByUserDismissal = false
         needsForegroundStartRetry = false
@@ -448,7 +512,13 @@ public final class LiveActivityController {
             }
             return
         }
-        guard activitiesEnabled() else { return }
+        guard activitiesEnabled() else {
+            trailingTask?.cancel()
+            trailingTask = nil
+            pendingTrailingState = nil
+            pendingStartSnapshot = nil
+            return
+        }
 
         if isStarting {
             pendingStartSnapshot = snapshot
@@ -484,6 +554,7 @@ public final class LiveActivityController {
     /// Re-attempts a background-blocked `Activity.request` once the app becomes active again.
     public func retryStartIfNeeded(snapshot: CarPlaySurfaceSnapshot) {
         guard isEnabled,
+              activitiesEnabled(),
               activeActivityId == nil,
               !isStarting,
               needsForegroundStartRetry,
@@ -526,6 +597,7 @@ public final class LiveActivityController {
                 try? await Task.sleep(for: .seconds(Self.heartbeatIntervalSeconds))
                 guard !Task.isCancelled, let self else { return }
                 guard self.isEnabled,
+                      self.capabilityStatus.activitiesEnabled,
                       self.activeActivityId == activityId,
                       let state = self.lastSubmittedState else {
                     return
@@ -568,6 +640,8 @@ public final class LiveActivityController {
         let attributes = KhuuLiveActivityAttributes()
         let content = ActivityContent(state: initialState, staleDate: staleDate)
         do {
+            // Local-only ActivityKit update stream; no remote push token is requested,
+            // so no paid APNs capability is required for sideloaded/free-account builds.
             let activity = try Activity<KhuuLiveActivityAttributes>.request(
                 attributes: attributes,
                 content: content,

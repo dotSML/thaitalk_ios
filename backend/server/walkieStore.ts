@@ -25,8 +25,139 @@ import {
   normalizeRoomCode,
 } from './shared/utils/walkieLogic.ts';
 
-const MAX_MESSAGES_PER_ROOM = 200;
 const MAX_CLIENT_CLOCK_PAST_MS = 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Session policy defaults. Every value is intentionally env-overridable and
+ * clamped by `resolveWalkiePolicyConfig`; policy cleanup never prompts and never
+ * requires operator interaction.
+ */
+export const DEFAULT_WALKIE_ROOM_IDLE_TTL_MS = DAY_MS;
+export const DEFAULT_WALKIE_ROOM_MAX_LIFETIME_MS = 7 * DAY_MS;
+export const DEFAULT_WALKIE_MAX_MESSAGES_PER_ROOM = 200;
+export const DEFAULT_WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS = 150_000;
+
+export interface WalkiePolicyConfig {
+  /** Evict rooms whose latest room/member activity is older than this TTL. */
+  roomIdleTtlMs: number;
+  /** Hard upper bound on room age regardless of activity. */
+  roomMaxLifetimeMs: number;
+  /** Maximum number of messages retained per room (oldest pruned first). */
+  maxMessagesPerRoom: number;
+  /** Non-offline members whose last heartbeat is older than this become offline. */
+  participantHeartbeatTimeoutMs: number;
+}
+
+export const DEFAULT_WALKIE_POLICY_CONFIG: Readonly<WalkiePolicyConfig> = {
+  roomIdleTtlMs: DEFAULT_WALKIE_ROOM_IDLE_TTL_MS,
+  roomMaxLifetimeMs: DEFAULT_WALKIE_ROOM_MAX_LIFETIME_MS,
+  maxMessagesPerRoom: DEFAULT_WALKIE_MAX_MESSAGES_PER_ROOM,
+  participantHeartbeatTimeoutMs:
+    DEFAULT_WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS,
+};
+
+type PolicyEnv = Record<string, string | undefined>;
+
+const POLICY_ENV_BOUNDS = {
+  roomIdleTtlMs: { min: 60_000, max: 30 * DAY_MS },
+  roomMaxLifetimeMs: { min: 60_000, max: 90 * DAY_MS },
+  maxMessagesPerRoom: { min: 1, max: 2_000 },
+  participantHeartbeatTimeoutMs: { min: 60_000, max: DAY_MS },
+} as const;
+
+function parseBoundedIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  bounds: { min: number; max: number }
+): number {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(bounds.min, Math.min(bounds.max, Math.floor(parsed)));
+}
+
+function sanitizePolicyOverride(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * Resolves typed Walkie session policy from environment variables. Invalid
+ * values fall back to safe defaults; numeric out-of-range values are clamped.
+ *
+ * - WALKIE_ROOM_IDLE_TTL_MS (default 24h, clamp 1m..30d)
+ * - WALKIE_ROOM_MAX_LIFETIME_MS (default 7d, clamp 1m..90d)
+ * - WALKIE_MAX_MESSAGES_PER_ROOM (default 200, clamp 1..2000)
+ * - WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS (default 150s, clamp 1m..24h)
+ */
+export function resolveWalkiePolicyConfig(
+  env: PolicyEnv = process.env
+): WalkiePolicyConfig {
+  return {
+    roomIdleTtlMs: parseBoundedIntEnv(
+      env.WALKIE_ROOM_IDLE_TTL_MS,
+      DEFAULT_WALKIE_POLICY_CONFIG.roomIdleTtlMs,
+      POLICY_ENV_BOUNDS.roomIdleTtlMs
+    ),
+    roomMaxLifetimeMs: parseBoundedIntEnv(
+      env.WALKIE_ROOM_MAX_LIFETIME_MS,
+      DEFAULT_WALKIE_POLICY_CONFIG.roomMaxLifetimeMs,
+      POLICY_ENV_BOUNDS.roomMaxLifetimeMs
+    ),
+    maxMessagesPerRoom: parseBoundedIntEnv(
+      env.WALKIE_MAX_MESSAGES_PER_ROOM,
+      DEFAULT_WALKIE_POLICY_CONFIG.maxMessagesPerRoom,
+      POLICY_ENV_BOUNDS.maxMessagesPerRoom
+    ),
+    participantHeartbeatTimeoutMs: parseBoundedIntEnv(
+      env.WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS,
+      DEFAULT_WALKIE_POLICY_CONFIG.participantHeartbeatTimeoutMs,
+      POLICY_ENV_BOUNDS.participantHeartbeatTimeoutMs
+    ),
+  };
+}
+
+export interface WalkieStoreOptions {
+  /** Explicit policy override for tests/embedding; when supplied, env is ignored. */
+  policy?: Partial<WalkiePolicyConfig>;
+  /** Environment source used when `policy` is not supplied (defaults to process.env). */
+  env?: PolicyEnv;
+  /** Injectable clock (epoch ms) for deterministic governance tests. */
+  now?: () => number;
+}
+
+export interface WalkieExpiredPresence {
+  roomCode: string;
+  member: WalkieRoomMember;
+}
+
+export interface WalkieCleanupOptions {
+  nowMs?: number;
+  roomIdleTtlMs?: number;
+  roomMaxLifetimeMs?: number;
+  participantHeartbeatTimeoutMs?: number;
+}
+
+export interface WalkieCleanupReport {
+  deletedRoomCodes: string[];
+  expiredPresence: WalkieExpiredPresence[];
+}
+
+export interface RotatedWalkieMemberToken {
+  roomCode: string;
+  slot: WalkieMemberSlot;
+  deviceId: string;
+  memberToken: string;
+}
+
 // BE-7 deferred: SQLite access currently runs synchronously on the event loop.
 // Offloading DatabaseSync to a dedicated worker_threads worker while preserving
 // the synchronous WalkieStore/WalkieHub API is tracked as a follow-up; keep
@@ -126,8 +257,10 @@ interface MemberRow {
   gender: string;
   status: string;
   voice_auto_play: number;
+  push_enabled?: number;
   last_seen_at_ms: number;
   updated_at_ms: number;
+  token_revoked_at_ms?: number;
 }
 
 interface MessageRow {
@@ -387,6 +520,21 @@ const SCHEMA_MIGRATIONS: Array<(db: DatabaseSync) => void> = [
         ON walkie_messages(room_code, server_created_at_ms DESC, id DESC);
     `);
   },
+  (db) => {
+    // Additive migration: token revocation audit timestamp + cleanup indexes.
+    // Legacy members default to 0 (active) and old DB files upgrade in place.
+    if (!tableHasColumn(db, 'walkie_members', 'token_revoked_at_ms')) {
+      db.exec(
+        'ALTER TABLE walkie_members ADD COLUMN token_revoked_at_ms INTEGER NOT NULL DEFAULT 0'
+      );
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_walkie_rooms_updated_at
+        ON walkie_rooms(updated_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_walkie_rooms_created_at
+        ON walkie_rooms(created_at_ms);
+    `);
+  },
 ];
 
 export class WalkieStoreError extends Error {
@@ -401,9 +549,11 @@ export class WalkieStoreError extends Error {
 
 export class WalkieStore {
   private readonly db: DatabaseSync;
+  private readonly policy: WalkiePolicyConfig;
+  private readonly nowFn: () => number;
   private closed = false;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: WalkieStoreOptions) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -413,7 +563,52 @@ export class WalkieStore {
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
     `);
+    this.policy = this.resolveStorePolicy(options);
+    this.nowFn = options?.now ?? Date.now;
     this.runMigrations();
+  }
+
+  private resolveStorePolicy(options?: WalkieStoreOptions): WalkiePolicyConfig {
+    if (options?.policy) {
+      const overrides = options.policy;
+      const defaults = DEFAULT_WALKIE_POLICY_CONFIG;
+      return {
+        roomIdleTtlMs: sanitizePolicyOverride(
+          overrides.roomIdleTtlMs,
+          defaults.roomIdleTtlMs,
+          1,
+          365 * DAY_MS
+        ),
+        roomMaxLifetimeMs: sanitizePolicyOverride(
+          overrides.roomMaxLifetimeMs,
+          defaults.roomMaxLifetimeMs,
+          1,
+          365 * DAY_MS
+        ),
+        maxMessagesPerRoom: sanitizePolicyOverride(
+          overrides.maxMessagesPerRoom,
+          defaults.maxMessagesPerRoom,
+          1,
+          5_000
+        ),
+        participantHeartbeatTimeoutMs: sanitizePolicyOverride(
+          overrides.participantHeartbeatTimeoutMs,
+          defaults.participantHeartbeatTimeoutMs,
+          1,
+          365 * DAY_MS
+        ),
+      };
+    }
+    return resolveWalkiePolicyConfig(options?.env ?? process.env);
+  }
+
+  private now(): number {
+    const value = this.nowFn();
+    return Number.isFinite(value) ? Math.floor(value) : Date.now();
+  }
+
+  getPolicy(): Readonly<WalkiePolicyConfig> {
+    return { ...this.policy };
   }
 
   /**
@@ -495,7 +690,7 @@ export class WalkieStore {
     memberToken: string;
     deviceId: string;
   } {
-    const now = Date.now();
+    const now = this.now();
     const roomCode = this.allocateRoomCode();
     const deviceId = sanitizeDeviceId(input.deviceId);
     const displayName = clampString(input.displayName || 'You', 60) || 'You';
@@ -562,7 +757,7 @@ export class WalkieStore {
       throw new WalkieStoreError(400, 'Invalid 6-character room code.');
     }
 
-    const now = Date.now();
+    const now = this.now();
     const deviceId = sanitizeDeviceId(input.deviceId);
     const displayName = clampString(input.displayName || 'Partner', 60) || 'Partner';
     const lang = sanitizeLang(input.lang, 'th');
@@ -690,7 +885,8 @@ export class WalkieStore {
     const digest = hashToken(clean);
     const row = this.db
       .prepare(
-        'SELECT room_code, slot, device_id FROM walkie_members WHERE token_hash = ?'
+        `SELECT room_code, slot, device_id FROM walkie_members
+         WHERE token_hash = ? AND token_revoked_at_ms = 0`
       )
       .get(digest) as
       | { room_code: string; slot: string; device_id: string }
@@ -707,6 +903,10 @@ export class WalkieStore {
     const roomRow = this.getRoomRow(roomCode);
     if (!roomRow) return null;
 
+    // Enforce stale-presence expiry on reads so status never lingers online
+    // without a heartbeat even between periodic bridge cleanups.
+    this.expireStalePresence(this.now());
+
     const memberRows = this.db
       .prepare('SELECT * FROM walkie_members WHERE room_code = ?')
       .all(roomRow.room_code) as unknown as MemberRow[];
@@ -719,15 +919,24 @@ export class WalkieStore {
 
     const messageRows = this.db
       .prepare(
-        `SELECT * FROM walkie_messages
-         WHERE room_code = ?
+        `SELECT * FROM (
+           SELECT * FROM walkie_messages
+           WHERE room_code = ?
+           ORDER BY CASE WHEN server_created_at_ms > 0
+                         THEN server_created_at_ms
+                         ELSE client_created_at_ms END DESC,
+                    id DESC
+           LIMIT ?
+         )
          ORDER BY CASE WHEN server_created_at_ms > 0
                        THEN server_created_at_ms
                        ELSE client_created_at_ms END ASC,
-                  id ASC
-         LIMIT ?`
+                  id ASC`
       )
-      .all(roomRow.room_code, MAX_MESSAGES_PER_ROOM) as unknown as MessageRow[];
+      .all(
+        roomRow.room_code,
+        this.policy.maxMessagesPerRoom
+      ) as unknown as MessageRow[];
 
     return {
       room: mapRoomRow(roomRow),
@@ -748,7 +957,7 @@ export class WalkieStore {
     if (!existing) {
       throw new WalkieStoreError(404, 'Room not found.');
     }
-    const now = Date.now();
+    const now = this.now();
     const nextName =
       typeof patch.name === 'string' && clampString(patch.name, 60)
         ? clampString(patch.name, 60)
@@ -790,7 +999,7 @@ export class WalkieStore {
       throw new WalkieStoreError(404, 'Room member slot not found.');
     }
 
-    const now = Date.now();
+    const now = this.now();
     const nextDisplayName =
       typeof input.displayName === 'string' && clampString(input.displayName, 60)
         ? clampString(input.displayName, 60)
@@ -862,7 +1071,7 @@ export class WalkieStore {
       throw new WalkieStoreError(400, 'Message original and translated text are required.');
     }
 
-    const now = Date.now();
+    const now = this.now();
     // Server time is authoritative for ordering and pruning. Client timestamps are
     // kept only as a clamped display field and can never influence retention order.
     const serverCreatedAtMs = now;
@@ -930,7 +1139,7 @@ export class WalkieStore {
         )
         .run(preview, input.senderSlot, now, room.room_code);
 
-      // Keep message history bounded at MAX_MESSAGES_PER_ROOM by server time.
+      // Keep message history bounded at the configured per-room policy limit.
       this.db
         .prepare(
           `DELETE FROM walkie_messages
@@ -944,7 +1153,7 @@ export class WalkieStore {
              LIMIT ?
            )`
         )
-        .run(room.room_code, room.room_code, MAX_MESSAGES_PER_ROOM);
+        .run(room.room_code, room.room_code, this.policy.maxMessagesPerRoom);
 
       this.db.exec('COMMIT');
     } catch (err) {
@@ -996,7 +1205,7 @@ export class WalkieStore {
       throw new WalkieStoreError(400, 'Corrected original and translated text are required.');
     }
     const phonetic = clampString(input.phonetic || '', 1000);
-    const now = Date.now();
+    const now = this.now();
 
     this.db
       .prepare(
@@ -1020,7 +1229,7 @@ export class WalkieStore {
     if (!room) {
       throw new WalkieStoreError(404, 'Room not found.');
     }
-    const now = Date.now();
+    const now = this.now();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db
@@ -1054,12 +1263,309 @@ export class WalkieStore {
   }
 
   /**
-   * Deletes rooms that have been inactive for longer than maxAgeMs.
+   * Refreshes a connected member's heartbeat timestamp without changing status.
+   * Called from WebSocket ping/pong and message handling.
+   */
+  touchMemberPresence(
+    roomCode: string,
+    slot: WalkieMemberSlot,
+    nowMs: number = this.now()
+  ): boolean {
+    const cleanCode = normalizeRoomCode(roomCode);
+    if (!isValidRoomCode(cleanCode)) return false;
+    if (slot !== 'creator' && slot !== 'partner') return false;
+    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const result = this.db
+      .prepare(
+        `UPDATE walkie_members
+         SET last_seen_at_ms = ?, updated_at_ms = ?
+         WHERE room_code = ? AND slot = ?`
+      )
+      .run(now, now, cleanCode, slot);
+    return Number(result.changes) > 0;
+  }
+
+  /**
+   * Marks non-offline members whose heartbeat is older than the configured
+   * timeout as offline. Returns the affected members for bridge broadcasts.
+   */
+  expireStalePresence(
+    nowMs: number = this.now(),
+    options?: { participantHeartbeatTimeoutMs?: number }
+  ): WalkieExpiredPresence[] {
+    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const timeout =
+      typeof options?.participantHeartbeatTimeoutMs === 'number' &&
+      Number.isFinite(options.participantHeartbeatTimeoutMs) &&
+      options.participantHeartbeatTimeoutMs > 0
+        ? Math.floor(options.participantHeartbeatTimeoutMs)
+        : this.policy.participantHeartbeatTimeoutMs;
+    if (timeout <= 0) return [];
+    const cutoff = now - timeout;
+    if (!Number.isFinite(cutoff)) return [];
+
+    const staleRows = this.db
+      .prepare(
+        `SELECT * FROM walkie_members
+         WHERE status != 'offline' AND last_seen_at_ms <= ?`
+      )
+      .all(cutoff) as unknown as MemberRow[];
+    if (staleRows.length === 0) return [];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const update = this.db.prepare(
+        `UPDATE walkie_members
+         SET status = 'offline', updated_at_ms = ?
+         WHERE room_code = ? AND slot = ?
+           AND status != 'offline' AND last_seen_at_ms <= ?`
+      );
+      for (const row of staleRows) {
+        update.run(now, row.room_code, row.slot, cutoff);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return staleRows.map((row) => {
+      const updated: MemberRow = {
+        ...row,
+        status: 'offline',
+        updated_at_ms: now,
+      };
+      return {
+        roomCode: row.room_code,
+        member: toPublicMember(mapMemberRow(updated)),
+      };
+    });
+  }
+
+  /**
+   * Rotates the member token for a slot. The previous token stops verifying
+   * immediately. Callers must authenticate the current token first.
+   */
+  rotateMemberToken(
+    roomCode: string,
+    slot: WalkieMemberSlot,
+    nowMs: number = this.now()
+  ): RotatedWalkieMemberToken {
+    const room = this.getRoomRow(roomCode);
+    if (!room) {
+      throw new WalkieStoreError(404, 'Room not found.');
+    }
+    const existing = this.db
+      .prepare(
+        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
+      )
+      .get(room.room_code, slot) as MemberRow | undefined;
+    if (!existing) {
+      throw new WalkieStoreError(404, 'Room member slot not found.');
+    }
+    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const memberToken = createOpaqueMemberToken();
+    this.db
+      .prepare(
+        `UPDATE walkie_members
+         SET token_hash = ?, token_revoked_at_ms = 0, updated_at_ms = ?
+         WHERE room_code = ? AND slot = ?`
+      )
+      .run(hashToken(memberToken), now, room.room_code, slot);
+    return {
+      roomCode: room.room_code,
+      slot,
+      deviceId: existing.device_id,
+      memberToken,
+    };
+  }
+
+  /**
+   * Revokes the member token for a slot. The old token no longer verifies and
+   * the member is marked offline. Re-joining an already paired room still
+   * requires the creator's rules (409 unless a valid token is presented).
+   */
+  revokeMemberToken(
+    roomCode: string,
+    slot: WalkieMemberSlot,
+    nowMs: number = this.now()
+  ): WalkieRoomMember {
+    const room = this.getRoomRow(roomCode);
+    if (!room) {
+      throw new WalkieStoreError(404, 'Room not found.');
+    }
+    const existing = this.db
+      .prepare(
+        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
+      )
+      .get(room.room_code, slot) as MemberRow | undefined;
+    if (!existing) {
+      throw new WalkieStoreError(404, 'Room member slot not found.');
+    }
+    const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
+    const revokedSentinel = `revoked:${crypto.randomBytes(16).toString('hex')}`;
+    this.db
+      .prepare(
+        `UPDATE walkie_members
+         SET token_hash = ?, token_revoked_at_ms = ?, status = 'offline',
+             updated_at_ms = ?
+         WHERE room_code = ? AND slot = ?`
+      )
+      .run(revokedSentinel, now, now, room.room_code, slot);
+    const updatedRow = this.db
+      .prepare(
+        'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
+      )
+      .get(room.room_code, slot) as MemberRow | undefined;
+    if (!updatedRow) {
+      throw new WalkieStoreError(404, 'Room member slot not found.');
+    }
+    return toPublicMember(mapMemberRow(updatedRow));
+  }
+
+  /**
+   * Runs all session-governance maintenance for a point in time:
+   * - expires stale online/speaking/translating presence to offline;
+   * - deletes rooms past max lifetime or idle TTL while honoring recent
+   *   participant heartbeat activity for idle eviction.
+   */
+  cleanupExpiredRooms(
+    options: WalkieCleanupOptions = {}
+  ): WalkieCleanupReport {
+    const now =
+      typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+        ? Math.floor(options.nowMs)
+        : this.now();
+    const idleTtlMs =
+      typeof options.roomIdleTtlMs === 'number' &&
+      Number.isFinite(options.roomIdleTtlMs) &&
+      options.roomIdleTtlMs > 0
+        ? Math.floor(options.roomIdleTtlMs)
+        : this.policy.roomIdleTtlMs;
+    const maxLifetimeMs =
+      typeof options.roomMaxLifetimeMs === 'number' &&
+      Number.isFinite(options.roomMaxLifetimeMs) &&
+      options.roomMaxLifetimeMs > 0
+        ? Math.floor(options.roomMaxLifetimeMs)
+        : this.policy.roomMaxLifetimeMs;
+    const heartbeatTimeoutMs =
+      typeof options.participantHeartbeatTimeoutMs === 'number' &&
+      Number.isFinite(options.participantHeartbeatTimeoutMs) &&
+      options.participantHeartbeatTimeoutMs > 0
+        ? Math.floor(options.participantHeartbeatTimeoutMs)
+        : this.policy.participantHeartbeatTimeoutMs;
+
+    const expiredPresenceAll = this.expireStalePresence(now, {
+      participantHeartbeatTimeoutMs: heartbeatTimeoutMs,
+    });
+    const deletedRoomCodes = this.deleteExpiredRooms(
+      now,
+      idleTtlMs,
+      maxLifetimeMs,
+      heartbeatTimeoutMs
+    );
+    const deletedSet = new Set(deletedRoomCodes);
+    return {
+      deletedRoomCodes,
+      expiredPresence: expiredPresenceAll.filter(
+        (entry) => !deletedSet.has(entry.roomCode)
+      ),
+    };
+  }
+
+  private deleteExpiredRooms(
+    now: number,
+    idleTtlMs: number,
+    maxLifetimeMs: number,
+    heartbeatTimeoutMs: number
+  ): string[] {
+    const rooms = this.db
+      .prepare('SELECT room_code, created_at_ms, updated_at_ms FROM walkie_rooms')
+      .all() as Array<{
+      room_code: string;
+      created_at_ms: number;
+      updated_at_ms: number;
+    }>;
+    if (rooms.length === 0) return [];
+
+    const memberRows = this.db
+      .prepare(
+        `SELECT room_code, slot, last_seen_at_ms
+         FROM walkie_members`
+      )
+      .all() as Array<{
+      room_code: string;
+      slot: string;
+      last_seen_at_ms: number;
+    }>;
+    type MemberActivity = { lastActivityMs: number; freshHeartbeat: boolean };
+    const activityByRoom = new Map<string, MemberActivity>();
+    const heartbeatCutoff = now - heartbeatTimeoutMs;
+    for (const member of memberRows) {
+      const lastSeen =
+        Number.isFinite(member.last_seen_at_ms) && member.last_seen_at_ms > 0
+          ? member.last_seen_at_ms
+          : 0;
+      const previous = activityByRoom.get(member.room_code) ?? {
+        lastActivityMs: 0,
+        freshHeartbeat: false,
+      };
+      // Member heartbeat timestamps are the source of truth; presence-expiry
+      // status updates must not count as fresh room activity.
+      previous.lastActivityMs = Math.max(previous.lastActivityMs, lastSeen);
+      if (heartbeatTimeoutMs > 0 && lastSeen > heartbeatCutoff) {
+        previous.freshHeartbeat = true;
+      }
+      activityByRoom.set(member.room_code, previous);
+    }
+
+    const idleCutoff = now - idleTtlMs;
+    const lifetimeCutoff = now - maxLifetimeMs;
+    const expiredCodes: string[] = [];
+    for (const room of rooms) {
+      const memberActivity = activityByRoom.get(room.room_code);
+      const lastActivityMs = Math.max(
+        Number.isFinite(room.updated_at_ms) ? room.updated_at_ms : 0,
+        memberActivity?.lastActivityMs ?? 0
+      );
+      const lifetimeExpired =
+        maxLifetimeMs > 0 &&
+        Number.isFinite(room.created_at_ms) &&
+        room.created_at_ms <= lifetimeCutoff;
+      const idleExpired =
+        idleTtlMs > 0 &&
+        lastActivityMs <= idleCutoff &&
+        !(memberActivity?.freshHeartbeat ?? false);
+      if (lifetimeExpired || idleExpired) {
+        expiredCodes.push(room.room_code);
+      }
+    }
+    if (expiredCodes.length === 0) return [];
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const remove = this.db.prepare(
+        'DELETE FROM walkie_rooms WHERE room_code = ?'
+      );
+      for (const code of expiredCodes) {
+        remove.run(code);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return expiredCodes;
+  }
+
+  /**
+   * Legacy helper: deletes rooms whose own updated_at_ms is older than maxAgeMs.
+   * Prefer `cleanupExpiredRooms` for policy-driven heartbeat-aware cleanup.
    * Returns the deleted room codes so callers can notify/close sockets.
    */
   deleteAbandonedRooms(
     maxAgeMs: number,
-    nowMs: number = Date.now()
+    nowMs: number = this.now()
   ): string[] {
     if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return [];
     if (!Number.isFinite(nowMs)) return [];

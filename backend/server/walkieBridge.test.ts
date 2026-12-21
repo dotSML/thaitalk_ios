@@ -9,10 +9,11 @@ import { createWalkieHub } from './walkieBridge.ts';
 import { WalkieStore } from './walkieStore.ts';
 
 async function withWalkieServer(
-  run: (ctx: { baseUrl: string; wsUrl: string; store: WalkieStore }) => Promise<void>
+  run: (ctx: { baseUrl: string; wsUrl: string; store: WalkieStore }) => Promise<void>,
+  hubOptions?: Parameters<typeof createWalkieHub>[1]
 ): Promise<void> {
   const store = new WalkieStore(':memory:');
-  const hub = createWalkieHub(store);
+  const hub = createWalkieHub(store, hubOptions);
   const app = express();
   app.use(express.json({ limit: '512kb' }));
   hub.registerRoutes(app);
@@ -338,6 +339,487 @@ test('Walkie bridge ignores legacy push updates, requires current token for part
         headers: { 'X-Walkie-Token': created.memberToken },
       });
       assert.equal(afterDelete.status, 401);
+    });
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+async function createAndJoinRoom(
+  baseUrl: string,
+  apiToken: string,
+  creatorDeviceId: string,
+  partnerDeviceId: string
+): Promise<{ roomCode: string; creatorToken: string; partnerToken: string }> {
+  const createRes = await fetch(`${baseUrl}/api/walkie/rooms`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiToken}`,
+    },
+    body: JSON.stringify({
+      deviceId: creatorDeviceId,
+      displayName: 'Alex',
+      lang: 'en',
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as {
+    room: { roomCode: string };
+    memberToken: string;
+  };
+  const joinRes = await fetch(
+    `${baseUrl}/api/walkie/rooms/${created.room.roomCode}/join`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: partnerDeviceId,
+        displayName: 'May',
+        lang: 'th',
+      }),
+    }
+  );
+  assert.equal(joinRes.status, 200);
+  const joined = (await joinRes.json()) as { memberToken: string };
+  return {
+    roomCode: created.room.roomCode,
+    creatorToken: created.memberToken,
+    partnerToken: joined.memberToken,
+  };
+}
+
+test('Walkie bridge defaults to realtime-only notifications with no external delivery', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-notify-default-token';
+  try {
+    const externalCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const notifierFetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const inputUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.href
+          : input.url;
+      externalCalls.push({ url: inputUrl, init });
+      return new Response(JSON.stringify({ delivered: true }), { status: 200 });
+    }) as typeof fetch;
+
+    await withWalkieServer(
+      async ({ baseUrl }) => {
+        const { roomCode, creatorToken } = await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_notifydef1',
+          'dev_notifydef2'
+        );
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({
+              sourceLang: 'en',
+              targetLang: 'th',
+              originalText: 'See you soon',
+              translatedText: 'See you soon',
+              inputMode: 'text',
+              id: 'msg_notify_default_1',
+            }),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(externalCalls.length, 0);
+      },
+      { notification: { env: {}, fetchImpl: notifierFetch } }
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie bridge delivers gated webhook notifications when partner is offline/not actively connected', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-notify-gated-token';
+  try {
+    let resolveDelivery!: () => void;
+    const delivery = new Promise<void>((resolve) => {
+      resolveDelivery = resolve;
+    });
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const notifierFetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const inputUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.href
+          : input.url;
+      calls.push({ url: inputUrl, init });
+      resolveDelivery();
+      return new Response(JSON.stringify({ delivered: true }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await withWalkieServer(
+      async ({ baseUrl }) => {
+        const { roomCode, creatorToken } = await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_notifygate1',
+          'dev_notifygate2'
+        );
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({
+              sourceLang: 'en',
+              targetLang: 'th',
+              originalText: 'See you at seven',
+              translatedText: 'See you at seven',
+              inputMode: 'text',
+              id: 'msg_notify_gated_1',
+            }),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        await delivery;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(calls.length, 1);
+        const call = calls[0];
+        assert.ok(call);
+        assert.equal(call.url, 'https://hooks.example.test/khuu/walkie');
+        assert.equal(call.init?.method, 'POST');
+        const headers = call.init?.headers as Record<string, string>;
+        assert.equal(headers.Authorization, 'Bearer bridge-secret-token');
+        assert.equal(headers['Content-Type'], 'application/json');
+        assert.equal(
+          headers['Idempotency-Key'],
+          `walkie:${roomCode}:partner:msg_notify_gated_1`
+        );
+        const rawBody =
+          typeof call.init?.body === 'string' ? call.init.body : '';
+        const payload = JSON.parse(rawBody) as Record<string, unknown>;
+        assert.equal(payload.type, 'walkie.message');
+        assert.equal(payload.roomCode, roomCode);
+        assert.equal(payload.senderSlot, 'creator');
+        assert.equal(payload.recipientSlot, 'partner');
+        assert.equal(payload.senderName, 'Alex');
+        assert.equal(payload.preview, 'See you at seven');
+        assert.equal(payload.messageId, 'msg_notify_gated_1');
+        assert.equal('memberToken' in payload, false);
+      },
+      {
+        notification: {
+          env: {
+            ENABLE_APNS: 'true',
+            APNS_WEBHOOK_URL: 'https://hooks.example.test/khuu/walkie',
+            APNS_BEARER_TOKEN: 'bridge-secret-token',
+          },
+          fetchImpl: notifierFetch,
+        },
+      }
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie bridge skips external notifications while partner has an active WS and preserves broadcast order', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-notify-active-token';
+  try {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const notifierFetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const inputUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.href
+          : input.url;
+      calls.push({ url: inputUrl, init });
+      return new Response(JSON.stringify({ delivered: true }), { status: 200 });
+    }) as typeof fetch;
+
+    await withWalkieServer(
+      async ({ baseUrl, wsUrl }) => {
+        const { roomCode, creatorToken, partnerToken } =
+          await createAndJoinRoom(
+            baseUrl,
+            process.env.KHUU_API_TOKEN as string,
+            'dev_notifyact1',
+            'dev_notifyact2'
+          );
+        const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+          headers: { 'X-Walkie-Token': partnerToken },
+        });
+        await new Promise<void>((resolve, reject) => {
+          ws.on('error', reject);
+          ws.on('message', (raw) => {
+            const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+              string,
+              unknown
+            >;
+            if (parsed.type === 'snapshot') resolve();
+          });
+        });
+        const broadcastPromise = new Promise<Record<string, unknown>>(
+          (resolve, reject) => {
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+                string,
+                unknown
+              >;
+              if (parsed.type === 'messageCreated') resolve(parsed);
+            });
+          }
+        );
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({
+              sourceLang: 'en',
+              targetLang: 'th',
+              originalText: 'Ping partner',
+              translatedText: 'Ping partner',
+              inputMode: 'text',
+              id: 'msg_notify_active_1',
+            }),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        const broadcast = await broadcastPromise;
+        assert.equal(
+          (broadcast.message as { id?: string }).id,
+          'msg_notify_active_1'
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(calls.length, 0);
+        ws.close();
+      },
+      {
+        notification: {
+          env: {
+            ENABLE_APNS: 'true',
+            APNS_WEBHOOK_URL: 'https://hooks.example.test/khuu/walkie',
+            APNS_BEARER_TOKEN: 'bridge-secret-token',
+          },
+          fetchImpl: notifierFetch,
+        },
+      }
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie bridge notification failures never block message creation', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  const prevWarn = console.warn;
+  process.env.KHUU_API_TOKEN = 'walkie-notify-fail-token';
+  console.warn = () => {};
+  try {
+    let attempted = 0;
+    const notifierFetch = (async (): Promise<Response> => {
+      attempted += 1;
+      throw new Error('webhook unavailable');
+    }) as typeof fetch;
+
+    await withWalkieServer(
+      async ({ baseUrl }) => {
+        const { roomCode, creatorToken } = await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_notifyfail1',
+          'dev_notifyfail2'
+        );
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({
+              sourceLang: 'en',
+              targetLang: 'th',
+              originalText: 'Still saved',
+              translatedText: 'Still saved',
+              inputMode: 'text',
+              id: 'msg_notify_fail_1',
+            }),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        const sendJson = (await sendRes.json()) as {
+          message: { id?: string };
+        };
+        assert.equal(sendJson.message.id, 'msg_notify_fail_1');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(attempted, 1);
+        const snapshotRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}`,
+          { headers: { 'X-Walkie-Token': creatorToken } }
+        );
+        assert.equal(snapshotRes.status, 200);
+        const snapshot = (await snapshotRes.json()) as {
+          messages: Array<{ id: string }>;
+        };
+        assert.ok(snapshot.messages.some((m) => m.id === 'msg_notify_fail_1'));
+      },
+      {
+        notification: {
+          env: {
+            ENABLE_APNS: 'true',
+            APNS_WEBHOOK_URL: 'https://hooks.example.test/khuu/walkie',
+            APNS_BEARER_TOKEN: 'bridge-secret-token',
+          },
+          fetchImpl: notifierFetch,
+        },
+      }
+    );
+  } finally {
+    console.warn = prevWarn;
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});
+
+test('Walkie bridge token rotation/revocation invalidates old tokens and enforces creator rules', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-token-route-token';
+  try {
+    await withWalkieServer(async ({ baseUrl }) => {
+      const { roomCode, creatorToken, partnerToken } =
+        await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_tokroute01',
+          'dev_tokroute02'
+        );
+
+      const rotateRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/token/rotate`,
+        {
+          method: 'POST',
+          headers: { 'X-Walkie-Token': creatorToken },
+        }
+      );
+      assert.equal(rotateRes.status, 200);
+      const rotated = (await rotateRes.json()) as { memberToken: string };
+      assert.notEqual(rotated.memberToken, creatorToken);
+
+      const oldCreatorGet = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': creatorToken } }
+      );
+      assert.equal(oldCreatorGet.status, 401);
+      const newCreatorGet = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': rotated.memberToken } }
+      );
+      assert.equal(newCreatorGet.status, 200);
+
+      // Partner cannot revoke the creator token.
+      const partnerRevokeCreator = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/token/revoke`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': partnerToken,
+          },
+          body: JSON.stringify({ slot: 'creator' }),
+        }
+      );
+      assert.equal(partnerRevokeCreator.status, 403);
+
+      // Creator cannot revoke creator token in place (rotate/delete instead).
+      const creatorRevokeSelf = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/token/revoke`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': rotated.memberToken,
+          },
+          body: JSON.stringify({ slot: 'creator' }),
+        }
+      );
+      assert.equal(creatorRevokeSelf.status, 403);
+
+      const revokePartnerRes = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/token/revoke`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': rotated.memberToken,
+          },
+          body: JSON.stringify({ slot: 'partner' }),
+        }
+      );
+      assert.equal(revokePartnerRes.status, 200);
+
+      const revokedPartnerGet = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': partnerToken } }
+      );
+      assert.equal(revokedPartnerGet.status, 401);
+
+      // Revoked partner cannot rejoin an already paired room.
+      const rejoin = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}/join`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Walkie-Token': partnerToken,
+          },
+          body: JSON.stringify({
+            deviceId: 'dev_tokroute02',
+            displayName: 'May',
+            lang: 'th',
+          }),
+        }
+      );
+      assert.equal(rejoin.status, 409);
+
+      const creatorStillValid = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': rotated.memberToken } }
+      );
+      assert.equal(creatorStillValid.status, 200);
     });
   } finally {
     if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;

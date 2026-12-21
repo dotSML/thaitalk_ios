@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { WalkieStore, WalkieStoreError } from './walkieStore.ts';
+import {
+  WalkieStore,
+  WalkieStoreError,
+  resolveWalkiePolicyConfig,
+} from './walkieStore.ts';
 
 test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages messages', () => {
   const store = new WalkieStore(':memory:');
@@ -384,5 +389,486 @@ test('deleteRoom requires creator auth and deleteAbandonedRooms cleans idle room
     assert.equal(store.getRoomSnapshot(abandoned.room.roomCode), null);
   } finally {
     store.close();
+  }
+});
+
+test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignores invalid env values', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  assert.deepEqual(resolveWalkiePolicyConfig({}), {
+    roomIdleTtlMs: dayMs,
+    roomMaxLifetimeMs: 7 * dayMs,
+    maxMessagesPerRoom: 200,
+    participantHeartbeatTimeoutMs: 150_000,
+  });
+
+  assert.deepEqual(
+    resolveWalkiePolicyConfig({
+      WALKIE_ROOM_IDLE_TTL_MS: '1',
+      WALKIE_ROOM_MAX_LIFETIME_MS: '999999999999',
+      WALKIE_MAX_MESSAGES_PER_ROOM: '99999',
+      WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS: 'not-a-number',
+    }),
+    {
+      roomIdleTtlMs: 60_000,
+      roomMaxLifetimeMs: 90 * dayMs,
+      maxMessagesPerRoom: 2_000,
+      participantHeartbeatTimeoutMs: 150_000,
+    }
+  );
+
+  assert.equal(
+    resolveWalkiePolicyConfig({ WALKIE_MAX_MESSAGES_PER_ROOM: '0' })
+      .maxMessagesPerRoom,
+    1
+  );
+  assert.equal(
+    resolveWalkiePolicyConfig({
+      WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS: '60000',
+    }).participantHeartbeatTimeoutMs,
+    60_000
+  );
+});
+
+test('cleanupExpiredRooms enforces idle TTL, honors fresh heartbeat, and applies hard max lifetime', () => {
+  let clock = 10_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 1_000,
+      roomMaxLifetimeMs: 5_000,
+      participantHeartbeatTimeoutMs: 500,
+    },
+    now: () => clock,
+  });
+  try {
+    const idleRoom = store.createRoom({
+      deviceId: 'dev_idle000001',
+      displayName: 'Idle',
+      lang: 'en',
+    });
+    const activeRoom = store.createRoom({
+      deviceId: 'dev_active0001',
+      displayName: 'Active',
+      lang: 'en',
+    });
+    assert.equal(
+      store.getPolicy().roomIdleTtlMs,
+      1_000
+    );
+
+    clock += 900;
+    assert.equal(
+      store.touchMemberPresence(activeRoom.room.roomCode, 'creator'),
+      true
+    );
+
+    clock = 10_000_000 + 1_001;
+    const firstCleanup = store.cleanupExpiredRooms();
+    assert.ok(firstCleanup.deletedRoomCodes.includes(idleRoom.room.roomCode));
+    assert.equal(
+      firstCleanup.deletedRoomCodes.includes(activeRoom.room.roomCode),
+      false
+    );
+    assert.equal(store.getRoomSnapshot(idleRoom.room.roomCode), null);
+    assert.ok(store.getRoomSnapshot(activeRoom.room.roomCode));
+
+    // Max lifetime is a hard cap even when heartbeat/activity is fresh.
+    clock = 10_000_000 + 4_900;
+    store.touchMemberPresence(activeRoom.room.roomCode, 'creator');
+    clock = 10_000_000 + 5_001;
+    const lifetimeCleanup = store.cleanupExpiredRooms();
+    assert.ok(
+      lifetimeCleanup.deletedRoomCodes.includes(activeRoom.room.roomCode)
+    );
+    assert.equal(store.getRoomSnapshot(activeRoom.room.roomCode), null);
+  } finally {
+    store.close();
+  }
+});
+
+test('idle cleanup preserves rooms with a fresh heartbeat even past idle TTL', () => {
+  let clock = 20_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 1_000,
+      roomMaxLifetimeMs: 100_000,
+      participantHeartbeatTimeoutMs: 5_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_hbkeep0001',
+      displayName: 'Heartbeat',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    clock += 1_001;
+    const duringHeartbeat = store.cleanupExpiredRooms();
+    assert.equal(duringHeartbeat.deletedRoomCodes.includes(roomCode), false);
+    assert.ok(store.getRoomSnapshot(roomCode));
+
+    clock += 4_001; // total +5002 > heartbeat timeout
+    const afterHeartbeat = store.cleanupExpiredRooms();
+    assert.ok(afterHeartbeat.deletedRoomCodes.includes(roomCode));
+    assert.equal(store.getRoomSnapshot(roomCode), null);
+  } finally {
+    store.close();
+  }
+});
+
+test('participant heartbeat expiry marks stale presence offline and touch refreshes it', () => {
+  let clock = 30_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 100_000,
+      roomMaxLifetimeMs: 1_000_000,
+      participantHeartbeatTimeoutMs: 1_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_presence01',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    store.joinRoom({
+      roomCode,
+      deviceId: 'dev_presence02',
+      displayName: 'May',
+      lang: 'th',
+    });
+    store.upsertMember({ roomCode, slot: 'partner', status: 'speaking' });
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.partner?.status,
+      'speaking'
+    );
+
+    clock += 1_001;
+    const staleReport = store.cleanupExpiredRooms();
+    assert.ok(
+      staleReport.expiredPresence.some(
+        (entry) =>
+          entry.roomCode === roomCode &&
+          entry.member.slot === 'partner' &&
+          entry.member.status === 'offline'
+      )
+    );
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.partner?.status,
+      'offline'
+    );
+
+    store.upsertMember({ roomCode, slot: 'partner', status: 'speaking' });
+    clock += 500;
+    assert.equal(store.touchMemberPresence(roomCode, 'partner'), true);
+    clock += 800;
+    const freshReport = store.cleanupExpiredRooms();
+    assert.equal(
+      freshReport.expiredPresence.some(
+        (entry) => entry.member.slot === 'partner'
+      ),
+      false
+    );
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.partner?.status,
+      'speaking'
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('message retention is bounded by configured WalkieStore policy', () => {
+  let clock = 40_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 1_000_000,
+      roomMaxLifetimeMs: 2_000_000,
+      maxMessagesPerRoom: 3,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+    now: () => {
+      clock += 1;
+      return clock;
+    },
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_retention1',
+      displayName: 'Retention',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    for (let index = 0; index < 5; index += 1) {
+      store.createMessage({
+        roomCode,
+        senderSlot: 'creator',
+        senderDeviceId: 'dev_retention1',
+        senderName: 'Retention',
+        sourceLang: 'en',
+        targetLang: 'th',
+        originalText: `original ${index}`,
+        translatedText: `translated ${index}`,
+        id: `msg_policy_${index}`,
+      });
+    }
+    const snapshot = store.getRoomSnapshot(roomCode);
+    assert.deepEqual(
+      snapshot?.messages.map((message) => message.id),
+      ['msg_policy_2', 'msg_policy_3', 'msg_policy_4']
+    );
+
+    store.createMessage({
+      roomCode,
+      senderSlot: 'creator',
+      senderDeviceId: 'dev_retention1',
+      senderName: 'Retention',
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'original 5',
+      translatedText: 'translated 5',
+      id: 'msg_policy_5',
+    });
+    const afterNewMessage = store.getRoomSnapshot(roomCode);
+    assert.deepEqual(
+      afterNewMessage?.messages.map((message) => message.id),
+      ['msg_policy_3', 'msg_policy_4', 'msg_policy_5']
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('member token rotation and revocation invalidate old tokens while preserving join and creator rules', () => {
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 1_000_000,
+      roomMaxLifetimeMs: 2_000_000,
+      participantHeartbeatTimeoutMs: 100_000,
+    },
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_tokens0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    const joined = store.joinRoom({
+      roomCode,
+      deviceId: 'dev_tokens0002',
+      displayName: 'May',
+      lang: 'th',
+    });
+
+    const rotatedCreator = store.rotateMemberToken(roomCode, 'creator');
+    assert.notEqual(rotatedCreator.memberToken, created.memberToken);
+    assert.equal(store.verifyMemberToken(created.memberToken), null);
+    assert.deepEqual(store.verifyMemberToken(rotatedCreator.memberToken), {
+      roomCode,
+      slot: 'creator',
+      deviceId: 'dev_tokens0001',
+    });
+
+    // New creator token resumes the creator slot and keeps the rotated token.
+    const resumedCreator = store.joinRoom({
+      roomCode,
+      memberToken: rotatedCreator.memberToken,
+    });
+    assert.equal(resumedCreator.slot, 'creator');
+    assert.equal(resumedCreator.memberToken, rotatedCreator.memberToken);
+
+    // Old creator token is no longer accepted by join (paired room -> 409).
+    assert.throws(
+      () =>
+        store.joinRoom({
+          roomCode,
+          memberToken: created.memberToken,
+        }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
+    );
+
+    const rotatedPartner = store.rotateMemberToken(roomCode, 'partner');
+    assert.notEqual(rotatedPartner.memberToken, joined.memberToken);
+    assert.equal(store.verifyMemberToken(joined.memberToken), null);
+    assert.deepEqual(store.verifyMemberToken(rotatedPartner.memberToken), {
+      roomCode,
+      slot: 'partner',
+      deviceId: 'dev_tokens0002',
+    });
+
+    const revokedPartner = store.revokeMemberToken(roomCode, 'partner');
+    assert.equal(revokedPartner.slot, 'partner');
+    assert.equal(revokedPartner.status, 'offline');
+    assert.equal(store.verifyMemberToken(rotatedPartner.memberToken), null);
+    assert.equal(
+      store.verifyMemberToken(rotatedCreator.memberToken)?.slot,
+      'creator'
+    );
+
+    // Revoked partner cannot rejoin a paired room without a valid token.
+    assert.throws(
+      () =>
+        store.joinRoom({
+          roomCode,
+          deviceId: 'dev_tokens0002',
+          displayName: 'May',
+          lang: 'th',
+        }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
+    );
+
+    assert.throws(
+      () => store.revokeMemberToken('ZZZZZZ', 'partner'),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 404
+    );
+    const secondRoom = store.createRoom({
+      deviceId: 'dev_tokens0003',
+      displayName: 'Solo',
+      lang: 'en',
+    });
+    assert.throws(
+      () => store.rotateMemberToken(secondRoom.room.roomCode, 'partner'),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 404
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('WalkieStore migrates a legacy user_version=2 database additively without losing members/messages', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-walkie-v2-'));
+  const dbPath = path.join(tempDir, 'khuu.db');
+  const legacyToken = 'legacy-member-token-0123456789abcdef';
+  const tokenHash = crypto.createHash('sha256').update(legacyToken).digest('hex');
+  try {
+    const legacy = new DatabaseSync(dbPath);
+    try {
+      legacy.exec(`
+        PRAGMA user_version = 2;
+        CREATE TABLE walkie_rooms (
+          room_code TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          creator_device_id TEXT NOT NULL,
+          partner_device_id TEXT NOT NULL DEFAULT '',
+          member_count INTEGER NOT NULL DEFAULT 1,
+          tone TEXT NOT NULL DEFAULT 'couple',
+          partner_language TEXT NOT NULL DEFAULT 'en',
+          last_message_preview TEXT NOT NULL DEFAULT '',
+          last_message_sender_slot TEXT NOT NULL DEFAULT '',
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE walkie_members (
+          room_code TEXT NOT NULL,
+          slot TEXT NOT NULL CHECK(slot IN ('creator','partner')),
+          device_id TEXT NOT NULL,
+          token_hash TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          lang TEXT NOT NULL,
+          ui_locale TEXT NOT NULL,
+          gender TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'online',
+          voice_auto_play INTEGER NOT NULL DEFAULT 1,
+          push_enabled INTEGER NOT NULL DEFAULT 0,
+          push_endpoint TEXT NOT NULL DEFAULT '',
+          push_p256dh TEXT NOT NULL DEFAULT '',
+          push_auth TEXT NOT NULL DEFAULT '',
+          last_seen_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY(room_code, slot),
+          FOREIGN KEY(room_code) REFERENCES walkie_rooms(room_code) ON DELETE CASCADE
+        );
+        CREATE TABLE walkie_messages (
+          id TEXT PRIMARY KEY,
+          room_code TEXT NOT NULL,
+          sender_slot TEXT NOT NULL CHECK(sender_slot IN ('creator','partner')),
+          sender_device_id TEXT NOT NULL,
+          sender_name TEXT NOT NULL,
+          source_lang TEXT NOT NULL,
+          target_lang TEXT NOT NULL,
+          original_text TEXT NOT NULL,
+          translated_text TEXT NOT NULL,
+          phonetic TEXT NOT NULL DEFAULT '',
+          tone TEXT NOT NULL,
+          input_mode TEXT NOT NULL CHECK(input_mode IN ('voice','text')),
+          client_created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          server_created_at_ms INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY(room_code) REFERENCES walkie_rooms(room_code) ON DELETE CASCADE
+        );
+      `);
+      const now = Date.now();
+      legacy
+        .prepare(
+          `INSERT INTO walkie_rooms (
+             room_code, name, creator_device_id, partner_device_id,
+             member_count, tone, partner_language, last_message_preview,
+             last_message_sender_slot, created_at_ms, updated_at_ms
+           ) VALUES ('KH7M4P', 'Legacy', 'dev_legacy0001', '', 1, 'couple',
+                     'en', '', '', ?, ?)`
+        )
+        .run(now, now);
+      legacy
+        .prepare(
+          `INSERT INTO walkie_members (
+             room_code, slot, device_id, token_hash, display_name, lang,
+             ui_locale, gender, status, voice_auto_play, push_enabled,
+             push_endpoint, push_p256dh, push_auth, last_seen_at_ms,
+             updated_at_ms
+           ) VALUES ('KH7M4P', 'creator', 'dev_legacy0001', ?, 'Legacy',
+                     'en', 'en', 'neutral', 'online', 1, 0, '', '', '', ?, ?)`
+        )
+        .run(tokenHash, now, now);
+      legacy
+        .prepare(
+          `INSERT INTO walkie_messages (
+             id, room_code, sender_slot, sender_device_id, sender_name,
+             source_lang, target_lang, original_text, translated_text,
+             phonetic, tone, input_mode, client_created_at_ms,
+             updated_at_ms, server_created_at_ms
+           ) VALUES ('msg_legacy_1', 'KH7M4P', 'creator',
+                     'dev_legacy0001', 'Legacy', 'en', 'th', 'hi',
+                     'สวัสดี', '', 'couple', 'text', ?, ?, ?)`
+        )
+        .run(now, now, now);
+    } finally {
+      legacy.close();
+    }
+
+    const reopened = new WalkieStore(dbPath);
+    try {
+      assert.deepEqual(reopened.verifyMemberToken(legacyToken), {
+        roomCode: 'KH7M4P',
+        slot: 'creator',
+        deviceId: 'dev_legacy0001',
+      });
+      const snapshot = reopened.getRoomSnapshot('KH7M4P');
+      assert.equal(snapshot?.messages.length, 1);
+      assert.equal(snapshot?.messages[0]?.id, 'msg_legacy_1');
+      assert.equal(snapshot?.members.creator?.pushEnabled, false);
+    } finally {
+      reopened.close();
+    }
+
+    const inspected = new DatabaseSync(dbPath);
+    try {
+      const versionRow = inspected
+        .prepare('PRAGMA user_version')
+        .get() as { user_version?: number } | undefined;
+      assert.equal(versionRow?.user_version, 3);
+      const memberColumns = inspected
+        .prepare('PRAGMA table_info(walkie_members)')
+        .all() as Array<{ name?: string }>;
+      assert.ok(
+        memberColumns.some((column) => column.name === 'token_revoked_at_ms')
+      );
+    } finally {
+      inspected.close();
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
