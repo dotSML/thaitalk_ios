@@ -826,3 +826,210 @@ test('Walkie bridge token rotation/revocation invalidates old tokens and enforce
     else process.env.KHUU_API_TOKEN = prevToken;
   }
 });
+
+test('Walkie bridge replays same-sender duplicate IDs with 200 and no duplicate broadcast/notification, while cross-sender and cross-room collisions return 409', async () => {
+  const prevToken = process.env.KHUU_API_TOKEN;
+  process.env.KHUU_API_TOKEN = 'walkie-replay-idempotency-token';
+  try {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    let resolveFirstDelivery!: () => void;
+    const firstDelivery = new Promise<void>((resolve) => {
+      resolveFirstDelivery = resolve;
+    });
+    const notifierFetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const inputUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.href
+          : input.url;
+      calls.push({ url: inputUrl, init });
+      if (calls.length === 1) resolveFirstDelivery();
+      return new Response(JSON.stringify({ delivered: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await withWalkieServer(
+      async ({ baseUrl, wsUrl }) => {
+        const { roomCode, creatorToken, partnerToken } =
+          await createAndJoinRoom(
+            baseUrl,
+            process.env.KHUU_API_TOKEN as string,
+            'dev_replaybr1',
+            'dev_replaybr2'
+          );
+
+        const ws = new WebSocket(`${wsUrl}/ws/walkie?room=${roomCode}`, {
+          headers: { 'X-Walkie-Token': creatorToken },
+        });
+        const messageCreatedEvents: Array<Record<string, unknown>> = [];
+        await new Promise<void>((resolve, reject) => {
+          ws.on('error', reject);
+          ws.on('message', (raw) => {
+            const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+              string,
+              unknown
+            >;
+            if (parsed.type === 'snapshot') resolve();
+            if (parsed.type === 'messageCreated') {
+              messageCreatedEvents.push(parsed);
+            }
+          });
+        });
+
+        const firstBroadcast = new Promise<Record<string, unknown>>(
+          (resolve, reject) => {
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<
+                string,
+                unknown
+              >;
+              if (parsed.type === 'messageCreated') resolve(parsed);
+            });
+          }
+        );
+
+        const body = {
+          sourceLang: 'en',
+          targetLang: 'th',
+          originalText: 'Replay me',
+          translatedText: 'เล่นซ้ำนะ',
+          inputMode: 'text',
+          id: 'msg_bridge_replay_1',
+        };
+        const sendRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify(body),
+          }
+        );
+        assert.equal(sendRes.status, 201);
+        const sendJson = (await sendRes.json()) as {
+          message: { id: string };
+          replayed?: boolean;
+        };
+        assert.equal(sendJson.message.id, 'msg_bridge_replay_1');
+        assert.equal(sendJson.replayed, undefined);
+        const firstEvent = await firstBroadcast;
+        assert.equal(
+          (firstEvent.message as { id?: string }).id,
+          'msg_bridge_replay_1'
+        );
+        await firstDelivery;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(messageCreatedEvents.length, 1);
+        assert.equal(calls.length, 1);
+
+        // Same room, same sender/device -> idempotent replay: HTTP 200, existing
+        // message, no extra row, no duplicate WS broadcast, no push dispatch.
+        const replayRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': creatorToken,
+            },
+            body: JSON.stringify({ ...body, originalText: 'Replay me again' }),
+          }
+        );
+        assert.equal(replayRes.status, 200);
+        const replayJson = (await replayRes.json()) as {
+          message: { id: string; originalText: string };
+          room: { roomCode: string };
+          replayed?: boolean;
+        };
+        assert.equal(replayJson.replayed, true);
+        assert.equal(replayJson.room.roomCode, roomCode);
+        assert.equal(replayJson.message.id, 'msg_bridge_replay_1');
+        assert.equal(replayJson.message.originalText, 'Replay me');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(
+          messageCreatedEvents.length,
+          1,
+          'Replay must not rebroadcast messageCreated'
+        );
+        assert.equal(
+          calls.length,
+          1,
+          'Replay must not dispatch a duplicate push notification'
+        );
+
+        const snapshotRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}`,
+          { headers: { 'X-Walkie-Token': creatorToken } }
+        );
+        assert.equal(snapshotRes.status, 200);
+        const snapshot = (await snapshotRes.json()) as {
+          messages: Array<{ id: string }>;
+        };
+        assert.equal(snapshot.messages.length, 1);
+        assert.equal(snapshot.messages[0]?.id, 'msg_bridge_replay_1');
+
+        // Different sender in the same room collides -> 409.
+        const crossSenderRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': partnerToken,
+            },
+            body: JSON.stringify(body),
+          }
+        );
+        assert.equal(crossSenderRes.status, 409);
+
+        // Same senderSlot/deviceId in a different room collides -> 409.
+        const second = await createAndJoinRoom(
+          baseUrl,
+          process.env.KHUU_API_TOKEN as string,
+          'dev_replaybr1',
+          'dev_replaybr3'
+        );
+        // Creating a second room with the same deviceId is allowed, but the
+        // message ID remains globally unique across rooms.
+        const crossRoomRes = await fetch(
+          `${baseUrl}/api/walkie/rooms/${second.roomCode}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Walkie-Token': second.creatorToken,
+            },
+            body: JSON.stringify(body),
+          }
+        );
+        assert.equal(crossRoomRes.status, 409);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(messageCreatedEvents.length, 1);
+        assert.equal(calls.length, 1);
+        ws.close();
+      },
+      {
+        notification: {
+          env: {
+            ENABLE_APNS: 'true',
+            APNS_WEBHOOK_URL: 'https://hooks.example.test/khuu/walkie',
+            APNS_BEARER_TOKEN: 'bridge-secret-token',
+          },
+          fetchImpl: notifierFetch,
+        },
+      }
+    );
+  } finally {
+    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
+    else process.env.KHUU_API_TOKEN = prevToken;
+  }
+});

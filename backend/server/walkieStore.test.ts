@@ -208,7 +208,7 @@ test('room/member snapshots keep compatibility pushEnabled=false and ignore lega
   }
 });
 
-test('message ordering/pruning uses server time, duplicate IDs return 409, and history stays bounded', () => {
+test('message ordering/pruning uses server time, same-sender duplicate IDs replay idempotently, cross-room collisions return 409, and history stays bounded', () => {
   const store = new WalkieStore(':memory:');
   try {
     const created = store.createRoom({
@@ -256,20 +256,24 @@ test('message ordering/pruning uses server time, duplicate IDs return 409, and h
       ['msg_server_order_1', 'msg_server_order_2']
     );
 
-    assert.throws(
-      () =>
-        store.createMessage({
-          roomCode: created.room.roomCode,
-          senderSlot: 'creator',
-          senderDeviceId: 'dev_creator_time01',
-          senderName: 'Alex',
-          sourceLang: 'en',
-          targetLang: 'th',
-          originalText: 'dup',
-          translatedText: 'dup',
-          id: 'msg_server_order_1',
-        }),
-      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
+    const replayed = store.createMessage({
+      roomCode: created.room.roomCode,
+      senderSlot: 'creator',
+      senderDeviceId: 'dev_creator_time01',
+      senderName: 'Alex',
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'dup',
+      translatedText: 'dup',
+      id: 'msg_server_order_1',
+    });
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.message.id, 'msg_server_order_1');
+    assert.equal(replayed.message.translatedText, 'one');
+    assert.equal(replayed.room.roomCode, created.room.roomCode);
+    assert.deepEqual(
+      store.getRoomSnapshot(created.room.roomCode)?.messages.map((m) => m.id),
+      ['msg_server_order_1', 'msg_server_order_2']
     );
 
     const otherRoom = store.createRoom({
@@ -323,6 +327,96 @@ test('message ordering/pruning uses server time, duplicate IDs return 409, and h
       prunedSnapshot?.messages.some((message) => message.id === 'msg_prune_204'),
       true
     );
+  } finally {
+    store.close();
+  }
+});
+
+test('WalkieStore idempotent replay scopes duplicate IDs to room, sender slot, and device, rejecting other senders with 409', () => {
+  const store = new WalkieStore(':memory:');
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_replay0001',
+      displayName: 'Alex',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    store.joinRoom({
+      roomCode,
+      deviceId: 'dev_replay0002',
+      displayName: 'May',
+      lang: 'th',
+    });
+
+    const first = store.createMessage({
+      roomCode,
+      senderSlot: 'creator',
+      senderDeviceId: 'dev_replay0001',
+      senderName: 'Alex',
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'hello',
+      translatedText: 'สวัสดี',
+      id: 'msg_replay_scope_1',
+    });
+    assert.equal(first.replayed, false);
+
+    const replay = store.createMessage({
+      roomCode,
+      senderSlot: 'creator',
+      senderDeviceId: 'dev_replay0001',
+      senderName: 'Alex',
+      sourceLang: 'en',
+      targetLang: 'th',
+      originalText: 'hello retry',
+      translatedText: 'สวัสดี retry',
+      id: 'msg_replay_scope_1',
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.message.id, 'msg_replay_scope_1');
+    assert.equal(replay.message.originalText, 'hello');
+    assert.equal(replay.message.translatedText, 'สวัสดี');
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.messages.length,
+      1,
+      'Replay must not insert a duplicate message row'
+    );
+
+    // Different sender slot (partner) in the same room collides -> 409.
+    assert.throws(
+      () =>
+        store.createMessage({
+          roomCode,
+          senderSlot: 'partner',
+          senderDeviceId: 'dev_replay0002',
+          senderName: 'May',
+          sourceLang: 'th',
+          targetLang: 'en',
+          originalText: 'collide',
+          translatedText: 'collide',
+          id: 'msg_replay_scope_1',
+        }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
+    );
+
+    // Same slot but a different deviceId collides -> 409.
+    assert.throws(
+      () =>
+        store.createMessage({
+          roomCode,
+          senderSlot: 'creator',
+          senderDeviceId: 'dev_other_device',
+          senderName: 'Alex',
+          sourceLang: 'en',
+          targetLang: 'th',
+          originalText: 'collide device',
+          translatedText: 'collide device',
+          id: 'msg_replay_scope_1',
+        }),
+      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
+    );
+
+    assert.equal(store.getRoomSnapshot(roomCode)?.messages.length, 1);
   } finally {
     store.close();
   }
