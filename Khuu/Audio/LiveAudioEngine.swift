@@ -210,6 +210,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     func startMicModeProbe() async throws
     func stopMicModeProbe()
     func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus)
+    func enqueueLivePCM24k(pcm16LE: Data, turnId: Int, bus: AudioOutputBus)
     func clearCapturedTurnAudio()
     func setStateChangeListener(_ listener: (@Sendable () -> Void)?)
     func flushLivePlayback()
@@ -258,6 +259,12 @@ public extension LiveAudioEngineProviding {
 
     func enqueueLivePCM24k(base64: String) {
         enqueueLivePCM24k(base64: base64, turnId: 0, bus: .defaultBus)
+    }
+
+    /// Default raw-PCM enqueue: converts to Base64 once and delegates to the legacy method.
+    func enqueueLivePCM24k(pcm16LE: Data, turnId: Int, bus: AudioOutputBus) {
+        guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
+        enqueueLivePCM24k(base64: base64, turnId: turnId, bus: bus)
     }
 
     func clearCapturedTurnAudio() {}
@@ -1173,6 +1180,15 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         audioQueue.async { [weak self] in
             guard let self, let raw = Data(base64Encoded: base64), !raw.isEmpty else { return }
             self.playback.enqueueLivePCM24kOnQueue(raw, turnId: turnId, bus: bus)
+        }
+    }
+
+    /// Enqueues already-decoded raw 24 kHz Int16 mono PCM16LE without a Base64 round-trip.
+    public func enqueueLivePCM24k(pcm16LE: Data, turnId: Int, bus: AudioOutputBus) {
+        guard !pcm16LE.isEmpty else { return }
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.playback.enqueueLivePCM24kOnQueue(pcm16LE, turnId: turnId, bus: bus)
         }
     }
 

@@ -4,6 +4,59 @@ import XCTest
 import os
 @testable import Khuu
 
+private final class RecordingLiveWebSocketProvider: LiveWebSocketProviding, @unchecked Sendable {
+    private struct State {
+        var onFrame: (@Sendable (ServerLiveFrame) -> Void)?
+        var onRttMeasured: (@Sendable (Double) -> Void)?
+        var onDisconnected: (@Sendable (String?) -> Void)?
+        var onReconnecting: (@Sendable (Int) -> Void)?
+        var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
+        var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
+        var sentFrames: [ClientLiveFrame] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock(uncheckedState: State())
+
+    var onFrame: (@Sendable (ServerLiveFrame) -> Void)? {
+        get { lock.withLockUnchecked { $0.onFrame } }
+        set { lock.withLockUnchecked { $0.onFrame = newValue } }
+    }
+    var onRttMeasured: (@Sendable (Double) -> Void)? {
+        get { lock.withLockUnchecked { $0.onRttMeasured } }
+        set { lock.withLockUnchecked { $0.onRttMeasured = newValue } }
+    }
+    var onDisconnected: (@Sendable (String?) -> Void)? {
+        get { lock.withLockUnchecked { $0.onDisconnected } }
+        set { lock.withLockUnchecked { $0.onDisconnected = newValue } }
+    }
+    var onReconnecting: (@Sendable (Int) -> Void)? {
+        get { lock.withLockUnchecked { $0.onReconnecting } }
+        set { lock.withLockUnchecked { $0.onReconnecting = newValue } }
+    }
+    var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
+        get { lock.withLockUnchecked { $0.onRecoveryStateChange } }
+        set { lock.withLockUnchecked { $0.onRecoveryStateChange = newValue } }
+    }
+    var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
+        get { lock.withLockUnchecked { $0.optionsProvider } }
+        set { lock.withLockUnchecked { $0.optionsProvider = newValue } }
+    }
+    var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
+
+    func connect(options: LiveSessionStartOptions) {}
+    func disconnect() {}
+    func updateOptions(_ options: LiveSessionStartOptions) {}
+    func reconnectNowIfWaiting() {}
+    func forceReconnect() {}
+    func send(_ frame: ClientLiveFrame) {
+        lock.withLockUnchecked { $0.sentFrames.append(frame) }
+    }
+    func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
+        WebSocketRecoverySnapshot(phase: .connected)
+    }
+    func outboundBufferHealth() -> OutboundBufferHealth { .empty }
+}
+
 final class WebSocketLifecycleTests: XCTestCase {
     private func makeLiveOptions(
         gathering: Bool = false,
@@ -609,4 +662,65 @@ final class WebSocketLifecycleTests: XCTestCase {
         )
         XCTAssertTrue(walkieSnapshots.withLock { $0.last?.shouldClearTransientState == true })
     }
+
+    // MARK: - Sprint 3 Issue 1: KPA1 outbound hot path helpers
+
+    func testLiveWebSocketBinaryAudioHotPathPatchesSequenceAndFallbackJSON() throws {
+        let pcm = Data((0..<640).map { UInt8(truncatingIfNeeded: $0 * 17) })
+        let template = try XCTUnwrap(
+            LiveWebSocketClient.binaryAudioTemplate(pcm16LE: pcm, sampleRate: 16_000)
+        )
+        XCTAssertEqual(template.count, LiveBinaryAudioFrame.headerByteCount + pcm.count)
+        XCTAssertEqual(Array(template[12..<16]), [0, 0, 0, 0])
+
+        let patched = LiveWebSocketClient.patchBinaryAudioSequence(template, sequence: 0x0102_0304)
+        XCTAssertEqual(Array(patched[12..<16]), [0x04, 0x03, 0x02, 0x01])
+        XCTAssertEqual(Array(patched[0..<12]), Array(template[0..<12]))
+        XCTAssertEqual(Array(patched[16..<20]), Array(template[16..<20]))
+        XCTAssertEqual(patched.count, template.count)
+
+        let decoded = try LiveBinaryAudioFrame.decode(patched)
+        XCTAssertEqual(decoded.sequence, 0x0102_0304)
+        XCTAssertEqual(decoded.sampleRate, 16_000)
+        XCTAssertEqual(decoded.pcm16LE, pcm)
+
+        // Raw PCM16 framing matches the base64 JSON-derived KPA1 frame byte-for-byte.
+        let fromBase64 = try LiveBinaryAudioFrame.fromBase64PCM(
+            pcm.base64EncodedString(),
+            sampleRate: 16_000,
+            sequence: 0x0102_0304
+        ).encode()
+        XCTAssertEqual(patched, fromBase64)
+
+        // Lazy JSON fallback reconstructs the exact v1 audio frame for reconnect-before-renegotiation.
+        let fallback = try XCTUnwrap(
+            LiveWebSocketClient.jsonAudioFallback(fromBinaryPayload: patched)
+        )
+        XCTAssertEqual(
+            fallback,
+            try ClientLiveFrame.audio(base64Pcm: pcm.base64EncodedString()).encodeJSON()
+        )
+        XCTAssertNil(LiveWebSocketClient.jsonAudioFallback(fromBinaryPayload: Data("not-kpa1".utf8)))
+        XCTAssertNil(LiveWebSocketClient.binaryAudioTemplate(pcm16LE: Data([0x01]), sampleRate: 16_000))
+        XCTAssertNil(LiveWebSocketClient.binaryAudioTemplate(pcm16LE: pcm, sampleRate: 44_100))
+    }
+
+    func testLiveWebSocketAudioPCM16DefaultFallbackSendsJSONBase64Audio() {
+        let provider = RecordingLiveWebSocketProvider()
+        let pcm = Data((0..<256).map { UInt8(truncatingIfNeeded: $0) })
+
+        provider.sendAudioPCM16(pcm)
+        XCTAssertEqual(provider.sentFrames.count, 1)
+        guard let first = provider.sentFrames.first,
+              case .audio(let base64) = first else {
+            return XCTFail("Expected default sendAudioPCM16 to emit .audio")
+        }
+        XCTAssertEqual(base64, pcm.base64EncodedString())
+
+        provider.sendAudioPCM16(Data([0x01]))
+        XCTAssertEqual(provider.sentFrames.count, 1, "Odd-byte PCM must be ignored")
+        provider.sendAudioPCM16(Data())
+        XCTAssertEqual(provider.sentFrames.count, 1, "Empty PCM must be ignored")
+    }
+
 }

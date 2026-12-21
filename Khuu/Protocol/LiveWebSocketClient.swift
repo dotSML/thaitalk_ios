@@ -111,6 +111,7 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     func forceReconnect()
     func forceReconnect(reason: LiveReconnectReason)
     func send(_ frame: ClientLiveFrame)
+    func sendAudioPCM16(_ pcm16LE: Data)
     func currentRecoverySnapshot() -> WebSocketRecoverySnapshot
     func outboundBufferHealth() -> OutboundBufferHealth
 }
@@ -131,6 +132,12 @@ public extension LiveWebSocketProviding {
 
     func outboundBufferHealth() -> OutboundBufferHealth {
         .empty
+    }
+
+    /// Default raw-PCM send: falls back to the JSON v1 audio frame for test/fake providers.
+    func sendAudioPCM16(_ pcm16LE: Data) {
+        guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
+        send(.audio(base64Pcm: base64))
     }
 }
 
@@ -613,70 +620,208 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         return (TaskBox(task), generation, next, useBinary)
     }
 
-    private static func classifyFrame(
-        _ frame: ClientLiveFrame,
-        sampleRate: Int
-    ) -> (isAudio: Bool, isTurnBoundary: Bool, durationMs: Double) {
-        switch frame {
-        case .audio(let base64):
-            return (
-                true,
-                false,
-                BoundedOutboundRingBuffer.estimatedPcmDurationMs(
-                    base64: base64,
-                    sampleRate: Double(max(1, sampleRate))
-                )
+    private struct SendPathSnapshot: Sendable {
+        let isClosed: Bool
+        let canBuffer: Bool
+        let binaryNegotiated: Bool
+        let sampleRate: Int
+    }
+
+    private func sendPathSnapshot() -> SendPathSnapshot {
+        lock.withLock { state in
+            let rate = Self.currentSampleRateLocked(state)
+            return SendPathSnapshot(
+                isClosed: state.isExplicitlyClosed,
+                canBuffer: Self.canBufferLocked(state),
+                binaryNegotiated: state.binaryAudioNegotiated,
+                sampleRate: rate
             )
-        case .activityStart, .activityEnd, .audioStreamEnd:
-            return (false, true, 0)
-        default:
-            return (false, false, 0)
         }
     }
 
+    private static func canBufferLocked(_ state: State) -> Bool {
+        state.task != nil
+            || state.recoveryPhase == .connecting
+            || state.recoveryPhase == .reconnecting
+    }
+
+    private static func currentSampleRateLocked(_ state: State) -> Int {
+        state.lastSocketInputSampleRate > 0 ? state.lastSocketInputSampleRate : 16_000
+    }
+
+    private static func pcm16DurationMs(byteCount: Int, sampleRate: Int) -> Double {
+        ManualTurnResilience.computePcm16FrameDurationMs(
+            sampleCount: Double(max(0, byteCount) / 2),
+            sampleRate: Double(max(1, sampleRate))
+        )
+    }
+
+    /// Builds a KPA1 frame template with sequence 0; the sequence is patched under the lock.
+    internal static func binaryAudioTemplate(pcm16LE: Data, sampleRate: Int) -> Data? {
+        guard let frame = try? LiveBinaryAudioFrame(
+            sampleRate: sampleRate,
+            sequence: 0,
+            pcm16LE: pcm16LE
+        ) else { return nil }
+        return frame.encode()
+    }
+
+    /// Patches bytes 12–15 (UInt32LE sequence) of a KPA1 frame in place.
+    internal static func patchBinaryAudioSequenceInPlace(_ frame: inout Data, sequence: UInt32) {
+        guard frame.count >= 16 else { return }
+        let base = frame.startIndex
+        frame[base + 12] = UInt8(truncatingIfNeeded: sequence)
+        frame[base + 13] = UInt8(truncatingIfNeeded: sequence >> 8)
+        frame[base + 14] = UInt8(truncatingIfNeeded: sequence >> 16)
+        frame[base + 15] = UInt8(truncatingIfNeeded: sequence >> 24)
+    }
+
+    /// Patches bytes 12–15 (UInt32LE sequence) of a KPA1 frame, returning a copy.
+    internal static func patchBinaryAudioSequence(_ frame: Data, sequence: UInt32) -> Data {
+        var patched = frame
+        patchBinaryAudioSequenceInPlace(&patched, sequence: sequence)
+        return patched
+    }
+
+    /// Lazily reconstructs the JSON v1 `{"audio":"..."}` fallback from a KPA1 frame when a
+    /// negotiated outbound frame is flushed before renegotiation completes.
+    internal static func jsonAudioFallback(fromBinaryPayload payload: Data) -> String? {
+        guard let decoded = try? LiveBinaryAudioFrame.decode(payload),
+              let base64 = PCMCodec.base64PCM16(fromPCM16Data: decoded.pcm16LE),
+              let text = try? ClientLiveFrame.audio(base64Pcm: base64).encodeJSON(),
+              !text.isEmpty else {
+            return nil
+        }
+        return text
+    }
+
     public func send(_ frame: ClientLiveFrame) {
-        guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
-        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
-            guard !state.isExplicitlyClosed else { return nil }
-            let canBufferForReconnect = state.task != nil
-                || state.recoveryPhase == .connecting
-                || state.recoveryPhase == .reconnecting
-            guard canBufferForReconnect else { return nil }
-            let sampleRate = state.lastSocketInputSampleRate > 0
-                ? state.lastSocketInputSampleRate
-                : 16_000
-            let metadata = Self.classifyFrame(frame, sampleRate: sampleRate)
-            var binaryPayload: Data?
-            if metadata.isAudio,
-               state.binaryAudioNegotiated,
-               case .audio(let base64) = frame {
-                let nextSequence = state.nextBinaryAudioSequence &+ 1
-                if let binary = try? LiveBinaryAudioFrame.fromBase64PCM(
-                    base64,
-                    sampleRate: sampleRate,
-                    sequence: nextSequence
-                ) {
-                    binaryPayload = binary.encode()
-                    state.nextBinaryAudioSequence = nextSequence
-                }
+        let snapshot = sendPathSnapshot()
+        guard !snapshot.isClosed, snapshot.canBuffer else { return }
+
+        if case .audio(let base64) = frame {
+            if snapshot.binaryNegotiated,
+               let pcm = PCMCodec.pcm16Data(fromBase64: base64),
+               let template = Self.binaryAudioTemplate(
+                   pcm16LE: pcm,
+                   sampleRate: snapshot.sampleRate
+               ) {
+                enqueueNegotiatedAudioTemplate(
+                    template,
+                    pcmByteCount: pcm.count,
+                    expectedSampleRate: snapshot.sampleRate
+                )
+                return
             }
+            guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
+            let durationMs = BoundedOutboundRingBuffer.estimatedPcmDurationMs(
+                base64: base64,
+                sampleRate: Double(max(1, snapshot.sampleRate))
+            )
+            enqueueJSONAudioFrame(text, durationMs: durationMs)
+            return
+        }
+
+        guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
+        let isTurnBoundary: Bool
+        switch frame {
+        case .activityStart, .activityEnd, .audioStreamEnd:
+            isTurnBoundary = true
+        default:
+            isTurnBoundary = false
+        }
+        enqueueJSONControlFrame(text, isTurnBoundary: isTurnBoundary)
+    }
+
+    /// Hot path for raw 24 kHz/16 kHz PCM16LE: frames KPA1 outside the lock and patches only
+    /// the sequence bytes inside it; falls back to JSON v1 audio when binary is not negotiated.
+    public func sendAudioPCM16(_ pcm16LE: Data) {
+        guard pcm16LE.count >= 2, pcm16LE.count % 2 == 0 else { return }
+        let snapshot = sendPathSnapshot()
+        guard !snapshot.isClosed, snapshot.canBuffer else { return }
+        if snapshot.binaryNegotiated,
+           let template = Self.binaryAudioTemplate(pcm16LE: pcm16LE, sampleRate: snapshot.sampleRate) {
+            enqueueNegotiatedAudioTemplate(
+                template,
+                pcmByteCount: pcm16LE.count,
+                expectedSampleRate: snapshot.sampleRate
+            )
+            return
+        }
+        guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
+        send(.audio(base64Pcm: base64))
+    }
+
+    private func enqueueNegotiatedAudioTemplate(
+        _ template: Data,
+        pcmByteCount: Int,
+        expectedSampleRate: Int
+    ) {
+        let durationMs = Self.pcm16DurationMs(byteCount: pcmByteCount, sampleRate: expectedSampleRate)
+        var frameData = template
+        // Make the backing buffer uniquely mutable once outside the lock so patching the
+        // 4-byte sequence inside the lock never triggers a CoW allocation.
+        frameData.withUnsafeMutableBytes { _ in }
+        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else { return nil }
+            guard state.binaryAudioNegotiated,
+                  Self.currentSampleRateLocked(state) == expectedSampleRate else { return nil }
+            let nextSequence = state.nextBinaryAudioSequence &+ 1
+            state.nextBinaryAudioSequence = nextSequence
+            Self.patchBinaryAudioSequenceInPlace(&frameData, sequence: nextSequence)
             state.nextFrameSequence &+= 1
             let buffered = BufferedOutboundFrame(
-                payload: text,
-                isAudio: metadata.isAudio,
-                isTurnBoundary: metadata.isTurnBoundary,
-                byteCount: binaryPayload?.count ?? text.utf8.count,
-                durationMs: metadata.durationMs,
+                payload: "",
+                isAudio: true,
+                byteCount: frameData.count,
+                durationMs: durationMs,
                 sequence: state.nextFrameSequence,
-                binaryPayload: binaryPayload
+                binaryPayload: frameData
             )
             state.outboundBuffer.append(buffered)
             guard let task = state.task, !state.handshakePending else { return nil }
-            return Self.dequeueFrameLocked(
-                &state,
-                task: task,
-                generation: state.activeGeneration
+            return Self.dequeueFrameLocked(&state, task: task, generation: state.activeGeneration)
+        }
+        guard let (box, gen, buffered, useBinary) = target else { return }
+        transmit(buffered, box: box, generation: gen, useBinary: useBinary)
+    }
+
+    private func enqueueJSONAudioFrame(_ text: String, durationMs: Double) {
+        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else { return nil }
+            state.nextFrameSequence &+= 1
+            let buffered = BufferedOutboundFrame(
+                payload: text,
+                isAudio: true,
+                byteCount: text.utf8.count,
+                durationMs: durationMs,
+                sequence: state.nextFrameSequence,
+                binaryPayload: nil
             )
+            state.outboundBuffer.append(buffered)
+            guard let task = state.task, !state.handshakePending else { return nil }
+            return Self.dequeueFrameLocked(&state, task: task, generation: state.activeGeneration)
+        }
+        guard let (box, gen, buffered, useBinary) = target else { return }
+        transmit(buffered, box: box, generation: gen, useBinary: useBinary)
+    }
+
+    private func enqueueJSONControlFrame(_ text: String, isTurnBoundary: Bool) {
+        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
+            guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else { return nil }
+            state.nextFrameSequence &+= 1
+            let buffered = BufferedOutboundFrame(
+                payload: text,
+                isAudio: false,
+                isTurnBoundary: isTurnBoundary,
+                byteCount: text.utf8.count,
+                durationMs: 0,
+                sequence: state.nextFrameSequence,
+                binaryPayload: nil
+            )
+            state.outboundBuffer.append(buffered)
+            guard let task = state.task, !state.handshakePending else { return nil }
+            return Self.dequeueFrameLocked(&state, task: task, generation: state.activeGeneration)
         }
         guard let (box, gen, buffered, useBinary) = target else { return }
         transmit(buffered, box: box, generation: gen, useBinary: useBinary)
@@ -691,10 +836,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         sendCallQueue.async { [weak self] in
             guard let self else { return }
             let message: URLSessionWebSocketTask.Message
-            if useBinary, let binaryPayload = frame.binaryPayload {
+            if useBinary, let binaryPayload = frame.binaryPayload, !binaryPayload.isEmpty {
                 message = .data(binaryPayload)
-            } else {
+            } else if !frame.payload.isEmpty {
                 message = .string(frame.payload)
+            } else if let binaryPayload = frame.binaryPayload,
+                      let fallbackText = Self.jsonAudioFallback(fromBinaryPayload: binaryPayload) {
+                // Reconnect-before-renegotiation: lazily rebuild JSON v1 off the hot path.
+                message = .string(fallbackText)
+            } else {
+                self.dropQueuedFrame(frame, box: box, generation: generation)
+                return
             }
             box.task.send(message) { [weak self] err in
                 guard let self else { return }
@@ -727,6 +879,25 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                     )
                 }
             }
+        }
+    }
+
+    private func dropQueuedFrame(
+        _ frame: BufferedOutboundFrame,
+        box: TaskBox,
+        generation: UInt64
+    ) {
+        let next: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
+            guard state.activeGeneration == generation, state.task === box.task else { return nil }
+            if let index = state.inFlightFrames.firstIndex(where: { $0.sequence == frame.sequence }) {
+                state.inFlightFrames.remove(at: index)
+            }
+            state.inFlightSends = max(0, state.inFlightSends - 1)
+            guard !state.isExplicitlyClosed, let task = state.task else { return nil }
+            return Self.dequeueFrameLocked(&state, task: task, generation: generation)
+        }
+        if let next {
+            transmit(next.2, box: next.0, generation: next.1, useBinary: next.3)
         }
     }
 

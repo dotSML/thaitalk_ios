@@ -315,7 +315,7 @@ public final class AppContainer {
             if self.screenMode == .walkie {
                 self.walkieVoice.handleAudioInterruption(began: began, shouldResume: shouldResume)
             } else {
-                self.sessionConnection.handleAudioInterruption(began: began, shouldResume: shouldResume)
+                self.conversationVM.handleAudioInterruption(began: began, shouldResume: shouldResume)
             }
         }
         audioRoute.onMediaServicesReset = { [weak self] in

@@ -184,6 +184,12 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     }
 }
 
+private struct RecordedPCM16Enqueue: Equatable {
+    let turnId: Int
+    let pcmByteCount: Int
+    let bus: AudioOutputBus
+}
+
 private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendable {
     private struct State {
         var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)?
@@ -198,6 +204,10 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var isMuted: Bool = false
         var voiceProcessingActive: Bool = true
         var configs: [AudioCaptureConfig] = []
+        var enqueuedPCM16: [RecordedPCM16Enqueue] = []
+        var enqueueBase64Count: Int = 0
+        var stopCaptureCount: Int = 0
+        var modelRespondingTrueCount: Int = 0
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -230,6 +240,10 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var startCaptureCount: Int { lock.withLockUnchecked { $0.startCaptureCount } }
     var configs: [AudioCaptureConfig] { lock.withLockUnchecked { $0.configs } }
     var lastConfig: AudioCaptureConfig? { configs.last }
+    var enqueuedPCM16: [RecordedPCM16Enqueue] { lock.withLockUnchecked { $0.enqueuedPCM16 } }
+    var enqueueBase64Count: Int { lock.withLockUnchecked { $0.enqueueBase64Count } }
+    var stopCaptureCount: Int { lock.withLockUnchecked { $0.stopCaptureCount } }
+    var modelRespondingTrueCount: Int { lock.withLockUnchecked { $0.modelRespondingTrueCount } }
 
     func setManualWavBase64(_ value: String?) {
         lock.withLockUnchecked { $0.manualWavBase64 = value }
@@ -243,7 +257,11 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         lock.withLockUnchecked { $0.configs.append(config) }
     }
     func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
-    func setModelResponding(_ responding: Bool) {}
+    func setModelResponding(_ responding: Bool) {
+        if responding {
+            lock.withLockUnchecked { $0.modelRespondingTrueCount += 1 }
+        }
+    }
     func setForcedHold(ms: Double) {}
     func notifyTurnCompleted() {}
     func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
@@ -254,11 +272,22 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     func startCapture(clearManualBuffer: Bool) {
         lock.withLockUnchecked { $0.startCaptureCount += 1 }
     }
-    func stopCapture() {}
+    func stopCapture() {
+        lock.withLockUnchecked { $0.stopCaptureCount += 1 }
+    }
     func stopAll() { lock.withLockUnchecked { $0.stopAllCount += 1 } }
     func startMicModeProbe() async throws {}
     func stopMicModeProbe() {}
-    func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {}
+    func enqueueLivePCM24k(base64: String, turnId: Int, bus: AudioOutputBus) {
+        lock.withLockUnchecked { $0.enqueueBase64Count += 1 }
+    }
+    func enqueueLivePCM24k(pcm16LE: Data, turnId: Int, bus: AudioOutputBus) {
+        lock.withLockUnchecked {
+            $0.enqueuedPCM16.append(
+                RecordedPCM16Enqueue(turnId: turnId, pcmByteCount: pcm16LE.count, bus: bus)
+            )
+        }
+    }
     func flushLivePlayback() {}
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         lock.withLockUnchecked { $0.playedWavCount += 1 }
@@ -1792,4 +1821,275 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.surfaceSync.carPlayHistoryTurns(), vm.transcriptStage.turns)
         vm.retryLiveActivityStartIfNeeded()
     }
+
+    // MARK: - Sprint 3 Issue 1: Inbound audio fast path & gate
+
+    func testInboundAudioFastPathEnqueuesRawPCMAndPreservesProgress() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+
+        let pcm = Data((0..<640).map { UInt8(truncatingIfNeeded: $0) })
+        let base64 = pcm.base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: .th))
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: nil))
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, 2)
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [7, 7])
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.pcmByteCount), [640, 640])
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.bus), [.defaultBus, .defaultBus])
+        XCTAssertEqual(env.engine.enqueueBase64Count, 0, "Eligible .audio chunks must not round-trip through base64 enqueue")
+        XCTAssertGreaterThanOrEqual(env.engine.modelRespondingTrueCount, 2)
+        XCTAssertEqual(vm.activePlaybackTargetLang, .th)
+    }
+
+    func testInboundAudioFastPathGateBlocksAfterBargeInAndInterruption() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        let pcm = Data(repeating: 0x11, count: 320)
+        let base64 = pcm.base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1])
+
+        // Barge-in for turn 1 closes the gate synchronously in receive order.
+        env.ws.onFrame?(.bargeIn(turnId: 1, sourceLang: .en, text: nil))
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.count, 1, "Audio after barge-in for the same turn must not enqueue")
+        XCTAssertEqual(env.engine.enqueueBase64Count, 0, "Blocked audio must not fall back to MainActor enqueue either")
+
+        // A fresh turn still fast-enqueues in order.
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hi",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 2,
+            segmentId: "s2"
+        ))
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 2, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
+
+        // Interruption closes the gate before later chunks arrive.
+        vm.handleAudioInterruption(began: true, shouldResume: false)
+        env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 3, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
+        XCTAssertEqual(env.engine.enqueueBase64Count, 0)
+    }
+
+    // MARK: - Sprint 3 Issue 2: Immediate manual fallback on dead/dropped WS
+
+    func testManualFinishWithDeadSocketSnapshotSkipsGraceDelayAndFallsBackImmediately() async {
+        let env = makeEnv(manualFallbackDelayMs: 5_000)
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        env.ws.setRecoverySnapshot(
+            WebSocketRecoverySnapshot(phase: .reconnecting, attempt: 2, maxAttempts: 5)
+        )
+        let started = Date()
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(120))
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
+        XCTAssertLessThan(elapsed, 1.0, "Dead socket must skip the 12 s grace sleep")
+    }
+
+    func testManualSocketDisconnectDuringWaitTriggersImmediateFallbackOnce() async {
+        let env = makeEnv(manualFallbackDelayMs: 5_000)
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu",
+            engine: "soniox_gemini_polish"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        vm.finishManualTurn()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(env.api.voiceTurnCallCount, 0)
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .translating)
+
+        env.ws.onDisconnected?("Socket dropped")
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
+
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1, "Fallback must run exactly once after disconnect handoff")
+    }
+
+    // MARK: - Sprint 3 Issue 4: Auto Live offline pause & resume
+
+    func testAutoLiveOfflineSnapshotPausesCaptureAndResumesOnReady() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.liveState, .listening)
+        let stopAllBefore = env.engine.stopAllCount
+        let startCaptureBefore = env.engine.startCaptureCount
+
+        let offline = WebSocketRecoverySnapshot(
+            phase: .offline,
+            attempt: 5,
+            maxAttempts: 5,
+            message: "You're offline. Waiting for network."
+        )
+        env.ws.emitRecoverySnapshot(offline)
+        env.ws.onDisconnected?("You're offline. Waiting for network.")
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .reconnecting)
+        XCTAssertTrue(vm.isAutoLiveActive)
+        XCTAssertEqual(env.engine.stopAllCount, stopAllBefore, "Offline pause must not fully tear down the live session")
+        XCTAssertEqual(env.engine.stopCaptureCount, 1)
+        XCTAssertEqual(vm.errorMessage, "You're offline. Waiting for network.")
+
+        let forceBefore = env.ws.forceReconnectCount
+        vm.handleNetworkBecameOnline()
+        XCTAssertEqual(env.ws.forceReconnectCount, forceBefore + 1)
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected, attempt: 0))
+
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .listening)
+        XCTAssertEqual(env.engine.startCaptureCount, startCaptureBefore + 1)
+        XCTAssertFalse(env.engine.isMuted)
+        XCTAssertTrue(vm.isAutoLiveActive)
+    }
+
+    func testAutoLiveExplicitStopWhilePausedForOfflineTearsDown() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.emitRecoverySnapshot(
+            WebSocketRecoverySnapshot(
+                phase: .offline,
+                attempt: 5,
+                maxAttempts: 5,
+                message: "You're offline. Waiting for network."
+            )
+        )
+        env.ws.onDisconnected?("You're offline. Waiting for network.")
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(vm.liveState, .reconnecting)
+        XCTAssertEqual(vm.liveMode, "auto")
+        let stopAllBefore = env.engine.stopAllCount
+
+        vm.stopLiveSession()
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertFalse(vm.isAutoLiveActive)
+        XCTAssertGreaterThan(env.engine.stopAllCount, stopAllBefore)
+    }
+
+    // MARK: - Sprint 3 Issue 7: Double-tap Stop Live & scheduled restart race
+
+    func testDoubleTapToggleAutoLiveStopsWithoutImmediateRestart() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+
+        vm.toggleAutoLive() // stop
+        vm.toggleAutoLive() // immediate second tap hits the 0.6 s post-stop cooldown
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+    }
+
+    func testScheduledLanguageRestartDoesNotResurrectAfterStopAdvancesGeneration() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+
+        vm.setPartnerLanguage(.et)
+        vm.stopLiveSession()
+        try? await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+    }
+
 }
