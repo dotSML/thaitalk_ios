@@ -62,6 +62,7 @@ public final class WalkieRoomStore {
     @ObservationIgnored private var roomServerScope: String? = nil
     @ObservationIgnored var roomSessionId: UInt64 = 0
     @ObservationIgnored private var wsBoundSessionId: UInt64 = 0
+    @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private var isCyclingTone: Bool = false
     @ObservationIgnored private var didSendOfflinePresenceForVisibilityLoss: Bool = false
     @ObservationIgnored private var langSyncTask: Task<Void, Never>?
@@ -375,6 +376,7 @@ public final class WalkieRoomStore {
         let codeToForget = forgetSaved ? room?.roomCode : nil
         teardownRoomSession(forgetCode: codeToForget, disconnectWebSocket: false)
         ws.sendPresence(.offline)
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         ws.disconnect()
     }
 
@@ -386,6 +388,7 @@ public final class WalkieRoomStore {
         await ws.sendPresenceAndWait(.offline, timeoutMs: 250)
         // Only disconnect if the user didn't already enter a new room during the brief flush.
         if roomSessionId == sessionAfterReset {
+            wsCallbackEpoch.withLock { $0 &+= 1 }
             ws.disconnect()
         }
     }
@@ -423,6 +426,7 @@ public final class WalkieRoomStore {
         roomServerScope = nil
 
         if disconnectWebSocket {
+            wsCallbackEpoch.withLock { $0 &+= 1 }
             ws.disconnect()
         }
     }
@@ -627,6 +631,7 @@ public final class WalkieRoomStore {
         }
         savedRoomCode = persistence.loadSavedWalkieRoom(serverScope: scope)
         guard let room, let token = activeMemberToken else { return }
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         ws.connect(roomCode: room.roomCode, memberToken: token)
     }
 
@@ -717,13 +722,17 @@ public final class WalkieRoomStore {
             errorMessage = "Connected, but the room credential could not be saved securely. You may need to rejoin after relaunch."
         }
 
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         ws.connect(roomCode: res.room.roomCode, memberToken: token)
     }
 
     private func wireWebSocket() {
+        let epochLock = wsCallbackEpoch
         ws.onEvent = { [weak self] event in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
                 // Ignore stale WebSocket events after leaving/switching rooms.
                 guard self.wsBoundSessionId != 0,
                       self.wsBoundSessionId == self.roomSessionId,
@@ -732,8 +741,10 @@ public final class WalkieRoomStore {
             }
         }
         ws.onStateChange = { [weak self] state in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
                 if self.room == nil && state != .disconnected {
                     return
                 }
@@ -741,8 +752,11 @@ public final class WalkieRoomStore {
             }
         }
         ws.onRecoveryStateChange = { [weak self] snapshot in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                self?.applyRecoverySnapshot(snapshot)
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
+                self.applyRecoverySnapshot(snapshot)
             }
         }
     }

@@ -118,6 +118,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var updatedOptions: [LiveSessionStartOptions] = []
         var sentFrames: [ClientLiveFrame] = []
         var forceReconnectCount: Int = 0
+        var emitLifecycleRecoverySnapshots: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -151,6 +152,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var updatedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.updatedOptions } }
     var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
     var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
+    var emitLifecycleRecoverySnapshots: Bool {
+        get { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots } }
+        set { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots = newValue } }
+    }
 
     func setRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
         lock.withLockUnchecked { $0.recoverySnapshot = snapshot }
@@ -169,9 +174,22 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     }
 
     func connect(options: LiveSessionStartOptions) {
-        lock.withLockUnchecked { $0.connectedOptions.append(options) }
+        let cb = lock.withLockUnchecked { state -> (@Sendable (WebSocketRecoverySnapshot) -> Void)? in
+            state.connectedOptions.append(options)
+            guard state.emitLifecycleRecoverySnapshots else { return nil }
+            state.recoverySnapshot = WebSocketRecoverySnapshot(phase: .connecting, attempt: 0)
+            return state.onRecoveryStateChange
+        }
+        cb?(WebSocketRecoverySnapshot(phase: .connecting, attempt: 0))
     }
-    func disconnect() {}
+    func disconnect() {
+        let cb = lock.withLockUnchecked { state -> (@Sendable (WebSocketRecoverySnapshot) -> Void)? in
+            guard state.emitLifecycleRecoverySnapshots else { return nil }
+            state.recoverySnapshot = WebSocketRecoverySnapshot(phase: .idle, attempt: 0)
+            return state.onRecoveryStateChange
+        }
+        cb?(WebSocketRecoverySnapshot(phase: .idle, attempt: 0))
+    }
     func updateOptions(_ options: LiveSessionStartOptions) {
         lock.withLockUnchecked { $0.updatedOptions.append(options) }
     }
@@ -2173,6 +2191,61 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(vm.liveState, .speaking)
         XCTAssertEqual(env.engine.startCaptureCount, 1)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+    }
+
+    // MARK: - Hotfix: Auto Live ws.disconnect() recovery snapshot race & wedged-idle guard
+
+    func testStartAutoLiveSurvivesDisconnectRecoverySnapshotAndReceivesReady() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.ws.emitLifecycleRecoverySnapshots = true
+
+        await vm.startAutoLive()
+        // Drain queued MainActor tasks from ws.disconnect() (.idle) and ws.connect() (.connecting).
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .connecting)
+        XCTAssertTrue(vm.isAutoLiveActive)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+        XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .connecting)
+
+        env.ws.onFrame?(
+            .ready(
+                model: "soniox-stt-rt-v6+soniox-tts-rt-v2",
+                liveModel: .sonioxStsV6,
+                liveTts: .sonioxTtsRtV2,
+                sttRegion: "global",
+                engine: "soniox_sts_v6"
+            )
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(vm.liveState, .listening)
+        XCTAssertTrue(vm.isAutoLiveActive)
+    }
+
+    func testStartAutoLiveRecoversFromWedgedIdleLiveModeInsteadOfDeadlocking() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.ws.emitLifecycleRecoverySnapshots = true
+
+        // Simulate a stale wedged state where liveMode is still set while liveState is .idle.
+        vm.liveMode = "auto"
+        vm.liveState = .idle
+        XCTAssertFalse(vm.isAutoLiveActive)
+
+        await vm.startAutoLive()
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.liveState, .connecting)
+        XCTAssertTrue(vm.isAutoLiveActive)
         XCTAssertEqual(env.ws.connectedOptions.count, 1)
     }
 

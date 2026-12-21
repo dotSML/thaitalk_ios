@@ -49,6 +49,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private var isStartingAutoLive = false
     @ObservationIgnored private var isAutoLivePausedForOffline = false
     @ObservationIgnored private var lastUserToggleStopUptime: Double = 0
+    @ObservationIgnored private let wsCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
     @ObservationIgnored private let inboundAudioGate = KhuuStateLock(initialState: InboundAudioGateState())
     @ObservationIgnored private var inboundConsumerTask: Task<Void, Never>?
     @ObservationIgnored private let inboundStream: AsyncStream<InboundEvent>
@@ -634,7 +635,12 @@ public final class ConversationViewModel {
 
     public func startAutoLive() async {
         guard !isStartingAutoLive else { return }
-        guard liveMode == nil else { return }
+        if liveMode != nil {
+            // Only bail if a live/manual session is genuinely active; recover cleanly
+            // instead of deadlocking if liveState was cleared to .idle while liveMode remained set.
+            guard liveState == .idle else { return }
+            stopLiveSession(flushPlayback: true, deactivateAudioSession: false)
+        }
         isStartingAutoLive = true
         defer { isStartingAutoLive = false }
         isAutoLivePausedForOffline = false
@@ -680,6 +686,9 @@ public final class ConversationViewModel {
         guard sessionGeneration == startGen else { return }
 
         stopLiveSession(flushPlayback: true, deactivateAudioSession: false)
+        // Advance WS callback epoch after tearing down any prior socket so async `.idle`
+        // recovery snapshots queued by `ws.disconnect()` cannot clobber `.connecting`.
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         resetTransientDiagnostics()
         bindAudioEngineCallbacks()
         viewingTurnIndexFromEnd = 0
@@ -803,6 +812,7 @@ public final class ConversationViewModel {
         if liveMode != nil || liveState != .idle {
             stopLiveSession(flushPlayback: false, deactivateAudioSession: false)
         }
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         sessionGeneration &+= 1
         resetTransientDiagnostics()
         bindAudioEngineCallbacks()
@@ -1019,6 +1029,7 @@ public final class ConversationViewModel {
         checkingMeaningTurnId = nil
 
         handshakeBuffer.reset(mode: nil)
+        wsCallbackEpoch.withLock { $0 &+= 1 }
         ws.disconnect()
         if flushPlayback {
             offlineService?.stopSpeaking()
@@ -1253,6 +1264,7 @@ public final class ConversationViewModel {
     private func wireCallbacks(wireAudioRouteCallbacks: Bool) {
         let gate = inboundAudioGate
         let engine = audioEngine
+        let epochLock = wsCallbackEpoch
         let continuation = inboundStreamContinuation
         let stream = inboundStream
         inboundConsumerTask?.cancel()
@@ -1260,28 +1272,36 @@ public final class ConversationViewModel {
             for await event in stream {
                 guard let self, !Task.isCancelled else { break }
                 switch event {
-                case .frame(let frame, let audioFastEnqueued):
+                case .frame(let frame, let audioFastEnqueued, let epoch):
+                    guard self.wsCallbackEpoch.withLock({ $0 }) == epoch else { continue }
                     self.handleServerFrame(frame, audioFastEnqueued: audioFastEnqueued)
                 }
             }
         }
         ws.onFrame = { frame in
+            let capturedEpoch = epochLock.withLock { $0 }
             let audioFastEnqueued = InboundAudioFastPath.ingest(
                 frame: frame,
                 gate: gate,
                 engine: engine
             )
-            continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued))
+            continuation.yield(.frame(frame, audioFastEnqueued: audioFastEnqueued, epoch: capturedEpoch))
         }
         ws.onRttMeasured = { [weak self] rttMs in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                guard let self, self.liveMode != nil else { return }
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
+                      self.liveMode != nil else { return }
                 self.diagnostics.wsRttMs = rttMs
             }
         }
         ws.onReconnecting = { [weak self] attempt in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                guard let self, self.isAutoLiveActive else { return }
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch,
+                      self.isAutoLiveActive else { return }
                 updateLiveState(.reconnecting)
                 self.sessionConnection.resetStreamWatchdog()
                 self.isStreamStalled = false
@@ -1313,13 +1333,18 @@ public final class ConversationViewModel {
             }
         }
         ws.onDisconnected = { [weak self] reason in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                self?.handleSocketDisconnected(reason: reason)
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
+                self.handleSocketDisconnected(reason: reason)
             }
         }
         ws.onRecoveryStateChange = { [weak self] snapshot in
+            let capturedEpoch = epochLock.withLock { $0 }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.wsCallbackEpoch.withLock({ $0 }) == capturedEpoch else { return }
                 if snapshot.phase == .offline, self.liveMode == "auto" {
                     // Auto Live keeps its session alive across offline terminal drops so network
                     // return can resume capture instead of forcing a manual tap on Live.
@@ -2250,7 +2275,7 @@ private struct PendingManualFallback: Sendable {
 }
 
 private enum InboundEvent: Sendable {
-    case frame(ServerLiveFrame, audioFastEnqueued: Bool)
+    case frame(ServerLiveFrame, audioFastEnqueued: Bool, epoch: UInt64)
 }
 
 private struct InboundAudioGateState: Sendable {
