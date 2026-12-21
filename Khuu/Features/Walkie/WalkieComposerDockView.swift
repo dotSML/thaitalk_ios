@@ -161,57 +161,59 @@ public struct WalkieComposerDockView: View {
         let isRec = voiceStore.isRecordingVoice
         let isSending = voiceStore.isSending
 
-        return ZStack {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(dragCancelActive ? Tw.slate600 : (isRec ? Tw.rose600 : accentFill))
+        return HStack(spacing: 10) {
+            if isSending {
+                ProgressView().controlSize(.small).tint(.white)
+                Text(copy.translatingVoice)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .thaiText(lineSpacing: 2)
+            } else if isRec {
+                if dragCancelActive {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text(copy.releaseToCancel)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .thaiText(lineSpacing: 2)
+                } else {
+                    WalkieLiveAudioBarsView(voiceStore: voiceStore, barHeight: 16)
+                    Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .thaiText(lineSpacing: 2)
+                    if let started = voiceStore.recordingStartedAt {
+                        Text(timerInterval: started...Date.distantFuture, countsDown: false)
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                }
+            } else {
+                Image(systemName: "mic.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text(copy.holdOrTapToTalk)
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(.white)
+                    .thaiText(lineSpacing: 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 52)
+        .background(
+            dragCancelActive ? Tw.slate600 : (isRec ? Tw.rose600 : accentFill),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay {
             if isRec && !dragCancelActive {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(Tw.rose500.opacity(0.28), lineWidth: 4)
                     .padding(-2)
             }
-
-            HStack(spacing: 10) {
-                if isSending {
-                    ProgressView().controlSize(.small).tint(.white)
-                    Text(copy.translatingVoice)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .thaiText(lineSpacing: 2)
-                } else if isRec {
-                    if dragCancelActive {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text(copy.releaseToCancel)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 2)
-                    } else {
-                        WalkieLiveAudioBarsView(voiceStore: voiceStore, barHeight: 16)
-                        Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .thaiText(lineSpacing: 2)
-                        if let started = voiceStore.recordingStartedAt {
-                            Text(timerInterval: started...Date.distantFuture, countsDown: false)
-                                .font(.caption.monospacedDigit().weight(.bold))
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
-                    }
-                } else {
-                    Image(systemName: "mic.fill")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                    Text(copy.holdOrTapToTalk)
-                        .font(.body.weight(.bold))
-                        .foregroundStyle(.white)
-                        .thaiText(lineSpacing: 2)
-                }
-            }
-            .padding(.horizontal, 12)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 52)
         .opacity(isSending ? 0.65 : 1.0)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .gesture(
