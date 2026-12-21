@@ -31,18 +31,18 @@ public struct GatheringFeedView: View {
     public var body: some View {
         // Build duplicate-safe speaker lookup once per body evaluation.
         let speakerMap = Dictionary(
-            vm.gatheringSpeakers.map { ($0.speakerId, $0) },
+            vm.transcriptStage.gatheringSpeakers.map { ($0.speakerId, $0) },
             uniquingKeysWith: { _, latest in latest }
         )
 
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if vm.turns.isEmpty && vm.activeTurns.isEmpty {
+                    if vm.transcriptStage.turns.isEmpty && vm.transcriptStage.activeTurns.isEmpty {
                         emptyStateCard
                     }
 
-                    ForEach(vm.turns) { turn in
+                    ForEach(vm.transcriptStage.turns) { turn in
                         turnCard(turn, speakerMap: speakerMap)
                             .id(turn.id)
                             .transition(
@@ -52,11 +52,11 @@ public struct GatheringFeedView: View {
                             )
                     }
 
-                    ForEach(vm.activeTurns) { live in
+                    ForEach(vm.transcriptStage.activeTurns) { live in
                         let resolved = LiveTurnLanguageResolver.resolve(
                             live,
                             partnerLang: vm.partnerLangCode,
-                            activeManualSpeaker: vm.liveMode == "manual" ? vm.activeManualSpeaker : nil
+                            activeManualSpeaker: vm.sessionConnection.liveMode == "manual" ? vm.sessionConnection.activeManualSpeaker : nil
                         )
                         liveTurnCard(resolved, speakerMap: speakerMap)
                             .id("live-\(live.id)")
@@ -95,19 +95,19 @@ public struct GatheringFeedView: View {
                     scrollToBottom(proxy: proxy, animated: !reduceMotion)
                 }
             }
-            .animation(reduceMotion ? nil : .snappy, value: vm.turns.count)
-            .onChange(of: vm.turns.last?.id) { _, _ in
+            .animation(reduceMotion ? nil : .snappy, value: vm.transcriptStage.turns.count)
+            .onChange(of: vm.transcriptStage.turns.last?.id) { _, _ in
                 if !isUserScrolling && isNearBottom {
                     scrollToBottom(proxy: proxy, animated: !reduceMotion)
                 }
             }
-            .onChange(of: vm.activeTurns) { _, _ in
+            .onChange(of: vm.transcriptStage.activeTurns) { _, _ in
                 if !isUserScrolling && isNearBottom {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !isNearBottom && (!vm.turns.isEmpty || !vm.activeTurns.isEmpty) {
+                if !isNearBottom && (!vm.transcriptStage.turns.isEmpty || !vm.transcriptStage.activeTurns.isEmpty) {
                     Button {
                         isNearBottom = true
                         scrollToBottom(proxy: proxy, animated: !reduceMotion)
@@ -128,13 +128,13 @@ public struct GatheringFeedView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: vm.turns.first?.id) { _, _ in
-            if let id = editingTurnId, !vm.turns.contains(where: { $0.id == id }) {
+        .onChange(of: vm.transcriptStage.turns.first?.id) { _, _ in
+            if let id = editingTurnId, !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
-        .onChange(of: vm.turns.last?.id) { _, _ in
-            if let id = editingTurnId, !vm.turns.contains(where: { $0.id == id }) {
+        .onChange(of: vm.transcriptStage.turns.last?.id) { _, _ in
+            if let id = editingTurnId, !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
@@ -188,7 +188,9 @@ public struct GatheringFeedView: View {
     // MARK: - Committed Turn Card
 
     private var uncertaintyThreshold: Double {
-        vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : UncertainTextSegmenter.defaultConfidenceThreshold
+        vm.sessionConnection.devSettings.enabled
+            ? vm.sessionConnection.devSettings.client.uncertainConfidenceThreshold
+            : UncertainTextSegmenter.defaultConfidenceThreshold
     }
 
     @ViewBuilder
@@ -422,15 +424,15 @@ public struct GatheringFeedView: View {
     // MARK: - Actions & Fix
 
     private func replayAndFixButtons(for turn: ConversationTurn) -> some View {
-        let isReplaying = vm.replayingTurnId == turn.id
+        let isReplaying = vm.transcriptStage.replayingTurnId == turn.id
         let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: vm.settings.partnerLanguage).listenAria
         return HStack(spacing: 4) {
             Button {
                 Task { await vm.replayTurn(turn, slow: false) }
             } label: {
-                Image(systemName: isReplaying && !vm.replayingSlow ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
+                Image(systemName: isReplaying && !vm.transcriptStage.replayingSlow ? "speaker.wave.3.fill" : "speaker.wave.2.fill")
                     .font(.caption)
-                    .foregroundStyle(isReplaying && !vm.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                    .foregroundStyle(isReplaying && !vm.transcriptStage.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
                     .frame(width: 44, height: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
             }
@@ -442,7 +444,7 @@ public struct GatheringFeedView: View {
             } label: {
                 Image(systemName: "tortoise.fill")
                     .font(.caption2)
-                    .foregroundStyle(isReplaying && vm.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                    .foregroundStyle(isReplaying && vm.transcriptStage.replayingSlow ? KhuuTheme.violetText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
                     .frame(width: 44, height: 44)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
             }
@@ -511,7 +513,7 @@ public struct GatheringFeedView: View {
 
     private func beginFix(_ turn: ConversationTurn) {
         guard !TurnTextFormatting.isSpokenPlaceholder(turn.originalText) else { return }
-        if vm.isAutoLiveActive && !vm.isMicMuted {
+        if vm.sessionConnection.isAutoLiveActive && !vm.sessionConnection.isMicMuted {
             vm.toggleMute()
             autoPausedForFix = true
         }
@@ -525,7 +527,7 @@ public struct GatheringFeedView: View {
         isFixFocused = false
         if autoPausedForFix {
             autoPausedForFix = false
-            if vm.isAutoLiveActive && vm.isMicMuted {
+            if vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted {
                 vm.toggleMute()
             }
         }
@@ -544,7 +546,7 @@ public struct GatheringFeedView: View {
                 isFixFocused = false
                 if autoPausedForFix {
                     autoPausedForFix = false
-                    if vm.isAutoLiveActive && vm.isMicMuted {
+                    if vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted {
                         vm.toggleMute()
                     }
                 }

@@ -24,7 +24,7 @@ public struct LiveSettingsSheet: View {
 
     private var ls: PaneCopy.LiveSettingsCopy { copy.liveSettings }
 
-    private var isLiveLocked: Bool { vm.liveState != .idle }
+    private var isLiveLocked: Bool { vm.sessionConnection.liveState != .idle }
 
     private var matchingPreset: LivePresetId? {
         LivePresetId.allCases.first { preset in
@@ -34,7 +34,7 @@ public struct LiveSettingsSheet: View {
     }
 
     private var modifiedDevCount: Int {
-        DevSettingCatalog.modifiedCount(client: vm.devSettings.client, server: vm.devSettings.server)
+        DevSettingCatalog.modifiedCount(client: vm.sessionConnection.devSettings.client, server: vm.sessionConnection.devSettings.server)
     }
 
     private let gridColumns = [
@@ -59,7 +59,7 @@ public struct LiveSettingsSheet: View {
                 }
 
                 // Alert banners
-                if let caps = vm.capabilities, !caps.providers.soniox, sonioxRequiredForCurrentSettings {
+                if let caps = vm.sessionConnection.capabilities, !caps.providers.soniox, sonioxRequiredForCurrentSettings {
                     Section {
                         KhuuAlertBanner(tone: .error, message: ls.sonioxMissingBanner)
                     }
@@ -114,7 +114,7 @@ public struct LiveSettingsSheet: View {
                             let selected = matchingPreset == preset
                             let available = isModelAvailable(preset.liveModel)
                                 && (preset.liveTts.map {
-                                    isTtsAvailable($0) || isTtsAvailable(vm.capabilities?.defaultTts ?? .sonioxTtsRtV2)
+                                    isTtsAvailable($0) || isTtsAvailable(vm.sessionConnection.capabilities?.defaultTts ?? .sonioxTtsRtV2)
                                 } ?? true)
                             Button {
                                 guard available && !isLiveLocked else { return }
@@ -467,11 +467,11 @@ public struct LiveSettingsSheet: View {
                 // Developer Diagnostics
                 Section {
                     Toggle(ls.developerModeLabel, isOn: $vm.devSettings.enabled)
-                        .onChange(of: vm.devSettings.enabled) { _, _ in vm.persistDevSettings() }
+                        .onChange(of: vm.sessionConnection.devSettings.enabled) { _, _ in vm.persistDevSettings() }
 
-                    if vm.devSettings.enabled {
+                    if vm.sessionConnection.devSettings.enabled {
                         Toggle(ls.liveDiagnosticsHud, isOn: $vm.devSettings.showHud)
-                            .onChange(of: vm.devSettings.showHud) { _, _ in vm.persistDevSettings() }
+                            .onChange(of: vm.sessionConnection.devSettings.showHud) { _, _ in vm.persistDevSettings() }
 
                         Button {
                             showDevSettings = true
@@ -493,7 +493,7 @@ public struct LiveSettingsSheet: View {
                         }
                     }
                 } footer: {
-                    if vm.capabilities?.devConfigEnabled == false {
+                    if vm.sessionConnection.capabilities?.devConfigEnabled == false {
                         Text(ls.serverDevConfigDisabledNote).thaiTextIfNeeded(ls.serverDevConfigDisabledNote, lineSpacing: 3)
                     }
                 }
@@ -548,7 +548,7 @@ public struct LiveSettingsSheet: View {
             if isTtsAvailable(tts) {
                 vm.settings.liveTts = tts
             } else {
-                let fallback = vm.capabilities?.defaultTts ?? .sonioxTtsRtV2
+                let fallback = vm.sessionConnection.capabilities?.defaultTts ?? .sonioxTtsRtV2
                 if isTtsAvailable(fallback) {
                     vm.settings.liveTts = fallback
                 }
@@ -557,7 +557,7 @@ public struct LiveSettingsSheet: View {
         vm.persistSettings()
     }
 
-    private var isManualTurnMode: Bool { vm.liveMode == "manual" }
+    private var isManualTurnMode: Bool { vm.sessionConnection.liveMode == "manual" }
 
     private var canUseSimultaneousSpeech: Bool {
         vm.settings.liveModel.supportsSimultaneousSpeech && vm.settings.autoPlayAudio
@@ -572,7 +572,7 @@ public struct LiveSettingsSheet: View {
     private var effectiveStt: LiveSttBackend {
         guard vm.settings.liveModel.supportsSttSelection else { return vm.settings.liveStt }
         if vm.settings.gatheringMode { return .sonioxSttRtV6 }
-        guard let caps = vm.capabilities, !caps.sttBackends.isEmpty else { return vm.settings.liveStt }
+        guard let caps = vm.sessionConnection.capabilities, !caps.sttBackends.isEmpty else { return vm.settings.liveStt }
         if let current = caps.sttBackends.first(where: { $0.id == vm.settings.liveStt }), current.available {
             return vm.settings.liveStt
         }
@@ -616,13 +616,13 @@ public struct LiveSettingsSheet: View {
     }
 
     private func isSttAvailable(_ stt: LiveSttBackend) -> Bool {
-        guard let caps = vm.capabilities, !caps.sttBackends.isEmpty else { return true }
+        guard let caps = vm.sessionConnection.capabilities, !caps.sttBackends.isEmpty else { return true }
         return caps.sttBackends.first(where: { $0.id == stt })?.available ?? false
     }
 
     private func isModelAvailable(_ model: LiveModelId) -> Bool {
         if model == .appleOffline { return vm.settings.partnerLanguage != .et }
-        guard let caps = vm.capabilities, !caps.models.isEmpty else { return true }
+        guard let caps = vm.sessionConnection.capabilities, !caps.models.isEmpty else { return true }
         return caps.models.first(where: { $0.id == model })?.available ?? false
     }
 
@@ -661,7 +661,7 @@ public struct LiveSettingsSheet: View {
     }
 
     private func isTtsAvailable(_ tts: LiveTtsBackend) -> Bool {
-        guard let caps = vm.capabilities, !caps.ttsBackends.isEmpty else { return true }
+        guard let caps = vm.sessionConnection.capabilities, !caps.ttsBackends.isEmpty else { return true }
         return caps.ttsBackends.first(where: { $0.id == tts })?.available ?? false
     }
 

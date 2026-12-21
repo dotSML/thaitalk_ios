@@ -588,4 +588,46 @@ is clean after commit.
 
 ---
 
+## Wave 3A — Conversation Session `@Observable` Split
+
+- **Commit:** `6c439f3` (subject `refactor(wave-3a): split ConversationViewModel into observable session stores`).
+- `ConversationViewModel.swift` reduced 3,243 → 1,991 lines (−1,252 / 38.6%) and
+  split into four focused stores under `Khuu/Features/Session/`:
+  - `SessionConnectionStore.swift` (930 lines, `@MainActor @Observable`): live
+    state/mode, capabilities, dev settings, error/health/diagnostics/auth state,
+    mic mute, preferred audio profile, capability sync, network/auth handling,
+    watchdog/diagnostics, audio config/route/interruption/echo/full-duplex logic.
+  - `TranscriptStageStore.swift` (908 lines, `@MainActor @Observable`): turns,
+    active turns, gathering speakers, viewing index, replay state, sending state,
+    holding/checking flags, turn buffer/signatures/revisions, phonetic
+    enrichment, text translation/correction/back-translation, replay/TTS cache,
+    recording timer and stale-turn pruning.
+  - `AudioMeterStore.swift` (36 lines, `@MainActor @Observable`): high-frequency
+    `audioLevel`/`isVoiceDetected` with 0.012 threshold update and reset.
+  - `SurfaceSyncCoordinator.swift` (182 lines, `@MainActor`): debounced
+    LiveActivity/CarPlayWidgetSync projection, snapshot building, history slice
+    cache keyed by turns revision, session-end handling.
+- `ConversationViewModel` remains a lightweight `@MainActor @Observable`
+  coordinating facade exposing `sessionConnection`, `transcriptStage`,
+  `audioMeter`, `surfaceSync`, with computed forwarding properties/methods so
+  AppContainer/KhuuApp/Intents/CarPlay/Walkie/AudioBars and all tests compile
+  unchanged. All internal tasks/generations/caches/timers/non-UI vars marked
+  `@ObservationIgnored`; no `@Published`/`ObservableObject` on live path.
+- View wiring (13 files in FaceToFace/Gathering/Settings): read narrow stores
+  directly; added `AudioMeterLeaves.swift` leaf views; parent bodies
+  (`FaceToFaceScreen`, `PartnerPaneView`, `GatheringFeedView`, etc.) no longer
+  read `audioLevel`/`isVoiceDetected` directly; `PartnerStatusActionsView` uses
+  `VoiceDetectedReader` leaf closures; existing view initializers kept
+  source-compatible with defaults.
+- Tests updated in `ConversationViewModelTests.swift` / `UIPolishTests.swift`
+  with meter threshold/reset, store/facade forwarding and surface snapshot/cache
+  coverage.
+- **Verification:** `swiftc -parse` over all modified/new Swift + `make
+  swift-parse` PASS; `swift test --package-path Packages/KhuuCore` PASS (220
+  tests/29 suites); standalone `swiftc -typecheck AudioMeterStore.swift` PASS.
+  Remote macOS CI for 2B + locale fix + all KhuuTests/archive PASSED (run
+  `50700745238`). 3A remote compile/test pending.
+
+---
+
 <!-- Later waves: append below using ## Wave N — <title> sections. -->

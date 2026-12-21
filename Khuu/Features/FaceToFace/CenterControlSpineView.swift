@@ -26,6 +26,7 @@ public struct CenterControlSpineView: View {
     public let audioLevel: Double
     public let isVoiceDetected: Bool
     public let audioMeterVM: ConversationViewModel?
+    public let audioMeter: AudioMeterStore?
     public let sideBySide: Bool
     public let isVertical: Bool
     public let gatheringMode: Bool
@@ -58,6 +59,7 @@ public struct CenterControlSpineView: View {
         audioLevel: Double = 0,
         isVoiceDetected: Bool = false,
         audioMeterVM: ConversationViewModel? = nil,
+        audioMeter: AudioMeterStore? = nil,
         sideBySide: Bool,
         isVertical: Bool = false,
         gatheringMode: Bool,
@@ -88,6 +90,7 @@ public struct CenterControlSpineView: View {
         self.audioLevel = audioLevel
         self.isVoiceDetected = isVoiceDetected
         self.audioMeterVM = audioMeterVM
+        self.audioMeter = audioMeter
         self.sideBySide = sideBySide
         self.isVertical = isVertical
         self.gatheringMode = gatheringMode
@@ -121,7 +124,9 @@ public struct CenterControlSpineView: View {
 
     @ViewBuilder
     private func liveMeterBars() -> some View {
-        if let vm = audioMeterVM {
+        if let meter = audioMeter {
+            AudioMeterBarsLeaf(meter: meter, color: .white, active: !isMicMuted, barHeight: 14)
+        } else if let vm = audioMeterVM {
             LiveAudioBarsView(vm: vm, color: .white, active: !isMicMuted, barHeight: 14)
         } else {
             AudioBarsView(

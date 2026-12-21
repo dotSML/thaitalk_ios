@@ -26,6 +26,7 @@ public struct PartnerBottomDockView: View {
     public let isSendingText: Bool
     public let audioLevel: Double
     public let audioMeterVM: ConversationViewModel?
+    public let audioMeter: AudioMeterStore?
     public let activeHealthBanner: LiveHealthEvent?
 
     @Binding public var showComposer: Bool
@@ -70,6 +71,7 @@ public struct PartnerBottomDockView: View {
         isSendingText: Bool,
         audioLevel: Double = 0,
         audioMeterVM: ConversationViewModel? = nil,
+        audioMeter: AudioMeterStore? = nil,
         activeHealthBanner: LiveHealthEvent?,
         showComposer: Binding<Bool>,
         draftText: Binding<String>,
@@ -104,6 +106,7 @@ public struct PartnerBottomDockView: View {
         self.isSendingText = isSendingText
         self.audioLevel = audioLevel
         self.audioMeterVM = audioMeterVM
+        self.audioMeter = audioMeter ?? audioMeterVM?.audioMeter
         self.activeHealthBanner = activeHealthBanner
         self._showComposer = showComposer
         self._draftText = draftText
@@ -135,7 +138,9 @@ public struct PartnerBottomDockView: View {
 
     @ViewBuilder
     private func meterBars(color: Color, active: Bool) -> some View {
-        if let vm = audioMeterVM {
+        if let meter = audioMeter {
+            AudioMeterBarsLeaf(meter: meter, color: color, active: active, barHeight: 16)
+        } else if let vm = audioMeterVM {
             LiveAudioBarsView(vm: vm, color: color, active: active, barHeight: 16)
         } else {
             AudioBarsView(level: audioLevel, color: color, active: active, voiceDetected: isVoiceDetected, barHeight: 16)

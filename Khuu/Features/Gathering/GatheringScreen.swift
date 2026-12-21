@@ -43,8 +43,8 @@ public struct GatheringScreen: View {
             mainLang: uiLang,
             tone: vm.settings.defaultTone,
             engineSummary: vm.settings.engineSummary(),
-            isAutoLiveActive: vm.isAutoLiveActive,
-            isLiveMuted: vm.isMicMuted,
+            isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
+            isLiveMuted: vm.sessionConnection.isMicMuted,
             voiceEnabled: vm.settings.autoPlayAudio
         )
     }
@@ -53,7 +53,7 @@ public struct GatheringScreen: View {
         VStack(spacing: 0) {
             topHeader
 
-            if vm.isStreamStalled || vm.liveState == .reconnecting {
+            if vm.sessionConnection.isStreamStalled || vm.sessionConnection.liveState == .reconnecting {
                 Text(PaneCopy.make(pane: uiLang, partner: vm.settings.partnerLanguage).reconnecting)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
@@ -63,7 +63,7 @@ public struct GatheringScreen: View {
                     .padding(.top, 8)
             }
 
-            if vm.devSettings.enabled && vm.devSettings.showHud {
+            if vm.sessionConnection.devSettings.enabled && vm.sessionConnection.devSettings.showHud {
                 LiveDiagnosticsHudView(
                     vm: vm,
                     onOpenDevSettings: onOpenDevSettings
@@ -74,8 +74,8 @@ public struct GatheringScreen: View {
             }
 
             GatheringSpeakerRail(
-                speakers: vm.gatheringSpeakers,
-                isAutoLiveActive: vm.isAutoLiveActive,
+                speakers: vm.transcriptStage.gatheringSpeakers,
+                isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
                 copy: copy,
                 selectedSpeakerId: editingSpeaker?.speakerId,
                 onSelectSpeaker: { speaker in
@@ -215,7 +215,7 @@ public struct GatheringScreen: View {
                         systemImage: colorScheme == .dark ? "sun.max.fill" : "moon.fill"
                     )
                 }
-                if !vm.turns.isEmpty || !vm.gatheringSpeakers.isEmpty {
+                if !vm.transcriptStage.turns.isEmpty || !vm.transcriptStage.gatheringSpeakers.isEmpty {
                     Divider()
                     Button(role: .destructive) {
                         showClearConfirm = true
@@ -260,7 +260,7 @@ public struct GatheringScreen: View {
                     .pickerStyle(.segmented)
                 }
 
-                if vm.devSettings.enabled {
+                if vm.sessionConnection.devSettings.enabled {
                     Section("Voice Profile") {
                         LabeledContent("Status", value: speaker.voiceStatus.rawValue.capitalized)
                         LabeledContent("Gemini Voice", value: speaker.geminiVoiceName)

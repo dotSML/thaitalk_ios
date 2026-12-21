@@ -1,0 +1,930 @@
+import KhuuCore
+import Foundation
+import Observation
+
+/// Connection, live-session state, capabilities, diagnostics, health banners, and
+/// audio-route/echo configuration for the Face-to-Face / Gathering coordinator.
+@MainActor
+@Observable
+public final class SessionConnectionStore {
+    public internal(set) var capabilities: LiveCapabilities?
+    public internal(set) var devSettings: DevSettingsState
+    public internal(set) var liveState: LiveStreamState = .idle
+    public internal(set) var liveMode: String? = nil
+    public internal(set) var activeManualSpeaker: LanguageCode? = nil
+    public internal(set) var isMicMuted: Bool = false
+    public internal(set) var errorMessage: String? = nil
+    public internal(set) var diagnostics = LiveDiagnosticsState()
+    public internal(set) var activeHealthBanner: LiveHealthEvent? = nil
+    public internal(set) var authUnauthorized: Bool = false
+    public internal(set) var isStreamStalled: Bool = false
+    public internal(set) var preferredAudioProfile: KhuuAudioProfile
+
+    @ObservationIgnored var onUnauthorized: (() -> Void)?
+    @ObservationIgnored var onServerSettingsChanged: (() -> Void)?
+
+    @ObservationIgnored var sessionGeneration: UInt64 = 0
+    @ObservationIgnored var activeSessionSampleRateHz: Int? = nil
+    @ObservationIgnored var pendingDeactivateAfterPlayback = false
+    @ObservationIgnored var isInterrupted = false
+    @ObservationIgnored var wasAutoMutedByInterruption = false
+    @ObservationIgnored var capturePausedByInterruption = false
+
+    @ObservationIgnored private let api: any KhuuAPIProviding
+    @ObservationIgnored private let ws: any LiveWebSocketProviding
+    @ObservationIgnored private let audioEngine: any LiveAudioEngineProviding
+    @ObservationIgnored private let audioRoute: AudioRouteController
+    @ObservationIgnored private let audioMeter: AudioMeterStore
+    @ObservationIgnored private let persistence: LocalPersistence
+    @ObservationIgnored private let haptics: HapticsController?
+    @ObservationIgnored private let toastCenter: ToastCenter?
+
+    @ObservationIgnored private var streamWatchdog = LiveStreamWatchdog()
+    @ObservationIgnored private var streamWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var lastFrameDiagnosticsSyncUptimeMs: Double = 0
+    @ObservationIgnored private var pendingEchoGateSuppressedMs: Double = 0
+    @ObservationIgnored private var lastSharedAirPodsNoticeShown: String?
+    @ObservationIgnored private var runtimeEchoLeakUntilUptimeMs: Double = 0
+    @ObservationIgnored private var runtimeEchoLeakTriggerCount: Int = 0
+    @ObservationIgnored private var lastEchoLeakTriggerUptimeMs: Double = 0
+    @ObservationIgnored private var simultaneousEchoHoldUntilUptimeMs: Double = 0
+    @ObservationIgnored private var echoLeakRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var simultaneousEchoRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingDeactivateSafetyTask: Task<Void, Never>?
+    @ObservationIgnored let sessionOptionsSnapshot = KhuuStateLock<LiveSessionStartOptions?>(initialState: nil)
+
+    @ObservationIgnored private var settingsProvider: @MainActor () -> UserSettings = { UserSettings() }
+    @ObservationIgnored private var speakerMemoryProvider: @MainActor () -> SpeakerMemory = { SpeakerMemory() }
+    @ObservationIgnored private var recentContextProvider: @MainActor () -> [ContextMessage] = { [] }
+    @ObservationIgnored private var audioEngineLeaseProvider: @MainActor () -> Bool = { false }
+    @ObservationIgnored private var activeTurnsCountProvider: @MainActor () -> Int = { 0 }
+    @ObservationIgnored private var updateSettingsHook: @MainActor (UserSettings) -> Void = { _ in }
+    @ObservationIgnored private var persistSettingsHook: @MainActor () -> Void = {}
+    @ObservationIgnored private var syncCarPlaySurfacesHook: @MainActor (Bool) -> Void = { _ in }
+    @ObservationIgnored private var stopLiveSessionHook: @MainActor (Bool) -> Void = { _ in }
+    @ObservationIgnored private var stopReplayHook: @MainActor () -> Void = {}
+    @ObservationIgnored private var isPlayingLiveAudioProvider: @MainActor () -> Bool = { false }
+    @ObservationIgnored private var hasReplayingTurnProvider: @MainActor () -> Bool = { false }
+    @ObservationIgnored private var clearReplayingTurnHook: @MainActor () -> Void = {}
+
+    static let guardrailErrorMessage = "Translation was withheld because it failed deterministic safety validation."
+
+    public init(
+        api: any KhuuAPIProviding,
+        ws: any LiveWebSocketProviding,
+        audioEngine: any LiveAudioEngineProviding,
+        audioRoute: AudioRouteController,
+        audioMeter: AudioMeterStore,
+        persistence: LocalPersistence,
+        haptics: HapticsController? = nil,
+        toastCenter: ToastCenter? = nil,
+        devSettings: DevSettingsState,
+        preferredAudioProfile: KhuuAudioProfile = .tabletopSpeakerphone
+    ) {
+        self.api = api
+        self.ws = ws
+        self.audioEngine = audioEngine
+        self.audioRoute = audioRoute
+        self.audioMeter = audioMeter
+        self.persistence = persistence
+        self.haptics = haptics
+        self.toastCenter = toastCenter
+        self.devSettings = devSettings
+        self.preferredAudioProfile = preferredAudioProfile
+    }
+
+    func configure(
+        settings: @escaping @MainActor () -> UserSettings,
+        speakerMemory: @escaping @MainActor () -> SpeakerMemory,
+        recentContext: @escaping @MainActor () -> [ContextMessage],
+        hasAudioEngineLease: @escaping @MainActor () -> Bool,
+        activeTurnsCount: @escaping @MainActor () -> Int,
+        updateSettings: @escaping @MainActor (UserSettings) -> Void,
+        persistSettings: @escaping @MainActor () -> Void,
+        syncCarPlaySurfaces: @escaping @MainActor (Bool) -> Void,
+        stopLiveSession: @escaping @MainActor (Bool) -> Void,
+        stopReplay: @escaping @MainActor () -> Void,
+        isPlayingLiveAudio: @escaping @MainActor () -> Bool,
+        hasReplayingTurn: @escaping @MainActor () -> Bool,
+        clearReplayingTurn: @escaping @MainActor () -> Void
+    ) {
+        settingsProvider = settings
+        speakerMemoryProvider = speakerMemory
+        recentContextProvider = recentContext
+        audioEngineLeaseProvider = hasAudioEngineLease
+        activeTurnsCountProvider = activeTurnsCount
+        updateSettingsHook = updateSettings
+        persistSettingsHook = persistSettings
+        syncCarPlaySurfacesHook = syncCarPlaySurfaces
+        stopLiveSessionHook = stopLiveSession
+        stopReplayHook = stopReplay
+        isPlayingLiveAudioProvider = isPlayingLiveAudio
+        hasReplayingTurnProvider = hasReplayingTurn
+        clearReplayingTurnHook = clearReplayingTurn
+    }
+
+    private var settings: UserSettings { settingsProvider() }
+    private var speakerMemory: SpeakerMemory { speakerMemoryProvider() }
+
+    public var isAutoLiveActive: Bool {
+        liveMode == "auto" && liveState != .idle
+    }
+
+    public var selectedAudioProfile: KhuuAudioProfile {
+        preferredAudioProfile
+    }
+
+    var desiredCaptureProfile: KhuuAudioProfile {
+        if audioRoute.isCarAudioRoute { return audioRoute.activeProfile }
+        return preferredAudioProfile
+    }
+
+    var isIsolatedEarbudRoute: Bool {
+        audioRoute.effectiveProfile == .sharedAirPods
+            || audioRoute.effectiveProfile == .headsetEarbuds
+            || (audioRoute.effectiveProfile == .dualRouteWhisper && settings.dualRouteOutputPolicy == .earbudsOnly)
+    }
+
+    private var isRuntimeEchoLeakActive: Bool {
+        runtimeEchoLeakUntilUptimeMs > ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private var isSimultaneousEchoHoldActive: Bool {
+        simultaneousEchoHoldUntilUptimeMs > ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    // MARK: - Capabilities, Auth & Errors
+
+    func applyCapabilities(_ caps: LiveCapabilities) {
+        capabilities = caps
+        var newSettings = settings
+        var settingsChanged = false
+        if !caps.models.isEmpty {
+            let current = caps.models.first(where: { $0.id == newSettings.liveModel })
+            let appleOfflineUnsupported = newSettings.liveModel == .appleOffline && newSettings.partnerLanguage == .et
+            if appleOfflineUnsupported || (newSettings.liveModel != .appleOffline && (current == nil || current?.available == false)) {
+                newSettings.liveModel = caps.defaultModel
+                settingsChanged = true
+            }
+        }
+        if !caps.ttsBackends.isEmpty {
+            let currentTts = caps.ttsBackends.first(where: { $0.id == newSettings.liveTts })
+            if currentTts == nil || currentTts?.available == false {
+                newSettings.liveTts = caps.defaultTts
+                settingsChanged = true
+            }
+        }
+        if settingsChanged {
+            updateSettingsHook(newSettings)
+            persistSettingsHook()
+        }
+    }
+
+    func refreshCapabilities() async {
+        do {
+            let caps = try await api.fetchLiveCapabilities()
+            applyCapabilities(caps)
+            if authUnauthorized {
+                authUnauthorized = false
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            // Do not spam errors before user configures token; keep capability nil
+            if !api.currentAPIToken().isEmpty {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func handleUnauthorized() {
+        authUnauthorized = true
+        onUnauthorized?()
+    }
+
+    func noteUnauthorizedIfNeeded(_ error: Error) {
+        if case KhuuAPIError.unauthorized = error {
+            handleUnauthorized()
+        }
+    }
+
+    func dismissError() {
+        errorMessage = nil
+    }
+
+    func dismissHealthBanner() {
+        activeHealthBanner = nil
+    }
+
+    func passesGuardrail(
+        sourceText: String,
+        translation: String,
+        targetLang: LanguageCode
+    ) -> Bool {
+        let verdict = TranslationGuardrail.evaluate(
+            sourceText: sourceText,
+            outputText: translation,
+            targetLang: targetLang
+        )
+        guard verdict.ok else {
+            diagnostics.guardrailRejectCount += 1
+            diagnostics.lastGuardrailReason = verdict.reason?.rawValue
+            return false
+        }
+        return true
+    }
+
+    // MARK: - State Transitions
+
+    func updateLiveState(_ newState: LiveStreamState) {
+        if liveState != newState {
+            liveState = newState
+        }
+    }
+
+    func resetTransientDiagnostics() {
+        lastFrameDiagnosticsSyncUptimeMs = 0
+        pendingEchoGateSuppressedMs = 0
+        diagnostics.aecActive = true
+        diagnostics.sampleRateHz = 16_000
+        diagnostics.isBluetoothRoute = false
+        diagnostics.narrowbandDetected = false
+        diagnostics.clippingRatio = 0
+        diagnostics.isFullDuplex = false
+        diagnostics.rtfShedding = false
+        diagnostics.lastHealthEvent = nil
+        diagnostics.sessionModel = nil
+        diagnostics.sttBackend = nil
+        diagnostics.sttRegion = nil
+        diagnostics.wsRttMs = nil
+        diagnostics.frameRms = 0
+        diagnostics.noiseFloor = 0.005
+        diagnostics.pendingServerRestartKeys = []
+        diagnostics.reconnectAttempts = 0
+        diagnostics.playbackUnderrunCount = 0
+        diagnostics.speakingRateWpm = nil
+        diagnostics.latestTurnTelemetry = nil
+        diagnostics.gateOpen = false
+        diagnostics.shieldReason = nil
+        diagnostics.micLowWarning = false
+        diagnostics.speechConfidence = 0
+        diagnostics.rejectedNoiseConfidence = 0
+        diagnostics.isAmbientNoisy = false
+        diagnostics.dualRouteSplitActive = false
+        diagnostics.guardrailRejectCount = 0
+        diagnostics.echoGateSuppressedMs = 0
+        diagnostics.agentTextActive = false
+        diagnostics.firstAudioLatencyMs = nil
+        diagnostics.captionFlickerRate = 0
+        diagnostics.wsReconnectCount = 0
+        diagnostics.activeEngine = nil
+        diagnostics.engineSubMode = nil
+        diagnostics.simultaneousActive = false
+        diagnostics.isStreamStalled = false
+        diagnostics.lastGuardrailReason = nil
+        activeHealthBanner = nil
+    }
+
+    func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let newShieldReason = event.shielded ? event.shieldReason.rawValue : "open"
+        let micLowWarning = event.gateOpen && event.frameRms < 0.0025
+        let previousShieldGating = (diagnostics.shieldReason ?? "open") != "open"
+        let discreteChanged =
+            diagnostics.gateOpen != event.gateOpen ||
+            previousShieldGating != event.shielded ||
+            (diagnostics.shieldReason ?? "open") != newShieldReason ||
+            diagnostics.isAmbientNoisy != event.isAmbientNoisy ||
+            diagnostics.sampleRateHz != event.sampleRate ||
+            diagnostics.micLowWarning != micLowWarning
+        let hudVisible = devSettings.enabled && devSettings.showHud
+        let minIntervalMs = hudVisible ? 50.0 : 250.0
+        let continuousDue = nowMs - lastFrameDiagnosticsSyncUptimeMs >= minIntervalMs
+        if event.shielded {
+            pendingEchoGateSuppressedMs += 20
+        }
+        guard discreteChanged || continuousDue else { return }
+        lastFrameDiagnosticsSyncUptimeMs = nowMs
+        diagnostics.frameRms = event.frameRms
+        diagnostics.noiseFloor = event.noiseFloor
+        diagnostics.gateOpen = event.gateOpen
+        diagnostics.shieldReason = newShieldReason
+        diagnostics.sampleRateHz = event.sampleRate
+        diagnostics.clippingRatio = event.clippingRatio
+        diagnostics.micLowWarning = micLowWarning
+        diagnostics.speechConfidence = event.speechConfidence
+        diagnostics.rejectedNoiseConfidence = event.rejectedNoiseConfidence
+        diagnostics.isAmbientNoisy = event.isAmbientNoisy
+        if pendingEchoGateSuppressedMs > 0 {
+            diagnostics.echoGateSuppressedMs += pendingEchoGateSuppressedMs
+            pendingEchoGateSuppressedMs = 0
+        }
+    }
+
+    // MARK: - Server Dev Config & Session Options
+
+    func effectiveServerDevConfig() -> ServerDevConfig? {
+        guard devSettings.enabled else { return nil }
+        var cfg = devSettings.server
+        if devSettings.showHud {
+            cfg.emitTurnTelemetry = true
+        }
+        return cfg.isEmpty ? nil : cfg
+    }
+
+    private func resolveEffectiveStt(for model: LiveModelId, gatheringMode: Bool) -> LiveSttBackend {
+        let currentSettings = settings
+        guard model.supportsSttSelection else { return currentSettings.liveStt }
+        if gatheringMode { return .sonioxSttRtV6 }
+        guard let caps = capabilities, !caps.sttBackends.isEmpty else { return currentSettings.liveStt }
+        if let current = caps.sttBackends.first(where: { $0.id == currentSettings.liveStt }), current.available {
+            return currentSettings.liveStt
+        }
+        if let fallback = caps.sttBackends.first(where: { $0.id == caps.defaultStt && $0.available }) {
+            return fallback.id
+        }
+        return caps.sttBackends.first(where: { $0.available })?.id ?? currentSettings.liveStt
+    }
+
+    func buildSessionStartOptions(direction: LiveDirection, turnMode: String) -> LiveSessionStartOptions {
+        let currentSettings = settings
+        let rate = activeSessionSampleRateHz ?? (audioRoute.isNarrowbandHardware ? 8_000 : 16_000)
+        let isGatheringSession = currentSettings.gatheringMode && turnMode == "auto"
+        let effectiveModel: LiveModelId
+        let effectiveTts: LiveTtsBackend
+        let requestedModel: LiveModelId = currentSettings.liveModel
+        if isGatheringSession && !requestedModel.supportsGathering {
+            effectiveModel = capabilities?.defaultProModel ?? .sonioxGeminiPolish
+            effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
+        } else if requestedModel == .geminiLiveDuplex1 && turnMode == "manual" {
+            effectiveModel = capabilities?.defaultModel ?? .sonioxGeminiPolish
+            effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
+        } else {
+            effectiveModel = requestedModel
+            effectiveTts = currentSettings.liveTts
+        }
+        let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
+        let options = LiveSessionStartOptions(
+            direction: direction,
+            partnerLang: currentSettings.partnerLanguage,
+            turnMode: turnMode,
+            liveModel: effectiveModel,
+            liveTts: effectiveTts,
+            liveStt: effectiveStt,
+            tone: currentSettings.defaultTone,
+            enSpeakerGender: currentSettings.enSpeakerGender,
+            thSpeakerGender: currentSettings.thSpeakerGender,
+            enSpeakerName: currentSettings.enSpeakerName,
+            thSpeakerName: currentSettings.thSpeakerName,
+            speakerMemory: speakerMemory,
+            recentContext: recentContextProvider(),
+            scenePreset: currentSettings.scenePreset,
+            sessionGlossary: currentSettings.sessionGlossary,
+            pausePacing: currentSettings.pausePacing,
+            inputSampleRate: rate,
+            ambientNoisy: diagnostics.isAmbientNoisy,
+            gatheringMode: isGatheringSession,
+            gatheringAutoClone: currentSettings.gatheringAutoClone,
+            textOnly: !currentSettings.autoPlayAudio,
+            devConfig: effectiveServerDevConfig(),
+            partnerProfile: currentSettings.partnerProfile,
+            simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech
+        )
+        sessionOptionsSnapshot.withLock { $0 = options }
+        return options
+    }
+
+    // MARK: - Stream Watchdog
+
+    func noteServerFrameReceived(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        let safeNowMs = nowMs.isFinite ? nowMs : Date().timeIntervalSince1970 * 1000
+        let wasStalled = streamWatchdog.noteServerFrame(nowMs: safeNowMs)
+        if wasStalled || isStreamStalled {
+            isStreamStalled = false
+            diagnostics.isStreamStalled = false
+        }
+    }
+
+    func evaluateStreamWatchdog(nowMs: Double = Date().timeIntervalSince1970 * 1000) {
+        let decision = streamWatchdog.evaluate(
+            liveMode: liveMode,
+            liveState: liveState,
+            activeTurnsCount: activeTurnsCountProvider(),
+            isVoiceDetected: audioMeter.isVoiceDetected,
+            nowMs: nowMs
+        )
+        if decision.stallStateChanged {
+            isStreamStalled = decision.stalled
+            diagnostics.isStreamStalled = decision.stalled
+        }
+        if decision.shouldForceReconnect {
+            ws.forceReconnect(reason: .watchdog)
+        }
+    }
+
+    func startStreamWatchdog() {
+        streamWatchdogTask?.cancel()
+        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        streamWatchdog.awaitingServerSinceMs = nil
+        streamWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                self.evaluateStreamWatchdog()
+            }
+        }
+    }
+
+    func stopStreamWatchdog() {
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = nil
+    }
+
+    func resetStreamWatchdog() {
+        streamWatchdog.reset()
+        isStreamStalled = false
+    }
+
+    func markStreamWatchdogBaselineNow() {
+        streamWatchdog.reset()
+        streamWatchdog.lastServerFrameAtMs = Date().timeIntervalSince1970 * 1000
+        isStreamStalled = false
+    }
+
+    // MARK: - Echo Leak & Full Duplex
+
+    func updateEchoShieldFullDuplex() {
+        if let sessionModel = diagnostics.sessionModel, !sessionModel.isEmpty {
+            let effectiveAec = audioEngine.isVoiceProcessingActive
+            diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
+                turnMode: liveMode ?? "auto",
+                sessionModel: sessionModel,
+                aecActive: effectiveAec || isIsolatedEarbudRoute,
+                runtimeEchoLeak: isRuntimeEchoLeakActive,
+                duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
+            )
+        }
+        syncAudioConfig()
+    }
+
+    func resetRuntimeEchoLeakState(resetSimultaneousHold: Bool = true) {
+        echoLeakRecoveryTask?.cancel()
+        echoLeakRecoveryTask = nil
+        runtimeEchoLeakUntilUptimeMs = 0
+        runtimeEchoLeakTriggerCount = 0
+        lastEchoLeakTriggerUptimeMs = 0
+        if resetSimultaneousHold {
+            resetSimultaneousEchoHold()
+        }
+    }
+
+    private func resetSimultaneousEchoHold() {
+        simultaneousEchoRecoveryTask?.cancel()
+        simultaneousEchoRecoveryTask = nil
+        simultaneousEchoHoldUntilUptimeMs = 0
+    }
+
+    private func scheduleEchoLeakRecovery(cooldownMs: Double) {
+        echoLeakRecoveryTask?.cancel()
+        let expectedGen = sessionGeneration
+        echoLeakRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(cooldownMs)))
+            guard !Task.isCancelled, let self else { return }
+            self.echoLeakRecoveryTask = nil
+            guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }
+            guard !self.isRuntimeEchoLeakActive else { return }
+            self.updateEchoShieldFullDuplex()
+            self.ws.send(
+                .ambientUpdate(
+                    ambientNoisy: self.diagnostics.isAmbientNoisy,
+                    aecActive: self.diagnostics.aecActive,
+                    outputIsolated: self.isIsolatedEarbudRoute
+                )
+            )
+        }
+    }
+
+    func handleHealthEvent(_ event: LiveHealthEvent) {
+        diagnostics.lastHealthEvent = event
+        if event.code == .echoLeak {
+            let nowUptimeMs = ProcessInfo.processInfo.systemUptime * 1000.0
+            if nowUptimeMs - lastEchoLeakTriggerUptimeMs < 120_000 {
+                runtimeEchoLeakTriggerCount = min(4, runtimeEchoLeakTriggerCount + 1)
+            } else {
+                runtimeEchoLeakTriggerCount = 1
+            }
+            lastEchoLeakTriggerUptimeMs = nowUptimeMs
+            let cooldownMs: Double
+            switch runtimeEchoLeakTriggerCount {
+            case 1: cooldownMs = 45_000
+            case 2: cooldownMs = 90_000
+            default: cooldownMs = 150_000
+            }
+            runtimeEchoLeakUntilUptimeMs = nowUptimeMs + cooldownMs
+            simultaneousEchoHoldUntilUptimeMs = nowUptimeMs + 45_000
+            simultaneousEchoRecoveryTask?.cancel()
+            let expectedGen = sessionGeneration
+            simultaneousEchoRecoveryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(45_000))
+                guard !Task.isCancelled, let self else { return }
+                self.simultaneousEchoRecoveryTask = nil
+                guard self.liveMode != nil, self.sessionGeneration == expectedGen else { return }
+                guard !self.isSimultaneousEchoHoldActive else { return }
+                self.syncAudioConfig()
+            }
+            diagnostics.isFullDuplex = false
+            syncAudioConfig()
+            scheduleEchoLeakRecovery(cooldownMs: cooldownMs)
+        } else if event.code == .rtfShedding {
+            diagnostics.rtfShedding = true
+        }
+        if event.severity == "warn" || event.severity == "error" {
+            activeHealthBanner = event
+        }
+    }
+
+    // MARK: - Audio Config & Route Lifecycle
+
+    func applyAudioProfile(_ profile: KhuuAudioProfile) {
+        resetRuntimeEchoLeakState(resetSimultaneousHold: false)
+        preferredAudioProfile = profile
+        persistence.saveAudioProfileRaw(profile.rawValue)
+        audioRoute.setPreferredProfile(
+            profile,
+            intent: liveMode == "manual" ? .handheldDirectional : .tabletopFarField
+        )
+        if isIsolatedEarbudRoute {
+            resetSimultaneousEchoHold()
+        }
+        syncAudioConfig()
+    }
+
+    func syncAudioConfig() {
+        guard audioEngineLeaseProvider() else { return }
+        let currentSettings = settings
+        var cfg = AudioCaptureConfig()
+        cfg.turnMode = liveMode ?? "auto"
+        cfg.voiceOutputMuted = !currentSettings.autoPlayAudio
+        cfg.hardwareTailMs = audioRoute.outputLatencyMs
+        // Lock narrowband mode to active WS session rate so PCM sample rate never drifts mid-session.
+        if let activeRate = activeSessionSampleRateHz {
+            cfg.narrowbandMode = (activeRate <= 8_000)
+        } else {
+            cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        }
+        cfg.dualRouteTopology = audioRoute.dualRouteTopology
+        cfg.dualRouteSplitActive = audioRoute.effectiveProfile == .dualRouteWhisper
+            && audioRoute.dualRouteTopology.supportsIndependentSplit
+        cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
+        cfg.headsetOutputIsolated = isIsolatedEarbudRoute
+        let activeEngineId = diagnostics.activeEngine ?? ""
+        let sessionModel = diagnostics.sessionModel ?? ""
+        let isSonioxActiveEngine =
+            activeEngineId == "soniox_sts_v6" ||
+            activeEngineId == "soniox_gemini_polish" ||
+            activeEngineId == "soniox-direct" ||
+            sessionModel.hasPrefix("soniox-stt-rt-v6")
+        let isSonioxRequestedModel =
+            currentSettings.liveModel == .sonioxStsV6 ||
+            currentSettings.liveModel == .sonioxGeminiPolish ||
+            currentSettings.liveModel == .sonioxDirect
+        let sonioxEligible = isSonioxActiveEngine
+            || (activeEngineId.isEmpty && sessionModel.isEmpty && isSonioxRequestedModel)
+        cfg.isSonioxIdlePauseEligible = liveMode == "auto" && sonioxEligible
+        cfg.idleSilencePauseMs = devSettings.enabled
+            ? max(0, devSettings.client.idleSilencePauseMs)
+            : 15_000
+
+        if devSettings.enabled {
+            let c = devSettings.client
+            cfg.aecConfirmedOn = c.echoCancellation
+            cfg.voiceProcessingAGC = c.voiceProcessingAGC
+            cfg.neuralVadEnabled = c.neuralVadEnabled
+            cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
+            cfg.highPassCutoffHz = c.highPassCutoffHz
+            switch c.whisperSafeMode {
+            case "off": cfg.whisperSafe = false
+            case "on": cfg.whisperSafe = true
+            default: cfg.whisperSafe = !diagnostics.isAmbientNoisy
+            }
+            cfg.outputBusGain = c.outputBusGain
+            cfg.ttsOnsetRampMs = c.ttsOnsetRampMs
+            cfg.playbackFirstBurstCushionMs = c.playbackFirstBurstCushionMs
+            cfg.speechGateConfig = LiveSpeechGateConfig(
+                idleRmsMin: c.speechGateIdleRmsMin,
+                idleFloorMult: c.speechGateIdleFloorMult,
+                playbackRmsMin: c.speechGatePlaybackRmsMin,
+                hangoverMs: c.speechGateHangoverMs,
+                playbackHangoverMs: c.speechGatePlaybackHangoverMs,
+                preRollMs: c.speechGatePreRollMs,
+                minOnsetMs: c.speechGateMinOnsetMs
+            )
+            cfg.echoPostPlaybackGateMs = max(0, min(800, c.echoPostPlaybackGateMs))
+            cfg.bargeInFadeOutMs = max(0, min(300, c.bargeInFadeOutMs))
+            let widen = audioRoute.requiresEchoWidening
+            cfg.echoShieldConfig = AdaptiveEchoShieldConfig(
+                decayMinMs: widen ? max(c.echoDecayMinMs, 540) : c.echoDecayMinMs,
+                decayMaxMs: widen ? max(c.echoDecayMaxMs, 1180) : c.echoDecayMaxMs
+            )
+        } else {
+            cfg.bargeInFadeOutMs = 25
+            cfg.aecConfirmedOn = true
+            cfg.voiceProcessingAGC = true
+            cfg.neuralVadEnabled = true
+            cfg.ambientSoundAnalysisEnabled = true
+            cfg.whisperSafe = true
+            cfg.speechGateConfig = LiveSpeechGateConfig(
+                preRollMs: LiveSpeechGate.preRollMs,
+                minOnsetMs: LiveSpeechGate.softOnsetMs
+            )
+            cfg.echoPostPlaybackGateMs = AdaptiveEchoShield.postPlaybackGateDefaultMs
+            let widen = audioRoute.requiresEchoWidening
+            cfg.echoShieldConfig = AdaptiveEchoShieldConfig(
+                decayMinMs: widen ? 540 : AdaptiveEchoShield.decayMinDefaultMs,
+                decayMaxMs: widen ? 1180 : AdaptiveEchoShield.decayMaxDefaultMs
+            )
+        }
+
+        if audioRoute.effectiveProfile == .sharedAirPods {
+            // VoiceProcessingIO runs the I/O in voice-chat mode and can collapse output to mono.
+            // The earbuds are in-ear so AEC isn't needed; use plain stereo I/O for the L/R pan.
+            cfg.aecConfirmedOn = false
+            cfg.voiceProcessingAGC = false
+        }
+
+        let effectiveAec = cfg.aecConfirmedOn && (liveMode == nil || audioEngine.isVoiceProcessingActive)
+        if let sessionModel = diagnostics.sessionModel, !sessionModel.isEmpty {
+            diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
+                turnMode: liveMode ?? "auto",
+                sessionModel: sessionModel,
+                aecActive: effectiveAec || isIsolatedEarbudRoute,
+                runtimeEchoLeak: isRuntimeEchoLeakActive,
+                duplexMode: devSettings.enabled ? devSettings.client.duplexMode : "auto"
+            )
+        }
+        let effectiveSimultaneous = currentSettings.simultaneousSpeech
+            && currentSettings.autoPlayAudio
+            && (liveMode ?? "auto") == "auto"
+            && currentSettings.liveModel.supportsSimultaneousSpeech
+            && !isSimultaneousEchoHoldActive
+            && (effectiveAec || isIsolatedEarbudRoute)
+        if effectiveSimultaneous {
+            // Keep full-duplex active while simultaneous mid-utterance output plays
+            // even if the longer escalating full-duplex echo latch is still settling.
+            diagnostics.isFullDuplex = true
+        }
+        cfg.fullDuplex = diagnostics.isFullDuplex
+        cfg.simultaneousSpeech = effectiveSimultaneous
+        cfg.simultaneousSpeakerDuckGain = devSettings.enabled
+            ? devSettings.client.simultaneousSpeakerDuckGain
+            : 0.62
+
+        diagnostics.aecActive = effectiveAec
+        diagnostics.isBluetoothRoute = audioRoute.isBluetoothRoute
+        diagnostics.narrowbandDetected = cfg.narrowbandMode
+        diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive || cfg.stereoEarbudSplitActive
+        diagnostics.simultaneousActive = effectiveSimultaneous
+        audioEngine.updateConfig(cfg)
+    }
+
+    func handleAudioRouteDidChange() {
+        resetRuntimeEchoLeakState(resetSimultaneousHold: isIsolatedEarbudRoute)
+        if audioRoute.activeProfile == .sharedAirPods,
+           let notice = audioRoute.fallbackNotice {
+            if notice != lastSharedAirPodsNoticeShown {
+                lastSharedAirPodsNoticeShown = notice
+                toastCenter?.show(.init(id: "shared-airpods-route", message: notice, tone: .warning, placement: .top))
+            }
+        } else {
+            lastSharedAirPodsNoticeShown = nil
+        }
+        let desiredRate = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
+        if isAutoLiveActive, let activeRate = activeSessionSampleRateHz, activeRate != desiredRate {
+            // Cleanly reconnect Auto Live when switching between 8 kHz narrowband and 16 kHz wideband
+            // so the server's inputSampleRate always matches captured PCM.
+            activeSessionSampleRateHz = desiredRate
+            syncAudioConfig()
+            ws.send(
+                .ambientUpdate(
+                    ambientNoisy: diagnostics.isAmbientNoisy,
+                    aecActive: diagnostics.aecActive,
+                    outputIsolated: isIsolatedEarbudRoute
+                )
+            )
+            audioEngine.startCapture(clearManualBuffer: false)
+            ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+            ws.forceReconnect(reason: .sampleRateChanged)
+            syncCarPlaySurfacesHook(true)
+            return
+        }
+        syncAudioConfig()
+        if isAutoLiveActive {
+            ws.send(
+                .ambientUpdate(
+                    ambientNoisy: diagnostics.isAmbientNoisy,
+                    aecActive: diagnostics.aecActive,
+                    outputIsolated: isIsolatedEarbudRoute
+                )
+            )
+            syncCarPlaySurfacesHook(true)
+        }
+    }
+
+    func handleAutoCarProfileChanged(connected: Bool, portName: String?) {
+        let msg: String
+        if connected {
+            let label = (portName?.isEmpty == false) ? (portName ?? "CarPlay") : "CarPlay"
+            msg = "\(label) connected — switched to Car Audio profile."
+        } else {
+            msg = "CarPlay disconnected — restored \(audioRoute.activeProfile.displayName)."
+        }
+        toastCenter?.show(.init(id: "car-audio-route", message: msg, tone: .info, placement: .top))
+        if isAutoLiveActive {
+            syncCarPlaySurfacesHook(true)
+        }
+    }
+
+    func handleNetworkBecameOnline() {
+        if isAutoLiveActive {
+            ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+            // Covers both paused backoff retries and half-open sockets that survived an offline transition.
+            ws.forceReconnect(reason: .networkChanged)
+            syncCarPlaySurfacesHook(true)
+        }
+    }
+
+    func handleNetworkInterfaceChanged() {
+        if isAutoLiveActive {
+            ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+            ws.forceReconnect(reason: .networkChanged)
+        }
+    }
+
+    func handleAudioInterruption(began: Bool, shouldResume: Bool) {
+        if began {
+            if isAutoLiveActive {
+                isInterrupted = true
+                ws.send(.cancelPlayback(turnId: nil))
+                wasAutoMutedByInterruption = !isMicMuted
+                capturePausedByInterruption = true
+                isMicMuted = true
+                updateLiveState(.muted)
+                audioMeter.update(level: 0)
+                audioMeter.updateVoiceDetected(false)
+                audioEngine.setMuted(true)
+                audioEngine.stopCapture()
+                audioEngine.flushLivePlayback()
+                syncCarPlaySurfacesHook(true)
+            } else if liveMode == "manual" {
+                stopLiveSessionHook(true)
+            } else {
+                stopReplayHook()
+            }
+        } else {
+            guard isAutoLiveActive else {
+                isInterrupted = false
+                wasAutoMutedByInterruption = false
+                capturePausedByInterruption = false
+                return
+            }
+            isInterrupted = false
+            if shouldResume {
+                if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
+                    capturePausedByInterruption = false
+                    audioEngine.startCapture(clearManualBuffer: false)
+                    if wasAutoMutedByInterruption {
+                        wasAutoMutedByInterruption = false
+                        setMicMuted(false)
+                    }
+                } else {
+                    wasAutoMutedByInterruption = false
+                    capturePausedByInterruption = true
+                    isMicMuted = true
+                    updateLiveState(.muted)
+                    audioEngine.setMuted(true)
+                    errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+                    syncCarPlaySurfacesHook(true)
+                }
+            } else {
+                // Stay visibly muted rather than showing "Listening" while capture is stopped.
+                wasAutoMutedByInterruption = false
+                capturePausedByInterruption = true
+                isMicMuted = true
+                updateLiveState(.muted)
+                audioEngine.setMuted(true)
+                audioMeter.update(level: 0)
+                audioMeter.updateVoiceDetected(false)
+                syncCarPlaySurfacesHook(true)
+            }
+        }
+    }
+
+    func setMicMuted(_ muted: Bool) {
+        guard isAutoLiveActive else { return }
+        guard isMicMuted != muted else { return }
+        let needsCaptureResume = !muted && capturePausedByInterruption
+        if needsCaptureResume {
+            guard audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) else {
+                errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+                syncCarPlaySurfacesHook(true)
+                return
+            }
+            capturePausedByInterruption = false
+        }
+        isMicMuted = muted
+        wasAutoMutedByInterruption = false
+        audioEngine.setMuted(muted)
+        audioRoute.setHardwareInputMuted(muted)
+        haptics?.play(muted ? .micMuted : .micUnmuted)
+        if muted {
+            updateLiveState(.muted)
+            audioMeter.update(level: 0)
+            audioMeter.updateVoiceDetected(false)
+        } else {
+            if needsCaptureResume {
+                audioEngine.startCapture(clearManualBuffer: false)
+            }
+            updateLiveState(.listening)
+        }
+        syncCarPlaySurfacesHook(true)
+    }
+
+    // MARK: - Microphone Probe & Pending Deactivation
+
+    func presentSystemMicrophoneModes() async {
+        let engine = audioEngine
+        await audioRoute.presentSystemMicrophoneModes(
+            isCaptureAlreadyActive: isAutoLiveActive || liveMode == "manual",
+            startProbe: {
+                try await engine.startMicModeProbe()
+            },
+            stopProbe: {
+                engine.stopMicModeProbe()
+            }
+        )
+    }
+
+    func stopMicrophoneModeProbe() {
+        audioRoute.stopMicrophoneModeProbe()
+    }
+
+    func handleMediaServicesReset() {
+        resetRuntimeEchoLeakState()
+        if isAutoLiveActive {
+            if audioRoute.ensureActive(profile: desiredCaptureProfile, intent: .tabletopFarField) {
+                syncAudioConfig()
+                audioEngine.setMuted(isMicMuted)
+                audioEngine.startCapture(clearManualBuffer: false)
+            } else {
+                capturePausedByInterruption = true
+                isMicMuted = true
+                updateLiveState(.muted)
+                audioEngine.setMuted(true)
+                errorMessage = audioRoute.lastError ?? "Audio session unavailable. Tap to resume."
+            }
+            syncCarPlaySurfacesHook(true)
+        } else if liveMode == "manual" {
+            stopLiveSessionHook(true)
+        } else {
+            clearReplayingTurnHook()
+        }
+    }
+
+    func schedulePendingDeactivateSafetyTimer() {
+        pendingDeactivateSafetyTask?.cancel()
+        pendingDeactivateSafetyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, let self,
+                  self.pendingDeactivateAfterPlayback,
+                  self.liveMode == nil else { return }
+            self.pendingDeactivateAfterPlayback = false
+            self.pendingDeactivateSafetyTask = nil
+            self.audioEngine.stopAll()
+            self.audioRoute.deactivate()
+        }
+    }
+
+    func cancelPendingDeactivateSafetyTimer() {
+        pendingDeactivateSafetyTask?.cancel()
+        pendingDeactivateSafetyTask = nil
+    }
+
+    func maybeDeactivateAfterTrailingPlayback() {
+        guard pendingDeactivateAfterPlayback,
+              liveMode == nil,
+              !isPlayingLiveAudioProvider(),
+              !audioEngine.hasPendingLivePlayback,
+              !hasReplayingTurnProvider() else { return }
+        pendingDeactivateAfterPlayback = false
+        cancelPendingDeactivateSafetyTimer()
+        audioEngine.stopAll()
+        audioRoute.deactivate()
+    }
+
+    func markStandalonePlaybackIfNeeded() {
+        guard liveMode == nil else { return }
+        pendingDeactivateAfterPlayback = true
+        schedulePendingDeactivateSafetyTimer()
+    }
+}

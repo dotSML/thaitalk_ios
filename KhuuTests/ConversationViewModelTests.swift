@@ -1579,4 +1579,62 @@ final class ConversationViewModelTests: XCTestCase {
         }
         XCTAssertTrue(endedForTurn, "turnComplete must emit terminal audioEnded progress after drained clause")
     }
+
+    func testAudioMeterStoreThresholdsAndReset() {
+        let meter = AudioMeterStore()
+        XCTAssertEqual(meter.audioLevel, 0)
+
+        meter.update(level: 0.5)
+        XCTAssertEqual(meter.audioLevel, 0.5, accuracy: 0.0001)
+        // Jitter below the 0.012 epsilon must not churn observers.
+        meter.update(level: 0.505)
+        XCTAssertEqual(meter.audioLevel, 0.5, accuracy: 0.0001)
+        meter.update(level: 0.52)
+        XCTAssertEqual(meter.audioLevel, 0.52, accuracy: 0.0001)
+        meter.update(level: .nan)
+        XCTAssertEqual(meter.audioLevel, 0)
+
+        meter.updateVoiceDetected(true)
+        XCTAssertTrue(meter.isVoiceDetected)
+        meter.reset()
+        XCTAssertEqual(meter.audioLevel, 0)
+        XCTAssertFalse(meter.isVoiceDetected)
+    }
+
+    func testStoreFacadeForwardsSessionTranscriptAndAudioState() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.audioMeter.update(level: 0.4)
+        vm.audioMeter.updateVoiceDetected(true)
+        XCTAssertEqual(vm.audioLevel, 0.4, accuracy: 0.0001)
+        XCTAssertTrue(vm.isVoiceDetected)
+        XCTAssertEqual(vm.sessionConnection.liveState, vm.liveState)
+        XCTAssertEqual(vm.transcriptStage.turns, vm.turns)
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.sessionConnection.liveMode, "auto")
+        XCTAssertEqual(vm.sessionConnection.liveState, .connecting)
+        vm.sessionConnection.updateLiveState(.listening)
+        XCTAssertEqual(vm.liveState, .listening)
+        vm.stopLiveSession()
+        XCTAssertEqual(vm.sessionConnection.liveState, .idle)
+
+        await vm.sendTextTurn(text: "Hello", speaker: .en)
+        XCTAssertEqual(vm.transcriptStage.turns.count, vm.turns.count)
+        XCTAssertEqual(vm.transcriptStage.turns.count, 1)
+    }
+
+    func testSurfaceSyncCoordinatorSnapshotAndHistoryCache() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.sendTextTurn(text: "Hello", speaker: .en)
+        let snapshot = vm.currentCarPlaySnapshot()
+        XCTAssertEqual(snapshot, vm.surfaceSync.currentSnapshot())
+        XCTAssertEqual(vm.surfaceSync.carPlayHistoryTurns(), vm.transcriptStage.turns)
+        vm.retryLiveActivityStartIfNeeded()
+    }
 }

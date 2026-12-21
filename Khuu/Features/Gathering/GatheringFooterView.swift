@@ -13,20 +13,24 @@ public struct GatheringFooterView: View {
     }
 
     private var isManualBusy: Bool {
-        vm.liveMode == "manual" && vm.activeManualSpeaker != nil
+        vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil
     }
 
     private var canCommitLiveTurn: Bool {
-        vm.isAutoLiveActive && !vm.isMicMuted && (vm.liveState == .listening || vm.liveState == .speaking)
+        vm.sessionConnection.isAutoLiveActive
+            && !vm.sessionConnection.isMicMuted
+            && (vm.sessionConnection.liveState == .listening || vm.sessionConnection.liveState == .speaking)
     }
 
     private var canShowMuteToggle: Bool {
-        vm.isAutoLiveActive && vm.liveState != .connecting && vm.liveState != .reconnecting
+        vm.sessionConnection.isAutoLiveActive
+            && vm.sessionConnection.liveState != .connecting
+            && vm.sessionConnection.liveState != .reconnecting
     }
 
     public var body: some View {
         VStack(spacing: 8) {
-            if let banner = vm.activeHealthBanner {
+            if let banner = vm.sessionConnection.activeHealthBanner {
                 HealthBannerView(
                     event: banner,
                     copy: copy,
@@ -48,7 +52,7 @@ public struct GatheringFooterView: View {
                 }
             }
 
-            if vm.isAutoLiveActive && (vm.isPlayingLiveAudio || canCommitLiveTurn) {
+            if vm.sessionConnection.isAutoLiveActive && (vm.isPlayingLiveAudio || canCommitLiveTurn) {
                 HStack(spacing: 8) {
                     if vm.isPlayingLiveAudio {
                         Button {
@@ -84,14 +88,14 @@ public struct GatheringFooterView: View {
                     vm.toggleAutoLive()
                 } label: {
                     HStack(spacing: 9) {
-                        if vm.isAutoLiveActive {
-                            if vm.liveState == .connecting || vm.liveState == .reconnecting {
+                        if vm.sessionConnection.isAutoLiveActive {
+                            if vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting {
                                 ProgressView().controlSize(.small).tint(.white)
                             } else {
-                                LiveAudioBarsView(
-                                    vm: vm,
+                                AudioMeterBarsLeaf(
+                                    meter: vm.audioMeter,
                                     color: .white,
-                                    active: !vm.isMicMuted,
+                                    active: !vm.sessionConnection.isMicMuted,
                                     barHeight: 16
                                 )
                             }
@@ -111,48 +115,48 @@ public struct GatheringFooterView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 52)
                     .background(
-                        vm.isAutoLiveActive ? Tw.rose600 : Tw.violet600,
+                        vm.sessionConnection.isAutoLiveActive ? Tw.rose600 : Tw.violet600,
                         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(isManualBusy && !vm.isAutoLiveActive)
-                .opacity((isManualBusy && !vm.isAutoLiveActive) ? 0.45 : 1.0)
-                .sensoryFeedback(.impact(weight: .medium), trigger: vm.isAutoLiveActive) { _, _ in vm.settings.hapticsEnabled }
-                .accessibilityLabel(vm.isAutoLiveActive ? copy.gathering.stopGathering : copy.gathering.startGathering)
-                .accessibilityAddTraits(vm.isAutoLiveActive ? .isSelected : [])
+                .disabled(isManualBusy && !vm.sessionConnection.isAutoLiveActive)
+                .opacity((isManualBusy && !vm.sessionConnection.isAutoLiveActive) ? 0.45 : 1.0)
+                .sensoryFeedback(.impact(weight: .medium), trigger: vm.sessionConnection.isAutoLiveActive) { _, _ in vm.settings.hapticsEnabled }
+                .accessibilityLabel(vm.sessionConnection.isAutoLiveActive ? copy.gathering.stopGathering : copy.gathering.startGathering)
+                .accessibilityAddTraits(vm.sessionConnection.isAutoLiveActive ? .isSelected : [])
 
                 if canShowMuteToggle {
                     Button {
                         vm.toggleMute()
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: vm.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                            Image(systemName: vm.sessionConnection.isMicMuted ? "mic.slash.fill" : "mic.fill")
                                 .font(.subheadline.weight(.semibold))
-                            Text(vm.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
+                            Text(vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
                                 .font(.caption.weight(.bold))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(vm.isMicMuted ? (colorScheme == .dark ? Tw.amber300 : Tw.amber800) : KhuuTheme.primaryText(colorScheme))
+                        .foregroundStyle(vm.sessionConnection.isMicMuted ? (colorScheme == .dark ? Tw.amber300 : Tw.amber800) : KhuuTheme.primaryText(colorScheme))
                         .padding(.horizontal, 12)
                         .frame(height: 52)
                         .background(
-                            vm.isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
+                            vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
                             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(vm.isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                                .stroke(vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
-                    .sensoryFeedback(.selection, trigger: vm.isMicMuted) { _, _ in vm.settings.hapticsEnabled }
-                    .accessibilityLabel(vm.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
-                    .accessibilityAddTraits(vm.isMicMuted ? .isSelected : [])
+                    .sensoryFeedback(.selection, trigger: vm.sessionConnection.isMicMuted) { _, _ in vm.settings.hapticsEnabled }
+                    .accessibilityLabel(vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
+                    .accessibilityAddTraits(vm.sessionConnection.isMicMuted ? .isSelected : [])
                 }
             }
 
-            if !vm.isAutoLiveActive {
+            if !vm.sessionConnection.isAutoLiveActive {
                 HStack(spacing: 8) {
                     manualButton(
                         lang: vm.partnerLangCode,
@@ -179,7 +183,7 @@ public struct GatheringFooterView: View {
     }
 
     private var activeStopButtonTitle: String {
-        switch vm.liveState {
+        switch vm.sessionConnection.liveState {
         case .connecting: return copy.connecting
         case .reconnecting: return copy.reconnecting
         default:
@@ -189,11 +193,11 @@ public struct GatheringFooterView: View {
 
     @ViewBuilder
     private func manualButton(lang: LanguageCode, title: String, idleColor: Color) -> some View {
-        let isHere = vm.liveMode == "manual" && vm.activeManualSpeaker == lang
-        let isRecording = isHere && vm.liveState == .speaking
-        let isConnecting = isHere && (vm.liveState == .connecting || vm.liveState == .reconnecting)
-        let isTranslating = isHere && vm.liveState == .translating
-        let busyElsewhere = vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang
+        let isHere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker == lang
+        let isRecording = isHere && vm.sessionConnection.liveState == .speaking
+        let isConnecting = isHere && (vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting)
+        let isTranslating = isHere && vm.sessionConnection.liveState == .translating
+        let busyElsewhere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil && vm.sessionConnection.activeManualSpeaker != lang
 
         HStack(spacing: 6) {
             if isRecording || isConnecting || isTranslating {
@@ -223,7 +227,7 @@ public struct GatheringFooterView: View {
                         Text(isConnecting ? copy.connecting : copy.translating)
                             .font(.caption.weight(.bold))
                     } else if isRecording {
-                        LiveAudioBarsView(vm: vm, color: .white, active: true, barHeight: 14)
+                        AudioMeterBarsLeaf(meter: vm.audioMeter, color: .white, active: true, barHeight: 14)
                         Text(copy.doneTranslate)
                             .font(.caption.weight(.bold))
                     } else {

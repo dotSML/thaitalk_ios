@@ -20,7 +20,7 @@ public struct LiveDiagnosticsHudView: View {
         self.onOpenDevSettings = onOpenDevSettings
     }
 
-    private var diagnostics: LiveDiagnosticsState { vm.diagnostics }
+    private var diagnostics: LiveDiagnosticsState { vm.sessionConnection.diagnostics }
 
     private var stateDotColor: Color {
         if diagnostics.gateOpen { return Tw.emerald400 }

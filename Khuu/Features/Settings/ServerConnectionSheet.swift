@@ -195,7 +195,7 @@ public struct ServerConnectionSheet: View {
                     )
                 }
 
-                if let caps = vm.capabilities {
+                if let caps = vm.sessionConnection.capabilities {
                     Section("Connected Providers") {
                         LazyVGrid(
                             columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
@@ -307,7 +307,7 @@ public struct ServerConnectionSheet: View {
 
                 Section("Audio Routing Profile (iOS 26.2)") {
                     Picker("Profile", selection: Binding(
-                        get: { vm.selectedAudioProfile },
+                        get: { vm.sessionConnection.selectedAudioProfile },
                         set: { vm.applyAudioProfile($0) }
                     )) {
                         ForEach(KhuuAudioProfile.allCases) { profile in
@@ -315,7 +315,7 @@ public struct ServerConnectionSheet: View {
                         }
                     }
 
-                    if vm.selectedAudioProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
+                    if vm.sessionConnection.selectedAudioProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
                         LabeledContent("CarPlay Audio") {
                             if vm.audioRoute.isCarAudioRoute {
                                 Text(vm.audioRoute.carPortName ?? "Connected")
@@ -338,7 +338,7 @@ public struct ServerConnectionSheet: View {
                             vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
                         }
 
-                    if vm.selectedAudioProfile == .dualRouteWhisper {
+                    if vm.sessionConnection.selectedAudioProfile == .dualRouteWhisper {
                         Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
                             ForEach(DualRouteOutputPolicy.allCases) { policy in
                                 Text(policy.displayName).tag(policy)
@@ -367,7 +367,7 @@ public struct ServerConnectionSheet: View {
                         )
                     }
 
-                    if vm.selectedAudioProfile == .sharedAirPods {
+                    if vm.sessionConnection.selectedAudioProfile == .sharedAirPods {
                         Picker("Left AirPod Wearer", selection: $vm.settings.dualRouteWearer) {
                             Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
                             Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
@@ -480,7 +480,7 @@ public struct ServerConnectionSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(vm.capabilities != nil ? "Done" : "Close") {
+                    Button(vm.sessionConnection.capabilities != nil ? "Done" : "Close") {
                         if hasUnsavedCredentialDrafts {
                             showUnsavedConfirm = true
                         } else {

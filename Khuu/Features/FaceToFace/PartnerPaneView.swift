@@ -37,6 +37,7 @@ public struct PartnerPaneView: View {
     public let isSendingText: Bool
     public let audioLevel: Double
     public let audioMeterVM: ConversationViewModel?
+    public let audioMeter: AudioMeterStore?
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let activeHealthBanner: LiveHealthEvent?
@@ -98,10 +99,11 @@ public struct PartnerPaneView: View {
         isYourTurn: Bool,
         recordingElapsedSeconds: Int,
         isMicMuted: Bool,
-        isVoiceDetected: Bool,
+        isVoiceDetected: Bool = false,
         isSendingText: Bool,
         audioLevel: Double = 0,
         audioMeterVM: ConversationViewModel? = nil,
+        audioMeter: AudioMeterStore? = nil,
         replayingTurnId: String?,
         replayingSlow: Bool,
         activeHealthBanner: LiveHealthEvent?,
@@ -161,6 +163,7 @@ public struct PartnerPaneView: View {
         self.isSendingText = isSendingText
         self.audioLevel = audioLevel
         self.audioMeterVM = audioMeterVM
+        self.audioMeter = audioMeter ?? audioMeterVM?.audioMeter
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.activeHealthBanner = activeHealthBanner
@@ -279,6 +282,7 @@ public struct PartnerPaneView: View {
                     recordingElapsedSeconds: recordingElapsedSeconds,
                     isMicMuted: isMicMuted,
                     isVoiceDetected: isVoiceDetected,
+                    audioMeter: audioMeter,
                     replayingTurnId: replayingTurnId,
                     replayingSlow: replayingSlow,
                     editingTurnId: paneState.editingTurnId,
@@ -345,6 +349,7 @@ public struct PartnerPaneView: View {
                     isSendingText: isSendingText,
                     audioLevel: audioLevel,
                     audioMeterVM: audioMeterVM,
+                    audioMeter: audioMeter,
                     activeHealthBanner: activeHealthBanner,
                     showComposer: $paneState.showComposer,
                     draftText: $draftText,

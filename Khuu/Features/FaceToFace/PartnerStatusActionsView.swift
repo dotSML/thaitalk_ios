@@ -28,6 +28,7 @@ public struct PartnerStatusActionsView: View {
     public let recordingElapsedSeconds: Int
     public let isMicMuted: Bool
     public let isVoiceDetected: Bool
+    public let audioMeter: AudioMeterStore?
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let editingTurnId: String?
@@ -62,7 +63,8 @@ public struct PartnerStatusActionsView: View {
         isYourTurn: Bool,
         recordingElapsedSeconds: Int,
         isMicMuted: Bool,
-        isVoiceDetected: Bool,
+        isVoiceDetected: Bool = false,
+        audioMeter: AudioMeterStore? = nil,
         replayingTurnId: String?,
         replayingSlow: Bool,
         editingTurnId: String?,
@@ -96,6 +98,7 @@ public struct PartnerStatusActionsView: View {
         self.recordingElapsedSeconds = recordingElapsedSeconds
         self.isMicMuted = isMicMuted
         self.isVoiceDetected = isVoiceDetected
+        self.audioMeter = audioMeter
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.editingTurnId = editingTurnId
@@ -382,21 +385,23 @@ public struct PartnerStatusActionsView: View {
     @ViewBuilder
     private func rightStatusOrActions(_ tier: HeaderTier) -> some View {
         if isManualActiveForThisPane && liveState == .speaking {
-            HStack(spacing: 6) {
-                if isVoiceDetected {
-                    PulsingDot(color: Tw.emerald500, size: 7)
-                } else {
-                    Circle().fill(Tw.rose500).frame(width: 7, height: 7).accessibilityHidden(true)
+            VoiceDetectedReader(meter: audioMeter, fallback: isVoiceDetected) { detected in
+                HStack(spacing: 6) {
+                    if detected {
+                        PulsingDot(color: Tw.emerald500, size: 7)
+                    } else {
+                        Circle().fill(Tw.rose500).frame(width: 7, height: 7).accessibilityHidden(true)
+                    }
+                    Text("\(formatElapsed(recordingElapsedSeconds)) · \(detected ? copy.voiceLocked : copy.listeningTimer)")
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(detected ? KhuuTheme.successText(colorScheme) : KhuuTheme.dangerText(colorScheme))
+                        .thaiText(for: lang, lineSpacing: 2)
+                        .atomicLabel()
                 }
-                Text("\(formatElapsed(recordingElapsedSeconds)) · \(isVoiceDetected ? copy.voiceLocked : copy.listeningTimer)")
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .foregroundStyle(isVoiceDetected ? KhuuTheme.successText(colorScheme) : KhuuTheme.dangerText(colorScheme))
-                    .thaiText(for: lang, lineSpacing: 2)
-                    .atomicLabel()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background((detected ? Tw.emerald500 : Tw.rose500).opacity(0.12), in: Capsule())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background((isVoiceDetected ? Tw.emerald500 : Tw.rose500).opacity(0.12), in: Capsule())
         } else if isManualActiveForThisPane && isManualTranslating {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
@@ -547,10 +552,12 @@ public struct PartnerStatusActionsView: View {
         } else if livePreview?.sourceLang == lang {
             HStack(spacing: 6) {
                 PulsingDot(color: Tw.emerald500, size: 7)
-                Text(isVoiceDetected ? copy.voiceLocked : copy.liveLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.successText(colorScheme))
-                    .atomicLabel()
+                VoiceDetectedReader(meter: audioMeter, fallback: isVoiceDetected) { detected in
+                    Text(detected ? copy.voiceLocked : copy.liveLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KhuuTheme.successText(colorScheme))
+                        .atomicLabel()
+                }
             }
         } else if livePreview?.targetLang == lang {
             HStack(spacing: 6) {
@@ -561,15 +568,17 @@ public struct PartnerStatusActionsView: View {
                     .atomicLabel()
             }
         } else {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isVoiceDetected ? Tw.emerald500 : Tw.emerald500.opacity(0.65))
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(isVoiceDetected ? copy.voiceLocked : copy.liveLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(KhuuTheme.successText(colorScheme))
-                    .atomicLabel()
+            VoiceDetectedReader(meter: audioMeter, fallback: isVoiceDetected) { detected in
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(detected ? Tw.emerald500 : Tw.emerald500.opacity(0.65))
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(detected ? copy.voiceLocked : copy.liveLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KhuuTheme.successText(colorScheme))
+                        .atomicLabel()
+                }
             }
         }
     }

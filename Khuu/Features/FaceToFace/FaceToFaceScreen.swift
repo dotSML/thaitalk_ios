@@ -42,7 +42,7 @@ public struct FaceToFaceScreen: View {
     }
 
     private var isManualBusy: Bool {
-        vm.liveMode == "manual" && vm.activeManualSpeaker != nil
+        vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil
     }
 
     public var body: some View {
@@ -90,7 +90,7 @@ public struct FaceToFaceScreen: View {
                 .id(bottomLang)
             }
             .overlay(alignment: .center) {
-                if vm.isStreamStalled || vm.liveState == .reconnecting {
+                if vm.sessionConnection.isStreamStalled || vm.sessionConnection.liveState == .reconnecting {
                     let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting
                     Text(reconnectText)
                         .font(.caption.weight(.bold))
@@ -103,7 +103,7 @@ public struct FaceToFaceScreen: View {
                 }
             }
             .overlay(alignment: useHorizontalSplit ? Alignment.bottomLeading : Alignment.bottom) {
-                if vm.devSettings.enabled && vm.devSettings.showHud {
+                if vm.sessionConnection.devSettings.enabled && vm.sessionConnection.devSettings.showHud {
                     if useHorizontalSplit {
                         // Keep the HUD inside the leading pane so it never covers the center spine.
                         LiveDiagnosticsHudView(
@@ -126,13 +126,13 @@ public struct FaceToFaceScreen: View {
             }
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
-        .sensoryFeedback(.impact(weight: .light), trigger: vm.liveState == .listening) { _, isListening in
+        .sensoryFeedback(.impact(weight: .light), trigger: vm.sessionConnection.liveState == .listening) { _, isListening in
             isListening && vm.settings.hapticsEnabled
         }
         .onChange(of: vm.settings.partnerLanguage) { oldValue, _ in
             let oldLang: LanguageCode = oldValue == .et ? .et : .en
             var state = paneStates[oldLang]
-            let shouldUnmute = state.autoPausedForFix && vm.isAutoLiveActive && vm.isMicMuted
+            let shouldUnmute = state.autoPausedForFix && vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted
             state.autoPausedForFix = false
             state.cancelFix()
             state.showComposer = false
@@ -158,7 +158,7 @@ public struct FaceToFaceScreen: View {
         for lang in [LanguageCode.th, vm.partnerLangCode] {
             var state = paneStates[lang]
             guard state.hasActiveFix else { continue }
-            if state.autoPausedForFix && vm.isAutoLiveActive && vm.isMicMuted {
+            if state.autoPausedForFix && vm.sessionConnection.isAutoLiveActive && vm.sessionConnection.isMicMuted {
                 shouldUnmute = true
             }
             state.autoPausedForFix = false
@@ -171,23 +171,24 @@ public struct FaceToFaceScreen: View {
     }
 
     private func centerSpine(isVertical: Bool) -> some View {
-        // Notice: `vm.audioLevel` is NOT read here — `LiveAudioBarsView` reads it in a leaf view to prevent 20 Hz full-screen re-renders.
+        // Notice: audio meter state is read only inside `LiveAudioBarsView` / `AudioMeterBarsLeaf` leaves so 20–60 Hz updates never re-render this screen.
         CenterControlSpineView(
             mainLang: bottomLang,
             partnerLang: vm.settings.partnerLanguage,
             tone: vm.settings.defaultTone,
             autoPlayAudio: vm.settings.autoPlayAudio,
             engineSummary: vm.settings.engineSummary(),
-            liveState: vm.liveState,
-            isAutoLiveActive: vm.isAutoLiveActive,
+            liveState: vm.sessionConnection.liveState,
+            isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
             isManualBusy: isManualBusy,
-            isMicMuted: vm.isMicMuted,
+            isMicMuted: vm.sessionConnection.isMicMuted,
             audioMeterVM: vm,
+            audioMeter: vm.audioMeter,
             sideBySide: vm.sideBySide,
             isVertical: isVertical,
             gatheringMode: vm.settings.gatheringMode,
             walkieRoomPaired: walkieRoomPaired,
-            hasTurns: !vm.turns.isEmpty,
+            hasTurns: !vm.transcriptStage.turns.isEmpty,
             hapticsEnabled: vm.settings.hapticsEnabled,
             onCycleTone: { vm.cycleTone() },
             onToggleVoiceOutput: { vm.toggleVoiceOutput() },
@@ -208,8 +209,8 @@ public struct FaceToFaceScreen: View {
             mainLang: bottomLang,
             tone: vm.settings.defaultTone,
             engineSummary: vm.settings.engineSummary(),
-            isAutoLiveActive: vm.isAutoLiveActive,
-            isLiveMuted: vm.isMicMuted,
+            isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
+            isLiveMuted: vm.sessionConnection.isMicMuted,
             voiceEnabled: vm.settings.autoPlayAudio
         ).clearAria
     }
@@ -226,8 +227,8 @@ public struct FaceToFaceScreen: View {
         let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
         let gender = isThai ? vm.settings.thSpeakerGender : vm.settings.enSpeakerGender
         let preview = pickLivePreview(for: lang)
-        let isManualHere = vm.liveMode == "manual" && vm.activeManualSpeaker == lang
-        let isManualTranslatingHere = isManualHere && vm.liveState == .translating
+        let isManualHere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker == lang
+        let isManualTranslatingHere = isManualHere && vm.sessionConnection.liveState == .translating
         let paneStateBinding = Binding<FaceToFacePaneState>(
             get: { paneStates[lang] },
             set: { paneStates[lang] = $0 }
@@ -244,27 +245,27 @@ public struct FaceToFaceScreen: View {
             isTopPaneRotated: isTopPaneRotated,
             panesSwapped: vm.panesSwapped,
             containerHeight: containerHeight,
-            turns: vm.turns,
+            turns: vm.transcriptStage.turns,
             selectedIndexFromEnd: $vm.viewingTurnIndexFromEnd,
             paneState: paneStateBinding,
             livePreview: preview,
             showPhonetics: vm.settings.showPhonetics,
-            isAutoLiveActive: vm.isAutoLiveActive,
-            liveState: vm.liveState,
+            isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
+            liveState: vm.sessionConnection.liveState,
             isPlayingLiveAudio: vm.isPlayingLiveAudio,
             activePlaybackTargetLang: vm.activePlaybackTargetLang,
             isManualActiveForThisPane: isManualHere,
-            isManualBusyElsewhere: vm.liveMode == "manual" && vm.activeManualSpeaker != nil && vm.activeManualSpeaker != lang,
+            isManualBusyElsewhere: vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil && vm.sessionConnection.activeManualSpeaker != lang,
             isManualTranslating: isManualTranslatingHere,
             isYourTurn: vm.isYourTurn(for: lang),
-            recordingElapsedSeconds: vm.recordingElapsedSeconds,
-            isMicMuted: vm.isMicMuted,
-            isVoiceDetected: vm.isVoiceDetected,
-            isSendingText: vm.isSendingText,
+            recordingElapsedSeconds: vm.transcriptStage.recordingElapsedSeconds,
+            isMicMuted: vm.sessionConnection.isMicMuted,
+            isSendingText: vm.transcriptStage.isSendingText,
             audioMeterVM: vm,
-            replayingTurnId: vm.replayingTurnId,
-            replayingSlow: vm.replayingSlow,
-            activeHealthBanner: isBottomPane ? vm.activeHealthBanner : nil,
+            audioMeter: vm.audioMeter,
+            replayingTurnId: vm.transcriptStage.replayingTurnId,
+            replayingSlow: vm.transcriptStage.replayingSlow,
+            activeHealthBanner: isBottomPane ? vm.sessionConnection.activeHealthBanner : nil,
             settings: $vm.settings,
             speakerMemory: $vm.speakerMemory,
             draftText: Binding(
@@ -288,7 +289,7 @@ public struct FaceToFaceScreen: View {
             onPersistSettings: { vm.persistSettings() },
             onPersistMemory: { vm.persistSpeakerMemory() },
             onManualTap: {
-                if vm.liveMode == "manual" && vm.activeManualSpeaker == lang {
+                if vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker == lang {
                     vm.finishManualTurn()
                 }
             },
@@ -331,8 +332,8 @@ public struct FaceToFaceScreen: View {
             onSwitchToPtt: {
                 vm.switchToPushToTalk()
             },
-            uncertainConfidenceThreshold: vm.devSettings.enabled ? vm.devSettings.client.uncertainConfidenceThreshold : 0.75,
-            checkingMeaningTurnId: vm.checkingMeaningTurnId,
+            uncertainConfidenceThreshold: vm.sessionConnection.devSettings.enabled ? vm.sessionConnection.devSettings.client.uncertainConfidenceThreshold : 0.75,
+            checkingMeaningTurnId: vm.transcriptStage.checkingMeaningTurnId,
             onCheckMeaning: { turn in
                 Task { @MainActor in
                     _ = await vm.backTranslateTurn(turn)
@@ -342,12 +343,12 @@ public struct FaceToFaceScreen: View {
     }
 
     private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
-        if vm.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
-        let resolved = vm.activeTurns.map {
+        if vm.transcriptStage.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
+        let resolved = vm.transcriptStage.activeTurns.map {
             LiveTurnLanguageResolver.resolve(
                 $0,
                 partnerLang: vm.partnerLangCode,
-                activeManualSpeaker: vm.liveMode == "manual" ? vm.activeManualSpeaker : nil
+                activeManualSpeaker: vm.sessionConnection.liveMode == "manual" ? vm.sessionConnection.activeManualSpeaker : nil
             )
         }
         if let activeTarget = vm.activePlaybackTargetLang, activeTarget == lang,

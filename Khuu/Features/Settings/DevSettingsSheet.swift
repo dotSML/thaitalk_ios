@@ -77,7 +77,7 @@ public struct DevSettingsSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
-                if vm.capabilities?.devConfigEnabled == false {
+                if vm.sessionConnection.capabilities?.devConfigEnabled == false {
                     Section {
                         KhuuAlertBanner(
                             tone: .info,
@@ -288,7 +288,7 @@ public struct DevSettingsSheet: View {
                             onReset: { draftServer.simultaneousMinStartChars = nil }
                         )
                     }
-                    .disabled(vm.capabilities?.devConfigEnabled == false)
+                    .disabled(vm.sessionConnection.capabilities?.devConfigEnabled == false)
                 }
 
                 if !hasMatchingAudioRows && !hasMatchingGateRows && !hasMatchingEchoRows && !hasMatchingServerRows {
@@ -329,13 +329,13 @@ public struct DevSettingsSheet: View {
                 }
             }
             .onAppear {
-                draftClient = vm.devSettings.client
+                draftClient = vm.sessionConnection.devSettings.client
                 draftClient.outputBusGain = max(0.5, min(1.5, draftClient.outputBusGain))
                 draftClient.simultaneousSpeakerDuckGain = max(0.35, min(1.0, draftClient.simultaneousSpeakerDuckGain))
                 if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
                     draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
                 }
-                draftServer = vm.devSettings.server
+                draftServer = vm.sessionConnection.devSettings.server
                 if draftServer.sonioxRegion != nil,
                    !ServerDevConfig.supportedSonioxRegions.contains(draftServer.sonioxRegion ?? "") {
                     draftServer.sonioxRegion = nil
@@ -358,8 +358,8 @@ public struct DevSettingsSheet: View {
         if cleanClient.echoDecayMaxMs < cleanClient.echoDecayMinMs {
             cleanClient.echoDecayMaxMs = cleanClient.echoDecayMinMs
         }
-        vm.devSettings.client = cleanClient
-        vm.devSettings.server = draftServer
+        vm.sessionConnection.devSettings.client = cleanClient
+        vm.sessionConnection.devSettings.server = draftServer
         vm.persistDevSettings()
     }
 
@@ -441,7 +441,7 @@ public struct DevSettingsSheet: View {
     }
 
     private func copyJson() {
-        var preview = vm.devSettings
+        var preview = vm.sessionConnection.devSettings
         preview.client = draftClient
         preview.server = draftServer
         if let data = try? JSONEncoder().encode(preview),

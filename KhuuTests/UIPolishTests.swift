@@ -409,4 +409,20 @@ final class UIPolishTests: XCTestCase {
         XCTAssertFalse(store[.en].showComposer)
         XCTAssertFalse(store[.th].showProfileCard)
     }
+
+    @MainActor
+    func testAudioMeterStoreLeafThresholdingAndVoiceReset() {
+        let meter = AudioMeterStore()
+        meter.update(level: 0.25)
+        XCTAssertEqual(meter.audioLevel, 0.25, accuracy: 0.0001)
+        meter.update(level: 0.26)
+        XCTAssertEqual(meter.audioLevel, 0.25, accuracy: 0.0001)
+        meter.update(level: 0.3)
+        XCTAssertEqual(meter.audioLevel, 0.3, accuracy: 0.0001)
+        meter.updateVoiceDetected(true)
+        XCTAssertTrue(meter.isVoiceDetected)
+        meter.reset()
+        XCTAssertEqual(meter.audioLevel, 0)
+        XCTAssertFalse(meter.isVoiceDetected)
+    }
 }
