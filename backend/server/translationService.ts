@@ -67,8 +67,8 @@ export const STRICT_TRANSLATION_RESPONSE_SCHEMA = {
       type: Type.STRING,
       enum: ['translated', 'noop_same_language', 'noop_noise'],
     },
-    source_lang: { type: Type.STRING, enum: ['en', 'th', 'other'] },
-    target_lang: { type: Type.STRING, enum: ['en', 'th'] },
+    source_lang: { type: Type.STRING, enum: ['en', 'et', 'th', 'other'] },
+    target_lang: { type: Type.STRING, enum: ['en', 'et', 'th'] },
     translation: { type: Type.STRING },
     phonetic: { type: Type.STRING },
     alternatives: {
@@ -77,6 +77,18 @@ export const STRICT_TRANSLATION_RESPONSE_SCHEMA = {
     },
   },
   required: ['status', 'source_lang', 'target_lang', 'translation'],
+} as const;
+
+export const LIVE_POLISH_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    status: {
+      type: Type.STRING,
+      enum: ['translated', 'noop_same_language', 'noop_noise'],
+    },
+    translation: { type: Type.STRING },
+  },
+  required: ['status', 'translation'],
 } as const;
 
 interface SchemaLockedTranslationParseResult {
@@ -165,6 +177,8 @@ export async function generateNativeTranslation(params: {
   primaryTimeoutMs?: number;
   /** When true, abort after the single primary attempt without fallback/retry cascades. */
   disableRetry?: boolean;
+  /** Live register polish only needs status + translation; omit phonetic/alternatives/langs. */
+  polishOnly?: boolean;
   signal?: AbortSignal;
   aiClient?: {
     models: {
@@ -197,7 +211,10 @@ export async function generateNativeTranslation(params: {
   const baseTranslationConfig = {
     systemInstruction,
     responseMimeType: 'application/json',
-    responseSchema: STRICT_TRANSLATION_RESPONSE_SCHEMA,
+    responseSchema:
+      params.polishOnly === true
+        ? LIVE_POLISH_RESPONSE_SCHEMA
+        : STRICT_TRANSLATION_RESPONSE_SCHEMA,
   };
 
   const envPrimaryModel = process.env.KHUU_TRANSLATION_MODEL?.trim();
@@ -465,6 +482,7 @@ export async function polishRegisterTranslation(params: {
       ? { primaryTimeoutMs: params.maxLatencyMs }
       : {}),
     disableRetry: Boolean(params.singleAttempt),
+    polishOnly: true,
     signal: params.signal,
     aiClient: params.aiClient,
   });

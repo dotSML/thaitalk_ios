@@ -45,6 +45,7 @@ import {
   type StreamLiveTextTranslationParams,
   type StreamNativeSpeechParams,
 } from './translationService.ts';
+import { isTrivialNonThaiBackchannel } from './liveTranslators/sonioxDirectTurnTranslator.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -12500,6 +12501,431 @@ test('Auto Live echo_leak oscillation ignores isolated earbuds and post-playback
         // ignore
       }
     }
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+
+test('isTrivialNonThaiBackchannel matches only strict universal acknowledgement phrases', () => {
+  for (const text of [
+    'Okay',
+    'ok!',
+    'YES.',
+    'Jah',
+    'Tänan!',
+    'Thank you.',
+    'Hea küll',
+    'you’re welcome.',
+  ]) {
+    assert.equal(isTrivialNonThaiBackchannel(text), true, text);
+  }
+  for (const text of [
+    '',
+    'yes please',
+    'not okay',
+    'Okay then let us go',
+    'ขอบคุณครับ',
+    'I am fine',
+  ]) {
+    assert.equal(isTrivialNonThaiBackchannel(text), false, text);
+  }
+});
+
+test('Soniox Gemini Polish rescues an invalid final direct output via Gemini fallback instead of emitting an empty turnComplete', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          ws.send(
+            JSON.stringify({
+              tokens: [
+                { text: 'Hello there', is_final: true, language: 'en', translation_status: 'original' },
+                {
+                  text: 'Hello there',
+                  is_final: true,
+                  language: 'th',
+                  source_language: 'en',
+                  translation_status: 'translation',
+                },
+                { text: '<fin>', is_final: true },
+              ],
+            })
+          );
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const outputs: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const guardrailEvents: Array<{ action?: string; reason?: string }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_polish_rescue_final',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text) => outputs.push(text),
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onGuardrailEvent: (ev) => guardrailEvents.push(ev),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      streamTextTranslation: async (p) => {
+        p.onTextDelta('สวัสดีครับ');
+        return {
+          producedOutput: true,
+          fullText: 'สวัสดีครับ',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 5,
+          durationMs: 10,
+        };
+      },
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+    controller.onActivityEnd();
+    await waitForCondition(() => completes.length === 1, 2_500, 'rescued polish turn complete');
+    assert.equal(completes[0]?.empty, false);
+    assert.match(outputs.join(''), /สวัสดีครับ/);
+    assert.ok(
+      guardrailEvents.some(
+        (ev) => ev.action === 'fallback' && ev.reason === 'meta_commentary'
+      ),
+      `expected fallback guardrail event, got ${JSON.stringify(guardrailEvents)}`
+    );
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Soniox Gemini Polish rescues a guardrail-failed direct draft via polishRegisterTranslation and still rejects when both fail', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let finalizeCount = 0;
+  const longInvalidThaiDraft =
+    'สวัสดีครับผมหวังว่าคุณจะสบายดีมากนะครับในวันนี้และทุกวันเลยครับ';
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          finalizeCount += 1;
+          ws.send(
+            JSON.stringify({
+              tokens: [
+                { text: 'Hi', is_final: true, language: 'en', translation_status: 'original' },
+                {
+                  text: longInvalidThaiDraft,
+                  is_final: true,
+                  language: 'th',
+                  source_language: 'en',
+                  translation_status: 'translation',
+                },
+                { text: '<fin>', is_final: true },
+              ],
+            })
+          );
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test_polish_guardrail_key';
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    const translation =
+      fetchCalls === 1
+        ? 'สวัสดีครับ'
+        : 'สวัสดีครับ — This phrase carries a warm Thai nuance that softens the refusal.';
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    translation,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const outputs: string[] = [];
+    const replacements: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const guardrailEvents: Array<{ action?: string; reason?: string }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_polish_rescue_draft',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, _turnId, _langs, options) => {
+        outputs.push(text);
+        if (options?.replaceText) replacements.push(options.replaceText);
+      },
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onGuardrailEvent: (ev) => guardrailEvents.push(ev),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+
+    // Turn 1: direct draft fails guardrail length_ratio but polish translates sourceText cleanly.
+    controller.onActivityEnd();
+    await waitForCondition(() => completes.length === 1, 2_500, 'polish-rescued turn complete');
+    assert.equal(completes[0]?.empty, false);
+    assert.match([...outputs, ...replacements].join(' '), /สวัสดีครับ/);
+    assert.equal(fetchCalls, 1);
+    assert.ok(
+      guardrailEvents.some((ev) => ev.action === 'fallback' && ev.reason === 'length_ratio'),
+      `expected fallback guardrail event, got ${JSON.stringify(guardrailEvents)}`
+    );
+
+    // Turn 2: both direct draft and polish output fail; must reject with empty completion.
+    controller.onActivityEnd();
+    await waitForCondition(() => completes.length === 2, 2_500, 'both-fail polish turn complete');
+    assert.equal(finalizeCount, 2);
+    assert.equal(completes[1]?.empty, true);
+    assert.equal(fetchCalls, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still polishes target Thai', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const finalizeQueue: Array<Array<Record<string, unknown>>> = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          const tokens = finalizeQueue.shift() ?? [];
+          ws.send(JSON.stringify({ tokens }));
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test_polish_backchannel_key';
+  let polishFetchCalls = 0;
+  let polishTranslation = 'โอเคครับ';
+  globalThis.fetch = async () => {
+    polishFetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    translation: polishTranslation,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const runTurn = async (params: {
+    apiKey: string;
+    direction: SonioxLiveSessionParams['direction'];
+    partnerLang: SonioxLiveSessionParams['partnerLang'];
+    tokens: Array<Record<string, unknown>>;
+  }) => {
+    const outputs: string[] = [];
+    const replacements: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const controller = await connectUnifiedLiveBridge({
+      apiKey: params.apiKey,
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: params.direction,
+        partnerLang: params.partnerLang,
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, _turnId, _langs, options) => {
+        outputs.push(text);
+        if (options?.replaceText) replacements.push(options.replaceText);
+      },
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+    try {
+      finalizeQueue.push(params.tokens);
+      controller.onActivityEnd();
+      await waitForCondition(() => completes.length === 1, 2_500, `${params.apiKey} complete`);
+      return { completes, combinedOutput: [...outputs, ...replacements].join(' ') };
+    } finally {
+      controller.close();
+    }
+  };
+
+  try {
+    const beforeOkay = polishFetchCalls;
+    const okay = await runTurn({
+      apiKey: 'sk_test_backchannel_okay',
+      direction: 'th-to-en',
+      partnerLang: 'en',
+      tokens: [
+        { text: 'โอเค', is_final: true, language: 'th', translation_status: 'original' },
+        {
+          text: 'Okay',
+          is_final: true,
+          language: 'en',
+          source_language: 'th',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+    });
+    assert.equal(okay.completes[0]?.empty, false);
+    assert.match(okay.combinedOutput, /Okay/);
+    assert.equal(
+      polishFetchCalls - beforeOkay,
+      0,
+      'TH→EN trivial "Okay" must fast-skip polish'
+    );
+
+    const beforeJah = polishFetchCalls;
+    const jah = await runTurn({
+      apiKey: 'sk_test_backchannel_jah',
+      direction: 'th-to-et',
+      partnerLang: 'et',
+      tokens: [
+        { text: 'จ้า', is_final: true, language: 'th', translation_status: 'original' },
+        {
+          text: 'Jah',
+          is_final: true,
+          language: 'et',
+          source_language: 'th',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+    });
+    assert.equal(jah.completes[0]?.empty, false);
+    assert.match(jah.combinedOutput, /Jah/);
+    assert.equal(
+      polishFetchCalls - beforeJah,
+      0,
+      'TH→ET trivial "Jah" must fast-skip polish'
+    );
+
+    polishTranslation = 'โอเคครับ';
+    const beforeThai = polishFetchCalls;
+    const thai = await runTurn({
+      apiKey: 'sk_test_backchannel_thai',
+      direction: 'en-to-th',
+      partnerLang: 'en',
+      tokens: [
+        { text: 'Okay', is_final: true, language: 'en', translation_status: 'original' },
+        {
+          text: 'โอเค',
+          is_final: true,
+          language: 'th',
+          source_language: 'en',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+    });
+    assert.equal(thai.completes[0]?.empty, false);
+    assert.match(thai.combinedOutput, /โอเคครับ/);
+    assert.equal(
+      polishFetchCalls - beforeThai,
+      1,
+      'target Thai must always polish even for short acknowledgements'
+    );
+    assert.ok(sttWs !== null);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
     wss.close();
     await closeServer(server);
   }

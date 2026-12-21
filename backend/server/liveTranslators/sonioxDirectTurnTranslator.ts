@@ -82,6 +82,63 @@ interface DirectTurnRuntimeState {
   ttsAbortController: AbortController;
 }
 
+const TRIVIAL_NON_THAI_BACKCHANNELS: ReadonlySet<string> = new Set([
+  'yes',
+  'yeah',
+  'yep',
+  'no',
+  'nope',
+  'ok',
+  'okay',
+  'thanks',
+  'thank you',
+  'sorry',
+  'excuse me',
+  'hello',
+  'hi',
+  'bye',
+  'goodbye',
+  'sure',
+  'right',
+  'good',
+  'great',
+  'fine',
+  'please',
+  'welcome',
+  "you're welcome",
+  'jah',
+  'jaa',
+  'ei',
+  'okei',
+  'aitäh',
+  'tänan',
+  'palun',
+  'vabandust',
+  'tere',
+  'tsau',
+  'head aega',
+  'hästi',
+  'selge',
+  'hea küll',
+]);
+
+/**
+ * Strict tiny allowlist of universal 1–2 word acknowledgements that need no
+ * polish round-trip when the target is non-Thai (TH→EN / TH→ET). Never used
+ * for target `th` where particles/register always matter.
+ */
+export function isTrivialNonThaiBackchannel(text: string): boolean {
+  const normalized = text
+    .trim()
+    .toLowerCase()
+    .replace(/[’]/g, "'")
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/u, '')
+    .trim();
+  if (!normalized) return false;
+  return TRIVIAL_NON_THAI_BACKCHANNELS.has(normalized);
+}
+
 /**
  * Built-in Soniox Direct streaming translation executor (`soniox-direct`):
  * - Segments `stt-rt-v6` frames into original + translation deltas via
@@ -724,24 +781,36 @@ export function createSonioxDirectTurnTranslator(
         targetLang,
         sourceLang,
       });
-      if (!directVerdict.ok) {
+      const directValid = directVerdict.ok;
+      const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
+      const shouldShedPolish = currentLagMs > 1_200;
+      const canPolish =
+        canAttemptGeminiTextFallback() &&
+        Boolean(state.sourceText.trim()) &&
+        !shouldShedPolish;
+      const isTrivialTargetSkip =
+        directValid &&
+        targetLang !== 'th' &&
+        isTrivialNonThaiBackchannel(directText);
+
+      if (!directValid) {
         host.emitGuardrailEvent({
           turnId: state.turnId,
           targetLang,
           reason: directVerdict.reason ?? 'meta_commentary',
           detail: directVerdict.detail,
-          action: 'rejected',
+          action: canPolish ? 'fallback' : 'rejected',
         });
         if (state.ttsStarted && !state.ttsSettled) {
           cancelInFlightSonioxTtsForTurn(state, state.turnId);
         }
-        finalizeTurnNow(state, true);
-        return;
+        if (!canPolish) {
+          finalizeTurnNow(state, true);
+          return;
+        }
       }
 
-      const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
-      const shouldShedPolish = currentLagMs > 1_200;
-      if (canAttemptGeminiTextFallback() && state.sourceText.trim() && !shouldShedPolish) {
+      if (canPolish && !isTrivialTargetSkip) {
         try {
           const speakerGender = resolveSonioxFastSpeakerGender({
             sourceLang,
@@ -804,8 +873,18 @@ export function createSonioxDirectTurnTranslator(
       }
 
       if (state.completed || host.isClosedOrAborted()) return;
-      if (usedPolished && spokenText !== directText) {
-        host.replaceOutputTranscript?.(spokenText, state.turnId);
+      if (!usedPolished && !directValid) {
+        finalizeTurnNow(state, true);
+        return;
+      }
+      if (usedPolished) {
+        if (!state.emittedAnyOutput) {
+          state.outputReleased = true;
+          state.heldOutputPrefix = '';
+          emitValidatedOutput(state, spokenText);
+        } else if (spokenText !== directText) {
+          host.replaceOutputTranscript?.(spokenText, state.turnId);
+        }
       }
       state.finalTranslatedText = spokenText;
       state.usedFallback = usedPolished;
@@ -1264,6 +1343,22 @@ export function createSonioxDirectTurnTranslator(
             cancelInFlightSonioxTtsForTurn(state, turnId);
           }
           if (isPolishMode) {
+            const canRescuePolish =
+              !state.emittedAnyOutput &&
+              Boolean(state.sourceText.trim()) &&
+              canAttemptGeminiTextFallback() &&
+              host.getDevConfig().allowModelFallback;
+            if (canRescuePolish) {
+              host.emitGuardrailEvent({
+                turnId,
+                targetLang: targetLang ?? 'th',
+                reason: 'meta_commentary',
+                detail: 'invalid final direct output',
+                action: 'fallback',
+              });
+              void runFallbackTextAndVoice(state);
+              return;
+            }
             host.emitGuardrailEvent({
               turnId,
               targetLang: targetLang ?? 'th',

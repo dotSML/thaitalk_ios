@@ -10,6 +10,7 @@ import type { OpenAnthropicTextStreamParams } from './anthropicClient.ts';
 import type { OpenRouterTextStreamParams } from './openrouterClient.ts';
 import { pcmChunksToWavBase64 } from './shared/utils/audioCodec.ts';
 import {
+  LIVE_POLISH_RESPONSE_SCHEMA,
   STRICT_TRANSLATION_RESPONSE_SCHEMA,
   TranslationGuardrailError,
   buildNativeTtsStyle,
@@ -1822,7 +1823,7 @@ test('generateNativeTranslation uses schema-locked gemini-3.5-flash-lite minimal
     assert.equal(calls[0]?.model, 'gemini-3.5-flash-lite');
     assert.equal(calls[0]?.config?.responseMimeType, 'application/json');
     assert.deepEqual(
-      (calls[0]?.config?.responseSchema as { required?: string[] })?.required,
+      (calls[0]?.config?.responseSchema as { required?: readonly string[] })?.required,
       ['status', 'source_lang', 'target_lang', 'translation']
     );
     assert.deepEqual(
@@ -1975,9 +1976,10 @@ test('polishRegisterTranslation uses schema-locked gemini-3.5-flash-lite with bo
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.model, 'gemini-3.5-flash-lite');
   assert.equal(calls[0]?.config?.responseMimeType, 'application/json');
+  assert.equal(calls[0]?.config?.responseSchema, LIVE_POLISH_RESPONSE_SCHEMA);
   assert.deepEqual(
-    (calls[0]?.config?.responseSchema as { required?: string[] })?.required,
-    ['status', 'source_lang', 'target_lang', 'translation']
+    (calls[0]?.config?.responseSchema as { required?: readonly string[] })?.required,
+    ['status', 'translation']
   );
   assert.deepEqual(
     (calls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
@@ -2208,19 +2210,71 @@ test('streamLiveTextTranslation holds deltas until validation, rejects echo/parr
   assert.ok(metaEvents.length === 1);
 });
 
-test('STRICT_TRANSLATION_RESPONSE_SCHEMA includes parsed phonetic/alternatives fields', () => {
+test('STRICT_TRANSLATION_RESPONSE_SCHEMA includes parsed phonetic/alternatives fields and supports Estonian enums', () => {
   const schema = STRICT_TRANSLATION_RESPONSE_SCHEMA as unknown as {
-    properties: Record<string, { type?: string; items?: { type?: string } }>;
+    properties: Record<
+      string,
+      { type?: string; enum?: string[]; items?: { type?: string } }
+    >;
     required: string[];
   };
   assert.ok(schema.properties.phonetic);
   assert.ok(schema.properties.alternatives);
+  assert.deepEqual(schema.properties.source_lang?.enum, [
+    'en',
+    'et',
+    'th',
+    'other',
+  ]);
+  assert.deepEqual(schema.properties.target_lang?.enum, ['en', 'et', 'th']);
   assert.deepEqual(schema.required, [
     'status',
     'source_lang',
     'target_lang',
     'translation',
   ]);
+});
+
+test('LIVE_POLISH_RESPONSE_SCHEMA keeps only status+translation and omits phonetic/alternatives', async () => {
+  const schema = LIVE_POLISH_RESPONSE_SCHEMA as unknown as {
+    properties: Record<string, { enum?: string[] }>;
+    required: string[];
+  };
+  assert.deepEqual(Object.keys(schema.properties).sort(), [
+    'status',
+    'translation',
+  ]);
+  assert.equal(schema.properties.phonetic, undefined);
+  assert.equal(schema.properties.alternatives, undefined);
+  assert.deepEqual(schema.properties.status?.enum, [
+    'translated',
+    'noop_same_language',
+    'noop_noise',
+  ]);
+  assert.deepEqual(schema.required, ['status', 'translation']);
+
+  const calls: Array<{ config?: Record<string, unknown> }> = [];
+  await polishRegisterTranslation({
+    sourceText: 'Hello',
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    aiClient: {
+      models: {
+        generateContent: async (req: unknown) => {
+          calls.push(req as { config?: Record<string, unknown> });
+          return {
+            text: JSON.stringify({
+              status: 'translated',
+              translation: 'สวัสดีครับ',
+            }),
+          };
+        },
+      },
+    },
+  });
+  assert.equal(calls[0]?.config?.responseSchema, LIVE_POLISH_RESPONSE_SCHEMA);
 });
 
 test('enrichThaiPhonetics uses Estonian orthography guidance for et and English tone-mark guidance for en', async () => {
