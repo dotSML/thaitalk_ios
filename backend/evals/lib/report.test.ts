@@ -226,6 +226,7 @@ test('compareWithBaseline detects improvements, regressions, and added/removed c
     id: 'case-a',
     references: ['สวัสดีครับ'],
     tags: ['short'],
+    speakerGender: 'male',
   });
   const caseB = makeResolvedCase({
     id: 'case-b',

@@ -2925,3 +2925,55 @@ test('canMergeAutoLiveTurns and SonioxAutoTurnCoalescer ignore diarization flick
   assert.equal(partnerDispatched[2]?.text, 'Ma tahan kohvi palun.');
   partnerCoalescer.dispose();
 });
+
+test('buildSonioxToGeminiLiveSystemInstruction appends relationship preset policy only when present', () => {
+  const legacy = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+  });
+  assert.doesNotMatch(legacy, /Relationship preset/);
+  assert.doesNotMatch(legacy, /Estonian address form/);
+
+  const withUndefined = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: undefined,
+  });
+  assert.equal(withUndefined, legacy);
+
+  const elder = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: 'elder',
+  });
+  assert.match(elder, /Relationship preset \(elder, male speaker\)/);
+  assert.match(elder, /Estonian address form: use teie\/teid\/teile/);
+
+  const toPartner = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    directionLock: 'to-partner',
+    relationshipPreset: 'elder',
+  });
+  assert.doesNotMatch(toPartner, /Relationship preset \(elder, male speaker\)/);
+  assert.match(toPartner, /Estonian address form: use teie\/teid\/teile/);
+
+  const toTh = buildSonioxToGeminiLiveSystemInstruction({
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerGender: 'female',
+    thSpeakerGender: 'male',
+    directionLock: 'to-th',
+    relationshipPreset: 'partner',
+  });
+  assert.match(toTh, /Relationship preset \(partner, female speaker\)/);
+  assert.doesNotMatch(toTh, /Estonian address form/);
+});

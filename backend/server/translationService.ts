@@ -9,6 +9,10 @@ import {
   resolveVoiceNameForGender,
 } from './shared/utils/translationLogic.ts';
 import { evaluateLiveOutputGate } from './liveOutputGate.ts';
+import {
+  auditThaiRegister,
+  type RegisterAuditFinding,
+} from './shared/utils/registerAudit.ts';
 import type { PartnerProfile } from './shared/utils/translationPrompts.ts';
 import type {
   AnthropicThinkingMode,
@@ -309,11 +313,109 @@ export async function generateNativeTranslation(params: {
     }
   }
 
+  // Social-register auto-repair: audit Thai-target REST translations when a
+  // relationship preset is set and allow at most ONE silent repair re-prompt
+  // for serious register mismatches. Never runs without a preset.
+  const relationshipPreset = params.partnerProfile?.relationshipPreset;
+  const seriousAuditIssues = new Set([
+    'maleFemaleParticle',
+    'femaleMaleParticle',
+    'missingPoliteEnding',
+    'mixedGenderParticles',
+  ]);
+  if (
+    parsed.status === 'translated' &&
+    target === 'th' &&
+    relationshipPreset &&
+    parsed.translation
+  ) {
+    const auditInput = {
+      thaiText: parsed.translation,
+      speakerGender: params.speakerGender,
+      relationshipPreset,
+      register:
+        params.partnerProfile?.register ??
+        (params.tone === 'polite' ? ('polite' as const) : ('casual' as const)),
+      politeParticle: params.partnerProfile?.politeParticle ?? ('none' as const),
+    };
+    const findings = auditThaiRegister(auditInput);
+    const seriousFindings = findings.filter((finding) =>
+      seriousAuditIssues.has(finding.issue)
+    );
+    if (seriousFindings.length > 0) {
+      console.warn(
+        `[register-audit] serious Thai register issues for preset "${relationshipPreset}": ${seriousFindings
+          .map((finding) => `${finding.issue}("${finding.token}")`)
+          .join(', ')}`
+      );
+      const repairInstruction = buildRegisterRepairInstruction(
+        systemInstruction,
+        seriousFindings
+      );
+      try {
+        const repairResponse = await withAbortableTimeout(
+          (abortSignal) =>
+            ai.models.generateContent({
+              model: primaryModel,
+              contents: buildNativeTranslationUserContent({
+                text: params.text,
+                sourceLang: detected,
+                targetLang: target,
+                contextHistory: params.contextHistory,
+              }),
+              config: {
+                ...baseTranslationConfig,
+                systemInstruction: repairInstruction,
+                abortSignal,
+                thinkingConfig: {
+                  thinkingLevel: ThinkingLevel.MINIMAL,
+                },
+              },
+            }),
+          Math.min(primaryTimeoutMs, 8000),
+          'Register repair request timed out.',
+          params.signal
+        );
+        const repaired = parseSchemaLockedTranslationResponse(
+          repairResponse.text ?? ''
+        );
+        if (repaired.status === 'translated' && repaired.translation) {
+          const verdict = evaluateLiveOutputGate({
+            sourceText: params.text,
+            outputText: repaired.translation,
+            targetLang: target,
+            sourceLang: detected,
+            partnerLang: partnerLang,
+            isFinal: true,
+          });
+          if (verdict.ok) {
+            parsed = repaired;
+          }
+        }
+      } catch (repairErr) {
+        console.warn(
+          '[register-audit] repair pass skipped:',
+          repairErr instanceof Error ? repairErr.message : repairErr
+        );
+      }
+    }
+  }
+
   return {
     ...parsed,
     detectedSourceLang: detected,
     targetLang: target,
   };
+}
+
+function buildRegisterRepairInstruction(
+  baseSystemInstruction: string,
+  findings: readonly RegisterAuditFinding[]
+): string {
+  const constraints = findings
+    .map((finding) => `- ${finding.issue}: "${finding.token}"`)
+    .join('\n');
+  return `${baseSystemInstruction}\nREGISTER REPAIR REQUIRED — fix these Thai social-register audit findings in the translation while preserving the exact meaning and entities:\n${constraints}\nReturn the corrected schema-locked JSON translation.`;
 }
 
 /**

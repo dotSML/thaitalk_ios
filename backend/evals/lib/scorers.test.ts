@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   computeAsrScore,
   computeChrF,
+  detectThaiGenderParticleMismatch,
   isRequiredScriptOk,
   scoreDeterministic,
 } from './scorers.ts';
+import { detectEstonianMetaPhrase } from '../../server/shared/utils/translationGuardrail.ts';
 import {
   containsNormalizedTerm,
   normalizeExact,
@@ -192,4 +194,94 @@ test('computeAsrScore computes normalized exact match, WER, and CER', () => {
   assert.equal(thai.normalizedExactMatch, false);
   assert.ok(thai.wer !== null && thai.wer > 0);
   assert.ok(thai.cer !== null && thai.cer > 0 && thai.cer < 1);
+});
+
+test('normalized term matching rejects partial Estonian diacritic words but matches full words', () => {
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('Pärnu'), normalizeMatchText('rnu')),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('läheb'), normalizeMatchText('heb')),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('Tõrva'), normalizeMatchText('Tõ')),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('Möldri'), normalizeMatchText('öldri')),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(normalizeMatchText('Türi'), normalizeMatchText('üri')),
+    false
+  );
+  assert.equal(
+    containsNormalizedTerm(
+      normalizeMatchText('Homme sõidame Pärnu kaudu Võrru.'),
+      normalizeMatchText('Pärnu')
+    ),
+    true
+  );
+});
+
+test('detectThaiGenderParticleMismatch and detectEstonianMetaPhrase are precise', () => {
+  assert.deepEqual(detectThaiGenderParticleMismatch('คะแนนเท่าไหร่', 'male'), []);
+  assert.deepEqual(detectThaiGenderParticleMismatch('ขอบคุณค่ะ', 'male'), ['ค่ะ']);
+  assert.deepEqual(detectThaiGenderParticleMismatch('ขอบคุณครับ', 'female'), ['ครับ']);
+  assert.deepEqual(detectThaiGenderParticleMismatch('ขอบคุณค่ะ', 'neutral'), []);
+
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Thank you.',
+      outputText: 'Aitäh!',
+      targetLang: 'et',
+    }),
+    null
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'สวัสดีครับ',
+      outputText: 'Tere! Tõlge: tere',
+      targetLang: 'et',
+    }),
+    'tõlge:'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'What does this word mean?',
+      outputText: 'Mida see sõna tähendab?',
+      targetLang: 'et',
+    }),
+    null
+  );
+});
+
+test('scoreDeterministic flags gender particle mismatch and Estonian meta phrase', () => {
+  const maleCase = makeResolvedCase({
+    sourceText: 'Thank you.',
+    references: ['ขอบคุณครับ'],
+    targetLang: 'th',
+    speakerGender: 'male',
+    forbiddenTerms: [],
+  });
+  const wrong = scoreDeterministic({
+    evalCase: maleCase,
+    outputText: 'ขอบคุณค่ะ',
+    status: 'translated',
+  });
+  assert.equal(wrong.genderParticle.ok, false);
+  assert.equal(wrong.genderParticle.expected, 'male');
+  assert.ok(wrong.genderParticle.found.includes('ค่ะ'));
+  assert.equal(wrong.passed, false);
+
+  const meta = scoreDeterministic({
+    evalCase: maleCase,
+    outputText: 'Tõlge: Tere!',
+    status: 'translated',
+  });
+  assert.equal(meta.metaPhrase.ok, false);
+  assert.deepEqual(meta.metaPhrase.hits, ['tõlge:']);
+  assert.equal(meta.passed, false);
 });
