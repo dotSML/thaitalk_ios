@@ -238,6 +238,7 @@ private final class RawFakeAudioEngine: LiveAudioEngineProviding, @unchecked Sen
 
 @MainActor
 final class RawCapturePipelineTests: XCTestCase {
+    @MainActor
     private struct Env {
         let vm: ConversationViewModel
         let ws: RawFakeWebSocket
