@@ -1,0 +1,1042 @@
+import AVFAudio
+import AVFoundation
+import Foundation
+import Observation
+import os
+import UIKit
+
+private final class RouteObserverTokenBag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(uncheckedState: [NSObjectProtocol]())
+
+    func add(_ token: NSObjectProtocol) {
+        lock.withLockUnchecked { $0.append(token) }
+    }
+
+    deinit {
+        let tokens = lock.withLockUnchecked { list -> [NSObjectProtocol] in
+            let copy = list
+            list.removeAll()
+            return copy
+        }
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+/// Owns the `AVAudioSession` lifecycle: profile configuration, Bluetooth/A2DP route negotiation,
+/// Shared AirPods / CarPlay handoff, hardware input mute, interruption/media-services recovery,
+/// route snapshots, and microphone-mode probe orchestration.
+@MainActor
+@Observable
+final class AudioSessionCoordinator {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioSessionCoordinator")
+    private static let hardwareMuteQueue = DispatchQueue(
+        label: "ee.personal.khuu.audio-session-control",
+        qos: .userInitiated
+    )
+    private struct RouteSignature: Equatable {
+        let inputPortName: String
+        let outputPortSummary: String
+        let sampleRateHz: Int
+        let isBluetooth: Bool
+        let isCarRoute: Bool
+        let isCarAvailable: Bool
+        let isNarrowband: Bool
+        let topology: DualRouteChannelTopology
+    }
+
+    var activeProfile: KhuuAudioProfile = .tabletopSpeakerphone
+    var effectiveProfile: KhuuAudioProfile = .tabletopSpeakerphone
+    var activeCaptureIntent: AudioCaptureIntent = .tabletopFarField
+    var currentInputPortName: String = "Built-In Mic"
+    var currentOutputPortSummary: String = "Speaker"
+    var isBluetoothRoute: Bool = false
+    var isCarAudioRoute: Bool = false
+    var isCarAudioAvailable: Bool = false
+    var carPortName: String? = nil
+    var autoSwitchForCarAudio: Bool = true
+    var isDualRouteActive: Bool = false
+    var dualRouteTopology: DualRouteChannelTopology = DualRouteChannelTopology()
+    /// Channel count of the active hardware output route (2 for stereo A2DP / headphones).
+    var outputChannelCount: Int = 0
+    /// True when the current output route is stereo earbud/headphone hardware (A2DP or wired)
+    /// that can carry independent left/right program channels.
+    var isSharedAirPodsStereoReady: Bool = false
+    var isNarrowbandHardware: Bool = false
+    var actualInputSampleRateHz: Int = 48_000
+    var activeMicrophoneMode: AVCaptureDevice.MicrophoneMode = .standard
+    var preferredMicrophoneMode: AVCaptureDevice.MicrophoneMode = .standard
+    var isPreparingMicrophoneMode: Bool = false
+    var outputLatencyMs: Int = 120
+    var fallbackNotice: String?
+    var lastError: String?
+    /// True while this coordinator has successfully configured and activated `AVAudioSession`.
+    var isSessionActive: Bool = false
+    /// True for external/wireless output routes where hardware AEC can lose its reference signal.
+    var isExternalPlaybackRoute: Bool = false
+    /// When true, AdaptiveEchoShield automatically widens its post-playback capture gate.
+    var requiresEchoWidening: Bool = false
+    /// True when an active audio flow wants the session active; false while idle or after failure/deactivate.
+    var isSessionDesiredActive: Bool = false
+
+    var onRouteDidChange: (@MainActor () -> Void)?
+    var onAutoCarProfileChanged: (@MainActor (_ connected: Bool, _ portName: String?) -> Void)?
+    var onHardwareMuteChanged: (@MainActor (_ muted: Bool) -> Void)?
+    var onInterruptionChanged: (@MainActor (_ began: Bool, _ shouldResume: Bool) -> Void)?
+    var onMediaServicesReset: (@MainActor () -> Void)?
+    /// Test seam so unit tests on headless CI Simulators can deterministically control
+    /// whether `apply(profile:intent:)` succeeds or fails without depending on host audio hardware.
+    var sessionActivationOverrideForTesting: ((KhuuAudioProfile, AudioCaptureIntent) -> Bool)? = nil
+
+    private let tokenBag = RouteObserverTokenBag()
+    private var isSessionConfiguredForEffectiveProfile = false
+    private var isMicModeProbeActive = false
+    private var micModeProbeGeneration: UInt64 = 0
+    private var stopMicModeProbeHandler: (@MainActor () -> Void)?
+    private var micModeProbeCleanupTask: Task<Void, Never>?
+    private var didResignActiveDuringMicModeProbe = false
+    private var savedPreCarProfile: KhuuAudioProfile?
+    private var userOverrodeInCarSession = false
+    private var isApplyingAutoCarSwitch = false
+    private var lastSelfApplyUptime: TimeInterval = 0
+    private var lastSelfMuteSet: (muted: Bool, uptime: TimeInterval)? = nil
+    private var sharedAirPodsRecheckTask: Task<Void, Never>?
+    private var sharedAirPodsRecheckGeneration: UInt64 = 0
+    private var isSharedAirPodsSessionConfigured = false
+    private var activeActivityTokens: Set<UInt64> = []
+    private var nextActivityTokenId: UInt64 = 0
+
+    init() {
+        refreshRouteSnapshot()
+        installNotificationObservers()
+    }
+
+    /// True only for genuine 8 kHz narrowband HFP CVSD / car hands-free links.
+    /// 16 kHz Bluetooth HFP (AirPods mSBC wideband) is NOT narrowband and must stay at 16 kHz STT.
+    static func isNarrowbandSampleRate(
+        _ sampleRateHz: Int,
+        isBluetoothRoute: Bool,
+        isCarAudioRoute: Bool
+    ) -> Bool {
+        (isBluetoothRoute || isCarAudioRoute) && sampleRateHz > 0 && sampleRateHz <= 8_000
+    }
+
+    /// True when the output route terminates in a stereo earbud/headphone port capable of carrying
+    /// independent left/right program channels (A2DP / wired headphones). Mono HFP and the built-in
+    /// speaker or receiver do not qualify, because HFP collapses playback and defeats the L/R split.
+    static func hasStereoEarbudOutput(
+        outputs: [(AVAudioSession.Port, Int?)],
+        totalOutputChannels: Int
+    ) -> Bool {
+        let stereoEarbudPorts: Set<AVAudioSession.Port> = [
+            .headphones, .bluetoothA2DP, .bluetoothLE, .usbAudio,
+        ]
+        let reconciled = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: outputs,
+            totalOutputChannels: totalOutputChannels
+        )
+        let earbudChannels = reconciled
+            .filter { stereoEarbudPorts.contains($0.0) }
+            .reduce(0) { $0 + max(0, $1.1) }
+        return earbudChannels >= 2
+    }
+
+    static func sharedAirPodsRouteState(
+        outputs: [(AVAudioSession.Port, Int?)],
+        totalOutputChannels: Int
+    ) -> AudioRouteController.SharedAirPodsRouteState {
+        if hasStereoEarbudOutput(outputs: outputs, totalOutputChannels: totalOutputChannels) {
+            return .stereoReady
+        }
+        let headphonePorts: Set<AVAudioSession.Port> = [
+            .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio,
+        ]
+        return outputs.contains(where: { headphonePorts.contains($0.0) })
+            ? .headphoneConnectedWaitingForStereo
+            : .noHeadphoneOutput
+    }
+
+    var echoProtectionAdvice: String? {
+        guard requiresEchoWidening else { return nil }
+        return "External audio route detected — echo protection widened. Use headphones or push-to-talk for the cleanest translation."
+    }
+
+    /// Best representation of the user's selected iOS Microphone Mode even while capture is idle.
+    var effectiveMicrophoneMode: AVCaptureDevice.MicrophoneMode {
+        activeMicrophoneMode != .standard ? activeMicrophoneMode : preferredMicrophoneMode
+    }
+
+    var microphoneModeLabel: String {
+        switch effectiveMicrophoneMode {
+        case .voiceIsolation: return "Voice Isolation"
+        case .wideSpectrum: return "Wide Spectrum"
+        case .standard: return "Standard"
+        @unknown default: return "Standard"
+        }
+    }
+
+    /// True while any caller-held activity token or the mic-mode probe is active.
+    var hasActiveAudioActivity: Bool {
+        !activeActivityTokens.isEmpty || isMicModeProbeActive
+    }
+
+    /// Number of active caller-held activity tokens (useful for diagnostics/tests).
+    var activeAudioActivityCount: Int {
+        activeActivityTokens.count
+    }
+
+    /// Registers an active audio activity (capture, PTT, replay). Callers should call
+    /// `ensureActive(profile:intent:)` when starting capture/playback and release the token
+    /// via `endAudioActivity(_:)` when done so an idle session can be deactivated.
+    @discardableResult
+    func beginAudioActivity() -> AudioRouteActivityToken {
+        nextActivityTokenId &+= 1
+        let token = AudioRouteActivityToken(id: nextActivityTokenId)
+        activeActivityTokens.insert(token.id)
+        return token
+    }
+
+    /// Ends a previously begun activity. Idempotent: ending an unknown/already-ended token is a no-op.
+    /// When `deactivateIfIdle` is true (default) and no activities remain, deactivates the session.
+    func endAudioActivity(
+        _ token: AudioRouteActivityToken,
+        deactivateIfIdle: Bool = true
+    ) {
+        guard activeActivityTokens.remove(token.id) != nil else { return }
+        if deactivateIfIdle && activeActivityTokens.isEmpty && !isMicModeProbeActive && !isPreparingMicrophoneMode {
+            deactivate()
+        }
+    }
+
+    /// Deactivates the session only when no explicit activity or mic-mode probe is active.
+    func releaseActivityIfIdle() {
+        guard activeActivityTokens.isEmpty, !isMicModeProbeActive, !isPreparingMicrophoneMode else { return }
+        deactivate()
+    }
+
+    /// Updates the user's preferred profile without activating `AVAudioSession` when idle.
+    /// If audio is currently active (or a session is desired active), re-applies immediately.
+    func setPreferredProfile(_ profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+        if isSessionDesiredActive || isSessionActive || !activeActivityTokens.isEmpty || isMicModeProbeActive {
+            ensureActive(profile: profile, intent: intent)
+            return
+        }
+        guard activeProfile != profile || activeCaptureIntent != intent else { return }
+        if !isApplyingAutoCarSwitch {
+            if isCarAudioAvailable && profile != .carAudio {
+                userOverrodeInCarSession = true
+                savedPreCarProfile = nil
+            } else if profile == .carAudio {
+                userOverrodeInCarSession = false
+            }
+        }
+        activeProfile = profile
+        activeCaptureIntent = intent
+        effectiveProfile = profile
+        fallbackNotice = nil
+        lastError = nil
+        refreshRouteSnapshot()
+        onRouteDidChange?()
+    }
+
+    /// Ensures the requested audio profile is active without redundantly reconfiguring
+    /// `AVAudioSession` (which blocks the main thread and triggers `AVAudioEngineConfigurationChange`).
+    @discardableResult
+    func ensureActive(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) -> Bool {
+        if isSessionConfiguredForEffectiveProfile,
+           isSessionActive,
+           activeProfile == profile,
+           activeCaptureIntent == intent,
+           !isMicModeProbeActive,
+           effectiveProfile == profile || (profile == .sharedAirPods && isSharedAirPodsSessionConfigured) {
+            return true
+        }
+        apply(profile: profile, intent: intent)
+        return isSessionActive
+    }
+
+    func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
+        stopMicrophoneModeProbe()
+        if profile != .sharedAirPods {
+            cancelSharedAirPodsRechecks()
+            isSharedAirPodsSessionConfigured = false
+        }
+        if !isApplyingAutoCarSwitch {
+            if isCarAudioAvailable && profile != .carAudio {
+                userOverrodeInCarSession = true
+                savedPreCarProfile = nil
+            } else if profile == .carAudio {
+                userOverrodeInCarSession = false
+            }
+        }
+        isSessionConfiguredForEffectiveProfile = false
+        isSessionActive = false
+        isSessionDesiredActive = true
+        activeProfile = profile
+        activeCaptureIntent = intent
+        fallbackNotice = nil
+        lastError = nil
+
+        if let override = sessionActivationOverrideForTesting {
+            let ok = override(profile, intent)
+            if ok {
+                effectiveProfile = profile
+                isDualRouteActive = (profile == .dualRouteWhisper)
+                isSessionConfiguredForEffectiveProfile = true
+                isSessionActive = true
+                isSessionDesiredActive = true
+            } else {
+                isDualRouteActive = false
+                isSessionDesiredActive = false
+                isSessionConfiguredForEffectiveProfile = false
+                isSessionActive = false
+                if lastError == nil {
+                    lastError = "Audio session unavailable."
+                }
+            }
+            lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+            onRouteDidChange?()
+            return
+        }
+
+        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            switch profile {
+            case .tabletopSpeakerphone:
+                try configureTabletopSpeakerphone(session: session, intent: intent)
+                effectiveProfile = .tabletopSpeakerphone
+                isDualRouteActive = false
+
+            case .headsetEarbuds:
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.allowBluetoothHFP]
+                )
+                try? session.setPreferredInput(nil)
+                try session.setPreferredSampleRate(48_000)
+                try session.setPreferredIOBufferDuration(0.010)
+                try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+                try session.setActive(true, options: [])
+                effectiveProfile = .headsetEarbuds
+                isDualRouteActive = false
+
+            case .carAudio:
+                try configureCarAudio(session: session)
+                effectiveProfile = .carAudio
+                isDualRouteActive = false
+
+            case .dualRouteWhisper:
+                if hasEligibleSecondaryDevice(session: session) {
+                    do {
+                        try session.setCategory(
+                            .multiRoute,
+                            mode: .dualRoute,
+                            options: [.allowBluetoothHFP, .farFieldInput]
+                        )
+                        try session.setPreferredSampleRate(48_000)
+                        try session.setPreferredIOBufferDuration(0.010)
+                        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+                        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+                        try session.setActive(true, options: [])
+                        if session.currentRoute.inputs.first?.portType != .builtInMic {
+                            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+                        }
+                        effectiveProfile = .dualRouteWhisper
+                        isDualRouteActive = true
+                    } catch {
+                        fallbackNotice = "DualRoute unavailable; using Tabletop Speakerphone."
+                        try configureTabletopSpeakerphone(session: session, intent: intent)
+                        effectiveProfile = .tabletopSpeakerphone
+                        isDualRouteActive = false
+                    }
+                } else {
+                    fallbackNotice = "Connect earbuds for DualRoute Whisper; using Speakerphone."
+                    try configureTabletopSpeakerphone(session: session, intent: intent)
+                    effectiveProfile = .tabletopSpeakerphone
+                    isDualRouteActive = false
+                }
+
+            case .sharedAirPods:
+                let routeState = try configureSharedAirPods(session: session, intent: intent)
+                isSharedAirPodsSessionConfigured = true
+                isDualRouteActive = false
+                switch routeState {
+                case .stereoReady:
+                    effectiveProfile = .sharedAirPods
+                    isSharedAirPodsStereoReady = true
+                    cancelSharedAirPodsRechecks()
+                case .headphoneConnectedWaitingForStereo:
+                    // iOS can take a moment to renegotiate an HFP call-mode link into stereo
+                    // A2DP after the category change. Keep the shared profile active and wait
+                    // for the route to settle instead of immediately falling back to HFP.
+                    effectiveProfile = .sharedAirPods
+                    isSharedAirPodsStereoReady = false
+                    fallbackNotice = "Switching AirPods to stereo (A2DP)…"
+                    scheduleSharedAirPodsRecheck()
+                case .noHeadphoneOutput:
+                    // The route may still be settling right after activation. Keep the
+                    // A2DP-capable session alive and watch briefly for AirPods to attach
+                    // rather than immediately reconfiguring to an HFP-capable session.
+                    effectiveProfile = .tabletopSpeakerphone
+                    isSharedAirPodsStereoReady = false
+                    fallbackNotice = "Connect stereo AirPods or headphones for Shared AirPods; using Speakerphone."
+                    scheduleSharedAirPodsRecheck()
+                }
+            }
+            isSessionConfiguredForEffectiveProfile = true
+            isSessionActive = true
+        } catch {
+            lastError = "Audio session error: \(error.localizedDescription)"
+            // Do not leave stale desired-active state behind: a failed apply must not cause
+            // later route/active notifications to auto-reapply or keep an idle session alive.
+            cancelSharedAirPodsRechecks()
+            isSharedAirPodsSessionConfigured = false
+            isDualRouteActive = false
+            isSessionDesiredActive = false
+            isSessionConfiguredForEffectiveProfile = false
+            isSessionActive = false
+            attemptSessionDeactivation(session: session, context: "apply failure")
+        }
+
+        lastSelfApplyUptime = ProcessInfo.processInfo.systemUptime
+        refreshRouteSnapshot()
+        onRouteDidChange?()
+    }
+
+    /// Robust, idempotent teardown: cancels mic-mode probe and Shared AirPods recheck tasks,
+    /// resets desired/configured session state, and deactivates the hardware session if it was active.
+    func deactivate() {
+        stopMicrophoneModeProbe()
+        cancelSharedAirPodsRechecks()
+        activeActivityTokens.removeAll(keepingCapacity: false)
+        let shouldDeactivateHardware = isSessionActive
+            || isSessionDesiredActive
+            || isSessionConfiguredForEffectiveProfile
+        isSharedAirPodsSessionConfigured = false
+        isDualRouteActive = false
+        isSharedAirPodsStereoReady = false
+        isSessionDesiredActive = false
+        isSessionConfiguredForEffectiveProfile = false
+        isSessionActive = false
+        isApplyingAutoCarSwitch = false
+        fallbackNotice = nil
+        lastError = nil
+        if shouldDeactivateHardware {
+            attemptSessionDeactivation(session: AVAudioSession.sharedInstance(), context: "deactivate")
+        }
+        refreshRouteSnapshot()
+    }
+
+    private func attemptSessionDeactivation(session: AVAudioSession, context: String) {
+        do {
+            try session.setActive(false, options: [.notifyOthersOnDeactivation])
+        } catch {
+            // Passing `false`/already-inactive sessions can throw; log for diagnostics instead of swallowing.
+            Self.logger.debug(
+                "Audio session deactivation during \(context, privacy: .public) skipped/failed: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+    }
+
+    func setHardwareInputMuted(_ muted: Bool) {
+        if #available(iOS 17.0, *) {
+            lastSelfMuteSet = (muted, ProcessInfo.processInfo.systemUptime)
+            Self.hardwareMuteQueue.async {
+                try? AVAudioApplication.shared.setInputMuted(muted)
+            }
+        }
+    }
+
+    /// Presents the iOS system Microphone Mode picker (Voice Isolation / Standard / Wide Spectrum).
+    ///
+    /// iOS silently ignores `AVCaptureDevice.showSystemUserInterface(.microphoneModes)` unless
+    /// microphone permission is granted and an active VPIO audio capture engine is running.
+    /// When no live session is active, this activates the audio session and delegates to the shared
+    /// non-MainActor `LiveAudioEngine` probe tap, then tears it down once the system sheet closes.
+    func presentSystemMicrophoneModes(
+        isCaptureAlreadyActive: Bool = false,
+        startProbe: (@Sendable () async throws -> Void)? = nil,
+        stopProbe: (@MainActor () -> Void)? = nil
+    ) async {
+        guard !isPreparingMicrophoneMode else { return }
+        fallbackNotice = nil
+        lastError = nil
+
+        if isCaptureAlreadyActive {
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            return
+        }
+
+        isPreparingMicrophoneMode = true
+        defer { isPreparingMicrophoneMode = false }
+
+        stopMicrophoneModeProbe()
+        micModeProbeGeneration &+= 1
+        let expectedGen = micModeProbeGeneration
+
+        switch AVAudioApplication.shared.recordPermission {
+        case .denied:
+            fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
+            return
+        case .undetermined:
+            let granted = await AVAudioApplication.requestRecordPermission()
+            guard micModeProbeGeneration == expectedGen else { return }
+            guard granted else {
+                fallbackNotice = "Allow Microphone access in iOS Settings to choose an iOS Mic Mode."
+                return
+            }
+        case .granted:
+            break
+        @unknown default:
+            break
+        }
+
+        do {
+            guard micModeProbeGeneration == expectedGen else { return }
+            ensureActive(profile: activeProfile, intent: activeCaptureIntent)
+            if let startProbe {
+                try await startProbe()
+                guard micModeProbeGeneration == expectedGen else {
+                    stopProbe?()
+                    return
+                }
+                isMicModeProbeActive = true
+                stopMicModeProbeHandler = stopProbe
+                didResignActiveDuringMicModeProbe = false
+                // Safety cap so the temporary mic probe never stays running indefinitely (e.g. Simulator).
+                micModeProbeCleanupTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(45))
+                    guard let self, !Task.isCancelled, self.micModeProbeGeneration == expectedGen else { return }
+                    self.refreshRouteSnapshot()
+                    self.stopMicrophoneModeProbe()
+                }
+                // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
+                try? await Task.sleep(for: .milliseconds(150))
+                guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else { return }
+            }
+            AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+        } catch {
+            if micModeProbeGeneration == expectedGen {
+                stopMicrophoneModeProbe()
+                lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Stops any temporary microphone-mode probe tap started from Settings.
+    func stopMicrophoneModeProbe() {
+        micModeProbeGeneration &+= 1
+        micModeProbeCleanupTask?.cancel()
+        micModeProbeCleanupTask = nil
+        didResignActiveDuringMicModeProbe = false
+        if isMicModeProbeActive {
+            isMicModeProbeActive = false
+            let handler = stopMicModeProbeHandler
+            stopMicModeProbeHandler = nil
+            handler?()
+        } else {
+            stopMicModeProbeHandler = nil
+        }
+    }
+
+    private func configureTabletopSpeakerphone(session: AVAudioSession, intent: AudioCaptureIntent) throws {
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.defaultToSpeaker, .allowBluetoothHFP]
+        )
+        try? session.setPreferredInput(nil)
+        try session.setPreferredSampleRate(48_000)
+        try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        if session.availableInputs?.contains(where: { $0.portType == .builtInMic }) == true {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
+        try session.setActive(true, options: [])
+        if session.currentRoute.inputs.first?.portType != .builtInMic {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
+    }
+
+    /// Configures A2DP stereo headphone output while capturing from the built-in mic.
+    /// `.allowBluetoothA2DP` (without `.allowBluetoothHFP`) keeps AirPods in stereo media mode so
+    /// independent left/right channel panning reaches each earbud; HFP would collapse playback to mono.
+    private func configureSharedAirPods(
+        session: AVAudioSession,
+        intent: AudioCaptureIntent
+    ) throws -> AudioRouteController.SharedAirPodsRouteState {
+        // Deactivate first so an existing HFP (call-mode) Bluetooth link is torn down and iOS
+        // renegotiates the AirPods as A2DP instead of reusing the HFP route.
+        try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.defaultToSpeaker, .allowBluetoothA2DP]
+        )
+        // Ask for stereo output explicitly; A2DP is stereo, but playAndRecord can otherwise
+        // settle on a mono output format on some routes.
+        try? session.setPreferredOutputNumberOfChannels(2)
+        try? session.setPreferredInput(nil)
+        try session.setPreferredSampleRate(48_000)
+        try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        // Pin the built-in mic before activation so output can negotiate A2DP with phone-mic input.
+        try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtInMic)
+        }
+        try session.setActive(true, options: [])
+        if session.currentRoute.inputs.first?.portType != .builtInMic {
+            try? configureBuiltInMicPolarPattern(session: session, intent: intent)
+        }
+
+        return Self.sharedAirPodsRouteState(
+            outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+    }
+
+    private func liveSharedAirPodsRouteState() -> AudioRouteController.SharedAirPodsRouteState {
+        let session = AVAudioSession.sharedInstance()
+        return Self.sharedAirPodsRouteState(
+            outputs: session.currentRoute.outputs.map { ($0.portType, $0.channels?.count) },
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+    }
+
+    private func cancelSharedAirPodsRechecks() {
+        sharedAirPodsRecheckGeneration &+= 1
+        sharedAirPodsRecheckTask?.cancel()
+        sharedAirPodsRecheckTask = nil
+    }
+
+    /// Waits for iOS to finish switching AirPods from mono HFP to stereo A2DP, nudging the
+    /// Bluetooth negotiation once, then either confirms stereo or reports the mono/HFP state.
+    private func scheduleSharedAirPodsRecheck() {
+        cancelSharedAirPodsRechecks()
+        let generation = sharedAirPodsRecheckGeneration
+        sharedAirPodsRecheckTask = Task { @MainActor [weak self] in
+            let delaysMs: [Int] = [200, 400, 700, 1100, 1600]
+            for (index, delayMs) in delaysMs.enumerated() {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !Task.isCancelled,
+                      self.sharedAirPodsRecheckGeneration == generation,
+                      self.activeProfile == .sharedAirPods,
+                      self.isSessionDesiredActive else { return }
+
+                let session = AVAudioSession.sharedInstance()
+                var routeState = self.liveSharedAirPodsRouteState()
+                if routeState == .headphoneConnectedWaitingForStereo, index == 1 {
+                    // One extra negotiation pass for a slow HFP -> A2DP switch.
+                    if let nudged = try? self.configureSharedAirPods(session: session, intent: self.activeCaptureIntent) {
+                        routeState = nudged
+                    }
+                }
+                switch routeState {
+                case .stereoReady:
+                    self.isSharedAirPodsStereoReady = true
+                    self.isSharedAirPodsSessionConfigured = true
+                    self.effectiveProfile = .sharedAirPods
+                    self.fallbackNotice = nil
+                    self.sharedAirPodsRecheckTask = nil
+                    self.refreshRouteSnapshot()
+                    self.onRouteDidChange?()
+                    return
+                case .noHeadphoneOutput:
+                    self.effectiveProfile = .tabletopSpeakerphone
+                    self.isSharedAirPodsStereoReady = false
+                    self.fallbackNotice = "Connect stereo AirPods or headphones for Shared AirPods; using Speakerphone."
+                    if index == delaysMs.count - 1 {
+                        // No AirPods appeared during the grace window: hand back to the full
+                        // tabletop speakerphone configuration.
+                        self.isSharedAirPodsSessionConfigured = false
+                        try? self.configureTabletopSpeakerphone(session: session, intent: self.activeCaptureIntent)
+                        self.sharedAirPodsRecheckTask = nil
+                        self.refreshRouteSnapshot()
+                        self.onRouteDidChange?()
+                    }
+                case .headphoneConnectedWaitingForStereo:
+                    if index == delaysMs.count - 1 {
+                        self.fallbackNotice = "AirPods are on mono call audio (HFP). Stereo split needs A2DP — disconnect and reconnect the AirPods."
+                        self.isSharedAirPodsStereoReady = false
+                        self.sharedAirPodsRecheckTask = nil
+                        self.refreshRouteSnapshot()
+                        self.onRouteDidChange?()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Configures cabin-tuned CarPlay / Car Audio routing.
+    /// Avoids `.mixWithOthers` so Khuu pauses other car media during live sessions, and prefers the
+    /// vehicle's `.carAudio` cabin microphone (hardware AEC) before activation.
+    private func configureCarAudio(session: AVAudioSession) throws {
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.allowBluetoothHFP, .defaultToSpeaker]
+        )
+        try session.setPreferredSampleRate(48_000)
+        try session.setPreferredIOBufferDuration(0.010)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        if let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
+            try? session.setPreferredInput(carInput)
+        } else {
+            try? session.setPreferredInput(nil)
+        }
+        try session.setActive(true, options: [])
+        // Re-apply only if activation failed to select the cabin mic (avoids churning an already-settled route).
+        if session.currentRoute.inputs.first?.portType != .carAudio,
+           let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
+            try? session.setPreferredInput(carInput)
+        }
+    }
+
+    private func configureBuiltInMicPolarPattern(session: AVAudioSession, intent: AudioCaptureIntent) throws {
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
+              let dataSources = builtInMic.dataSources else { return }
+
+        let desiredPatterns: [AVAudioSession.PolarPattern]
+        switch intent {
+        case .tabletopFarField:
+            desiredPatterns = [.omnidirectional]
+        case .handheldDirectional:
+            desiredPatterns = [.cardioid, .subcardioid, .omnidirectional]
+        }
+
+        for pattern in desiredPatterns {
+            for source in dataSources {
+                if let supported = source.supportedPolarPatterns, supported.contains(pattern) {
+                    try source.setPreferredPolarPattern(pattern)
+                    try builtInMic.setPreferredDataSource(source)
+                    try session.setPreferredInput(builtInMic)
+                    return
+                }
+            }
+        }
+    }
+
+    private func hasEligibleSecondaryDevice(session: AVAudioSession) -> Bool {
+        let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE, .usbAudio]
+        let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio]
+        let hasInput = session.availableInputs?.contains(where: { inputPorts.contains($0.portType) }) ?? false
+        let hasOutput = session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
+        return hasInput || hasOutput
+    }
+
+    private func currentRouteSignature() -> RouteSignature {
+        RouteSignature(
+            inputPortName: currentInputPortName,
+            outputPortSummary: currentOutputPortSummary,
+            sampleRateHz: actualInputSampleRateHz,
+            isBluetooth: isBluetoothRoute,
+            isCarRoute: isCarAudioRoute,
+            isCarAvailable: isCarAudioAvailable,
+            isNarrowband: isNarrowbandHardware,
+            topology: dualRouteTopology
+        )
+    }
+
+    func refreshRouteSnapshot() {
+        let session = AVAudioSession.sharedInstance()
+        let inputs = session.currentRoute.inputs
+        let outputs = session.currentRoute.outputs
+
+        currentInputPortName = inputs.isEmpty ? "None" : inputs.map(\.portName).joined(separator: " + ")
+        currentOutputPortSummary = outputs.isEmpty ? "None" : outputs.map(\.portName).joined(separator: " + ")
+
+        let btPorts: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
+        isBluetoothRoute = inputs.contains(where: { btPorts.contains($0.portType) })
+            || outputs.contains(where: { btPorts.contains($0.portType) })
+
+        let externalPlaybackPorts: Set<AVAudioSession.Port> = [
+            .airPlay, .bluetoothA2DP, .usbAudio, .carAudio, .lineOut,
+        ]
+        isExternalPlaybackRoute = outputs.contains(where: { externalPlaybackPorts.contains($0.portType) })
+        requiresEchoWidening = isExternalPlaybackRoute || isBluetoothRoute
+
+        let carDetection = CarAudioRouteDetection.detect(
+            inputs: inputs.map { ($0.portType, $0.portName) },
+            outputs: outputs.map { ($0.portType, $0.portName) },
+            availableInputs: (session.availableInputs ?? []).map { ($0.portType, $0.portName) }
+        )
+        isCarAudioRoute = carDetection.isCarRouteActive
+        isCarAudioAvailable = carDetection.isCarAudioAvailable
+        carPortName = carDetection.carPortName
+        if !isCarAudioAvailable {
+            userOverrodeInCarSession = false
+        }
+
+        let rawOutputPairs: [(AVAudioSession.Port, Int?)] = outputs.map { desc in
+            let count = desc.channels?.count
+            return (desc.portType, (count ?? 0) > 0 ? count : nil)
+        }
+        outputChannelCount = max(0, session.outputNumberOfChannels)
+        isSharedAirPodsStereoReady = Self.hasStereoEarbudOutput(
+            outputs: rawOutputPairs,
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+        let reconciledOutputs = DualRouteChannelTopology.reconcileOutputChannelCounts(
+            outputs: rawOutputPairs,
+            totalOutputChannels: session.outputNumberOfChannels
+        )
+        dualRouteTopology = DualRouteChannelTopology.compute(outputs: reconciledOutputs)
+
+        let rate = Int(round(session.sampleRate))
+        actualInputSampleRateHz = rate > 0 ? rate : 48_000
+        isNarrowbandHardware = Self.isNarrowbandSampleRate(
+            actualInputSampleRateHz,
+            isBluetoothRoute: isBluetoothRoute,
+            isCarAudioRoute: isCarAudioRoute
+        )
+        activeMicrophoneMode = AVCaptureDevice.activeMicrophoneMode
+        preferredMicrophoneMode = AVCaptureDevice.preferredMicrophoneMode
+
+        let reported = Int(round((session.ioBufferDuration + session.outputLatency) * 1000.0))
+        let floorMs = isBluetoothRoute ? 260 : (isCarAudioRoute ? 240 : 120)
+        outputLatencyMs = min(480, max(floorMs, reported))
+    }
+
+    /// Evaluates whether CarPlay / `.carAudio` connected or disconnected and auto-switches profile when enabled.
+    /// Returns `true` if `apply(profile:)` was invoked as a result of an auto-switch.
+    @discardableResult
+    func syncAutoCarAudioProfileIfNeeded() -> Bool {
+        guard !isApplyingAutoCarSwitch else { return false }
+        let transition = CarAudioAutoSwitchTransition.resolve(
+            activeProfile: activeProfile,
+            savedPreCarProfile: savedPreCarProfile,
+            isCarConnected: isCarAudioAvailable,
+            autoSwitchEnabled: autoSwitchForCarAudio,
+            userOverrodeInCar: userOverrodeInCarSession
+        )
+        savedPreCarProfile = transition.savedPreCarProfile
+        guard let target = transition.targetProfile else {
+            return false
+        }
+        let switchedToCar = target == .carAudio
+        let portLabel = carPortName
+        let isAudioActive = isSessionDesiredActive
+            || isSessionActive
+            || !activeActivityTokens.isEmpty
+            || isMicModeProbeActive
+        isApplyingAutoCarSwitch = true
+        if isAudioActive {
+            apply(profile: target, intent: activeCaptureIntent)
+        } else {
+            // Update the preferred profile without activating AVAudioSession while idle.
+            activeProfile = target
+            effectiveProfile = target
+            fallbackNotice = nil
+            lastError = nil
+            refreshRouteSnapshot()
+            onRouteDidChange?()
+        }
+        isApplyingAutoCarSwitch = false
+        onAutoCarProfileChanged?(switchedToCar, portLabel)
+        return true
+    }
+
+    private func installNotificationObservers() {
+        let center = NotificationCenter.default
+
+        tokenBag.add(
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                Task { @MainActor [weak self] in
+                    self?.handleRouteChangeNotification(reasonRaw: reasonRaw)
+                }
+            }
+        )
+
+        if #available(iOS 17.0, *) {
+            tokenBag.add(
+                center.addObserver(
+                    forName: AVAudioApplication.inputMuteStateChangeNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] note in
+                    guard let muted = note.userInfo?[AVAudioApplication.muteStateKey] as? Bool else { return }
+                    Task { @MainActor [weak self] in
+                        self?.handleHardwareMuteNotification(muted)
+                    }
+                }
+            )
+        }
+
+        tokenBag.add(
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                let optsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                Task { @MainActor [weak self] in
+                    self?.handleInterruption(typeRaw: typeRaw, optionsRaw: optsRaw)
+                }
+            }
+        )
+
+        tokenBag.add(
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isSessionConfiguredForEffectiveProfile = false
+                    self.isSessionActive = false
+                    if self.isSessionDesiredActive {
+                        self.apply(profile: self.activeProfile, intent: self.activeCaptureIntent)
+                    } else {
+                        self.refreshRouteSnapshot()
+                    }
+                    self.onMediaServicesReset?()
+                }
+            }
+        )
+
+        tokenBag.add(
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isMicModeProbeActive else { return }
+                    self.didResignActiveDuringMicModeProbe = true
+                }
+            }
+        )
+
+        tokenBag.add(
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshRouteSnapshot()
+                    if self.isSessionDesiredActive {
+                        self.syncAutoCarAudioProfileIfNeeded()
+                    }
+                    if self.isSessionDesiredActive,
+                       self.activeProfile == .dualRouteWhisper {
+                        let eligible = self.hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
+                        if eligible != self.isDualRouteActive {
+                            self.apply(profile: .dualRouteWhisper, intent: self.activeCaptureIntent)
+                        }
+                    }
+                    if self.isSessionDesiredActive,
+                       self.activeProfile == .sharedAirPods {
+                        switch self.liveSharedAirPodsRouteState() {
+                        case .stereoReady:
+                            if self.effectiveProfile != .sharedAirPods {
+                                self.apply(profile: .sharedAirPods, intent: self.activeCaptureIntent)
+                            } else if self.fallbackNotice != nil {
+                                self.isSharedAirPodsStereoReady = true
+                                self.fallbackNotice = nil
+                                self.onRouteDidChange?()
+                            }
+                        case .headphoneConnectedWaitingForStereo:
+                            if self.effectiveProfile != .sharedAirPods {
+                                self.apply(profile: .sharedAirPods, intent: self.activeCaptureIntent)
+                            }
+                        case .noHeadphoneOutput:
+                            if self.effectiveProfile == .sharedAirPods {
+                                self.apply(profile: .sharedAirPods, intent: self.activeCaptureIntent)
+                            }
+                        }
+                    }
+                    if self.isMicModeProbeActive && self.didResignActiveDuringMicModeProbe {
+                        self.stopMicrophoneModeProbe()
+                    }
+                }
+            }
+        )
+    }
+
+    private func handleRouteChangeNotification(reasonRaw: UInt?) {
+        let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+        let prevSig = currentRouteSignature()
+        refreshRouteSnapshot()
+        let nextSig = currentRouteSignature()
+
+        // Suppress duplicate self-triggered bursts right after apply() when hardware route did not change
+        if let reason, (reason == .categoryChange || reason == .override) {
+            let elapsed = ProcessInfo.processInfo.systemUptime - lastSelfApplyUptime
+            if elapsed < 0.35 && prevSig == nextSig {
+                return
+            }
+        }
+
+        // Re-evaluate DualRoute Whisper when secondary earbuds connect or disconnect
+        if activeProfile == .dualRouteWhisper,
+           isSessionDesiredActive,
+           let reason,
+           (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) {
+            let eligible = hasEligibleSecondaryDevice(session: AVAudioSession.sharedInstance())
+            if eligible != isDualRouteActive {
+                apply(profile: .dualRouteWhisper, intent: activeCaptureIntent)
+                return
+            }
+        }
+
+        // Keep Shared AirPods (one bud each) in sync with any route change: A2DP arriving
+        // asynchronously after an HFP -> A2DP switch, AirPods appearing, or disconnecting.
+        if activeProfile == .sharedAirPods, isSessionDesiredActive {
+            let routeState = liveSharedAirPodsRouteState()
+            let justConnected = reason == .newDeviceAvailable
+            switch routeState {
+            case .stereoReady:
+                if effectiveProfile != .sharedAirPods {
+                    apply(profile: .sharedAirPods, intent: activeCaptureIntent)
+                    return
+                }
+                if !isSharedAirPodsStereoReady || fallbackNotice != nil {
+                    isSharedAirPodsStereoReady = true
+                    fallbackNotice = nil
+                    onRouteDidChange?()
+                    return
+                }
+            case .headphoneConnectedWaitingForStereo:
+                if effectiveProfile != .sharedAirPods || justConnected {
+                    apply(profile: .sharedAirPods, intent: activeCaptureIntent)
+                    return
+                }
+            case .noHeadphoneOutput:
+                if effectiveProfile == .sharedAirPods {
+                    apply(profile: .sharedAirPods, intent: activeCaptureIntent)
+                    return
+                }
+            }
+        }
+
+        let didAutoSwitch = isSessionDesiredActive ? syncAutoCarAudioProfileIfNeeded() : false
+        if !didAutoSwitch {
+            onRouteDidChange?()
+        }
+    }
+
+    private func handleHardwareMuteNotification(_ muted: Bool) {
+        if let last = lastSelfMuteSet,
+           last.muted == muted,
+           (ProcessInfo.processInfo.systemUptime - last.uptime) < 0.35 {
+            lastSelfMuteSet = nil
+            return
+        }
+        lastSelfMuteSet = nil
+        onHardwareMuteChanged?(muted)
+    }
+
+    private func handleInterruption(typeRaw: UInt?, optionsRaw: UInt) {
+        guard let typeRaw, let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        switch type {
+        case .began:
+            isSessionConfiguredForEffectiveProfile = false
+            isSessionActive = false
+            onInterruptionChanged?(true, false)
+        case .ended:
+            let opts = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            let shouldResume = opts.contains(.shouldResume)
+            if shouldResume && isSessionDesiredActive {
+                apply(profile: activeProfile, intent: activeCaptureIntent)
+            }
+            onInterruptionChanged?(false, shouldResume)
+        @unknown default:
+            break
+        }
+    }
+}

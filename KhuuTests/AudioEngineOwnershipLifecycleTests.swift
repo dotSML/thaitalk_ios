@@ -288,4 +288,146 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
         XCTAssertFalse(route.isSessionDesiredActive)
         XCTAssertFalse(route.hasActiveAudioActivity)
     }
+
+    func testAudioTelemetryPublisherThrottlesUIUpdatesAndResetsThrottle() {
+        let telemetry = AudioTelemetryPublisher(minIntervalMs: 50)
+
+        XCTAssertTrue(
+            telemetry.shouldEmitUIUpdate(
+                nowMs: 1_000,
+                gateOpen: false,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: false
+            )
+        )
+        XCTAssertFalse(
+            telemetry.shouldEmitUIUpdate(
+                nowMs: 1_020,
+                gateOpen: false,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: false
+            )
+        )
+        // State transition emits immediately without waiting for the 50 ms interval.
+        XCTAssertTrue(
+            telemetry.shouldEmitUIUpdate(
+                nowMs: 1_020,
+                gateOpen: true,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: false
+            )
+        )
+
+        telemetry.resetThrottle()
+        XCTAssertTrue(
+            telemetry.shouldEmitUIUpdate(
+                nowMs: 1_030,
+                gateOpen: false,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: false
+            )
+        )
+        XCTAssertFalse(
+            telemetry.shouldEmitUIUpdate(
+                nowMs: 1_040,
+                gateOpen: false,
+                shielded: false,
+                shieldReason: .open,
+                isAmbientNoisy: false
+            )
+        )
+    }
+
+    func testAudioTelemetryPublisherMeterTracksNoiseFloorAndClippingWindow() {
+        let telemetry = AudioTelemetryPublisher()
+        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+
+        telemetry.resetMeterWindowForNewCapture()
+        let frozen = telemetry.updateMeter(
+            frameRms: 0.02,
+            sampleCount: 100,
+            clippedSamples: 5,
+            freezeNoiseFloor: true
+        )
+        XCTAssertEqual(frozen.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(frozen.clippingRatio, 0.05, accuracy: 0.0001)
+
+        let quiet = telemetry.updateMeter(
+            frameRms: 0.001,
+            sampleCount: 100,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        XCTAssertLessThan(quiet.noiseFloor, 0.005)
+    }
+
+    func testAudioCapturePipelineIdleSilencePauseSuppressesRedundantFrames() {
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.pause")
+        let store = AudioEngineStateStore()
+        let telemetry = AudioTelemetryPublisher()
+        let pipeline = AudioCapturePipeline(stateStore: store, dspQueue: dspQueue, telemetry: telemetry)
+
+        var config = AudioCaptureConfig()
+        config.turnMode = "auto"
+        config.isSonioxIdlePauseEligible = true
+        config.idleSilencePauseMs = 40
+
+        XCTAssertFalse(
+            pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config
+            )
+        )
+        XCTAssertTrue(
+            pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config
+            )
+        )
+        // Any gate/model activity wakes the stream immediately.
+        XCTAssertFalse(
+            pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: true,
+                modelOrPlaybackActive: false,
+                config: config
+            )
+        )
+        pipeline.resetIdleSilencePauseOnDspQueue()
+    }
+
+    @MainActor
+    func testAudioSessionCoordinatorBacksRouteFacadeState() {
+        let coordinator = AudioSessionCoordinator()
+        coordinator.setPreferredProfile(.headsetEarbuds, intent: .handheldDirectional)
+        XCTAssertEqual(coordinator.activeProfile, .headsetEarbuds)
+        XCTAssertEqual(coordinator.effectiveProfile, .headsetEarbuds)
+        XCTAssertEqual(coordinator.activeCaptureIntent, .handheldDirectional)
+        XCTAssertFalse(coordinator.isSessionActive)
+
+        let token = coordinator.beginAudioActivity()
+        XCTAssertEqual(coordinator.activeAudioActivityCount, 1)
+        coordinator.endAudioActivity(token)
+        XCTAssertEqual(coordinator.activeAudioActivityCount, 0)
+
+        XCTAssertTrue(
+            AudioSessionCoordinator.isNarrowbandSampleRate(
+                8_000,
+                isBluetoothRoute: true,
+                isCarAudioRoute: false
+            )
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.sharedAirPodsRouteState(
+                outputs: [(.bluetoothA2DP, nil)],
+                totalOutputChannels: 2
+            ),
+            .stereoReady
+        )
+    }
 }

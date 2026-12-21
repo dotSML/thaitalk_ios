@@ -1,0 +1,1240 @@
+import AVFAudio
+import AudioToolbox
+import Foundation
+import KhuuCore
+import os
+
+/// Playback-specific engine work: low-latency live TTS scheduling across speaker/earbud/both buses,
+/// WAV replay with time-pitch, barge-in fade/flush, simultaneous ducking, captured-turn PCM cache,
+/// and playback reference-signal updates consumed by `AdaptiveEchoShield`.
+/// Shared lane/echo-timing state remains in `AudioEngineStateStore` for atomic capture-side reads.
+final class AudioPlaybackPipeline: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "ee.personal.khuu", category: "AudioPlaybackPipeline")
+    private static let playbackDrainGraceMs: Double = 220.0
+    private static let maxCapturedTurnPCMBytesPerTurn = 2_400_000
+    private static let maxCapturedTurnCount = 8
+    private static let maxCapturedTurnTotalBytes = 4_800_000
+
+    private struct BufferCompletionOutcome {
+        let laneEnded: Bool
+        let deferredDrain: Bool
+        let drainToken: UInt64
+        let anyPlaying: Bool
+        let speakerStillPlaying: Bool
+        let tailMs: Int
+        let underruns: Int
+        let expiredModelResponding: Bool
+    }
+
+    private struct CapturedTurnState {
+        var pcmByTurn: [Int: Data] = [:]
+        var order: [Int] = []
+    }
+
+    private weak var host: LiveAudioEngine?
+    private let stateStore: AudioEngineStateStore
+    private let audioQueue: DispatchQueue
+    private let dspQueue: DispatchQueue
+    private let echoShield: AdaptiveEchoShield
+    private let capturedTurnLock = OSAllocatedUnfairLock(uncheckedState: CapturedTurnState())
+
+    // Owned exclusively by audioQueue
+    private var engine: AVAudioEngine?
+    private var stereoSplitMixer: AVAudioMixerNode?
+    private var speakerPlayerNode: AVAudioPlayerNode?
+    private var earbudPlayerNode: AVAudioPlayerNode?
+    private var bothPlayerNode: AVAudioPlayerNode?
+    private var replayPlayerNode: AVAudioPlayerNode?
+    private var replayTimePitchNode: AVAudioUnitTimePitch?
+    private var livePlaybackFormat: AVAudioFormat?
+    private var speakerFlushWorkItem: DispatchWorkItem?
+    private var earbudFlushWorkItem: DispatchWorkItem?
+    private var bothFlushWorkItem: DispatchWorkItem?
+    private var pendingBargeFlushWorkItem: DispatchWorkItem?
+    private var pendingBargeFlushMixer: AVAudioMixerNode?
+    private var pendingBargeFlushRestoreVolume: Float?
+    private var bargeFlushGeneration: UInt64 = 0
+    private var lastAppliedPlayerDuck: Float = 1.0
+    // Owned exclusively by dspQueue
+    private var duckEnvelope = SimultaneousDuckingEnvelope()
+
+    init(
+        stateStore: AudioEngineStateStore,
+        audioQueue: DispatchQueue,
+        dspQueue: DispatchQueue,
+        echoShield: AdaptiveEchoShield
+    ) {
+        self.stateStore = stateStore
+        self.audioQueue = audioQueue
+        self.dspQueue = dspQueue
+        self.echoShield = echoShield
+    }
+
+    func attachHost(_ host: LiveAudioEngine) {
+        self.host = host
+    }
+
+    // MARK: - Graph Attachment + Routing
+
+    func attachGraphOnQueue(
+        engine: AVAudioEngine,
+        mixer: AVAudioMixerNode,
+        speaker: AVAudioPlayerNode,
+        earbud: AVAudioPlayerNode,
+        both: AVAudioPlayerNode,
+        replay: AVAudioPlayerNode,
+        pitch: AVAudioUnitTimePitch,
+        format: AVAudioFormat
+    ) {
+        self.engine = engine
+        self.stereoSplitMixer = mixer
+        self.speakerPlayerNode = speaker
+        self.earbudPlayerNode = earbud
+        self.bothPlayerNode = both
+        self.replayPlayerNode = replay
+        self.replayTimePitchNode = pitch
+        self.livePlaybackFormat = format
+    }
+
+    func playerNodesOnQueue() -> [AVAudioPlayerNode?] {
+        [speakerPlayerNode, earbudPlayerNode, bothPlayerNode, replayPlayerNode]
+    }
+
+    func stopAllPlayersOnQueue() {
+        for player in playerNodesOnQueue() {
+            _ = try? KhuuObjCException.perform {
+                player?.stop()
+            }
+        }
+    }
+
+    func clearGraphOnQueue() {
+        engine = nil
+        stereoSplitMixer = nil
+        speakerPlayerNode = nil
+        earbudPlayerNode = nil
+        bothPlayerNode = nil
+        replayPlayerNode = nil
+        replayTimePitchNode = nil
+        livePlaybackFormat = nil
+    }
+
+    func applyRoutingAndChannelMapOnQueue() {
+        guard let eng = engine,
+              let spkNode = speakerPlayerNode,
+              let earNode = earbudPlayerNode,
+              let bothNode = bothPlayerNode,
+              let repNode = replayPlayerNode else { return }
+
+        let (splitActive, topology, stereoEarbudSplit) = stateStore.withLockUnchecked {
+            ($0.config.dualRouteSplitActive, $0.config.dualRouteTopology, $0.config.stereoEarbudSplitActive)
+        }
+
+        bothNode.pan = 0.0
+        repNode.pan = 0.0
+
+        if !stereoEarbudSplit && splitActive && topology.supportsIndependentSplit {
+            var mapApplied = false
+            if let audioUnit = eng.outputNode.audioUnit {
+                var channelMap = DualRouteChannelTopology.buildSplitChannelMap(for: topology)
+                if !channelMap.isEmpty {
+                    let mapSize = UInt32(channelMap.count * MemoryLayout<Int32>.size)
+                    var propertySize: UInt32 = 0
+                    var writable: DarwinBoolean = false
+                    let infoStatus = AudioUnitGetPropertyInfo(
+                        audioUnit,
+                        kAudioOutputUnitProperty_ChannelMap,
+                        kAudioUnitScope_Output,
+                        0,
+                        &propertySize,
+                        &writable
+                    )
+                    if infoStatus == noErr, propertySize >= mapSize {
+                        let status = AudioUnitSetProperty(
+                            audioUnit,
+                            kAudioOutputUnitProperty_ChannelMap,
+                            kAudioUnitScope_Output,
+                            0,
+                            &channelMap,
+                            mapSize
+                        )
+                        if status == noErr {
+                            mapApplied = true
+                        } else {
+                            Self.logger.warning("DualRoute ChannelMap rejected by output AudioUnit (OSStatus=\(status))")
+                        }
+                    } else {
+                        Self.logger.warning("DualRoute ChannelMap property unavailable (OSStatus=\(infoStatus), size=\(propertySize))")
+                    }
+                }
+            }
+            if mapApplied {
+                spkNode.pan = -1.0 // Ch 0 -> built-in speaker
+                earNode.pan = 1.0  // Ch 1 -> earbuds
+            } else {
+                spkNode.pan = 0.0
+                earNode.pan = 0.0
+            }
+            stateStore.withLockUnchecked { $0.dualRouteChannelMapApplied = mapApplied }
+        } else {
+            // Shared AirPods pans the legacy speaker lane to the right pod and the earbud lane to
+            // the left pod; all other non-split routes center both lanes.
+            spkNode.pan = stereoEarbudSplit ? 1.0 : 0.0
+            earNode.pan = stereoEarbudSplit ? -1.0 : 0.0
+            let wasApplied = stateStore.withLockUnchecked { state -> Bool in
+                let prev = state.dualRouteChannelMapApplied
+                state.dualRouteChannelMapApplied = false
+                return prev
+            }
+            if wasApplied, let audioUnit = eng.outputNode.audioUnit {
+                // Reset to the hardware's default identity channel map (nil/0 bytes); a hand-built
+                // map with -1 for channels >= 2 permanently muted multichannel outputs.
+                var propertySize: UInt32 = 0
+                var writable: DarwinBoolean = false
+                let infoStatus = AudioUnitGetPropertyInfo(
+                    audioUnit,
+                    kAudioOutputUnitProperty_ChannelMap,
+                    kAudioUnitScope_Output,
+                    0,
+                    &propertySize,
+                    &writable
+                )
+                if infoStatus == noErr {
+                    let status = AudioUnitSetProperty(
+                        audioUnit,
+                        kAudioOutputUnitProperty_ChannelMap,
+                        kAudioUnitScope_Output,
+                        0,
+                        nil,
+                        0
+                    )
+                    if status != noErr {
+                        Self.logger.debug("ChannelMap restore returned OSStatus=\(status)")
+                    }
+                } else {
+                    Self.logger.debug("ChannelMap property unavailable on restore (OSStatus=\(infoStatus))")
+                }
+            }
+        }
+    }
+
+    // MARK: - Captured Turn PCM Cache
+
+    private func recordCapturedTurnPCM(turnId: Int, data: Data) {
+        capturedTurnLock.withLockUnchecked { state in
+            let currentLen = state.pcmByTurn[turnId]?.count ?? 0
+            guard currentLen + data.count <= Self.maxCapturedTurnPCMBytesPerTurn else { return }
+            state.pcmByTurn[turnId, default: Data()].append(data)
+            // Move the most recently appended turn to the MRU end so eviction is true LRU.
+            if let existingIdx = state.order.firstIndex(of: turnId) {
+                state.order.remove(at: existingIdx)
+            }
+            state.order.append(turnId)
+            var totalBytes = state.pcmByTurn.values.reduce(0) { $0 + $1.count }
+            while state.order.count > Self.maxCapturedTurnCount || totalBytes > Self.maxCapturedTurnTotalBytes {
+                let oldest = state.order.removeFirst()
+                totalBytes -= state.pcmByTurn.removeValue(forKey: oldest)?.count ?? 0
+            }
+        }
+    }
+
+    func takeCapturedTurnPCM24k(turnId: Int) -> Data? {
+        capturedTurnLock.withLockUnchecked { state in
+            state.order.removeAll { $0 == turnId }
+            return state.pcmByTurn.removeValue(forKey: turnId)
+        }
+    }
+
+    func clearCapturedTurnPCM() {
+        capturedTurnLock.withLockUnchecked { state in
+            state.pcmByTurn.removeAll(keepingCapacity: false)
+            state.order.removeAll(keepingCapacity: false)
+        }
+    }
+
+    // MARK: - Flush / Barge-In / Ducking Helpers
+
+    func cancelPendingFlushWorkItemsOnQueue() {
+        speakerFlushWorkItem?.cancel()
+        speakerFlushWorkItem = nil
+        earbudFlushWorkItem?.cancel()
+        earbudFlushWorkItem = nil
+        bothFlushWorkItem?.cancel()
+        bothFlushWorkItem = nil
+    }
+
+    func cancelPendingBargeFlushOnQueue(restoreVolume: Bool) {
+        bargeFlushGeneration &+= 1
+        pendingBargeFlushWorkItem?.cancel()
+        pendingBargeFlushWorkItem = nil
+        if restoreVolume, let mixer = pendingBargeFlushMixer, let volume = pendingBargeFlushRestoreVolume {
+            _ = try? KhuuObjCException.perform {
+                mixer.outputVolume = volume
+            }
+        }
+        pendingBargeFlushMixer = nil
+        pendingBargeFlushRestoreVolume = nil
+    }
+
+    private func finishPendingBargeFlushOnQueue() {
+        guard pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil else { return }
+        let mixer = pendingBargeFlushMixer
+        let restoreVolume = pendingBargeFlushRestoreVolume
+        cancelPendingBargeFlushOnQueue(restoreVolume: false)
+        performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: restoreVolume)
+    }
+
+    /// Advances the smooth speakerphone ducking envelope on dspQueue and applies the gain only
+    /// to `speakerPlayerNode` / `bothPlayerNode` on audioQueue. Never touches mixer volumes.
+    func stepSimultaneousDuckingOnDspQueue(
+        config: AudioCaptureConfig,
+        shouldDuck: Bool
+    ) {
+        let nextDuck = duckEnvelope.step(
+            shouldDuck: shouldDuck,
+            targetDuckGain: config.simultaneousSpeakerDuckGain,
+            frameMs: 20
+        )
+        let stereoEarbudSplit = config.stereoEarbudSplitActive
+        let headsetOutputIsolated = config.headsetOutputIsolated
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            guard abs(self.lastAppliedPlayerDuck - nextDuck) >= 0.015 else { return }
+            self.lastAppliedPlayerDuck = nextDuck
+            _ = try? KhuuObjCException.perform {
+                self.speakerPlayerNode?.volume = nextDuck
+                if !stereoEarbudSplit && !headsetOutputIsolated {
+                    self.bothPlayerNode?.volume = nextDuck
+                } else {
+                    // Isolated earbud routes never duck; restore any gain left from speakerphone.
+                    self.bothPlayerNode?.volume = 1.0
+                }
+            }
+        }
+    }
+
+    /// Must run on audioQueue. Restores player-node volumes and resets the dsp-owned envelope.
+    func resetSimultaneousDuckingOnQueue() {
+        lastAppliedPlayerDuck = 1.0
+        _ = try? KhuuObjCException.perform {
+            speakerPlayerNode?.volume = 1.0
+            bothPlayerNode?.volume = 1.0
+        }
+        dspQueue.async { [weak self] in
+            self?.duckEnvelope.reset()
+        }
+    }
+
+    // MARK: - Live 24 kHz Streaming Playback
+
+    private func laneState(in state: inout EngineState, for kind: PlaybackLaneKind) -> PlaybackLaneState {
+        switch kind {
+        case .speaker: return state.speakerLane
+        case .earbud: return state.earbudLane
+        case .both: return state.bothLane
+        }
+    }
+
+    private func setLaneState(_ lane: PlaybackLaneState, in state: inout EngineState, for kind: PlaybackLaneKind) {
+        switch kind {
+        case .speaker: state.speakerLane = lane
+        case .earbud: state.earbudLane = lane
+        case .both: state.bothLane = lane
+        }
+    }
+
+    private func playerNode(for kind: PlaybackLaneKind) -> AVAudioPlayerNode? {
+        switch kind {
+        case .speaker: return speakerPlayerNode
+        case .earbud: return earbudPlayerNode
+        case .both: return bothPlayerNode
+        }
+    }
+
+    private func flushWorkItem(for kind: PlaybackLaneKind) -> DispatchWorkItem? {
+        switch kind {
+        case .speaker: return speakerFlushWorkItem
+        case .earbud: return earbudFlushWorkItem
+        case .both: return bothFlushWorkItem
+        }
+    }
+
+    private func setFlushWorkItem(_ item: DispatchWorkItem?, for kind: PlaybackLaneKind) {
+        switch kind {
+        case .speaker: speakerFlushWorkItem = item
+        case .earbud: earbudFlushWorkItem = item
+        case .both: bothFlushWorkItem = item
+        }
+    }
+
+    func enqueueLivePCM24kOnQueue(_ rawPCM16: Data, turnId: Int, bus: AudioOutputBus) {
+        // Complete any in-flight barge-in fade before accepting fresh TTS audio so stale
+        // playback cannot be stopped after the new turn has been scheduled.
+        if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
+            finishPendingBargeFlushOnQueue()
+        }
+        // Fresh TTS audio arrives: immediately disarm any stale post-playback echo deadline
+        // under the same lock that guards the playback ring/lane buffers. Also refresh the
+        // model-responding deadline so streaming audio keeps the lane alive.
+        let nowMs = currentMonotonicNowMs()
+        let modelRespondingTimeoutMs = self.host?.modelRespondingTimeoutMs ?? 2_500.0
+        let playbackEndedAtMs = stateStore.withLockUnchecked { state -> Double in
+            let ended = state.playbackEndedAtMs
+            state.postPlaybackGateUntilMs = 0
+            if state.modelResponding {
+                state.modelRespondingAtMs = nowMs
+                state.modelRespondingDeadlineMs = nowMs + modelRespondingTimeoutMs
+            }
+            return ended
+        }
+        echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
+        guard let host = self.host else { return }
+        do {
+            _ = try host.ensureEnginePreparedOnQueue()
+        } catch {
+            host.emitEngineError("Playback engine error: \(error.localizedDescription)")
+            return
+        }
+
+        let (splitReady, targetKind): (Bool, PlaybackLaneKind) = stateStore.withLockUnchecked { state in
+            let ready = state.config.stereoEarbudSplitActive
+                || (state.config.dualRouteSplitActive
+                    && state.config.dualRouteTopology.supportsIndependentSplit
+                    && state.dualRouteChannelMapApplied)
+            guard ready else {
+                return (false, .speaker)
+            }
+            switch bus {
+            case .speakerOnly: return (true, .speaker)
+            case .earbudsOnly: return (true, .earbud)
+            case .defaultBus: return (true, .both)
+            }
+        }
+        _ = splitReady
+
+        let samplesAdded = rawPCM16.count / 2
+        let (shouldFlushNow, cushionMs) = stateStore.withLockUnchecked { state -> (Bool, Double) in
+            if turnId >= 0 {
+                // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
+                self.recordCapturedTurnPCM(turnId: turnId, data: rawPCM16)
+            }
+            var lane = self.laneState(in: &state, for: targetKind)
+            lane.pendingChunks.append(rawPCM16)
+            lane.pendingSamples += samplesAdded
+            self.setLaneState(lane, in: &state, for: targetKind)
+
+            let cushion = state.config.playbackFirstBurstCushionMs
+            if lane.turnActive {
+                return (true, cushion)
+            }
+            let minSamples = Int(round((cushion / 1000.0) * 24_000.0))
+            return (lane.pendingSamples >= max(480, minSamples), cushion)
+        }
+
+        if shouldFlushNow {
+            flushWorkItem(for: targetKind)?.cancel()
+            setFlushWorkItem(nil, for: targetKind)
+            schedulePendingLaneBuffersOnQueue(kind: targetKind)
+        } else if flushWorkItem(for: targetKind) == nil {
+            let item = DispatchWorkItem { [weak self] in
+                self?.setFlushWorkItem(nil, for: targetKind)
+                self?.schedulePendingLaneBuffersOnQueue(kind: targetKind)
+            }
+            setFlushWorkItem(item, for: targetKind)
+            audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(max(60, cushionMs))), execute: item)
+        }
+    }
+
+    private func schedulePendingLaneBuffersOnQueue(kind: PlaybackLaneKind) {
+        guard let host = self.host else { return }
+        do {
+            let eng = try host.ensureEnginePreparedOnQueue()
+            guard eng.isRunning else { return }
+        } catch {
+            host.emitEngineError("Playback engine error: \(error.localizedDescription)")
+            return
+        }
+        guard let player = playerNode(for: kind),
+              let format = livePlaybackFormat else { return }
+
+        struct ExtractedBurst {
+            let payload: Data
+            let sampleCount: Int
+            let rampTotalSamples: Int
+            let appliedRampBefore: Int
+            let wasAlreadyActive: Bool
+            let hwTailMs: Int
+            let underruns: Int
+            let expectedGeneration: UInt64
+        }
+
+        let burst: ExtractedBurst? = stateStore.withLockUnchecked { state in
+            var lane = self.laneState(in: &state, for: kind)
+            guard !lane.pendingChunks.isEmpty else { return nil }
+
+            let totalBytes = (lane.oddByteRemainder == nil ? 0 : 1) + lane.pendingChunks.reduce(0) { $0 + $1.count }
+            guard totalBytes >= 2 else {
+                // Only 1 odd byte available so far; preserve remainder without latching turnActive = true.
+                if let chunk = lane.pendingChunks.first, let singleByte = chunk.first {
+                    lane.oddByteRemainder = singleByte
+                }
+                lane.pendingChunks.removeAll(keepingCapacity: true)
+                lane.pendingSamples = 0
+                self.setLaneState(lane, in: &state, for: kind)
+                return nil
+            }
+
+            var combined = Data(capacity: totalBytes)
+            if let rem = lane.oddByteRemainder {
+                combined.append(rem)
+                lane.oddByteRemainder = nil
+            }
+            for chunk in lane.pendingChunks {
+                combined.append(chunk)
+            }
+            lane.pendingChunks.removeAll(keepingCapacity: true)
+            lane.pendingSamples = 0
+
+            let evenBytes = combined.count - (combined.count % 2)
+            if combined.count > evenBytes, let trailing = combined.last {
+                lane.oddByteRemainder = trailing
+                combined = combined.prefix(evenBytes)
+            }
+
+            let sampleCount = evenBytes / 2
+            guard sampleCount > 0 else {
+                self.setLaneState(lane, in: &state, for: kind)
+                return nil
+            }
+
+            let wasActive = lane.turnActive
+            let applied = lane.rampSamplesApplied
+            lane.turnActive = true
+            let gen = lane.generation
+            self.setLaneState(lane, in: &state, for: kind)
+
+            let rampTotal = Int(round((state.config.ttsOnsetRampMs / 1000.0) * 24_000.0))
+            return ExtractedBurst(
+                payload: combined,
+                sampleCount: sampleCount,
+                rampTotalSamples: max(0, rampTotal),
+                appliedRampBefore: applied,
+                wasAlreadyActive: wasActive,
+                hwTailMs: state.config.hardwareTailMs,
+                underruns: state.playbackUnderrunCount,
+                expectedGeneration: gen
+            )
+        }
+
+        let rollbackExtractedBurst: (UInt64, Bool) -> Void = { expectedGeneration, wasAlreadyActive in
+            self.stateStore.withLockUnchecked { state in
+                var lane = self.laneState(in: &state, for: kind)
+                guard lane.generation == expectedGeneration else { return }
+                lane.turnActive = wasAlreadyActive
+                self.setLaneState(lane, in: &state, for: kind)
+            }
+        }
+
+        guard let burst else { return }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(burst.sampleCount)),
+              let outPtr = buffer.floatChannelData?[0] else {
+            // Extraction already consumed pendingChunks and set turnActive; roll back so a
+            // transient allocation failure cannot wedge the lane/speaker echo shield forever.
+            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
+            return
+        }
+
+        buffer.frameLength = AVAudioFrameCount(burst.sampleCount)
+        var rampApplied = burst.appliedRampBefore
+        let inv: Float = 1.0 / 32768.0
+
+        burst.payload.withUnsafeBytes { rawBuf in
+            for i in 0..<burst.sampleCount {
+                let rawSample = rawBuf.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                var sample = Float(Int16(littleEndian: rawSample)) * inv
+                if burst.rampTotalSamples > 0 && rampApplied < burst.rampTotalSamples {
+                    let progress = Double(rampApplied) / Double(burst.rampTotalSamples)
+                    let gain = Float(0.5 * (1.0 - cos(Double.pi * progress)))
+                    sample *= gain
+                    rampApplied += 1
+                }
+                outPtr[i] = tanh(sample * 0.95)
+            }
+        }
+
+        guard let runningEngine = engine, runningEngine.isRunning else {
+            rollbackExtractedBurst(burst.expectedGeneration, burst.wasAlreadyActive)
+            return
+        }
+        let (committed, speakerAudible): (Bool, Bool) = stateStore.withLockUnchecked { state -> (Bool, Bool) in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == burst.expectedGeneration else { return (false, false) }
+            lane.rampSamplesApplied = rampApplied
+            lane.activeBuffers += 1
+            self.setLaneState(lane, in: &state, for: kind)
+            // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output).
+            return (true, kind != .earbud && !state.config.stereoEarbudSplitActive)
+        }
+        guard committed else { return }
+
+        if !burst.wasAlreadyActive {
+            host.emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: true,
+                    isSpeakerAudible: speakerAudible,
+                    remainingMs: Int(round((Double(burst.sampleCount) / 24_000.0) * 1000.0)),
+                    hardwareTailMs: burst.hwTailMs,
+                    underrunCount: burst.underruns
+                )
+            )
+        }
+
+        if !player.isPlaying, let liveEngine = engine, liveEngine.isRunning {
+            player.play()
+        }
+
+        let expectedGen = burst.expectedGeneration
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self else { return }
+            let nowMs = Self.monotonicNowMs()
+            let deadlineNowMs = self.currentMonotonicNowMs()
+            let outcome: BufferCompletionOutcome? = self.stateStore.withLockUnchecked { state in
+                var lane = self.laneState(in: &state, for: kind)
+                guard lane.generation == expectedGen else { return nil }
+                lane.activeBuffers = max(0, lane.activeBuffers - 1)
+                let drained = lane.activeBuffers == 0 && lane.pendingChunks.isEmpty
+                var laneEnded = false
+                var deferredDrain = false
+                var drainToken: UInt64 = 0
+                var expiredModelResponding = false
+                if drained {
+                    // A stale modelResponding flag must not defer lane drain forever: expire it
+                    // when the deadline elapsed and no other playback buffers remain pending.
+                    expiredModelResponding = self.expireModelRespondingIfDeadlineElapsedLocked(
+                        &state,
+                        nowMs: deadlineNowMs,
+                        ignoring: kind
+                    )
+                    if state.modelResponding {
+                        // Keep the lane "active" for a short grace period after playback drains
+                        // while the model is still streaming. Jittery network delivery otherwise
+                        // flips playback state / echo shield / speech gate on every chunk gap.
+                        state.playbackUnderrunCount += 1
+                        lane.drainToken &+= 1
+                        drainToken = lane.drainToken
+                        deferredDrain = true
+                    } else {
+                        laneEnded = true
+                        lane.turnActive = false
+                        lane.rampSamplesApplied = 0
+                        lane.oddByteRemainder = nil
+                        if kind != .earbud && !state.config.stereoEarbudSplitActive {
+                            // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
+                            // protection; arming a second postPlaybackGate on top double-stacked
+                            // hardwareTailMs + gate + decayMax.
+                            state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                        }
+                    }
+                }
+                self.setLaneState(lane, in: &state, for: kind)
+
+                let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                    && (state.speakerLane.activeBuffers > 0
+                        || !state.speakerLane.pendingChunks.isEmpty
+                        || state.speakerLane.turnActive
+                        || state.bothLane.activeBuffers > 0
+                        || !state.bothLane.pendingChunks.isEmpty
+                        || state.bothLane.turnActive)
+                let earbudActive = state.earbudLane.activeBuffers > 0
+                    || !state.earbudLane.pendingChunks.isEmpty
+                    || state.earbudLane.turnActive
+                    || (state.config.stereoEarbudSplitActive
+                        && (state.speakerLane.isActive || state.bothLane.isActive))
+                return BufferCompletionOutcome(
+                    laneEnded: laneEnded,
+                    deferredDrain: deferredDrain,
+                    drainToken: drainToken,
+                    anyPlaying: speakerAudibleActive || earbudActive,
+                    speakerStillPlaying: speakerAudibleActive,
+                    tailMs: state.config.hardwareTailMs,
+                    underruns: state.playbackUnderrunCount,
+                    expiredModelResponding: expiredModelResponding
+                )
+            }
+            guard let outcome else { return }
+            if outcome.expiredModelResponding {
+                self.host?.emitEngineStateChanged()
+            }
+            if outcome.deferredDrain {
+                self.scheduleLaneDrainGraceFinalize(
+                    kind: kind,
+                    expectedGeneration: expectedGen,
+                    drainToken: outcome.drainToken
+                )
+            } else if outcome.laneEnded {
+                self.host?.emitPlaybackState(
+                    PlaybackStateEvent(
+                        isPlaying: outcome.anyPlaying,
+                        isSpeakerAudible: outcome.speakerStillPlaying,
+                        remainingMs: 0,
+                        hardwareTailMs: outcome.tailMs,
+                        underrunCount: outcome.underruns
+                    )
+                )
+            }
+        }
+    }
+
+    private func scheduleLaneDrainGraceFinalize(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        drainToken: UInt64
+    ) {
+        audioQueue.asyncAfter(deadline: .now() + .milliseconds(Int(Self.playbackDrainGraceMs))) { [weak self] in
+            self?.finalizeDrainedLaneIfIdleOnQueue(
+                kind: kind,
+                expectedGeneration: expectedGeneration,
+                drainToken: drainToken
+            )
+        }
+    }
+
+    private func finalizeDrainedLaneIfIdleOnQueue(
+        kind: PlaybackLaneKind,
+        expectedGeneration: UInt64,
+        drainToken: UInt64
+    ) {
+        let nowMs = Self.monotonicNowMs()
+        let deadlineNowMs = currentMonotonicNowMs()
+        let outcome: (event: PlaybackStateEvent?, rescheduleToken: UInt64?, expiredModelResponding: Bool) = stateStore.withLockUnchecked {
+            state -> (PlaybackStateEvent?, UInt64?, Bool) in
+            var lane = self.laneState(in: &state, for: kind)
+            guard lane.generation == expectedGeneration,
+                  lane.drainToken == drainToken,
+                  lane.activeBuffers == 0,
+                  lane.pendingChunks.isEmpty,
+                  lane.turnActive else { return (nil, nil, false) }
+            let expiredModelResponding = self.expireModelRespondingIfDeadlineElapsedLocked(
+                &state,
+                nowMs: deadlineNowMs,
+                ignoring: kind
+            )
+            if state.modelResponding {
+                // The turn is still streaming; keep the lane active instead of flapping
+                // playback ended/started and prematurely clearing client progress.
+                lane.drainToken &+= 1
+                let nextToken = lane.drainToken
+                self.setLaneState(lane, in: &state, for: kind)
+                return (nil, nextToken, expiredModelResponding)
+            }
+            lane.turnActive = false
+            lane.rampSamplesApplied = 0
+            lane.oddByteRemainder = nil
+            self.setLaneState(lane, in: &state, for: kind)
+            if kind != .earbud && !state.config.stereoEarbudSplitActive {
+                state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+            }
+            let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                && (state.speakerLane.activeBuffers > 0
+                    || !state.speakerLane.pendingChunks.isEmpty
+                    || state.speakerLane.turnActive
+                    || state.bothLane.activeBuffers > 0
+                    || !state.bothLane.pendingChunks.isEmpty
+                    || state.bothLane.turnActive)
+            let earbudActive = state.earbudLane.activeBuffers > 0
+                || !state.earbudLane.pendingChunks.isEmpty
+                || state.earbudLane.turnActive
+                || (state.config.stereoEarbudSplitActive
+                    && (state.speakerLane.isActive || state.bothLane.isActive))
+            guard !(speakerAudibleActive || earbudActive) else { return (nil, nil, expiredModelResponding) }
+            return (
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: state.config.hardwareTailMs,
+                    underrunCount: state.playbackUnderrunCount
+                ),
+                nil,
+                expiredModelResponding
+            )
+        }
+        if let nextToken = outcome.rescheduleToken {
+            if outcome.expiredModelResponding {
+                host?.emitEngineStateChanged()
+            }
+            scheduleLaneDrainGraceFinalize(
+                kind: kind,
+                expectedGeneration: expectedGeneration,
+                drainToken: nextToken
+            )
+            return
+        }
+        if outcome.expiredModelResponding {
+            host?.emitEngineStateChanged()
+        }
+        if let event = outcome.event {
+            host?.emitPlaybackState(event)
+        }
+    }
+
+    func flushLivePlaybackOnQueue() {
+        resetSimultaneousDuckingOnQueue()
+        if pendingBargeFlushWorkItem != nil || pendingBargeFlushMixer != nil {
+            finishPendingBargeFlushOnQueue()
+            return
+        }
+        let (anyLaneActive, bargeFadeMs) = stateStore.withLockUnchecked { state -> (Bool, Double) in
+            let active = state.speakerLane.isActive || state.earbudLane.isActive || state.bothLane.isActive
+            let raw = state.config.bargeInFadeOutMs
+            return (active, raw.isFinite ? max(0, min(300, raw)) : 25.0)
+        }
+        if anyLaneActive, bargeFadeMs >= 5, let mixer = engine?.mainMixerNode {
+            beginBargeFadeFlushOnQueue(
+                mixer: mixer,
+                originalVolume: mixer.outputVolume,
+                fadeMs: bargeFadeMs
+            )
+            return
+        }
+        performLivePlaybackFlushStopOnQueue(mixer: nil, restoringVolume: nil)
+    }
+
+    private func beginBargeFadeFlushOnQueue(
+        mixer: AVAudioMixerNode,
+        originalVolume: Float,
+        fadeMs: Double
+    ) {
+        cancelPendingBargeFlushOnQueue(restoreVolume: false)
+        bargeFlushGeneration &+= 1
+        let generation = bargeFlushGeneration
+        pendingBargeFlushMixer = mixer
+        pendingBargeFlushRestoreVolume = originalVolume
+        let steps = max(1, Int(ceil(fadeMs / 5.0)))
+        let stepDuration = (fadeMs / 1000.0) / Double(steps)
+        scheduleBargeFadeStepOnQueue(
+            generation: generation,
+            step: 1,
+            steps: steps,
+            stepDuration: stepDuration
+        )
+    }
+
+    private func scheduleBargeFadeStepOnQueue(
+        generation: UInt64,
+        step: Int,
+        steps: Int,
+        stepDuration: TimeInterval
+    ) {
+        guard generation == bargeFlushGeneration,
+              let mixer = pendingBargeFlushMixer,
+              let originalVolume = pendingBargeFlushRestoreVolume else { return }
+        let remaining = Float(steps - step) / Float(steps)
+        mixer.outputVolume = originalVolume * remaining
+        let work = DispatchWorkItem { [weak self] in
+            self?.runBargeFadeStepCompletionOnQueue(
+                generation: generation,
+                step: step,
+                steps: steps,
+                stepDuration: stepDuration
+            )
+        }
+        pendingBargeFlushWorkItem = work
+        audioQueue.asyncAfter(deadline: .now() + stepDuration, execute: work)
+    }
+
+    private func runBargeFadeStepCompletionOnQueue(
+        generation: UInt64,
+        step: Int,
+        steps: Int,
+        stepDuration: TimeInterval
+    ) {
+        guard generation == bargeFlushGeneration else { return }
+        if step < steps {
+            scheduleBargeFadeStepOnQueue(
+                generation: generation,
+                step: step + 1,
+                steps: steps,
+                stepDuration: stepDuration
+            )
+            return
+        }
+        let mixer = pendingBargeFlushMixer
+        let originalVolume = pendingBargeFlushRestoreVolume
+        pendingBargeFlushWorkItem = nil
+        pendingBargeFlushMixer = nil
+        pendingBargeFlushRestoreVolume = nil
+        bargeFlushGeneration &+= 1
+        performLivePlaybackFlushStopOnQueue(mixer: mixer, restoringVolume: originalVolume)
+    }
+
+    private func performLivePlaybackFlushStopOnQueue(
+        mixer: AVAudioMixerNode?,
+        restoringVolume: Float?
+    ) {
+        cancelPendingFlushWorkItemsOnQueue()
+        resetSimultaneousDuckingOnQueue()
+        speakerPlayerNode?.stop()
+        earbudPlayerNode?.stop()
+        bothPlayerNode?.stop()
+        if let mixer, let restoringVolume {
+            mixer.outputVolume = restoringVolume
+        }
+
+        let nowMs = Self.monotonicNowMs()
+        let (wasPlaying, tailMs, underruns) = stateStore.withLockUnchecked { state -> (Bool, Int, Int) in
+            let speakerWasActive = state.speakerLane.isActive || state.bothLane.isActive
+            let earbudWasActive = state.earbudLane.isActive
+            state.speakerLane.resetForFlush()
+            state.earbudLane.resetForFlush()
+            state.bothLane.resetForFlush()
+            // Clear modelResponding on explicit flush so manual interrupt never locks Echo Shield for 4s.
+            _ = self.clearModelRespondingLocked(&state)
+            if speakerWasActive {
+                state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                if !state.config.fullDuplex {
+                    let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                    if gateMs > 0 {
+                        state.postPlaybackGateUntilMs = nowMs + gateMs
+                    }
+                }
+            }
+            return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
+        }
+        if wasPlaying {
+            host?.emitPlaybackState(
+                PlaybackStateEvent(
+                    isPlaying: false,
+                    isSpeakerAudible: false,
+                    remainingMs: 0,
+                    hardwareTailMs: tailMs,
+                    underrunCount: underruns
+                )
+            )
+        }
+    }
+
+    // MARK: - In-Memory WAV Replay + AVAudioUnitTimePitch Slow Mode
+
+    func playWavDataOnQueue(
+        _ wavData: Data,
+        playbackRate: Float,
+        bus: AudioOutputBus,
+        onComplete: (@Sendable () -> Void)?
+    ) {
+        let displacedCompletion = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            state.replayGeneration &+= 1
+            let prev = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            state.isExternalPlaying = false
+            return prev
+        }
+        replayPlayerNode?.stop()
+        displacedCompletion?()
+
+        let expectedGen = stateStore.withLockUnchecked { $0.replayGeneration }
+
+        guard let host = self.host else {
+            onComplete?()
+            return
+        }
+        do {
+            let eng = try host.ensureEnginePreparedOnQueue()
+            guard let node = replayPlayerNode,
+                  let pitchNode = replayTimePitchNode,
+                  let targetFormat = livePlaybackFormat else {
+                onComplete?()
+                return
+            }
+
+            let clampedRate = max(0.5, min(2.0, playbackRate))
+            pitchNode.rate = clampedRate
+            pitchNode.pitch = 0
+
+            let (splitActive, stereoEarbudSplit) = stateStore.withLockUnchecked {
+                (
+                    $0.config.dualRouteSplitActive
+                        && $0.config.dualRouteTopology.supportsIndependentSplit
+                        && $0.dualRouteChannelMapApplied,
+                    $0.config.stereoEarbudSplitActive
+                )
+            }
+            if stereoEarbudSplit {
+                switch bus {
+                case .speakerOnly: node.pan = 1.0   // right AirPod
+                case .earbudsOnly: node.pan = -1.0  // left AirPod
+                case .defaultBus: node.pan = 0.0
+                }
+            } else if splitActive {
+                switch bus {
+                case .speakerOnly: node.pan = -1.0
+                case .earbudsOnly: node.pan = 1.0
+                case .defaultBus: node.pan = 0.0
+                }
+            } else {
+                node.pan = 0.0
+            }
+
+            let sourceBuffer: AVAudioPCMBuffer
+            if let decoded = PCMCodec.decodeWavToFloat32PCM(wavData),
+               let srcFormat = AVAudioFormat(
+                   commonFormat: .pcmFormatFloat32,
+                   sampleRate: decoded.sampleRate,
+                   channels: AVAudioChannelCount(max(1, decoded.channels)),
+                   interleaved: false
+               ),
+               let buf = AVAudioPCMBuffer(
+                   pcmFormat: srcFormat,
+                   frameCapacity: AVAudioFrameCount(decoded.samples.count / max(1, decoded.channels))
+               ) {
+                let frameLen = decoded.samples.count / max(1, decoded.channels)
+                buf.frameLength = AVAudioFrameCount(frameLen)
+                if decoded.channels == 1, let ch0 = buf.floatChannelData?[0] {
+                    decoded.samples.withUnsafeBufferPointer { srcPtr in
+                        if let base = srcPtr.baseAddress {
+                            ch0.update(from: base, count: frameLen)
+                        }
+                    }
+                } else {
+                    for ch in 0..<decoded.channels {
+                        if let chPtr = buf.floatChannelData?[ch] {
+                            for f in 0..<frameLen {
+                                chPtr[f] = decoded.samples[f * decoded.channels + ch]
+                            }
+                        }
+                    }
+                }
+                sourceBuffer = buf
+            } else {
+                // Fallback to AVAudioFile only for non-PCM containers (e.g., MP3/AAC/M4A) with sniffed extension.
+                let ext = Self.sniffAudioFileExtension(for: wavData)
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("khuu-replay-\(UUID().uuidString).\(ext)")
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                try wavData.write(to: tempURL, options: [.atomic])
+                let file = try AVAudioFile(forReading: tempURL)
+                guard file.length > 0, file.length <= Int64(AVAudioFrameCount.max) else {
+                    onComplete?()
+                    return
+                }
+                let frameCount = AVAudioFrameCount(file.length)
+                guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount) else {
+                    onComplete?()
+                    return
+                }
+                try file.read(into: buf)
+                guard buf.frameLength > 0 else {
+                    onComplete?()
+                    return
+                }
+                sourceBuffer = buf
+            }
+
+            let playbackBuffer: AVAudioPCMBuffer
+            if AudioFormatSupport.formatsMatch(sourceBuffer.format, targetFormat) {
+                playbackBuffer = sourceBuffer
+            } else {
+                guard let converter = AVAudioConverter(from: sourceBuffer.format, to: targetFormat) else {
+                    onComplete?()
+                    return
+                }
+                let ratio = targetFormat.sampleRate / max(1.0, sourceBuffer.format.sampleRate)
+                let estimatedFrames = max(64, Int(ceil(Double(sourceBuffer.frameLength) * ratio)) + 128)
+                var accumulated: [Float] = []
+                accumulated.reserveCapacity(estimatedFrames)
+                let chunkCap: AVAudioFrameCount = 8192
+                guard let chunkBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: chunkCap) else {
+                    onComplete?()
+                    return
+                }
+                let supplied = OSAllocatedUnfairLock(initialState: false)
+                let sourceBox = AudioBufferTransferBox(sourceBuffer)
+                var convertErr: NSError?
+                while true {
+                    chunkBuf.frameLength = 0
+                    let status = converter.convert(to: chunkBuf, error: &convertErr) { _, outStatus in
+                        let already = supplied.withLock { flag -> Bool in
+                            if flag { return true }
+                            flag = true
+                            return false
+                        }
+                        if already {
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        outStatus.pointee = .haveData
+                        return sourceBox.buffer
+                    }
+                    if let convertErr {
+                        throw convertErr
+                    }
+                    if chunkBuf.frameLength > 0, let ptr = chunkBuf.floatChannelData?[0] {
+                        accumulated.append(contentsOf: UnsafeBufferPointer(start: ptr, count: Int(chunkBuf.frameLength)))
+                    }
+                    if status == .endOfStream || status == .error || (status == .inputRanDry && chunkBuf.frameLength == 0) {
+                        break
+                    }
+                }
+                guard !accumulated.isEmpty,
+                      let converted = AVAudioPCMBuffer(
+                          pcmFormat: targetFormat,
+                          frameCapacity: AVAudioFrameCount(accumulated.count)
+                      ),
+                      let outPtr = converted.floatChannelData?[0] else {
+                    onComplete?()
+                    return
+                }
+                converted.frameLength = AVAudioFrameCount(accumulated.count)
+                accumulated.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        outPtr.update(from: base, count: accumulated.count)
+                    }
+                }
+                playbackBuffer = converted
+            }
+
+            if !eng.isRunning {
+                try KhuuObjCException.perform {
+                    try eng.start()
+                }
+            }
+
+            let stillCurrent = stateStore.withLockUnchecked { state -> Bool in
+                guard state.replayGeneration == expectedGen else { return false }
+                state.isExternalPlaying = true
+                state.pendingReplayCompletion = onComplete
+                return true
+            }
+            guard stillCurrent else {
+                onComplete?()
+                return
+            }
+
+            node.play()
+            node.scheduleBuffer(playbackBuffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                guard let self else { return }
+                let nowMs = Self.monotonicNowMs()
+                let completion = self.stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
+                    guard state.replayGeneration == expectedGen else { return nil }
+                    // externalPlaybackEndedAtMs already drives AdaptiveEchoShield decay.
+                    state.isExternalPlaying = false
+                    state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                    let cb = state.pendingReplayCompletion
+                    state.pendingReplayCompletion = nil
+                    return cb
+                }
+                completion?()
+            }
+        } catch {
+            stateStore.withLockUnchecked { state in
+                if state.replayGeneration == expectedGen {
+                    state.isExternalPlaying = false
+                    state.pendingReplayCompletion = nil
+                }
+            }
+            host.emitEngineError("Replay failed: \(error.localizedDescription)")
+            onComplete?()
+        }
+    }
+
+    func stopReplayOnQueue() {
+        replayPlayerNode?.stop()
+        let nowMs = Self.monotonicNowMs()
+        let displaced = stateStore.withLockUnchecked { state -> (@Sendable () -> Void)? in
+            state.replayGeneration &+= 1
+            if state.isExternalPlaying {
+                state.isExternalPlaying = false
+                state.externalPlaybackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
+                if !state.config.fullDuplex {
+                    let gateMs = max(0, min(800, state.config.echoPostPlaybackGateMs))
+                    if gateMs > 0 {
+                        state.postPlaybackGateUntilMs = nowMs + gateMs
+                    }
+                }
+            }
+            let cb = state.pendingReplayCompletion
+            state.pendingReplayCompletion = nil
+            return cb
+        }
+        displaced?()
+    }
+
+    // MARK: - Pure Helpers
+
+    /// Sniffs common audio container magic bytes so `AVAudioFile` gets an accurate format hint.
+    static func sniffAudioFileExtension(for data: Data) -> String {
+        guard data.count >= 4 else { return "wav" }
+        return data.withUnsafeBytes { buf in
+            let b0 = buf[0], b1 = buf[1], b2 = buf[2], b3 = buf[3]
+            if b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 { // RIFF
+                return "wav"
+            }
+            if b0 == 0x49 && b1 == 0x44 && b2 == 0x33 { // ID3
+                return "mp3"
+            }
+            if b0 == 0x63 && b1 == 0x61 && b2 == 0x66 && b3 == 0x66 { // caff
+                return "caf"
+            }
+            if b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53 { // OggS
+                return "ogg"
+            }
+            if b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43 { // fLaC
+                return "flac"
+            }
+            if buf.count >= 8 && buf[4] == 0x66 && buf[5] == 0x74 && buf[6] == 0x79 && buf[7] == 0x70 { // ftyp
+                return "m4a"
+            }
+            if b0 == 0xFF && (b1 & 0xF6) == 0xF0 { // ADTS AAC sync
+                return "aac"
+            }
+            if b0 == 0xFF && (b1 & 0xE0) == 0xE0 { // MPEG frame sync
+                return "mp3"
+            }
+            return "mp3"
+        }
+    }
+
+    /// True when playback cannot acoustically leak into the microphone on this route:
+    /// isolated earbuds/headphones, Shared AirPods stereo pan-split, or DualRoute with no
+    /// speaker-lane playback. No active earbud buffer precondition: `modelResponding` can flip
+    /// true from simultaneous `outputTranscript` streaming before the first PCM buffer arrives.
+    static func isEarbudOnlyPlaybackMode(
+        config: AudioCaptureConfig,
+        activeSpeakerAudibleBuffers: Int,
+        activeEarbudBuffers _: Int
+    ) -> Bool {
+        config.headsetOutputIsolated
+            || config.stereoEarbudSplitActive
+            || (config.dualRouteSplitActive && activeSpeakerAudibleBuffers == 0)
+    }
+
+    private static func monotonicNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private func currentMonotonicNowMs() -> Double {
+        if let host = self.host {
+            return host.currentMonotonicNowMs()
+        }
+        let now = Self.monotonicNowMs()
+        return now.isFinite ? now : Self.monotonicNowMs()
+    }
+
+    private func clearModelRespondingLocked(_ state: inout EngineState) -> Bool {
+        guard let host = self.host else { return false }
+        return host.clearModelRespondingLocked(&state)
+    }
+
+    private func expireModelRespondingIfDeadlineElapsedLocked(
+        _ state: inout EngineState,
+        nowMs: Double,
+        ignoring kind: PlaybackLaneKind?
+    ) -> Bool {
+        guard let host = self.host else { return false }
+        return host.expireModelRespondingIfDeadlineElapsedLocked(
+            &state,
+            nowMs: nowMs,
+            ignoring: kind
+        )
+    }
+}
