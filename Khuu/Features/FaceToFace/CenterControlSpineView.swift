@@ -33,6 +33,7 @@ public struct CenterControlSpineView: View {
     public let walkieRoomPaired: Bool
     public let hasTurns: Bool
     public let hapticsEnabled: Bool
+    private let copy: SpineCopy
 
     public let onCycleTone: () -> Void
     public let onToggleVoiceOutput: () -> Void
@@ -97,6 +98,15 @@ public struct CenterControlSpineView: View {
         self.walkieRoomPaired = walkieRoomPaired
         self.hasTurns = hasTurns
         self.hapticsEnabled = hapticsEnabled
+        self.copy = SpineCopy.make(
+            mainLang: mainLang,
+            tone: tone,
+            engineSummary: engineSummary,
+            isAutoLiveActive: isAutoLiveActive,
+            isLiveMuted: isMicMuted,
+            voiceEnabled: autoPlayAudio,
+            isHorizontalSplit: isVertical
+        )
         self.onCycleTone = onCycleTone
         self.onToggleVoiceOutput = onToggleVoiceOutput
         self.onOpenLiveSettings = onOpenLiveSettings
@@ -108,18 +118,6 @@ public struct CenterControlSpineView: View {
         self.onOpenWalkie = onOpenWalkie
         self.onOpenServerSettings = onOpenServerSettings
         self.onClearTurns = onClearTurns
-    }
-
-    private var copy: SpineCopy {
-        SpineCopy.make(
-            mainLang: mainLang,
-            tone: tone,
-            engineSummary: engineSummary,
-            isAutoLiveActive: isAutoLiveActive,
-            isLiveMuted: isMicMuted,
-            voiceEnabled: autoPlayAudio,
-            isHorizontalSplit: isVertical
-        )
     }
 
     private var autoLiveValue: String {

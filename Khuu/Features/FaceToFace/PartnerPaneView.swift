@@ -9,6 +9,7 @@ public struct PartnerPaneView: View {
 
     public let lang: LanguageCode
     public let partnerLanguage: PartnerLanguage
+    public let copy: PaneCopy
     public let speakerName: String
     public let partnerName: String
     public let speakerGender: SpeakerGender
@@ -138,6 +139,7 @@ public struct PartnerPaneView: View {
     ) {
         self.lang = lang
         self.partnerLanguage = partnerLanguage
+        self.copy = PaneCopy.make(pane: lang, partner: partnerLanguage)
         self.speakerName = speakerName
         self.partnerName = partnerName
         self.speakerGender = speakerGender
@@ -196,10 +198,6 @@ public struct PartnerPaneView: View {
         self.onDismissHealth = onDismissHealth
         self.onSwitchToPtt = onSwitchToPtt
         self.onRequestClearConversation = onRequestClearConversation
-    }
-
-    private var copy: PaneCopy {
-        PaneCopy.make(pane: lang, partner: partnerLanguage)
     }
 
     private var displayedTurn: ConversationTurn? {
@@ -581,17 +579,20 @@ public struct PartnerPaneView: View {
                 }
             }
             .onChange(of: turns.count) { _, _ in
-                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                guard let id = paneState.editingTurnId else { return }
+                if !turns.contains(where: { $0.id == id }) {
                     cancelFix()
                 }
             }
             .onChange(of: turns.first?.id) { _, _ in
-                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                guard let id = paneState.editingTurnId else { return }
+                if !turns.contains(where: { $0.id == id }) {
                     cancelFix()
                 }
             }
             .onChange(of: turns.last?.id) { _, _ in
-                if let id = paneState.editingTurnId, !turns.contains(where: { $0.id == id }) {
+                guard let id = paneState.editingTurnId else { return }
+                if !turns.contains(where: { $0.id == id }) {
                     cancelFix()
                 }
             }

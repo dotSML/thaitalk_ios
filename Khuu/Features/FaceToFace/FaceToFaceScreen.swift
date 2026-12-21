@@ -46,6 +46,7 @@ public struct FaceToFaceScreen: View {
     }
 
     public var body: some View {
+        let resolvedActiveTurns = resolveActiveTurnsOnce()
         GeometryReader { geo in
             let spineWidth = CenterControlSpineView.verticalWidth
             let useHorizontalSplit = vm.sideBySide
@@ -65,7 +66,8 @@ public struct FaceToFaceScreen: View {
                     isBottomPane: false,
                     isHorizontalSplit: useHorizontalSplit,
                     containerHeight: geo.size.height,
-                    isTopPaneRotated: topShouldRotate
+                    isTopPaneRotated: topShouldRotate,
+                    resolvedActiveTurns: resolvedActiveTurns
                 )
                 .frame(width: paneWidth)
                 .id(topLang)
@@ -84,7 +86,8 @@ public struct FaceToFaceScreen: View {
                     isBottomPane: true,
                     isHorizontalSplit: useHorizontalSplit,
                     containerHeight: geo.size.height,
-                    isTopPaneRotated: false
+                    isTopPaneRotated: false,
+                    resolvedActiveTurns: resolvedActiveTurns
                 )
                 .frame(width: paneWidth)
                 .id(bottomLang)
@@ -220,13 +223,14 @@ public struct FaceToFaceScreen: View {
         isBottomPane: Bool,
         isHorizontalSplit: Bool,
         containerHeight: CGFloat,
-        isTopPaneRotated: Bool
+        isTopPaneRotated: Bool,
+        resolvedActiveTurns: [LiveTurnSnapshot]
     ) -> some View {
         let isThai = lang == .th
         let name = isThai ? vm.settings.thSpeakerName : vm.settings.enSpeakerName
         let partner = isThai ? vm.settings.enSpeakerName : vm.settings.thSpeakerName
         let gender = isThai ? vm.settings.thSpeakerGender : vm.settings.enSpeakerGender
-        let preview = pickLivePreview(for: lang)
+        let preview = pickLivePreview(for: lang, resolvedActiveTurns: resolvedActiveTurns)
         let isManualHere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker == lang
         let isManualTranslatingHere = isManualHere && vm.sessionConnection.liveState == .translating
         let paneStateBinding = Binding<FaceToFacePaneState>(
@@ -345,15 +349,28 @@ public struct FaceToFaceScreen: View {
         )
     }
 
-    private func pickLivePreview(for lang: LanguageCode) -> LiveTurnSnapshot? {
-        if vm.transcriptStage.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
-        let resolved = vm.transcriptStage.activeTurns.map {
+    private func resolveActiveTurnsOnce() -> [LiveTurnSnapshot] {
+        let activeTurns = vm.transcriptStage.activeTurns
+        guard !activeTurns.isEmpty else { return [] }
+        let activeManualSpeaker = vm.sessionConnection.liveMode == "manual"
+            ? vm.sessionConnection.activeManualSpeaker
+            : nil
+        let partnerLang = vm.partnerLangCode
+        return activeTurns.map {
             LiveTurnLanguageResolver.resolve(
                 $0,
-                partnerLang: vm.partnerLangCode,
-                activeManualSpeaker: vm.sessionConnection.liveMode == "manual" ? vm.sessionConnection.activeManualSpeaker : nil
+                partnerLang: partnerLang,
+                activeManualSpeaker: activeManualSpeaker
             )
         }
+    }
+
+    private func pickLivePreview(
+        for lang: LanguageCode,
+        resolvedActiveTurns: [LiveTurnSnapshot]
+    ) -> LiveTurnSnapshot? {
+        if vm.transcriptStage.isHoldingFinalizedTurn, vm.activePlaybackTargetLang != lang { return nil }
+        let resolved = resolvedActiveTurns
         if let activeTarget = vm.activePlaybackTargetLang, activeTarget == lang,
            let playing = resolved.last(where: { $0.targetLang == lang && !$0.output.isEmpty }) {
             return playing

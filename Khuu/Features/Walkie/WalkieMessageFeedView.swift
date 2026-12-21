@@ -13,6 +13,21 @@ public struct WalkieMessageFeedView: View {
     public let onOpenShare: () -> Void
     public let onEditMessage: (WalkieMessage) -> Void
 
+    @State private var presenceRefreshToken: Int = 0
+
+    private struct FeedRow: Identifiable {
+        let id: String
+        let message: WalkieMessage
+        let isNewDay: Bool
+        let timestamp: Date
+    }
+
+    private struct FeedSnapshot {
+        let rows: [FeedRow]
+        let lastMyMessageId: String?
+        let lastPartnerMessageId: String?
+    }
+
     public init(
         walkieVM: WalkieViewModel,
         copy: WalkieCopy,
@@ -36,28 +51,74 @@ public struct WalkieMessageFeedView: View {
         roomStore.partnerMember != nil || !(roomStore.room?.partnerUid.isEmpty ?? true)
     }
 
-    private var lastMyMessageId: String? {
-        roomStore.messages.last(where: { $0.senderSlot == roomStore.mySlot })?.id
+    private func makeFeedSnapshot() -> FeedSnapshot {
+        let messages = roomStore.messages
+        let mySlot = roomStore.mySlot
+        let calendar = Calendar.current
+        var rows: [FeedRow] = []
+        rows.reserveCapacity(messages.count)
+        var lastMine: String?
+        var lastPartner: String?
+        var previousTimestamp: Date?
+        for message in messages {
+            let timestamp = Date(timeIntervalSince1970: message.clientCreatedAtMs / 1000)
+            let isNewDay: Bool
+            if let previousTimestamp {
+                isNewDay = !calendar.isDate(timestamp, inSameDayAs: previousTimestamp)
+            } else {
+                isNewDay = true
+            }
+            rows.append(
+                FeedRow(
+                    id: message.id,
+                    message: message,
+                    isNewDay: isNewDay,
+                    timestamp: timestamp
+                )
+            )
+            previousTimestamp = timestamp
+            if message.senderSlot == mySlot {
+                lastMine = message.id
+            } else {
+                lastPartner = message.id
+            }
+        }
+        return FeedSnapshot(
+            rows: rows,
+            lastMyMessageId: lastMine,
+            lastPartnerMessageId: lastPartner
+        )
     }
 
-    private var lastPartnerMessageId: String? {
-        roomStore.messages.last(where: { $0.senderSlot != roomStore.mySlot })?.id
+    private func partnerActivityTaskKey(
+        partner: WalkieRoomMember?,
+        isActive: Bool
+    ) -> String {
+        guard let partner, isActive else { return "inactive-\(presenceRefreshToken)" }
+        let latestMs = max(partner.lastSeenAtMs, partner.updatedAtMs)
+        return "\(presenceRefreshToken)|\(partner.uid)|\(partner.status.rawValue)|\(latestMs)"
     }
 
     public var body: some View {
+        let partner = roomStore.partnerMember
+        let presence = partner.map { roomStore.partnerPresence(at: Date()) } ?? .waiting
+        let isPartnerActive = presence == .speaking || presence == .translating
+        let feed = makeFeedSnapshot()
+        let presenceTaskKey = partnerActivityTaskKey(partner: partner, isActive: isPartnerActive)
+
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if roomStore.messages.isEmpty {
+                    if feed.rows.isEmpty {
                         emptyStateCard
                     }
 
-                    ForEach(Array(roomStore.messages.enumerated()), id: \.element.id) { idx, msg in
-                        if shouldShowDaySeparator(at: idx) {
-                            daySeparator(ms: msg.clientCreatedAtMs)
+                    ForEach(feed.rows) { row in
+                        if row.isNewDay {
+                            daySeparator(row.timestamp)
                         }
-                        messageBubble(msg)
-                            .id(msg.id)
+                        messageBubble(row.message, timestamp: row.timestamp)
+                            .id(row.id)
                             .transition(
                                 reduceMotion
                                     ? .opacity
@@ -68,13 +129,9 @@ public struct WalkieMessageFeedView: View {
                             )
                     }
 
-                    TimelineView(.periodic(from: .now, by: 5)) { ctx in
-                        if let partner = roomStore.partnerMember,
-                           roomStore.partnerPresence(at: ctx.date) == .speaking ||
-                           roomStore.partnerPresence(at: ctx.date) == .translating {
-                            partnerActivityPill(partner)
-                                .id("partner-activity")
-                        }
+                    if let partner, isPartnerActive {
+                        partnerActivityPill(partner)
+                            .id("partner-activity")
                     }
                 }
                 .frame(maxWidth: 720)
@@ -100,8 +157,23 @@ public struct WalkieMessageFeedView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sensoryFeedback(.success, trigger: lastMyMessageId) { _, _ in hapticsEnabled }
-        .sensoryFeedback(.impact(weight: .light), trigger: lastPartnerMessageId) { _, _ in hapticsEnabled }
+        .task(id: presenceTaskKey) {
+            guard let partner, isPartnerActive else { return }
+            let latestMs = max(partner.lastSeenAtMs, partner.updatedAtMs)
+            // Presence staleness window is 150 s; wake just after it expires instead of
+            // polling every 5 s for the lifetime of the feed.
+            let expiry = Date(timeIntervalSince1970: latestMs / 1000.0 + 151.0)
+            let remaining = expiry.timeIntervalSinceNow
+            guard remaining > 0 else { return }
+            do {
+                try await Task.sleep(for: .seconds(remaining))
+            } catch {
+                return
+            }
+            presenceRefreshToken &+= 1
+        }
+        .sensoryFeedback(.success, trigger: feed.lastMyMessageId) { _, _ in hapticsEnabled }
+        .sensoryFeedback(.impact(weight: .light), trigger: feed.lastPartnerMessageId) { _, _ in hapticsEnabled }
     }
 
     // MARK: - Empty State
@@ -146,16 +218,8 @@ public struct WalkieMessageFeedView: View {
 
     // MARK: - Day Separator
 
-    private func shouldShowDaySeparator(at index: Int) -> Bool {
-        if index == 0 { return true }
-        let prev = Date(timeIntervalSince1970: roomStore.messages[index - 1].clientCreatedAtMs / 1000)
-        let curr = Date(timeIntervalSince1970: roomStore.messages[index].clientCreatedAtMs / 1000)
-        return !Calendar.current.isDate(prev, inSameDayAs: curr)
-    }
-
-    private func daySeparator(ms: Double) -> some View {
-        let date = Date(timeIntervalSince1970: ms / 1000)
-        return Text(date, format: .dateTime.month(.abbreviated).day())
+    private func daySeparator(_ date: Date) -> some View {
+        Text(date, format: .dateTime.month(.abbreviated).day())
             .font(.caption2.weight(.bold))
             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
             .padding(.horizontal, 10)
@@ -165,7 +229,7 @@ public struct WalkieMessageFeedView: View {
 
     // MARK: - Bubble
 
-    private func messageBubble(_ msg: WalkieMessage) -> some View {
+    private func messageBubble(_ msg: WalkieMessage, timestamp: Date) -> some View {
         let isMine = msg.senderSlot == roomStore.mySlot
         let bubbleFill = isMine
             ? KhuuTheme.accentFill(for: roomStore.myLang, colorScheme)
@@ -214,7 +278,7 @@ public struct WalkieMessageFeedView: View {
 
                 // Footer: timestamp + replay/slow/fix (individually focusable for VoiceOver via .contain)
                 HStack(spacing: 8) {
-                    Text(Date(timeIntervalSince1970: msg.clientCreatedAtMs / 1000), format: .dateTime.hour().minute())
+                    Text(timestamp, format: .dateTime.hour().minute())
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(secondaryColor.opacity(0.85))
 

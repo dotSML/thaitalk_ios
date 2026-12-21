@@ -3,6 +3,12 @@ import SwiftUI
 
 /// Two-sided transcript feed for Gathering mode (left-aligned room guests, right-aligned Thai speaker).
 public struct GatheringFeedView: View {
+    private static let listenAriaByLanguage: [LanguageCode: String] = Dictionary(
+        uniqueKeysWithValues: LanguageCode.allCases.map { lang in
+            (lang, PaneCopy.make(pane: lang, partner: .en).listenAria)
+        }
+    )
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -108,11 +114,6 @@ public struct GatheringFeedView: View {
                     scrollToBottom(proxy: proxy, animated: !reduceMotion)
                 }
             }
-            .onChange(of: vm.transcriptStage.activeTurns) { _, _ in
-                if !isUserScrolling && isNearBottom {
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-            }
             .overlay(alignment: .bottomTrailing) {
                 if !isNearBottom && (!vm.transcriptStage.turns.isEmpty || !vm.transcriptStage.activeTurns.isEmpty) {
                     Button {
@@ -139,12 +140,14 @@ public struct GatheringFeedView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onChange(of: vm.transcriptStage.turns.first?.id) { _, _ in
-            if let id = editingTurnId, !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
+            guard let id = editingTurnId else { return }
+            if !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
         .onChange(of: vm.transcriptStage.turns.last?.id) { _, _ in
-            if let id = editingTurnId, !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
+            guard let id = editingTurnId else { return }
+            if !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
                 cancelFix()
             }
         }
@@ -478,7 +481,8 @@ public struct GatheringFeedView: View {
 
     private func replayAndFixButtons(for turn: ConversationTurn) -> some View {
         let isReplaying = vm.transcriptStage.replayingTurnId == turn.id
-        let targetListenAria = PaneCopy.make(pane: turn.targetLang, partner: vm.settings.partnerLanguage).listenAria
+        let targetListenAria = Self.listenAriaByLanguage[turn.targetLang]
+            ?? PaneCopy.make(pane: turn.targetLang, partner: vm.settings.partnerLanguage).listenAria
         return HStack(spacing: 4) {
             Button {
                 Task { await vm.replayTurn(turn, slow: false) }

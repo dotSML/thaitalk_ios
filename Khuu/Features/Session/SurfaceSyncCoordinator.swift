@@ -112,26 +112,39 @@ public final class SurfaceSyncCoordinator {
         carPlaySyncTask = nil
         lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentSnapshot()
-        liveActivity?.start(snapshot: snapshot)
+        let contentState = sharedContentState(for: snapshot)
+        liveActivity?.start(snapshot: snapshot, contentState: contentState)
         carPlayWidgetSync?.sync(
             snapshot: snapshot,
             previousTurn: previousCompletedTurn(excludingCurrent: snapshot),
             isSessionActive: true,
-            immediate: true
+            immediate: true,
+            contentState: contentState
         )
         syncAppBridge(snapshot: snapshot)
     }
 
     private func performSurfaceSync(immediate: Bool) {
         let snapshot = currentSnapshot()
-        liveActivity?.update(snapshot: snapshot, immediate: immediate)
+        let contentState = sharedContentState(for: snapshot)
+        liveActivity?.update(snapshot: snapshot, immediate: immediate, contentState: contentState)
         carPlayWidgetSync?.sync(
             snapshot: snapshot,
             previousTurn: previousCompletedTurn(excludingCurrent: snapshot),
             isSessionActive: true,
-            immediate: immediate
+            immediate: immediate,
+            contentState: contentState
         )
         syncAppBridge(snapshot: snapshot)
+    }
+
+    /// Builds the ActivityKit content state once per surface sync and shares it with
+    /// both Live Activity and CarPlay Widget controllers (avoids duplicate sanitization).
+    private func sharedContentState(
+        for snapshot: CarPlaySurfaceSnapshot
+    ) -> KhuuLiveActivityAttributes.ContentState? {
+        guard liveActivity != nil || carPlayWidgetSync != nil else { return nil }
+        return LiveActivityController.makeContentState(from: snapshot)
     }
 
     func syncSurfaces(immediate: Bool) {

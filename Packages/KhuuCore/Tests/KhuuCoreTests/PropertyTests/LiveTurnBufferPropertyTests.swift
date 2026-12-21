@@ -354,9 +354,9 @@ struct LiveTurnBufferPropertyTests {
                     if completed.volatileTailText != "" {
                         problems.append("drain left volatile tail")
                     }
-                    // Single-turn drain returns the only turn untouched (including raw spans),
-                    // which is tracked separately as BUG-003; only assert merge clamping here.
-                    if drained.count > 1, let spans = completed.uncertainSpans {
+                    // Both single-turn and multi-turn drains must clamp uncertain spans
+                    // to the trimmed combined input length.
+                    if let spans = completed.uncertainSpans {
                         let length = completed.input.utf16.count
                         if spans.contains(where: { $0.start < 0 || $0.end < $0.start || $0.end > length }) {
                             problems.append("drained spans out of bounds length=\(length) spans=\(spans.count)")
@@ -669,10 +669,7 @@ struct LiveTurnBufferPropertyTests {
         PropCheck.expectNoFailure(failure)
     }
 
-    @Test(
-        "BUG-003: single-turn drain trimming keeps uncertain spans within the trimmed input",
-        .disabled("BUG-003: single-turn completeTurnOrDrain returns unclamped spans relative to untrimmed input")
-    )
+    @Test("BUG-003: single-turn drain trimming keeps uncertain spans within the trimmed input")
     func singleTurnDrainSpanBoundsRegression() {
         let buffer = LiveTurnBuffer()
         buffer.appendInput(text: "  Hello", turnId: 1, nowMs: 100)
@@ -696,10 +693,7 @@ struct LiveTurnBufferPropertyTests {
         }
     }
 
-    @Test(
-        "BUG-002: multi-turn drain subtracts leading trim from an already-clamped span end",
-        .disabled("BUG-002: span end is computed after clamping to trimmed length, shrinking by leadingTrimUtf16")
-    )
+    @Test("BUG-002: multi-turn drain subtracts leading trim from an already-clamped span end")
     func multiTurnLeadingTrimSpanRegression() {
         let buffer = LiveTurnBuffer()
         buffer.appendInput(text: "  Hello", turnId: 1, nowMs: 1)

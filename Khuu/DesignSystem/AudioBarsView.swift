@@ -9,7 +9,7 @@ public struct AudioBarsView: View {
     public let voiceDetected: Bool
     public let barHeight: CGFloat
 
-    private let weights: [Double] = [0.55, 1.0, 0.75, 0.90]
+    private static let weights: [Double] = [0.55, 1.0, 0.75, 0.90]
 
     /// Clamps raw meter input into 0...1 and rejects non-finite values so bars never distort.
     nonisolated public static func clampedLevel(_ level: Double) -> Double {
@@ -49,16 +49,16 @@ public struct AudioBarsView: View {
         )
 
         HStack(spacing: 2) {
-            ForEach(0..<weights.count, id: \.self) { idx in
+            ForEach(0..<Self.weights.count, id: \.self) { idx in
                 let raw: Double = active
-                    ? max(0.18, min(1.0, effectiveLevel * weights[idx] + (voiceDetected ? 0.16 : 0.08)))
+                    ? max(0.18, min(1.0, effectiveLevel * Self.weights[idx] + (voiceDetected ? 0.16 : 0.08)))
                     : 0.20
                 Capsule(style: .continuous)
                     .fill(color.opacity(active ? (voiceDetected ? 0.95 : 0.65) : 0.38))
                     .frame(width: 2, height: barHeight)
                     .scaleEffect(x: 1.0, y: raw, anchor: .center)
                     .animation(
-                        animateBars ? .spring(response: 0.14, dampingFraction: 0.75) : nil,
+                        animateBars ? .linear(duration: 0.05) : nil,
                         value: raw
                     )
             }

@@ -177,6 +177,8 @@ public final class CarPlayWidgetSyncController {
     private static let previousTurnLimit = 200
 
     private let isStoreAvailableProvider: @Sendable () -> Bool
+    private let usesDefaultStoreAvailableProvider: Bool
+    private var cachedStoreAvailable: Bool?
     private let writeHandler: @Sendable (KhuuSharedWidgetPayload) -> Bool
     private let readHandler: @Sendable () -> KhuuSharedWidgetPayload?
     private let reloadHandler: @Sendable () -> Void
@@ -192,6 +194,7 @@ public final class CarPlayWidgetSyncController {
     private var pendingTrailingPayload: KhuuSharedWidgetPayload?
     private var heartbeatTask: Task<Void, Never>?
     private var lastWrittenPayload: KhuuSharedWidgetPayload?
+    private var lastDeliveredContentKey: KhuuSharedWidgetPayload?
     private var lastEndedPayload: KhuuSharedWidgetPayload?
     private var lastReloadAtMs: Double = 0
 
@@ -203,10 +206,13 @@ public final class CarPlayWidgetSyncController {
     ) {
         if let isStoreAvailableProvider {
             self.isStoreAvailableProvider = isStoreAvailableProvider
+            self.usesDefaultStoreAvailableProvider = false
         } else if writeHandler != nil {
             self.isStoreAvailableProvider = { true }
+            self.usesDefaultStoreAvailableProvider = false
         } else {
             self.isStoreAvailableProvider = { KhuuSharedWidgetStore.isAvailable() }
+            self.usesDefaultStoreAvailableProvider = true
         }
         self.writeHandler = writeHandler ?? { KhuuSharedWidgetStore.write($0) }
         self.readHandler = readHandler ?? { KhuuSharedWidgetStore.read() }
@@ -217,23 +223,34 @@ public final class CarPlayWidgetSyncController {
 
     // MARK: Public API
 
+    /// Test seams supply their own provider directly; production caches a successful
+    /// App Group availability check for the lifetime of the active session.
+    private func resolvedStoreAvailable() -> Bool {
+        if !usesDefaultStoreAvailableProvider { return isStoreAvailableProvider() }
+        if let cached = cachedStoreAvailable { return cached }
+        let value = isStoreAvailableProvider()
+        if value { cachedStoreAvailable = true }
+        return value
+    }
+
     public func sync(
         snapshot: CarPlaySurfaceSnapshot,
         previousTurn: ConversationTurn?,
         isSessionActive: Bool,
-        immediate: Bool = false
+        immediate: Bool = false,
+        contentState: KhuuLiveActivityAttributes.ContentState? = nil
     ) {
-        guard isStoreAvailableProvider() else { return }
+        guard resolvedStoreAvailable() else { return }
 
-        let contentState = LiveActivityController.makeContentState(from: snapshot)
+        let resolvedContentState = contentState ?? LiveActivityController.makeContentState(from: snapshot)
         let previous = Self.sanitizedPreviousTurnFields(
             previousTurn: previousTurn,
-            currentState: contentState
+            currentState: resolvedContentState
         )
         let payload = KhuuSharedWidgetPayload(
             updatedAt: Date(),
             isSessionActive: isSessionActive,
-            state: contentState,
+            state: resolvedContentState,
             previousTurnTranslated: previous.translated,
             previousTurnOriginal: previous.original
         )
@@ -260,7 +277,9 @@ public final class CarPlayWidgetSyncController {
 
         let priorPayload = lastWrittenPayload
         lastWrittenPayload = nil
-        guard isStoreAvailableProvider() else {
+        lastDeliveredContentKey = nil
+        cachedStoreAvailable = nil
+        guard resolvedStoreAvailable() else {
             lastEndedPayload = nil
             return
         }
@@ -283,8 +302,9 @@ public final class CarPlayWidgetSyncController {
         reloadGate.reset()
         bumpWriteGeneration()
 
-        guard isStoreAvailableProvider() else {
+        guard resolvedStoreAvailable() else {
             lastWrittenPayload = nil
+            lastDeliveredContentKey = nil
             lastEndedPayload = nil
             return
         }
@@ -293,6 +313,7 @@ public final class CarPlayWidgetSyncController {
         endedPayload.updatedAt = Date()
         lastWrittenPayload = nil
         lastEndedPayload = endedPayload
+        lastDeliveredContentKey = nil
 
         if writeHandler(endedPayload) {
             reloadHandler()
@@ -300,7 +321,7 @@ public final class CarPlayWidgetSyncController {
     }
 
     public func markSessionEndedIfIdle() {
-        guard isStoreAvailableProvider() else { return }
+        guard resolvedStoreAvailable() else { return }
         let reader = readHandler
         let writer = writeHandler
         let reloader = reloadHandler
@@ -330,6 +351,7 @@ public final class CarPlayWidgetSyncController {
         isSessionActive: Bool
     ) {
         lastWrittenPayload = payload
+        lastDeliveredContentKey = Self.contentKey(for: payload)
         lastEndedPayload = nil
         lastReloadAtMs = nowMs
         if isSessionActive {
@@ -389,7 +411,7 @@ public final class CarPlayWidgetSyncController {
         trailingTask = nil
         guard let pending = pendingTrailingPayload else { return }
         pendingTrailingPayload = nil
-        guard isStoreAvailableProvider() else { return }
+        guard resolvedStoreAvailable() else { return }
 
         var payload = pending
         payload.updatedAt = Date()
@@ -449,6 +471,12 @@ public final class CarPlayWidgetSyncController {
         return isMuted ? Self.mutedHeartbeatIntervalSeconds : Self.activeHeartbeatIntervalSeconds
     }
 
+    private static func contentKey(for payload: KhuuSharedWidgetPayload) -> KhuuSharedWidgetPayload {
+        var key = payload
+        key.updatedAt = Date(timeIntervalSince1970: 0)
+        return key
+    }
+
     private func heartbeatTick() {
         guard let payload = lastWrittenPayload, payload.isSessionActive else {
             heartbeatTask?.cancel()
@@ -458,11 +486,21 @@ public final class CarPlayWidgetSyncController {
         let interval = currentHeartbeatIntervalSeconds()
         let nowMs = Self.currentUptimeMs()
         guard nowMs - lastReloadAtMs >= interval * 1000 * 0.8 else { return }
-        guard isStoreAvailableProvider() else { return }
+        guard resolvedStoreAvailable() else { return }
+
+        // Quiet-drive heartbeat: skip redundant disk writes and WidgetCenter reloads when
+        // only `updatedAt` would change. Stop the idle heartbeat until content changes and
+        // `deliver` restarts it.
+        guard Self.contentKey(for: payload) != lastDeliveredContentKey else {
+            heartbeatTask?.cancel()
+            heartbeatTask = nil
+            return
+        }
 
         var refreshed = payload
         refreshed.updatedAt = Date()
         lastWrittenPayload = refreshed
+        lastDeliveredContentKey = Self.contentKey(for: refreshed)
         lastReloadAtMs = nowMs
         dispatchWrite(refreshed)
     }

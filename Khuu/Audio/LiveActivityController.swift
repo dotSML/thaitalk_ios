@@ -150,6 +150,8 @@ public final class LiveActivityController {
     private var commandQueueTask: Task<Void, Never>?
     private var suppressedByUserDismissal: Bool = false
     private var needsForegroundStartRetry: Bool = false
+    private var cachedActivitiesEnabled: Bool?
+    private var cachedFrequentPushesEnabled: Bool?
 
     // MARK: - Headless CI Test Seams
 
@@ -170,6 +172,7 @@ public final class LiveActivityController {
         initialState: KhuuLiveActivityAttributes.ContentState,
         nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000.0
     ) {
+        resetCapabilityCache()
         activeActivityId = id
         lastSubmittedState = initialState
         lastSubmittedAtMs = nowMs
@@ -199,6 +202,29 @@ public final class LiveActivityController {
         frequentPushesEnabledProviderForTesting?() ?? ActivityAuthorizationInfo().frequentPushesEnabled
     }
 
+    private func resetCapabilityCache() {
+        cachedActivitiesEnabled = nil
+        cachedFrequentPushesEnabled = nil
+    }
+
+    /// Uses test providers directly; for production, caches the system capability query
+    /// for the active session instead of hitting ActivityAuthorizationInfo on every update.
+    private func resolvedActivitiesEnabled() -> Bool {
+        if let provider = activitiesEnabledProviderForTesting { return provider() }
+        if let cached = cachedActivitiesEnabled { return cached }
+        let value = activitiesEnabled()
+        cachedActivitiesEnabled = value
+        return value
+    }
+
+    private func resolvedFrequentPushesEnabled() -> Bool {
+        if let provider = frequentPushesEnabledProviderForTesting { return provider() }
+        if let cached = cachedFrequentPushesEnabled { return cached }
+        let value = frequentPushesEnabled()
+        cachedFrequentPushesEnabled = value
+        return value
+    }
+
     /// Current capability/degraded-mode status for local Live Activity cues.
     public var capabilityStatus: LiveActivityCapabilityStatus {
         let activities = activitiesEnabled()
@@ -221,7 +247,7 @@ public final class LiveActivityController {
     }
 
     private func refreshUpdateGateCadence() {
-        updateGate.minPartialIntervalMs = frequentPushesEnabled() ? 1_200 : 2_500
+        updateGate.minPartialIntervalMs = resolvedFrequentPushesEnabled() ? 1_200 : 2_500
     }
 
     nonisolated private static func sanitizeActivityText(_ raw: String, maxBytes: Int) -> String {
@@ -419,9 +445,13 @@ public final class LiveActivityController {
         }
     }
 
-    public func start(snapshot: CarPlaySurfaceSnapshot) {
+    public func start(
+        snapshot: CarPlaySurfaceSnapshot,
+        contentState: KhuuLiveActivityAttributes.ContentState? = nil
+    ) {
         guard isEnabled else { return }
-        guard activitiesEnabled() else {
+        resetCapabilityCache()
+        guard resolvedActivitiesEnabled() else {
             pendingStartSnapshot = nil
             needsForegroundStartRetry = false
             return
@@ -443,7 +473,7 @@ public final class LiveActivityController {
         pendingUpdate = nil
         updateGate.reset()
 
-        let initialState = Self.makeContentState(from: snapshot)
+        let initialState = contentState ?? Self.makeContentState(from: snapshot)
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
         lastSubmittedState = initialState
@@ -493,7 +523,7 @@ public final class LiveActivityController {
                     self.startStaleHeartbeat(activityId: requestedId)
                     if let pending = self.pendingStartSnapshot {
                         self.pendingStartSnapshot = nil
-                        self.update(snapshot: pending, immediate: true)
+                        self.update(snapshot: pending, immediate: true, contentState: nil)
                     }
                 } else {
                     // Prevent repeated Activity.request spam (e.g. if app is backgrounded).
@@ -509,14 +539,18 @@ public final class LiveActivityController {
         }
     }
 
-    public func update(snapshot: CarPlaySurfaceSnapshot, immediate: Bool = false) {
+    public func update(
+        snapshot: CarPlaySurfaceSnapshot,
+        immediate: Bool = false,
+        contentState: KhuuLiveActivityAttributes.ContentState? = nil
+    ) {
         guard isEnabled else {
             if activeActivityId != nil || isStarting {
                 end(finalSnapshot: snapshot)
             }
             return
         }
-        guard activitiesEnabled() else {
+        guard resolvedActivitiesEnabled() else {
             trailingTask?.cancel()
             trailingTask = nil
             pendingTrailingState = nil
@@ -529,10 +563,10 @@ public final class LiveActivityController {
             return
         }
 
-        let nextState = Self.makeContentState(from: snapshot)
+        let nextState = contentState ?? Self.makeContentState(from: snapshot)
         guard let activityId = activeActivityId else {
             if !suppressedByUserDismissal && !needsForegroundStartRetry {
-                start(snapshot: snapshot)
+                start(snapshot: snapshot, contentState: nextState)
             }
             return
         }
@@ -557,8 +591,9 @@ public final class LiveActivityController {
 
     /// Re-attempts a background-blocked `Activity.request` once the app becomes active again.
     public func retryStartIfNeeded(snapshot: CarPlaySurfaceSnapshot) {
+        resetCapabilityCache()
         guard isEnabled,
-              activitiesEnabled(),
+              resolvedActivitiesEnabled(),
               activeActivityId == nil,
               !isStarting,
               needsForegroundStartRetry,
@@ -601,7 +636,7 @@ public final class LiveActivityController {
                 try? await Task.sleep(for: .seconds(Self.heartbeatIntervalSeconds))
                 guard !Task.isCancelled, let self else { return }
                 guard self.isEnabled,
-                      self.capabilityStatus.activitiesEnabled,
+                      self.resolvedActivitiesEnabled(),
                       self.activeActivityId == activityId,
                       let state = self.lastSubmittedState else {
                     return

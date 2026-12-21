@@ -425,22 +425,58 @@ public final class LiveTurnBuffer: Sendable {
 
     /// Combines finalized input with any non-final provisional tail so draining/merging
     /// never silently drops spoken text that only arrived as provisional. Returns the
-    /// combined text and the raw string its uncertain spans were measured against.
-    private static func combinedInputText(_ turn: LiveTurnSnapshot) -> (text: String, spanBase: String?) {
+    /// combined text, the raw string its uncertain spans were measured against, and the
+    /// trimmed base text used to clamp span offsets.
+    private static func combinedInput(
+        _ turn: LiveTurnSnapshot
+    ) -> (text: String, spanBase: String, trimmedBase: String) {
         let rawInput = turn.input
         let trimmedInput = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawProvisional = turn.provisionalInput ?? ""
         let trimmedProvisional = rawProvisional.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedInput.isEmpty {
-            if trimmedProvisional.isEmpty { return ("", nil) }
-            return (trimmedProvisional, rawProvisional)
+            if trimmedProvisional.isEmpty { return ("", rawInput, "") }
+            return (trimmedProvisional, rawProvisional, trimmedProvisional)
         }
-        if trimmedProvisional.isEmpty { return (trimmedInput, rawInput) }
+        if trimmedProvisional.isEmpty { return (trimmedInput, rawInput, trimmedInput) }
         let separator = UncertainTextSegmenter.joinCommittedAndProvisional(
             committed: trimmedInput,
             provisional: trimmedProvisional
         ).separator
-        return (trimmedInput + separator + trimmedProvisional, rawInput)
+        return (trimmedInput + separator + trimmedProvisional, rawInput, trimmedInput)
+    }
+
+    /// Clamps uncertain spans to the trimmed input while preserving raw offsets relative
+    /// to `spanBase`. Clamping to `rawLimit` before subtracting `leadingTrimUtf16` avoids
+    /// shrinking spans that end in leading whitespace and prevents overflow for
+    /// `Int.min`/`Int.max` span bounds.
+    private static func adjustedUncertainSpans(
+        _ spans: [UncertainSpan],
+        spanBase: String,
+        trimmedBase: String,
+        offset: Int = 0
+    ) -> [UncertainSpan] {
+        let leadingTrimUtf16: Int
+        if !trimmedBase.isEmpty, let firstNonWs = spanBase.range(of: trimmedBase) {
+            leadingTrimUtf16 = spanBase.utf16.distance(from: spanBase.startIndex, to: firstNonWs.lowerBound)
+        } else {
+            leadingTrimUtf16 = 0
+        }
+        let spanLimit = trimmedBase.utf16.count
+        let rawLimit = spanLimit + leadingTrimUtf16
+        return spans.map { span in
+            let clampedStart = max(0, min(rawLimit, span.start))
+            let clampedEnd = max(clampedStart, max(0, min(rawLimit, span.end)))
+            let adjustedStart = max(0, min(spanLimit, clampedStart - leadingTrimUtf16))
+            let adjustedEnd = max(adjustedStart, min(spanLimit, clampedEnd - leadingTrimUtf16))
+            return UncertainSpan(
+                start: offset + adjustedStart,
+                end: offset + adjustedEnd,
+                text: span.text,
+                confidence: span.confidence,
+                isEntityOrNumber: span.isEntityOrNumber
+            )
+        }
     }
 
     public func completeTurnOrDrain(turnId: Int?, drainWhenMissing: Bool = false) -> LiveTurnSnapshot {
@@ -473,10 +509,17 @@ public final class LiveTurnBuffer: Sendable {
 
             if drained.count == 1 {
                 var only = drained[0]
-                let combined = Self.combinedInputText(only)
+                let combined = Self.combinedInput(only)
                 only.input = combined.text
                 only.provisionalInput = nil
                 only.output = combinedOutput
+                if let spans = only.uncertainSpans, !spans.isEmpty {
+                    only.uncertainSpans = Self.adjustedUncertainSpans(
+                        spans,
+                        spanBase: combined.spanBase,
+                        trimmedBase: combined.trimmedBase
+                    )
+                }
                 if only.sourceLang == nil || only.targetLang == nil {
                     only.sourceLang = nil
                     only.targetLang = nil
@@ -488,58 +531,22 @@ public final class LiveTurnBuffer: Sendable {
             var utf16Cursor = 0
             var inputParts: [String] = []
             for turn in drained {
-                let rawInput = turn.input
-                let trimmedInput = trimmed(rawInput)
-                let rawProvisional = turn.provisionalInput ?? ""
-                let trimmedProvisional = trimmed(rawProvisional)
-                let combinedText: String
-                let spanBase: String
-                let trimmedBase: String
-                if trimmedInput.isEmpty {
-                    guard !trimmedProvisional.isEmpty else { continue }
-                    combinedText = trimmedProvisional
-                    spanBase = rawProvisional
-                    trimmedBase = trimmedProvisional
-                } else if trimmedProvisional.isEmpty {
-                    combinedText = trimmedInput
-                    spanBase = rawInput
-                    trimmedBase = trimmedInput
-                } else {
-                    let separator = UncertainTextSegmenter.joinCommittedAndProvisional(
-                        committed: trimmedInput,
-                        provisional: trimmedProvisional
-                    ).separator
-                    combinedText = trimmedInput + separator + trimmedProvisional
-                    spanBase = rawInput
-                    trimmedBase = trimmedInput
-                }
-                let leadingTrimUtf16: Int
-                if !trimmedBase.isEmpty, let firstNonWs = spanBase.range(of: trimmedBase) {
-                    leadingTrimUtf16 = spanBase.utf16.distance(from: spanBase.startIndex, to: firstNonWs.lowerBound)
-                } else {
-                    leadingTrimUtf16 = 0
-                }
+                let combined = Self.combinedInput(turn)
+                let combinedText = combined.text
+                guard !combinedText.isEmpty else { continue }
                 if !inputParts.isEmpty { utf16Cursor += 1 }
                 let segmentStart = utf16Cursor
                 let segmentLen = combinedText.utf16.count
-                let spanLimit = trimmedBase.utf16.count
                 inputParts.append(combinedText)
-                if let spans = turn.uncertainSpans {
-                    for span in spans {
-                        let clampedSpanStart = max(0, min(spanLimit, span.start))
-                        let clampedSpanEnd = max(clampedSpanStart, min(spanLimit, span.end))
-                        let adjustedStart = max(0, clampedSpanStart - leadingTrimUtf16)
-                        let adjustedEnd = max(adjustedStart, clampedSpanEnd - leadingTrimUtf16)
-                        mergedSpans.append(
-                            UncertainSpan(
-                                start: segmentStart + adjustedStart,
-                                end: segmentStart + adjustedEnd,
-                                text: span.text,
-                                confidence: span.confidence,
-                                isEntityOrNumber: span.isEntityOrNumber
-                            )
+                if let spans = turn.uncertainSpans, !spans.isEmpty {
+                    mergedSpans.append(
+                        contentsOf: Self.adjustedUncertainSpans(
+                            spans,
+                            spanBase: combined.spanBase,
+                            trimmedBase: combined.trimmedBase,
+                            offset: segmentStart
                         )
-                    }
+                    )
                 }
                 utf16Cursor += segmentLen
             }
