@@ -7,7 +7,9 @@ import {
   buildSonioxTtsStreamConfig,
   buildSonioxTtsTextChunk,
   parseSonioxTtsServerMessage,
+  type SonioxTtsStreamConfigPayload,
 } from './shared/utils/sonioxFastLiveLogic.ts';
+import type { SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 
 export type SonioxRegion = 'eu' | 'global';
@@ -38,6 +40,24 @@ export function terminateSocketQuietly(ws: WebSocket): void {
   } catch {
     // Socket may already be terminated
   }
+}
+
+function sanitizeSonioxTtsConfigPayload(
+  config: SonioxTtsStreamConfigPayload
+): SonioxTtsStreamConfigPayload {
+  const record = { ...(config as unknown as Record<string, unknown>) };
+  delete record.api_key;
+  delete record.apiKey;
+  delete record.Authorization;
+  delete record.authorization;
+  return record as unknown as SonioxTtsStreamConfigPayload;
+}
+
+function defaultTtsWebSocketFactory(
+  url: string,
+  options: { headers: Record<string, string> }
+): WebSocket {
+  return new WebSocket(url, options);
 }
 
 interface PendingTtsPayload {
@@ -96,6 +116,7 @@ export interface SonioxTtsWebSocketClientOptions {
   initialRegion?: SonioxRegion;
   regionPreference?: 'auto' | 'eu' | 'global';
   candidateUrls?: string[];
+  webSocketFactory?: SonioxWebSocketFactory;
   connectTimeoutMs?: number;
   hedgeDelayMs?: number;
   pingIntervalMs?: number;
@@ -123,6 +144,7 @@ export class SonioxTtsWebSocketClient {
   private readonly isClosed: () => boolean;
   private readonly regionPreference: 'auto' | 'eu' | 'global';
   private readonly overrideCandidateUrls?: string[];
+  private readonly webSocketFactory: SonioxWebSocketFactory;
   private readonly connectTimeoutMs: number;
   private readonly hedgeDelayMs: number;
   private readonly pingIntervalMs: number;
@@ -148,6 +170,8 @@ export class SonioxTtsWebSocketClient {
     this.isClosed = options.isClosed;
     this.regionPreference = options.regionPreference ?? 'auto';
     this.overrideCandidateUrls = options.candidateUrls;
+    this.webSocketFactory =
+      options.webSocketFactory ?? defaultTtsWebSocketFactory;
     this.preferredEndpointIdx =
       this.regionPreference === 'global' ||
       (this.regionPreference !== 'eu' && options.initialRegion === 'global')
@@ -208,7 +232,7 @@ export class SonioxTtsWebSocketClient {
       }
 
       let settled = false;
-      const ws = new WebSocket(wsUrl, {
+      const ws = this.webSocketFactory(wsUrl, {
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
         },
@@ -540,7 +564,7 @@ export class SonioxTtsWebSocketClient {
     }
   }
 
-  private detachSocket(): void {
+  private detachSocket(graceful = false): void {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -549,7 +573,21 @@ export class SonioxTtsWebSocketClient {
     const prev = this.ws;
     this.ws = null;
     if (prev) {
-      terminateSocketQuietly(prev);
+      if (graceful && prev.readyState === WebSocket.OPEN) {
+        prev.removeAllListeners();
+        prev.on('error', () => {
+          // Ignore late errors during bounded graceful close
+        });
+        try {
+          // Cancel frames were queued synchronously above; send the WS close
+          // handshake after them instead of tearing the socket down abruptly.
+          prev.close(1000, 'Soniox TTS client closed');
+        } catch {
+          terminateSocketQuietly(prev);
+        }
+      } else {
+        terminateSocketQuietly(prev);
+      }
     }
   }
 
@@ -583,11 +621,13 @@ export class SonioxTtsWebSocketClient {
           {
             isConfig: true,
             raw: JSON.stringify(
-              buildSonioxTtsStreamConfig({
-                streamId: freshStreamId,
-                targetLang: stream.targetLang,
-                voice: stream.voice,
-              })
+              sanitizeSonioxTtsConfigPayload(
+                buildSonioxTtsStreamConfig({
+                  streamId: freshStreamId,
+                  targetLang: stream.targetLang,
+                  voice: stream.voice,
+                })
+              )
             ),
           },
           {
@@ -845,11 +885,13 @@ export class SonioxTtsWebSocketClient {
     const streamId = `${this.streamIdPrefix}-t${params.turnId}-${++this.streamSeq}`;
     const endImmediately = Boolean(params.textEnd);
     const configFrame = JSON.stringify(
-      buildSonioxTtsStreamConfig({
-        streamId,
-        targetLang: params.targetLang,
-        voice: params.voice,
-      })
+      sanitizeSonioxTtsConfigPayload(
+        buildSonioxTtsStreamConfig({
+          streamId,
+          targetLang: params.targetLang,
+          voice: params.voice,
+        })
+      )
     );
     const initialTextFrame = JSON.stringify(
       buildSonioxTtsTextChunk({
@@ -983,6 +1025,6 @@ export class SonioxTtsWebSocketClient {
   close(): void {
     this.closed = true;
     this.cancelAll();
-    this.detachSocket();
+    this.detachSocket(true);
   }
 }

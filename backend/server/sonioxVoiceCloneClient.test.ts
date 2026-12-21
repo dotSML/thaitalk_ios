@@ -228,12 +228,18 @@ test('createSonioxClonedVoice sends Bearer auth, sanitized multipart name, and W
 
       assert.equal(seenMethod, 'POST');
       assert.equal(seenPath, '/v1/voices');
+      assert.equal(seenPath.includes('api_key'), false);
       assert.equal(seenAuth, 'Bearer sx_test_key_01');
 
       const namePart = seenParts.find((p) => p.name === 'name');
       const filePart = seenParts.find((p) => p.name === 'file');
       assert.ok(namePart, 'Expected multipart name field');
       assert.ok(filePart, 'Expected multipart file field');
+      assert.equal(
+        seenParts.some((p) => p.name === 'api_key'),
+        false,
+        'REST multipart body must not carry api_key'
+      );
 
       const sentName = namePart.body.toString('utf8');
       assert.ok(sentName.length >= 1 && sentName.length <= 128);
