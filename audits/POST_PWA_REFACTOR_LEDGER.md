@@ -840,10 +840,24 @@ plus ledger/scripts/contracts/root configs.
 | `git diff --check` | **PASS** — no whitespace errors |
 | `git diff 2af6bbd -- contracts/fixtures/v1` | **EMPTY** — frozen v1 fixtures unchanged |
 
-**Remote macOS CI:** run `50700745238` **PASSED** for Wave 2B + Wave 1D locale fix
-(all `KhuuTests` + archive). Wave 3A, Wave 3B, and Wave 4 macOS CI runs are dispatched
-by the orchestrator after this commit; their results are to be appended after final
-dispatch. No local macOS archive/build was claimed.
+**Remote macOS CI verification (final):** run `50706505047` on `dd4350c`
+(`post-pwa-ci`, `workflow_dispatch publish_release=false`) **PASSED** both jobs:
+- `Contracts, Scripts & Backend Verification` — PASS (contracts, lint, full backend
+  tests, evals).
+- `Build & Unsigned IPA (macos-26 / Xcode 26)` — PASS (`swift test` 221 tests,
+  `KhuuTests` on iOS 26.2+ Simulator, Release archive + unsigned `Khuu.ipa`).
+- Downloaded artifact `Khuu-ipa` verified locally: 2.9 MB, SHA-256
+  `9c28ac64335f16fe0ad7a49eea6c5d96e82171aa5bfdf383fcf566a40d6ca48c`;
+  archive contains `Payload/Khuu.app/Khuu`, `Assets.car`,
+  `PlugIns/KhuuWidgets.appex`, all four NotoSansThai fonts, `en`/`et`/`th`
+  `lproj/{Pane,Walkie,Spine}.strings`, `CFBundleShortVersionString=1.9.88`,
+  `CFBundleVersion=97`, and `CFBundleURLSchemes=["khuu"]`.
+
+Earlier remote runs: `50700745238` PASSED for Wave 2B + Wave 1D locale fix;
+`50704274770` passed the macOS build/test/archive job for Wave 3A but its
+`verify-linux` job hit the flaky `unifiedLiveBridge` timing test fixed in Wave 4;
+the final run `50706505047` supersedes all earlier runs. No local macOS
+archive/build was claimed.
 
 ### 4.7 Final Commit SHA Map
 
@@ -864,8 +878,8 @@ each wave; amended/rebased final SHAs are:
 | Wave 2C | `refactor(wave-2c): prune PWA live-bridge flags, push service and unused endpoints` | `a3dbdba` |
 | Wave 3A | `refactor(wave-3a): split ConversationViewModel into observable session stores` | `de411b7` |
 | Wave 3B | `refactor(wave-3b): split WalkieViewModel and switch to native pairing links` | `ed7d803` |
-| Wave 4 | `refactor(wave-4): final integration, dead-code sweep and verification` | *(this commit; SHA not embeddable in itself)* |
+| Wave 4 | `refactor(wave-4): final integration, dead-code sweep and verification` | `dd4350c` |
 
-**Remote CI status:** run `50700745238` PASSED (Wave 2B + locale fix + full `KhuuTests`
-/archive). Wave 3A / Wave 3B / Wave 4 remote macOS CI results to be appended by the
-orchestrator after final dispatch.
+**Remote CI status:** run `50706505047` **PASSED** for `dd4350c` (contracts/backend
+verification + macOS `KhuuTests` + unsigned IPA archive; artifact verified — see
+§4.6). Follow-up audit-only commit records this final CI result in the ledger.
