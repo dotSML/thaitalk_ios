@@ -38,6 +38,8 @@ public final class ConversationViewModel {
 
     @ObservationIgnored private var activeManualFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var pendingManualFallback: PendingManualFallback?
+    @ObservationIgnored private var pendingManualStartId: UInt64 = 0
+    @ObservationIgnored private var manualStartSequence: UInt64 = 0
     @ObservationIgnored private var manualCompletionDeadlineTask: Task<Void, Never>?
     @ObservationIgnored private let manualFallbackDelayMs: UInt64
     @ObservationIgnored private let manualHardDeadlineMs: UInt64
@@ -636,6 +638,7 @@ public final class ConversationViewModel {
         isStartingAutoLive = true
         defer { isStartingAutoLive = false }
         isAutoLivePausedForOffline = false
+        invalidatePendingManualStart()
 
         if settings.liveModel == .appleOffline {
             let msg: String
@@ -735,7 +738,10 @@ public final class ConversationViewModel {
         case .denied:
             errorMessage = "Microphone access is required to record voice."
         case .undetermined:
-            Task { [weak self] in await self?.startManualTurn(for: speaker) }
+            let token = beginPendingManualStart()
+            Task { @MainActor [weak self] in
+                await self?.requestManualTurnStart(for: speaker, token: token)
+            }
         @unknown default:
             errorMessage = "Microphone access is required to record voice."
         }
@@ -746,16 +752,40 @@ public final class ConversationViewModel {
             finishManualTurn()
             return
         }
+        let token = beginPendingManualStart()
+        await requestManualTurnStart(for: speaker, token: token)
+    }
+
+    private func requestManualTurnStart(for speaker: LanguageCode, token: UInt64) async {
         let startGen = sessionGeneration
-        guard await ensureMicPermission() else {
+        let granted = await ensureMicPermission()
+        guard consumePendingManualStart(token), sessionGeneration == startGen else { return }
+        guard granted else {
             errorMessage = "Microphone access is required to record voice."
             return
         }
-        guard sessionGeneration == startGen else { return }
         startManualTurnWithGrantedPermission(for: speaker)
     }
 
+    private func beginPendingManualStart() -> UInt64 {
+        manualStartSequence &+= 1
+        pendingManualStartId = manualStartSequence
+        return pendingManualStartId
+    }
+
+    private func invalidatePendingManualStart() {
+        manualStartSequence &+= 1
+        pendingManualStartId = 0
+    }
+
+    private func consumePendingManualStart(_ token: UInt64) -> Bool {
+        guard pendingManualStartId == token else { return false }
+        pendingManualStartId = 0
+        return true
+    }
+
     private func startManualTurnWithGrantedPermission(for speaker: LanguageCode) {
+        invalidatePendingManualStart()
         let target = targetLanguage(for: speaker)
         let useLocalTurn = settings.liveModel == .appleOffline
             || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)
@@ -842,6 +872,7 @@ public final class ConversationViewModel {
     }
 
     public func finishManualTurn() {
+        invalidatePendingManualStart()
         guard liveMode == "manual", liveState == .speaking, let speaker = activeManualSpeaker else { return }
         let expectedGen = sessionGeneration
         transcriptStage.stopRecordingTimer()
@@ -930,6 +961,7 @@ public final class ConversationViewModel {
     }
 
     public func cancelManualTurn() {
+        invalidatePendingManualStart()
         guard liveMode == "manual" else { return }
         stopLiveSession()
     }
@@ -958,6 +990,7 @@ public final class ConversationViewModel {
     }
 
     private func stopLiveSession(flushPlayback: Bool, deactivateAudioSession: Bool) {
+        invalidatePendingManualStart()
         let hasPendingOrActiveLivePlayback = isPlayingLiveAudio
             || playbackProgressTracker.hasPendingTurns
             || audioEngine.hasPendingLivePlayback
@@ -1330,9 +1363,16 @@ public final class ConversationViewModel {
     }
 
     private nonisolated func handleCaptureFrameFromAudioThread(_ event: CaptureFrameEvent) {
-        let toSend = handshakeBuffer.acceptCapturedFrames(event.framesBase64)
-        for chunk in toSend {
-            ws.send(.audio(base64Pcm: chunk))
+        if !event.framesPCM16.isEmpty {
+            let toSendPCM16 = handshakeBuffer.acceptCapturedPCM16Frames(event.framesPCM16)
+            for chunk in toSendPCM16 {
+                ws.sendAudioPCM16(chunk)
+            }
+        } else if !event.framesBase64.isEmpty {
+            let toSend = handshakeBuffer.acceptCapturedFrames(event.framesBase64)
+            for chunk in toSend {
+                ws.send(.audio(base64Pcm: chunk))
+            }
         }
         guard event.shouldUpdateUI else { return }
         Task { @MainActor [weak self] in
@@ -1425,25 +1465,37 @@ public final class ConversationViewModel {
             refreshInboundAudioGate()
             if liveMode == "auto" {
                 updateLiveState(isMicMuted ? .muted : .listening)
-                handshakeBuffer.markReadyAndDrain(
+                handshakeBuffer.markReadyAndDrainPayloads(
                     deliverControl: {},
-                    sendAudio: { [weak self] chunks in
+                    sendAudioBase64: { [weak self] chunks in
                         guard let self else { return }
                         for chunk in chunks {
                             self.ws.send(.audio(base64Pcm: chunk))
+                        }
+                    },
+                    sendAudioPCM16: { [weak self] chunks in
+                        guard let self else { return }
+                        for chunk in chunks {
+                            self.ws.sendAudioPCM16(chunk)
                         }
                     }
                 )
                 syncCarPlaySurfaces(immediate: true)
             } else if liveMode == "manual" {
-                handshakeBuffer.markReadyAndDrain(
+                handshakeBuffer.markReadyAndDrainPayloads(
                     deliverControl: { [weak self] in
                         self?.ws.send(.activityStart)
                     },
-                    sendAudio: { [weak self] chunks in
+                    sendAudioBase64: { [weak self] chunks in
                         guard let self else { return }
                         for chunk in chunks {
                             self.ws.send(.audio(base64Pcm: chunk))
+                        }
+                    },
+                    sendAudioPCM16: { [weak self] chunks in
+                        guard let self else { return }
+                        for chunk in chunks {
+                            self.ws.sendAudioPCM16(chunk)
                         }
                     }
                 )

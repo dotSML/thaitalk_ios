@@ -2093,4 +2093,87 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.connectedOptions.count, 1)
     }
 
+
+    // MARK: - Sprint 4: First-use mic permission pending start guard
+
+    func testHoldReleaseDuringPendingMicPermissionAbortsOrphanManualTurn() async {
+        let (permissionRequests, permissionGate) = AsyncStream<CheckedContinuation<Bool, Never>>.makeStream()
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                _ = permissionGate.yield(continuation)
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let startTask = Task { @MainActor in
+            await vm.startManualTurn(for: .en)
+        }
+        var iterator = permissionRequests.makeAsyncIterator()
+        let pending = await iterator.next()
+        XCTAssertNotNil(pending)
+
+        // User releases hold while the OS permission dialog is still pending.
+        vm.finishManualTurn()
+        pending?.resume(returning: true)
+        await startTask.value
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+        XCTAssertTrue(env.ws.connectedOptions.isEmpty)
+        XCTAssertTrue(env.ws.sentFrames.isEmpty)
+    }
+
+    func testCancelDuringPendingMicPermissionAbortsOrphanManualTurn() async {
+        let (permissionRequests, permissionGate) = AsyncStream<CheckedContinuation<Bool, Never>>.makeStream()
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                _ = permissionGate.yield(continuation)
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let startTask = Task { @MainActor in
+            await vm.startManualTurn(for: .en)
+        }
+        var iterator = permissionRequests.makeAsyncIterator()
+        let pending = await iterator.next()
+        XCTAssertNotNil(pending)
+
+        vm.cancelManualTurn()
+        pending?.resume(returning: true)
+        await startTask.value
+
+        XCTAssertNil(vm.liveMode)
+        XCTAssertEqual(vm.liveState, .idle)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+        XCTAssertTrue(env.ws.connectedOptions.isEmpty)
+    }
+
+    func testPendingMicPermissionGrantedStartsManualTurnNormally() async {
+        let (permissionRequests, permissionGate) = AsyncStream<CheckedContinuation<Bool, Never>>.makeStream()
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                _ = permissionGate.yield(continuation)
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let startTask = Task { @MainActor in
+            await vm.startManualTurn(for: .en)
+        }
+        var iterator = permissionRequests.makeAsyncIterator()
+        let pending = await iterator.next()
+        pending?.resume(returning: true)
+        await startTask.value
+
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(vm.liveState, .speaking)
+        XCTAssertEqual(env.engine.startCaptureCount, 1)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+    }
+
 }

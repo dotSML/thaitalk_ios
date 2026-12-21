@@ -27,6 +27,8 @@ public enum SharedAirPodsSplitRouting {
 
 public struct CaptureFrameEvent: Sendable {
     public let framesBase64: [String]
+    /// Raw PCM16LE capture frames populated on the zero-copy hot path (`framesBase64` stays empty).
+    public let framesPCM16: [Data]
     public let sampleRate: Int
     public let frameRms: Double
     public let noiseFloor: Double
@@ -57,9 +59,11 @@ public struct CaptureFrameEvent: Sendable {
         speechConfidence: Double,
         rejectedNoiseConfidence: Double,
         isAmbientNoisy: Bool,
-        shouldUpdateUI: Bool = true
+        shouldUpdateUI: Bool = true,
+        framesPCM16: [Data] = []
     ) {
         self.framesBase64 = framesBase64
+        self.framesPCM16 = framesPCM16
         self.sampleRate = sampleRate
         self.frameRms = frameRms
         self.noiseFloor = noiseFloor
@@ -408,6 +412,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private var configReconfigureWorkItem: DispatchWorkItem?
     private var configuredAecIntent: Bool?
     private var captureRetryWorkItem: DispatchWorkItem?
+
+    // Owned exclusively by dspQueue
+    private var cachedSilencePCM16Data: [Int: Data] = [:]
 
     public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? {
         get { stateStore.withLockUnchecked { $0.onCaptureFrame } }
@@ -1710,6 +1717,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     scheduleCaptureRetryOnQueue(clearManualBuffer: clearManualBuffer)
                     return
                 }
+                rollbackFailedCaptureStartOnQueue()
                 emitEngineError("Microphone input format unavailable")
                 return
             }
@@ -1721,6 +1729,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 channels: 1,
                 interleaved: false
             ), let converter = Self.makeAudioConverter(from: hwFormat, to: targetFormat) else {
+                rollbackFailedCaptureStartOnQueue()
                 emitEngineError("Unable to initialize PCM resampler")
                 return
             }
@@ -1772,7 +1781,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         try eng.start()
                     }
                 } catch {
+                    rollbackFailedCaptureStartOnQueue()
                     emitEngineError("Audio capture failed: \(error.localizedDescription)")
+                    return
                 }
             }
             Self.logger.info("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
@@ -1782,7 +1793,50 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 scheduleCaptureRetryOnQueue(clearManualBuffer: clearManualBuffer)
                 return
             }
+            rollbackFailedCaptureStartOnQueue()
             emitEngineError("Audio capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Rolls back a failed capture start so a dead mic never leaves `isCapturing == true`
+    /// or a stale tap/DSP generation behind.
+    private func rollbackFailedCaptureStartOnQueue() {
+        captureRetryWorkItem?.cancel()
+        captureRetryWorkItem = nil
+        capture.removeTap(from: engine)
+        telemetry.resetAmbientAnalyzer()
+        capture.clearTapBufferPool()
+        speechGate.reset()
+        echoShield.reset()
+        let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
+            state.isCapturing = false
+            state.isMicModeProbeActive = false
+            state.captureGeneration &+= 1
+            state.pendingCaptureSamples.removeAll(keepingCapacity: false)
+            return state.captureGeneration
+        }
+        playback.resetSimultaneousDuckingOnQueue()
+        capture.scheduleDspResetAfterStop(nextGeneration: nextGen)
+        emitEngineStateChanged()
+    }
+
+    /// Internal test seam: simulates a non-retryable capture-start failure on `audioQueue`
+    /// and returns whether rollback cleared capture state and advanced the generation.
+    internal func simulateCaptureStartFailureForTesting(
+        errorMessage: String = "Audio capture failed"
+    ) -> (isCapturing: Bool, generationAdvanced: Bool) {
+        audioQueue.sync { () -> (isCapturing: Bool, generationAdvanced: Bool) in
+            let before = stateStore.withLockUnchecked { state -> UInt64 in
+                state.isCapturing = true
+                state.captureGeneration &+= 1
+                return state.captureGeneration
+            }
+            rollbackFailedCaptureStartOnQueue()
+            emitEngineError(errorMessage)
+            let after = stateStore.withLockUnchecked { state -> (Bool, UInt64) in
+                (state.isCapturing, state.captureGeneration)
+            }
+            return (isCapturing: after.0, generationAdvanced: after.1 > before)
         }
     }
 
@@ -1907,6 +1961,20 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         )
     }
 
+    /// Raw silence cache owned by `dspQueue` (mirrors AudioCapturePipeline's Base64 cache
+    /// without allocating Base64 strings on the live capture path).
+    private func cachedSilencePCM16OnDspQueue(sampleCount: Int) -> Data {
+        if let cached = cachedSilencePCM16Data[sampleCount] {
+            return cached
+        }
+        let generated = PCMCodec.silencePCM16Data(frameCount: sampleCount)
+        if cachedSilencePCM16Data.count > 8 {
+            cachedSilencePCM16Data.removeAll(keepingCapacity: true)
+        }
+        cachedSilencePCM16Data[sampleCount] = generated
+        return generated
+    }
+
     func processQueuedCaptureFramesOnDspQueue(generation: UInt64) {
         while true {
             let extracted: (
@@ -1980,9 +2048,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 forcedHoldUntilMs,
                 postPlaybackHoldRemainingMs > 0 ? nowMs + postPlaybackHoldRemainingMs : 0
             )
-            let encoded = PCMCodec.encodeFloat32ToInt16Base64WithMetrics(frame)
+            let encoded = PCMCodec.encodeFloat32ToInt16DataWithMetrics(frame)
             let frameRms = Double(encoded.rms)
-            let silence = capture.cachedSilenceBase64OnDspQueue(sampleCount: frame.count)
+            let silence = cachedSilencePCM16OnDspQueue(sampleCount: frame.count)
             let levelNorm = LiveAudioLevel.normalizedLevel(rms: frameRms)
             let speakerAudioPlaying = activeSpeakerAudibleBuffers > 0
             let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
@@ -1997,8 +2065,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
                 stateStore.withLockUnchecked { state in
                     let maxBytes = sampleRate * 2 * 60
-                    if state.manualCapturePCM.count + encoded.pcm16Data.count <= maxBytes {
-                        state.manualCapturePCM.append(encoded.pcm16Data)
+                    if state.manualCapturePCM.count + encoded.pcm16.count <= maxBytes {
+                        state.manualCapturePCM.append(encoded.pcm16)
                     }
                 }
 
@@ -2017,7 +2085,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
                 emitCaptureFrame(
                     CaptureFrameEvent(
-                        framesBase64: [encoded.base64],
+                        framesBase64: [],
                         sampleRate: sampleRate,
                         frameRms: frameRms,
                         noiseFloor: updatedFloor,
@@ -2031,7 +2099,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         speechConfidence: ambientSnap.speechConfidence,
                         rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
                         isAmbientNoisy: ambientSnap.isAmbientNoisy,
-                        shouldUpdateUI: updateUI
+                        shouldUpdateUI: updateUI,
+                        framesPCM16: [encoded.pcm16]
                     ),
                     generation: generation
                 )
@@ -2095,7 +2164,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
                 emitCaptureFrame(
                     CaptureFrameEvent(
-                        framesBase64: [silence],
+                        framesBase64: [],
                         sampleRate: sampleRate,
                         frameRms: frameRms,
                         noiseFloor: updatedFloor,
@@ -2109,17 +2178,18 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                         speechConfidence: ambientSnap.speechConfidence,
                         rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
                         isAmbientNoisy: ambientSnap.isAmbientNoisy,
-                        shouldUpdateUI: updateUI
+                        shouldUpdateUI: updateUI,
+                        framesPCM16: [silence]
                     ),
                     generation: generation
                 )
                 continue
             }
 
-            let gateResult = speechGate.evaluateFrame(
-                SpeechGateFrameInput(
-                    pcmBase64: encoded.base64,
-                    silenceBase64: silence,
+            let gateResult = speechGate.evaluateRawFrame(
+                SpeechGateRawFrameInput(
+                    pcm16: encoded.pcm16,
+                    silencePCM16: silence,
                     samplesLength: frame.count,
                     frameRms: frameRms,
                     noiseFloor: updatedFloor,
@@ -2149,9 +2219,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 modelOrPlaybackActive: modelOrPlaybackActive,
                 config: config
             )
-            var framesToSend = gateResult.framesToSend
+            var framesToSendPCM16 = gateResult.framesPCM16
             if isIdlePaused {
-                framesToSend = []
+                framesToSendPCM16 = []
             }
 
             let updateUI = telemetry.shouldEmitUIUpdate(
@@ -2164,7 +2234,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
             emitCaptureFrame(
                 CaptureFrameEvent(
-                    framesBase64: framesToSend,
+                    framesBase64: [],
                     sampleRate: sampleRate,
                     frameRms: frameRms,
                     noiseFloor: updatedFloor,
@@ -2178,7 +2248,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     speechConfidence: ambientSnap.speechConfidence,
                     rejectedNoiseConfidence: ambientSnap.rejectedNoiseConfidence,
                     isAmbientNoisy: ambientSnap.isAmbientNoisy,
-                    shouldUpdateUI: updateUI
+                    shouldUpdateUI: updateUI,
+                    framesPCM16: framesToSendPCM16
                 ),
                 generation: generation
             )

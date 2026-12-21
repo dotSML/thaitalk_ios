@@ -43,11 +43,16 @@ public struct ManualHandshakeHealth: Sendable, Equatable {
 
 /// Thread-safe bridge coordinating manual/auto turn audio buffering before WebSocket `ready`.
 public final class ManualHandshakeBuffer: @unchecked Sendable {
+    private enum BufferedPCMFrame: Sendable {
+        case base64(String)
+        case raw(Data)
+    }
+
     private struct State {
         var mode: String?
         var isReady: Bool = false
         var handshakeInProgress: Bool = false
-        var bufferedFrames: [String] = []
+        var bufferedFrames: [BufferedPCMFrame] = []
         var bufferedBytes: Int = 0
         var droppedFrames: Int = 0
         var droppedBytes: Int = 0
@@ -76,6 +81,24 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         var chunks: [String]
         var malformedFrames: Int
         var trimmedBytes: Int
+    }
+
+    private struct RawCoalesceResult {
+        var chunks: [Data]
+        var malformedFrames: Int
+        var trimmedBytes: Int
+    }
+
+    private enum DrainBatch {
+        case base64([String])
+        case raw([Data])
+    }
+
+    private static func byteCount(of frame: BufferedPCMFrame) -> Int {
+        switch frame {
+        case .base64(let value): return estimatedDecodedBytes(value)
+        case .raw(let data): return data.count
+        }
     }
 
     private static func coalesceFrames(_ frames: [String], maxBytes: Int = 6_400) -> CoalesceResult {
@@ -109,6 +132,43 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
             offset = end
         }
         return CoalesceResult(
+            chunks: output,
+            malformedFrames: malformedFrames,
+            trimmedBytes: trimmedBytes
+        )
+    }
+
+    private static func coalesceRawFrames(_ frames: [Data], maxBytes: Int = 6_400) -> RawCoalesceResult {
+        guard !frames.isEmpty else {
+            return RawCoalesceResult(chunks: [], malformedFrames: 0, trimmedBytes: 0)
+        }
+        var combined = Data()
+        var malformedFrames = 0
+        for frame in frames {
+            if !frame.isEmpty {
+                combined.append(frame)
+            } else {
+                malformedFrames += 1
+            }
+        }
+        let evenCount = combined.count - (combined.count % 2)
+        let trimmedBytes = combined.count - evenCount
+        guard evenCount > 0 else {
+            return RawCoalesceResult(
+                chunks: [],
+                malformedFrames: malformedFrames,
+                trimmedBytes: combined.count
+            )
+        }
+        let alignedMax = max(2, maxBytes - (maxBytes % 2))
+        var output: [Data] = []
+        var offset = 0
+        while offset < evenCount {
+            let end = min(evenCount, offset + alignedMax)
+            output.append(combined.subdata(in: offset..<end))
+            offset = end
+        }
+        return RawCoalesceResult(
             chunks: output,
             malformedFrames: malformedFrames,
             trimmedBytes: trimmedBytes
@@ -161,20 +221,133 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
             let byteCap = Self.maxBufferedBytes(for: state.mode)
             for frame in frames where !frame.isEmpty {
                 let frameBytes = Self.estimatedDecodedBytes(frame)
-                state.bufferedFrames.append(frame)
+                state.bufferedFrames.append(.base64(frame))
                 state.bufferedBytes += frameBytes
                 // Keep the newest pre-ready audio (evict oldest) so a slow ready/reconnect
                 // never clips the current utterance while replaying stale opening audio.
                 while state.bufferedFrames.count > frameCap
                     || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
                     let removed = state.bufferedFrames.removeFirst()
-                    let removedBytes = Self.estimatedDecodedBytes(removed)
+                    let removedBytes = Self.byteCount(of: removed)
                     state.bufferedBytes = max(0, state.bufferedBytes - removedBytes)
                     state.droppedFrames += 1
                     state.droppedBytes += removedBytes
                 }
             }
             return []
+        }
+    }
+
+    /// Raw PCM16LE pre-ready buffering: returns frames immediately once ready, otherwise
+    /// retains them without Base64 encode/decode churn.
+    public func acceptCapturedPCM16Frames(_ frames: [Data]) -> [Data] {
+        lock.withLock { state in
+            guard (state.mode == "manual" || state.mode == "auto"), !state.isReady else {
+                return frames
+            }
+            let frameCap = Self.maxBufferedFrames(for: state.mode)
+            let byteCap = Self.maxBufferedBytes(for: state.mode)
+            for frame in frames where !frame.isEmpty {
+                state.bufferedFrames.append(.raw(frame))
+                state.bufferedBytes += frame.count
+                while state.bufferedFrames.count > frameCap
+                    || (state.bufferedBytes > byteCap && state.bufferedFrames.count > 1) {
+                    let removed = state.bufferedFrames.removeFirst()
+                    let removedBytes = Self.byteCount(of: removed)
+                    state.bufferedBytes = max(0, state.bufferedBytes - removedBytes)
+                    state.droppedFrames += 1
+                    state.droppedBytes += removedBytes
+                }
+            }
+            return []
+        }
+    }
+
+    /// Drains buffered frames into coalesced contiguous payload batches. Caller holds lock.
+    private static func takeBatchesLocked(_ state: inout State) -> [DrainBatch] {
+        guard !state.bufferedFrames.isEmpty else {
+            state.bufferedBytes = 0
+            return []
+        }
+        let entries = state.bufferedFrames
+        state.bufferedFrames.removeAll(keepingCapacity: false)
+        state.bufferedBytes = 0
+        var batches: [DrainBatch] = []
+        var index = 0
+        while index < entries.count {
+            switch entries[index] {
+            case .base64(let first):
+                var run: [String] = [first]
+                index += 1
+                while index < entries.count, case .base64(let next) = entries[index] {
+                    run.append(next)
+                    index += 1
+                }
+                let result = coalesceFrames(run)
+                state.malformedFramesDropped += result.malformedFrames
+                state.droppedBytes += result.trimmedBytes
+                state.coalescedChunksSent += result.chunks.count
+                batches.append(.base64(result.chunks))
+            case .raw(let first):
+                var run: [Data] = [first]
+                index += 1
+                while index < entries.count, case .raw(let next) = entries[index] {
+                    run.append(next)
+                    index += 1
+                }
+                let result = coalesceRawFrames(run)
+                state.malformedFramesDropped += result.malformedFrames
+                state.droppedBytes += result.trimmedBytes
+                state.coalescedChunksSent += result.chunks.count
+                batches.append(.raw(result.chunks))
+            }
+        }
+        return batches
+    }
+
+    private func drainReadyPayloads(
+        deliverControl: () -> Void,
+        sendBase64: ([String]) -> Void,
+        sendPCM16: ([Data]) -> Void
+    ) {
+        var initialBatches: [DrainBatch]?
+        lock.withLock { state in
+            guard !state.isReady, !state.handshakeInProgress else { return }
+            state.handshakeInProgress = true
+            initialBatches = Self.takeBatchesLocked(&state)
+        }
+        guard let initialBatches else { return }
+
+        deliverControl()
+        if initialBatches.isEmpty {
+            sendBase64([])
+        } else {
+            for batch in initialBatches {
+                switch batch {
+                case .base64(let chunks): sendBase64(chunks)
+                case .raw(let chunks): sendPCM16(chunks)
+                }
+            }
+        }
+
+        while true {
+            var nextBatches: [DrainBatch]?
+            lock.withLock { state in
+                guard state.handshakeInProgress else { return }
+                if state.bufferedFrames.isEmpty {
+                    state.handshakeInProgress = false
+                    state.isReady = true
+                    return
+                }
+                nextBatches = Self.takeBatchesLocked(&state)
+            }
+            guard let nextBatches else { break }
+            for batch in nextBatches {
+                switch batch {
+                case .base64(let chunks): sendBase64(chunks)
+                case .raw(let chunks): sendPCM16(chunks)
+                }
+            }
         }
     }
 
@@ -185,43 +358,41 @@ public final class ManualHandshakeBuffer: @unchecked Sendable {
         deliverControl: () -> Void,
         sendAudio: ([String]) -> Void
     ) {
-        var initialChunks: [String]?
-        lock.withLock { state in
-            guard !state.isReady, !state.handshakeInProgress else { return }
-            state.handshakeInProgress = true
-            let result = Self.coalesceFrames(state.bufferedFrames)
-            state.bufferedFrames.removeAll(keepingCapacity: false)
-            state.bufferedBytes = 0
-            state.malformedFramesDropped += result.malformedFrames
-            state.droppedBytes += result.trimmedBytes
-            state.coalescedChunksSent += result.chunks.count
-            initialChunks = result.chunks
-        }
-        guard let initialChunks else { return }
-
-        deliverControl()
-        sendAudio(initialChunks)
-
-        while true {
-            var nextChunks: [String]?
-            lock.withLock { state in
-                guard state.handshakeInProgress else { return }
-                if state.bufferedFrames.isEmpty {
-                    state.handshakeInProgress = false
-                    state.isReady = true
-                    return
-                }
-                let result = Self.coalesceFrames(state.bufferedFrames)
-                state.bufferedFrames.removeAll(keepingCapacity: false)
-                state.bufferedBytes = 0
-                state.malformedFramesDropped += result.malformedFrames
-                state.droppedBytes += result.trimmedBytes
-                state.coalescedChunksSent += result.chunks.count
-                nextChunks = result.chunks
+        drainReadyPayloads(
+            deliverControl: deliverControl,
+            sendBase64: sendAudio,
+            sendPCM16: { chunks in
+                sendAudio(chunks.map { $0.base64EncodedString() })
             }
-            guard let nextChunks else { break }
-            sendAudio(nextChunks)
-        }
+        )
+    }
+
+    /// Raw PCM16LE drain: coalesced raw chunks go straight to `sendAudio` (zero Base64 work
+    /// when the pre-ready buffer only contains raw frames).
+    public func markReadyAndDrainPCM16(
+        deliverControl: () -> Void,
+        sendAudio: ([Data]) -> Void
+    ) {
+        drainReadyPayloads(
+            deliverControl: deliverControl,
+            sendBase64: { chunks in
+                sendAudio(chunks.compactMap { Data(base64Encoded: $0) })
+            },
+            sendPCM16: sendAudio
+        )
+    }
+
+    /// Dual-payload drain preserving FIFO order across legacy Base64 and raw PCM16 buffers.
+    public func markReadyAndDrainPayloads(
+        deliverControl: () -> Void,
+        sendAudioBase64: ([String]) -> Void,
+        sendAudioPCM16: ([Data]) -> Void
+    ) {
+        drainReadyPayloads(
+            deliverControl: deliverControl,
+            sendBase64: sendAudioBase64,
+            sendPCM16: sendAudioPCM16
+        )
     }
 }
 

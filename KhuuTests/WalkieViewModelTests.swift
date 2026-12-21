@@ -1391,4 +1391,37 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertEqual(env.engine.stopExportCount, 1)
         XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
     }
+
+    // MARK: - Sprint 4: First-use mic permission pending recording guard
+
+    func testFinishDuringPendingMicPermissionAbortsOrphanWalkieRecording() async {
+        let (permissionRequests, permissionGate) = AsyncStream<CheckedContinuation<Bool, Never>>.makeStream()
+        let env = makeEnv(micPermissionProvider: {
+            await withCheckedContinuation { continuation in
+                _ = permissionGate.yield(continuation)
+            }
+        })
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.createRoom()
+        vm.isWalkieVisible = true
+        let startTask = Task { @MainActor in
+            await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
+        }
+        var iterator = permissionRequests.makeAsyncIterator()
+        let pending = await iterator.next()
+        XCTAssertNotNil(pending)
+
+        // Hold release arrives while the first-use permission prompt is still pending.
+        await vm.finishVoiceRecording(speakerMemory: SpeakerMemory())
+        pending?.resume(returning: true)
+        await startTask.value
+
+        XCTAssertFalse(vm.isRecordingVoice)
+        XCTAssertFalse(vm.isSending)
+        XCTAssertEqual(env.engine.startCaptureCount, 0)
+        XCTAssertTrue(env.ws.presences.isEmpty)
+    }
+
 }

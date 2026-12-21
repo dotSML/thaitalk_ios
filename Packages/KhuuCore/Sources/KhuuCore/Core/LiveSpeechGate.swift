@@ -89,10 +89,83 @@ public struct SpeechGateFrameInput: Sendable {
     }
 }
 
+/// Raw PCM16LE input for the zero-copy capture hot path (no Base64 encode/decode).
+public struct SpeechGateRawFrameInput: Sendable {
+    public let pcm16: Data
+    public let silencePCM16: Data
+    public let samplesLength: Int
+    public let frameRms: Double
+    public let noiseFloor: Double
+    public let isProcessorSpeech: Bool
+    public let isRejectedNoise: Bool
+    public let playbackActive: Bool
+    public let simultaneousMode: Bool
+    public let nowMs: Double
+    public let frameDurationMs: Double?
+    public let sampleRate: Double
+    public let whisperSafe: Bool
+    public let aecConfirmedOn: Bool
+    public let coalescePreRoll: Bool
+    public let applyBoundaryFade: Bool
+    public let config: LiveSpeechGateConfig?
+
+    public init(
+        pcm16: Data,
+        silencePCM16: Data,
+        samplesLength: Int,
+        frameRms: Double,
+        noiseFloor: Double,
+        isProcessorSpeech: Bool = false,
+        isRejectedNoise: Bool = false,
+        playbackActive: Bool = false,
+        simultaneousMode: Bool = false,
+        nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
+        frameDurationMs: Double? = nil,
+        sampleRate: Double = 16_000,
+        whisperSafe: Bool = false,
+        aecConfirmedOn: Bool = true,
+        coalescePreRoll: Bool = true,
+        applyBoundaryFade: Bool = true,
+        config: LiveSpeechGateConfig? = nil
+    ) {
+        self.pcm16 = pcm16
+        self.silencePCM16 = silencePCM16
+        self.samplesLength = samplesLength
+        self.frameRms = frameRms
+        self.noiseFloor = noiseFloor
+        self.isProcessorSpeech = isProcessorSpeech
+        self.isRejectedNoise = isRejectedNoise
+        self.playbackActive = playbackActive
+        self.simultaneousMode = simultaneousMode
+        self.nowMs = nowMs
+        self.frameDurationMs = frameDurationMs
+        self.sampleRate = sampleRate
+        self.whisperSafe = whisperSafe
+        self.aecConfirmedOn = aecConfirmedOn
+        self.coalescePreRoll = coalescePreRoll
+        self.applyBoundaryFade = applyBoundaryFade
+        self.config = config
+    }
+}
+
 public struct SpeechGateFrameResult: Sendable, Equatable {
     public let framesToSend: [String]
+    /// Raw PCM16LE frames populated by `evaluateRawFrame(_:)` (no Base64 round-trip).
+    public let framesPCM16: [Data]
     public let gateOpen: Bool
     public let hasSpeechInTurn: Bool
+
+    public init(
+        framesToSend: [String],
+        framesPCM16: [Data] = [],
+        gateOpen: Bool,
+        hasSpeechInTurn: Bool
+    ) {
+        self.framesToSend = framesToSend
+        self.framesPCM16 = framesPCM16
+        self.gateOpen = gateOpen
+        self.hasSpeechInTurn = hasSpeechInTurn
+    }
 }
 
 /// Lossless pre-roll speech gate for hands-free Auto Live, matching `src/utils/liveSpeechGate.ts`.
@@ -106,8 +179,34 @@ public final class LiveSpeechGate: Sendable {
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
 
+    private struct FramePayload: Sendable, Equatable {
+        let pcm16: Data
+        let originalBase64: String?
+        let isDecodableBase64: Bool
+
+        static func raw(_ data: Data) -> FramePayload {
+            FramePayload(pcm16: data, originalBase64: nil, isDecodableBase64: true)
+        }
+
+        static func legacy(_ base64: String) -> FramePayload {
+            guard let decoded = Data(base64Encoded: base64) else {
+                return FramePayload(pcm16: Data(), originalBase64: base64, isDecodableBase64: false)
+            }
+            let canonical = decoded.base64EncodedString()
+            return FramePayload(
+                pcm16: decoded,
+                originalBase64: canonical == base64 ? nil : base64,
+                isDecodableBase64: true
+            )
+        }
+
+        var base64Representation: String {
+            originalBase64 ?? pcm16.base64EncodedString()
+        }
+    }
+
     private struct PreRollEntry: Sendable {
-        let pcmBase64: String
+        let payload: FramePayload
         let samples: Int
         /// True when an idle silence frame was already sent upstream for this captured audio.
         let sentAsSilence: Bool
@@ -246,35 +345,97 @@ public final class LiveSpeechGate: Sendable {
             guard let data = Data(base64Encoded: chunk) else { return chunks }
             let evenLen = data.count - (data.count % 2)
             if evenLen < 2 { return chunks }
-            decoded.append(evenLen == data.count ? data : data.prefix(evenLen))
+            decoded.append(evenLen == data.count ? data : Data(data.prefix(evenLen)))
             totalBytes += evenLen
         }
 
         guard decoded.count > 1, totalBytes >= 2 else { return chunks }
-        var combined = Data(capacity: totalBytes)
-        for part in decoded {
-            combined.append(part)
-        }
-        if totalBytes <= maxSingleFrameBytes {
-            return [combined.base64EncodedString()]
-        }
-        let splitBytes = (totalBytes / 4) * 2
-        if splitBytes < 2 || splitBytes >= totalBytes {
-            return [combined.base64EncodedString()]
-        }
-        return [
-            combined.subdata(in: 0..<splitBytes).base64EncodedString(),
-            combined.subdata(in: splitBytes..<totalBytes).base64EncodedString(),
-        ]
+        let coalesced = PCMCodec.coalescePCM16Chunks(decoded, maxChunkBytes: maxSingleFrameBytes)
+        return coalesced.map { $0.base64EncodedString() }
     }
 
     private enum EvalAction {
-        case direct(SpeechGateFrameResult)
-        case coalescePreRoll([String])
-        case boundaryFade(sampleRate: Double, hasSpeechInTurn: Bool)
+        case direct(frames: [FramePayload], gateOpen: Bool, hasSpeechInTurn: Bool)
+        case coalescePreRoll([FramePayload])
+        case boundaryFade(payload: FramePayload, sampleRate: Double, hasSpeechInTurn: Bool)
     }
 
+    private struct RawGateOutcome {
+        let frames: [FramePayload]
+        let gateOpen: Bool
+        let hasSpeechInTurn: Bool
+    }
+
+    private static func coalescePayloads(_ payloads: [FramePayload]) -> [FramePayload] {
+        // Preserve legacy passthrough behavior for invalid/non-canonical Base64 inputs.
+        if payloads.contains(where: { !$0.isDecodableBase64 }) {
+            return payloads
+        }
+        let raw = payloads.map(\.pcm16)
+        let coalesced = PCMCodec.coalescePCM16Chunks(raw, maxChunkBytes: Self.coalesceSingleMaxBytes)
+        if coalesced.count == raw.count, zip(coalesced, raw).allSatisfy({ $0 == $1 }) {
+            return payloads
+        }
+        return coalesced.map(FramePayload.raw)
+    }
+
+    /// Base64 compatibility wrapper. Decodes once, evaluates on the raw PCM16 engine, and
+    /// re-encodes outputs so existing callers/tests observe identical results.
     public func evaluateFrame(_ input: SpeechGateFrameInput) -> SpeechGateFrameResult {
+        let pcmPayload = FramePayload.legacy(input.pcmBase64)
+        let silencePayload = FramePayload.legacy(input.silenceBase64)
+        let rawInput = SpeechGateRawFrameInput(
+            pcm16: pcmPayload.pcm16,
+            silencePCM16: silencePayload.pcm16,
+            samplesLength: input.samplesLength,
+            frameRms: input.frameRms,
+            noiseFloor: input.noiseFloor,
+            isProcessorSpeech: input.isProcessorSpeech,
+            isRejectedNoise: input.isRejectedNoise,
+            playbackActive: input.playbackActive,
+            simultaneousMode: input.simultaneousMode,
+            nowMs: input.nowMs,
+            frameDurationMs: input.frameDurationMs,
+            sampleRate: input.sampleRate,
+            whisperSafe: input.whisperSafe,
+            aecConfirmedOn: input.aecConfirmedOn,
+            coalescePreRoll: input.coalescePreRoll,
+            applyBoundaryFade: input.applyBoundaryFade,
+            config: input.config
+        )
+        let outcome = evaluatePayloads(
+            rawInput,
+            pcmPayload: pcmPayload,
+            silencePayload: silencePayload
+        )
+        return SpeechGateFrameResult(
+            framesToSend: outcome.frames.map(\.base64Representation),
+            framesPCM16: [],
+            gateOpen: outcome.gateOpen,
+            hasSpeechInTurn: outcome.hasSpeechInTurn
+        )
+    }
+
+    /// Zero-copy raw PCM16LE path: no Base64 decode/encode allocations.
+    public func evaluateRawFrame(_ input: SpeechGateRawFrameInput) -> SpeechGateFrameResult {
+        let outcome = evaluatePayloads(
+            input,
+            pcmPayload: .raw(input.pcm16),
+            silencePayload: .raw(input.silencePCM16)
+        )
+        return SpeechGateFrameResult(
+            framesToSend: [],
+            framesPCM16: outcome.frames.map(\.pcm16),
+            gateOpen: outcome.gateOpen,
+            hasSpeechInTurn: outcome.hasSpeechInTurn
+        )
+    }
+
+    private func evaluatePayloads(
+        _ input: SpeechGateRawFrameInput,
+        pcmPayload: FramePayload,
+        silencePayload: FramePayload
+    ) -> RawGateOutcome {
         let pickNonNeg: @Sendable (Double?, Double?) -> Double? = { a, b in
             if let a, a.isFinite, a >= 0 { return a }
             if let b, b.isFinite, b >= 0 { return b }
@@ -393,7 +554,7 @@ public final class LiveSpeechGate: Sendable {
                 state.lastGateOpenAtMs = safeNowMs
 
                 if wasClosed && !state.preRoll.isEmpty {
-                    var flushed = state.preRoll.map(\.pcmBase64)
+                    var flushed = state.preRoll.map(\.payload)
                     // Only frames whose time was already represented by upstream silence add to
                     // the audio-clock debt. Frames captured during debt repayment were never sent.
                     for entry in state.preRoll where entry.sentAsSilence {
@@ -401,25 +562,21 @@ public final class LiveSpeechGate: Sendable {
                     }
                     state.preRoll.removeAll()
                     state.preRollSamples = 0
-                    flushed.append(input.pcmBase64)
+                    flushed.append(pcmPayload)
                     if input.coalescePreRoll {
                         return .coalescePreRoll(flushed)
                     }
                     return .direct(
-                        SpeechGateFrameResult(
-                            framesToSend: flushed,
-                            gateOpen: true,
-                            hasSpeechInTurn: true
-                        )
+                        frames: flushed,
+                        gateOpen: true,
+                        hasSpeechInTurn: true
                     )
                 }
 
                 return .direct(
-                    SpeechGateFrameResult(
-                        framesToSend: [input.pcmBase64],
-                        gateOpen: true,
-                        hasSpeechInTurn: true
-                    )
+                    frames: [pcmPayload],
+                    gateOpen: true,
+                    hasSpeechInTurn: true
                 )
             }
 
@@ -429,11 +586,9 @@ public final class LiveSpeechGate: Sendable {
                     state.phase = .open(hangoverRemainingMs: hangoverRemainingMs)
                     state.lastGateOpenAtMs = safeNowMs
                     return .direct(
-                        SpeechGateFrameResult(
-                            framesToSend: [input.pcmBase64],
-                            gateOpen: true,
-                            hasSpeechInTurn: state.phase.hasSpeechInTurn
-                        )
+                        frames: [pcmPayload],
+                        gateOpen: true,
+                        hasSpeechInTurn: state.phase.hasSpeechInTurn
                     )
                 }
             }
@@ -446,7 +601,11 @@ public final class LiveSpeechGate: Sendable {
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 
             if willApplyBoundaryFade {
-                return .boundaryFade(sampleRate: safeSampleRate, hasSpeechInTurn: state.phase.hasSpeechInTurn)
+                return .boundaryFade(
+                    payload: pcmPayload,
+                    sampleRate: safeSampleRate,
+                    hasSpeechInTurn: state.phase.hasSpeechInTurn
+                )
             }
 
             // Repay pre-roll audio sent ahead of real time by skipping idle silence frames.
@@ -462,7 +621,7 @@ public final class LiveSpeechGate: Sendable {
             } else {
                 state.preRoll.append(
                     PreRollEntry(
-                        pcmBase64: input.pcmBase64,
+                        payload: pcmPayload,
                         samples: safeSamples,
                         sentAsSilence: !skipIdleSilence
                     )
@@ -480,40 +639,43 @@ public final class LiveSpeechGate: Sendable {
 
             if skipIdleSilence {
                 return .direct(
-                    SpeechGateFrameResult(
-                        framesToSend: [],
-                        gateOpen: false,
-                        hasSpeechInTurn: state.phase.hasSpeechInTurn
-                    )
+                    frames: [],
+                    gateOpen: false,
+                    hasSpeechInTurn: state.phase.hasSpeechInTurn
                 )
             }
 
             return .direct(
-                SpeechGateFrameResult(
-                    framesToSend: [input.silenceBase64],
-                    gateOpen: false,
-                    hasSpeechInTurn: state.phase.hasSpeechInTurn
-                )
+                frames: [silencePayload],
+                gateOpen: false,
+                hasSpeechInTurn: state.phase.hasSpeechInTurn
             )
         }
 
         switch action {
-        case .direct(let result):
-            return result
+        case .direct(let frames, let gateOpen, let hasSpeechInTurn):
+            return RawGateOutcome(frames: frames, gateOpen: gateOpen, hasSpeechInTurn: hasSpeechInTurn)
         case .coalescePreRoll(let flushed):
-            return SpeechGateFrameResult(
-                framesToSend: Self.coalescePcm16Base64Chunks(flushed),
+            return RawGateOutcome(
+                frames: Self.coalescePayloads(flushed),
                 gateOpen: true,
                 hasSpeechInTurn: true
             )
-        case .boundaryFade(let sampleRate, let hasSpeechInTurn):
-            let faded = PCMCodec.applyFadeOutBase64(
-                input.pcmBase64,
-                fadeMs: Self.boundaryFadeMs,
-                sampleRate: sampleRate
-            )
-            return SpeechGateFrameResult(
-                framesToSend: [faded],
+        case .boundaryFade(let payload, let sampleRate, let hasSpeechInTurn):
+            let faded: FramePayload
+            if payload.isDecodableBase64 {
+                faded = .raw(
+                    PCMCodec.applyFadeOutPCM16(
+                        payload.pcm16,
+                        fadeMs: Self.boundaryFadeMs,
+                        sampleRate: sampleRate
+                    )
+                )
+            } else {
+                faded = payload
+            }
+            return RawGateOutcome(
+                frames: [faded],
                 gateOpen: false,
                 hasSpeechInTurn: hasSpeechInTurn
             )

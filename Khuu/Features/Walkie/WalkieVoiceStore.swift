@@ -288,6 +288,15 @@ public final class WalkieVoiceStore {
             recordingCapTask?.cancel()
             recordingCapTask = nil
         }
+        // Hold release while the first-use permission prompt is still in flight must abort the
+        // awaited start instead of launching an orphan recording once permission resolves.
+        if isStartingRecording && !isRecordingVoice {
+            recordingGeneration &+= 1
+            isStartingRecording = false
+            recordingCapTask?.cancel()
+            recordingCapTask = nil
+            return
+        }
         guard isRecordingVoice, let room = roomStore.room, let token = roomStore.activeMemberToken else { return }
         let expectedSession = roomStore.roomSessionId
         let expectedLease = audioEngineLease

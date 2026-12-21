@@ -1,5 +1,29 @@
 import Foundation
 
+public struct PCM16RawEncodeMetrics: Sendable, Equatable {
+    public let pcm16: Data
+    public let peak: Float
+    public let clippedSamples: Int
+    public let rms: Float
+
+    public init(
+        pcm16: Data,
+        peak: Float,
+        clippedSamples: Int,
+        rms: Float
+    ) {
+        self.pcm16 = pcm16
+        self.peak = peak
+        self.clippedSamples = clippedSamples
+        self.rms = rms
+    }
+
+    /// Convenience tuple matching the raw encode contract `(pcm16, rms, peak)`.
+    public var tuple: (pcm16: Data, rms: Double, peak: Double) {
+        (pcm16: pcm16, rms: Double(rms), peak: Double(peak))
+    }
+}
+
 public struct PCM16EncodeMetrics: Sendable, Equatable {
     public let base64: String
     public let pcm16Data: Data
@@ -108,7 +132,8 @@ public enum PCMCodec {
         return Float(sqrt(sumSq / Double(samples.count)))
     }
 
-    public static func encodeFloat32ToInt16Base64WithMetrics(_ samples: [Float]) -> PCM16EncodeMetrics {
+    /// Raw PCM16LE encode + metrics (no Base64 allocation). Hot path for live capture.
+    public static func encodeFloat32ToInt16DataWithMetrics(_ samples: [Float]) -> PCM16RawEncodeMetrics {
         var bytes = Data(count: samples.count * 2)
         var peak: Float = 0
         var clipped = 0
@@ -130,12 +155,22 @@ public enum PCMCodec {
         }
 
         let rms = samples.isEmpty ? 0 : Float(sqrt(sumSq / Double(samples.count)))
-        return PCM16EncodeMetrics(
-            base64: bytes.base64EncodedString(),
-            pcm16Data: bytes,
+        return PCM16RawEncodeMetrics(
+            pcm16: bytes,
             peak: peak,
             clippedSamples: clipped,
             rms: rms
+        )
+    }
+
+    public static func encodeFloat32ToInt16Base64WithMetrics(_ samples: [Float]) -> PCM16EncodeMetrics {
+        let raw = encodeFloat32ToInt16DataWithMetrics(samples)
+        return PCM16EncodeMetrics(
+            base64: raw.pcm16.base64EncodedString(),
+            pcm16Data: raw.pcm16,
+            peak: raw.peak,
+            clippedSamples: raw.clippedSamples,
+            rms: raw.rms
         )
     }
 
@@ -260,23 +295,28 @@ public enum PCMCodec {
         }
     }
 
-    public static func silenceBase64(sampleCount: Int) -> String {
-        let count = max(1, sampleCount)
-        return Data(count: count * 2).base64EncodedString()
+    /// Raw zeroed PCM16LE frame (`frameCount` samples = `frameCount * 2` bytes, minimum 1 sample).
+    public static func silencePCM16Data(frameCount: Int) -> Data {
+        let count = max(1, frameCount)
+        return Data(count: count * 2)
     }
 
-    public static func applyFadeOutBase64(
-        _ base64: String,
+    public static func silenceBase64(sampleCount: Int) -> String {
+        silencePCM16Data(frameCount: sampleCount).base64EncodedString()
+    }
+
+    /// Applies the cosine boundary fade-out directly on raw PCM16LE data.
+    public static func applyFadeOutPCM16(
+        _ pcm16: Data,
         fadeMs: Double = 15.0,
         sampleRate: Double = 16_000.0
-    ) -> String {
-        guard let decoded = Data(base64Encoded: base64) else { return base64 }
-        let sampleCount = decoded.count / 2
-        guard sampleCount > 0 else { return base64 }
+    ) -> Data {
+        let sampleCount = pcm16.count / 2
+        guard sampleCount > 0 else { return pcm16 }
         let safeFadeMs = (fadeMs.isFinite && fadeMs > 0) ? fadeMs : 15.0
         let safeSampleRate = (sampleRate.isFinite && sampleRate > 0) ? sampleRate : 16_000.0
         let fadeSamples = max(1, min(sampleCount, Int(jsRound((safeFadeMs / 1000.0) * safeSampleRate))))
-        var data = Data(decoded.prefix(sampleCount * 2))
+        var data = Data(pcm16.prefix(sampleCount * 2))
         let startIdx = sampleCount - fadeSamples
         data.withUnsafeMutableBytes { rawBuf in
             for k in 0..<fadeSamples {
@@ -289,7 +329,50 @@ public enum PCMCodec {
                 rawBuf.storeBytes(of: faded.littleEndian, toByteOffset: byteOffset, as: Int16.self)
             }
         }
-        return data.base64EncodedString()
+        return data
+    }
+
+    public static func applyFadeOutBase64(
+        _ base64: String,
+        fadeMs: Double = 15.0,
+        sampleRate: Double = 16_000.0
+    ) -> String {
+        guard let decoded = Data(base64Encoded: base64), decoded.count / 2 > 0 else { return base64 }
+        return applyFadeOutPCM16(decoded, fadeMs: fadeMs, sampleRate: sampleRate).base64EncodedString()
+    }
+
+    /// Losslessly coalesces raw PCM16LE chunks into one (or two balanced) sample-aligned frames.
+    public static func coalescePCM16Chunks(
+        _ chunks: [Data],
+        maxChunkBytes: Int = 6_400
+    ) -> [Data] {
+        guard chunks.count > 1 else { return chunks }
+        var decoded: [Data] = []
+        var totalBytes = 0
+
+        for chunk in chunks where !chunk.isEmpty {
+            let evenLen = chunk.count - (chunk.count % 2)
+            if evenLen < 2 { return chunks }
+            decoded.append(evenLen == chunk.count ? chunk : Data(chunk.prefix(evenLen)))
+            totalBytes += evenLen
+        }
+
+        guard decoded.count > 1, totalBytes >= 2 else { return chunks }
+        var combined = Data(capacity: totalBytes)
+        for part in decoded {
+            combined.append(part)
+        }
+        if totalBytes <= maxChunkBytes {
+            return [combined]
+        }
+        let splitBytes = (totalBytes / 4) * 2
+        if splitBytes < 2 || splitBytes >= totalBytes {
+            return [combined]
+        }
+        return [
+            combined.subdata(in: 0..<splitBytes),
+            combined.subdata(in: splitBytes..<totalBytes),
+        ]
     }
 
     public static func wrapPCM16AsWavData(pcmChunksBase64: [String], sampleRate: Int = 16_000) -> Data? {
