@@ -1689,3 +1689,388 @@ test('SonioxSttSession sendAudioPcm16 preserves upstream backpressure guard and 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('SonioxSttSession buffers and replays PCM and finalize frames across an asr_stall fresh recycle handshake', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const receivedBySocket: Array<
+    Array<{ isBinary: boolean; data: Buffer; text: string }>
+  > = [];
+  const secondHandshakeGate = { release: () => {} };
+  const secondHandshakeReady = new Promise<void>((resolve) => {
+    secondHandshakeGate.release = resolve;
+  });
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      const idx = sockets.length;
+      sockets.push(ws);
+      receivedBySocket.push([]);
+      ws.on('message', (raw, isBinary) => {
+        const data = rawDataToBuffer(raw);
+        const text = isBinary ? '' : data.toString('utf8');
+        receivedBySocket[idx]!.push({ isBinary, data, text });
+        if (isBinary || !text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+          if (idx === 0) {
+            ws.send(JSON.stringify({ type: 'pong' }));
+            setTimeout(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    tokens: [],
+                    total_audio_proc_ms: 1,
+                  })
+                );
+              }
+            }, 10);
+          } else if (idx === 1) {
+            void secondHandshakeReady.then(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong' }));
+              }
+            });
+          } else {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          }
+          return;
+        }
+        if (msg.type === 'ping') {
+          if (idx === 0) {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          } else if (idx === 1) {
+            void secondHandshakeReady.then(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong' }));
+              }
+            });
+          } else {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          }
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_asr_stall_replay',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'en-to-th',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 500,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 20,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      maxProcessingLagMs: 50,
+      refreshIdleDelayMs: 1,
+      maxRecoveryBufferFrames: 3,
+      maxBufferedBytes: 512_000,
+    });
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+
+    await waitForCondition(
+      () => sockets.length >= 1 && startPayloads.length >= 1,
+      1_000,
+      'first socket connected'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Pre-recycle frame on socket #1 (must NOT be replayed onto socket #2).
+    const preRecycleFrame = Buffer.alloc(640, 0x10);
+    session.sendAudioBase64(preRecycleFrame.toString('base64'));
+
+    // Drive persistent processing lag -> asr_stall fresh recycle.
+    const lagFrame = Buffer.alloc(640, 0x11);
+    for (let i = 0; i < 12; i++) {
+      session.sendAudioBase64(lagFrame.toString('base64'));
+    }
+    await waitForCondition(
+      () => sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'asr_stall replacement socket opened'
+    );
+
+    // Replacement handshake is held open: send 5 distinct PCM frames + finalize.
+    const queuedFrames = [0x41, 0x42, 0x43, 0x44, 0x45].map((fill) =>
+      Buffer.alloc(640, fill)
+    );
+    for (const frame of queuedFrames) {
+      session.sendAudioPcm16(frame);
+    }
+    assert.equal(session.sendFinalize(), true);
+
+    secondHandshakeGate.release();
+    await waitForCondition(
+      () =>
+        receivedBySocket[1]!.filter((m) => m.isBinary).length >= 2 &&
+        receivedBySocket[1]!.some(
+          (m) => !m.isBinary && m.text.includes('"type":"finalize"')
+        ),
+      2_000,
+      'replacement socket received replayed frames'
+    );
+
+    const replayedBinary = receivedBySocket[1]!
+      .filter((m) => m.isBinary)
+      .map((m) => m.data);
+    // Bounded by maxRecoveryBufferFrames=3: only the last 2 PCM frames + finalize survive.
+    assert.equal(replayedBinary.length, 2);
+    assert.equal(replayedBinary[0]!.equals(queuedFrames[3]!), true);
+    assert.equal(replayedBinary[1]!.equals(queuedFrames[4]!), true);
+    assert.equal(
+      replayedBinary.some((frame) => frame.equals(preRecycleFrame)),
+      false,
+      'pre-recycle audio must not be replayed'
+    );
+    const replayedFinalize = receivedBySocket[1]!.filter(
+      (m) => !m.isBinary && m.text.includes('"type":"finalize"')
+    );
+    assert.equal(replayedFinalize.length, 1);
+    assert.equal(startPayloads[1]?.reconnect_token, undefined);
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SonioxSttSession preserves and replays frames queued during drop recovery into the fresh fallback stream', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  const receivedByPath: Array<{
+    path: string;
+    messages: Array<{ isBinary: boolean; data: Buffer; text: string }>;
+  }> = [];
+  let port = 0;
+  let reconnectAttempts = 0;
+  let reconnectSocket: WebSocket | null = null;
+  const reconnectRejectGate = { release: () => {} };
+  const reconnectRejectReady = new Promise<void>((resolve) => {
+    reconnectRejectGate.release = resolve;
+  });
+  const freshHandshakeGate = { release: () => {} };
+  const freshHandshakeReady = new Promise<void>((resolve) => {
+    freshHandshakeGate.release = resolve;
+  });
+  let freshSocketCount = 0;
+
+  server.on('upgrade', (req, socket, head) => {
+    const path = new URL(req.url ?? '/', 'ws://127.0.0.1').pathname;
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      sockets.push(ws);
+      const record = {
+        path,
+        messages: [] as Array<{ isBinary: boolean; data: Buffer; text: string }>,
+      };
+      receivedByPath.push(record);
+      ws.on('message', (raw, isBinary) => {
+        const data = rawDataToBuffer(raw);
+        const text = isBinary ? '' : data.toString('utf8');
+        record.messages.push({ isBinary, data, text });
+        if (isBinary || !text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (path === '/reconnect' && msg.type === 'reconnect') {
+          reconnectAttempts += 1;
+          reconnectSocket = ws;
+          void reconnectRejectReady.then(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  error_code: 400,
+                  error_type: 'reconnect_failed',
+                  error_message:
+                    'The reconnect token is invalid or expired. Start a new stream.',
+                })
+              );
+              ws.close(1000);
+            }
+          });
+          return;
+        }
+        if (msg.model) {
+          if (path === '/transcribe-websocket' && freshSocketCount === 0) {
+            freshSocketCount += 1;
+            ws.send(
+              JSON.stringify({
+                type: 'reconnect',
+                reconnect_token: 'tok-expired',
+                reconnect_url: `ws://127.0.0.1:${port}/reconnect?r=expired`,
+              })
+            );
+          } else {
+            void freshHandshakeReady.then(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong' }));
+              }
+            });
+          }
+          return;
+        }
+        if (msg.type === 'ping') {
+          if (path === '/reconnect') return;
+          if (freshSocketCount === 0) {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          } else {
+            void freshHandshakeReady.then(() => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong' }));
+              }
+            });
+          }
+        }
+      });
+    });
+  });
+
+  port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_drop_replay',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'en-to-th',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 500,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      teardownTimeoutMs: 30,
+    });
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+    await waitForCondition(
+      () =>
+        sockets.length >= 1 &&
+        receivedByPath[0]!.messages.some((m) => m.text.includes('"model"')),
+      1_000,
+      'initial start'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Drop the initial socket -> native reconnect attempt begins and is held open.
+    sockets[0]!.terminate();
+    await waitForCondition(() => reconnectAttempts === 1, 2_000, 'reconnect attempt');
+
+    const duringRecovery = Buffer.alloc(640, 0x51);
+    session.sendAudioPcm16(duringRecovery);
+
+    // Reject native reconnect -> fresh fallback starts and its handshake is held.
+    reconnectRejectGate.release();
+    await waitForCondition(
+      () =>
+        receivedByPath.filter(
+          (r) =>
+            r.path === '/transcribe-websocket' &&
+            r.messages.some((m) => m.text.includes('"model"'))
+        ).length >= 2,
+      2_000,
+      'fresh fallback socket opened'
+    );
+    const freshRecord = receivedByPath.filter(
+      (r) =>
+        r.path === '/transcribe-websocket' &&
+        r.messages.some((m) => m.text.includes('"model"'))
+    )[1]!;
+
+    const duringFreshHandshake = Buffer.alloc(640, 0x52);
+    session.sendAudioPcm16(duringFreshHandshake);
+
+    freshHandshakeGate.release();
+    await waitForCondition(
+      () => freshRecord.messages.filter((m) => m.isBinary).length >= 2,
+      2_000,
+      'fresh socket received both queued frames'
+    );
+    const freshBinary = freshRecord.messages
+      .filter((m) => m.isBinary)
+      .map((m) => m.data);
+    assert.equal(freshBinary.length, 2);
+    assert.equal(freshBinary[0]!.equals(duringRecovery), true);
+    assert.equal(freshBinary[1]!.equals(duringFreshHandshake), true);
+    assert.ok(reconnectSocket !== null);
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

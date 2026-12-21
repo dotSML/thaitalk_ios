@@ -2262,13 +2262,23 @@ export async function connectUnifiedLiveBridge(
   });
 
   const triggerFinalize = (emitEmptyIfMissing: boolean) => {
-    if (closed || isAborted() || !sttSession.sendFinalize()) {
+    if (closed || isAborted()) {
       return;
     }
+    // During STT recycle/reconnect the active socket may be temporarily unavailable
+    // and `sendFinalize()` can return false. Never drop the finalize request: always
+    // arm the fallback flush timer and mark the lane pending so Done / audioStreamEnd
+    // still settles the turn instead of hanging the client.
+    const sent = sttSession.sendFinalize();
     awaitingFinalizeAck = true;
     awaitingFinalizeEmitEmpty = emitEmptyIfMissing;
     laneRouter.markPendingFlush();
     armFinalizeTimer(emitEmptyIfMissing);
+    if (!sent) {
+      console.warn(
+        '[UnifiedLiveBridge] Finalize could not be sent immediately (STT socket unavailable); armed fallback flush timer.'
+      );
+    }
   };
 
   const onSttPcmSent = (payload: Buffer, now: number): void => {
@@ -2358,19 +2368,42 @@ export async function connectUnifiedLiveBridge(
     },
     onCancelPlayback: (turnId?: number) => {
       if (closed) return;
-      for (const timer of agentTextCleanupTimers.values()) {
-        clearTimeout(timer);
+      if (typeof turnId === 'number' && turnId > 0) {
+        // Scope cleanup to the cancelled turn so concurrent/queued turns keep
+        // their agent_text echo-suppression offsets and ended markers intact.
+        clearAgentTextTimer(turnId);
+        const hadOpenAgentTextSegment =
+          agentTextSentCharsByTurn.has(turnId) &&
+          !agentTextEndedTurns.has(turnId);
+        if (hadOpenAgentTextSegment) {
+          sttSessionRef?.sendAgentText('', true);
+          markAgentTextEnded(turnId);
+        }
+        agentTextSentCharsByTurn.delete(turnId);
+        clientProgressSeenTurns.delete(turnId);
+        emittedAudioMsByTurn.delete(turnId);
+        serverCompletedTurnIds.delete(turnId);
+      } else {
+        for (const timer of agentTextCleanupTimers.values()) {
+          clearTimeout(timer);
+        }
+        agentTextCleanupTimers.clear();
+        let hasOpenAgentTextSegment = false;
+        for (const id of agentTextSentCharsByTurn.keys()) {
+          if (!agentTextEndedTurns.has(id)) {
+            hasOpenAgentTextSegment = true;
+            break;
+          }
+        }
+        if (hasOpenAgentTextSegment) {
+          sttSessionRef?.sendAgentText('', true);
+        }
+        agentTextSentCharsByTurn.clear();
+        agentTextEndedTurns.clear();
+        clientProgressSeenTurns.clear();
+        emittedAudioMsByTurn.clear();
+        serverCompletedTurnIds.clear();
       }
-      agentTextCleanupTimers.clear();
-      const hadAgentText = agentTextSentCharsByTurn.size > 0;
-      if (hadAgentText) {
-        sttSessionRef?.sendAgentText('', true);
-      }
-      agentTextSentCharsByTurn.clear();
-      agentTextEndedTurns.clear();
-      clientProgressSeenTurns.clear();
-      emittedAudioMsByTurn.clear();
-      serverCompletedTurnIds.clear();
       translator.onCancelPlayback(turnId);
     },
     onPlaybackProgress: (event: LivePlaybackProgressEvent) => {

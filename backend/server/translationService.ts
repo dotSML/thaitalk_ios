@@ -764,7 +764,7 @@ export async function streamLiveTextTranslation(
       ? Math.max(0, Math.min(2, params.temperature))
       : undefined;
 
-  let streamedAny = false;
+  let deliveredAnyOutput = false;
   const runStreamModel = async (attempt: {
     provider: LiveLlmProvider;
     model: string;
@@ -914,7 +914,6 @@ export async function streamLiveTextTranslation(
             firstDeltaAt = Date.now();
           }
           receivedTextInAttempt = true;
-          streamedAny = true;
           fullText += delta;
           pendingDeltas.push(delta);
         }
@@ -928,6 +927,7 @@ export async function streamLiveTextTranslation(
       }
       for (const delta of pendingDeltas) {
         params.onTextDelta(delta);
+        deliveredAnyOutput = true;
       }
       pendingDeltas.length = 0;
       return {
@@ -976,7 +976,7 @@ export async function streamLiveTextTranslation(
       primaryErr.message === 'Empty streaming translation response.';
     if (
       hasFallback &&
-      !streamedAny &&
+      !deliveredAnyOutput &&
       !params.signal?.aborted &&
       !params.isAborted?.() &&
       (isEmptyPrimary || shouldFallbackTranslationError(primaryErr))
@@ -1778,8 +1778,17 @@ export async function synthesizeNativeSpeech(
       throw err;
     }
 
-    if (!isModelCompatOrEmpty) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+    const isFastFailStatusError =
+      /\b(?:429|500|502|503|504|529)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|OVERLOADED|overloaded_error|rate_limit_error|high demand/i.test(
+        errMsg
+      );
+    // When switching straight to a different fallback TTS model after a fast-fail
+    // 429/5xx, skip the backoff sleep; otherwise wait abortably before retrying.
+    const shouldWaitBeforeRetry =
+      !isModelCompatOrEmpty &&
+      !(!isSameModelRetry && isFastFailStatusError);
+    if (shouldWaitBeforeRetry) {
+      await waitAbortableMs(350, params.signal);
       if (params.signal?.aborted) {
         throw err;
       }

@@ -487,7 +487,7 @@ test('streamLiveTextTranslation supports Neon->Helium fallback with string think
   assert.equal(deltas.join(''), '');
 });
 
-test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, honors fallbackProvider: null, and blocks fallback on 400/401/403 or post-first-delta', async () => {
+test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, honors fallbackProvider: null, blocks fallback on 400/401/403, and heals mid-stream failures before any delta is delivered', async () => {
   // 1. Haiku 529 before first delta -> falls back to Gemini 4 Helium
   const geminiCalls: string[] = [];
   const deltas1: string[] = [];
@@ -568,31 +568,31 @@ test('streamLiveTextTranslation supports Haiku->Helium cross-provider fallback, 
     assert.equal(fbCalls, 0);
   }
 
-  // 4. Mid-stream 529 AFTER first delta must NOT fall back
+  // 4. Mid-stream 529 AFTER a yielded-but-undelivered delta heals via fallback
   let postDeltaFbCalls = 0;
-  await assert.rejects(
-    () =>
-      streamLiveTextTranslation({
-        systemInstruction: 'BASE',
-        turnPrompt: 'Hi',
-        primaryProvider: 'anthropic',
-        primaryModel: 'claude-haiku-5-5',
-        fallbackProvider: 'gemini',
-        fallbackModel: 'gemini-4-helium',
-        onTextDelta: () => {},
-        anthropicStreamOpener: async () =>
-          (async function* () {
-            yield 'สวัสดี';
-            throw new Error('Anthropic API (529 overloaded_error): Overloaded');
-          })(),
-        aiClient: makeMockAiClient(async () => {
-          postDeltaFbCalls += 1;
-          return createFakeStream(['never']);
-        }),
-      }),
-    /529 overloaded_error/
-  );
-  assert.equal(postDeltaFbCalls, 0);
+  const postDeltaDeltas: string[] = [];
+  const healedRes = await streamLiveTextTranslation({
+    systemInstruction: 'BASE',
+    turnPrompt: 'Hi',
+    primaryProvider: 'anthropic',
+    primaryModel: 'claude-haiku-5-5',
+    fallbackProvider: 'gemini',
+    fallbackModel: 'gemini-4-helium',
+    onTextDelta: (d) => postDeltaDeltas.push(d),
+    anthropicStreamOpener: async () =>
+      (async function* () {
+        yield 'สวัสดี';
+        throw new Error('Anthropic API (529 overloaded_error): Overloaded');
+      })(),
+    aiClient: makeMockAiClient(async () => {
+      postDeltaFbCalls += 1;
+      return createFakeStream(['สวัสดีครับ']);
+    }),
+  });
+  assert.equal(postDeltaFbCalls, 1);
+  assert.equal(healedRes.usedFallback, true);
+  assert.equal(healedRes.fullText, 'สวัสดีครับ');
+  assert.deepEqual(postDeltaDeltas, ['สวัสดีครับ']);
 });
 
 test('streamLiveTextTranslation shedLoad steps gemini-4-neon -> gemini-4-helium (MINIMAL) and gemini-4-helium (LOW) -> MINIMAL with graceful fallback', async () => {
@@ -2530,4 +2530,113 @@ test('generateNativeTranslation register repair still fails closed when repaired
   });
   assert.equal(calls, 2);
   assert.equal(res.translation, 'ขอบคุณค่ะ');
+});
+
+test('streamLiveTextTranslation blocks fallback once validated deltas were delivered to the caller', async () => {
+  let fallbackCalls = 0;
+  const deltas: string[] = [];
+  await assert.rejects(
+    () =>
+      streamLiveTextTranslation({
+        systemInstruction: 'BASE',
+        turnPrompt: 'Hi',
+        primaryProvider: 'anthropic',
+        primaryModel: 'claude-haiku-5-5',
+        fallbackProvider: 'gemini',
+        fallbackModel: 'gemini-4-helium',
+        onTextDelta: (delta) => deltas.push(delta),
+        anthropicStreamOpener: async () =>
+          (async function* () {
+            yield '   ';
+          })(),
+        aiClient: makeMockAiClient(async () => {
+          fallbackCalls += 1;
+          return createFakeStream(['never']);
+        }),
+      }),
+    /Empty streaming translation response/
+  );
+  assert.equal(fallbackCalls, 0, 'delivered deltas must block fallback');
+  assert.deepEqual(deltas, ['   ']);
+});
+
+test('synthesizeNativeSpeech aborts retry backoff promptly when the signal aborts', async () => {
+  const ac = new AbortController();
+  let calls = 0;
+  const startedAt = Date.now();
+  const abortTimer = setTimeout(() => ac.abort(new Error('cancelled during backoff')), 20);
+  try {
+    await assert.rejects(
+      () =>
+        synthesizeNativeSpeech({
+          text: 'สวัสดีครับ',
+          targetLang: 'th',
+          tone: 'polite',
+          signal: ac.signal,
+          aiClient: {
+            models: {
+              generateContent: async () => {
+                calls += 1;
+                throw new Error('503 UNAVAILABLE');
+              },
+            },
+          },
+        }),
+      /503 UNAVAILABLE/
+    );
+  } finally {
+    clearTimeout(abortTimer);
+  }
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(calls, 1);
+  assert.ok(
+    elapsedMs < 280,
+    `Expected abortable backoff to reject promptly, took ${elapsedMs}ms`
+  );
+});
+
+test('synthesizeNativeSpeech skips the 350ms backoff on fast-fail 429/5xx when switching to a different fallback TTS model', async () => {
+  const calls: string[] = [];
+  const startedAt = Date.now();
+  const wav = await synthesizeNativeSpeech({
+    text: 'Hello there',
+    targetLang: 'en',
+    tone: 'casual',
+    aiClient: {
+      models: {
+        generateContent: (async (req: unknown) => {
+          const model = (req as { model: string }).model;
+          calls.push(model);
+          if (calls.length === 1) {
+            throw new Error('503 UNAVAILABLE');
+          }
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'audio/l16;rate=24000',
+                        data: Buffer.alloc(4800, 0x33).toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }) as unknown as NonNullable<
+          SynthesizeNativeSpeechParams['aiClient']
+        >['models']['generateContent'],
+      },
+    },
+  });
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(wav.length > 0);
+  assert.deepEqual(calls, ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']);
+  assert.ok(
+    elapsedMs < 250,
+    `Expected fast-fail fallback without 350ms sleep, took ${elapsedMs}ms`
+  );
 });

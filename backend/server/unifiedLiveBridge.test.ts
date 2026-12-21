@@ -62,6 +62,10 @@ async function closeServer(server: http.Server): Promise<void> {
   });
 }
 
+function maskLoopbackEphemeralPorts(message: string): string {
+  return message.replace(/127\.0\.0\.1:\d+/g, '127.0.0.1:PORT');
+}
+
 function makeBaseParams(
   overrides: Partial<SonioxLiveSessionParams> = {}
 ): SonioxLiveSessionParams {
@@ -780,7 +784,9 @@ test('Pro Live fails over EU 401 -> Global on STT+TTS, preserves transient over 
           sttHedgeDelayMs: 40,
         }),
       (err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = maskLoopbackEphemeralPorts(
+          err instanceof Error ? err.message : String(err)
+        );
         assert.match(msg, /503/);
         assert.doesNotMatch(msg, /401/);
         return true;
@@ -6444,7 +6450,9 @@ test('Fast Live sends JSON ping (not keepalive), emits onTurnProgress, recycles 
           sttHedgeDelayMs: 60,
         }),
       (err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = maskLoopbackEphemeralPorts(
+          err instanceof Error ? err.message : String(err)
+        );
         assert.match(msg, /timed out/i, `Expected transient timeout error, got: ${msg}`);
         assert.doesNotMatch(msg, /401/);
         return true;
@@ -7470,8 +7478,9 @@ test('Unified Live (gemini-4-live) preserves transient primary error when backup
     }
 
     assert.ok(caughtErr);
-    assert.match(caughtErr.message, /503/);
-    assert.doesNotMatch(caughtErr.message, /401/);
+    const maskedCaughtErr = maskLoopbackEphemeralPorts(caughtErr.message);
+    assert.match(maskedCaughtErr, /503/);
+    assert.doesNotMatch(maskedCaughtErr, /401/);
   } finally {
     await closeServer(primaryServer);
     await closeServer(backupServer);
@@ -11381,4 +11390,214 @@ test('attachBinaryAudioSupport sends KPA1 PCM zero-copy to controllers with send
   });
   assert.deepEqual(fallbackBase64, [pcm.toString('base64')]);
   assert.equal(Buffer.from(fallbackBase64[0]!, 'base64').equals(pcm), true);
+});
+
+test('Manual Done still arms fallback flush and settles turnComplete when finalize send fails during STT unavailability', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let finalizeFramesReceived = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          finalizeFramesReceived += 1;
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_finalize_fallback',
+      params: makeFastBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      webSocketFactory: (url, opts) => {
+        const ws = new WebSocket(url, opts);
+        const originalSend = ws.send.bind(ws);
+        ws.send = ((data: Parameters<WebSocket['send']>[0], ...args: unknown[]) => {
+          if (typeof data === 'string' && data.includes('"type":"finalize"')) {
+            throw new Error('simulated finalize send failure');
+          }
+          return (originalSend as (...sendArgs: unknown[]) => void)(
+            data,
+            ...args
+          );
+        }) as WebSocket['send'];
+        return ws;
+      },
+      manualFinalizeFallbackMs: 80,
+      manualFinalizeSettleMs: 20,
+      manualFinalizeMaxSettleMs: 60,
+      manualFinalizeWaitEmptyMs: 100,
+    });
+    assert.ok(sttWs, 'Expected STT websocket to connect');
+
+    controller.onActivityEnd();
+    await waitForCondition(
+      () => completes.length === 1,
+      1_500,
+      'fallback finalize settlement after sendFinalize failure'
+    );
+    assert.equal(completes[0]?.empty, true);
+    assert.equal(finalizeFramesReceived, 0);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets and ignores late progress for the cancelled turn', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const receivedFrames: Array<Record<string, unknown>> = [];
+  let sttWs: WebSocket | null = null;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        receivedFrames.push(msg);
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_scoped_cancel',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttVerifyTimeoutMs: 100,
+      sttPingIntervalMs: 10_000,
+    });
+    assert.ok(sttWs, 'Expected STT websocket to connect');
+
+    const agentFrames = () =>
+      receivedFrames.filter((frame) => frame.type === 'agent_text');
+    const turn2Text = 'ขอบคุณมากครับ';
+
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'สวัสดีครับ',
+      playedMs: 300,
+      durationMs: 1000,
+      characterIndex: 2,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length === 1,
+      1_000,
+      'turn 1 agent_text chunk'
+    );
+
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: turn2Text,
+      playedMs: 200,
+      durationMs: 1000,
+      characterIndex: 3,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length === 2,
+      1_000,
+      'turn 2 agent_text chunk'
+    );
+    const rawTurn2FirstChunk = agentFrames()[1]?.text;
+    if (typeof rawTurn2FirstChunk !== 'string' || rawTurn2FirstChunk.length === 0) {
+      throw new Error('Expected turn 2 agent_text chunk text');
+    }
+    const turn2FirstChunk = rawTurn2FirstChunk;
+
+    // Scoped cancel of turn 1 closes only turn 1's open agent_text segment.
+    controller.onCancelPlayback?.(1);
+    await waitForCondition(
+      () => agentFrames().length === 3,
+      1_000,
+      'turn 1 scoped cancel segment end'
+    );
+    assert.equal(agentFrames()[2]?.end_of_segment, true);
+    assert.equal(agentFrames()[2]?.text, '');
+
+    // Late playback progress for the cancelled turn must be ignored.
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'สวัสดีครับ',
+      playedMs: 900,
+      durationMs: 1000,
+      characterIndex: 9,
+      audioEnded: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(agentFrames().length, 3);
+
+    // Turn 2's sent-character offset survived the scoped cancel: only the
+    // remaining suffix is emitted, then its own end_of_segment trailer.
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: turn2Text,
+      playedMs: 1000,
+      durationMs: 1000,
+      characterIndex: turn2Text.length,
+      audioEnded: true,
+    });
+    await waitForCondition(
+      () => agentFrames().length === 5,
+      1_000,
+      'turn 2 remaining suffix + segment end'
+    );
+    assert.equal(agentFrames()[3]?.end_of_segment, false);
+    assert.equal(agentFrames()[3]?.text, turn2Text.slice(turn2FirstChunk.length));
+    assert.equal(agentFrames()[4]?.end_of_segment, true);
+    assert.equal(agentFrames()[4]?.text, '');
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
 });

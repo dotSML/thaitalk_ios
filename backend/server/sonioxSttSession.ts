@@ -929,6 +929,7 @@ export class SonioxSttSession implements LiveSttSession {
   private outboundSeq = 0;
   private outboundBuffer: BufferedOutboundFrame[] = [];
   private outboundBufferBytes = 0;
+  private freshReplayFromSeq: number | null = null;
   private pendingPingAcks: number[] = [];
   private receivedFinished = false;
   private nativeRecoveryInFlight = false;
@@ -1166,6 +1167,7 @@ export class SonioxSttSession implements LiveSttSession {
     this.outboundSeq = 0;
     this.outboundBuffer = [];
     this.outboundBufferBytes = 0;
+    this.freshReplayFromSeq = null;
     this.pendingPingAcks = [];
     this.receivedFinished = false;
     this.nativeRecoveryInFlight = false;
@@ -1189,6 +1191,41 @@ export class SonioxSttSession implements LiveSttSession {
     return seq;
   }
 
+  private beginFreshReplayCapture(): void {
+    if (this.freshReplayFromSeq === null) {
+      this.freshReplayFromSeq = this.outboundSeq + 1;
+    }
+  }
+
+  private appendQueuedOutboundFrame(payload: string | Buffer): number {
+    this.beginFreshReplayCapture();
+    return this.appendOutboundRecoveryFrame(payload);
+  }
+
+  private takeFreshReplayFrames(): BufferedOutboundFrame[] {
+    if (this.freshReplayFromSeq === null) return [];
+    const minSeq = this.freshReplayFromSeq;
+    const frames = this.outboundBuffer.filter((frame) => frame.seq >= minSeq);
+    this.freshReplayFromSeq = null;
+    return frames;
+  }
+
+  /**
+   * Resets native-reconnect metadata while retaining frames that were accepted
+   * while no STT socket was open (fresh recycle / drop-recovery fallback), so
+   * `installFreshConnection` can replay them onto the replacement socket.
+   */
+  private resetRecoveryStatePreservingQueuedFrames(): void {
+    const preserved = this.takeFreshReplayFrames();
+    this.resetRecoveryState();
+    if (preserved.length > 0) {
+      this.freshReplayFromSeq = 1;
+      for (const frame of preserved) {
+        this.appendOutboundRecoveryFrame(frame.payload);
+      }
+    }
+  }
+
   private canQueueDuringNativeRecovery(): boolean {
     return (
       this.nativeRecoveryInFlight &&
@@ -1196,6 +1233,14 @@ export class SonioxSttSession implements LiveSttSession {
       !this.isAborted() &&
       typeof this.reconnectToken === 'string' &&
       this.reconnectToken.length > 0
+    );
+  }
+
+  private canQueueDuringReconnect(): boolean {
+    if (this.closed || this.isAborted()) return false;
+    if (this.canQueueDuringNativeRecovery()) return true;
+    return (
+      this.recycleInFlight && this.activeWs.readyState !== WebSocket.OPEN
     );
   }
 
@@ -1223,7 +1268,7 @@ export class SonioxSttSession implements LiveSttSession {
 
   private gateUpstreamAudioSend(): { accepted: boolean; wsOpen: boolean } {
     const wsOpen = this.activeWs.readyState === WebSocket.OPEN;
-    if (!wsOpen && !this.canQueueDuringNativeRecovery()) {
+    if (!wsOpen && !this.canQueueDuringReconnect()) {
       return { accepted: false, wsOpen };
     }
     if (wsOpen && this.activeWs.bufferedAmount > this.maxBufferedBytes) {
@@ -1250,9 +1295,9 @@ export class SonioxSttSession implements LiveSttSession {
         this.activeWs.send(payload);
         this.appendOutboundRecoveryFrame(payload);
       } else {
-        // Native stream recovery is in flight: retain audio at its stream
-        // message number so it is replayed after `reconnected`.
-        this.appendOutboundRecoveryFrame(payload);
+        // Reconnect/recycle handshake is in flight: retain audio so it is
+        // replayed either after `reconnected` or onto the fresh socket.
+        this.appendQueuedOutboundFrame(payload);
       }
       this.audioSentBytes += evenByteLength;
       const now = Date.now();
@@ -1302,8 +1347,8 @@ export class SonioxSttSession implements LiveSttSession {
     if (this.closed || this.isAborted()) return false;
     const payload = JSON.stringify({ type: 'finalize' });
     if (this.activeWs.readyState !== WebSocket.OPEN) {
-      if (this.canQueueDuringNativeRecovery()) {
-        this.appendOutboundRecoveryFrame(payload);
+      if (this.canQueueDuringReconnect()) {
+        this.appendQueuedOutboundFrame(payload);
         return true;
       }
       return false;
@@ -1329,8 +1374,8 @@ export class SonioxSttSession implements LiveSttSession {
       end_of_segment: Boolean(endOfSegment),
     });
     if (this.activeWs.readyState !== WebSocket.OPEN) {
-      if (this.canQueueDuringNativeRecovery()) {
-        this.appendOutboundRecoveryFrame(payload);
+      if (this.canQueueDuringReconnect()) {
+        this.appendQueuedOutboundFrame(payload);
         return true;
       }
       return false;
@@ -2007,6 +2052,7 @@ export class SonioxSttSession implements LiveSttSession {
       this.pendingPingAcks = [];
       this.receivedFinished = false;
       this.nativeRecoveryInFlight = false;
+      this.freshReplayFromSeq = null;
       this.attachSocketListeners(conn.ws);
       conn.detachEarlyListeners();
       for (const earlyMsg of conn.earlyMessages) {
@@ -2035,6 +2081,9 @@ export class SonioxSttSession implements LiveSttSession {
     nextConn: VerifiedSttConnection,
     startConfigJson: string
   ): void {
+    // Frames accepted while no STT socket was open (fresh recycle / drop-recovery
+    // fallback) must be replayed onto the replacement socket before resetting.
+    const replayFrames = this.takeFreshReplayFrames();
     this.activeWs = nextConn.ws;
     this.activeRegion = nextConn.region;
     this.resetRecoveryState();
@@ -2056,6 +2105,18 @@ export class SonioxSttSession implements LiveSttSession {
       if (this.closed || this.isAborted()) break;
       this.handleInboundMessage(earlyMsg);
     }
+    for (const frame of replayFrames) {
+      if (this.closed || this.isAborted()) break;
+      try {
+        nextConn.ws.send(frame.payload);
+        this.appendOutboundRecoveryFrame(frame.payload);
+        if (Buffer.isBuffer(frame.payload)) {
+          this.audioSentBytes += frame.payload.length;
+        }
+      } catch {
+        break;
+      }
+    }
   }
 
   private async runDropRecovery(code: number, reason: string): Promise<void> {
@@ -2069,7 +2130,7 @@ export class SonioxSttSession implements LiveSttSession {
 
       // No usable reconnect metadata, or reconnect was rejected/timed out:
       // fall back to the normal fresh start handshake (without reconnect fields).
-      this.resetRecoveryState();
+      this.resetRecoveryStatePreservingQueuedFrames();
       defaultMetricsRegistry.incSonioxReconnect();
       const freshConfig = sanitizeSonioxStartConfig(this.buildStartConfig());
       const freshJson = JSON.stringify(freshConfig);
@@ -2186,6 +2247,9 @@ export class SonioxSttSession implements LiveSttSession {
       if (reason === 'asr_stall') {
         this.activeAudioStreamStartedAt = null;
         detachAndCloseOld(false);
+        // Queue microphone audio during the replacement handshake instead of
+        // dropping it; `installFreshConnection` replays buffered frames.
+        this.beginFreshReplayCapture();
         // Flush partial tokens/held turns from `oldWs` BEFORE resetting `pcmRingBuffer`
         // so old stream timestamps extract against `oldWs`'s audio timeline.
         this.handlers?.onBeforeAsrStallSwap();
@@ -2205,7 +2269,7 @@ export class SonioxSttSession implements LiveSttSession {
         if (this.closed || this.isAborted()) return;
         // A recovery handshake rejected/timed out: fall back to a normal fresh stream.
         freshCandidateConfig = sanitizeSonioxStartConfig(this.buildStartConfig());
-        this.resetRecoveryState();
+        this.resetRecoveryStatePreservingQueuedFrames();
       }
 
       const freshConfig =

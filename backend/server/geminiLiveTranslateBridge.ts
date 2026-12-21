@@ -59,6 +59,8 @@ export interface GeminiLiveTranslateBridgeOptions
   reconnectBackoffMs?: (attempt: number) => number;
   /** Optional periodic session rotation interval override for tests. */
   rotateSessionMs?: number;
+  /** Optional idle-teardown interval override for deterministic tests. */
+  idleTeardownMs?: number;
 }
 
 interface TranslateSlot {
@@ -231,6 +233,12 @@ export async function connectGeminiLiveTranslateBridge(
     options.rotateSessionMs > 0
       ? options.rotateSessionMs
       : GEMINI_LIVE_TRANSLATE_MAX_SESSION_MS;
+  const idleTeardownMs =
+    typeof options.idleTeardownMs === 'number' &&
+    Number.isFinite(options.idleTeardownMs) &&
+    options.idleTeardownMs > 0
+      ? Math.round(options.idleTeardownMs)
+      : GEMINI_LIVE_TRANSLATE_IDLE_TEARDOWN_MS;
   const openSession =
     options.openLiveTranslateSession ?? defaultOpenLiveTranslateSession;
   const apiKey =
@@ -686,20 +694,6 @@ export async function connectGeminiLiveTranslateBridge(
     }
   };
 
-  const scheduleIdleTeardown = (slot: TranslateSlot) => {
-    if (slot.idleTimer) clearTimeout(slot.idleTimer);
-    slot.idleTimer = setTimeout(() => {
-      if (closed || isAborted() || !slot.active) return;
-      if (Date.now() - lastAudioAt >= GEMINI_LIVE_TRANSLATE_IDLE_TEARDOWN_MS) {
-        // Graceful teardown before the 120s inactivity disconnect.
-        closeSlot(slot);
-      } else {
-        scheduleIdleTeardown(slot);
-      }
-    }, GEMINI_LIVE_TRANSLATE_IDLE_TEARDOWN_MS);
-    slot.idleTimer.unref?.();
-  };
-
   const completeActiveTurnForRebind = (slot: TranslateSlot) => {
     if (slot.currentTurnId === null) {
       resetSlotTurnState(slot);
@@ -728,6 +722,22 @@ export async function connectGeminiLiveTranslateBridge(
       sourceLang: slot.targetLang === 'th' ? slot.sourceLang : 'th',
       targetLang: slot.targetLang,
     });
+  };
+
+  const scheduleIdleTeardown = (slot: TranslateSlot) => {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = setTimeout(() => {
+      if (closed || isAborted() || !slot.active) return;
+      if (Date.now() - lastAudioAt >= idleTeardownMs) {
+        // Graceful teardown before the 120s inactivity disconnect. Settle any
+        // in-progress turn first so the client never hangs without turnComplete.
+        completeActiveTurnForRebind(slot);
+        closeSlot(slot);
+      } else {
+        scheduleIdleTeardown(slot);
+      }
+    }, idleTeardownMs);
+    slot.idleTimer.unref?.();
   };
 
   const failReconnectExhausted = () => {

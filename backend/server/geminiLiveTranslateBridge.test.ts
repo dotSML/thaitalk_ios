@@ -464,3 +464,38 @@ test('Gemini Live Translate defers periodic rotate while a turn is active and ro
   assert.equal(opens.length, 2, 'periodic rotate should run as soon as turn completes');
   controller.close();
 });
+
+test('Gemini Live Translate idle teardown completes an active turn before closing the slot', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  let closedSessions = 0;
+  const { options, events } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    idleTeardownMs: 50,
+    openLiveTranslateSession: async (params) => {
+      callbacks = params.callbacks;
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {
+          closedSessions += 1;
+        },
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  callbacks!.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello' },
+      outputTranscription: { text: 'สวัสดี' },
+    },
+  });
+  assert.equal(events.completes.length, 0, 'turn is still open before idle teardown');
+
+  const deadline = Date.now() + 1_000;
+  while (events.completes.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(events.completes.length, 1, 'idle teardown must emit turnComplete');
+  assert.equal(events.completes[0]?.empty, false);
+  assert.ok(closedSessions >= 1, 'slot session closed during idle teardown');
+  controller.close();
+});
