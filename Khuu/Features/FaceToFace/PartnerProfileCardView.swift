@@ -83,6 +83,10 @@ public struct PartnerProfileCardView: View {
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
 
+    private func languageName(_ code: LanguageCode) -> String {
+        PaneCopy.make(pane: code, partner: partnerLanguage).langFull
+    }
+
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -96,7 +100,7 @@ public struct PartnerProfileCardView: View {
                         Text(copy.langFull)
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 3)
+                            .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
                     }
                     Spacer()
                     Button {
@@ -107,11 +111,14 @@ public struct PartnerProfileCardView: View {
                         Text(copy.done)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
                             .background(accentFill, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(copy.done)
                 }
 
                 // Name (debounced persistence so typing never spams UserDefaults/WebSocket)
@@ -119,9 +126,10 @@ public struct PartnerProfileCardView: View {
                     Text(copy.nameLabel)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .thaiText(for: lang, lineSpacing: 2)
+                        .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                     TextField(copy.namePlaceholder, text: $speakerName)
                         .font(.subheadline.weight(.medium))
+                        .accessibilityLabel(copy.nameLabel)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -136,7 +144,7 @@ public struct PartnerProfileCardView: View {
                         Text(copy.genderLabel)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2)
+                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                         Spacer()
                         Button(copy.swapGenders, action: onSwapGenders)
                             .font(.caption2.weight(.bold))
@@ -161,7 +169,7 @@ public struct PartnerProfileCardView: View {
                         Text(copy.thaiSpeechProfileTitle)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2)
+                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                         Picker(copy.registerLabel, selection: $partnerProfile.register) {
                             Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
                             Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
@@ -171,8 +179,8 @@ public struct PartnerProfileCardView: View {
                         .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
 
                         Picker(copy.politeParticleLabel, selection: $partnerProfile.politeParticle) {
-                            Text("ครับ").tag(ThaiPoliteParticle.khrap)
-                            Text("ค่ะ").tag(ThaiPoliteParticle.kha)
+                            Text(ThaiPoliteParticle.khrap.thaiParticle).tag(ThaiPoliteParticle.khrap)
+                            Text(ThaiPoliteParticle.kha.thaiParticle).tag(ThaiPoliteParticle.kha)
                             Text(copy.politeParticleNone).tag(ThaiPoliteParticle.none)
                         }
                         .pickerStyle(.segmented)
@@ -180,6 +188,7 @@ public struct PartnerProfileCardView: View {
 
                         TextField(copy.customGlossaryPlaceholder, text: $customGlossaryDraft)
                             .font(.caption)
+                            .accessibilityLabel(copy.customGlossaryPlaceholder)
                             .focused($isGlossaryFocused)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -196,8 +205,8 @@ public struct PartnerProfileCardView: View {
                         get: { partnerLanguage },
                         set: { onChangePartnerLanguage($0) }
                     )) {
-                        Text("English").tag(PartnerLanguage.en)
-                        Text("Eesti").tag(PartnerLanguage.et)
+                        Text(languageName(.en)).tag(PartnerLanguage.en)
+                        Text(languageName(.et)).tag(PartnerLanguage.et)
                     }
                     .pickerStyle(.segmented)
                 }
@@ -218,6 +227,7 @@ public struct PartnerProfileCardView: View {
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityHint(copy.a11ySwapSidesHint)
 
                     Button {
                         if let onToggleVoiceOutput {
@@ -241,6 +251,8 @@ public struct PartnerProfileCardView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(autoPlayAudio ? copy.voiceOn : copy.textOnly)
+                    .accessibilityAddTraits(autoPlayAudio ? .isSelected : [])
 
                     Button {
                         let next: AppearancePref = colorScheme == .dark ? .light : .dark
@@ -274,6 +286,8 @@ public struct PartnerProfileCardView: View {
                             .background(accentFill.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(copy.liveSettings.shortcutLabel)
+                    .accessibilityHint(copy.a11yOpenSettingsHint)
                 }
 
                 // Learned Memory
@@ -282,7 +296,7 @@ public struct PartnerProfileCardView: View {
                         Text(copy.learnedTitle)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                            .thaiText(for: lang, lineSpacing: 2)
+                            .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption)
                         Spacer()
                         Button(copy.saveProfile) {
                             flushPendingNamePersist()
@@ -328,6 +342,7 @@ public struct PartnerProfileCardView: View {
                     HStack(spacing: 8) {
                         TextField(copy.addWordPlaceholder, text: $newWordDraft)
                             .font(.caption)
+                            .accessibilityLabel(copy.addWordPlaceholder)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -369,7 +384,7 @@ public struct PartnerProfileCardView: View {
                                         onPersistMemory()
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                            .font(.caption2.weight(.bold))
                                             .frame(minWidth: 44, minHeight: 44)
                                             .contentShape(Rectangle())
                                     }
@@ -388,7 +403,7 @@ public struct PartnerProfileCardView: View {
                                         onPersistMemory()
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                            .font(.caption2.weight(.bold))
                                             .frame(minWidth: 44, minHeight: 44)
                                             .contentShape(Rectangle())
                                     }
@@ -410,6 +425,7 @@ public struct PartnerProfileCardView: View {
                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.14), radius: 14, x: 0, y: 6)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .accessibilityAddTraits(.isModal)
         .onAppear {
             customGlossaryDraft = formatGlossary(partnerProfile.customGlossary)

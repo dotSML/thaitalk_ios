@@ -85,7 +85,11 @@ public struct GatheringScreen: View {
                 }
             )
 
-            GatheringFeedView(vm: vm, copy: copy)
+            GatheringFeedView(
+                vm: vm,
+                copy: copy,
+                onRequestClearConversation: { showClearConfirm = true }
+            )
 
             GatheringFooterView(vm: vm, copy: copy)
         }
@@ -167,17 +171,18 @@ public struct GatheringScreen: View {
                     get: { vm.settings.partnerLanguage },
                     set: { vm.setPartnerLanguage($0) }
                 )) {
-                    Text("EN").tag(PartnerLanguage.en)
-                    Text("ET").tag(PartnerLanguage.et)
+                    Text(PartnerLanguage.en.shortLabel).tag(PartnerLanguage.en)
+                    Text(PartnerLanguage.et.shortLabel).tag(PartnerLanguage.et)
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 78)
+                .frame(minWidth: 78)
 
                 if showDirectionSuffix {
-                    Text("↔ TH")
+                    Text(copy.gathering.directionSuffix)
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                         .atomicLabel()
+                        .accessibilityLabel(copy.gathering.thaiSpeakerFallback)
                 }
             }
 
@@ -201,6 +206,8 @@ public struct GatheringScreen: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.gathering.backendPickerAria)
+            .accessibilityValue(vm.settings.engineSummary())
+            .accessibilityHint(copy.a11yOpenSettingsHint)
 
             Menu {
                 Button(action: onOpenServerSettings) {
@@ -231,6 +238,12 @@ public struct GatheringScreen: View {
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .accessibilityLabel(spineCopy.moreLabel)
+            .accessibilityHint(spineCopy.a11yMoreHint)
+            .if(!vm.transcriptStage.turns.isEmpty || !vm.transcriptStage.gatheringSpeakers.isEmpty) { view in
+                view.accessibilityAction(named: Text(copy.gathering.clearHistoryAria)) {
+                    showClearConfirm = true
+                }
+            }
         }
     }
 
@@ -242,6 +255,7 @@ public struct GatheringScreen: View {
                 Section(copy.gathering.renameSpeaker) {
                     TextField(copy.gathering.renamePlaceholder, text: $draftSpeakerName)
                         .focused($isSpeakerNameFocused)
+                        .accessibilityLabel(copy.gathering.renameSpeaker)
                         .onAppear { isSpeakerNameFocused = true }
                         .onChange(of: draftSpeakerName) { _, newValue in
                             if newValue.count > 32 {
@@ -261,10 +275,13 @@ public struct GatheringScreen: View {
                 }
 
                 if vm.sessionConnection.devSettings.enabled {
-                    Section("Voice Profile") {
-                        LabeledContent("Status", value: speaker.voiceStatus.rawValue.capitalized)
-                        LabeledContent("Gemini Voice", value: speaker.geminiVoiceName)
-                        LabeledContent("Soniox Voice", value: speaker.sonioxVoiceName)
+                    Section(copy.gathering.voiceProfileSection) {
+                        LabeledContent(
+                            copy.gathering.voiceStatusLabel,
+                            value: copy.gathering.localizedVoiceStatus(speaker.voiceStatus)
+                        )
+                        LabeledContent(copy.gathering.geminiVoiceLabel, value: speaker.geminiVoiceName)
+                        LabeledContent(copy.gathering.sonioxVoiceLabel, value: speaker.sonioxVoiceName)
                     }
                 }
             }

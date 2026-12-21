@@ -42,10 +42,13 @@ public struct UncertainTextView: View {
             spans: spans,
             confidenceThreshold: confidenceThreshold
         )
+        let containsThai = KhuuFont.containsThai(joined.committed)
+            || KhuuFont.containsThai(joined.provisional)
 
         Text(buildAttributedString(segments: segments, separator: joined.separator, provisional: joined.provisional))
             .font(font)
             .tint(primaryColor)
+            .if(containsThai) { $0.typesettingLanguage(.init(languageCode: .thai)) }
             .fixedSize(horizontal: false, vertical: true)
             .environment(\.openURL, OpenURLAction { url in
                 if url.scheme == "khuu", url.host == "fix", let onTapUncertain {

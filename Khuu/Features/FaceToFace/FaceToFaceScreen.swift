@@ -332,6 +332,9 @@ public struct FaceToFaceScreen: View {
             onSwitchToPtt: {
                 vm.switchToPushToTalk()
             },
+            onRequestClearConversation: {
+                showClearConfirm = true
+            },
             uncertainConfidenceThreshold: vm.sessionConnection.devSettings.enabled ? vm.sessionConnection.devSettings.client.uncertainConfidenceThreshold : 0.75,
             checkingMeaningTurnId: vm.transcriptStage.checkingMeaningTurnId,
             onCheckMeaning: { turn in

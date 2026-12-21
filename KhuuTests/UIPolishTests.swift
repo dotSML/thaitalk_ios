@@ -425,4 +425,223 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(meter.audioLevel, 0)
         XCTAssertFalse(meter.isVoiceDetected)
     }
+
+    // MARK: - Wave 1 Track E: Thai typography, Dynamic Type & VoiceOver accessibility
+
+    @MainActor
+    func testThaiTypographyBaseAndScaledLineMetricsGrowAcrossDynamicType() {
+        XCTAssertEqual(KhuuFont.baseLineSpacing(.th, size: 20), 9, accuracy: 0.0001)
+        XCTAssertEqual(KhuuFont.baseLineSpacing(.en, size: 20), 3, accuracy: 0.0001)
+        XCTAssertTrue(KhuuFont.containsThai("น้ำ"))
+        XCTAssertTrue(KhuuFont.containsThai("Hello ไทย"))
+        XCTAssertFalse(KhuuFont.containsThai("Eesti õäöü"))
+
+        let standard = UITraitCollection(preferredContentSizeCategory: .large)
+        let xxxLarge = UITraitCollection(preferredContentSizeCategory: .extraExtraExtraLarge)
+        let accessibility2 = UITraitCollection(preferredContentSizeCategory: .accessibilityLarge)
+        let base: CGFloat = 22
+
+        let standardSize = KhuuFont.scaledPointSize(base, relativeTo: .title2, compatibleWith: standard)
+        let xxxSize = KhuuFont.scaledPointSize(base, relativeTo: .title2, compatibleWith: xxxLarge)
+        let axSize = KhuuFont.scaledPointSize(base, relativeTo: .title2, compatibleWith: accessibility2)
+        XCTAssertGreaterThanOrEqual(standardSize, base)
+        XCTAssertGreaterThan(xxxSize, standardSize)
+        XCTAssertGreaterThan(axSize, xxxSize)
+
+        let standardSpacing = KhuuFont.lineSpacing(.th, size: base, relativeTo: .title2, compatibleWith: standard)
+        let xxxSpacing = KhuuFont.lineSpacing(.th, size: base, relativeTo: .title2, compatibleWith: xxxLarge)
+        let axSpacing = KhuuFont.lineSpacing(.th, size: base, relativeTo: .title2, compatibleWith: accessibility2)
+        XCTAssertGreaterThan(standardSpacing, 0)
+        XCTAssertGreaterThan(xxxSpacing, standardSpacing)
+        XCTAssertGreaterThan(axSpacing, xxxSpacing)
+        XCTAssertGreaterThan(
+            axSpacing,
+            KhuuFont.lineSpacing(.en, size: base, relativeTo: .title2, compatibleWith: accessibility2)
+        )
+
+        let standardHeight = KhuuFont.diacriticSafeLineHeight(.th, size: base, relativeTo: .title2, compatibleWith: standard)
+        let axHeight = KhuuFont.diacriticSafeLineHeight(.th, size: base, relativeTo: .title2, compatibleWith: accessibility2)
+        XCTAssertGreaterThanOrEqual(standardHeight, standardSize + standardSpacing)
+        XCTAssertGreaterThanOrEqual(axHeight, axSize + axSpacing)
+        XCTAssertGreaterThan(axHeight, standardHeight * 1.25)
+        XCTAssertGreaterThan(
+            KhuuFont.diacriticSafeLineHeight(.th, size: base, relativeTo: .title2, compatibleWith: accessibility2),
+            KhuuFont.diacriticSafeLineHeight(.en, size: base, relativeTo: .title2, compatibleWith: accessibility2)
+        )
+    }
+
+    func testAudioBarsReduceMotionAndClampingHelpers() {
+        XCTAssertEqual(AudioBarsView.clampedLevel(0.42), 0.42, accuracy: 0.0001)
+        XCTAssertEqual(AudioBarsView.clampedLevel(-0.2), 0, accuracy: 0.0001)
+        XCTAssertEqual(AudioBarsView.clampedLevel(1.4), 1, accuracy: 0.0001)
+        XCTAssertEqual(AudioBarsView.clampedLevel(.nan), 0, accuracy: 0.0001)
+        XCTAssertEqual(AudioBarsView.clampedLevel(.infinity), 0, accuracy: 0.0001)
+
+        XCTAssertTrue(AudioBarsView.shouldAnimate(active: true, voiceDetected: true, reduceMotion: false))
+        XCTAssertFalse(AudioBarsView.shouldAnimate(active: true, voiceDetected: true, reduceMotion: true))
+        XCTAssertFalse(AudioBarsView.shouldAnimate(active: false, voiceDetected: true, reduceMotion: false))
+        XCTAssertFalse(AudioBarsView.shouldAnimate(active: true, voiceDetected: false, reduceMotion: false))
+    }
+
+    func testPaneAndSpineAccessibilityCopyCoversAllLanguages() {
+        for lang in LanguageCode.allCases {
+            for partner in PartnerLanguage.allCases {
+                let copy = PaneCopy.make(pane: lang, partner: partner)
+                let paneStrings = [
+                    copy.a11yReplayHint, copy.a11yReplaySlowHint, copy.a11ySwapSidesHint,
+                    copy.a11yInterruptHint, copy.a11yCommitLiveHint,
+                    copy.a11yOpenKeyboardHint, copy.a11yCloseKeyboardHint,
+                    copy.a11yOpenProfileHint, copy.a11yOpenSettingsHint, copy.a11yFixHint,
+                    copy.a11yCheckMeaningHint, copy.a11yMoreActionsHint,
+                    copy.a11yPauseMicLabel, copy.a11yResumeMicLabel,
+                    copy.a11yPauseMicHint, copy.a11yResumeMicHint,
+                    copy.a11yCancelLiveHint, copy.a11yManualMicHint,
+                    copy.a11yGatheringLiveHint, copy.a11ySwitchToPttHint,
+                    copy.a11yValueActive, copy.a11yValueInactive,
+                    copy.a11yValueMuted, copy.a11yValueUnmuted,
+                    copy.a11yValueRecording, copy.a11yValueReady, copy.a11yValuePlaying,
+                ]
+                for value in paneStrings {
+                    XCTAssertFalse(value.isEmpty, "Empty pane accessibility copy for \(lang)/\(partner)")
+                }
+                XCTAssertFalse(copy.turnPosition(3, 12).isEmpty)
+                XCTAssertTrue(copy.turnPosition(3, 12).contains("3"))
+                XCTAssertTrue(copy.turnPosition(3, 12).contains("12"))
+
+                let gathering = copy.gathering
+                let gatheringStrings = [
+                    gathering.voiceProfileSection,
+                    gathering.voiceStatusLabel,
+                    gathering.geminiVoiceLabel,
+                    gathering.sonioxVoiceLabel,
+                    gathering.directionSuffix,
+                ]
+                for value in gatheringStrings {
+                    XCTAssertFalse(value.isEmpty, "Empty Gathering copy for \(lang)/\(partner)")
+                }
+                for status in [
+                    GatheringSpeakerVoiceStatus.preset,
+                    .cloning,
+                    .cloned,
+                    .failed,
+                ] {
+                    XCTAssertFalse(gathering.localizedVoiceStatus(status).isEmpty)
+                }
+            }
+
+            let spine = SpineCopy.make(
+                mainLang: lang,
+                tone: .couple,
+                engineSummary: "Gemini",
+                isAutoLiveActive: false,
+                isLiveMuted: false,
+                voiceEnabled: true
+            )
+            let spineStrings = [
+                spine.a11yAutoLiveHint, spine.a11yMuteHint, spine.a11yWalkieHint,
+                spine.a11yGatheringHint, spine.a11yMoreHint,
+                spine.a11yValueActive, spine.a11yValueInactive,
+                spine.a11yValueMuted, spine.a11yValueUnmuted,
+                spine.a11yValuePaired, spine.a11yValueUnpaired,
+            ]
+            for value in spineStrings {
+                XCTAssertFalse(value.isEmpty, "Empty spine accessibility copy for \(lang)")
+            }
+        }
+        XCTAssertFalse(KhuuAccessibilityCopy.dismiss.isEmpty)
+        XCTAssertEqual(
+            KhuuCopyLookup.value(
+                "pane.a11y.__missing_test_key__",
+                fallback: "Fallback",
+                table: "Pane",
+                locale: Locale(identifier: "en")
+            ),
+            "Fallback"
+        )
+    }
+
+    func testKhuuAccessibilityHelpersClampHistoryAndRoutePlayback() {
+        XCTAssertEqual(KhuuAccessibility.clampedSelectedIndexFromEnd(-2, turnCount: 5), 0)
+        XCTAssertEqual(KhuuAccessibility.clampedSelectedIndexFromEnd(99, turnCount: 5), 4)
+        XCTAssertEqual(KhuuAccessibility.clampedSelectedIndexFromEnd(3, turnCount: 0), 0)
+        XCTAssertEqual(KhuuAccessibility.selectedIndexFromEnd(afterMoving: 1, from: 3, turnCount: 5), 4)
+        XCTAssertEqual(KhuuAccessibility.selectedIndexFromEnd(afterMoving: -10, from: 3, turnCount: 5), 0)
+        XCTAssertTrue(KhuuAccessibility.canMoveToPreviousTurn(selectedIndexFromEnd: 0, turnCount: 3))
+        XCTAssertFalse(KhuuAccessibility.canMoveToPreviousTurn(selectedIndexFromEnd: 2, turnCount: 3))
+        XCTAssertTrue(KhuuAccessibility.canMoveToNextTurn(selectedIndexFromEnd: 2, turnCount: 3))
+        XCTAssertFalse(KhuuAccessibility.canMoveToNextTurn(selectedIndexFromEnd: 0, turnCount: 3))
+        XCTAssertFalse(KhuuAccessibility.canMoveToNextTurn(selectedIndexFromEnd: 1, turnCount: 1))
+
+        XCTAssertTrue(
+            KhuuAccessibility.isActivePlaybackInPane(
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: .en,
+                paneLang: .en
+            )
+        )
+        XCTAssertFalse(
+            KhuuAccessibility.isActivePlaybackInPane(
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: .th,
+                paneLang: .en
+            )
+        )
+        XCTAssertTrue(
+            KhuuAccessibility.isActivePlaybackInPane(
+                isPlayingLiveAudio: true,
+                activePlaybackTargetLang: nil,
+                paneLang: .th
+            )
+        )
+        XCTAssertFalse(
+            KhuuAccessibility.isActivePlaybackInPane(
+                isPlayingLiveAudio: false,
+                activePlaybackTargetLang: .en,
+                paneLang: .en
+            )
+        )
+
+        XCTAssertTrue(KhuuAccessibility.canShowMuteToggle(isAutoLiveActive: true, liveState: .listening))
+        XCTAssertFalse(KhuuAccessibility.canShowMuteToggle(isAutoLiveActive: true, liveState: .connecting))
+        XCTAssertFalse(KhuuAccessibility.canShowMuteToggle(isAutoLiveActive: false, liveState: .listening))
+        XCTAssertTrue(
+            KhuuAccessibility.canCommitLiveTurn(
+                isAutoLiveActive: true,
+                isMicMuted: false,
+                liveState: .speaking
+            )
+        )
+        XCTAssertFalse(
+            KhuuAccessibility.canCommitLiveTurn(
+                isAutoLiveActive: true,
+                isMicMuted: true,
+                liveState: .speaking
+            )
+        )
+        XCTAssertFalse(
+            KhuuAccessibility.canCommitLiveTurn(
+                isAutoLiveActive: true,
+                isMicMuted: false,
+                liveState: .idle
+            )
+        )
+    }
+
+    func testTurnAccessibilityLabelsUseTargetLanguageAndPositionComponents() {
+        let thTurn = turn(source: .en, target: .th, original: "Hello", translated: "สวัสดี")
+        let thListen = KhuuAccessibility.replayLabel(for: thTurn, partnerLanguage: .en)
+        XCTAssertEqual(thListen, PaneCopy.make(pane: .th, partner: .en).listenAria)
+        XCTAssertNotEqual(thListen, PaneCopy.make(pane: .en, partner: .en).listenAria)
+
+        let copy = PaneCopy.make(pane: .en, partner: .en)
+        let slow = KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: .th)
+        XCTAssertTrue(slow.contains(copy.slowAria))
+        XCTAssertTrue(slow.contains(LanguageCode.th.fullLabel))
+
+        XCTAssertNil(PartnerStatusActionsView.positionComponents(turnCount: 0, selectedIndexFromEnd: 0)?.current)
+        let current = PartnerStatusActionsView.positionComponents(turnCount: 5, selectedIndexFromEnd: 2)
+        XCTAssertEqual(current?.current ?? -1, 3)
+        XCTAssertEqual(current?.total ?? -1, 5)
+        XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 5, selectedIndexFromEnd: 2), "3/5")
+    }
 }

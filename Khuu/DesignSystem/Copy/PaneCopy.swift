@@ -82,6 +82,24 @@ public struct PaneCopy: Sendable {
         public let resumeMic: String
         public let clearHistoryAria: String
         public let scrollToLatestLabel: String
+        public let voiceProfileSection: String
+        public let voiceStatusLabel: String
+        public let geminiVoiceLabel: String
+        public let sonioxVoiceLabel: String
+        public let voiceStatusPreset: String
+        public let voiceStatusCloning: String
+        public let voiceStatusCloned: String
+        public let voiceStatusFailed: String
+        public let directionSuffix: String
+
+        public func localizedVoiceStatus(_ status: GatheringSpeakerVoiceStatus) -> String {
+            switch status {
+            case .preset: return voiceStatusPreset
+            case .cloning: return voiceStatusCloning
+            case .cloned: return voiceStatusCloned
+            case .failed: return voiceStatusFailed
+            }
+        }
     }
 
     public let sectionAria: String
@@ -185,6 +203,37 @@ public struct PaneCopy: Sendable {
     public let appearanceSystem: String
     public let offlineEnThOnlyNotice: String
 
+    // Accessibility hints, values, and action labels. English fallbacks keep these
+    // usable until their translations are added to Pane.xcstrings.
+    public let a11yReplayHint: String
+    public let a11yReplaySlowHint: String
+    public let a11ySwapSidesHint: String
+    public let a11yInterruptHint: String
+    public let a11yCommitLiveHint: String
+    public let a11yOpenKeyboardHint: String
+    public let a11yCloseKeyboardHint: String
+    public let a11yOpenProfileHint: String
+    public let a11yOpenSettingsHint: String
+    public let a11yFixHint: String
+    public let a11yCheckMeaningHint: String
+    public let a11yMoreActionsHint: String
+    public let a11yPauseMicLabel: String
+    public let a11yResumeMicLabel: String
+    public let a11yPauseMicHint: String
+    public let a11yResumeMicHint: String
+    public let a11yCancelLiveHint: String
+    public let a11yManualMicHint: String
+    public let a11yGatheringLiveHint: String
+    public let a11ySwitchToPttHint: String
+    public let a11yValueActive: String
+    public let a11yValueInactive: String
+    public let a11yValueMuted: String
+    public let a11yValueUnmuted: String
+    public let a11yValueRecording: String
+    public let a11yValueReady: String
+    public let a11yValuePlaying: String
+    public let turnPosition: @Sendable (Int, Int) -> String
+
     private static func localizedBundle(for locale: Locale) -> Bundle {
         let code = locale.identifier
         if let path = Bundle.main.path(forResource: code, ofType: "lproj"),
@@ -192,6 +241,10 @@ public struct PaneCopy: Sendable {
             return localized
         }
         return .main
+    }
+
+    private static func fallback(_ key: String, _ defaultValue: String, locale: Locale) -> String {
+        KhuuCopyLookup.value(key, fallback: defaultValue, table: "Pane", locale: locale)
     }
 
     private static let thEnCopy = build(pane: .th, partner: .en)
@@ -374,6 +427,37 @@ public struct PaneCopy: Sendable {
             appearanceLabel: String(localized: "pane.appearanceLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             appearanceSystem: String(localized: "pane.appearanceSystem", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             offlineEnThOnlyNotice: String(localized: "pane.offlineEnThOnlyNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            a11yReplayHint: fallback("pane.a11y.replayHint", "Plays the translated audio.", locale: locale),
+            a11yReplaySlowHint: fallback("pane.a11y.replaySlowHint", "Plays the translated audio slowly.", locale: locale),
+            a11ySwapSidesHint: fallback("pane.a11y.swapSidesHint", "Switches which side of the table each speaker is on.", locale: locale),
+            a11yInterruptHint: fallback("pane.a11y.interruptHint", "Stops playing audio so you can reply now.", locale: locale),
+            a11yCommitLiveHint: fallback("pane.a11y.commitLiveHint", "Finishes the current live turn now.", locale: locale),
+            a11yOpenKeyboardHint: fallback("pane.a11y.openKeyboardHint", "Switches to typing instead of speaking.", locale: locale),
+            a11yCloseKeyboardHint: fallback("pane.a11y.closeKeyboardHint", "Returns to hold-to-talk microphone controls.", locale: locale),
+            a11yOpenProfileHint: fallback("pane.a11y.openProfileHint", "Opens speaker name, gender, voice, and saved words.", locale: locale),
+            a11yOpenSettingsHint: fallback("pane.a11y.openSettingsHint", "Opens live translation settings.", locale: locale),
+            a11yFixHint: fallback("pane.a11y.fixHint", "Edits this turn and remembers the correction.", locale: locale),
+            a11yCheckMeaningHint: fallback("pane.a11y.checkMeaningHint", "Back-translates this turn to check its meaning.", locale: locale),
+            a11yMoreActionsHint: fallback("pane.a11y.moreActionsHint", "Shows slow playback, fix, and meaning check actions.", locale: locale),
+            a11yPauseMicLabel: fallback("pane.a11y.pauseMic", "Pause microphone", locale: locale),
+            a11yResumeMicLabel: fallback("pane.a11y.resumeMic", "Resume microphone", locale: locale),
+            a11yPauseMicHint: fallback("pane.a11y.pauseMicHint", "Pauses live microphone capture.", locale: locale),
+            a11yResumeMicHint: fallback("pane.a11y.resumeMicHint", "Resumes live microphone capture.", locale: locale),
+            a11yCancelLiveHint: fallback("pane.a11y.cancelLiveHint", "Stops Auto Live and switches to Tap-to-Speak.", locale: locale),
+            a11yManualMicHint: fallback("pane.a11y.manualMicHint", "Tap to start speaking; tap again to finish and translate.", locale: locale),
+            a11yGatheringLiveHint: fallback("pane.a11y.gatheringLiveHint", "Starts or stops hands-free multi-speaker live translation.", locale: locale),
+            a11ySwitchToPttHint: fallback("pane.a11y.switchToPttHint", "Stops Auto Live and switches to Tap-to-Speak.", locale: locale),
+            a11yValueActive: fallback("pane.a11y.value.active", "Active", locale: locale),
+            a11yValueInactive: fallback("pane.a11y.value.inactive", "Inactive", locale: locale),
+            a11yValueMuted: fallback("pane.a11y.value.muted", "Muted", locale: locale),
+            a11yValueUnmuted: fallback("pane.a11y.value.unmuted", "Unmuted", locale: locale),
+            a11yValueRecording: fallback("pane.a11y.value.recording", "Recording", locale: locale),
+            a11yValueReady: fallback("pane.a11y.value.ready", "Ready", locale: locale),
+            a11yValuePlaying: fallback("pane.a11y.value.playing", "Playing", locale: locale),
+            turnPosition: { current, total in
+                let template = fallback("pane.a11y.turnPosition", "Turn %lld of %lld", locale: locale)
+                return String(format: template, arguments: [current, total])
+            },
         )
     }
 
@@ -511,6 +595,15 @@ public struct PaneCopy: Sendable {
             resumeMic: String(localized: "pane.gathering.resumeMic", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             clearHistoryAria: String(localized: "pane.gathering.clearHistoryAria", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             scrollToLatestLabel: String(localized: "pane.gathering.scrollToLatestLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            voiceProfileSection: fallback("pane.gathering.voiceProfileSection", "Voice Profile", locale: locale),
+            voiceStatusLabel: fallback("pane.gathering.voiceStatusLabel", "Status", locale: locale),
+            geminiVoiceLabel: fallback("pane.gathering.geminiVoiceLabel", "Gemini Voice", locale: locale),
+            sonioxVoiceLabel: fallback("pane.gathering.sonioxVoiceLabel", "Soniox Voice", locale: locale),
+            voiceStatusPreset: fallback("pane.gathering.voiceStatus.preset", "Preset", locale: locale),
+            voiceStatusCloning: fallback("pane.gathering.voiceStatus.cloning", "Cloning", locale: locale),
+            voiceStatusCloned: fallback("pane.gathering.voiceStatus.cloned", "Cloned", locale: locale),
+            voiceStatusFailed: fallback("pane.gathering.voiceStatus.failed", "Failed", locale: locale),
+            directionSuffix: fallback("pane.gathering.directionSuffix", "↔ TH", locale: locale),
         )
     }
 }

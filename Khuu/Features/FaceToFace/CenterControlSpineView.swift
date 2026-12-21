@@ -122,6 +122,19 @@ public struct CenterControlSpineView: View {
         )
     }
 
+    private var autoLiveValue: String {
+        if !isAutoLiveActive { return copy.a11yValueInactive }
+        if liveState == .connecting || liveState == .reconnecting {
+            return copy.autoLiveConnecting
+        }
+        return copy.a11yValueActive
+    }
+
+    private func toggleAutoLiveIfEnabled() {
+        guard !(isManualBusy && !isAutoLiveActive) else { return }
+        onToggleAutoLive()
+    }
+
     @ViewBuilder
     private func liveMeterBars() -> some View {
         if let meter = audioMeter {
@@ -149,6 +162,15 @@ public struct CenterControlSpineView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.toolbarAria)
+        .accessibilityAction(named: Text(copy.autoLiveAria)) { toggleAutoLiveIfEnabled() }
+        .accessibilityAction(named: Text(copy.swapSidesAria)) { onSwapSides() }
+        .if(isAutoLiveActive) {
+            $0.accessibilityAction(named: Text(copy.muteLiveAria)) { onToggleMute() }
+        }
+        .if(hasTurns && !isAutoLiveActive) {
+            $0.accessibilityAction(named: Text(copy.clearAria)) { onClearTurns() }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isAutoLiveActive)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
@@ -332,8 +354,9 @@ public struct CenterControlSpineView: View {
                         Image(systemName: KhuuTheme.toneIconName(tone))
                             .font(.caption.weight(.bold))
                         Text(copy.tonePrimary)
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .frame(maxWidth: .infinity, minHeight: 44)
                 } else {
@@ -344,6 +367,7 @@ public struct CenterControlSpineView: View {
                             Text(copy.tonePrimary)
                                 .font(.caption.weight(.bold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                     }
                     .padding(.horizontal, compact ? 9 : 11)
@@ -368,7 +392,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(
                     autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -382,6 +406,7 @@ public struct CenterControlSpineView: View {
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: autoPlayAudio) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.voiceAria)
+        .accessibilityAddTraits(autoPlayAudio ? .isSelected : [])
     }
 
     private func liveSettingsButton(width: CGFloat = 36) -> some View {
@@ -389,7 +414,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "slider.horizontal.3")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -406,7 +431,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "arrow.counterclockwise")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -423,7 +448,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -445,8 +470,9 @@ public struct CenterControlSpineView: View {
                             Image(systemName: "iphone.radiowaves.left.and.right")
                                 .font(.caption.weight(.semibold))
                             Text(copy.walkieLabel)
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         .frame(maxWidth: .infinity, minHeight: 44)
                     } else if showLabel {
@@ -456,13 +482,14 @@ public struct CenterControlSpineView: View {
                             Text(copy.walkieLabel)
                                 .font(.caption.weight(.semibold))
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         .padding(.horizontal, 10)
-                        .frame(height: 44)
+                        .frame(minHeight: 44)
                     } else {
                         Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.caption.weight(.semibold))
-                            .frame(width: width, height: 44)
+                            .frame(width: width, minHeight: 44)
                     }
                 }
                 .foregroundStyle(walkieRoomPaired ? KhuuTheme.accentText(for: .th, colorScheme) : KhuuTheme.primaryText(colorScheme))
@@ -487,6 +514,8 @@ public struct CenterControlSpineView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.walkieAria)
+        .accessibilityValue(walkieRoomPaired ? copy.a11yValuePaired : copy.a11yValueUnpaired)
+        .accessibilityHint(copy.a11yWalkieHint)
     }
 
     private func gatheringButton(showLabel: Bool, width: CGFloat = 36) -> some View {
@@ -498,8 +527,9 @@ public struct CenterControlSpineView: View {
                         Image(systemName: "person.3.fill")
                             .font(.caption.weight(.semibold))
                         Text(copy.gatheringLabel)
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .frame(maxWidth: .infinity, minHeight: 44)
                 } else if showLabel {
@@ -509,13 +539,14 @@ public struct CenterControlSpineView: View {
                         Text(copy.gatheringLabel)
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
                     .padding(.horizontal, 10)
-                    .frame(height: 44)
+                    .frame(minHeight: 44)
                 } else {
                     Image(systemName: "person.3.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: width, height: 44)
+                        .frame(width: width, minHeight: 44)
                 }
             }
             .foregroundStyle(fg)
@@ -538,6 +569,9 @@ public struct CenterControlSpineView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.gatheringAria)
+        .accessibilityValue(gatheringMode ? copy.a11yValueActive : copy.a11yValueInactive)
+        .accessibilityHint(copy.a11yGatheringHint)
+        .accessibilityAddTraits(gatheringMode ? .isSelected : [])
     }
 
     private func moreMenuButton(width: CGFloat = 34, includeShortcuts: Bool = false) -> some View {
@@ -574,7 +608,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "ellipsis")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -583,6 +617,7 @@ public struct CenterControlSpineView: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(copy.moreLabel)
+        .accessibilityHint(copy.a11yMoreHint)
     }
 
     // MARK: - Dead-Center Live Hero
@@ -618,16 +653,19 @@ public struct CenterControlSpineView: View {
                                 ProgressView().controlSize(.mini).tint(.white)
                                 Text(copy.autoLiveConnecting)
                                     .font(.caption2.weight(.bold))
+                                    .minimumScaleFactor(0.75)
                             } else {
                                 liveMeterBars()
                                 Text(copy.autoLiveStop)
                                     .font(.caption2.weight(.bold))
+                                    .minimumScaleFactor(0.75)
                             }
                         } else {
                             Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(.subheadline.weight(.bold))
                             Text(copy.autoLiveIdle)
                                 .font(.caption2.weight(.bold))
+                                .minimumScaleFactor(0.75)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -655,7 +693,7 @@ public struct CenterControlSpineView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 44)
+                    .frame(minHeight: 44)
                 }
             }
             .foregroundStyle(isAutoLiveActive ? .white : (colorScheme == .dark ? Tw.slate900 : .white))
@@ -674,6 +712,8 @@ public struct CenterControlSpineView: View {
         .opacity(disabled ? 0.45 : 1.0)
         .sensoryFeedback(.impact(weight: .medium), trigger: isAutoLiveActive) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.autoLiveAria)
+        .accessibilityValue(autoLiveValue)
+        .accessibilityHint(copy.a11yAutoLiveHint)
         .accessibilityAddTraits(isAutoLiveActive ? .isSelected : [])
     }
 
@@ -682,7 +722,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isMicMuted ? KhuuTheme.warningText(colorScheme) : KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, height: 44)
+                .frame(width: width, minHeight: 44)
                 .background(
                     isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -696,6 +736,8 @@ public struct CenterControlSpineView: View {
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: isMicMuted) { _, _ in hapticsEnabled }
         .accessibilityLabel(copy.muteLiveAria)
+        .accessibilityValue(isMicMuted ? copy.a11yValueMuted : copy.a11yValueUnmuted)
+        .accessibilityHint(copy.a11yMuteHint)
         .accessibilityAddTraits(isMicMuted ? .isSelected : [])
     }
 }

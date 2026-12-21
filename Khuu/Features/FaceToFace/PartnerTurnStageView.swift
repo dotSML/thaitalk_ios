@@ -36,6 +36,8 @@ public struct PartnerTurnStageView: View {
     public let onSaveFix: () -> Void
     public let onSpeakAlternative: (String, LanguageCode) -> Void
     public let onSwapSides: () -> Void
+    public let partnerLanguage: PartnerLanguage
+    public let onReplay: ((ConversationTurn, Bool) -> Void)?
 
     @State private var maxLiveLen: Int = 0
 
@@ -64,7 +66,9 @@ public struct PartnerTurnStageView: View {
         onCancelFix: @escaping () -> Void,
         onSaveFix: @escaping () -> Void,
         onSpeakAlternative: @escaping (String, LanguageCode) -> Void,
-        onSwapSides: @escaping () -> Void
+        onSwapSides: @escaping () -> Void,
+        partnerLanguage: PartnerLanguage = .en,
+        onReplay: ((ConversationTurn, Bool) -> Void)? = nil
     ) {
         self.lang = lang
         self.copy = copy
@@ -91,6 +95,8 @@ public struct PartnerTurnStageView: View {
         self.onSaveFix = onSaveFix
         self.onSpeakAlternative = onSpeakAlternative
         self.onSwapSides = onSwapSides
+        self.partnerLanguage = partnerLanguage
+        self.onReplay = onReplay
     }
 
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
@@ -125,7 +131,9 @@ public struct PartnerTurnStageView: View {
                                 Text(copy.translating)
                                     .font(.title3.weight(.semibold))
                                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                                    .thaiText(for: lang, lineSpacing: 4)
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .thaiText(for: lang, lineSpacing: 4, relativeTo: .title3)
                             }
                             .padding(.vertical, 24)
                         } else if let turn = displayedTurn {
@@ -157,6 +165,7 @@ public struct PartnerTurnStageView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     // MARK: - Live Preview
@@ -198,8 +207,10 @@ public struct PartnerTurnStageView: View {
                     confidenceThreshold: confidenceThreshold
                 )
                 .multilineTextAlignment(.center)
-                .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
-                .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
+                .lineSpacing(KhuuFont.lineSpacing(lang, size: size, relativeTo: .title2))
+                .if(lang == .th) {
+                    $0.typesettingLanguage(.init(languageCode: .thai)).tracking(0)
+                }
                 .layoutPriority(1)
 
                 PulsingDot(color: dotColor, size: 10)
@@ -213,7 +224,9 @@ public struct PartnerTurnStageView: View {
                 Text(isIncoming ? copy.translating : copy.hearingYou)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiText(for: lang, lineSpacing: 4)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiText(for: lang, lineSpacing: 4, relativeTo: .title3)
             }
             .padding(.vertical, 20)
         }
@@ -223,7 +236,8 @@ public struct PartnerTurnStageView: View {
                 .font(.subheadline)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
-                .thaiTextIfNeeded(secondaryText, lineSpacing: 3)
+                .fixedSize(horizontal: false, vertical: true)
+                .thaiTextIfNeeded(secondaryText, lineSpacing: 3, relativeTo: .subheadline)
                 .padding(.horizontal, 8)
         }
     }
@@ -246,6 +260,10 @@ public struct PartnerTurnStageView: View {
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme).opacity(0.85))
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
+                .thaiTextIfNeeded(prev, lineSpacing: 2, relativeTo: .caption)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
         }
 
@@ -262,8 +280,24 @@ public struct PartnerTurnStageView: View {
                 onTapUncertain: canFix ? { onBeginFix(turn) } : nil
             )
             .multilineTextAlignment(.center)
-            .lineSpacing(KhuuFont.lineSpacing(lang, size: size))
-            .if(lang == .th) { $0.typesettingLanguage(.init(languageCode: .thai)) }
+            .lineSpacing(KhuuFont.lineSpacing(lang, size: size, relativeTo: .title2))
+            .if(lang == .th) {
+                $0.typesettingLanguage(.init(languageCode: .thai)).tracking(0)
+            }
+            .if(onReplay != nil && !primaryText.isEmpty) { view in
+                view
+                    .accessibilityAction(named: Text(replayAria(for: turn))) {
+                        replayTurn(turn, slow: false)
+                    }
+                    .accessibilityAction(named: Text(KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang))) {
+                        replayTurn(turn, slow: true)
+                    }
+            }
+            .if(canFix) { view in
+                view
+                    .accessibilityAction(named: Text(copy.fixWord)) { onBeginFix(turn) }
+                    .accessibilityHint(copy.a11yFixHint)
+            }
             .selectableText(!isRotated)
             .padding(.horizontal, 4)
 
@@ -274,6 +308,8 @@ public struct PartnerTurnStageView: View {
                     Label(copy.copyTurnLabel, systemImage: "doc.on.doc")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .padding(.horizontal, 10)
                         .frame(minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: Capsule())
@@ -289,6 +325,8 @@ public struct PartnerTurnStageView: View {
                     Text(copy.noisyAudioTapToEdit)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(colorScheme == .dark ? Tw.amber200 : Tw.amber800)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(colorScheme == .dark ? Tw.amber950.opacity(0.6) : Tw.amber50, in: Capsule())
@@ -297,6 +335,8 @@ public struct PartnerTurnStageView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(copy.noisyAudioTapToEdit)
+                .accessibilityHint(copy.fixAria)
             }
 
             if !resolved.phonetic.isEmpty {
@@ -304,6 +344,8 @@ public struct PartnerTurnStageView: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiTextIfNeeded(resolved.phonetic, lineSpacing: 2, relativeTo: .subheadline)
                     .selectableText(!isRotated)
             }
 
@@ -312,7 +354,8 @@ public struct PartnerTurnStageView: View {
                     .font(.subheadline)
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                     .multilineTextAlignment(.center)
-                    .thaiTextIfNeeded(secondaryText, lineSpacing: 3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiTextIfNeeded(secondaryText, lineSpacing: 3, relativeTo: .subheadline)
                     .selectableText(!isRotated)
             }
 
@@ -327,7 +370,8 @@ public struct PartnerTurnStageView: View {
                                     .font(.caption2)
                                 Text(alt)
                                     .font(.caption.weight(.medium))
-                                    .thaiTextIfNeeded(alt, lineSpacing: 2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .thaiTextIfNeeded(alt, lineSpacing: 2, relativeTo: .caption)
                             }
                             .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                             .padding(.horizontal, 10)
@@ -341,6 +385,7 @@ public struct PartnerTurnStageView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(copy.listenAltAria(alt))
+                        .accessibilityHint(copy.a11yReplayHint)
                     }
                 }
                 .padding(.top, 4)
@@ -354,6 +399,8 @@ public struct PartnerTurnStageView: View {
             TextField(copy.fixPlaceholder, text: $editDraft, axis: .vertical)
                 .font(.title3.weight(.semibold))
                 .focused($isFixFocused)
+                .accessibilityLabel(copy.fixWord)
+                .accessibilityHint(copy.fixPlaceholder)
                 .onAppear { isFixFocused = true }
                 .padding(12)
                 .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -378,6 +425,7 @@ public struct PartnerTurnStageView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isSavingFix)
+                .accessibilityLabel(copy.cancelFix)
 
                 Button(action: onSaveFix) {
                     HStack(spacing: 5) {
@@ -398,6 +446,7 @@ public struct PartnerTurnStageView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(saveDisabled)
+                .accessibilityLabel(copy.saveFix)
             }
         }
         .padding(.horizontal, 6)
@@ -412,20 +461,25 @@ public struct PartnerTurnStageView: View {
                 .font(.title3.weight(.bold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                 .multilineTextAlignment(.center)
-                .thaiText(for: lang, lineSpacing: 4)
+                .fixedSize(horizontal: false, vertical: true)
+                .thaiText(for: lang, lineSpacing: 4, relativeTo: .title3)
 
             Text(isAutoLiveActive ? copy.autoReadySub : copy.readySub(panesSwapped))
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
-                .thaiText(for: lang, lineSpacing: 3)
+                .thaiText(for: lang, lineSpacing: 3, relativeTo: .caption)
 
             if isBottomPane && !isHorizontalSplit && containerHeight >= 720 && !isAutoLiveActive {
                 Button(action: onSwapSides) {
                     Text(copy.seatHelper)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(accentFill.opacity(0.10), in: Capsule())
@@ -433,6 +487,7 @@ public struct PartnerTurnStageView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityHint(copy.a11ySwapSidesHint)
                 .padding(.top, 4)
             }
         }
@@ -440,6 +495,14 @@ public struct PartnerTurnStageView: View {
     }
 
     // MARK: - Helpers
+
+    private func replayAria(for turn: ConversationTurn) -> String {
+        KhuuAccessibility.replayLabel(for: turn, partnerLanguage: partnerLanguage)
+    }
+
+    private func replayTurn(_ turn: ConversationTurn, slow: Bool) {
+        onReplay?(turn, slow)
+    }
 
     private func displaySize(forLength len: Int) -> CGFloat {
         let isRegular = hSizeClass == .regular

@@ -24,7 +24,14 @@ public struct HealthBannerView: View {
         let tone: KhuuAlertBanner.Tone = event.severity == "error" ? .error : (event.severity == "info" ? .info : .warning)
         var actions: [KhuuAlertBanner.Action] = []
         if shouldShowSwitchToPtt, let onSwitchToPtt {
-            actions.append(.init(id: "switch-ptt", copy.switchToTapToSpeak, handler: onSwitchToPtt))
+            actions.append(
+                .init(
+                    id: "switch-ptt",
+                    copy.switchToTapToSpeak,
+                    hint: copy.a11ySwitchToPttHint,
+                    handler: onSwitchToPtt
+                )
+            )
         }
 
         return KhuuAlertBanner(
@@ -35,6 +42,7 @@ public struct HealthBannerView: View {
             dismissAria: copy.dismissHealthAria,
             onDismiss: onDismiss
         )
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 
     private var shouldShowSwitchToPtt: Bool {

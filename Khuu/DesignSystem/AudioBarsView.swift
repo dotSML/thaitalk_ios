@@ -11,6 +11,20 @@ public struct AudioBarsView: View {
 
     private let weights: [Double] = [0.55, 1.0, 0.75, 0.90]
 
+    /// Clamps raw meter input into 0...1 and rejects non-finite values so bars never distort.
+    nonisolated public static func clampedLevel(_ level: Double) -> Double {
+        level.isFinite ? max(0.0, min(1.0, level)) : 0.0
+    }
+
+    /// Motion is only allowed when the meter is live, voice is detected, and Reduce Motion is off.
+    nonisolated public static func shouldAnimate(
+        active: Bool,
+        voiceDetected: Bool,
+        reduceMotion: Bool
+    ) -> Bool {
+        active && voiceDetected && !reduceMotion
+    }
+
     public init(
         level: Double,
         color: Color,
@@ -26,8 +40,13 @@ public struct AudioBarsView: View {
     }
 
     public var body: some View {
-        let safeLevel = level.isFinite ? max(0.0, min(1.0, level)) : 0.0
+        let safeLevel = Self.clampedLevel(level)
         let effectiveLevel = (active && voiceDetected) ? safeLevel : (active ? min(safeLevel, 0.14) : 0.0)
+        let animateBars = Self.shouldAnimate(
+            active: active,
+            voiceDetected: voiceDetected,
+            reduceMotion: reduceMotion
+        )
 
         HStack(spacing: 2) {
             ForEach(0..<weights.count, id: \.self) { idx in
@@ -39,9 +58,7 @@ public struct AudioBarsView: View {
                     .frame(width: 2, height: barHeight)
                     .scaleEffect(x: 1.0, y: raw, anchor: .center)
                     .animation(
-                        (active && voiceDetected && !reduceMotion)
-                            ? .spring(response: 0.14, dampingFraction: 0.75)
-                            : nil,
+                        animateBars ? .spring(response: 0.14, dampingFraction: 0.75) : nil,
                         value: raw
                     )
             }

@@ -34,7 +34,8 @@ public struct GatheringSpeakerRail: View {
                         Text(copy.gathering.listeningForSpeakers)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                            .thaiTextIfNeeded(copy.gathering.listeningForSpeakers, lineSpacing: 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .thaiTextIfNeeded(copy.gathering.listeningForSpeakers, lineSpacing: 2, relativeTo: .caption)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -55,6 +56,7 @@ public struct GatheringSpeakerRail: View {
             .overlay(alignment: .bottom) {
                 Rectangle().fill(KhuuTheme.subtleBorder(colorScheme)).frame(height: 1)
             }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         }
     }
 
@@ -96,11 +98,14 @@ public struct GatheringSpeakerRail: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(inkColor)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: 120, alignment: .leading)
 
                 Text(statusText)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(statusColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(statusColor.opacity(0.12), in: Capsule())
@@ -115,6 +120,8 @@ public struct GatheringSpeakerRail: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.gathering.editSpeakerAria(speaker.displayName))
+        .accessibilityValue(statusText)
         .accessibilityHint(copy.gathering.renameSpeaker)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

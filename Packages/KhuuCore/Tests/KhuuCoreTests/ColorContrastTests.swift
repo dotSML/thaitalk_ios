@@ -23,6 +23,32 @@ struct ColorContrastTests {
         }
     }
 
+    @Test("AA helper applies WCAG normal and large text thresholds")
+    func passesAAThresholds() {
+        #expect(KhuuContrast.passesAA(KhuuColorTokens.white, on: 0x000000))
+        #expect(!KhuuContrast.passesAA(0x777777, on: KhuuColorTokens.white))
+        // 0x888888 on white is ~3.54:1: large text passes, body text does not.
+        #expect(KhuuContrast.passesAA(0x888888, on: KhuuColorTokens.white, largeText: true))
+        #expect(!KhuuContrast.passesAA(0x888888, on: KhuuColorTokens.white, largeText: false))
+        #expect(KhuuContrast.passesAA(0x767676, on: KhuuColorTokens.white, largeText: false))
+    }
+
+    @Test("Thai pane accents and phonetic text pass AA in both schemes")
+    func thaiPaneAccentsPassAA() {
+        let pairs: [(foreground: UInt32, background: UInt32, label: String)] = [
+            (KhuuColorTokens.lightTealText, KhuuColorTokens.lightPaneThai, "light Thai accent"),
+            (KhuuColorTokens.darkTealText, KhuuColorTokens.darkPaneThai, "dark Thai accent"),
+            (KhuuColorTokens.lightInfoText, KhuuColorTokens.lightPanePartner, "light partner accent"),
+            (KhuuColorTokens.darkInfoText, KhuuColorTokens.darkPanePartner, "dark partner accent"),
+            (KhuuColorTokens.lightVioletText, KhuuColorTokens.lightElevatedSurface, "light Gathering accent"),
+            (KhuuColorTokens.darkVioletText, KhuuColorTokens.darkElevatedSurface, "dark Gathering accent"),
+        ]
+        for pair in pairs {
+            let ratio = KhuuContrast.ratio(pair.foreground, pair.background)
+            #expect(ratio >= 4.5, "\(pair.label) contrast = \(ratio)")
+        }
+    }
+
     @Test("solid fills keep white text readable and stay visible against canvas")
     func fillTokensAreUsable() {
         for (light, dark) in KhuuColorTokens.fillTokens {

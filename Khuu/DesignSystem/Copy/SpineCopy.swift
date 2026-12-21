@@ -22,6 +22,17 @@ public struct SpineCopy: Sendable {
     public let gatheringAria: String
     public let serverAudioLabel: String
     public let moreLabel: String
+    public let a11yAutoLiveHint: String
+    public let a11yMuteHint: String
+    public let a11yWalkieHint: String
+    public let a11yGatheringHint: String
+    public let a11yMoreHint: String
+    public let a11yValueActive: String
+    public let a11yValueInactive: String
+    public let a11yValueMuted: String
+    public let a11yValueUnmuted: String
+    public let a11yValuePaired: String
+    public let a11yValueUnpaired: String
 
     private static func localizedBundle(for locale: Locale) -> Bundle {
         let code = locale.identifier
@@ -30,6 +41,10 @@ public struct SpineCopy: Sendable {
             return localized
         }
         return .main
+    }
+
+    private static func fallback(_ key: String, _ defaultValue: String, locale: Locale) -> String {
+        KhuuCopyLookup.value(key, fallback: defaultValue, table: "Spine", locale: locale)
     }
 
     public static func make(
@@ -77,6 +92,17 @@ public struct SpineCopy: Sendable {
             gatheringAria: String(localized: "spine.gatheringAria", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
             serverAudioLabel: String(localized: "spine.serverAudioLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
             moreLabel: String(localized: "spine.moreLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
+            a11yAutoLiveHint: fallback("spine.a11y.autoLiveHint", "Toggles hands-free two-way live translation.", locale: targetLocale),
+            a11yMuteHint: fallback("spine.a11y.muteHint", "Mutes or unmutes the live microphone.", locale: targetLocale),
+            a11yWalkieHint: fallback("spine.a11y.walkieHint", "Opens or joins a Walkie-Talkie room.", locale: targetLocale),
+            a11yGatheringHint: fallback("spine.a11y.gatheringHint", "Toggles multi-speaker Gathering mode.", locale: targetLocale),
+            a11yMoreHint: fallback("spine.a11y.moreHint", "Shows layout, settings, and conversation actions.", locale: targetLocale),
+            a11yValueActive: fallback("spine.a11y.value.active", "Active", locale: targetLocale),
+            a11yValueInactive: fallback("spine.a11y.value.inactive", "Inactive", locale: targetLocale),
+            a11yValueMuted: fallback("spine.a11y.value.muted", "Muted", locale: targetLocale),
+            a11yValueUnmuted: fallback("spine.a11y.value.unmuted", "Unmuted", locale: targetLocale),
+            a11yValuePaired: fallback("spine.a11y.value.paired", "Paired", locale: targetLocale),
+            a11yValueUnpaired: fallback("spine.a11y.value.unpaired", "Not paired", locale: targetLocale),
         )
     }
 }

@@ -242,7 +242,7 @@ private struct KhuuToastHostModifier: ViewModifier {
             Text(item.message)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .thaiTextIfNeeded(item.message, lineSpacing: 3)
+                .thaiTextIfNeeded(item.message, lineSpacing: 3, relativeTo: .caption)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -277,7 +277,7 @@ private struct KhuuToastHostModifier: ViewModifier {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss")
+                .accessibilityLabel(KhuuAccessibilityCopy.dismiss)
             }
         }
         .padding(.horizontal, 14)

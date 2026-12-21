@@ -8,6 +8,7 @@ public struct GatheringFeedView: View {
 
     @Bindable public var vm: ConversationViewModel
     public let copy: PaneCopy
+    public let onRequestClearConversation: (() -> Void)?
 
     private struct ScrollMetrics: Equatable {
         let contentHeight: Int
@@ -23,9 +24,14 @@ public struct GatheringFeedView: View {
     @State private var isUserScrolling: Bool = false
     @FocusState private var isFixFocused: Bool
 
-    public init(vm: ConversationViewModel, copy: PaneCopy) {
+    public init(
+        vm: ConversationViewModel,
+        copy: PaneCopy,
+        onRequestClearConversation: (() -> Void)? = nil
+    ) {
         self.vm = vm
         self.copy = copy
+        self.onRequestClearConversation = onRequestClearConversation
     }
 
     public var body: some View {
@@ -35,11 +41,12 @@ public struct GatheringFeedView: View {
             uniquingKeysWith: { _, latest in latest }
         )
 
-        ScrollViewReader { proxy in
-            ScrollView {
+        GeometryReader { geo in
+            ScrollViewReader { proxy in
+                ScrollView {
                 LazyVStack(spacing: 12) {
                     if vm.transcriptStage.turns.isEmpty && vm.transcriptStage.activeTurns.isEmpty {
-                        emptyStateCard
+                        emptyStateCard(minHeight: max(240, geo.size.height * 0.72))
                     }
 
                     ForEach(vm.transcriptStage.turns) { turn in
@@ -126,8 +133,11 @@ public struct GatheringFeedView: View {
                     .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onChange(of: vm.transcriptStage.turns.first?.id) { _, _ in
             if let id = editingTurnId, !vm.transcriptStage.turns.contains(where: { $0.id == id }) {
                 cancelFix()
@@ -146,7 +156,7 @@ public struct GatheringFeedView: View {
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
+        if animated && !reduceMotion {
             withAnimation(.easeOut(duration: 0.2)) {
                 proxy.scrollTo("gathering-bottom", anchor: .bottom)
             }
@@ -157,7 +167,7 @@ public struct GatheringFeedView: View {
 
     // MARK: - Empty State
 
-    private var emptyStateCard: some View {
+    private func emptyStateCard(minHeight: CGFloat) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "person.3.fill")
                 .font(.title2.weight(.bold))
@@ -169,20 +179,23 @@ public struct GatheringFeedView: View {
             Text(copy.gathering.emptyTitle)
                 .font(.headline.weight(.bold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .thaiTextIfNeeded(copy.gathering.emptyTitle, lineSpacing: 3)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .thaiTextIfNeeded(copy.gathering.emptyTitle, lineSpacing: 3, relativeTo: .headline)
 
             Text(copy.gathering.emptyHint)
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
-                .thaiTextIfNeeded(copy.gathering.emptyHint, lineSpacing: 3)
+                .thaiTextIfNeeded(copy.gathering.emptyHint, lineSpacing: 3, relativeTo: .caption)
         }
         .padding(24)
         .frame(maxWidth: 460)
         .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
-        .containerRelativeFrame(.vertical) { h, _ in max(240, h * 0.72) }
+        .frame(minHeight: minHeight)
     }
 
     // MARK: - Committed Turn Card
@@ -247,15 +260,30 @@ public struct GatheringFeedView: View {
             } else {
                 Text(turn.translatedText)
                     .font(KhuuFont.display(.th, size: 22))
-                    .lineSpacing(KhuuFont.lineSpacing(.th, size: 22))
+                    .lineSpacing(KhuuFont.lineSpacing(.th, size: 22, relativeTo: .title2))
                     .typesettingLanguage(.init(languageCode: .thai))
+                    .tracking(0)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     .textSelection(.enabled)
+                    .turnAccessibilityActions(
+                        for: turn,
+                        copy: copy,
+                        partnerLanguage: vm.settings.partnerLanguage,
+                        canFix: canFix(turn),
+                        canClear: onRequestClearConversation != nil,
+                        onReplay: { replay(turn, slow: false) },
+                        onReplaySlow: { replay(turn, slow: true) },
+                        onFix: { beginFix(turn) },
+                        onClear: { requestClearConversation() }
+                    )
 
                 if vm.settings.showPhonetics, !turn.phonetic.isEmpty {
                     Text(turn.phonetic)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiTextIfNeeded(turn.phonetic, lineSpacing: 2, relativeTo: .caption)
                         .textSelection(.enabled)
                 }
 
@@ -315,8 +343,20 @@ public struct GatheringFeedView: View {
             } else {
                 Text(turn.translatedText)
                     .font(.title3.weight(.bold))
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     .textSelection(.enabled)
+                    .turnAccessibilityActions(
+                        for: turn,
+                        copy: copy,
+                        partnerLanguage: vm.settings.partnerLanguage,
+                        canFix: canFix(turn),
+                        canClear: onRequestClearConversation != nil,
+                        onReplay: { replay(turn, slow: false) },
+                        onReplaySlow: { replay(turn, slow: true) },
+                        onFix: { beginFix(turn) },
+                        onClear: { requestClearConversation() }
+                    )
 
                 if !turn.originalText.isEmpty {
                     UncertainTextView(
@@ -328,7 +368,8 @@ public struct GatheringFeedView: View {
                         confidenceThreshold: uncertaintyThreshold,
                         onTapUncertain: TurnTextFormatting.isSpokenPlaceholder(turn.originalText) ? nil : { beginFix(turn) }
                     )
-                    .thaiText(lineSpacing: 5)
+                    .thaiText(lineSpacing: 5, relativeTo: .body)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 }
             }
@@ -380,19 +421,25 @@ public struct GatheringFeedView: View {
                         secondaryColor: KhuuTheme.secondaryText(colorScheme)
                     )
                     .if(live.targetLang == .th) {
-                        $0.lineSpacing(KhuuFont.lineSpacing(.th, size: 22))
+                        $0.lineSpacing(KhuuFont.lineSpacing(.th, size: 22, relativeTo: .title2))
                             .typesettingLanguage(.init(languageCode: .thai))
+                            .tracking(0)
                     }
                     PulsingDot(color: Tw.emerald500, size: 6)
                 }
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.mini).tint(speakerColor)
+                        .accessibilityHidden(true)
                     Text(copy.translating)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .thaiTextIfNeeded(copy.translating, lineSpacing: 3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiTextIfNeeded(copy.translating, lineSpacing: 3, relativeTo: .subheadline)
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(copy.translating)
+                .accessibilityAddTraits(.updatesFrequently)
             }
 
             if hasCommittedOrProvisionalInput {
@@ -404,7 +451,8 @@ public struct GatheringFeedView: View {
                     primaryColor: KhuuTheme.secondaryText(colorScheme),
                     secondaryColor: KhuuTheme.secondaryText(colorScheme)
                 )
-                .if(live.sourceLang == .th) { $0.thaiText(lineSpacing: 3) }
+                .if(live.sourceLang == .th) { $0.thaiText(lineSpacing: 3, relativeTo: .body) }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
@@ -419,6 +467,11 @@ public struct GatheringFeedView: View {
         .containerRelativeFrame(.horizontal) { w, _ in min(w * 0.88, 620) }
         .frame(maxWidth: .infinity, alignment: isRoom ? .leading : .trailing)
         .accessibilityAddTraits(.updatesFrequently)
+        .if(vm.isPlayingLiveAudio) { view in
+            view.accessibilityAction(named: Text(copy.replyNow)) {
+                vm.interruptLivePlayback()
+            }
+        }
     }
 
     // MARK: - Actions & Fix
@@ -438,6 +491,8 @@ public struct GatheringFeedView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(targetListenAria)
+            .accessibilityHint(copy.a11yReplayHint)
+            .accessibilityAddTraits(isReplaying && !vm.transcriptStage.replayingSlow ? .isSelected : [])
 
             Button {
                 Task { await vm.replayTurn(turn, slow: true) }
@@ -449,7 +504,9 @@ public struct GatheringFeedView: View {
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(copy.slowAria) (\(turn.targetLang.fullLabel))")
+            .accessibilityLabel(KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang))
+            .accessibilityHint(copy.a11yReplaySlowHint)
+            .accessibilityAddTraits(vm.transcriptStage.replayingSlow && isReplaying ? .isSelected : [])
 
             if !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                !TurnTextFormatting.isSpokenPlaceholder(turn.originalText) {
@@ -463,7 +520,8 @@ public struct GatheringFeedView: View {
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(copy.fixAria)
+                .accessibilityLabel(copy.fixWord)
+                .accessibilityHint(copy.fixAria)
             }
         }
     }
@@ -474,6 +532,8 @@ public struct GatheringFeedView: View {
             TextField(copy.fixPlaceholder, text: $fixDraft, axis: .vertical)
                 .font(.subheadline.weight(.medium))
                 .focused($isFixFocused)
+                .accessibilityLabel(copy.fixWord)
+                .accessibilityHint(copy.fixPlaceholder)
                 .onAppear { isFixFocused = true }
                 .padding(10)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -490,6 +550,7 @@ public struct GatheringFeedView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isSavingFix)
+                .accessibilityLabel(copy.cancelFix)
 
                 Button {
                     saveFix(turnId: turn.id)
@@ -507,8 +568,22 @@ public struct GatheringFeedView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(saveDisabled)
+                .accessibilityLabel(copy.saveFix)
             }
         }
+    }
+
+    private func canFix(_ turn: ConversationTurn) -> Bool {
+        !turn.originalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !TurnTextFormatting.isSpokenPlaceholder(turn.originalText)
+    }
+
+    private func replay(_ turn: ConversationTurn, slow: Bool) {
+        Task { await vm.replayTurn(turn, slow: slow) }
+    }
+
+    private func requestClearConversation() {
+        onRequestClearConversation?()
     }
 
     private func beginFix(_ turn: ConversationTurn) {
@@ -552,5 +627,34 @@ public struct GatheringFeedView: View {
                 }
             }
         }
+    }
+}
+
+
+private extension View {
+    func turnAccessibilityActions(
+        for turn: ConversationTurn,
+        copy: PaneCopy,
+        partnerLanguage: PartnerLanguage,
+        canFix: Bool,
+        canClear: Bool,
+        onReplay: @escaping () -> Void,
+        onReplaySlow: @escaping () -> Void,
+        onFix: @escaping () -> Void,
+        onClear: @escaping () -> Void
+    ) -> some View {
+        self
+            .accessibilityAction(named: Text(KhuuAccessibility.replayLabel(for: turn, partnerLanguage: partnerLanguage))) {
+                onReplay()
+            }
+            .accessibilityAction(named: Text(KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang))) {
+                onReplaySlow()
+            }
+            .if(canFix) { view in
+                view.accessibilityAction(named: Text(copy.fixAria)) { onFix() }
+            }
+            .if(canClear) { view in
+                view.accessibilityAction(named: Text(copy.gathering.clearHistoryAria)) { onClear() }
+            }
     }
 }

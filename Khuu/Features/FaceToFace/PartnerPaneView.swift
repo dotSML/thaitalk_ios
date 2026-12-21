@@ -69,6 +69,7 @@ public struct PartnerPaneView: View {
     public let onCorrectTurn: (String, String) async -> Bool
     public let onDismissHealth: () -> Void
     public let onSwitchToPtt: () -> Void
+    public let onRequestClearConversation: (() -> Void)?
 
     @FocusState private var isFixFocused: Bool
     @FocusState private var isComposerFocused: Bool
@@ -130,6 +131,7 @@ public struct PartnerPaneView: View {
         onCorrectTurn: @escaping (String, String) async -> Bool,
         onDismissHealth: @escaping () -> Void,
         onSwitchToPtt: @escaping () -> Void,
+        onRequestClearConversation: (() -> Void)? = nil,
         uncertainConfidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
         checkingMeaningTurnId: String? = nil,
         onCheckMeaning: ((ConversationTurn) -> Void)? = nil
@@ -193,6 +195,7 @@ public struct PartnerPaneView: View {
         self.onCorrectTurn = onCorrectTurn
         self.onDismissHealth = onDismissHealth
         self.onSwitchToPtt = onSwitchToPtt
+        self.onRequestClearConversation = onRequestClearConversation
     }
 
     private var copy: PaneCopy {
@@ -234,6 +237,73 @@ public struct PartnerPaneView: View {
             return .yourTurn
         }
         return .idle
+    }
+
+    private var canNavigateHistory: Bool {
+        turns.count > 1 && !isAutoLiveActive && !isManualTranslating
+    }
+
+    private var canMovePrevious: Bool {
+        canNavigateHistory && KhuuAccessibility.canMoveToPreviousTurn(
+            selectedIndexFromEnd: selectedIndexFromEnd,
+            turnCount: turns.count
+        )
+    }
+
+    private var canMoveNext: Bool {
+        canNavigateHistory && KhuuAccessibility.canMoveToNextTurn(
+            selectedIndexFromEnd: selectedIndexFromEnd,
+            turnCount: turns.count
+        )
+    }
+
+    private var replayableTurn: ConversationTurn? {
+        guard let turn = displayedTurn,
+              paneState.editingTurnId != turn.id,
+              !turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return turn
+    }
+
+    private var replayableTurnAria: String {
+        guard let turn = replayableTurn else { return copy.listenAria }
+        return KhuuAccessibility.replayLabel(for: turn, partnerLanguage: partnerLanguage)
+    }
+
+    private var replayableTurnSlowAria: String {
+        guard let turn = replayableTurn else { return copy.slowAria }
+        return KhuuAccessibility.slowReplayLabel(copy: copy, targetLang: turn.targetLang)
+    }
+
+    private func openProfile() {
+        onNeedsUprightEditing()
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
+            paneState.showProfileCard.toggle()
+        }
+    }
+
+    private func requestClearConversation() {
+        onRequestClearConversation?()
+    }
+
+    private func replayDisplayedTurn(slow: Bool) {
+        guard let turn = replayableTurn else { return }
+        onReplay(turn, slow)
+    }
+
+    private func moveHistory(by delta: Int) {
+        guard canNavigateHistory else { return }
+        selectedIndexFromEnd = KhuuAccessibility.selectedIndexFromEnd(
+            afterMoving: delta,
+            from: selectedIndexFromEnd,
+            turnCount: turns.count
+        )
+    }
+
+    private func toggleLiveMuteIfAvailable() {
+        guard isAutoLiveActive else { return }
+        onToggleLiveMute()
     }
 
     public var body: some View {
@@ -288,12 +358,7 @@ public struct PartnerPaneView: View {
                     editingTurnId: paneState.editingTurnId,
                     backTranslationText: displayedTurn?.backTranslation,
                     isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
-                    onOpenProfile: {
-                        onNeedsUprightEditing()
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
-                            paneState.showProfileCard.toggle()
-                        }
-                    },
+                    onOpenProfile: openProfile,
                     onChangePartnerLanguage: onChangePartnerLanguage,
                     onToggleLiveMute: onToggleLiveMute,
                     onInterruptLive: onInterruptLive,
@@ -327,7 +392,9 @@ public struct PartnerPaneView: View {
                     onCancelFix: cancelFix,
                     onSaveFix: saveFix,
                     onSpeakAlternative: onSpeakAlternative,
-                    onSwapSides: onSwapSides
+                    onSwapSides: onSwapSides,
+                    partnerLanguage: partnerLanguage,
+                    onReplay: onReplay
                 )
 
                 PartnerBottomDockView(
@@ -412,8 +479,48 @@ public struct PartnerPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy.sectionAria)
+        .accessibilityAction(named: Text(isHorizontalSplit ? copy.swapSidesHorizontal : copy.swapSides)) {
+            onSwapSides()
+        }
+        .if(replayableTurn != nil) { view in
+            view
+                .accessibilityAction(named: Text(replayableTurnAria)) {
+                    replayDisplayedTurn(slow: false)
+                }
+                .accessibilityAction(named: Text(replayableTurnSlowAria)) {
+                    replayDisplayedTurn(slow: true)
+                }
+        }
+        .if(canMovePrevious) { view in
+            view.accessibilityAction(named: Text(copy.prevTurnAria)) {
+                moveHistory(by: 1)
+            }
+        }
+        .if(canMoveNext) { view in
+            view.accessibilityAction(named: Text(copy.nextTurnAria)) {
+                moveHistory(by: -1)
+            }
+        }
+        .if(isAutoLiveActive) { view in
+            view.accessibilityAction(
+                named: Text(isMicMuted ? copy.a11yResumeMicLabel : copy.a11yPauseMicLabel)
+            ) {
+                toggleLiveMuteIfAvailable()
+            }
+        }
+        .if(activeHealthBanner != nil) { view in
+            view.accessibilityAction(named: Text(copy.dismissHealthAria)) {
+                onDismissHealth()
+            }
+        }
+        .if(onRequestClearConversation != nil && !turns.isEmpty) { view in
+            view.accessibilityAction(named: Text(copy.gathering.clearHistoryAria)) {
+                requestClearConversation()
+            }
+        }
         .onChange(of: isAutoLiveActive) { _, active in
             if active { paneState.showComposer = false }
         }

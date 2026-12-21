@@ -4,6 +4,13 @@ import UIKit
 
 /// Thai-safe Dynamic Type typography and font helpers matching Khuu's Noto Sans Thai + display line-height rules.
 public enum KhuuFont {
+    /// Extra leading added between Thai lines as a fraction of the base point size.
+    /// Stacked upper vowels and tone marks (◌ั, ◌ี, ◌้, ◌๋) need more room than Latin text.
+    public static let thaiLineSpacingRatio: CGFloat = 0.45
+    public static let latinLineSpacingRatio: CGFloat = 0.16
+    private static let thaiNaturalLineHeightFactor: CGFloat = 1.32
+    private static let latinNaturalLineHeightFactor: CGFloat = 1.20
+
     public static func uiTextStyle(for textStyle: Font.TextStyle) -> UIFont.TextStyle {
         switch textStyle {
         case .largeTitle: return .largeTitle
@@ -20,8 +27,13 @@ public enum KhuuFont {
         }
     }
 
-    public static func scaledPointSize(_ baseSize: CGFloat, relativeTo textStyle: Font.TextStyle) -> CGFloat {
-        UIFontMetrics(forTextStyle: uiTextStyle(for: textStyle)).scaledValue(for: baseSize)
+    public static func scaledPointSize(
+        _ baseSize: CGFloat,
+        relativeTo textStyle: Font.TextStyle,
+        compatibleWith traitCollection: UITraitCollection? = nil
+    ) -> CGFloat {
+        UIFontMetrics(forTextStyle: uiTextStyle(for: textStyle))
+            .scaledValue(for: baseSize, compatibleWith: traitCollection)
     }
 
     public static func containsThai(_ text: String) -> Bool {
@@ -49,14 +61,40 @@ public enum KhuuFont {
         return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: weight)
     }
 
+    /// Unscaled base leading for a font size before Dynamic Type scaling.
+    public static func baseLineSpacing(_ lang: LanguageCode, size: CGFloat) -> CGFloat {
+        round(size * (lang == .th ? thaiLineSpacingRatio : latinLineSpacingRatio))
+    }
+
     /// Dynamic-Type-scaled line spacing so Thai tone marks never clip at large accessibility sizes.
     public static func lineSpacing(
         _ lang: LanguageCode,
         size: CGFloat,
-        relativeTo textStyle: Font.TextStyle = .body
+        relativeTo textStyle: Font.TextStyle = .body,
+        compatibleWith traitCollection: UITraitCollection? = nil
     ) -> CGFloat {
-        let base = lang == .th ? round(size * 0.45) : round(size * 0.16)
-        return round(scaledPointSize(base, relativeTo: textStyle))
+        let base = baseLineSpacing(lang, size: size)
+        return round(scaledPointSize(base, relativeTo: textStyle, compatibleWith: traitCollection))
+    }
+
+    /// Conservative minimum line box height for one line of text at the current Dynamic Type
+    /// category, including natural ascender/descender room for stacked Thai marks plus the
+    /// scaled inter-line leading. Useful for layout tests and custom pill/chip minimum heights.
+    public static func diacriticSafeLineHeight(
+        _ lang: LanguageCode,
+        size: CGFloat,
+        relativeTo textStyle: Font.TextStyle = .body,
+        compatibleWith traitCollection: UITraitCollection? = nil
+    ) -> CGFloat {
+        let scaledSize = scaledPointSize(size, relativeTo: textStyle, compatibleWith: traitCollection)
+        let factor = lang == .th ? thaiNaturalLineHeightFactor : latinNaturalLineHeightFactor
+        let naturalHeight = ceil(scaledSize * factor)
+        return naturalHeight + lineSpacing(
+            lang,
+            size: size,
+            relativeTo: textStyle,
+            compatibleWith: traitCollection
+        )
     }
 }
 
@@ -64,9 +102,13 @@ private struct ThaiTextModifier: ViewModifier {
     let applyThaiTypesetting: Bool
     @ScaledMetric private var scaledSpacing: CGFloat
 
-    init(lineSpacing: CGFloat, applyThaiTypesetting: Bool = true) {
+    init(
+        lineSpacing: CGFloat,
+        relativeTo textStyle: Font.TextStyle = .body,
+        applyThaiTypesetting: Bool = true
+    ) {
         self.applyThaiTypesetting = applyThaiTypesetting
-        self._scaledSpacing = ScaledMetric(wrappedValue: lineSpacing, relativeTo: .body)
+        self._scaledSpacing = ScaledMetric(wrappedValue: lineSpacing, relativeTo: textStyle)
     }
 
     func body(content: Content) -> some View {
@@ -83,20 +125,49 @@ private struct ThaiTextModifier: ViewModifier {
 }
 
 public extension View {
-    func thaiText(lineSpacing: CGFloat = 5) -> some View {
-        modifier(ThaiTextModifier(lineSpacing: lineSpacing, applyThaiTypesetting: true))
+    func thaiText(
+        lineSpacing: CGFloat = 5,
+        relativeTo textStyle: Font.TextStyle = .body
+    ) -> some View {
+        modifier(
+            ThaiTextModifier(
+                lineSpacing: lineSpacing,
+                relativeTo: textStyle,
+                applyThaiTypesetting: true
+            )
+        )
     }
 
     /// Applies `.typesettingLanguage(.thai)` only when `lang == .th` so pure EN/ET text retains native Latin metrics.
-    func thaiText(for lang: LanguageCode, lineSpacing: CGFloat? = nil) -> some View {
+    func thaiText(
+        for lang: LanguageCode,
+        lineSpacing: CGFloat? = nil,
+        relativeTo textStyle: Font.TextStyle = .body
+    ) -> some View {
         let spacing = lineSpacing ?? (lang == .th ? 5 : 2)
-        return modifier(ThaiTextModifier(lineSpacing: spacing, applyThaiTypesetting: lang == .th))
+        return modifier(
+            ThaiTextModifier(
+                lineSpacing: spacing,
+                relativeTo: textStyle,
+                applyThaiTypesetting: lang == .th
+            )
+        )
     }
 
     /// Applies `.typesettingLanguage(.thai)` only if `text` contains Thai Unicode scalars.
-    func thaiTextIfNeeded(_ text: String, lineSpacing: CGFloat = 5) -> some View {
+    func thaiTextIfNeeded(
+        _ text: String,
+        lineSpacing: CGFloat = 5,
+        relativeTo textStyle: Font.TextStyle = .body
+    ) -> some View {
         let isThai = KhuuFont.containsThai(text)
-        return modifier(ThaiTextModifier(lineSpacing: isThai ? lineSpacing : min(2, lineSpacing), applyThaiTypesetting: isThai))
+        return modifier(
+            ThaiTextModifier(
+                lineSpacing: isThai ? lineSpacing : min(2, lineSpacing),
+                relativeTo: textStyle,
+                applyThaiTypesetting: isThai
+            )
+        )
     }
 
     /// Single-line label that keeps its ideal width: it can never wrap digits one per line,

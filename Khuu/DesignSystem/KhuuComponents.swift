@@ -13,11 +13,18 @@ public struct KhuuAlertBanner: View {
     public struct Action: Identifiable {
         public let id: String
         public let title: String
+        public let hint: String?
         public let handler: () -> Void
 
-        public init(id: String? = nil, _ title: String, handler: @escaping () -> Void) {
+        public init(
+            id: String? = nil,
+            _ title: String,
+            hint: String? = nil,
+            handler: @escaping () -> Void
+        ) {
             self.id = id ?? title
             self.title = title
+            self.hint = hint
             self.handler = handler
         }
     }
@@ -35,7 +42,7 @@ public struct KhuuAlertBanner: View {
         icon: String? = nil,
         message: String,
         actions: [Action] = [],
-        dismissAria: String = "Dismiss",
+        dismissAria: String = KhuuAccessibilityCopy.dismiss,
         onDismiss: (() -> Void)? = nil
     ) {
         self.tone = tone
@@ -103,7 +110,7 @@ public struct KhuuAlertBanner: View {
                 Text(message)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(textColor)
-                    .thaiTextIfNeeded(message, lineSpacing: 3)
+                    .thaiTextIfNeeded(message, lineSpacing: 3, relativeTo: .caption)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -141,7 +148,7 @@ public struct KhuuAlertBanner: View {
     }
 
     private func actionButton(_ action: Action) -> some View {
-        Button(action.title) {
+        let button = Button(action.title) {
             action.handler()
         }
         .font(.caption2.weight(.bold))
@@ -153,6 +160,9 @@ public struct KhuuAlertBanner: View {
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .buttonStyle(.plain)
+        return button.if(action.hint != nil) { view in
+            view.accessibilityHint(action.hint ?? "")
+        }
     }
 }
 
@@ -216,11 +226,11 @@ public struct KhuuSheetHeader: View {
                 Text(title)
                     .font(.headline.weight(.bold))
                     .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                    .thaiTextIfNeeded(title, lineSpacing: 3)
+                    .thaiTextIfNeeded(title, lineSpacing: 3, relativeTo: .headline)
                 Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                    .thaiTextIfNeeded(subtitle, lineSpacing: 3)
+                    .thaiTextIfNeeded(subtitle, lineSpacing: 3, relativeTo: .caption)
             }
             Spacer()
         }
