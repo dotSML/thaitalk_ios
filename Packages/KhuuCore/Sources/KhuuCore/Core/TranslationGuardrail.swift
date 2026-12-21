@@ -44,6 +44,10 @@ public enum TranslationGuardrail {
         "ฟังดูสุภาพ", "แปลเป็นภาษาไทยว่า", "หมายเหตุ",
     ]
 
+    private static let estonianMetaPhrases: [String] = [
+        "tõlge:", "tähendab", "eesti keeles", "märkus:",
+    ]
+
     public static func evaluate(
         sourceText: String,
         outputText: String,
@@ -67,22 +71,42 @@ public enum TranslationGuardrail {
         let outLen = output.unicodeScalars.count
         let target = String(targetLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
 
-        // 1. Piecewise length-ratio ceiling.
+        // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated,
+        // with extra Estonian headroom for agglutinative TH->ET expansion).
         if srcLen > 0 {
             if srcLen <= 12 {
-                let limit = max(3.5 * Double(srcLen), Double(srcLen + 30))
+                let limit: Double
+                if target == "et" {
+                    limit = max(4.0 * Double(srcLen), Double(srcLen + 32))
+                } else {
+                    limit = max(3.5 * Double(srcLen), Double(srcLen + 30))
+                }
                 if Double(outLen) > limit {
                     return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: "short-source expansion \(outLen)>\(Int(limit))")
                 }
             } else if srcLen <= 40 {
                 let ratio = Double(outLen) / Double(srcLen)
-                let maxRatio = target == "th" ? 2.2 : 2.5
+                let maxRatio: Double
+                if target == "th" {
+                    maxRatio = 2.2
+                } else if target == "et" {
+                    maxRatio = 3.0
+                } else {
+                    maxRatio = 2.5
+                }
                 if ratio > maxRatio {
                     return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "medium-source ratio %.2f>%.1f", ratio, maxRatio))
                 }
             } else {
                 let ratio = Double(outLen) / Double(srcLen)
-                let maxRatio = target == "th" ? 1.8 : 2.0
+                let maxRatio: Double
+                if target == "th" {
+                    maxRatio = 1.8
+                } else if target == "et" {
+                    maxRatio = 2.4
+                } else {
+                    maxRatio = 2.0
+                }
                 if ratio > maxRatio {
                     return TranslationGuardrailResult(ok: false, reason: .lengthRatio, detail: String(format: "long-source ratio %.2f>%.1f", ratio, maxRatio))
                 }
@@ -139,6 +163,28 @@ public enum TranslationGuardrail {
                 && isQuestionLike
             if !allowedLiteralQuestion {
                 return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedThaiMeta[0])")
+            }
+        }
+        let matchedEstonianMeta = estonianMetaPhrases.filter {
+            outputLower.contains($0) && !sourceLower.contains($0)
+        }
+        if !matchedEstonianMeta.isEmpty {
+            // "tähendab" is ordinary Estonian for "means", so a literal
+            // language question ("What does this word mean?" -> "Mida see
+            // tähendab?") is not assistant meta-commentary.
+            let isQuestionLike = output.range(
+                of: #"[?？]\s*$"#,
+                options: [.regularExpression]
+            ) != nil
+            let shortEnough = outLen <= max(Int(Double(srcLen) * 1.8), 60)
+            let allowedLiteralQuestion = target == "et"
+                && sourceAsksAboutLanguage(sourceLower)
+                && matchedEstonianMeta.count == 1
+                && matchedEstonianMeta[0] == "tähendab"
+                && shortEnough
+                && isQuestionLike
+            if !allowedLiteralQuestion {
+                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedEstonianMeta[0])")
             }
         }
 
@@ -347,7 +393,7 @@ public enum TranslationGuardrail {
         if hasRepeatedThaiRun(output) {
             return true
         }
-        if output.range(of: #"([A-Za-z]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if output.range(of: #"([A-Za-zÄÖÜÕäöüõŠŽšž]{3,16})\1{2,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
             return true
         }
         let tokens = output

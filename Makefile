@@ -1,4 +1,4 @@
-.PHONY: contract-check swift-parse preflight test-all
+.PHONY: contract-check swift-parse khuucore-test preflight test-all
 
 contract-check:
 	python3 scripts/ci/check_contracts.py
@@ -11,12 +11,19 @@ contract-check:
 
 swift-parse:
 	@if command -v swiftc >/dev/null 2>&1; then \
-		find Khuu KhuuTests KhuuWidgets Packages/KhuuCore/Sources Packages/KhuuCore/Tests -name '*.swift' -print0 | xargs -0 swiftc -parse; \
+		find Khuu KhuuTests KhuuWidgets Packages/KhuuCore/Sources Packages/KhuuCore/Tests -name '*.swift' -print0 | xargs -0 swiftc -parse && \
 		echo "Swift parse check PASSED."; \
 	else \
 		echo "[INFO] swiftc not installed locally; iOS CI will compile and test Swift."; \
 	fi
 
+khuucore-test:
+	@if command -v swift >/dev/null 2>&1; then \
+		swift test --package-path Packages/KhuuCore; \
+	else \
+		echo "[INFO] swift not installed locally; KhuuCore tests run in iOS CI."; \
+	fi
+
 preflight: contract-check swift-parse
 
-test-all: preflight
+test-all: preflight khuucore-test
