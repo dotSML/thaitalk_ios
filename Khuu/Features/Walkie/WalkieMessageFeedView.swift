@@ -101,7 +101,7 @@ public struct WalkieMessageFeedView: View {
 
     public var body: some View {
         let partner = roomStore.partnerMember
-        let presence: WalkiePresenceStatus = partner != nil ? roomStore.partnerPresence(at: Date()) : .waiting
+        let presence = roomStore.partnerPresence(at: Date())
         let isPartnerActive = presence == .speaking || presence == .translating
         let feed = makeFeedSnapshot()
         let presenceTaskKey = partnerActivityTaskKey(partner: partner, isActive: isPartnerActive)
