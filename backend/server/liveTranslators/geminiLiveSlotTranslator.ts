@@ -1841,41 +1841,49 @@ export function createGeminiLiveSlotTranslator(
       }
     },
     onCancelPlayback: (turnId) => {
-      host.clearClientPlaybackDeadline();
       const hasTargetTurnId = typeof turnId === 'number' && turnId > 0;
-      for (const id of host.audioSequencer.cancelAll()) {
-        if (host.getTurnLanguages(id)) {
+      if (hasTargetTurnId) {
+        // Scoped cancel: preserve other queued/active turns and only cancel the
+        // matching turn's audio/fallback stream.
+        host.audioSequencer.cancelTurn(turnId);
+        const markedTurnIds = new Set<number>([turnId]);
+        for (const active of activeGeminiTurns.values()) {
+          if (active.turnId === turnId) {
+            markedTurnIds.add(active.turnId);
+          }
+        }
+        for (const id of markedTurnIds) {
           host.markTurnAudioCancelled(id);
         }
-      }
-      // Only cancel active Gemini turns that already reached the speaker (`emittedAnyOutput`)
-      // or explicitly match `turnId` — never silence a brand-new concurrent full-duplex turn
-      // still inside its opening validation buffer.
-      for (const active of activeGeminiTurns.values()) {
-        if (
-          active.emittedAnyOutput ||
-          (hasTargetTurnId && active.turnId === turnId)
-        ) {
-          host.markTurnAudioCancelled(active.turnId);
-        }
-      }
-      if (hasTargetTurnId) {
         const targetController = activeFallbackTtsControllers.get(turnId);
         if (targetController) {
-          host.markTurnAudioCancelled(turnId);
           targetController.abort();
           activeFallbackTtsControllers.delete(turnId);
         }
-        if (host.getTurnLanguages(turnId)) {
-          host.markTurnAudioCancelled(turnId);
+        if (host.audioSequencer.speakingTurnId === null) {
+          host.clearClientPlaybackDeadline();
+          host.echoTracker.notePlaybackCancelled();
         }
-      } else {
-        for (const [ttsTurnId, controller] of activeFallbackTtsControllers) {
-          host.markTurnAudioCancelled(ttsTurnId);
-          controller.abort();
-        }
-        activeFallbackTtsControllers.clear();
+        host.pruneCancelledTurnIds();
+        return;
       }
+      host.clearClientPlaybackDeadline();
+      for (const id of host.audioSequencer.cancelAll()) {
+        host.markTurnAudioCancelled(id);
+      }
+      // Global cancel/mute: cancel active Gemini turns that already reached the
+      // speaker (`emittedAnyOutput`) — never silence a brand-new concurrent
+      // full-duplex turn still inside its opening validation buffer.
+      for (const active of activeGeminiTurns.values()) {
+        if (active.emittedAnyOutput) {
+          host.markTurnAudioCancelled(active.turnId);
+        }
+      }
+      for (const [ttsTurnId, controller] of activeFallbackTtsControllers) {
+        host.markTurnAudioCancelled(ttsTurnId);
+        controller.abort();
+      }
+      activeFallbackTtsControllers.clear();
       host.pruneCancelledTurnIds();
       host.echoTracker.notePlaybackCancelled();
     },

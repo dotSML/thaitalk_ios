@@ -143,6 +143,8 @@ export type UnifiedLiveBridgeOptions = ConnectUnifiedLiveBridgeOptions & {
    * Defaults to false so existing JSON framing is unchanged.
    */
   binaryAudio?: boolean;
+  /** Optional echo-cooldown override for deterministic tests. */
+  simultaneousEchoCooldownMs?: number;
 };
 
 export interface LiveBinaryAudioCapability {
@@ -539,6 +541,12 @@ export async function connectUnifiedLiveBridge(
     gatheringMode || Boolean(params.enableSpeakerDiarization);
   const provisionalThrottleMs =
     options.provisionalThrottleMs ?? PROVISIONAL_EMIT_THROTTLE_MS;
+  const simultaneousEchoCooldownMs =
+    typeof options.simultaneousEchoCooldownMs === 'number' &&
+    Number.isFinite(options.simultaneousEchoCooldownMs) &&
+    options.simultaneousEchoCooldownMs > 0
+      ? Math.round(options.simultaneousEchoCooldownMs)
+      : SIMULTANEOUS_ECHO_COOLDOWN_MS;
 
   let closed = false;
   let isTextOnly = Boolean(params.textOnly);
@@ -569,6 +577,7 @@ export async function connectUnifiedLiveBridge(
     now >= simultaneousEchoHoldUntilAt;
   const agentTextSentCharsByTurn = new Map<number, number>();
   const agentTextEndedTurns = new Set<number>();
+  const clientPlaybackEndedTurnIds = new Set<number>();
   const clientProgressSeenTurns = new Set<number>();
   const emittedAudioMsByTurn = new Map<number, number>();
   const serverCompletedTurnIds = new Set<number>();
@@ -770,6 +779,7 @@ export async function connectUnifiedLiveBridge(
       markAgentTextEnded(turnId);
     }
     agentTextSentCharsByTurn.delete(turnId);
+    clientPlaybackEndedTurnIds.delete(turnId);
     clientProgressSeenTurns.delete(turnId);
     emittedAudioMsByTurn.delete(turnId);
     serverCompletedTurnIds.delete(turnId);
@@ -803,6 +813,7 @@ export async function connectUnifiedLiveBridge(
     if (agentTextEndedTurns.has(turnId)) return;
     if (!event.audioEnded) {
       clientProgressSeenTurns.add(turnId);
+      clientPlaybackEndedTurnIds.delete(turnId);
     }
     const authoritativeServerText = turnOutputTextById.get(turnId);
     const text =
@@ -847,12 +858,16 @@ export async function connectUnifiedLiveBridge(
       if (!serverCompletedTurnIds.has(turnId) && isSimultaneousSpeechActive()) {
         // Simultaneous Speech: the client may drain a clause's TTS buffer before the
         // speaker has finished and the turn has completed. Keep the agent_text segment
-        // open so subsequent clauses in the same ongoing turn keep streaming deltas.
+        // open so subsequent clauses in the same ongoing turn keep streaming deltas,
+        // but remember the client already finished audio so emitComplete closes it
+        // immediately instead of waiting on the slow safety timer.
+        clientPlaybackEndedTurnIds.add(turnId);
         return;
       }
       sendAgentText('', true);
       markAgentTextEnded(turnId);
       agentTextSentCharsByTurn.delete(turnId);
+      clientPlaybackEndedTurnIds.delete(turnId);
       clientProgressSeenTurns.delete(turnId);
       emittedAudioMsByTurn.delete(turnId);
       serverCompletedTurnIds.delete(turnId);
@@ -1145,6 +1160,9 @@ export async function connectUnifiedLiveBridge(
       // do not advance echo/playback timelines for audio the client never received.
       const accepted = options.onAudioChunk(chunk, turnId, targetLang);
       if (accepted === false) return;
+      // New audio reached the client, so any earlier client-side audioEnded for
+      // this turn no longer means playback is finished.
+      clientPlaybackEndedTurnIds.delete(turnId);
       if (targetLang) {
         echoTracker.noteAudioEmitted(
           turnId,
@@ -1213,7 +1231,11 @@ export async function connectUnifiedLiveBridge(
         agentTextSentCharsByTurn.has(turnId) &&
         !agentTextEndedTurns.has(turnId);
       if (agentTextStillPlaying) {
-        scheduleAgentTextSafetyEnd(turnId);
+        if (clientPlaybackEndedTurnIds.has(turnId)) {
+          finishAgentTextTurn(turnId, true);
+        } else {
+          scheduleAgentTextSafetyEnd(turnId);
+        }
       } else {
         finishAgentTextTurn(turnId, false);
       }
@@ -1445,23 +1467,33 @@ export async function connectUnifiedLiveBridge(
     simultaneousEchoHoldUntilAt = 0;
   };
 
-  const engageSimultaneousEchoHold = (now: number) => {
-    simultaneousEchoHoldUntilAt = now + SIMULTANEOUS_ECHO_COOLDOWN_MS;
-    if (simultaneousEchoResumeTimer) {
-      clearTimeout(simultaneousEchoResumeTimer);
-    }
+  const armSimultaneousEchoResumeTimer = (delayMs: number) => {
     simultaneousEchoResumeTimer = setTimeout(() => {
       simultaneousEchoResumeTimer = null;
       if (closed || isAborted()) return;
-      if (
-        simultaneousEchoHoldUntilAt > 0 &&
-        Date.now() >= simultaneousEchoHoldUntilAt
-      ) {
+      const remainingMs = simultaneousEchoHoldUntilAt - Date.now();
+      if (remainingMs > 0) {
+        armSimultaneousEchoResumeTimer(remainingMs);
+        return;
+      }
+      if (simultaneousEchoHoldUntilAt > 0) {
         simultaneousEchoHoldUntilAt = 0;
         translator.onDevConfigUpdate?.(devConfig, devConfig);
       }
-    }, SIMULTANEOUS_ECHO_COOLDOWN_MS);
+    }, delayMs);
     simultaneousEchoResumeTimer.unref?.();
+  };
+
+  const engageSimultaneousEchoHold = (now: number) => {
+    if (simultaneousEchoHoldUntilAt > now) {
+      // The active cooldown window already covers this trip; never slide it forward.
+      return;
+    }
+    simultaneousEchoHoldUntilAt = now + simultaneousEchoCooldownMs;
+    if (simultaneousEchoResumeTimer) {
+      clearTimeout(simultaneousEchoResumeTimer);
+    }
+    armSimultaneousEchoResumeTimer(simultaneousEchoCooldownMs);
     translator.onDevConfigUpdate?.(devConfig, devConfig);
   };
 
@@ -1955,6 +1987,7 @@ export async function connectUnifiedLiveBridge(
           speakingTurnId !== null && turnId === speakingTurnId;
         if (
           devConfig.bargeInEnabled &&
+          speakingTurnId !== null &&
           isPlaybackActiveNow(now) &&
           !bargeInEmittedForTurnIds.has(turnId) &&
           !isOwnSpeakingTurn
@@ -1990,7 +2023,7 @@ export async function connectUnifiedLiveBridge(
             if (!matchesEcho) {
               bargeInEmittedForTurnIds.add(turnId);
               options.onBargeIn?.({
-                turnId,
+                turnId: speakingTurnId,
                 sourceLang: resolvedSourceLang,
                 text: cleanCommitted,
               });
@@ -2202,6 +2235,7 @@ export async function connectUnifiedLiveBridge(
       clearTimeout(timer);
     }
     agentTextCleanupTimers.clear();
+    clientPlaybackEndedTurnIds.clear();
     cancelledAudioTurnIds.clear();
     turnSourceLangById.clear();
     turnTargetLangById.clear();
@@ -2380,6 +2414,7 @@ export async function connectUnifiedLiveBridge(
           markAgentTextEnded(turnId);
         }
         agentTextSentCharsByTurn.delete(turnId);
+        clientPlaybackEndedTurnIds.delete(turnId);
         clientProgressSeenTurns.delete(turnId);
         emittedAudioMsByTurn.delete(turnId);
         serverCompletedTurnIds.delete(turnId);
@@ -2400,6 +2435,7 @@ export async function connectUnifiedLiveBridge(
         }
         agentTextSentCharsByTurn.clear();
         agentTextEndedTurns.clear();
+        clientPlaybackEndedTurnIds.clear();
         clientProgressSeenTurns.clear();
         emittedAudioMsByTurn.clear();
         serverCompletedTurnIds.clear();

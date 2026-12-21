@@ -3070,6 +3070,12 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
       meta?: LiveTurnCompleteMeta;
     }> = [];
     let mtCalls = 0;
+    let turn1OutputTurnId = 0;
+    let turn1TtsEntered = false;
+    const turn1TtsGate = { release: () => {} };
+    const turn1TtsGatePromise = new Promise<void>((resolve) => {
+      turn1TtsGate.release = resolve;
+    });
 
     controllerAuto = await connectUnifiedLiveBridge({
       apiKey: 'sk_test',
@@ -3081,7 +3087,9 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
       isAborted: () => false,
       onInputTranscript: (text, turnId, meta) =>
         inputFrames.push({ text, turnId, meta }),
-      onOutputTranscript: () => {},
+      onOutputTranscript: (_text, turnId) => {
+        if (turn1OutputTurnId === 0) turn1OutputTurnId = turnId;
+      },
       onAudioChunk: () => {},
       onTurnComplete: (empty, turnId, meta) =>
         completes.push({ turnId, empty, meta }),
@@ -3116,6 +3124,10 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
       },
       streamNativeSpeech: async (p) => {
         p.onAudioChunk(makeFakePcmBase64(9600, 0x17));
+        if (p.text.includes('ไปกินข้าวเย็น')) {
+          turn1TtsEntered = true;
+          await turn1TtsGatePromise;
+        }
         return {
           emittedAudio: true,
           totalBytes: 9600,
@@ -3135,12 +3147,18 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
         ],
       })
     );
-    await waitForCondition(() => completes.length === 1, 2_000, 'Turn 1 spoken');
+    await waitForCondition(
+      () => turn1TtsEntered && turn1OutputTurnId > 0,
+      2_000,
+      'Turn 1 TTS actively speaking'
+    );
+    assert.equal(completes.length, 0, 'Turn 1 must still be actively speaking');
+    const speakingTurnId = turn1OutputTurnId;
 
     // Playback active on client speaker
     controllerAuto.onPlaybackState({
       state: 'started',
-      turnId: 1,
+      turnId: speakingTurnId,
       remainingMs: 3000,
       hardwareTailMs: 200,
     });
@@ -3163,12 +3181,19 @@ test('Pro Live enforces confirmed-ASR barge-in, echo-oscillation circuit breaker
         ],
       })
     );
-    await waitForCondition(() => bargeIns.length === 1 && completes.length === 2, 2_000, 'bargeIn emitted');
+    await waitForCondition(() => bargeIns.length === 1, 2_000, 'bargeIn emitted');
     assert.equal(bargeIns[0]?.sourceLang, 'en');
     assert.match(bargeIns[0]?.text ?? '', /wait a second/i);
+    assert.equal(
+      bargeIns[0]?.turnId,
+      speakingTurnId,
+      'bargeIn must target the interrupted speaking turn, not the new input turn'
+    );
     assert.ok(
       inputFrames.some((f) => f.text.includes('wait a second') && f.meta?.echoFiltered === true)
     );
+    turn1TtsGate.release();
+    await waitForCondition(() => completes.length === 2, 2_000, 'Turn 1 and Turn 2 complete');
 
     // 3) Cancel playback and wait past echoTracker's 350ms cancelled tail (420ms),
     // then feed Turn 1's spoken output back into STT (still well inside 8s oscillation window) ->
@@ -10440,6 +10465,11 @@ test('Simultaneous Speech blocks self-barge-in and same-language continuation ba
     );
     assert.equal(bargeIns[0]?.sourceLang, 'th');
     assert.match(bargeIns[0]?.text ?? '', /ไปกินกาแฟ/);
+    assert.equal(
+      bargeIns[0]?.turnId,
+      speakingTurnId,
+      'opposite-language barge-in must target the interrupted speaking turn'
+    );
     assert.equal(runtimeErrors.length, 0);
   } finally {
     controller?.close();
@@ -11595,6 +11625,439 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
     assert.equal(agentFrames()[3]?.text, turn2Text.slice(turn2FirstChunk.length));
     assert.equal(agentFrames()[4]?.end_of_segment, true);
     assert.equal(agentFrames()[4]?.text, '');
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Unified Live skips barge-in when only a trailing client playback deadline exists with no active speakingTurnId', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const stt = await createMockSonioxSttServer();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const bargeIns: LiveBargeInEvent[] = [];
+    const inputFrames: Array<{ text: string; turnId: number }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_bargein_no_speaker',
+      params: makeBaseParams({
+        direction: 'auto',
+        turnMode: 'auto',
+        devConfig: { bargeInEnabled: true, echoGuardEnabled: false },
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text, turnId) =>
+        inputFrames.push({ text, turnId }),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onBargeIn: (ev) => bargeIns.push(ev),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [stt.wsUrl],
+      streamTextTranslation: async (p) => {
+        p.onTextDelta('สวัสดีครับ');
+        return { producedOutput: true, fullText: 'สวัสดีครับ' };
+      },
+      streamNativeSpeech: async () => ({
+        emittedAudio: true,
+        totalBytes: 4800,
+        chunkCount: 1,
+        model: 'gemini-3.8-flash-tts',
+      }),
+    });
+    requireWs(stt.getClientSocket(), 'STT');
+    // Only a trailing client playback deadline exists (no audioSequencer speaking turn).
+    controller.onPlaybackState?.({
+      state: 'started',
+      turnId: 99,
+      remainingMs: 3000,
+      hardwareTailMs: 200,
+    });
+    stt.getClientSocket()!.send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Wait a second please', is_final: true, language: 'en' },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => inputFrames.some((f) => f.text.includes('Wait a second')),
+      1_500,
+      'input transcript processed'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(
+      bargeIns.length,
+      0,
+      'barge-in must require an active speakingTurnId, not just a client tail deadline'
+    );
+  } finally {
+    controller?.close();
+    await stt.close();
+  }
+});
+
+test('Simultaneous Speech closes agent_text immediately on turnComplete when client audioEnded arrived early', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const sttFrames: Array<Record<string, unknown>> = [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string' && msg.text_end !== true && msg.text) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x31).toString('base64'),
+                audio_end: false,
+              })
+            );
+          } else if (msg.text_end === true) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio_end: true,
+              })
+            );
+          }
+        });
+        return;
+      }
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        sttFrames.push(msg);
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const audioByTurn = new Map<number, string[]>();
+    let turnId = 0;
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_audio_ended_early',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (_text, id) => {
+        if (turnId === 0) turnId = id;
+      },
+      onAudioChunk: (chunk, id) => {
+        const list = audioByTurn.get(id) ?? [];
+        list.push(chunk);
+        audioByTurn.set(id, list);
+        if (turnId === 0) turnId = id;
+        return true;
+      },
+      onTurnComplete: (empty, id) => completes.push({ turnId: id, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello everyone I would like some coffee',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => audioByTurn.size > 0 && turnId > 0,
+      2_000,
+      'simultaneous mid-turn audio emitted'
+    );
+    const agentFrames = () =>
+      sttFrames.filter((frame) => frame.type === 'agent_text');
+    const endFrames = () =>
+      agentFrames().filter((frame) => frame.end_of_segment === true);
+
+    // Client finishes playing the clause BEFORE server turnComplete.
+    controller.onPlaybackProgress?.({
+      turnId,
+      text: 'สวัสดีครับ, ',
+      playedMs: 1000,
+      durationMs: 1000,
+      characterIndex: 'สวัสดีครับ, '.length,
+      audioEnded: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(endFrames().length, 0, 'turn is still open before <end>');
+
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(() => completes.length === 1, 2_000, 'turn complete');
+    assert.equal(completes[0]?.empty, false);
+    await waitForCondition(
+      () => endFrames().length === 1,
+      300,
+      'agent_text must close immediately on turnComplete without safety timer'
+    );
+    assert.equal(endFrames().length, 1);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Repeated echo-oscillation trips inside an active cooldown do not slide the 45 s window forward', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsTextFrames: Array<{ streamId: string; text: string; textEnd: boolean }> =
+    [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string') {
+            ttsTextFrames.push({
+              streamId: msg.stream_id,
+              text: msg.text,
+              textEnd: msg.text_end === true,
+            });
+            if (msg.text_end === true) {
+              ws.send(
+                JSON.stringify({ stream_id: msg.stream_id, audio_end: true })
+              );
+            } else if (msg.text) {
+              ws.send(
+                JSON.stringify({
+                  stream_id: msg.stream_id,
+                  audio: Buffer.alloc(4800, 0x2b).toString('base64'),
+                  audio_end: false,
+                })
+              );
+            }
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: SonioxLiveBridgeController | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const healthEvents: LiveHealthEvent[] = [];
+    const outputsByTurn = new Map<number, string>();
+    let firstEchoTripAt = 0;
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_echo_cooldown_no_slide',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, id) => {
+        outputsByTurn.set(id, (outputsByTurn.get(id) ?? '') + text);
+      },
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, id) => completes.push({ turnId: id, empty }),
+      onHealthEvent: (event) => {
+        if (
+          event.code === 'echo_leak' &&
+          firstEchoTripAt === 0
+        ) {
+          firstEchoTripAt = Date.now();
+        }
+        healthEvents.push(event);
+      },
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 50,
+      maxSettleMs: 150,
+      simultaneousEchoCooldownMs: 400,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    const spokenThai = 'สวัสดีครับผมอยากซื้อกาแฟหนึ่งแก้ว';
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello I would like to buy a coffee',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: spokenThai,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 2_500, 'Turn 1 complete');
+    controller.onCancelPlayback();
+    await new Promise((resolve) => setTimeout(resolve, 420));
+
+    // First echo trip engages the cooldown. Feed Turn 1's spoken output back twice
+    // within the window to provoke a repeated oscillation trip.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          { text: spokenThai, is_final: true, language: 'th' },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        healthEvents.some((event) => event.code === 'echo_leak') &&
+        completes.length === 2,
+      2_500,
+      'first echo_leak trip'
+    );
+    assert.ok(firstEchoTripAt > 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          { text: spokenThai, is_final: true, language: 'th' },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        healthEvents.filter((event) => event.code === 'echo_leak').length >= 2 &&
+        completes.length === 3,
+      2_500,
+      'second echo_leak trip inside cooldown'
+    );
+
+    // Start a new simultaneous turn while cooldown is active.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Please tell me where the train station is today',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'กรุณาบอกฉันว่าสถานีรถไฟอยู่ที่ไหน, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        Array.from(outputsByTurn.values()).some((text) =>
+          text.includes('สถานีรถไฟ')
+        ),
+      1_500,
+      'new simultaneous turn caption'
+    );
+    const turnId =
+      Array.from(outputsByTurn.entries()).find(([, text]) =>
+        text.includes('สถานีรถไฟ')
+      )?.[0] ?? -1;
+    assert.ok(turnId > 0);
+
+    // Wait until the ORIGINAL cooldown window (first trip + 400ms) has elapsed,
+    // but stay well inside a slid window (second trip + 400ms).
+    const remainingToOriginalWindowEnd = 440 - (Date.now() - firstEchoTripAt);
+    if (remainingToOriginalWindowEnd > 0) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, remainingToOriginalWindowEnd)
+      );
+    }
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ตอนนี้เลยนะ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        ttsTextFrames.some(
+          (frame) =>
+            frame.text.length > 0 &&
+            !frame.textEnd &&
+            frame.streamId.includes(`-t${turnId}-`)
+        ),
+      300,
+      'mid-turn simultaneous TTS resumes after original cooldown window'
+    );
+    assert.ok(healthEvents.filter((event) => event.code === 'echo_leak').length >= 2);
   } finally {
     controller?.close();
     wss.close();

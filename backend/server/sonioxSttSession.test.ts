@@ -2074,3 +2074,122 @@ test('SonioxSttSession preserves and replays frames queued during drop recovery 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('SonioxSttSession ignores malformed non-JSON frames for liveness so a stalled socket still times out', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  let malformedInterval: ReturnType<typeof setInterval> | null = null;
+  let handshakeResponded = false;
+
+  const startMalformedFlood = (ws: WebSocket) => {
+    if (malformedInterval) return;
+    malformedInterval = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send('<html>not-json-frame</html>');
+      }
+    }, 15);
+    malformedInterval.unref?.();
+  };
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model && !handshakeResponded) {
+          handshakeResponded = true;
+          ws.send(JSON.stringify({ type: 'pong' }));
+          startMalformedFlood(ws);
+        }
+      });
+      ws.on('close', () => {
+        if (malformedInterval) {
+          clearInterval(malformedInterval);
+          malformedInterval = null;
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  let session: SonioxSttSession | null = null;
+  const messages: Array<Record<string, unknown>> = [];
+  const runtimeCloses: Array<{ code: number; reason: string }> = [];
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_malformed_liveness',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'en-to-th',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 20,
+      staleTimeoutMs: 100,
+      asrStallTimeoutMs: 10_000,
+      teardownTimeoutMs: 30,
+    });
+    session.start({
+      onMessage: (msg) => messages.push(msg as unknown as Record<string, unknown>),
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: (code, reason) => runtimeCloses.push({ code, reason }),
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+
+    await waitForCondition(
+      () => sockets.length >= 1 && handshakeResponded,
+      1_000,
+      'handshake completed and malformed frames started'
+    );
+    await waitForCondition(
+      () => runtimeCloses.length >= 1,
+      1_500,
+      'stale socket closed despite malformed frames'
+    );
+    assert.equal(messages.length, 0, 'malformed frames must not reach onMessage');
+    assert.equal(
+      sockets[0]?.readyState === WebSocket.OPEN,
+      false,
+      'stalled socket must be terminated'
+    );
+  } finally {
+    if (malformedInterval) clearInterval(malformedInterval);
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

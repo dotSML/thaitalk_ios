@@ -1215,19 +1215,12 @@ export function createLlmTurnTranslator(
       }
     },
     onCancelPlayback: (turnId) => {
-      host.clearClientPlaybackDeadline();
       const hasTargetTurnId = typeof turnId === 'number' && turnId > 0;
       const sonioxTtsClient = host.getExistingSonioxTtsClient();
-      for (const id of host.audioSequencer.cancelAll()) {
-        host.markTurnAudioCancelled(id);
-        sonioxTtsClient?.cancelTurn(id);
-        const queuedActive = activeTextTurns.get(id);
-        if (queuedActive) {
-          queuedActive.audioSuppressed = true;
-          queuedActive.ttsAbort.abort();
-        }
-      }
       if (hasTargetTurnId) {
+        // Scoped cancel: preserve other queued/active turns and only abort this
+        // turn's TTS/fallback stream.
+        host.audioSequencer.cancelTurn(turnId);
         host.markTurnAudioCancelled(turnId);
         sonioxTtsClient?.cancelTurn(turnId);
         const targetActive = activeTextTurns.get(turnId);
@@ -1235,16 +1228,30 @@ export function createLlmTurnTranslator(
           targetActive.audioSuppressed = true;
           targetActive.ttsAbort.abort();
         }
+        if (host.audioSequencer.speakingTurnId === null) {
+          host.clearClientPlaybackDeadline();
+          host.echoTracker.notePlaybackCancelled();
+        }
       } else {
+        host.clearClientPlaybackDeadline();
+        for (const id of host.audioSequencer.cancelAll()) {
+          host.markTurnAudioCancelled(id);
+          sonioxTtsClient?.cancelTurn(id);
+          const queuedActive = activeTextTurns.get(id);
+          if (queuedActive) {
+            queuedActive.audioSuppressed = true;
+            queuedActive.ttsAbort.abort();
+          }
+        }
         for (const active of activeTextTurns.values()) {
           active.audioSuppressed = true;
           host.markTurnAudioCancelled(active.turnId);
           active.ttsAbort.abort();
         }
         sonioxTtsClient?.cancelAll();
+        host.echoTracker.notePlaybackCancelled();
       }
       host.pruneCancelledTurnIds();
-      host.echoTracker.notePlaybackCancelled();
     },
     dispose: () => {
       for (const active of activeTextTurns.values()) {

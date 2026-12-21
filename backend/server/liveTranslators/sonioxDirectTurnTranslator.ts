@@ -1579,27 +1579,34 @@ export function createSonioxDirectTurnTranslator(
       syncFastCoordinatorTuning();
     },
     onCancelPlayback: (turnId) => {
-      host.clearClientPlaybackDeadline();
       const sonioxTtsClient = host.getExistingSonioxTtsClient();
-      const cancelled = host.audioSequencer.cancelAll();
-      for (const id of cancelled) {
-        host.markTurnAudioCancelled(id);
-        sonioxTtsClient?.cancelTurn(id);
-        turnStates.get(id)?.ttsAbortController.abort();
-      }
       if (typeof turnId === 'number' && turnId > 0) {
+        // Scoped cancel: preserve other queued/active turns and only abort this
+        // turn's audio stream.
+        host.audioSequencer.cancelTurn(turnId);
         host.markTurnAudioCancelled(turnId);
         sonioxTtsClient?.cancelTurn(turnId);
         turnStates.get(turnId)?.ttsAbortController.abort();
+        if (host.audioSequencer.speakingTurnId === null) {
+          host.clearClientPlaybackDeadline();
+          host.echoTracker.notePlaybackCancelled();
+        }
       } else {
+        host.clearClientPlaybackDeadline();
+        const cancelled = host.audioSequencer.cancelAll();
+        for (const id of cancelled) {
+          host.markTurnAudioCancelled(id);
+          sonioxTtsClient?.cancelTurn(id);
+          turnStates.get(id)?.ttsAbortController.abort();
+        }
         for (const state of turnStates.values()) {
           host.markTurnAudioCancelled(state.turnId);
           state.ttsAbortController.abort();
         }
         sonioxTtsClient?.cancelAll();
+        host.echoTracker.notePlaybackCancelled();
       }
       host.pruneCancelledTurnIds();
-      host.echoTracker.notePlaybackCancelled();
     },
     dispose: () => {
       for (const state of turnStates.values()) {

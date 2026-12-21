@@ -1676,9 +1676,10 @@ export class SonioxSttSession implements LiveSttSession {
 
     ws.on('message', (raw) => {
       if (this.closed || this.isAborted() || ws !== this.activeWs) return;
-      this.lastMessageAt = Date.now();
       try {
         const msg = JSON.parse(wsRawDataToUtf8(raw)) as SonioxStreamMessage;
+        if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+        this.lastMessageAt = Date.now();
         // Application JSON pong MUST NOT refresh `lastSpeechOrProcAt` so deaf-ASR
         // output-gap stalls are still detected even while keepalive pongs answer.
         if (msg.type === 'pong') {
@@ -1687,7 +1688,7 @@ export class SonioxSttSession implements LiveSttSession {
         }
         this.handleInboundMessage(msg);
       } catch {
-        // Ignore non-JSON frame
+        // Ignore non-JSON frame (do NOT refresh liveness on malformed frames)
       }
     });
 
