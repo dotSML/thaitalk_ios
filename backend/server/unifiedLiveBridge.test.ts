@@ -31,6 +31,7 @@ import {
   MAX_SONIOX_WS_BUFFERED_BYTES,
   SONIOX_STT_ASR_STALL_TIMEOUT_MS,
   alignUncertainSpans,
+  attachBinaryAudioSupport,
   connectUnifiedLiveBridge,
   resetSonioxSttRegionPreferenceForTests,
 } from './unifiedLiveBridge.ts';
@@ -11167,6 +11168,7 @@ test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON ba
   try {
     controller = await connectTestController(true);
     assert.equal(controller.binaryAudio, true);
+    assert.equal(typeof controller.sendAudioPcm16, 'function');
     const sendBinaryFrame = controller.sendBinaryAudioFrame;
     assert.ok(sendBinaryFrame);
     assert.deepEqual(controller.binaryAudioCapability, {
@@ -11306,4 +11308,77 @@ test('Unified Live negotiated KPA1 binary audio stays byte-equivalent to JSON ba
     plainController?.close();
     await sttServer.close();
   }
+});
+
+test('attachBinaryAudioSupport sends KPA1 PCM zero-copy to controllers with sendAudioPcm16 and falls back to base64 for delegated Gemini controllers', () => {
+  const pcm = Buffer.from(
+    Array.from({ length: 64 }, (_, i) => (i * 17 + 1) & 0xff)
+  );
+  const makeCallbacks = () => ({
+    onActivityEnd: () => {},
+    onAudioStreamEnd: () => {},
+    onToneUpdate: () => {},
+    onGenderUpdate: () => {},
+    onVoiceOutputUpdate: () => {},
+    onContextSeed: () => {},
+    onCancelPlayback: () => {},
+    onPlaybackState: () => {},
+    close: () => {},
+  });
+
+  const zeroCopyPcm: Buffer[] = [];
+  let zeroCopyBase64Calls = 0;
+  const zeroCopyController: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {
+      zeroCopyBase64Calls += 1;
+    },
+    sendAudioPcm16: (data) => {
+      zeroCopyPcm.push(data);
+    },
+    ...makeCallbacks(),
+  };
+  const zeroCopyAttached = attachBinaryAudioSupport(zeroCopyController, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  const zeroCopyResult = zeroCopyAttached.sendBinaryAudioFrame(
+    buildTestBinaryAudioFrame(pcm, { sequence: 1 })
+  );
+  assert.deepEqual(zeroCopyResult, {
+    accepted: true,
+    payloadBytes: 64,
+    sampleRate: 16_000,
+    sequence: 1,
+  });
+  assert.equal(zeroCopyBase64Calls, 0, 'zero-copy controller must not use base64');
+  assert.equal(zeroCopyPcm.length, 1);
+  assert.equal(zeroCopyPcm[0]!.equals(pcm), true);
+
+  const fallbackBase64: string[] = [];
+  const fallbackController: SonioxLiveBridgeController = {
+    model: 'gemini-4-live',
+    sendAudioBase64: (base64Pcm) => {
+      fallbackBase64.push(base64Pcm);
+    },
+    ...makeCallbacks(),
+  };
+  const fallbackAttached = attachBinaryAudioSupport(fallbackController, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  assert.equal(fallbackAttached.sendAudioPcm16, undefined);
+  const fallbackResult = fallbackAttached.sendBinaryAudioFrame(
+    buildTestBinaryAudioFrame(pcm, { sequence: 2 })
+  );
+  assert.deepEqual(fallbackResult, {
+    accepted: true,
+    payloadBytes: 64,
+    sampleRate: 16_000,
+    sequence: 2,
+  });
+  assert.deepEqual(fallbackBase64, [pcm.toString('base64')]);
+  assert.equal(Buffer.from(fallbackBase64[0]!, 'base64').equals(pcm), true);
 });

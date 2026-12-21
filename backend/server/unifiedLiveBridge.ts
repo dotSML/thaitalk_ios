@@ -216,7 +216,7 @@ function createLiveBinaryAudioCapability(
   };
 }
 
-function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
+export function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
   controller: T,
   params: {
     binaryAudio: boolean;
@@ -259,9 +259,13 @@ function attachBinaryAudioSupport<T extends SonioxLiveBridgeController>(
     if (parsed.sampleRate !== params.sampleRate) {
       return { accepted: false, reason: 'sample_rate_mismatch' };
     }
-    // Reuse the exact base64/v1 ingestion path so ring buffers, echo tracker
-    // timing, and Soniox upstream ordering stay byte-for-byte equivalent.
-    controller.sendAudioBase64(parsed.pcm.toString('base64'));
+    // Prefer the zero-copy PCM16 path when the underlying controller supports it
+    // (Soniox spine). Delegated Gemini bridges only implement sendAudioBase64.
+    if (typeof controller.sendAudioPcm16 === 'function') {
+      controller.sendAudioPcm16(parsed.pcm);
+    } else {
+      controller.sendAudioBase64(parsed.pcm.toString('base64'));
+    }
     return {
       accepted: true,
       payloadBytes: parsed.payloadBytes,
@@ -2267,34 +2271,49 @@ export async function connectUnifiedLiveBridge(
     armFinalizeTimer(emitEmptyIfMissing);
   };
 
+  const onSttPcmSent = (payload: Buffer, now: number): void => {
+    if (!pcmRingBuffer) return;
+    pcmRingBuffer.pushPcm(payload, {
+      playbackActive:
+        isPlaybackActiveNow(now) ||
+        (devConfig.echoGuardEnabled && echoTracker.isEchoRisk('all', now)),
+    });
+  };
+
+  const sendAudioBase64Safe = (base64Pcm: string): void => {
+    if (closed || isAborted()) return;
+    // Keep every accepted base64 audio chunk (and any re-encoded JSON
+    // envelope) safely below the Soniox hard 2,097,144-byte ceiling.
+    if (base64Pcm.length > MAX_LIVE_WS_BASE64_AUDIO_CHARS) return;
+    const base64Padding = base64Pcm.endsWith('==')
+      ? 2
+      : base64Pcm.endsWith('=')
+        ? 1
+        : 0;
+    const estimatedDecodedBytes =
+      Math.floor(base64Pcm.length / 4) * 3 - base64Padding;
+    if (estimatedDecodedBytes > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
+    sttSession.sendAudioBase64(base64Pcm, onSttPcmSent);
+  };
+
+  const sendAudioPcm16Safe = (pcm: Buffer): void => {
+    if (closed || isAborted()) return;
+    if (pcm.length <= 0) return;
+    if (pcm.length > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
+    if (typeof sttSession.sendAudioPcm16 === 'function') {
+      sttSession.sendAudioPcm16(pcm, onSttPcmSent);
+    } else {
+      // Only reachable if effectiveStt resolves to a delegated/Gemini session.
+      sendAudioBase64Safe(pcm.toString('base64'));
+    }
+  };
+
   const controller: SonioxLiveBridgeController = {
     get model() {
       return translator.modelName;
     },
-    sendAudioBase64: (base64Pcm: string) => {
-      if (closed || isAborted()) return;
-      // Keep every accepted base64 audio chunk (and any re-encoded JSON
-      // envelope) safely below the Soniox hard 2,097,144-byte ceiling.
-      if (base64Pcm.length > MAX_LIVE_WS_BASE64_AUDIO_CHARS) return;
-      const base64Padding = base64Pcm.endsWith('==')
-        ? 2
-        : base64Pcm.endsWith('=')
-          ? 1
-          : 0;
-      const estimatedDecodedBytes =
-        Math.floor(base64Pcm.length / 4) * 3 - base64Padding;
-      if (estimatedDecodedBytes > MAX_LIVE_WS_BINARY_AUDIO_BYTES) return;
-      sttSession.sendAudioBase64(base64Pcm, (payload, now) => {
-        if (pcmRingBuffer) {
-          pcmRingBuffer.pushPcm(payload, {
-            playbackActive:
-              isPlaybackActiveNow(now) ||
-              (devConfig.echoGuardEnabled &&
-                echoTracker.isEchoRisk('all', now)),
-          });
-        }
-      });
-    },
+    sendAudioBase64: sendAudioBase64Safe,
+    sendAudioPcm16: sendAudioPcm16Safe,
     onActivityEnd: () => {
       triggerFinalize(true);
     },

@@ -158,6 +158,8 @@ export interface LiveBargeInEvent {
 export interface SonioxLiveBridgeController {
   readonly model: string;
   sendAudioBase64: (base64Pcm16k: string) => void;
+  /** Zero-copy decoded PCM16LE ingestion; controllers without it fall back to `sendAudioBase64`. */
+  sendAudioPcm16?: (pcm: Buffer) => void;
   onActivityEnd: () => void;
   onAudioStreamEnd: () => void;
   onToneUpdate: (
@@ -282,6 +284,11 @@ export interface LiveSttSession {
   getCurrentSttLagMs(): number;
   sendAudioBase64(
     base64Pcm: string,
+    onPcmSent?: (pcm: Buffer, now: number) => void
+  ): void;
+  /** Optional zero-copy PCM16LE transport path for already-decoded KPA1 buffers. */
+  sendAudioPcm16?(
+    pcm: Buffer,
     onPcmSent?: (pcm: Buffer, now: number) => void
   ): void;
   sendFinalize(): boolean;
