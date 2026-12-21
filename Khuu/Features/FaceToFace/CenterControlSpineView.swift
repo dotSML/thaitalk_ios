@@ -392,7 +392,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(
                     autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -414,7 +414,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "slider.horizontal.3")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -431,7 +431,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "arrow.counterclockwise")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -448,7 +448,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -489,7 +489,7 @@ public struct CenterControlSpineView: View {
                     } else {
                         Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.caption.weight(.semibold))
-                            .frame(width: width, minHeight: 44)
+                            .frame(width: width).frame(minHeight: 44)
                     }
                 }
                 .foregroundStyle(walkieRoomPaired ? KhuuTheme.accentText(for: .th, colorScheme) : KhuuTheme.primaryText(colorScheme))
@@ -546,7 +546,7 @@ public struct CenterControlSpineView: View {
                 } else {
                     Image(systemName: "person.3.fill")
                         .font(.caption.weight(.semibold))
-                        .frame(width: width, minHeight: 44)
+                        .frame(width: width).frame(minHeight: 44)
                 }
             }
             .foregroundStyle(fg)
@@ -608,7 +608,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: "ellipsis")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -722,7 +722,7 @@ public struct CenterControlSpineView: View {
             Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isMicMuted ? KhuuTheme.warningText(colorScheme) : KhuuTheme.primaryText(colorScheme))
-                .frame(width: width, minHeight: 44)
+                .frame(width: width).frame(minHeight: 44)
                 .background(
                     isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)

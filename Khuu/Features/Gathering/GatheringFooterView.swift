@@ -251,7 +251,7 @@ public struct GatheringFooterView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 44, minHeight: 44)
+                        .frame(width: 44).frame(minHeight: 44)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
                 .buttonStyle(.plain)

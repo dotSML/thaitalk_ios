@@ -220,7 +220,7 @@ public struct PartnerBottomDockView: View {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 48, minHeight: barHeight)
+                        .frame(width: 48).frame(minHeight: barHeight)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -338,7 +338,7 @@ public struct PartnerBottomDockView: View {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 48, minHeight: barHeight)
+                        .frame(width: 48).frame(minHeight: barHeight)
                         .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -471,7 +471,7 @@ public struct PartnerBottomDockView: View {
                     Image(systemName: "keyboard")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 48, minHeight: barHeight)
+                        .frame(width: 48).frame(minHeight: barHeight)
                         .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -530,7 +530,7 @@ public struct PartnerBottomDockView: View {
                 Image(systemName: "mic.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accentFill)
-                    .frame(width: 46, minHeight: 48)
+                    .frame(width: 46).frame(minHeight: 48)
                     .background(KhuuTheme.surfaceBackground(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1))
             }
@@ -564,7 +564,7 @@ public struct PartnerBottomDockView: View {
                     }
                 }
                 .foregroundStyle(.white)
-                .frame(width: 48, minHeight: 48)
+                .frame(width: 48).frame(minHeight: 48)
                 .background(accentFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .opacity(sendDisabled ? 0.45 : 1.0)
             }
