@@ -11,9 +11,13 @@ import type {
   LiveTurnTelemetry,
 } from './shared/types/translator.ts';
 import type {
+  ConnectUnifiedLiveBridgeOptions,
+  DispatchedLiveTurnTask,
   LiveBargeInEvent,
   LiveInputTranscriptMeta,
+  LiveTranslatorHost,
   LiveTurnCompleteMeta,
+  LiveTurnLanguagePair,
   SonioxLiveSessionParams,
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
@@ -50,10 +54,20 @@ import {
   resetGeminiTextCooldownForTesting,
   streamLiveTextTranslation,
   type StreamLiveTextTranslationParams,
+  type StreamLiveTextTranslationResult,
   type StreamNativeSpeechParams,
 } from './translationService.ts';
-import { isTrivialNonThaiBackchannel } from './liveTranslators/sonioxDirectTurnTranslator.ts';
+import {
+  createSonioxDirectTurnTranslator,
+  isTrivialNonThaiBackchannel,
+} from './liveTranslators/sonioxDirectTurnTranslator.ts';
 import { attachLiveTranslateWebSocket } from './liveBridge.ts';
+import { resolveServerDevConfig } from './shared/utils/devSettings.ts';
+import { SonioxSessionContextTracker } from './shared/utils/sonioxLiveLogic.ts';
+import {
+  SpokenAudioTurnSequencer,
+  SpokenOutputEchoTracker,
+} from './shared/utils/sonioxDuplexLogic.ts';
 
 afterEach(() => {
   resetGeminiTextCooldownForTesting();
@@ -13555,6 +13569,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
       assert.equal(turn.sid, sid);
       assert.equal(turn.mode, 'manual');
       assert.equal(turn.empty, false);
+      assert.equal(turn.dropReason, null);
       assert.equal(turn.echoDrop, false);
       assert.equal(turn.aec, false);
       assert.equal(typeof turn.inChars, 'number');
@@ -13578,6 +13593,7 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     assert.equal(typeof sessionEnd.durSec, 'number');
     assert.equal(sessionEnd.turns, 3);
     assert.equal(sessionEnd.emptyTurns, 0);
+    assert.equal(sessionEnd.droppedTurns, 0);
     assert.equal(sessionEnd.rescuedTurns, 1);
     assert.equal(sessionEnd.polishedTurns, 1);
     assert.equal(sessionEnd.trivialSkips, 1);
@@ -13770,12 +13786,14 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
     const secondTurn = turns[1]!;
     assert.equal(secondTurn.echoDrop, true);
     assert.equal(secondTurn.empty, true);
+    assert.equal(secondTurn.dropReason, 'echo-oscillation');
     const sessionEnd = telemetryEvents('session_end')[0]!;
     assert.equal(
       sessionEnd.echoDrops,
       1,
       'oscillation breaker drop must increment session_end echoDrops exactly once'
     );
+    assert.equal(sessionEnd.droppedTurns, 1);
   } finally {
     console.info = origConsoleInfo;
     if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
@@ -14573,6 +14591,450 @@ test('soniox-direct missing-translation fallback still translates via Anthropic 
     resetGeminiTextCooldownForTesting();
     controller?.close();
     wss.close();
+    await closeServer(server);
+  }
+});
+
+type CapturedTtsStart = {
+  turnId: number;
+  targetLang: string;
+  voice: string;
+  initialText: string;
+  textEnd?: boolean;
+  onAudio: (audioBase64: string) => void;
+  onDone: (result: { hadError: boolean; receivedAudio: boolean }) => void;
+};
+
+function createDirectTranslatorTestHarness(
+  overrides: {
+    params?: Partial<SonioxLiveSessionParams>;
+    streamTextTranslation?: NonNullable<
+      ConnectUnifiedLiveBridgeOptions['streamTextTranslation']
+    >;
+    ttsAutoComplete?: boolean;
+    ttsReceivedAudio?: boolean;
+  } = {}
+) {
+  const params = makeBaseParams({
+    liveModel: 'soniox-direct',
+    liveTts: 'soniox-tts-rt-v2',
+    direction: 'en-to-th',
+    turnMode: 'auto',
+    ...overrides.params,
+  });
+  const devConfig = resolveServerDevConfig(params.devConfig);
+  const outputs: string[] = [];
+  const emittedOutputs: Array<{ turnId: number; text: string }> = [];
+  const finalOutputs: Array<{
+    turnId: number;
+    text: string;
+    hadAudibleAudio: boolean;
+  }> = [];
+  const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+  const turnLanguages = new Map<number, LiveTurnLanguagePair>([
+    [1, { sourceLang: 'en', targetLang: 'th' }],
+    [2, { sourceLang: 'en', targetLang: 'th' }],
+  ]);
+  const ttsStarts: CapturedTtsStart[] = [];
+  const ttsAppendCalls: Array<{ turnId: number; delta: string }> = [];
+  const ttsFinishTextCalls: number[] = [];
+  const ttsAutoComplete = overrides.ttsAutoComplete ?? true;
+  const ttsReceivedAudio = overrides.ttsReceivedAudio ?? true;
+  const fakeTtsClient = {
+    prewarm: () => {},
+    startStream: (streamParams: {
+      turnId: number;
+      targetLang: string;
+      voice: string;
+      initialText: string;
+      textEnd?: boolean;
+      onAudio: (audioBase64: string) => void;
+      onDone: (result: {
+        hadError: boolean;
+        receivedAudio: boolean;
+      }) => void;
+    }) => {
+      const captured: CapturedTtsStart = {
+        turnId: streamParams.turnId,
+        targetLang: streamParams.targetLang,
+        voice: streamParams.voice,
+        initialText: streamParams.initialText,
+        ...(streamParams.textEnd !== undefined
+          ? { textEnd: streamParams.textEnd }
+          : {}),
+        onAudio: streamParams.onAudio,
+        onDone: streamParams.onDone,
+      };
+      ttsStarts.push(captured);
+      if (ttsAutoComplete) {
+        queueMicrotask(() => {
+          if (ttsReceivedAudio) {
+            captured.onAudio(makeFakePcmBase64(4800, 0x22));
+          }
+          captured.onDone({
+            hadError: false,
+            receivedAudio: ttsReceivedAudio,
+          });
+        });
+      }
+    },
+    appendText: (turnId: number, delta: string) => {
+      ttsAppendCalls.push({ turnId, delta });
+    },
+    finishText: (turnId: number) => {
+      ttsFinishTextCalls.push(turnId);
+    },
+    cancelTurn: () => {},
+    cancelAll: () => {},
+    close: () => {},
+  } as unknown as SonioxTtsWebSocketClient;
+  const sequencer = new SpokenAudioTurnSequencer({
+    emitAudio: () => {},
+    emitComplete: () => {},
+  });
+  const contextTracker = new SonioxSessionContextTracker(
+    params.recentContext,
+    8
+  );
+  const echoTracker = new SpokenOutputEchoTracker({
+    partnerLang: params.partnerLang,
+  });
+  const host: LiveTranslatorHost = {
+    params,
+    gatheringMode: false,
+    isClosedOrAborted: () => false,
+    getIsTextOnly: () => Boolean(params.textOnly),
+    getTone: () => params.tone,
+    getEnSpeakerGender: () => params.enSpeakerGender,
+    getThSpeakerGender: () => params.thSpeakerGender,
+    getSpeakerMemory: () => params.speakerMemory,
+    getSessionGlossary: () => '',
+    getScenePreset: () => 'everyday',
+    getDevConfig: () => devConfig,
+    getDevOverrides: () => ({}),
+    getSttRegion: () => 'eu',
+    resolveGeminiVoiceOverride: () => undefined,
+    resolveSonioxVoiceOverride: () => undefined,
+    getEffectiveSpeakerMemory: () => params.speakerMemory,
+    getKnownCopyThroughTerms: () => [],
+    isSimultaneousSpeechActive: () => false,
+    getGatheringSpeakerProfile: () => undefined,
+    hasActiveOrPendingClonedVoices: () => false,
+    contextTracker,
+    audioSequencer: sequencer,
+    echoTracker,
+    getOrCreateSonioxTtsClient: () => fakeTtsClient,
+    getExistingSonioxTtsClient: () => fakeTtsClient,
+    setTurnLanguages: (turnId, langs) => turnLanguages.set(turnId, langs),
+    getTurnLanguages: (turnId) => turnLanguages.get(turnId),
+    mergeTurnMeta: () => {},
+    emitOutputTranscript: (text, turnId) => {
+      outputs.push(text);
+      emittedOutputs.push({ turnId, text });
+    },
+    replaceOutputTranscript: () => {},
+    getCurrentSttLagMs: () => 0,
+    setFinalOutputText: (turnId, text, hadAudibleAudio) => {
+      finalOutputs.push({ turnId, text, hadAudibleAudio });
+    },
+    emitTurnComplete: (empty, turnId) => {
+      completes.push({ turnId, empty });
+    },
+    emitTurnProgress: () => {},
+    emitHealthEvent: () => {},
+    emitGuardrailEvent: () => {},
+    getPartnerProfile: () => undefined,
+    sendAgentText: () => {},
+    attachTurnTelemetry: () => {},
+    emitTurnTelemetry: () => {},
+    emitRuntimeError: () => {},
+    reportProviderAuthOrConfigError: () => {},
+    isTurnAudioCancelled: () => false,
+    markTurnAudioCancelled: () => {},
+    pruneCancelledTurnIds: () => {},
+    clearClientPlaybackDeadline: () => {},
+    resolveLangPairForLane: () => ({ sourceLang: 'en', targetLang: 'th' }),
+    reserveLaneFirstAudioBarrier: () => ({
+      prevBarrier: Promise.resolve(),
+      markReady: () => {},
+    }),
+  };
+  const options: ConnectUnifiedLiveBridgeOptions = {
+    apiKey: 'sk_test_direct_translator',
+    params,
+    isAborted: () => false,
+    onInputTranscript: () => {},
+    onOutputTranscript: () => {},
+    onAudioChunk: () => true,
+    onTurnComplete: () => {},
+    onRuntimeError: () => {},
+    onRuntimeClose: () => {},
+    trailingSettleMs: 1,
+    maxSettleMs: 5,
+    waitAfterEndMs: 1,
+    manualFinalizeSettleMs: 1,
+    manualFinalizeMaxSettleMs: 5,
+    manualFinalizeWaitEmptyMs: 1,
+    ...(overrides.streamTextTranslation !== undefined
+      ? { streamTextTranslation: overrides.streamTextTranslation }
+      : {}),
+  };
+  const translator = createSonioxDirectTurnTranslator(host, options);
+  return {
+    translator,
+    params,
+    outputs,
+    emittedOutputs,
+    finalOutputs,
+    completes,
+    ttsStarts,
+    ttsAppendCalls,
+    ttsFinishTextCalls,
+  };
+}
+
+function makeDispatchedTurnTask(
+  turnId: number,
+  sourceText: string
+): DispatchedLiveTurnTask {
+  return {
+    turn: { text: sourceText, reason: 'endpoint' },
+    turnId,
+    langs: { sourceLang: 'en', targetLang: 'th' },
+    cleanedOriginal: sourceText,
+    mtInputText: sourceText,
+    enqueuedAt: Date.now(),
+    sttLagMs: 0,
+  };
+}
+
+test('soniox-direct fallback: re-entrant onTurnEmpty while fallback is in flight does not kill the active turn as empty', async () => {
+  let streamTextCalls = 0;
+  const streamTextResolvers: Array<
+    (result: StreamLiveTextTranslationResult) => void
+  > = [];
+  const harness = createDirectTranslatorTestHarness({
+    ttsAutoComplete: true,
+    streamTextTranslation: () => {
+      streamTextCalls += 1;
+      return new Promise<StreamLiveTextTranslationResult>((resolve) => {
+        streamTextResolvers.push(resolve);
+      });
+    },
+  });
+  try {
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(1, 'Hello there')
+    );
+    await waitForCondition(
+      () => streamTextCalls === 1,
+      1_000,
+      'fallback translation start'
+    );
+    // Duplicate coordinator finalize for the same turn while fallback is still awaiting LLM text.
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(1, 'Hello there')
+    );
+    await new Promise<void>((r) => setTimeout(r, 60));
+    assert.equal(
+      harness.completes.length,
+      0,
+      'in-flight fallback must not be finalized empty'
+    );
+    const resolveStreamText = streamTextResolvers[0];
+    if (!resolveStreamText) throw new Error('Expected fallback resolver');
+    resolveStreamText({
+      producedOutput: true,
+      fullText: 'สวัสดีครับ',
+      model: 'gemini-4-helium',
+      usedFallback: false,
+      ttftMs: 5,
+      durationMs: 10,
+    });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      1_000,
+      'fallback turn completion'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.outputs.join(''), 'สวัสดีครับ');
+    assert.equal(harness.finalOutputs.at(-1)?.text, 'สวัสดีครับ');
+  } finally {
+    harness.translator.dispose();
+  }
+});
+
+test('soniox-direct onTurnEmpty: partial output already emitted is never finalized empty and pending TTS is finished cleanly', async () => {
+  const harness = createDirectTranslatorTestHarness({
+    ttsAutoComplete: false,
+    streamTextTranslation: async () => ({
+      producedOutput: true,
+      fullText: 'สวัสดีครับ',
+      model: 'gemini-4-helium',
+      usedFallback: false,
+      ttftMs: 5,
+      durationMs: 10,
+    }),
+  });
+  try {
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(1, 'Hello there')
+    );
+    await waitForCondition(
+      () => harness.ttsStarts.length === 1,
+      1_000,
+      'fallback TTS start'
+    );
+    assert.equal(harness.outputs.join(''), 'สวัสดีครับ');
+    // Trailing empty settlement arrives after partial output + TTS already started.
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(1, 'Hello there')
+    );
+    await new Promise<void>((r) => setTimeout(r, 60));
+    assert.equal(
+      harness.completes.length,
+      0,
+      'turn with emitted output must not be finalized early'
+    );
+    assert.deepEqual(harness.ttsFinishTextCalls, [1]);
+    assert.equal(harness.outputs.join(''), 'สวัสดีครับ');
+    const tts = harness.ttsStarts[0];
+    if (!tts) throw new Error('Expected captured TTS start');
+    tts.onAudio(makeFakePcmBase64(4800, 0x29));
+    tts.onDone({ hadError: false, receivedAudio: true });
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      1_000,
+      'turn completion after TTS done'
+    );
+    assert.equal(harness.completes[0]?.empty, false);
+    assert.equal(harness.finalOutputs.at(-1)?.text, 'สวัสดีครับ');
+  } finally {
+    harness.translator.dispose();
+  }
+});
+
+test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and increments session_end droppedTurns', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const sttServer = http.createServer();
+  const sttWss = new WebSocketServer({ noServer: true });
+  let sttSocket: WebSocket | null = null;
+  sttServer.on('upgrade', (_req, socket, head) => {
+    sttWss.handleUpgrade(_req, socket, head, (ws) => {
+      sttSocket = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const sttPort = await listenEphemeral(sttServer);
+  const port = await listenEphemeral(server);
+
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'test_live_telemetry_key',
+    connectUnified: async (opts) =>
+      connectUnifiedLiveBridge({
+        ...opts,
+        sttCandidateUrls: [`ws://127.0.0.1:${sttPort}/transcribe-websocket`],
+      }),
+  });
+
+  const parseTelemetry = (line: string) =>
+    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
+  const telemetryEvents = (event: string) =>
+    telemetryLines
+      .map(parseTelemetry)
+      .filter((entry) => entry.event === event);
+
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&liveTts=gemini-3.8-tts&direction=auto&turnMode=auto&binaryAudio=1&binaryTts=1`
+    );
+    let ready = false;
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (parsed.type === 'ready') ready = true;
+    });
+    await waitForCondition(() => ready, 2_000, 'ready frame');
+    await waitForCondition(() => sttSocket !== null, 2_000, 'STT socket');
+    const stt = requireWs(sttSocket, 'STT');
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'hmm',
+            is_final: true,
+            language: 'en',
+            confidence: 0.96,
+            start_ms: 0,
+            end_ms: 600,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => telemetryEvents('turn').length >= 1,
+      2_500,
+      'hygiene drop turn telemetry'
+    );
+    const turns = telemetryEvents('turn');
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0]!.dropReason, 'hesitation-filler');
+    assert.equal(turns[0]!.empty, true);
+    assert.equal(turns[0]!.echoDrop, false);
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+    await waitForCondition(
+      () => telemetryEvents('session_end').length === 1,
+      2_000,
+      'session_end telemetry'
+    );
+    const sessionEnd = telemetryEvents('session_end')[0]!;
+    assert.equal(sessionEnd.turns, 1);
+    assert.equal(sessionEnd.emptyTurns, 1);
+    assert.equal(sessionEnd.droppedTurns, 1);
+    for (const line of telemetryLines) {
+      assert.equal(/hmm/i.test(line), false);
+      assert.equal(line.includes('"transcript"'), false);
+    }
+  } finally {
+    console.info = origConsoleInfo;
+    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    cleanup();
+    for (const ws of sttWss.clients) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    sttWss.close();
+    await closeServer(sttServer);
     await closeServer(server);
   }
 });

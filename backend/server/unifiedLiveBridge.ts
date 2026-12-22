@@ -641,6 +641,7 @@ export async function connectUnifiedLiveBridge(
   const usageStats: UsageSessionStats = {
     turns: 0,
     emptyTurns: 0,
+    droppedTurns: 0,
     rescuedTurns: 0,
     polishedTurns: 0,
     trivialSkips: 0,
@@ -958,6 +959,9 @@ export async function connectUnifiedLiveBridge(
   };
 
   const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
+    if (typeof telemetry.turnId === 'number') {
+      attachTurnTelemetry(telemetry.turnId, telemetry);
+    }
     if (!devConfig.emitTurnTelemetry || closed || isAborted()) return;
     const region = telemetry.sttRegion ?? getCurrentSttRegion();
     options.onTurnTelemetry?.({
@@ -1292,12 +1296,16 @@ export async function connectUnifiedLiveBridge(
       const turnGuardrailReason = guardrailReasonByTurn.get(turnId);
       const turnClauseSeals = clauseSealsByTurn.get(turnId) ?? 0;
       const echoDrop = echoDroppedTurnIds.has(turnId);
+      const turnDropReason = storedTelemetry?.dropReason ?? null;
       const turnSubMode = resolveUsageSubMode(storedTelemetry);
       const turnSttLagMs =
         storedTelemetry?.sttLagMs ??
         Math.round(sttSessionRef?.getCurrentSttLagMs?.() ?? 0);
       usageStats.turns += 1;
-      if (empty) usageStats.emptyTurns += 1;
+      if (empty) {
+        usageStats.emptyTurns += 1;
+        if (turnDropReason || echoDrop) usageStats.droppedTurns += 1;
+      }
       if (turnPolishOutcome === 'polished') usageStats.polishedTurns += 1;
       if (turnPolishOutcome === 'skipped_trivial') usageStats.trivialSkips += 1;
       if (
@@ -1328,6 +1336,7 @@ export async function connectUnifiedLiveBridge(
         sttLagMs: turnSttLagMs,
         empty: Boolean(empty),
         guardrail: turnGuardrailReason ?? null,
+        dropReason: turnDropReason,
         echoDrop,
         aec: currentAecActive,
         clauseSeals: turnClauseSeals,

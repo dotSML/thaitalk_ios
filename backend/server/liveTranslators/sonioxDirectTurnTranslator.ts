@@ -1180,12 +1180,12 @@ export function createSonioxDirectTurnTranslator(
     if (
       state.completed ||
       state.fallbackInFlight ||
-      host.isClosedOrAborted() ||
-      !state.sourceText.trim() ||
-      !state.sourceLang ||
-      !state.targetLang
+      host.isClosedOrAborted()
     ) {
-      finalizeTurnNow(state, true);
+      return;
+    }
+    if (!state.sourceText.trim() || !state.sourceLang || !state.targetLang) {
+      finalizeTurnNow(state, !state.emittedAnyOutput);
       return;
     }
 
@@ -1736,7 +1736,27 @@ export function createSonioxDirectTurnTranslator(
         host.setTurnLanguages(turnId, langs);
         state.textFinished = true;
 
-        if (!state.emittedAnyOutput && state.sourceText.trim()) {
+        if (state.emittedAnyOutput) {
+          if (!state.finalTranslatedText) {
+            state.finalTranslatedText = cleanLiveTranscript(
+              state.rawSonioxOutput
+            ).trim();
+          }
+          if (
+            canStreamVoiceForState(state) &&
+            state.ttsStarted &&
+            !state.ttsSettled
+          ) {
+            clearTurnTtsTimers(state);
+            flushPendingSonioxTtsChunks(state, true);
+            host.getOrCreateSonioxTtsClient().finishText(turnId);
+            maybeCompleteOrFallbackTts(state);
+            return;
+          }
+          finalizeTurnNow(state, false);
+          return;
+        }
+        if (state.sourceText.trim()) {
           if (isPolishMode) {
             host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
           }

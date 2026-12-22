@@ -934,6 +934,7 @@ async function handleClientConnection(
   const localUsageStats: UsageSessionStats = {
     turns: 0,
     emptyTurns: 0,
+    droppedTurns: 0,
     rescuedTurns: 0,
     polishedTurns: 0,
     trivialSkips: 0,
@@ -1162,6 +1163,7 @@ async function handleClientConnection(
       durSec: Math.round(((Date.now() - connectionStartedAt) / 1000) * 10) / 10,
       turns: stats.turns,
       emptyTurns: stats.emptyTurns,
+      droppedTurns: stats.droppedTurns,
       rescuedTurns: stats.rescuedTurns,
       polishedTurns: stats.polishedTurns,
       trivialSkips: stats.trivialSkips,

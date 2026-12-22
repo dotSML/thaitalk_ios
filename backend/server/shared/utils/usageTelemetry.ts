@@ -20,6 +20,7 @@ export type PolishOutcome =
 export interface UsageSessionStats {
   turns: number;
   emptyTurns: number;
+  droppedTurns: number;
   rescuedTurns: number;
   polishedTurns: number;
   trivialSkips: number;
