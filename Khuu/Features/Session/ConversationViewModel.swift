@@ -33,6 +33,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private let offlineService: OfflineTranslationService?
     @ObservationIgnored private let toastCenter: ToastCenter?
     @ObservationIgnored private let micPermissionProvider: (@Sendable () async -> Bool)?
+    @ObservationIgnored private let idleTimer: IdleTimerController
     @ObservationIgnored private var audioEngineLease: AudioEngineOwnershipLease?
     @ObservationIgnored private let handshakeBuffer = ManualHandshakeBuffer()
 
@@ -245,7 +246,8 @@ public final class ConversationViewModel {
         wireAudioRouteCallbacks: Bool = true,
         manualFallbackDelayMs: UInt64 = 12_000,
         manualHardDeadlineMs: UInt64? = nil,
-        micPermissionProvider: (@Sendable () async -> Bool)? = nil
+        micPermissionProvider: (@Sendable () async -> Bool)? = nil,
+        idleTimer: IdleTimerController? = nil
     ) {
         let (inboundStream, inboundStreamContinuation) = AsyncStream<InboundEvent>.makeStream()
         self.inboundStream = inboundStream
@@ -263,9 +265,12 @@ public final class ConversationViewModel {
         self.manualFallbackDelayMs = manualFallbackDelayMs
         self.manualHardDeadlineMs = manualHardDeadlineMs ?? max(20_000, manualFallbackDelayMs * 2)
         self.micPermissionProvider = micPermissionProvider
+        let resolvedIdleTimer = idleTimer ?? IdleTimerController()
+        self.idleTimer = resolvedIdleTimer
 
         let loadedSettings = persistence.loadSettings()
         self.settings = loadedSettings
+        resolvedIdleTimer.setKeepScreenAwake(loadedSettings.keepScreenAwake)
         self.speakerMemory = persistence.loadSpeakerMemory()
         self.panesSwapped = persistence.loadPanesSwapped()
         self.sideBySide = persistence.loadSideBySide()
@@ -436,6 +441,7 @@ public final class ConversationViewModel {
         lastPersistedSettings = settings
         let wasLiveActivityEnabled = surfaceSync.isLiveActivityEnabled
         persistence.saveSettings(settings)
+        idleTimer.setKeepScreenAwake(settings.keepScreenAwake)
         audioRoute.autoSwitchForCarAudio = settings.autoCarAudioProfile
         haptics?.isEnabled = settings.hapticsEnabled
         toastCenter?.hapticsEnabled = settings.hapticsEnabled
@@ -527,6 +533,11 @@ public final class ConversationViewModel {
             gathering: settings.gatheringMode,
             voiceOn: settings.autoPlayAudio
         )
+    }
+
+    public func toggleKeepScreenAwake() {
+        settings.keepScreenAwake.toggle()
+        persistSettings()
     }
 
     public func togglePanesSwapped() {
@@ -2702,7 +2713,7 @@ public final class ConversationViewModel {
     }
 
     private func setIdleTimerDisabled(_ disabled: Bool) {
-        UIApplication.shared.isIdleTimerDisabled = disabled
+        idleTimer.setConversationActive(disabled)
     }
 
     // MARK: - Inbound Audio Fast-Path Gate

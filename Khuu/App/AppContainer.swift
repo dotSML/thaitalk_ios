@@ -52,6 +52,7 @@ public final class AppContainer {
     public let offlineService: OfflineTranslationService
     public let nearbyDiscovery: NearbyWalkieDiscovery
     public let toastCenter: ToastCenter
+    public let idleTimer = IdleTimerController()
     public let conversationVM: ConversationViewModel
     public let walkieVM: WalkieViewModel
 
@@ -158,7 +159,8 @@ public final class AppContainer {
             networkMonitor: networkMonitor,
             offlineService: offlineService,
             toastCenter: toastCenter,
-            wireAudioRouteCallbacks: false
+            wireAudioRouteCallbacks: false,
+            idleTimer: idleTimer
         )
         self.walkieVM = WalkieViewModel(
             api: api,
@@ -170,6 +172,9 @@ public final class AppContainer {
             haptics: haptics,
             networkMonitor: networkMonitor
         )
+        // Share the app-wide idle-timer coordinator with the Walkie voice store,
+        // which is constructed inside WalkieViewModel.
+        self.walkieVM.voiceStore.adoptIdleTimer(idleTimer)
 
         if conversationVM.settings.gatheringMode {
             screenMode = .gathering
@@ -272,9 +277,7 @@ public final class AppContainer {
         nearbyDiscovery.resumeIfNeeded()
         walkieRoom.isWalkieVisible = (screenMode == .walkie)
         walkieRoom.reconnectNowIfNeeded()
-        if sessionConnection.isAutoLiveActive || sessionConnection.liveMode == "manual" || walkieVoice.isRecordingVoice {
-            UIApplication.shared.isIdleTimerDisabled = true
-        }
+        idleTimer.setSceneActive(true)
         if isAppLaunched {
             if let pending = pendingIntentAction ?? AppIntentLaunchCoordinator.shared.consumeQueuedAction() {
                 pendingIntentAction = nil
@@ -285,7 +288,7 @@ public final class AppContainer {
 
     public func handleSceneDidEnterBackground() {
         // Keep active background audio running, but allow display sleep while screen is off/backgrounded
-        UIApplication.shared.isIdleTimerDisabled = false
+        idleTimer.setSceneActive(false)
         walkieRoom.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
         surfaceSync.flushForBackground()

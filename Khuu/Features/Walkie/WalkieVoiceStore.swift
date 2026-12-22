@@ -29,6 +29,7 @@ public final class WalkieVoiceStore {
     @ObservationIgnored private let haptics: HapticsController?
     @ObservationIgnored private let micPermissionProvider: (@Sendable () async -> Bool)?
     @ObservationIgnored private let roomStore: WalkieRoomStore
+    @ObservationIgnored private var idleTimer: IdleTimerController
 
     @ObservationIgnored private var audioEngineLease: AudioEngineOwnershipLease?
     @ObservationIgnored private let audioCallbackEpoch = KhuuStateLock<UInt64>(initialState: 0)
@@ -58,7 +59,8 @@ public final class WalkieVoiceStore {
         persistence: LocalPersistence,
         haptics: HapticsController? = nil,
         micPermissionProvider: (@Sendable () async -> Bool)? = nil,
-        roomStore: WalkieRoomStore
+        roomStore: WalkieRoomStore,
+        idleTimer: IdleTimerController? = nil
     ) {
         self.api = api
         self.ws = ws
@@ -68,6 +70,7 @@ public final class WalkieVoiceStore {
         self.haptics = haptics
         self.micPermissionProvider = micPermissionProvider
         self.roomStore = roomStore
+        self.idleTimer = idleTimer ?? IdleTimerController()
         self.voiceAutoPlay = persistence.loadWalkieAutoPlay()
         if let rawProfile = persistence.loadAudioProfileRaw(),
            let savedProfile = KhuuAudioProfile(rawValue: rawProfile) {
@@ -76,6 +79,16 @@ public final class WalkieVoiceStore {
     }
 
     // MARK: - Preferences
+
+    /// Rebinds this store to the app-wide idle-timer coordinator. WalkieVoiceStore is
+    /// constructed inside WalkieViewModel, so AppContainer shares its controller here.
+    internal func adoptIdleTimer(_ controller: IdleTimerController) {
+        guard idleTimer !== controller else { return }
+        idleTimer = controller
+        if isRecordingVoice {
+            idleTimer.setWalkieRecording(true)
+        }
+    }
 
     public func saveAutoPlayPreference() {
         persistence.saveWalkieAutoPlay(voiceAutoPlay)
@@ -246,7 +259,7 @@ public final class WalkieVoiceStore {
         audioEngine.updateConfig(cfg)
         audioEngine.setMuted(false)
         audioEngine.startCapture(clearManualBuffer: true)
-        UIApplication.shared.isIdleTimerDisabled = true
+        idleTimer.setWalkieRecording(true)
         haptics?.play(.walkiePTTDown)
         recordingStartedAt = Date()
         isRecordingVoice = true
@@ -283,7 +296,7 @@ public final class WalkieVoiceStore {
                 audioEngine.clearManualCaptureBuffer()
                 releaseAudioEngineOwnership()
                 resetMeter()
-                UIApplication.shared.isIdleTimerDisabled = false
+                idleTimer.setWalkieRecording(false)
                 maybeDeactivateAudioSessionIfIdle()
             }
             return
@@ -291,7 +304,7 @@ public final class WalkieVoiceStore {
         isRecordingVoice = false
         recordingStartedAt = nil
         resetMeter()
-        UIApplication.shared.isIdleTimerDisabled = false
+        idleTimer.setWalkieRecording(false)
         audioEngine.stopCapture()
         audioEngine.clearManualCaptureBuffer()
         releaseAudioEngineOwnership()
@@ -327,7 +340,7 @@ public final class WalkieVoiceStore {
         isRecordingVoice = false
         recordingStartedAt = nil
         resetMeter()
-        UIApplication.shared.isIdleTimerDisabled = false
+        idleTimer.setWalkieRecording(false)
         haptics?.play(.walkiePTTUp)
 
         // Close the async state gap: block overlapping PTT starts / text sends / auto-play
@@ -561,7 +574,7 @@ public final class WalkieVoiceStore {
         audioEngine.clearManualCaptureBuffer()
         releaseAudioEngineOwnership()
         stopReplay(deactivateAudioRoute: false)
-        UIApplication.shared.isIdleTimerDisabled = false
+        idleTimer.setWalkieRecording(false)
         maybeDeactivateAudioSessionIfIdle()
 
         clearWavCache()
