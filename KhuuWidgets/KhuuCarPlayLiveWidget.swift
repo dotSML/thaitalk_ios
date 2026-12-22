@@ -81,7 +81,9 @@ struct KhuuCarPlayWidgetProvider: TimelineProvider, Sendable {
         let payload = KhuuSharedWidgetStore.read()
 
         if let payload, payload.isSessionActive {
-            let staleInterval: TimeInterval = payload.state.status == .muted ? 600 : 240
+            let staleInterval: TimeInterval = payload.state.status == .muted
+                ? KhuuAppGroupConfig.widgetMutedStaleIntervalSeconds
+                : KhuuAppGroupConfig.widgetActiveStaleIntervalSeconds
             let staleAt = payload.updatedAt.addingTimeInterval(staleInterval)
             if now >= staleAt {
                 let entry = KhuuCarPlayWidgetEntry(
@@ -142,8 +144,16 @@ private struct KhuuCarPlayBigWidgetView: View {
     let entry: KhuuCarPlayWidgetEntry
 
     @Environment(\.widgetFamily) private var widgetFamily
-    @Environment(\.showsWidgetContainerBackground) private var showsWidgetContainerBackground
+    @Environment(\.widgetContentMargins) private var contentMargins
     @Environment(\.widgetRenderingMode) private var widgetRenderingMode
+
+    private var horizontalPadding: CGFloat {
+        max(13, min(16, contentMargins.leading))
+    }
+
+    private var verticalPadding: CGFloat {
+        max(11, min(14, contentMargins.top))
+    }
 
     private var isTinted: Bool {
         widgetRenderingMode != .fullColor
@@ -168,7 +178,12 @@ private struct KhuuCarPlayBigWidgetView: View {
     }
 
     private var directionBadgeText: String {
-        entry.payload?.state.directionBadge ?? "EN → ไทย"
+        guard let state = entry.payload?.state else {
+            return widgetFamily == .systemSmall ? "EN↔TH" : "EN ↔ TH"
+        }
+        return widgetFamily == .systemSmall
+            ? state.compactDirectionBadge
+            : state.asciiDirectionBadge
     }
 
     private var lastTranslatedPhrase: String {
@@ -191,12 +206,12 @@ private struct KhuuCarPlayBigWidgetView: View {
 
             bottomBar
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, verticalPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    // MARK: Top Strip (14 pt)
+    // MARK: Top Strip
 
     private var topStrip: some View {
         HStack(spacing: 5) {
@@ -206,7 +221,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 .widgetAccentable()
 
             Text(statusText)
-                .font(.system(size: 10, weight: .heavy))
+                .font(.system(size: 10.5, weight: .heavy))
                 .foregroundStyle(accentColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -214,7 +229,7 @@ private struct KhuuCarPlayBigWidgetView: View {
             Spacer(minLength: 4)
 
             Text(directionBadgeText)
-                .font(KhuuWidgetType.font(for: directionBadgeText, size: 10, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -225,7 +240,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                     in: Capsule()
                 )
         }
-        .frame(height: 14)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: Hero
@@ -241,11 +256,13 @@ private struct KhuuCarPlayBigWidgetView: View {
 
     private func activeHero(state: KhuuLiveActivityAttributes.ContentState) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(KhuuCarPalette.accent(for: state))
-                .frame(width: 4)
-                .frame(maxHeight: .infinity)
-                .widgetAccentable()
+            if widgetFamily == .systemMedium {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(KhuuCarPalette.accent(for: state))
+                    .frame(width: 3.5)
+                    .frame(maxHeight: .infinity)
+                    .widgetAccentable()
+            }
 
             heroLadder(state: state)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -255,60 +272,111 @@ private struct KhuuCarPlayBigWidgetView: View {
 
     private func heroLadder(state: KhuuLiveActivityAttributes.ContentState) -> some View {
         ViewThatFits(in: .vertical) {
-            // 1. 26 pt bold (2 lines) + phonetic + original
-            heroCandidate(
-                state: state,
-                primarySize: 26,
-                primaryLines: 2,
-                showPhonetic: true,
-                showOriginal: true,
-                fixedIdealHeight: true
-            )
-            // 2. 26 pt bold (2 lines) + phonetic
-            heroCandidate(
-                state: state,
-                primarySize: 26,
-                primaryLines: 2,
-                showPhonetic: true,
-                showOriginal: false,
-                fixedIdealHeight: true
-            )
-            // 3. 26 pt bold (2 lines) alone
-            heroCandidate(
-                state: state,
-                primarySize: 26,
-                primaryLines: 2,
-                showPhonetic: false,
-                showOriginal: false,
-                fixedIdealHeight: true
-            )
-            // 4. 21 pt bold (3 lines) + original
-            heroCandidate(
-                state: state,
-                primarySize: 21,
-                primaryLines: 3,
-                showPhonetic: false,
-                showOriginal: true,
-                fixedIdealHeight: true
-            )
-            // 5. 21 pt bold (3 lines) alone
-            heroCandidate(
-                state: state,
-                primarySize: 21,
-                primaryLines: 3,
-                showPhonetic: false,
-                showOriginal: false,
-                fixedIdealHeight: true
-            )
-            // 6. 16.5 pt bold (4 lines) fallback — no fixedSize so minimumScaleFactor compresses cleanly
-            heroCandidate(
-                state: state,
-                primarySize: 16.5,
-                primaryLines: 4,
-                showPhonetic: false,
-                showOriginal: false,
-                fixedIdealHeight: false
-            )
+            if widgetFamily == .systemSmall {
+                heroCandidate(
+                    state: state,
+                    primarySize: 20,
+                    primaryLines: 2,
+                    showPhonetic: false,
+                    showSecondary: true,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 20,
+                    primaryLines: 2,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 17.5,
+                    primaryLines: 3,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 15.5,
+                    primaryLines: 4,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                // Final fallback MUST NOT apply fixedSize(vertical: true) so minimumScaleFactor compresses cleanly.
+                heroCandidate(
+                    state: state,
+                    primarySize: 13.5,
+                    primaryLines: 5,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: false,
+                    minimumScaleFactor: 0.74
+                )
+            } else {
+                heroCandidate(
+                    state: state,
+                    primarySize: 24,
+                    primaryLines: 2,
+                    showPhonetic: true,
+                    showSecondary: true,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 22,
+                    primaryLines: 2,
+                    showPhonetic: true,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 20,
+                    primaryLines: 2,
+                    showPhonetic: false,
+                    showSecondary: true,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                heroCandidate(
+                    state: state,
+                    primarySize: 18,
+                    primaryLines: 3,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: true,
+                    minimumScaleFactor: 0.88
+                )
+                // Final fallback MUST NOT apply fixedSize(vertical: true) so minimumScaleFactor compresses cleanly.
+                heroCandidate(
+                    state: state,
+                    primarySize: 15,
+                    primaryLines: 4,
+                    showPhonetic: false,
+                    showSecondary: false,
+                    secondarySize: 11,
+                    fixedIdealHeight: false,
+                    minimumScaleFactor: 0.76
+                )
+            }
         }
     }
 
@@ -317,23 +385,23 @@ private struct KhuuCarPlayBigWidgetView: View {
         primarySize: CGFloat,
         primaryLines: Int,
         showPhonetic: Bool,
-        showOriginal: Bool,
-        fixedIdealHeight: Bool
+        showSecondary: Bool,
+        secondarySize: CGFloat,
+        fixedIdealHeight: Bool,
+        minimumScaleFactor: CGFloat
     ) -> some View {
-        let primaryColor: Color = (state.isMuted && !isTinted)
-            ? KhuuCarPalette.amberSoft
-            : .white
-        let isThaiPrimary = KhuuWidgetType.containsThai(state.primaryDisplayText)
-        let originalLineLimit = widgetFamily == .systemMedium ? 2 : 1
+        let primaryText = state.compactPrimaryText(maxChars: widgetFamily == .systemSmall ? 88 : 150)
+        let primaryColor: Color = (state.isMuted && !isTinted) ? KhuuCarPalette.amberSoft : .white
+        let isThai = KhuuWidgetType.containsThai(primaryText)
         let stack = VStack(alignment: .leading, spacing: 2) {
             KhuuWidgetText(
-                state.primaryDisplayText,
+                primaryText,
                 size: primarySize,
                 weight: .bold,
                 color: primaryColor,
                 lineLimit: primaryLines,
-                minimumScaleFactor: fixedIdealHeight ? 0.88 : 0.68,
-                lineSpacing: isThaiPrimary ? 1 : 0
+                minimumScaleFactor: minimumScaleFactor,
+                lineSpacing: isThai ? 1 : 0
             )
             .layoutPriority(2)
 
@@ -345,13 +413,13 @@ private struct KhuuCarPlayBigWidgetView: View {
                     .minimumScaleFactor(0.8)
             }
 
-            if showOriginal && !state.secondaryDisplayText.isEmpty {
+            if showSecondary && !state.secondaryDisplayText.isEmpty {
                 KhuuWidgetText(
                     state.secondaryDisplayText,
-                    size: 10.5,
+                    size: secondarySize,
                     weight: .regular,
                     color: KhuuCarPalette.mutedText,
-                    lineLimit: originalLineLimit,
+                    lineLimit: 1,
                     minimumScaleFactor: 0.8,
                     lineSpacing: 0
                 )
@@ -369,7 +437,7 @@ private struct KhuuCarPlayBigWidgetView: View {
     }
 
     private var idleHero: some View {
-        let phrase = lastTranslatedPhrase
+        let fittedPhrase = KhuuLiveActivityAttributes.ContentState.tailFit(lastTranslatedPhrase, maxChars: 72)
         let titleColor: Color = entry.isStale
             ? KhuuCarPalette.mutedText
             : KhuuCarPalette.tealBright.opacity(0.9)
@@ -384,23 +452,23 @@ private struct KhuuCarPlayBigWidgetView: View {
                 lineSpacing: 0
             )
 
-            if !phrase.isEmpty {
+            if !fittedPhrase.isEmpty {
                 KhuuWidgetText(
-                    phrase,
+                    fittedPhrase,
                     size: 18,
                     weight: .bold,
                     color: entry.isStale ? .white.opacity(0.72) : .white,
                     lineLimit: 2,
                     minimumScaleFactor: 0.75,
-                    lineSpacing: KhuuWidgetType.containsThai(phrase) ? 1 : 0
+                    lineSpacing: KhuuWidgetType.containsThai(fittedPhrase) ? 1 : 0
                 )
             } else {
                 KhuuWidgetText(
-                    "Tap Start Live for hands-free translation",
+                    "Tap Start Live to translate",
                     size: 14,
                     weight: .medium,
                     color: KhuuCarPalette.mutedText,
-                    lineLimit: 3,
+                    lineLimit: 2,
                     minimumScaleFactor: 0.78
                 )
             }
@@ -408,7 +476,7 @@ private struct KhuuCarPlayBigWidgetView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
-    // MARK: Bottom Interactive Bar (28 pt)
+    // MARK: Bottom Interactive Bar
 
     @ViewBuilder
     private var bottomBar: some View {
@@ -421,93 +489,138 @@ private struct KhuuCarPlayBigWidgetView: View {
 
     @ViewBuilder
     private func activeActionBar(state: KhuuLiveActivityAttributes.ContentState) -> some View {
-        HStack(spacing: 6) {
-            muteButton(state: state)
-            if widgetFamily == .systemMedium {
-                replayButton
-                stopButton
-            } else if state.hasTranslationContent {
-                replayButton
-            } else {
-                stopButton
+        if widgetFamily == .systemSmall {
+            HStack(spacing: 6) {
+                muteButton(state: state, iconOnly: true, height: 32)
+                if state.hasTranslationContent {
+                    replayButton(iconOnly: true, height: 32)
+                }
+                stopButton(iconOnly: true, height: 32)
             }
+            .frame(height: 32)
+        } else {
+            HStack(spacing: 6) {
+                muteButton(state: state, iconOnly: false, height: 34)
+                replayButton(iconOnly: false, height: 34)
+                stopButton(iconOnly: false, height: 34)
+            }
+            .frame(height: 34)
         }
-        .frame(height: 28)
     }
 
-    private func muteButton(state: KhuuLiveActivityAttributes.ContentState) -> some View {
+    private func muteButton(
+        state: KhuuLiveActivityAttributes.ContentState,
+        iconOnly: Bool,
+        height: CGFloat
+    ) -> some View {
         let isMuted = state.isMuted
-        let foreground: Color = isMuted ? .black : .white
-        let background: Color = isMuted
-            ? KhuuCarPalette.amber
-            : Color.white.opacity(showsWidgetContainerBackground ? 0.14 : 0.18)
+        let title = isMuted ? "Resume" : "Mute"
+        let foreground: Color = isMuted ? KhuuCarPalette.canvas : .white
         return Button(intent: KhuuWidgetToggleMuteIntent()) {
-            actionButtonLabel(
-                title: isMuted ? "Resume" : "Mute",
+            capsuleActionLabel(
+                title: title,
                 systemImage: isMuted ? "mic.fill" : "mic.slash.fill",
-                foreground: foreground,
-                background: background
+                iconColor: foreground,
+                labelColor: foreground,
+                background: isMuted ? KhuuCarPalette.amber : Color.white.opacity(0.13),
+                borderColor: nil,
+                iconOnly: iconOnly,
+                height: height
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
     }
 
-    private var replayButton: some View {
+    private func replayButton(iconOnly: Bool, height: CGFloat) -> some View {
         Button(intent: KhuuWidgetReplayLastIntent()) {
-            actionButtonLabel(
+            capsuleActionLabel(
                 title: "Replay",
                 systemImage: "speaker.wave.2.fill",
-                foreground: .white,
-                background: KhuuCarPalette.teal.opacity(0.30)
+                iconColor: KhuuCarPalette.tealBright,
+                labelColor: .white,
+                background: Color.white.opacity(0.13),
+                borderColor: nil,
+                iconOnly: iconOnly,
+                height: height
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text("Replay"))
         .widgetAccentable()
     }
 
-    private var stopButton: some View {
+    private func stopButton(iconOnly: Bool, height: CGFloat) -> some View {
         Button(intent: KhuuWidgetStopLiveIntent()) {
-            actionButtonLabel(
+            capsuleActionLabel(
                 title: "Stop",
                 systemImage: "stop.fill",
-                foreground: .white,
-                background: KhuuCarPalette.rose.opacity(0.84)
+                iconColor: KhuuCarPalette.roseBright,
+                labelColor: .white,
+                background: KhuuCarPalette.rose.opacity(0.26),
+                borderColor: KhuuCarPalette.roseBright.opacity(0.45),
+                iconOnly: iconOnly,
+                height: height
             )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text("Stop"))
     }
 
     private var startLiveButton: some View {
         Button(intent: KhuuWidgetStartLiveIntent()) {
-            actionButtonLabel(
-                title: "Start Live",
-                systemImage: "waveform",
-                foreground: .white,
-                background: KhuuCarPalette.teal
-            )
+            HStack(spacing: 5) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 12, weight: .bold))
+                Text("Start Live")
+                    .font(.system(size: 12, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: 34)
+            .background(KhuuCarPalette.teal, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text("Start Live"))
         .widgetAccentable()
-        .frame(height: 28)
+        .frame(height: 34)
     }
 
-    private func actionButtonLabel(
+    private func capsuleActionLabel(
         title: String,
         systemImage: String,
-        foreground: Color,
-        background: Color
+        iconColor: Color,
+        labelColor: Color,
+        background: Color,
+        borderColor: Color?,
+        iconOnly: Bool,
+        height: CGFloat
     ) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.system(size: 11, weight: .bold))
-            .foregroundStyle(foreground)
-            .lineLimit(1)
-            .minimumScaleFactor(0.78)
-            .frame(maxWidth: .infinity)
-            .frame(height: 28)
-            .background(
-                background,
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconOnly ? 13 : 12, weight: .bold))
+                .foregroundStyle(iconColor)
+            if !iconOnly {
+                Text(title)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(labelColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .background(background, in: Capsule())
+        .overlay {
+            if let borderColor {
+                Capsule()
+                    .stroke(borderColor, lineWidth: 1)
+            }
+        }
+        .contentShape(Capsule())
     }
 }
 
