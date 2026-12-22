@@ -212,8 +212,9 @@ public final class LocalPersistence: @unchecked Sendable {
             )
             return
         }
-        turnsDiskWriteCount.withLock { $0 += 1 }
-        if !Self.writeProtectedAtomically(data, to: url, directory: directory) {
+        if Self.writeProtectedAtomically(data, to: url, directory: directory) {
+            turnsDiskWriteCount.withLock { $0 += 1 }
+        } else {
             Self.logger.error("Failed to persist \(FileNames.turns, privacy: .public)")
         }
     }
