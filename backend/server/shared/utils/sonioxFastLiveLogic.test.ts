@@ -142,6 +142,23 @@ test('Soniox TTS payload builders, voice mapping, and server frame parser follow
   assert.equal(resolveSonioxTtsVoice('female'), 'Emma');
   assert.equal(resolveSonioxTtsVoice('neutral'), 'Grace');
 
+  // Thai speaker translated to English/Estonian (or any non-THA source) uses
+  // verified Southeast Asian voices for authentic Thai-accented output.
+  assert.equal(resolveSonioxTtsVoice('male', 'th'), 'Bayu');
+  assert.equal(resolveSonioxTtsVoice('female', 'th'), 'Huong');
+  assert.equal(resolveSonioxTtsVoice('neutral', 'th'), 'Linh');
+
+  // Western speakers and legacy callers without sourceLang keep Western defaults.
+  assert.equal(resolveSonioxTtsVoice('male', 'en'), 'Adrian');
+  assert.equal(resolveSonioxTtsVoice('female', 'en'), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('neutral', 'en'), 'Grace');
+  assert.equal(resolveSonioxTtsVoice('male', 'et'), 'Adrian');
+  assert.equal(resolveSonioxTtsVoice('female', 'et'), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('neutral', 'et'), 'Grace');
+  assert.equal(resolveSonioxTtsVoice('male', undefined), 'Adrian');
+  assert.equal(resolveSonioxTtsVoice('female', undefined), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('neutral', undefined), 'Grace');
+
   assert.equal(
     resolveSonioxFastSpeakerGender({
       sourceLang: 'th',

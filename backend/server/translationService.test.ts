@@ -873,6 +873,82 @@ test('buildNativeTtsStyle and streamNativeSpeech route Thai to gemini-3.8-flash-
   }
 });
 
+test('buildNativeTtsStyle applies cross-lingual accent styles only for non-slow cross-lingual output and streamNativeSpeech forwards sourceLang', async () => {
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'th', tone: 'couple', sourceLang: 'en' }),
+    'Natural, conversational Thai spoken with a gentle, warm Western accent and clear Thai tones, warm, affectionate, conversational tone'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'th', tone: 'polite', sourceLang: 'et' }),
+    'Natural, conversational Thai spoken with a gentle, warm Western accent and clear Thai tones, polite, gentle, respectful tone'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'en', tone: 'casual', sourceLang: 'th' }),
+    'Warm, clear conversational English spoken with a gentle, natural Thai accent, relaxed, natural everyday tone'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'et', tone: 'couple', sourceLang: 'th' }),
+    'Warm, clear conversational Estonian spoken with a gentle, natural Thai accent, warm, affectionate, conversational tone'
+  );
+  // Slow pronunciation practice and same-language/omitted source stay native.
+  assert.equal(
+    buildNativeTtsStyle({
+      targetLang: 'th',
+      tone: 'couple',
+      sourceLang: 'en',
+      slow: true,
+    }),
+    'Native Bangkok Thai speaker, warm, affectionate, conversational tone, spoken slightly slower and clearly for pronunciation practice'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'th', tone: 'couple', sourceLang: 'th' }),
+    'Native Bangkok Thai speaker, warm, affectionate, conversational tone'
+  );
+  assert.equal(
+    buildNativeTtsStyle({ targetLang: 'th', tone: 'couple' }),
+    'Native Bangkok Thai speaker, warm, affectionate, conversational tone'
+  );
+
+  const recorded: Array<{ contents?: unknown }> = [];
+  const samplePcm = Buffer.alloc(4800, 0x44);
+  await streamNativeSpeech({
+    text: 'Hello there',
+    targetLang: 'en',
+    sourceLang: 'th',
+    tone: 'casual',
+    onAudioChunk: () => {},
+    aiClient: makeMockAudioAiClient(async (req) => {
+      recorded.push(req);
+      return makeFakeAudioStream([
+        {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/l16;codec=pcm;rate=24000',
+                      data: samplePcm.toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+    }),
+  });
+  assert.equal(recorded.length, 1);
+  const contents = recorded[0]?.contents as Array<{
+    parts?: Array<{ speechMetadata?: { style?: string } }>;
+  }>;
+  assert.equal(
+    contents[0]?.parts?.[0]?.speechMetadata?.style,
+    'Warm, clear conversational English spoken with a gentle, natural Thai accent, relaxed, natural everyday tone'
+  );
+});
+
 test('streamNativeSpeech routes EN/ET to flash-lite-tts with fallback to flash-tts, and Thai NEVER falls back to flash-lite-tts', async () => {
   // 1. EN 503 on flash-lite-tts -> falls back immediately to flash-tts
   const enCalls: string[] = [];

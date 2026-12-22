@@ -125,8 +125,19 @@ export function buildSonioxFastStartConfig(
 /**
  * Selects a natural Soniox `tts-rt-v2` universal voice matching the speaker's gender.
  * Every Soniox `tts-rt-v2` voice speaks Thai, English, and Estonian natively.
+ * When the source speaker is Thai (`sourceLang === 'th'`) and no cloned voice is
+ * active, selects verified Southeast Asian voices so translated English/Estonian
+ * keeps an authentic Thai-speaker accent; otherwise keeps the Western defaults.
  */
-export function resolveSonioxTtsVoice(speakerGender: SpeakerGender): string {
+export function resolveSonioxTtsVoice(
+  speakerGender: SpeakerGender,
+  sourceLang?: LanguageCode
+): string {
+  if (sourceLang === 'th') {
+    if (speakerGender === 'male') return 'Bayu';
+    if (speakerGender === 'female') return 'Huong';
+    return 'Linh';
+  }
   if (speakerGender === 'male') return 'Adrian';
   if (speakerGender === 'female') return 'Emma';
   return 'Grace';

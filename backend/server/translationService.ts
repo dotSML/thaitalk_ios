@@ -1762,9 +1762,29 @@ export function buildNativeTtsStyle(params: {
   targetLang: LanguageCode;
   tone: ToneRegister;
   slow?: boolean;
+  sourceLang?: LanguageCode;
 }): string {
   const styleParts: string[] = [];
-  if (params.targetLang === 'th') {
+  const isCrossLingualAccent = Boolean(
+    params.sourceLang &&
+      params.sourceLang !== params.targetLang &&
+      !params.slow
+  );
+  if (isCrossLingualAccent) {
+    if (params.targetLang === 'th') {
+      styleParts.push(
+        'Natural, conversational Thai spoken with a gentle, warm Western accent and clear Thai tones'
+      );
+    } else if (params.targetLang === 'et') {
+      styleParts.push(
+        'Warm, clear conversational Estonian spoken with a gentle, natural Thai accent'
+      );
+    } else {
+      styleParts.push(
+        'Warm, clear conversational English spoken with a gentle, natural Thai accent'
+      );
+    }
+  } else if (params.targetLang === 'th') {
     styleParts.push('Native Bangkok Thai speaker');
   } else if (params.targetLang === 'et') {
     styleParts.push('Warm, clear native Estonian speaker');
@@ -1883,6 +1903,7 @@ export interface StreamNativeSpeechParams {
   text: string;
   targetLang: LanguageCode;
   tone: ToneRegister;
+  sourceLang?: LanguageCode;
   voiceGender?: SpeakerGender;
   voiceNameOverride?: string;
   slow?: boolean;
@@ -1940,6 +1961,7 @@ export async function streamNativeSpeech(
     targetLang: params.targetLang,
     tone: params.tone,
     slow: params.slow,
+    sourceLang: params.sourceLang,
   });
 
   const primaryModel = resolveNativeTtsModel(params.targetLang);
@@ -2386,6 +2408,7 @@ export interface SynthesizeNativeSpeechParams {
   text: string;
   targetLang: LanguageCode;
   tone: ToneRegister;
+  sourceLang?: LanguageCode;
   voiceGender?: SpeakerGender;
   voiceNameOverride?: string;
   slow?: boolean;
@@ -2413,6 +2436,7 @@ export async function synthesizeNativeSpeech(
     targetLang: params.targetLang,
     tone: params.tone,
     slow: params.slow,
+    sourceLang: params.sourceLang,
   });
 
   const primaryTtsModel = resolveNativeTtsModel(params.targetLang);

@@ -591,6 +591,7 @@ export function registerApiRoutes(
           ttsBase64 = await synthesizeNativeSpeech({
             text: translated.translation,
             targetLang: effectiveTarget,
+            sourceLang: effectiveSource,
             tone: validTone,
             voiceGender: validGender,
             maxTimeoutMs: Math.min(12_000, remainingBudgetMs - 500),
@@ -685,10 +686,12 @@ export function registerApiRoutes(
         });
       }
 
+      const parsedSourceLang = parseLanguageCode(req.body?.sourceLang);
       const audioBase64 = await synthesizeNativeSpeech({
         text: text.trim(),
         targetLang:
           targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th',
+        ...(parsedSourceLang ? { sourceLang: parsedSourceLang } : {}),
         tone: parseTone(tone),
         voiceGender: parseGender(voiceGender, 'female'),
         slow: Boolean(slow),
