@@ -3047,3 +3047,61 @@ test('SonioxTtsWebSocketClient recycles dirty or aged idle sockets and prewarms 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('SonioxSttSession connect does not try backup STT region or warn when client aborts during candidate 0 handshake', async () => {
+  const attemptedUrls: string[] = [];
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '));
+  };
+  let aborted = false;
+  try {
+    await assert.rejects(
+      () =>
+        SonioxSttSession.connect({
+          apiKey: 'sk_test_aborted_handshake',
+          inputSampleRate: 16000,
+          ambientNoisy: false,
+          isAborted: () => aborted,
+          buildStartConfig: () =>
+            buildSonioxLiveStartConfig({
+              direction: 'auto',
+              partnerLang: 'en',
+              turnMode: 'auto',
+              tone: 'couple',
+              enSpeakerName: 'Sten',
+              thSpeakerName: 'Ploy',
+              recentContext: [],
+              speakerMemory: { vocabulary: [], corrections: [] },
+            }),
+          candidateUrls: [
+            'wss://stt-rt.eu.soniox.com/transcribe-websocket',
+            'wss://stt-rt.soniox.com/transcribe-websocket',
+          ],
+          webSocketFactory: (url) => {
+            attemptedUrls.push(url);
+            if (attemptedUrls.length === 1) {
+              aborted = true;
+              throw new Error('Client disconnected during Soniox Live handshake.');
+            }
+            throw new Error('backup region must not be attempted after abort');
+          },
+          connectTimeoutMs: 500,
+          verifyTimeoutMs: 20,
+          hedgeDelayMs: 5_000,
+        }),
+      /Client disconnected/i
+    );
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.deepEqual(attemptedUrls, [
+    'wss://stt-rt.eu.soniox.com/transcribe-websocket',
+  ]);
+  assert.equal(
+    warnings.some((line) => /trying backup region/i.test(line)),
+    false,
+    `unexpected backup warning: ${warnings.join(' | ')}`
+  );
+});

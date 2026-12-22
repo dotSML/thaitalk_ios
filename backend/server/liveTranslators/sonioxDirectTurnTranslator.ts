@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../shared/types/translator.ts';
+import type { PolishOutcome } from '../shared/utils/usageTelemetry.ts';
 import { extractPcmChunksFromWavBase64 } from '../shared/utils/audioCodec.ts';
 import {
   buildLiveSessionModelName,
@@ -773,6 +774,7 @@ export function createSonioxDirectTurnTranslator(
     state.fallbackInFlight = true;
     let spokenText = directText;
     let usedPolished = false;
+    let polishOutcome: PolishOutcome = 'off';
 
     try {
       const directVerdict = evaluateTranslationGuardrail({
@@ -805,9 +807,18 @@ export function createSonioxDirectTurnTranslator(
           cancelInFlightSonioxTtsForTurn(state, state.turnId);
         }
         if (!canPolish) {
+          polishOutcome =
+            shouldShedPolish && canAttemptGeminiTextFallback()
+              ? 'shed_lag'
+              : 'off';
+          host.noteTurnPolishOutcome?.(state.turnId, polishOutcome);
           finalizeTurnNow(state, true);
           return;
         }
+      }
+
+      if (isTrivialTargetSkip) {
+        polishOutcome = 'skipped_trivial';
       }
 
       if (canPolish && !isTrivialTargetSkip) {
@@ -844,6 +855,7 @@ export function createSonioxDirectTurnTranslator(
             if (polishedVerdict.ok) {
               spokenText = polished.translation.trim();
               usedPolished = true;
+              polishOutcome = directValid ? 'polished' : 'rescued_guardrail';
             } else {
               host.emitGuardrailEvent({
                 turnId: state.turnId,
@@ -874,9 +886,20 @@ export function createSonioxDirectTurnTranslator(
 
       if (state.completed || host.isClosedOrAborted()) return;
       if (!usedPolished && !directValid) {
+        host.noteTurnPolishOutcome?.(state.turnId, 'failed_polish');
         finalizeTurnNow(state, true);
         return;
       }
+      if (!usedPolished && polishOutcome === 'off') {
+        if (isTrivialTargetSkip) {
+          polishOutcome = 'skipped_trivial';
+        } else if (shouldShedPolish && canAttemptGeminiTextFallback()) {
+          polishOutcome = 'shed_lag';
+        } else if (canPolish && !isTrivialTargetSkip) {
+          polishOutcome = directValid ? 'direct_fallback' : 'failed_polish';
+        }
+      }
+      host.noteTurnPolishOutcome?.(state.turnId, polishOutcome);
       if (usedPolished) {
         if (!state.emittedAnyOutput) {
           state.outputReleased = true;
@@ -1356,6 +1379,7 @@ export function createSonioxDirectTurnTranslator(
                 detail: 'invalid final direct output',
                 action: 'fallback',
               });
+              host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
               void runFallbackTextAndVoice(state);
               return;
             }
@@ -1366,6 +1390,10 @@ export function createSonioxDirectTurnTranslator(
               detail: 'invalid final direct output',
               action: 'rejected',
             });
+            host.noteTurnPolishOutcome?.(
+              turnId,
+              canAttemptGeminiTextFallback() ? 'failed_polish' : 'off'
+            );
             finalizeTurnNow(state, true);
             return;
           }
@@ -1438,8 +1466,14 @@ export function createSonioxDirectTurnTranslator(
         state.textFinished = true;
 
         if (!state.emittedAnyOutput && state.sourceText.trim()) {
+          if (isPolishMode) {
+            host.noteTurnPolishOutcome?.(turnId, 'rescued_invalid');
+          }
           void runFallbackTextAndVoice(state);
           return;
+        }
+        if (isPolishMode) {
+          host.noteTurnPolishOutcome?.(turnId, 'off');
         }
         finalizeTurnNow(state, true);
       },

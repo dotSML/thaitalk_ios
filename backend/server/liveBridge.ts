@@ -1,4 +1,5 @@
 import type http from 'http';
+import { randomBytes } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import type {
   ContextMessage,
@@ -69,6 +70,10 @@ import type {
   SonioxLiveBridgeController,
 } from './liveBridgeTypes.ts';
 import { connectUnifiedLiveBridge } from './unifiedLiveBridge.ts';
+import {
+  emitUsageTelemetry,
+  type UsageSessionStats,
+} from './shared/utils/usageTelemetry.ts';
 
 const WS_MAX_PAYLOAD_BYTES = 512 * 1024;
 const MAX_CONCURRENT_LIVE_SESSIONS = 100;
@@ -921,6 +926,23 @@ async function handleClientConnection(
   const params = parseLiveSessionParams(req);
   const { direction, turnMode, tone } = params;
   const protocolGuard = new LiveSessionProtocolGuard(turnMode);
+  const usageSid = randomBytes(4).toString('hex');
+  const connectionStartedAt = Date.now();
+  let usageSessionEnded = false;
+  let sessionCloseCode: number | undefined;
+  let lastBridgeUsageStats: UsageSessionStats | null = null;
+  const localUsageStats: UsageSessionStats = {
+    turns: 0,
+    emptyTurns: 0,
+    rescuedTurns: 0,
+    polishedTurns: 0,
+    trivialSkips: 0,
+    sttRotations: 0,
+    sttReconnects: 0,
+    echoDrops: 0,
+    ttsFallbacks: 0,
+    aecFlips: 0,
+  };
 
   let clientClosed = false;
   let closingDown = false;
@@ -1115,7 +1137,40 @@ async function handleClientConnection(
     });
   };
 
+  const captureBridgeUsageStats = () => {
+    try {
+      const stats = activeBridge?.getUsageStats?.();
+      if (stats) lastBridgeUsageStats = stats;
+    } catch {
+      // Telemetry must never affect teardown
+    }
+  };
+
+  const emitUsageSessionEnd = (closeCode: number) => {
+    if (!readySent || usageSessionEnded) return;
+    usageSessionEnded = true;
+    captureBridgeUsageStats();
+    const stats = lastBridgeUsageStats ?? localUsageStats;
+    emitUsageTelemetry('session_end', {
+      sid: usageSid,
+      mode: turnMode,
+      durSec: Math.round(((Date.now() - connectionStartedAt) / 1000) * 10) / 10,
+      turns: stats.turns,
+      emptyTurns: stats.emptyTurns,
+      rescuedTurns: stats.rescuedTurns,
+      polishedTurns: stats.polishedTurns,
+      trivialSkips: stats.trivialSkips,
+      sttRotations: stats.sttRotations,
+      sttReconnects: stats.sttReconnects,
+      echoDrops: stats.echoDrops,
+      ttsFallbacks: stats.ttsFallbacks,
+      aecFlips: stats.aecFlips,
+      closeCode,
+    });
+  };
+
   const closeBridge = () => {
+    captureBridgeUsageStats();
     const bridge = activeBridge;
     activeBridge = null;
     if (!bridge) return;
@@ -1264,6 +1319,7 @@ async function handleClientConnection(
     pendingLateSessionInit = null;
     turnMetricsById.clear();
     clearInterval(keepaliveInterval);
+    emitUsageSessionEnd(sessionCloseCode ?? 0);
     closeBridge();
   };
 
@@ -1275,7 +1331,10 @@ async function handleClientConnection(
     teardownClient();
   });
 
-  clientWs.on('close', teardownClient);
+  clientWs.on('close', (code) => {
+    if (sessionCloseCode === undefined) sessionCloseCode = code;
+    teardownClient();
+  });
 
   clientWs.on('message', (raw, isBinary) => {
     missedClientPongs = 0;
@@ -1550,6 +1609,9 @@ async function handleClientConnection(
   const handleBridgeClose = (code: number, reason: string) => {
     if (closingDown) return;
     closingDown = true;
+    if (sessionCloseCode === undefined && code > 0) {
+      sessionCloseCode = code;
+    }
     if (code && code !== 1000) {
       console.error(
         `[SonioxBridge close]`,
@@ -1626,6 +1688,7 @@ async function handleClientConnection(
       ...(keyValidation.geminiKey
         ? { geminiApiKey: keyValidation.geminiKey }
         : {}),
+      telemetrySid: usageSid,
       binaryAudio: params.binaryAudio,
       params: {
         direction: params.direction,
@@ -1749,6 +1812,8 @@ async function handleClientConnection(
         turnId: number,
         meta?: LiveTurnCompleteMeta
       ) => {
+        localUsageStats.turns += 1;
+        if (empty) localUsageStats.emptyTurns += 1;
         recordTurnMetricComplete(turnId, empty);
         if (!empty) markActivity();
         protocolGuard.onServerTurnEnded();
@@ -1797,6 +1862,9 @@ async function handleClientConnection(
         });
       },
       onHealthEvent: (event: LiveHealthEvent) => {
+        if (event.code === 'tts_fallback') {
+          localUsageStats.ttsFallbacks += 1;
+        }
         sendJson({
           type: 'health',
           code: event.code,
@@ -1915,6 +1983,18 @@ async function handleClientConnection(
         ...(appliedDevConfig && Object.keys(appliedDevConfig).length > 0
           ? { appliedDevConfig }
           : {}),
+      });
+      emitUsageTelemetry('session_start', {
+        sid: usageSid,
+        mode: turnMode,
+        dir: direction,
+        partner: params.partnerLang,
+        model: activeLiveModel,
+        tts: effectiveLiveTts,
+        binaryAudio: bridge.binaryAudio === true,
+        binaryTts: params.binaryTts,
+        region: sttRegion ?? 'unknown',
+        handshakeMs: Math.max(0, Date.now() - connectionStartedAt),
       });
     }
     if (

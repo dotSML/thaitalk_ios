@@ -56,6 +56,7 @@ import {
   transcribeVoiceAudio,
 } from './translationService.ts';
 import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
+import { emitUsageTelemetry } from './shared/utils/usageTelemetry.ts';
 
 const MAX_VOICE_AUDIO_BASE64_LENGTH = 16_000_000; // ~12 MB raw audio ceiling
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
@@ -424,6 +425,9 @@ export function registerApiRoutes(
     if (!enforceAiRateLimit(req, res)) return;
     const { signal, cleanup } = createResponseAbortController(res);
     const startedAt = Date.now();
+    let transcribeMs = 0;
+    let translateMs = 0;
+    let ttsMs = 0;
     let metricsSourceLang: unknown;
     let metricsTargetLang: unknown;
     let pipelineStartedAt: number | null = null;
@@ -505,6 +509,7 @@ export function registerApiRoutes(
 
       // Step 1: Accurate speech transcription with automatic hallucination self-healing
       pipelineStartedAt = Date.now();
+      const transcribeStartedAt = Date.now();
       const transcript = await transcribeVoiceAudio({
         audioBase64,
         mimeType: sanitizeAudioMimeType(mimeType),
@@ -517,11 +522,22 @@ export function registerApiRoutes(
         speakerMemory: cleanMemory,
         signal,
       });
+      transcribeMs = Math.max(0, Date.now() - transcribeStartedAt);
 
       if (signal.aborted || res.writableEnded) return;
 
       if (!transcript || isForeignOrNoiseHallucination(transcript, partnerLangForTurn)) {
         recordPipelineDuration();
+        emitUsageTelemetry('rest_voice_turn', {
+          src: isAutoSource ? partnerLangForTurn : cleanSource,
+          tgt: cleanTarget,
+          status: 'empty_transcript',
+          transcribeMs,
+          translateMs: 0,
+          ttsMs: 0,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
         return res.status(422).json({
           error:
             "Couldn't catch clear speech over the background noise. Hold closer and try again.",
@@ -542,6 +558,7 @@ export function registerApiRoutes(
       metricsTargetLang = effectiveTarget;
 
       // Step 2: Native translation with full couple/cultural tone
+      const translateStartedAt = Date.now();
       const translated = await generateNativeTranslation({
         text: transcript,
         sourceLang: effectiveSource,
@@ -555,14 +572,21 @@ export function registerApiRoutes(
         ...(cleanPartnerProfile ? { partnerProfile: cleanPartnerProfile } : {}),
         signal,
       });
+      translateMs = Math.max(0, Date.now() - translateStartedAt);
 
       if (signal.aborted || res.writableEnded) return;
 
       // Step 3: Native voice TTS playback bounded within overall request budget
-      // (returns text cleanly without audio if remaining budget is tight or TTS fails)
+      // (returns text cleanly without audio if noop, budget tight, or TTS fails)
       let ttsBase64: string | undefined;
       const remainingBudgetMs = 36_000 - (Date.now() - startedAt);
-      if (includeAudio && remainingBudgetMs >= 4_500) {
+      if (
+        includeAudio &&
+        translated.status === 'translated' &&
+        translated.translation.trim().length > 0 &&
+        remainingBudgetMs >= 4_500
+      ) {
+        const ttsStartedAt = Date.now();
         try {
           ttsBase64 = await synthesizeNativeSpeech({
             text: translated.translation,
@@ -578,11 +602,23 @@ export function registerApiRoutes(
             'TTS synthesis fallback (returning text without audio):',
             ttsErr
           );
+        } finally {
+          ttsMs = Math.max(0, Date.now() - ttsStartedAt);
         }
       }
 
       if (signal.aborted || res.writableEnded) return;
       recordPipelineDuration();
+      emitUsageTelemetry('rest_voice_turn', {
+        src: effectiveSource,
+        tgt: effectiveTarget,
+        status: translated.status,
+        transcribeMs,
+        translateMs,
+        ttsMs,
+        totalMs: Math.max(0, Date.now() - startedAt),
+        hasAudio: Boolean(ttsBase64),
+      });
       return res.json({
         transcript,
         ...translated,

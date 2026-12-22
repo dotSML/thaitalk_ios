@@ -846,3 +846,136 @@ test('API routes record guardrail interventions and translation turn durations',
     }
   );
 });
+
+test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text and emits zero-PII telemetry', async () => {
+  const origFetch = globalThis.fetch;
+  const origConsoleInfo = console.info;
+  const telemetryLines: string[] = [];
+  let ttsCalls = 0;
+  const requestedUrls: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) {
+      return origFetch(input, init);
+    }
+    requestedUrls.push(url);
+    if (/tts/i.test(url)) {
+      ttsCalls += 1;
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 400,
+            message: 'Input string cannot be empty.',
+            status: 'INVALID_ARGUMENT',
+          },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (/transcribe/i.test(url)) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            { content: { parts: [{ text: 'Okay' }] } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'noop_same_language',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation: '',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'test_voice_turn_noop_key',
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voice-turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: 'A'.repeat(64),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              includeAudio: true,
+            }),
+          });
+          assert.equal(res.status, 200);
+          const body = (await res.json()) as Record<string, unknown>;
+          assert.equal(body.status, 'noop_same_language', JSON.stringify({ body, requestedUrls, ttsCalls }));
+          assert.equal(body.translation, '');
+          assert.equal(body.audioBase64, undefined);
+          assert.equal(
+            ttsCalls,
+            0,
+            `Expected zero TTS calls for noop empty translation; urls=${JSON.stringify(requestedUrls)}`
+          );
+          assert.ok(
+            telemetryLines.length >= 1,
+            `Expected rest_voice_turn telemetry line; urls=${JSON.stringify(requestedUrls)}`
+          );
+          const telemetryLine = telemetryLines[telemetryLines.length - 1]!;
+          const event = JSON.parse(
+            telemetryLine.slice('[KhuuTelemetry] '.length)
+          ) as Record<string, unknown>;
+          assert.equal(event.event, 'rest_voice_turn');
+          assert.equal(event.src, 'en');
+          assert.equal(event.tgt, 'th');
+          assert.equal(event.status, 'noop_same_language');
+          assert.equal(event.hasAudio, false);
+          assert.equal(event.ttsMs, 0);
+          assert.equal(typeof event.transcribeMs, 'number');
+          assert.equal(typeof event.translateMs, 'number');
+          assert.equal(typeof event.totalMs, 'number');
+          assert.equal(telemetryLine.includes('Okay'), false);
+          assert.equal('transcript' in event, false);
+          assert.equal('translation' in event, false);
+          assert.equal('audioBase64' in event, false);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    console.info = origConsoleInfo;
+  }
+});

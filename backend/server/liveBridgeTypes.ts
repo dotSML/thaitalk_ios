@@ -32,6 +32,10 @@ import type {
   SonioxTtsVoice,
 } from './shared/utils/devSettings.ts';
 import type {
+  PolishOutcome,
+  UsageSessionStats,
+} from './shared/utils/usageTelemetry.ts';
+import type {
   ClientPlaybackStateEvent,
   SanitizedAmbientUpdate,
   SanitizedGatheringSpeakerUpdate,
@@ -96,6 +100,8 @@ export interface SonioxLiveSessionParams {
   speakerMemory: SpeakerMemory;
   partnerProfile?: PartnerProfile;
   devConfig?: Partial<ServerDevConfig>;
+  /** Optional short telemetry session id passed from the WS gateway. */
+  telemetrySid?: string;
 }
 
 export interface LiveGuardrailEvent {
@@ -187,6 +193,8 @@ export interface SonioxLiveBridgeController {
   ) => LiveDevConfigUpdateResult;
   getAppliedDevConfig?: () => Partial<ServerDevConfig>;
   getSttRegion?: () => 'eu' | 'global' | null;
+  /** Lightweight per-session usage counters for zero-PII telemetry summaries. */
+  getUsageStats?: () => UsageSessionStats;
   /** Additive negotiated `binaryAudio=1` capability state (Track H). */
   readonly binaryAudio?: boolean;
   /** Additive KPA1 capability metadata surfaced on the ready frame. */
@@ -266,6 +274,8 @@ export interface LiveSttSessionHandlers {
   ) => void;
   /** Called after a provider session rotation so the bridge can clear stale provisional state. */
   onSessionRotated?: () => void;
+  /** Called when an unexpected drop triggers native/fresh STT reconnect recovery. */
+  onSttReconnect?: () => void;
 }
 
 /**
@@ -304,6 +314,8 @@ export interface ConnectUnifiedLiveBridgeOptions {
   apiKey: string;
   geminiApiKey?: string;
   params: SonioxLiveSessionParams;
+  /** Optional short telemetry session id passed from the WS gateway. */
+  telemetrySid?: string;
   /** Negotiated `binaryAudio=1` client capability; defaults to false. */
   binaryAudio?: boolean;
   isAborted: () => boolean;
@@ -468,6 +480,11 @@ export interface LiveTranslatorHost {
     patch: Partial<LiveTurnTelemetry>
   ) => void;
   readonly emitTurnTelemetry: (telemetry: LiveTurnTelemetry) => void;
+  /** Internal server-only polish outcome tracking; never exposed on the wire contract. */
+  readonly noteTurnPolishOutcome?: (
+    turnId: number,
+    outcome: PolishOutcome
+  ) => void;
   readonly emitRuntimeError: (message: string) => void;
   readonly reportProviderAuthOrConfigError: (
     err: unknown,

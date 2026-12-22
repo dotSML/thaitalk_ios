@@ -819,6 +819,13 @@ async function openSonioxSttWithFallback(params: {
           errors.push(normalized);
           failedCount += 1;
           if (settled) return;
+          if (params.isAborted()) {
+            settled = true;
+            clearHedgeTimer();
+            abortLosers(-1);
+            reject(new Error('Client disconnected.'));
+            return;
+          }
           if (startedCount < candidates.length) {
             console.warn(
               `[SonioxLive] STT endpoint ${wsUrl} failed (${normalized.message}); trying backup region.`
@@ -890,6 +897,8 @@ export interface SonioxSttSessionHandlers {
       | 'periodic-session-refresh'
   ) => void;
   onSessionRotated?: () => void;
+  /** Called when an unexpected drop triggers native/fresh STT reconnect recovery. */
+  onSttReconnect?: () => void;
 }
 
 /**
@@ -2186,6 +2195,7 @@ export class SonioxSttSession implements LiveSttSession {
   }
 
   private async runDropRecovery(code: number, reason: string): Promise<void> {
+    this.handlers?.onSttReconnect?.();
     try {
       let recovered = false;
       if (this.reconnectToken && this.reconnectUrl) {

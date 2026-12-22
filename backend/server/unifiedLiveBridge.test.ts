@@ -46,6 +46,7 @@ import {
   type StreamNativeSpeechParams,
 } from './translationService.ts';
 import { isTrivialNonThaiBackchannel } from './liveTranslators/sonioxDirectTurnTranslator.ts';
+import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -12927,6 +12928,279 @@ test('Soniox Gemini Polish fast-skips trivial TH->EN/ET backchannels but still p
     if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey;
     wss.close();
+    await closeServer(server);
+  }
+});
+
+
+test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/rescued_guardrail), and session_end telemetry', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const sttServer = http.createServer();
+  const sttWss = new WebSocketServer({ noServer: true });
+  const finalizeQueue: Array<Array<Record<string, unknown>>> = [];
+  let sttSocket: WebSocket | null = null;
+  sttServer.on('upgrade', (_req, socket, head) => {
+    sttWss.handleUpgrade(_req, socket, head, (ws) => {
+      sttSocket = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          const tokens = finalizeQueue.shift() ?? [];
+          ws.send(JSON.stringify({ tokens }));
+        }
+      });
+    });
+  });
+  const sttPort = await listenEphemeral(sttServer);
+  const port = await listenEphemeral(server);
+
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.GEMINI_API_KEY = 'test_live_telemetry_key';
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const polishTranslations = ['สวัสดีครับผม', 'สวัสดีครับ'];
+  let polishFetchCalls = 0;
+  globalThis.fetch = async () => {
+    const translation =
+      polishTranslations[Math.min(polishFetchCalls, polishTranslations.length - 1)]!;
+    polishFetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    translation,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const longInvalidThaiDraft =
+    'สวัสดีครับผมหวังว่าคุณจะสบายดีมากนะครับในวันนี้และทุกวันเลยครับ';
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'test_live_telemetry_key',
+    connectUnified: async (opts) =>
+      connectUnifiedLiveBridge({
+        ...opts,
+        sttCandidateUrls: [`ws://127.0.0.1:${sttPort}/transcribe-websocket`],
+        canUseGeminiFallback: () => true,
+      }),
+  });
+
+  const parseTelemetry = (line: string) =>
+    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
+  const telemetryEvents = (event: string) =>
+    telemetryLines
+      .map(parseTelemetry)
+      .filter((entry) => entry.event === event);
+
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=soniox_gemini_polish&liveTts=soniox-tts-rt-v2&direction=auto&turnMode=manual&textOnly=1&binaryAudio=1&binaryTts=1`
+    );
+    let ready = false;
+    const completes: Array<{ turnId: number; empty?: boolean }> = [];
+    ws.on('message', (raw) => {
+      const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+      if (parsed.type === 'ready') ready = true;
+      if (parsed.type === 'turnComplete') {
+        completes.push({
+          turnId: Number(parsed.turnId),
+          ...(parsed.empty === true ? { empty: true } : {}),
+        });
+      }
+    });
+    await waitForCondition(() => ready, 2_000, 'ready frame');
+    await waitForCondition(
+      () => telemetryEvents('session_start').length === 1,
+      2_000,
+      'session_start telemetry'
+    );
+    assert.ok(sttSocket);
+
+    ws.send(JSON.stringify({ type: 'ambientUpdate', aecActive: false }));
+
+    const sendTurn = async (
+      tokens: Array<Record<string, unknown>>,
+      expectedTurnNumber: number
+    ) => {
+      finalizeQueue.push(tokens);
+      ws.send(
+        JSON.stringify({
+          type: 'audio',
+          audio: makeFakePcmBase64(3200, 0x18),
+        })
+      );
+      ws.send(JSON.stringify({ type: 'activityEnd' }));
+      await waitForCondition(
+        () => completes.length >= expectedTurnNumber,
+        2_500,
+        `turn ${expectedTurnNumber} complete`
+      );
+      await waitForCondition(
+        () => telemetryEvents('turn').length >= expectedTurnNumber,
+        2_000,
+        `turn ${expectedTurnNumber} telemetry`
+      );
+    };
+
+    await sendTurn(
+      [
+        { text: 'Hello there', is_final: true, language: 'en', translation_status: 'original' },
+        {
+          text: 'สวัสดีครับ',
+          is_final: true,
+          language: 'th',
+          source_language: 'en',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+      1
+    );
+    await sendTurn(
+      [
+        { text: 'โอเค', is_final: true, language: 'th', translation_status: 'original' },
+        {
+          text: 'Okay',
+          is_final: true,
+          language: 'en',
+          source_language: 'th',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+      2
+    );
+    await sendTurn(
+      [
+        { text: 'Hi', is_final: true, language: 'en', translation_status: 'original' },
+        {
+          text: longInvalidThaiDraft,
+          is_final: true,
+          language: 'th',
+          source_language: 'en',
+          translation_status: 'translation',
+        },
+        { text: '<fin>', is_final: true },
+      ],
+      3
+    );
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+    await waitForCondition(
+      () => telemetryEvents('session_end').length === 1,
+      2_000,
+      'session_end telemetry'
+    );
+
+    const sessionStart = telemetryEvents('session_start')[0]!;
+    const sid = String(sessionStart.sid);
+    assert.match(sid, /^[0-9a-f]{8}$/);
+    assert.equal(sessionStart.mode, 'manual');
+    assert.equal(sessionStart.dir, 'auto');
+    assert.equal(sessionStart.partner, 'en');
+    assert.equal(sessionStart.model, 'soniox_gemini_polish');
+    assert.equal(sessionStart.tts, 'soniox-tts-rt-v2');
+    assert.equal(sessionStart.binaryAudio, true);
+    assert.equal(sessionStart.binaryTts, true);
+    assert.equal(typeof sessionStart.region, 'string');
+    assert.equal(typeof sessionStart.handshakeMs, 'number');
+
+    const turns = telemetryEvents('turn');
+    assert.equal(turns.length, 3);
+    assert.deepEqual(
+      turns.map((turn) => turn.polish),
+      ['polished', 'skipped_trivial', 'rescued_guardrail']
+    );
+    for (const turn of turns) {
+      assert.equal(turn.sid, sid);
+      assert.equal(turn.mode, 'manual');
+      assert.equal(turn.empty, false);
+      assert.equal(turn.echoDrop, false);
+      assert.equal(turn.aec, false);
+      assert.equal(typeof turn.inChars, 'number');
+      assert.equal(typeof turn.outChars, 'number');
+      assert.ok(Number(turn.inChars) > 0);
+      assert.ok(Number(turn.outChars) > 0);
+      assert.equal('transcript' in turn, false);
+      assert.equal('text' in turn, false);
+    }
+    assert.equal(turns[0]!.src, 'en');
+    assert.equal(turns[0]!.tgt, 'th');
+    assert.equal(turns[0]!.subMode, 'register_polished');
+    assert.equal(turns[1]!.src, 'th');
+    assert.equal(turns[1]!.tgt, 'en');
+    assert.equal(turns[2]!.guardrail, 'length_ratio');
+    assert.equal(polishFetchCalls, 2);
+
+    const sessionEnd = telemetryEvents('session_end')[0]!;
+    assert.equal(sessionEnd.sid, sid);
+    assert.equal(sessionEnd.mode, 'manual');
+    assert.equal(typeof sessionEnd.durSec, 'number');
+    assert.equal(sessionEnd.turns, 3);
+    assert.equal(sessionEnd.emptyTurns, 0);
+    assert.equal(sessionEnd.rescuedTurns, 1);
+    assert.equal(sessionEnd.polishedTurns, 1);
+    assert.equal(sessionEnd.trivialSkips, 1);
+    assert.equal(sessionEnd.sttRotations, 0);
+    assert.equal(sessionEnd.sttReconnects, 0);
+    assert.equal(sessionEnd.echoDrops, 0);
+    assert.equal(sessionEnd.ttsFallbacks, 0);
+    assert.equal(sessionEnd.aecFlips, 1);
+    assert.equal(sessionEnd.closeCode, 1000);
+
+    for (const line of telemetryLines) {
+      assert.equal(line.includes('Hello there'), false);
+      assert.equal(line.includes('สวัสดีครับ'), false);
+      assert.equal(line.includes('Okay'), false);
+      assert.equal(line.includes('test_live_telemetry_key'), false);
+    }
+  } finally {
+    console.info = origConsoleInfo;
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    cleanup();
+    for (const ws of sttWss.clients) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    sttWss.close();
+    await closeServer(sttServer);
     await closeServer(server);
   }
 });

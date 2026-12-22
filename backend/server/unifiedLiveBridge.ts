@@ -42,6 +42,11 @@ import {
 import { SlidingWindowRateLimiter } from './shared/utils/requestResilience.ts';
 import { defaultMetricsRegistry } from './metrics.ts';
 import {
+  emitUsageTelemetry,
+  type PolishOutcome,
+  type UsageSessionStats,
+} from './shared/utils/usageTelemetry.ts';
+import {
   parseGlossaryTerms,
   type ClientPlaybackStateEvent,
   type SanitizedAmbientUpdate,
@@ -474,6 +479,7 @@ export async function connectUnifiedLiveBridge(
   options: UnifiedLiveBridgeOptions
 ): Promise<UnifiedLiveBridgeController> {
   const { apiKey, params, isAborted } = options;
+  const telemetrySid = options.telemetrySid ?? params.telemetrySid;
   const modelSpec = getLiveModelSpec(parseLiveModel(params.liveModel));
   const binaryAudioRequested = options.binaryAudio === true;
   const requestedInputSampleRate: 8000 | 16000 =
@@ -616,6 +622,33 @@ export async function connectUnifiedLiveBridge(
     dropMinScore: devConfig.echoDropMinScore,
   });
 
+  const resolveUsageSubMode = (
+    stored?: Partial<LiveTurnTelemetry>
+  ): string => {
+    if (stored?.engineSubMode) return stored.engineSubMode;
+    if (isSimultaneousSpeechActive()) return 'simultaneous';
+    if (modelSpec.pipeline === 'soniox-gemini-polish') return 'register_polished';
+    if (modelSpec.pipeline === 'soniox-direct') return 'fast_direct';
+    if (modelSpec.pipeline === 'gemini-live-translate') return 'expressive_s2s';
+    if (modelSpec.pipeline === 'gemini-live-duplex') return 'full_duplex_beta';
+    if (modelSpec.pipeline === 'gemini-live-native') return 'native_voice';
+    return 'legacy';
+  };
+  const polishOutcomeByTurn = new Map<number, PolishOutcome>();
+  const guardrailReasonByTurn = new Map<number, string>();
+  const usageStats: UsageSessionStats = {
+    turns: 0,
+    emptyTurns: 0,
+    rescuedTurns: 0,
+    polishedTurns: 0,
+    trivialSkips: 0,
+    sttRotations: 0,
+    sttReconnects: 0,
+    echoDrops: 0,
+    ttsFallbacks: 0,
+    aecFlips: 0,
+  };
+
   const laneTtsFirstAudioBarrier = new Map<LanguageCode, Promise<void>>();
   const turnSourceLangById = new Map<number, LanguageCode>();
   const turnTargetLangById = new Map<number, LanguageCode>();
@@ -712,6 +745,9 @@ export async function connectUnifiedLiveBridge(
 
   const emitHealthEvent = (event: LiveHealthEvent) => {
     if (closed || isAborted()) return;
+    if (event.code === 'tts_fallback') {
+      usageStats.ttsFallbacks += 1;
+    }
     options.onHealthEvent?.({
       ...event,
       atMs: event.atMs ?? Date.now(),
@@ -731,6 +767,7 @@ export async function connectUnifiedLiveBridge(
       action: emitted.action,
     });
     if (typeof emitted.turnId === 'number') {
+      guardrailReasonByTurn.set(emitted.turnId, emitted.reason);
       attachTurnTelemetry(emitted.turnId, {
         guardrailRejectCount,
       });
@@ -896,6 +933,13 @@ export async function connectUnifiedLiveBridge(
       ...(existing ?? {}),
       ...patch,
     });
+  };
+
+  const noteTurnPolishOutcome = (
+    turnId: number,
+    outcome: PolishOutcome
+  ): void => {
+    polishOutcomeByTurn.set(turnId, outcome);
   };
 
   const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
@@ -1226,6 +1270,50 @@ export async function connectUnifiedLiveBridge(
       const targetLang = turnTargetLangById.get(turnId);
       const storedMeta = turnMetaById.get(turnId);
       const storedTelemetry = turnTelemetryById.get(turnId);
+      const committedInputChars = (committedInputTextByTurnId.get(turnId) ?? '').length;
+      const outputChars = (turnOutputTextById.get(turnId) ?? '').length;
+      const turnPolishOutcome: PolishOutcome =
+        polishOutcomeByTurn.get(turnId) ?? 'off';
+      const turnGuardrailReason = guardrailReasonByTurn.get(turnId);
+      const echoDrop = echoDroppedTurnIds.has(turnId);
+      const turnSubMode = resolveUsageSubMode(storedTelemetry);
+      const turnSttLagMs =
+        storedTelemetry?.sttLagMs ??
+        Math.round(sttSessionRef?.getCurrentSttLagMs?.() ?? 0);
+      usageStats.turns += 1;
+      if (empty) usageStats.emptyTurns += 1;
+      if (turnPolishOutcome === 'polished') usageStats.polishedTurns += 1;
+      if (turnPolishOutcome === 'skipped_trivial') usageStats.trivialSkips += 1;
+      if (
+        turnPolishOutcome === 'rescued_invalid' ||
+        turnPolishOutcome === 'rescued_guardrail'
+      ) {
+        usageStats.rescuedTurns += 1;
+      }
+      polishOutcomeByTurn.delete(turnId);
+      guardrailReasonByTurn.delete(turnId);
+      emitUsageTelemetry('turn', {
+        sid: telemetrySid,
+        turnId,
+        mode: params.turnMode,
+        src: sourceLang ?? 'unknown',
+        tgt: targetLang ?? 'unknown',
+        inChars: committedInputChars,
+        outChars: outputChars,
+        subMode: turnSubMode,
+        mtModel: storedTelemetry?.mtModel,
+        mtTtftMs: storedTelemetry?.mtTtftMs,
+        mtMs: storedTelemetry?.mtDurationMs,
+        polish: turnPolishOutcome,
+        ttsBackend: isTextOnly ? 'none' : params.liveTts,
+        ttsFirstMs: storedTelemetry?.ttsFirstAudioMs,
+        e2eMs: storedTelemetry?.e2eMs,
+        sttLagMs: turnSttLagMs,
+        empty: Boolean(empty),
+        guardrail: turnGuardrailReason ?? null,
+        echoDrop,
+        aec: currentAecActive,
+      });
       turnSourceLangById.delete(turnId);
       turnTargetLangById.delete(turnId);
       turnMetaById.delete(turnId);
@@ -1466,6 +1554,7 @@ export async function connectUnifiedLiveBridge(
     sendAgentText,
     attachTurnTelemetry,
     emitTurnTelemetry,
+    noteTurnPolishOutcome,
     emitRuntimeError: (message) => {
       if (!closed && !isAborted()) {
         options.onRuntimeError(message);
@@ -2096,6 +2185,7 @@ export async function connectUnifiedLiveBridge(
           echoFiltered: true,
         });
         echoDroppedTurnIds.add(turnId);
+        usageStats.echoDrops += 1;
         translator.onEchoDropped?.(lane, turnId);
         console.info(
           `[UnifiedLiveBridge] Dropped speaker echo (${lane}, turn ${turnId}, ${turn.text.length} chars).`
@@ -2141,6 +2231,8 @@ export async function connectUnifiedLiveBridge(
             committedInputTextByTurnId.delete(turnId);
             bargeInEmittedForTurnIds.delete(turnId);
             echoDroppedTurnIds.delete(turnId);
+            polishOutcomeByTurn.delete(turnId);
+            guardrailReasonByTurn.delete(turnId);
             echoTracker.forget(turnId);
           }
         });
@@ -2278,6 +2370,8 @@ export async function connectUnifiedLiveBridge(
     committedInputTextByTurnId.clear();
     bargeInEmittedForTurnIds.clear();
     echoDroppedTurnIds.clear();
+    polishOutcomeByTurn.clear();
+    guardrailReasonByTurn.clear();
     laneTtsFirstAudioBarrier.clear();
     recentSpokenOutputs.length = 0;
     clientPlaybackActiveUntilAt = 0;
@@ -2313,6 +2407,13 @@ export async function connectUnifiedLiveBridge(
       flushRouterBeforeSocketSwap();
     },
     onBeforeSocketCommit: (reason) => {
+      if (
+        reason === 'asr_stall' ||
+        reason === 'periodic-session-refresh' ||
+        reason === 'session_rotation'
+      ) {
+        usageStats.sttRotations += 1;
+      }
       if (reason === 'memory_refresh') {
         clearAllProvisionalState();
       } else {
@@ -2330,6 +2431,9 @@ export async function connectUnifiedLiveBridge(
     onSessionRotated: () => {
       clearAllProvisionalState();
       sonioxTtsClient?.recycleIfIdleAndDirtyOrAged();
+    },
+    onSttReconnect: () => {
+      usageStats.sttReconnects += 1;
     },
   });
 
@@ -2611,6 +2715,9 @@ export async function connectUnifiedLiveBridge(
         const changed = currentAecActive !== update.aecActive;
         currentAecActive = update.aecActive;
         if (changed) {
+          usageStats.aecFlips += 1;
+        }
+        if (changed) {
           simultaneousStateChanged = true;
         }
         if (changed && !currentAecActive) {
@@ -2728,6 +2835,7 @@ export async function connectUnifiedLiveBridge(
     },
     getAppliedDevConfig: () => ({ ...devOverrides }),
     getSttRegion: () => getCurrentSttRegion(),
+    getUsageStats: () => ({ ...usageStats }),
     close: () => {
       if (closed) return;
       closed = true;
