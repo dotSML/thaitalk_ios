@@ -288,21 +288,18 @@ public final class LiveActivityController {
         }
     }
 
-    /// Read-only foreground significance probe. Skips active-flow status bounces,
-    /// `isPlayingAudio` flips, and streaming partial jitter outside CarPlay while keeping
-    /// mute/reconnect/error status transitions, finalized turn commits, and config changes.
+    /// Read-only foreground significance probe. While the user is looking at the Khuu app
+    /// in the foreground outside CarPlay, the Lock Screen/Dynamic Island is not visible, so
+    /// skip active-flow status bounces, `isPlayingAudio` flips, streaming partial jitter, and
+    /// routine finalized-turn text churn. Only structural lifecycle/config changes
+    /// (mute/reconnect/error status, language/tone/voice/car/gathering) trigger immediate
+    /// foreground ActivityKit IPC; background and CarPlay updates still flow, and
+    /// `flushForBackground(snapshot:)` pushes the latest turn when the app leaves foreground.
     private func isForegroundNonCarSignificantChange(
         to state: KhuuLiveActivityAttributes.ContentState
     ) -> Bool {
         guard let prev = lastSubmittedState else { return true }
         if Self.foregroundFlowBucket(prev.status) != Self.foregroundFlowBucket(state.status) {
-            return true
-        }
-        if !state.isStreamingPartial && (
-            prev.turnSequence != state.turnSequence ||
-            prev.translatedText != state.translatedText ||
-            prev.originalText != state.originalText
-        ) {
             return true
         }
         if prev.sourceLangRaw != state.sourceLangRaw
@@ -649,9 +646,10 @@ public final class LiveActivityController {
             return
         }
 
-        // Foreground non-CarPlay active-flow flips and streaming partials churn ActivityKit
-        // IPC (and watchdog errors) without the user seeing them; skip unless the state is
-        // significant (mute/reconnect/error, finalized turn, config) or explicit immediate.
+        // Foreground non-CarPlay active-flow flips, streaming partials, and routine finalized
+        // turn text churn ActivityKit IPC (and watchdog errors) without the user seeing them;
+        // skip unless the state is structurally significant (mute/reconnect/error, config) or
+        // explicit immediate. Background and CarPlay updates are unaffected.
         if isAppInForeground(),
            !nextState.isCarAudio,
            !immediate,
@@ -676,6 +674,13 @@ public final class LiveActivityController {
         case .deferTrailing(let delayMs):
             scheduleTrailingStateFlush(state: nextState, activityId: activityId, delayMs: delayMs)
         }
+    }
+
+    /// Immediately pushes the latest snapshot to the Lock Screen / Dynamic Island when the
+    /// app leaves the foreground so the user sees the exact latest turn right away.
+    public func flushForBackground(snapshot: CarPlaySurfaceSnapshot) {
+        guard activeActivityId != nil, isEnabled else { return }
+        update(snapshot: snapshot, immediate: true)
     }
 
     /// Re-attempts a background-blocked `Activity.request` once the app becomes active again.

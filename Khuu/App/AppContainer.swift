@@ -288,6 +288,7 @@ public final class AppContainer {
         UIApplication.shared.isIdleTimerDisabled = false
         walkieRoom.isWalkieVisible = false
         nearbyDiscovery.pauseForBackground()
+        surfaceSync.flushForBackground()
         persistence.flushPendingWrites()
     }
 

@@ -191,6 +191,10 @@ public final class KeychainStore: Sendable {
     private let service: String
     private let backend: any KeychainBacking
     private let accountLocks = KeychainAccountLockRegistry()
+    /// Read-through in-memory cache keyed by account. A present entry with a `nil`
+    /// value is a cached miss so repeated lookups for absent secrets never re-enter
+    /// Security.framework (`SecItemCopyMatching` XPC) on every API request.
+    private let cache = OSAllocatedUnfairLock<[String: Data?]>(initialState: [:])
 
     public init(service: String = "ee.personal.khuu") {
         self.service = service
@@ -220,7 +224,12 @@ public final class KeychainStore: Sendable {
     public func readData(for key: SecretKey) -> Data? {
         let account = key.account
         return accountLocks.withLock(for: account) {
-            backend.readData(service: service, account: account)
+            if let cached = cache.withLock({ $0[account] }) {
+                return cached
+            }
+            let data = backend.readData(service: service, account: account)
+            cache.withLock { $0[account] = .some(data) }
+            return data
         }
     }
 
@@ -230,6 +239,7 @@ public final class KeychainStore: Sendable {
         let account = key.account
         try accountLocks.withLock(for: account) {
             try backend.saveData(data, service: service, account: account)
+            cache.withLock { $0[account] = .some(data) }
         }
     }
 
@@ -237,6 +247,7 @@ public final class KeychainStore: Sendable {
         let account = key.account
         accountLocks.withLock(for: account) {
             backend.delete(service: service, account: account)
+            cache.withLock { $0[account] = .some(nil) }
         }
     }
 }

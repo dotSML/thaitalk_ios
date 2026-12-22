@@ -1439,17 +1439,17 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
         XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
 
-        // Finalized turn still delivers immediately.
+        // Routine finalized turn text churn is skipped too while foregrounded outside CarPlay.
         let finalized = makeKhuuCarPlaySnapshot(
             translatedText: "หนึ่งสองสาม",
             isStreamingPartial: false,
             isCarAudio: false
         )
         controller.update(snapshot: finalized)
-        XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
-        XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "หนึ่งสองสาม")
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
 
-        // Structural status change (muted) while streaming partial still delivers.
+        // Structural status change (muted) while streaming partial still delivers immediately.
         let mutedPartial = makeKhuuCarPlaySnapshot(
             isMuted: true,
             translatedText: "หนึ่งสองสาม",
@@ -1457,13 +1457,23 @@ final class CarPlaySupportTests: XCTestCase {
             isCarAudio: false
         )
         controller.update(snapshot: mutedPartial)
-        XCTAssertEqual(deliveries.withLock { $0 }.count, 2)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
         XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .muted)
+
+        // Leaving foreground flushes the exact latest turn to the Lock Screen immediately.
+        let backgroundSnapshot = makeKhuuCarPlaySnapshot(
+            translatedText: "หนึ่งสองสามสี่",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.flushForBackground(snapshot: backgroundSnapshot)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 2)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "หนึ่งสองสามสี่")
 
         // Backgrounded streaming partials still flow (throttled/trailing path).
         foreground.withLock { $0 = false }
         let bgPartial = makeKhuuCarPlaySnapshot(
-            translatedText: "หนึ่งสองสามสี่",
+            translatedText: "หนึ่งสองสามสี่ห้า",
             isStreamingPartial: true,
             isCarAudio: false
         )
@@ -1475,7 +1485,7 @@ final class CarPlaySupportTests: XCTestCase {
         // CarPlay streaming partials still flow while foregrounded.
         foreground.withLock { $0 = true }
         let carPartial = makeKhuuCarPlaySnapshot(
-            translatedText: "หนึ่งสองสามสี่ห้า",
+            translatedText: "หนึ่งสองสามสี่ห้าหก",
             isStreamingPartial: true,
             isCarAudio: true
         )
@@ -1541,7 +1551,7 @@ final class CarPlaySupportTests: XCTestCase {
         controller.update(snapshot: playing)
         XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
 
-        // Finalized turn commit with new text still delivers.
+        // Routine finalized turn text churn is skipped too while foregrounded outside CarPlay.
         let finalized = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
             translatedText: "สถานีอยู่ที่ไหนครับ",
@@ -1550,10 +1560,15 @@ final class CarPlaySupportTests: XCTestCase {
             isCarAudio: false
         )
         controller.update(snapshot: finalized)
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+
+        // Leaving foreground flushes the exact latest finalized turn immediately.
+        controller.flushForBackground(snapshot: finalized)
         XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
         XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "สถานีอยู่ที่ไหนครับ")
 
-        // Mute/reconnect status changes remain significant.
+        // Mute status changes remain significant while foregrounded.
         let muted = makeKhuuCarPlaySnapshot(
             isMuted: true,
             originalText: "Where is the station?",
@@ -1590,6 +1605,18 @@ final class CarPlaySupportTests: XCTestCase {
         controller.update(snapshot: carPlay)
         XCTAssertEqual(deliveries.withLock { $0 }.count, 4)
         XCTAssertEqual(deliveries.withLock { $0 }.last?.isCarAudio, true)
+
+        // Reconnect status transitions remain significant while foregrounded outside CarPlay.
+        let reconnecting = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            status: .reconnecting,
+            isCarAudio: false
+        )
+        controller.update(snapshot: reconnecting)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 5)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .reconnecting)
     }
 
     @MainActor

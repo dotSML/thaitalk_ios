@@ -99,6 +99,14 @@ public final class SurfaceSyncCoordinator {
         liveActivity?.retryStartIfNeeded(snapshot: currentSnapshot())
     }
 
+    /// Pushes the exact latest snapshot to the Lock Screen / Dynamic Island when the app
+    /// enters background, bypassing the foreground non-CarPlay ActivityKit IPC skip.
+    func flushForBackground() {
+        guard sessionConnection.isAutoLiveActive else { return }
+        let snapshot = currentSnapshot()
+        liveActivity?.flushForBackground(snapshot: snapshot)
+    }
+
     private func previousCompletedTurn(excludingCurrent snapshot: CarPlaySurfaceSnapshot) -> ConversationTurn? {
         let turns = transcriptStage.turns
         if snapshot.isStreamingPartial {

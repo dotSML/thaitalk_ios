@@ -30,6 +30,12 @@ public final class LocalPersistence: @unchecked Sendable {
         var speakerMemory: SpeakerMemory?
     }
 
+    private struct PendingTurnsState {
+        var snapshot: [ConversationTurn]?
+        var workItem: DispatchWorkItem?
+        var generation: UInt64 = 0
+    }
+
     public static let defaultServerURL = "https://khuu.sml.ee"
     internal static let quarantineRetentionLimit = 5
 
@@ -43,13 +49,31 @@ public final class LocalPersistence: @unchecked Sendable {
 
     private let defaults: UserDefaults
     private let storageDirectoryOverride: URL?
+    private let turnsSaveDebounceMs: Int
     private let cacheLock = OSAllocatedUnfairLock(initialState: Cache())
+    private let pendingTurnsLock = OSAllocatedUnfairLock(uncheckedState: PendingTurnsState())
+    private let turnsDiskWriteCount = OSAllocatedUnfairLock(initialState: 0)
     private let storageQueue = DispatchQueue(label: "ee.personal.khuu.local-persistence.storage", qos: .utility)
     private let storageQueueKey = DispatchSpecificKey<Bool>()
 
-    public init(defaults: UserDefaults = .standard, storageDirectory: URL? = nil) {
+    internal var turnsDiskWriteCountForTesting: Int {
+        turnsDiskWriteCount.withLock { $0 }
+    }
+
+    public init(
+        defaults: UserDefaults = .standard,
+        storageDirectory: URL? = nil,
+        turnsSaveDebounceMs: Int? = nil
+    ) {
         self.defaults = defaults
         self.storageDirectoryOverride = storageDirectory
+        if let turnsSaveDebounceMs {
+            self.turnsSaveDebounceMs = max(0, turnsSaveDebounceMs)
+        } else {
+            // Production coalesces turnComplete + ~1s-later phonetic enrichment into one
+            // disk write; isolated temp-directory tests stay instantaneous/deterministic.
+            self.turnsSaveDebounceMs = storageDirectory == nil ? 1_500 : 0
+        }
         storageQueue.setSpecific(key: storageQueueKey, value: true)
     }
 
@@ -117,7 +141,81 @@ public final class LocalPersistence: @unchecked Sendable {
     public func saveTurns(_ turns: [ConversationTurn]) {
         let bounded = Array(turns.suffix(50))
         cacheLock.withLock { $0.turns = bounded }
-        persistCodableAsync(bounded, fileName: FileNames.turns)
+        guard let directory = storageDirectory else {
+            clearPendingTurns()
+            return
+        }
+        if turnsSaveDebounceMs <= 0 {
+            clearPendingTurns()
+            persistCodableAsync(bounded, fileName: FileNames.turns)
+            return
+        }
+        let workItem: DispatchWorkItem = pendingTurnsLock.withLockUnchecked { state in
+            state.workItem?.cancel()
+            state.generation &+= 1
+            let generation = state.generation
+            state.snapshot = bounded
+            let item = DispatchWorkItem { [weak self] in
+                self?.commitPendingTurns(generation: generation, directory: directory)
+            }
+            state.workItem = item
+            return item
+        }
+        storageQueue.asyncAfter(
+            deadline: .now() + .milliseconds(turnsSaveDebounceMs),
+            execute: workItem
+        )
+    }
+
+    private func clearPendingTurns() {
+        pendingTurnsLock.withLockUnchecked { state in
+            state.workItem?.cancel()
+            state.workItem = nil
+            state.snapshot = nil
+            state.generation &+= 1
+        }
+    }
+
+    private func commitPendingTurns(generation: UInt64, directory: URL) {
+        let snapshot: [ConversationTurn]? = pendingTurnsLock.withLockUnchecked { state in
+            guard state.generation == generation, let pending = state.snapshot else { return nil }
+            state.snapshot = nil
+            state.workItem = nil
+            return pending
+        }
+        guard let snapshot else { return }
+        let url = directory.appendingPathComponent(FileNames.turns)
+        writeTurnsSync(snapshot, to: url, directory: directory)
+    }
+
+    private func flushPendingTurnsOnStorageQueue() {
+        let snapshot: [ConversationTurn]? = pendingTurnsLock.withLockUnchecked { state in
+            state.workItem?.cancel()
+            state.workItem = nil
+            state.generation &+= 1
+            let pending = state.snapshot
+            state.snapshot = nil
+            return pending
+        }
+        guard let snapshot, let directory = storageDirectory else { return }
+        let url = directory.appendingPathComponent(FileNames.turns)
+        writeTurnsSync(snapshot, to: url, directory: directory)
+    }
+
+    private func writeTurnsSync(_ turns: [ConversationTurn], to url: URL, directory: URL) {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(turns)
+        } catch {
+            Self.logger.error(
+                "Failed to encode \(FileNames.turns, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return
+        }
+        turnsDiskWriteCount.withLock { $0 += 1 }
+        if !Self.writeProtectedAtomically(data, to: url, directory: directory) {
+            Self.logger.error("Failed to persist \(FileNames.turns, privacy: .public)")
+        }
     }
 
     public func loadDevSettings() -> DevSettingsState {
@@ -386,12 +484,17 @@ public final class LocalPersistence: @unchecked Sendable {
     }
 
     /// Blocks until every queued async persistence write has completed.
+    /// Also cancels any pending debounced turns write and flushes its snapshot synchronously
+    /// so backgrounding/termination never loses a single turn.
     /// Call on background/termination from the main actor only. Safe if invoked on the storage queue itself.
     public func flushPendingWrites() {
         if DispatchQueue.getSpecific(key: storageQueueKey) == true {
+            flushPendingTurnsOnStorageQueue()
             return
         }
-        storageQueue.sync {}
+        storageQueue.sync {
+            flushPendingTurnsOnStorageQueue()
+        }
     }
 
     @discardableResult
