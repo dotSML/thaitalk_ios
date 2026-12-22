@@ -776,15 +776,18 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
         // Routine finalized turn outside CarPlay inside the throttle window writes JSON
-        // immediately without spending a WidgetKit chronod reload.
+        // immediately without spending a WidgetKit chronod reload (even if active-flow status
+        // flipped between `.listening` and `.translating`).
         let finalized = makeKhuuCarPlaySnapshot(
             originalText: "Where is the station?",
             translatedText: "สถานีอยู่ที่ไหนครับ",
             isStreamingPartial: false,
+            status: .translating,
             isCarAudio: false
         )
         controller.sync(snapshot: finalized, previousTurn: nil, isSessionActive: true, immediate: false)
         await waitUntil { written.withLock { $0 }.count == 2 }
+        try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับ")
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 

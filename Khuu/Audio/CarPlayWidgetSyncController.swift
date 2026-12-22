@@ -419,18 +419,33 @@ public final class CarPlayWidgetSyncController {
 
     // MARK: Delivery & Generation Fence
 
+    /// Collapses active-flow statuses (`.listening`, `.speaking`, `.translating`) so routine
+    /// non-CarPlay finalized turns cannot bypass `nonCarFinalizedMinIntervalMs` on state flicker.
+    private static func reloadStatusBucket(_ status: KhuuActivityLiveStatus) -> KhuuActivityLiveStatus {
+        switch status {
+        case .speaking, .translating:
+            return .listening
+        default:
+            return status
+        }
+    }
+
     private func deliver(
         payload: KhuuSharedWidgetPayload,
         nowMs: Double,
         isSessionActive: Bool
     ) {
         let previous = lastWrittenPayload
+        let statusChangedStructurally: Bool = {
+            guard let previous else { return true }
+            return Self.reloadStatusBucket(previous.state.status) != Self.reloadStatusBucket(payload.state.status)
+        }()
         let shouldReload =
             payload.state.isCarAudio
             || !isSessionActive
             || previous == nil
             || previous?.isSessionActive != isSessionActive
-            || previous?.state.status != payload.state.status
+            || statusChangedStructurally
             || previous?.state.isCarAudio != payload.state.isCarAudio
             || nonCarFinalizedMinIntervalMs <= 0
             || (nowMs - lastReloadAtMs) >= nonCarFinalizedMinIntervalMs

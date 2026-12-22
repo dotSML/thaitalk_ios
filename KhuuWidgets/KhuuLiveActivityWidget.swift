@@ -213,10 +213,10 @@ private struct CarPlayCompactLiveActivityView: View {
 
     private var compactAdaptiveHero: some View {
         ViewThatFits(in: .vertical) {
-            compactHeroCandidate(primarySize: 20, primaryLines: 2, showSecondary: true, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
-            compactHeroCandidate(primarySize: 20, primaryLines: 2, showSecondary: false, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
-            compactHeroCandidate(primarySize: 17, primaryLines: 2, showSecondary: true, secondarySize: 10.5, fixedIdealHeight: true, minimumScaleFactor: 0.88)
-            compactHeroCandidate(primarySize: 16, primaryLines: 3, showSecondary: false, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
+            compactHeroCandidate(primarySize: 20, primaryLines: nil, showSecondary: true, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
+            compactHeroCandidate(primarySize: 20, primaryLines: nil, showSecondary: false, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
+            compactHeroCandidate(primarySize: 17, primaryLines: nil, showSecondary: true, secondarySize: 10.5, fixedIdealHeight: true, minimumScaleFactor: 0.88)
+            compactHeroCandidate(primarySize: 16, primaryLines: nil, showSecondary: false, secondarySize: 11, fixedIdealHeight: true, minimumScaleFactor: 0.88)
             // Final fallback MUST NOT apply fixedSize(vertical: true) so minimumScaleFactor compresses cleanly.
             compactHeroCandidate(primarySize: 13.5, primaryLines: 3, showSecondary: false, secondarySize: 11, fixedIdealHeight: false, minimumScaleFactor: 0.72)
         }
@@ -224,7 +224,7 @@ private struct CarPlayCompactLiveActivityView: View {
 
     private func compactHeroCandidate(
         primarySize: CGFloat,
-        primaryLines: Int,
+        primaryLines: Int?,
         showSecondary: Bool,
         secondarySize: CGFloat,
         fixedIdealHeight: Bool,
@@ -355,7 +355,8 @@ private struct LockScreenLiveActivityView: View {
             .padding(.vertical, 2)
             .background(Color.white.opacity(isLuminanceReduced ? 0.06 : 0.11), in: Capsule())
         }
-        .frame(height: 18)
+        .frame(minHeight: 18)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func bilingualCard(accent: Color) -> some View {
@@ -371,20 +372,22 @@ private struct LockScreenLiveActivityView: View {
 
     private var lockScreenHero: some View {
         ViewThatFits(in: .vertical) {
+            // Unbounded `primaryLines: nil` on fixed-height candidates lets ViewThatFits reject
+            // taller wrapped sentences and step down cleanly instead of truncating at 1-2 lines.
             lockScreenHeroCandidate(
                 primarySize: 16.5,
-                primaryLines: 1,
+                primaryLines: nil,
                 showPhonetic: true,
                 showSecondary: true,
                 phoneticSize: 12,
                 fixedIdealHeight: true,
                 minimumScaleFactor: 0.88,
-                thaiLineSpacing: 0
+                thaiLineSpacing: 2
             )
             if !state.phoneticText.isEmpty {
                 lockScreenHeroCandidate(
                     primarySize: 15.5,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: true,
                     showSecondary: false,
                     phoneticSize: 11.5,
@@ -396,7 +399,7 @@ private struct LockScreenLiveActivityView: View {
             if !state.secondaryDisplayText.isEmpty {
                 lockScreenHeroCandidate(
                     primarySize: 15.5,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: true,
                     phoneticSize: 11.5,
@@ -422,7 +425,7 @@ private struct LockScreenLiveActivityView: View {
 
     private func lockScreenHeroCandidate(
         primarySize: CGFloat,
-        primaryLines: Int,
+        primaryLines: Int?,
         showPhonetic: Bool,
         showSecondary: Bool,
         phoneticSize: CGFloat,
@@ -610,7 +613,7 @@ struct KhuuWidgetText: View {
     let size: CGFloat
     let weight: Font.Weight
     let color: Color
-    let lineLimit: Int
+    let lineLimit: Int?
     let minimumScaleFactor: CGFloat
     let lineSpacing: CGFloat?
 
@@ -619,7 +622,7 @@ struct KhuuWidgetText: View {
         size: CGFloat,
         weight: Font.Weight,
         color: Color,
-        lineLimit: Int,
+        lineLimit: Int?,
         minimumScaleFactor: CGFloat = 0.9,
         lineSpacing: CGFloat? = nil
     ) {

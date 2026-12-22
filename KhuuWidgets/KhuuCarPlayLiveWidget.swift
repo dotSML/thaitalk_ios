@@ -273,10 +273,12 @@ private struct KhuuCarPlayBigWidgetView: View {
     private func heroLadder(state: KhuuLiveActivityAttributes.ContentState) -> some View {
         ViewThatFits(in: .vertical) {
             if widgetFamily == .systemSmall {
+                // Unbounded `primaryLines: nil` on fixed-height candidates ensures ViewThatFits
+                // steps down to smaller typography instead of truncating early at 2 lines.
                 heroCandidate(
                     state: state,
                     primarySize: 20,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: true,
                     secondarySize: 11,
@@ -286,7 +288,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 20,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: false,
                     secondarySize: 11,
@@ -296,7 +298,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 17.5,
-                    primaryLines: 3,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: false,
                     secondarySize: 11,
@@ -306,7 +308,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 15.5,
-                    primaryLines: 4,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: false,
                     secondarySize: 11,
@@ -328,7 +330,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 24,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: true,
                     showSecondary: true,
                     secondarySize: 11,
@@ -338,7 +340,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 22,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: true,
                     showSecondary: false,
                     secondarySize: 11,
@@ -348,7 +350,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 20,
-                    primaryLines: 2,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: true,
                     secondarySize: 11,
@@ -358,7 +360,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 heroCandidate(
                     state: state,
                     primarySize: 18,
-                    primaryLines: 3,
+                    primaryLines: nil,
                     showPhonetic: false,
                     showSecondary: false,
                     secondarySize: 11,
@@ -383,7 +385,7 @@ private struct KhuuCarPlayBigWidgetView: View {
     private func heroCandidate(
         state: KhuuLiveActivityAttributes.ContentState,
         primarySize: CGFloat,
-        primaryLines: Int,
+        primaryLines: Int?,
         showPhonetic: Bool,
         showSecondary: Bool,
         secondarySize: CGFloat,
@@ -501,7 +503,9 @@ private struct KhuuCarPlayBigWidgetView: View {
         } else {
             HStack(spacing: 6) {
                 muteButton(state: state, iconOnly: false, height: 34)
-                replayButton(iconOnly: false, height: 34)
+                if state.hasTranslationContent {
+                    replayButton(iconOnly: false, height: 34)
+                }
                 stopButton(iconOnly: false, height: 34)
             }
             .frame(height: 34)
