@@ -14,6 +14,10 @@ public enum KhuuAppGroupConfig: Sendable {
     public static let keychainService = "ee.personal.khuu.carplay-widget"
     public static let keychainAccount = "live-snapshot-v1"
     public static let keychainGroupSuffix = "ee.personal.khuu.shared-widget"
+    /// Single-source-of-truth stale window for `KhuuCarPlayLiveWidget` so quiet drives do not
+    /// prematurely flip the widget to `ENDED` while Live is still active.
+    public static let widgetActiveStaleIntervalSeconds: TimeInterval = 1_800
+    public static let widgetMutedStaleIntervalSeconds: TimeInterval = 3_600
 
     /// Derives the host app's bundle identifier from either the main `.app` bundle or `KhuuWidgets.appex`.
     /// Under `iloader` (`isideload`), `ee.personal.khuu` -> `ee.personal.khuu.<TEAM>` and

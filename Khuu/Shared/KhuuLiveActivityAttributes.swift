@@ -91,6 +91,45 @@ public struct KhuuLiveActivityAttributes: ActivityAttributes, Sendable {
             return "\(Self.compactAsciiLanguageLabel(partnerLangRaw))↔TH"
         }
 
+        /// Balanced ASCII direction badge for compact headers (Lock Screen & CarPlay) so Thai
+        /// ascenders never inflate single-line header capsules.
+        public var asciiDirectionBadge: String {
+            if hasTranslationContent {
+                return "\(Self.compactAsciiLanguageLabel(sourceLangRaw)) → \(Self.compactAsciiLanguageLabel(targetLangRaw))"
+            }
+            return "\(Self.compactAsciiLanguageLabel(partnerLangRaw)) ↔ TH"
+        }
+
+        /// Tail-fitted primary display text for compact CarPlay and Lock Screen surfaces so
+        /// the newest words of a long live utterance stay visible instead of clipping off-screen.
+        public func compactPrimaryText(maxChars: Int) -> String {
+            Self.tailFit(primaryDisplayText, maxChars: maxChars)
+        }
+
+        /// Grapheme-safe tail fitter: returns `text` unchanged when within `maxChars`; otherwise
+        /// keeps the trailing slice prefixed with `…`, advancing past a partial leading word for
+        /// space-delimited languages while never splitting Swift extended grapheme clusters
+        /// (such as stacked Thai vowels and tone marks).
+        public static func tailFit(_ text: String, maxChars: Int) -> String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard maxChars >= 8, trimmed.count > maxChars else { return trimmed }
+            let targetBodyCount = max(1, maxChars - 1)
+            var slice = String(trimmed.suffix(targetBodyCount))
+            // For space-delimited languages (EN/ET), avoid starting mid-word when a clean
+            // word break exists near the beginning of the tail slice.
+            if let firstSpace = slice.firstIndex(of: " ") {
+                let prefixLen = slice.distance(from: slice.startIndex, to: firstSpace)
+                if prefixLen > 0 && prefixLen <= max(1, (targetBodyCount * 35) / 100) {
+                    let afterSpace = slice.index(after: firstSpace)
+                    let candidate = String(slice[afterSpace...]).trimmingCharacters(in: .whitespaces)
+                    if !candidate.isEmpty {
+                        slice = candidate
+                    }
+                }
+            }
+            return "…" + slice
+        }
+
         public var statusLabel: String {
             switch status {
             case .connecting: return "Connecting"
