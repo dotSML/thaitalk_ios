@@ -60,12 +60,14 @@ private final class RecordingLiveWebSocketProvider: LiveWebSocketProviding, @unc
 final class WebSocketLifecycleTests: XCTestCase {
     private func makeLiveOptions(
         gathering: Bool = false,
+        gatheringAutoClone: Bool = true,
+        turnMode: String = "auto",
         binaryAudioEnabled: Bool = true
     ) -> LiveSessionStartOptions {
         LiveSessionStartOptions(
             direction: .auto,
             partnerLang: .et,
-            turnMode: "auto",
+            turnMode: turnMode,
             liveModel: .gemini4Helium,
             liveTts: .gemini38Tts,
             tone: .couple,
@@ -81,7 +83,7 @@ final class WebSocketLifecycleTests: XCTestCase {
             inputSampleRate: 16_000,
             ambientNoisy: true,
             gatheringMode: gathering,
-            gatheringAutoClone: true,
+            gatheringAutoClone: gatheringAutoClone,
             textOnly: false,
             binaryAudioEnabled: binaryAudioEnabled
         )
@@ -747,6 +749,62 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertFalse(disabledQuery.contains("binaryAudio="))
         XCTAssertFalse(disabledQuery.contains("binaryTts="))
         XCTAssertTrue(disabledQuery.contains("awaitInit=1"))
+    }
+
+    func testLiveWebSocketURLIncludesAutoCloneForFaceToFaceAutoMode() throws {
+        // Face-to-Face Auto Live opts into ephemeral live voice auto-cloning.
+        let autoURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: makeLiveOptions(gathering: false, gatheringAutoClone: true, turnMode: "auto")
+            )
+        )
+        let autoQuery = autoURL.query ?? ""
+        XCTAssertTrue(autoQuery.contains("autoClone=1"))
+        XCTAssertFalse(autoQuery.contains("gathering=1"))
+
+        // Disabling Auto-match voices sends autoClone=0 explicitly for Face-to-Face Auto Live.
+        let autoDisabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: makeLiveOptions(gathering: false, gatheringAutoClone: false, turnMode: "auto")
+            )
+        )
+        let autoDisabledQuery = autoDisabledURL.query ?? ""
+        XCTAssertTrue(autoDisabledQuery.contains("autoClone=0"))
+        XCTAssertFalse(autoDisabledQuery.contains("gathering=1"))
+
+        // Manual Tap-to-Speak does not send autoClone unless in Gathering Mode.
+        let manualURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: makeLiveOptions(gathering: false, gatheringAutoClone: true, turnMode: "manual")
+            )
+        )
+        let manualQuery = manualURL.query ?? ""
+        XCTAssertFalse(manualQuery.contains("autoClone="))
+        XCTAssertFalse(manualQuery.contains("gathering=1"))
+
+        // Gathering Mode still sends gathering=1 and autoClone=1/0.
+        let gatheringEnabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: makeLiveOptions(gathering: true, gatheringAutoClone: true, turnMode: "manual")
+            )
+        )
+        let gatheringEnabledQuery = gatheringEnabledURL.query ?? ""
+        XCTAssertTrue(gatheringEnabledQuery.contains("gathering=1"))
+        XCTAssertTrue(gatheringEnabledQuery.contains("autoClone=1"))
+
+        let gatheringDisabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(
+                baseURLString: "https://khuu.test",
+                options: makeLiveOptions(gathering: true, gatheringAutoClone: false, turnMode: "manual")
+            )
+        )
+        let gatheringDisabledQuery = gatheringDisabledURL.query ?? ""
+        XCTAssertTrue(gatheringDisabledQuery.contains("gathering=1"))
+        XCTAssertTrue(gatheringDisabledQuery.contains("autoClone=0"))
     }
 
     func testReadyBinaryTtsNegotiationParsesRawReadyJSON() {

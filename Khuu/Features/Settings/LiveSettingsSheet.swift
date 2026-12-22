@@ -345,6 +345,10 @@ public struct LiveSettingsSheet: View {
                     } else {
                         LabeledContent(ls.voiceLabel, value: builtInVoiceLabel)
                     }
+
+                    Toggle(copy.gathering.autoMatchVoices, isOn: $vm.settings.gatheringAutoClone)
+                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
+                        .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 } header: {
                     Text(ls.voiceLabel)
                 } footer: {
@@ -432,9 +436,6 @@ public struct LiveSettingsSheet: View {
                             vm.setGatheringMode(enabled)
                         }
                     ))
-                    Toggle(copy.gathering.autoMatchVoices, isOn: $vm.settings.gatheringAutoClone)
-                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
-                        .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 }
 
                 // iOS Native & CarPlay Experience

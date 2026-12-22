@@ -1054,6 +1054,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
         if options.gatheringMode {
             items.append(URLQueryItem(name: "gathering", value: "1"))
+        }
+        if options.gatheringMode || options.turnMode == "auto" {
             items.append(URLQueryItem(name: "autoClone", value: options.gatheringAutoClone ? "1" : "0"))
         }
         if options.textOnly {
