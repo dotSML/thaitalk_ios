@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ThinkingLevel } from '@google/genai';
 import {
@@ -17,7 +17,12 @@ import {
   buildThaiPhoneticSystemInstruction,
   enrichThaiPhonetics,
   generateNativeTranslation,
+  isGeminiQuotaOrOverloadError,
+  isGeminiTextCoolingDown,
+  noteGeminiTextError,
+  noteGeminiTextSuccess,
   polishRegisterTranslation,
+  resetGeminiTextCooldownForTesting,
   streamLiveTextTranslation,
   streamNativeSpeech,
   synthesizeNativeSpeech,
@@ -25,6 +30,10 @@ import {
   type StreamNativeSpeechParams,
   type SynthesizeNativeSpeechParams,
 } from './translationService.ts';
+
+afterEach(() => {
+  resetGeminiTextCooldownForTesting();
+});
 
 
 function asString(value: unknown): string {
@@ -2693,4 +2702,553 @@ test('synthesizeNativeSpeech skips the 350ms backoff on fast-fail 429/5xx when s
     elapsedMs < 250,
     `Expected fast-fail fallback without 350ms sleep, took ${elapsedMs}ms`
   );
+});
+
+test('isGeminiQuotaOrOverloadError detects HTTP 429 quota and 503 overload shapes including nested JSON payloads', () => {
+  assert.equal(
+    isGeminiQuotaOrOverloadError(
+      new Error('HTTP 429 RESOURCE_EXHAUSTED: You exceeded your current quota')
+    ),
+    'quota'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError({ status: 429, message: 'Too many requests' }),
+    'quota'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError({ status: 'RESOURCE_EXHAUSTED' }),
+    'quota'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(
+      new Error(
+        'Gemini API error: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota"}}'
+      )
+    ),
+    'quota'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('rate limit exceeded, retry later')),
+    'quota'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('{"error":{"code":503,"message":"Service unavailable"}}')),
+    'overload'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError({ status: 503, statusText: 'Service Unavailable' }),
+    'overload'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('HTTP 529 OVERLOADED')),
+    'overload'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError({
+      code: 503,
+      message: 'The model is overloaded. Please try again later.',
+    }),
+    'overload'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('HTTP 503 UNAVAILABLE high demand')),
+    'overload'
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('403 PERMISSION_DENIED API_KEY_INVALID')),
+    null
+  );
+  assert.equal(
+    isGeminiQuotaOrOverloadError(new Error('Empty streaming translation response.')),
+    null
+  );
+  assert.equal(isGeminiQuotaOrOverloadError(null), null);
+});
+
+test('Gemini text cooldown applies exponential backoff (60s->120s->240s->300s quota; 20s->40s->80s->120s overload) and resets on success', () => {
+  resetGeminiTextCooldownForTesting();
+  const t0 = 1_000_000;
+  assert.equal(isGeminiTextCoolingDown(t0), false);
+  assert.equal(
+    noteGeminiTextError(new Error('HTTP 429 RESOURCE_EXHAUSTED'), t0),
+    60_000
+  );
+  assert.equal(isGeminiTextCoolingDown(t0 + 59_999), true);
+  assert.equal(isGeminiTextCoolingDown(t0 + 60_000), false);
+  assert.equal(
+    noteGeminiTextError(new Error('429 rate limit'), t0 + 100),
+    120_000
+  );
+  assert.equal(
+    noteGeminiTextError(new Error('RESOURCE_EXHAUSTED'), t0 + 200),
+    240_000
+  );
+  assert.equal(
+    noteGeminiTextError(new Error('HTTP 429'), t0 + 300),
+    300_000
+  );
+  assert.equal(
+    noteGeminiTextError(new Error('HTTP 429'), t0 + 400),
+    300_000
+  );
+  assert.equal(isGeminiTextCoolingDown(t0 + 400 + 299_999), true);
+  assert.equal(isGeminiTextCoolingDown(t0 + 400 + 300_000), false);
+
+  // Non quota/overload errors never open cooldown or increment backoff.
+  noteGeminiTextSuccess();
+  assert.equal(isGeminiTextCoolingDown(t0), false);
+  assert.equal(noteGeminiTextError(new Error('400 invalid request'), t0), 0);
+  assert.equal(isGeminiTextCoolingDown(t0), false);
+
+  // Overload backoff sequence.
+  const t1 = 2_000_000;
+  assert.equal(noteGeminiTextError(new Error('HTTP 503 UNAVAILABLE'), t1), 20_000);
+  assert.equal(noteGeminiTextError(new Error('high demand'), t1 + 1), 40_000);
+  assert.equal(noteGeminiTextError(new Error('overloaded'), t1 + 2), 80_000);
+  assert.equal(noteGeminiTextError(new Error('HTTP 529 OVERLOADED'), t1 + 3), 120_000);
+  assert.equal(noteGeminiTextError(new Error('HTTP 503'), t1 + 4), 120_000);
+
+  // A verified success clears both cooldown and the exponential streak.
+  noteGeminiTextSuccess();
+  assert.equal(isGeminiTextCoolingDown(t1 + 10), false);
+  assert.equal(
+    noteGeminiTextError(new Error('HTTP 429 RESOURCE_EXHAUSTED'), t1 + 20),
+    60_000
+  );
+});
+
+test('polishRegisterTranslation short-circuits in 0ms during Gemini cooldown, keeps injected aiClient tests isolated, and records success reset', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_polish_cooldown_key';
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    translation: 'หวัดดีครับ',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+  try {
+    noteGeminiTextError({
+      status: 429,
+      message: 'You exceeded your current quota',
+    });
+    assert.equal(isGeminiTextCoolingDown(), true);
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        polishRegisterTranslation({
+          sourceText: 'Hello',
+          sourceLang: 'en',
+          targetLang: 'th',
+          tone: 'couple',
+          speakerGender: 'male',
+        }),
+      /cooling down/i
+    );
+    assert.equal(fetchCalls, 0);
+    assert.ok(Date.now() - startedAt < 60);
+
+    // Injected test mock must bypass the process-wide breaker (test isolation).
+    let injectedCalls = 0;
+    const injectedRes = await polishRegisterTranslation({
+      sourceText: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      aiClient: {
+        models: {
+          generateContent: async () => {
+            injectedCalls += 1;
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                translation: 'หวัดดีครับ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(injectedCalls, 1);
+    assert.equal(injectedRes.translation, 'หวัดดีครับ');
+
+    // Successful real Gemini polish resets an expired cooldown streak.
+    resetGeminiTextCooldownForTesting();
+    const expiredNow = Date.now();
+    noteGeminiTextError(
+      { status: 429, message: 'You exceeded your current quota' },
+      expiredNow - 61_000
+    );
+    assert.equal(isGeminiTextCoolingDown(expiredNow), false);
+    const ok = await polishRegisterTranslation({
+      sourceText: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+    });
+    assert.equal(ok.translation, 'หวัดดีครับ');
+    assert.equal(fetchCalls, 1);
+    assert.equal(isGeminiTextCoolingDown(), false);
+    // If success did not reset the streak, this would be 120_000ms.
+    assert.equal(
+      noteGeminiTextError(
+        { status: 429, message: 'You exceeded your current quota' },
+        expiredNow + 1
+      ),
+      60_000
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    resetGeminiTextCooldownForTesting();
+  }
+});
+
+function makeAnthropicFallbackSse(payloadText: string): string {
+  return `event: content_block_delta\ndata: ${JSON.stringify({
+    type: 'content_block_delta',
+    delta: { type: 'text_delta', text: payloadText },
+  })}\n\nevent: message_stop\ndata: ${JSON.stringify({
+    type: 'message_stop',
+  })}\n\n`;
+}
+
+function makeOpenRouterFallbackSse(payloadText: string): string {
+  return `data: ${JSON.stringify({
+    choices: [{ delta: { content: payloadText } }],
+  })}\n\ndata: [DONE]\n\n`;
+}
+
+test('generateNativeTranslation cascades to Anthropic then OpenRouter when Gemini is cooling down or returns 429, and skips cascade on disableRetry/aiClient', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_gemini_cascade_key';
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-test-cascade';
+  delete process.env.OPENROUTER_API_KEY;
+
+  const payloadText = JSON.stringify({
+    status: 'translated',
+    source_lang: 'en',
+    target_lang: 'th',
+    translation: 'สวัสดีครับ',
+    phonetic: 'sà-wàt-dee khráp',
+    alternatives: ['หวัดดีครับ'],
+  });
+  const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let geminiBehavior: 'error429' | 'unexpected' = 'unexpected';
+  globalThis.fetch = async (input, init) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    let body: Record<string, unknown> = {};
+    try {
+      body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+    } catch {
+      body = {};
+    }
+    requests.push({ url, body });
+    if (url.includes('generativelanguage.googleapis.com') || url.includes('googleapis.com')) {
+      if (geminiBehavior === 'error429') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message: 'You exceeded your current quota',
+            },
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected Gemini fetch: ${url}`);
+    }
+    if (url.includes('api.anthropic.com')) {
+      return new Response(makeAnthropicFallbackSse(payloadText), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    if (url.includes('openrouter.ai')) {
+      return new Response(makeOpenRouterFallbackSse(payloadText), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+
+  try {
+    // 1. Pre-existing cooldown skips Gemini entirely and uses Anthropic Haiku 5.5.
+    noteGeminiTextError({
+      status: 429,
+      message: 'You exceeded your current quota',
+    });
+    const cooledRes = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+      contextHistory: [
+        { speaker: 'en', originalText: 'Hi', translatedText: 'หวัดดี' },
+      ],
+    });
+    assert.equal(cooledRes.status, 'translated');
+    assert.equal(cooledRes.translation, 'สวัสดีครับ');
+    assert.equal(cooledRes.phonetic, 'sà-wàt-dee khráp');
+    assert.deepEqual(cooledRes.alternatives, ['หวัดดีครับ']);
+    assert.equal(cooledRes.detectedSourceLang, 'en');
+    assert.equal(cooledRes.targetLang, 'th');
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]?.url ?? '', /api\.anthropic\.com/);
+    assert.equal(requests[0]?.body.model, 'claude-haiku-5-5');
+    assert.deepEqual(requests[0]?.body.thinking, { type: 'disabled' });
+    assert.match(String(requests[0]?.body.system), /Return ONLY a single JSON object/);
+    const anthropicMessages = requests[0]?.body.messages as Array<{
+      content?: string;
+    }>;
+    assert.match(anthropicMessages?.[0]?.content ?? '', /<source_utterance[^>]*>Hello<\/source_utterance>/);
+    assert.match(anthropicMessages?.[0]?.content ?? '', /<readonly_context>/);
+    // Cascade success must NOT reset Gemini cooldown (protect quota).
+    assert.equal(isGeminiTextCoolingDown(), true);
+
+    // 2. Without Anthropic key, cascade tries OpenRouter GPT 6 Luna with priority tier.
+    delete process.env.ANTHROPIC_API_KEY;
+    process.env.OPENROUTER_API_KEY = 'sk-or-test-cascade';
+    requests.length = 0;
+    const openrouterRes = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+    });
+    assert.equal(openrouterRes.translation, 'สวัสดีครับ');
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]?.url ?? '', /openrouter\.ai/);
+    assert.equal(requests[0]?.body.model, 'openai/gpt-6-luna');
+    assert.equal(requests[0]?.body.service_tier, 'priority');
+
+    // 3. disableRetry never cascades and never touches the network during cooldown.
+    requests.length = 0;
+    await assert.rejects(
+      () =>
+        generateNativeTranslation({
+          text: 'Hello',
+          sourceLang: 'en',
+          targetLang: 'th',
+          tone: 'couple',
+          speakerGender: 'male',
+          disableRetry: true,
+        }),
+      /cooling down/i
+    );
+    assert.equal(requests.length, 0);
+
+    // 4. Injected aiClient never triggers non-Gemini cascade and ignores global cooldown.
+    requests.length = 0;
+    let injectedCalls = 0;
+    await assert.rejects(
+      () =>
+        generateNativeTranslation({
+          text: 'Hello',
+          sourceLang: 'en',
+          targetLang: 'th',
+          tone: 'couple',
+          speakerGender: 'male',
+          aiClient: {
+            models: {
+              generateContent: async () => {
+                injectedCalls += 1;
+                throw new Error('HTTP 429 RESOURCE_EXHAUSTED');
+              },
+            },
+          },
+        }),
+      /429 RESOURCE_EXHAUSTED/
+    );
+    assert.equal(injectedCalls, 2);
+    assert.equal(requests.length, 0);
+
+    // 5. Real Gemini 429 (no pre-trip) opens cooldown and immediately cascades to Anthropic.
+    resetGeminiTextCooldownForTesting();
+    process.env.ANTHROPIC_API_KEY = 'sk-ant-test-cascade';
+    delete process.env.OPENROUTER_API_KEY;
+    geminiBehavior = 'error429';
+    requests.length = 0;
+    const failedGeminiRes = await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'couple',
+      speakerGender: 'male',
+    });
+    assert.equal(failedGeminiRes.translation, 'สวัสดีครับ');
+    const geminiRequests = requests.filter((r) =>
+      r.url.includes('googleapis.com')
+    );
+    const anthropicRequests = requests.filter((r) =>
+      r.url.includes('api.anthropic.com')
+    );
+    assert.ok(geminiRequests.length >= 1, 'Expected Gemini attempt before cascade');
+    assert.equal(anthropicRequests.length, 1, 'Expected single Anthropic cascade attempt');
+    assert.equal(isGeminiTextCoolingDown(), true);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+    resetGeminiTextCooldownForTesting();
+  }
+});
+
+test('streamLiveTextTranslation cascades to Anthropic/OpenRouter on Gemini 429 and during cooldown, validates output, and never resets cooldown on cascade success', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('Unexpected network fetch during cascade test');
+  };
+  try {
+    // 1. Gemini primary + fallback both 429 -> Anthropic cascade with injected opener.
+    let geminiCalls = 0;
+    const anthropicReqs: OpenAnthropicTextStreamParams[] = [];
+    const deltas: string[] = [];
+    const result = await streamLiveTextTranslation({
+      systemInstruction: 'SYS_BASE',
+      turnPrompt: '[Translate English -> Thai]\n<source_utterance lang="en" target="th">Hello</source_utterance>',
+      sourceText: 'Hello',
+      targetLang: 'th',
+      onTextDelta: (d) => deltas.push(d),
+      aiClient: makeMockAiClient(async () => {
+        geminiCalls += 1;
+        throw new Error(
+          'HTTP 429: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your current quota"}}'
+        );
+      }),
+      anthropicStreamOpener: async (req) => {
+        anthropicReqs.push(req);
+        return (async function* () {
+          yield 'สวัสดี';
+          yield 'ครับ';
+        })();
+      },
+    });
+    assert.equal(geminiCalls, 2);
+    assert.equal(result.producedOutput, true);
+    assert.equal(result.fullText, 'สวัสดีครับ');
+    assert.equal(result.model, 'claude-haiku-5-5');
+    assert.equal(result.usedFallback, true);
+    assert.deepEqual(deltas, ['สวัสดี', 'ครับ']);
+    assert.equal(anthropicReqs.length, 1);
+    assert.equal(anthropicReqs[0]?.model, 'claude-haiku-5-5');
+    assert.equal(anthropicReqs[0]?.thinkingMode, 'disabled');
+
+    // 2. Process-wide cooldown skips BOTH Gemini attempts and cascades immediately.
+    resetGeminiTextCooldownForTesting();
+    noteGeminiTextError({ status: 429, message: 'You exceeded your current quota' });
+    const openrouterReqs: OpenRouterTextStreamParams[] = [];
+    const pathA: string[] = [];
+    const cooledResult = await streamLiveTextTranslation({
+      systemInstruction: 'SYS_BASE',
+      turnPrompt: '[Translate English -> Thai]\n<source_utterance lang="en" target="th">Good morning</source_utterance>',
+      sourceText: 'Good morning',
+      targetLang: 'th',
+      onTextDelta: (d) => pathA.push(d),
+      anthropicStreamOpener: async () => {
+        return (async function* () {
+          yield 'อรุณสวัสดิ์ครับ';
+        })();
+      },
+    });
+    assert.equal(cooledResult.fullText, 'อรุณสวัสดิ์ครับ');
+    assert.equal(cooledResult.model, 'claude-haiku-5-5');
+    assert.equal(cooledResult.usedFallback, true);
+    assert.deepEqual(pathA, ['อรุณสวัสดิ์ครับ']);
+    assert.equal(isGeminiTextCoolingDown(), true);
+
+    // 3. Anthropic cascade failure falls through to OpenRouter priority tier.
+    const deltas3: string[] = [];
+    const openrouterResult = await streamLiveTextTranslation({
+      systemInstruction: 'SYS_BASE',
+      turnPrompt: '[Translate English -> Thai]\n<source_utterance lang="en" target="th">Thanks</source_utterance>',
+      sourceText: 'Thanks',
+      targetLang: 'th',
+      onTextDelta: (d) => deltas3.push(d),
+      anthropicStreamOpener: async () => {
+        throw new Error('Anthropic API (529 overloaded_error): Overloaded');
+      },
+      openrouterStreamOpener: async (req) => {
+        openrouterReqs.push(req);
+        return (async function* () {
+          yield 'ขอบคุณครับ';
+        })();
+      },
+    });
+    assert.equal(openrouterResult.fullText, 'ขอบคุณครับ');
+    assert.equal(openrouterResult.model, 'openai/gpt-6-luna');
+    assert.equal(openrouterResult.usedFallback, true);
+    assert.deepEqual(deltas3, ['ขอบคุณครับ']);
+    assert.equal(openrouterReqs.length, 1);
+    assert.equal(openrouterReqs[0]?.serviceTier, 'priority');
+
+    // 4. Cascade output violating guardrail is rejected with zero leaked deltas.
+    const badDeltas: string[] = [];
+    const badEvents: Array<{ reason?: string; action?: string }> = [];
+    await assert.rejects(
+      () =>
+        streamLiveTextTranslation({
+          systemInstruction: 'SYS_BASE',
+          turnPrompt: '[Translate English -> Thai]\n<source_utterance lang="en" target="th">Hello</source_utterance>',
+          sourceText: 'Hello',
+          targetLang: 'th',
+          onGuardrailEvent: (ev) => badEvents.push(ev),
+          onTextDelta: (d) => badDeltas.push(d),
+          anthropicStreamOpener: async () =>
+            (async function* () {
+              yield '"Mino" is an affectionate term often used between couples in Thai.';
+            })(),
+          openrouterStreamOpener: async () =>
+            (async function* () {
+              yield 'never';
+            })(),
+        }),
+      TranslationGuardrailError
+    );
+    assert.deepEqual(badDeltas, []);
+    assert.ok(badEvents.length >= 1);
+    assert.equal(badEvents[0]?.action, 'rejected');
+  } finally {
+    globalThis.fetch = origFetch;
+    resetGeminiTextCooldownForTesting();
+  }
 });

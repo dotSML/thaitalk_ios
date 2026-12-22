@@ -30,7 +30,9 @@ import {
   type SonioxStreamMessage,
 } from '../shared/utils/sonioxLiveLogic.ts';
 import { cleanLiveTranscript } from '../shared/utils/translationLogic.ts';
+import { isAnthropicConfigured } from '../anthropicClient.ts';
 import { isGeminiConfigured } from '../geminiClient.ts';
+import { isOpenRouterConfigured } from '../openrouterClient.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
   LiveTranslatorHost,
@@ -39,6 +41,7 @@ import type {
 } from '../liveBridgeTypes.ts';
 import {
   TranslationGuardrailError,
+  isGeminiTextCoolingDown,
   polishRegisterTranslation,
   streamLiveTextTranslation,
   streamNativeSpeech,
@@ -177,6 +180,19 @@ export function createSonioxDirectTurnTranslator(
   const hasCustomStreamTts = Boolean(options.streamNativeSpeech);
   const hasCustomSynthesizeFallback = Boolean(options.synthesizeFallbackSpeech);
   const hasCustomStreamText = Boolean(options.streamTextTranslation);
+  const POLISH_UNAVAILABLE_WARN_INTERVAL_MS = 30_000;
+  let lastPolishUnavailableWarnAtMs = 0;
+  const warnPolishUnavailableThrottled = (err: unknown): void => {
+    const now = Date.now();
+    if (now - lastPolishUnavailableWarnAtMs < POLISH_UNAVAILABLE_WARN_INTERVAL_MS) {
+      return;
+    }
+    lastPolishUnavailableWarnAtMs = now;
+    console.warn(
+      '[UnifiedLiveBridge][SonioxDirect] Register polish unavailable; speaking direct Soniox translation:',
+      err instanceof Error ? err.message : err
+    );
+  };
 
   const canAttemptGeminiTts = (): boolean =>
     options.canUseGeminiFallback !== undefined
@@ -189,6 +205,23 @@ export function createSonioxDirectTurnTranslator(
     options.canUseGeminiFallback !== undefined
       ? options.canUseGeminiFallback()
       : hasCustomStreamText || isGeminiConfigured();
+
+  const hasNonGeminiTextFallbackProvider = (): boolean =>
+    isAnthropicConfigured() || isOpenRouterConfigured();
+
+  const canAttemptGeminiRegisterPolish = (): boolean =>
+    canAttemptGeminiTextFallback() && !isGeminiTextCoolingDown();
+
+  const canAttemptTextFallbackTranslation = (): boolean => {
+    if (hasNonGeminiTextFallbackProvider()) return true;
+    if (
+      options.canUseGeminiFallback !== undefined &&
+      !options.canUseGeminiFallback()
+    ) {
+      return false;
+    }
+    return hasCustomStreamText || isGeminiConfigured();
+  };
 
   const useSonioxPrimary =
     requestedTts === 'soniox-tts-rt-v2' || !canAttemptGeminiTts();
@@ -953,6 +986,13 @@ export function createSonioxDirectTurnTranslator(
     let spokenText = directText;
     let usedPolished = false;
     let polishOutcome: PolishOutcome = 'off';
+    let handedOffToFallback = false;
+
+    const handOffToFallbackText = (): void => {
+      handedOffToFallback = true;
+      state.fallbackInFlight = false;
+      void runFallbackTextAndVoice(state);
+    };
 
     try {
       const directVerdict = evaluateTranslationGuardrail({
@@ -965,9 +1005,12 @@ export function createSonioxDirectTurnTranslator(
       const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
       const shouldShedPolish = currentLagMs > 1_200;
       const canPolish =
-        canAttemptGeminiTextFallback() &&
+        canAttemptGeminiRegisterPolish() &&
         Boolean(state.sourceText.trim()) &&
         !shouldShedPolish;
+      const canRescueViaFallbackText =
+        canAttemptTextFallbackTranslation() &&
+        host.getDevConfig().allowModelFallback;
       const isTrivialTargetSkip =
         directValid &&
         targetLang !== 'th' &&
@@ -979,12 +1022,17 @@ export function createSonioxDirectTurnTranslator(
           targetLang,
           reason: directVerdict.reason ?? 'meta_commentary',
           detail: directVerdict.detail,
-          action: canPolish ? 'fallback' : 'rejected',
+          action: canPolish || canRescueViaFallbackText ? 'fallback' : 'rejected',
         });
         if (state.ttsStarted && !state.ttsSettled) {
           cancelInFlightSonioxTtsForTurn(state, state.turnId);
         }
         if (!canPolish) {
+          if (canRescueViaFallbackText) {
+            host.noteTurnPolishOutcome?.(state.turnId, 'rescued_invalid');
+            handOffToFallbackText();
+            return;
+          }
           polishOutcome =
             shouldShedPolish && canAttemptGeminiTextFallback()
               ? 'shed_lag'
@@ -1054,10 +1102,16 @@ export function createSonioxDirectTurnTranslator(
               action: 'fallback',
             });
           } else if (!state.textAbortController.signal.aborted) {
-            console.warn(
-              '[UnifiedLiveBridge][SonioxDirect] Register polish unavailable; speaking direct Soniox translation:',
-              polishErr instanceof Error ? polishErr.message : polishErr
-            );
+            warnPolishUnavailableThrottled(polishErr);
+            if (
+              isGeminiTextCoolingDown() &&
+              !directValid &&
+              canRescueViaFallbackText
+            ) {
+              host.noteTurnPolishOutcome?.(state.turnId, 'rescued_invalid');
+              handOffToFallbackText();
+              return;
+            }
           }
         }
       }
@@ -1075,6 +1129,12 @@ export function createSonioxDirectTurnTranslator(
           polishOutcome = 'shed_lag';
         } else if (canPolish && !isTrivialTargetSkip) {
           polishOutcome = directValid ? 'direct_fallback' : 'failed_polish';
+        } else if (
+          directValid &&
+          canAttemptGeminiTextFallback() &&
+          isGeminiTextCoolingDown()
+        ) {
+          polishOutcome = 'direct_fallback';
         }
       }
       host.noteTurnPolishOutcome?.(state.turnId, polishOutcome);
@@ -1108,7 +1168,9 @@ export function createSonioxDirectTurnTranslator(
         await runGeminiPrimaryTtsWithSonioxFallback(state, spokenText);
       }
     } finally {
-      state.fallbackInFlight = false;
+      if (!handedOffToFallback) {
+        state.fallbackInFlight = false;
+      }
     }
   };
 
@@ -1127,12 +1189,13 @@ export function createSonioxDirectTurnTranslator(
       return;
     }
 
-    // Never attempt Gemini LLM fallback when GEMINI_API_KEY is absent or model fallback is disabled!
+    // Never attempt LLM text fallback when model fallback is disabled or no
+    // text provider (Gemini, Anthropic, OpenRouter, or injected opener) exists.
     const devCfg = host.getDevConfig();
-    if (!devCfg.allowModelFallback || !canAttemptGeminiTextFallback()) {
-      if (!canAttemptGeminiTextFallback()) {
+    if (!devCfg.allowModelFallback || !canAttemptTextFallbackTranslation()) {
+      if (!canAttemptTextFallbackTranslation()) {
         console.warn(
-          '[UnifiedLiveBridge][SonioxDirect] Skipping Gemini text fallback (GEMINI_API_KEY not configured).'
+          '[UnifiedLiveBridge][SonioxDirect] Skipping text fallback (no text translation provider configured).'
         );
       }
       finalizeTurnNow(state, true);
@@ -1553,7 +1616,7 @@ export function createSonioxDirectTurnTranslator(
             const canRescuePolish =
               !state.emittedAnyOutput &&
               Boolean(state.sourceText.trim()) &&
-              canAttemptGeminiTextFallback() &&
+              canAttemptTextFallbackTranslation() &&
               host.getDevConfig().allowModelFallback;
             if (canRescuePolish) {
               host.emitGuardrailEvent({
@@ -1576,7 +1639,7 @@ export function createSonioxDirectTurnTranslator(
             });
             host.noteTurnPolishOutcome?.(
               turnId,
-              canAttemptGeminiTextFallback() ? 'failed_polish' : 'off'
+              canAttemptTextFallbackTranslation() ? 'failed_polish' : 'off'
             );
             finalizeTurnNow(state, true);
             return;

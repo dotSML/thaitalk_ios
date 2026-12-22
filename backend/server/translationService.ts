@@ -33,6 +33,7 @@ import {
   resolveLoadShedLiveConfig,
 } from './shared/utils/liveModels.ts';
 import {
+  RequestTimeoutError,
   resolveNativeTtsModel,
   resolveTtsTimeoutMs,
   safeParseJsonObject,
@@ -40,9 +41,203 @@ import {
   withAbortableTimeout,
   withTimeout,
 } from './shared/utils/requestResilience.ts';
-import { openAnthropicTextStream } from './anthropicClient.ts';
+import {
+  isAnthropicConfigured,
+  openAnthropicTextStream,
+} from './anthropicClient.ts';
 import { getGeminiBetaClient, getGeminiClient } from './geminiClient.ts';
-import { openOpenRouterTextStream } from './openrouterClient.ts';
+import {
+  isOpenRouterConfigured,
+  openOpenRouterTextStream,
+} from './openrouterClient.ts';
+
+const GEMINI_TEXT_QUOTA_BASE_COOLDOWN_MS = 60_000;
+const GEMINI_TEXT_QUOTA_MAX_COOLDOWN_MS = 300_000;
+const GEMINI_TEXT_OVERLOAD_BASE_COOLDOWN_MS = 20_000;
+const GEMINI_TEXT_OVERLOAD_MAX_COOLDOWN_MS = 120_000;
+const GEMINI_TEXT_ERROR_STREAK_CAP = 24;
+
+let geminiTextCooldownUntilMs = 0;
+let geminiTextConsecutiveErrorStreak = 0;
+
+const GEMINI_QUOTA_ERROR_RE =
+  /\b429\b|RESOURCE_EXHAUSTED|exceeded your current quota|quota exceeded|rate[\s_-]?limit/i;
+const GEMINI_OVERLOAD_ERROR_RE =
+  /\b503\b|\b529\b|UNAVAILABLE|high demand|overloaded/i;
+
+function collectGeminiErrorSignals(
+  err: unknown,
+  signals: string[],
+  depth = 0
+): void {
+  if (err === null || err === undefined || depth > 5) return;
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    if (!trimmed) return;
+    signals.push(trimmed);
+    // Parse nested JSON error payloads (e.g. Gemini REST error bodies embedded in messages).
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const jsonSlice = trimmed.slice(firstBrace, lastBrace + 1);
+      try {
+        const parsed: unknown = JSON.parse(jsonSlice);
+        if (parsed && typeof parsed === 'object') {
+          collectGeminiErrorSignals(parsed, signals, depth + 1);
+        }
+      } catch {
+        // Not JSON; the raw string signal is already captured above.
+      }
+    }
+    return;
+  }
+  if (typeof err === 'number' || typeof err === 'boolean') {
+    signals.push(String(err));
+    return;
+  }
+  if (typeof err !== 'object') return;
+  const rec = err as Record<string, unknown>;
+  for (const key of ['status', 'statusCode', 'code', 'defaultReason']) {
+    const value = rec[key];
+    if (typeof value === 'string' || typeof value === 'number') {
+      signals.push(String(value));
+    }
+  }
+  if (typeof rec.statusText === 'string' && rec.statusText.trim()) {
+    signals.push(rec.statusText);
+  }
+  if (typeof rec.name === 'string' && rec.name.trim()) {
+    signals.push(rec.name);
+  }
+  if (rec.message !== undefined) {
+    collectGeminiErrorSignals(rec.message, signals, depth + 1);
+  }
+  if (rec.error !== undefined) {
+    collectGeminiErrorSignals(rec.error, signals, depth + 1);
+  }
+  if (rec.cause !== undefined) {
+    collectGeminiErrorSignals(rec.cause, signals, depth + 1);
+  }
+  if (rec.response && typeof rec.response === 'object') {
+    const response = rec.response as Record<string, unknown>;
+    if (typeof response.status === 'string' || typeof response.status === 'number') {
+      signals.push(String(response.status));
+    }
+    if (typeof response.statusText === 'string' && response.statusText.trim()) {
+      signals.push(response.statusText);
+    }
+    if (response.data !== undefined) {
+      collectGeminiErrorSignals(response.data, signals, depth + 1);
+    }
+  }
+}
+
+/**
+ * Classifies Gemini text-API errors that should open the process-wide circuit
+ * breaker: `quota` covers HTTP 429 / RESOURCE_EXHAUSTED / rate-limit / quota
+ * exhaustion; `overload` covers HTTP 503/529 / UNAVAILABLE / high demand /
+ * overloaded capacity. Inspects `status`, `code`, `message`, nested causes, and
+ * JSON-encoded upstream error payloads.
+ */
+export function isGeminiQuotaOrOverloadError(
+  err: unknown
+): 'quota' | 'overload' | null {
+  const signals: string[] = [];
+  collectGeminiErrorSignals(err, signals);
+  if (signals.length === 0) return null;
+  const haystack = signals.join('\n');
+  if (GEMINI_QUOTA_ERROR_RE.test(haystack)) return 'quota';
+  if (GEMINI_OVERLOAD_ERROR_RE.test(haystack)) return 'overload';
+  return null;
+}
+
+/** True while the process-wide Gemini text circuit breaker is cooling down. */
+export function isGeminiTextCoolingDown(nowMs: number = Date.now()): boolean {
+  return nowMs < geminiTextCooldownUntilMs;
+}
+
+/** Resets the Gemini text circuit breaker after a verified successful Gemini call. */
+export function noteGeminiTextSuccess(): void {
+  geminiTextConsecutiveErrorStreak = 0;
+  geminiTextCooldownUntilMs = 0;
+}
+
+/**
+ * Records a Gemini text-API failure and opens/extends the process-wide cooldown
+ * with exponential backoff: quota errors start at 60s and cap at 300s
+ * (`60s * 2^streak`); overload errors start at 20s and cap at 120s
+ * (`20s * 2^streak`). Returns the applied cooldown duration in ms, or 0 when
+ * the error is not a quota/overload failure.
+ */
+export function noteGeminiTextError(
+  err: unknown,
+  nowMs: number = Date.now()
+): number {
+  const kind = isGeminiQuotaOrOverloadError(err);
+  if (!kind) return 0;
+  const streak = Math.max(
+    0,
+    Math.min(GEMINI_TEXT_ERROR_STREAK_CAP, geminiTextConsecutiveErrorStreak)
+  );
+  const baseMs =
+    kind === 'quota'
+      ? GEMINI_TEXT_QUOTA_BASE_COOLDOWN_MS
+      : GEMINI_TEXT_OVERLOAD_BASE_COOLDOWN_MS;
+  const maxMs =
+    kind === 'quota'
+      ? GEMINI_TEXT_QUOTA_MAX_COOLDOWN_MS
+      : GEMINI_TEXT_OVERLOAD_MAX_COOLDOWN_MS;
+  const cooldownMs = Math.min(maxMs, baseMs * 2 ** streak);
+  geminiTextConsecutiveErrorStreak = Math.min(
+    GEMINI_TEXT_ERROR_STREAK_CAP,
+    geminiTextConsecutiveErrorStreak + 1
+  );
+  geminiTextCooldownUntilMs = Math.max(
+    geminiTextCooldownUntilMs,
+    nowMs + cooldownMs
+  );
+  return cooldownMs;
+}
+
+/** Test-only helper to reset the process-wide Gemini text circuit breaker. */
+export function resetGeminiTextCooldownForTesting(): void {
+  geminiTextConsecutiveErrorStreak = 0;
+  geminiTextCooldownUntilMs = 0;
+}
+
+function createGeminiTextCooldownError(): Error {
+  return new Error(
+    'Gemini text translation is cooling down after quota/overload errors (429 RESOURCE_EXHAUSTED).'
+  );
+}
+
+function readFirstNonEmptyEnv(names: string[]): string {
+  for (const name of names) {
+    const value = process.env[name]?.trim();
+    if (value) return value;
+  }
+  return '';
+}
+
+function resolveAnthropicTextFallbackModel(): string {
+  return (
+    readFirstNonEmptyEnv([
+      'KHUU_ANTHROPIC_FALLBACK_MODEL',
+      'KHUU_ANTHROPIC_MODEL',
+      'ANTHROPIC_MODEL',
+    ]) || getLiveModelSpec('claude-haiku-5-5').apiModelId
+  );
+}
+
+function resolveOpenRouterTextFallbackModel(): string {
+  return (
+    readFirstNonEmptyEnv([
+      'KHUU_OPENROUTER_FALLBACK_MODEL',
+      'KHUU_OPENROUTER_MODEL',
+      'OPENROUTER_MODEL',
+    ]) || getLiveModelSpec('gpt-6-luna-fast').apiModelId
+  );
+}
 
 export class TranslationGuardrailError extends Error {
   readonly reason: string;
@@ -154,6 +349,244 @@ function parseSchemaLockedTranslationResponse(
   };
 }
 
+function parseNonGeminiTranslationFallbackOutput(
+  rawText: string
+): SchemaLockedTranslationParseResult {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) {
+    throw new Error('Empty translation response received from model.');
+  }
+  // Malformed structured payloads must never leak; only plain literal text is
+  // accepted as a fallback translation (and still passes the live output gate).
+  if (/^[[{]/.test(cleaned)) {
+    return parseSchemaLockedTranslationResponse(cleaned);
+  }
+  try {
+    return parseSchemaLockedTranslationResponse(cleaned);
+  } catch {
+    const plain = cleanLiveTranscript(cleaned);
+    if (!plain) {
+      throw new Error('Empty translation response received from model.');
+    }
+    return {
+      status: 'translated',
+      translation: plain,
+      phonetic: '',
+      alternatives: [],
+    };
+  }
+}
+
+async function runNonGeminiTextFallbackAttempt(params: {
+  provider: 'anthropic' | 'openrouter';
+  systemInstruction: string;
+  userPrompt: string;
+  maxTokens?: number;
+  temperature?: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ text: string; model: string }> {
+  const model =
+    params.provider === 'anthropic'
+      ? resolveAnthropicTextFallbackModel()
+      : resolveOpenRouterTextFallbackModel();
+  const spec = getLiveModelSpec(
+    params.provider === 'anthropic' ? 'claude-haiku-5-5' : 'gpt-6-luna-fast'
+  );
+  const timeoutMs =
+    Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? Math.floor(params.timeoutMs)
+      : 8_500;
+  const timeoutMessage = `Fallback translation (${model}) timed out.`;
+  const controller = new AbortController();
+  const external = params.signal;
+  const onExternalAbort = () => {
+    const reason = external?.reason;
+    controller.abort(
+      reason instanceof Error
+        ? reason
+        : new Error(
+            typeof reason === 'string' && reason
+              ? reason
+              : 'Fallback translation aborted.'
+          )
+    );
+  };
+  if (external) {
+    if (external.aborted) {
+      onExternalAbort();
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const deadlineMs = Date.now() + timeoutMs;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new RequestTimeoutError(timeoutMessage, timeoutMs));
+  }, timeoutMs);
+  let iterator: AsyncIterator<string> | null = null;
+  let completed = false;
+  try {
+    if (controller.signal.aborted) {
+      throw timedOut
+        ? new RequestTimeoutError(timeoutMessage, timeoutMs)
+        : controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : new Error('Fallback translation aborted.');
+    }
+    const stream =
+      params.provider === 'anthropic'
+        ? await openAnthropicTextStream({
+            model,
+            systemInstruction: params.systemInstruction,
+            userPrompt: params.userPrompt,
+            ...(params.maxTokens !== undefined
+              ? { maxTokens: params.maxTokens }
+              : {}),
+            ...(spec.anthropicThinkingMode
+              ? { thinkingMode: spec.anthropicThinkingMode }
+              : {}),
+            signal: controller.signal,
+          })
+        : await openOpenRouterTextStream({
+            model,
+            systemInstruction: params.systemInstruction,
+            userPrompt: params.userPrompt,
+            ...(params.maxTokens !== undefined
+              ? { maxTokens: params.maxTokens }
+              : {}),
+            ...(spec.openrouterServiceTier
+              ? { serviceTier: spec.openrouterServiceTier }
+              : {}),
+            ...(typeof params.temperature === 'number' &&
+            Number.isFinite(params.temperature)
+              ? { temperature: params.temperature }
+              : {}),
+            signal: controller.signal,
+          });
+    iterator = stream[Symbol.asyncIterator]();
+    let fullText = '';
+    while (true) {
+      if (controller.signal.aborted) {
+        if (timedOut) {
+          throw new RequestTimeoutError(timeoutMessage, timeoutMs);
+        }
+        const reason = controller.signal.reason;
+        throw reason instanceof Error
+          ? reason
+          : new Error('Fallback translation aborted.');
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new RequestTimeoutError(timeoutMessage, timeoutMs);
+      }
+      const next = await withTimeout(
+        iterator.next(),
+        remainingMs,
+        timeoutMessage
+      );
+      if (next.done) {
+        completed = true;
+        break;
+      }
+      if (typeof next.value === 'string') {
+        fullText += next.value;
+      }
+    }
+    return { text: fullText, model };
+  } catch (err) {
+    if (timedOut && !(err instanceof RequestTimeoutError)) {
+      throw new RequestTimeoutError(timeoutMessage, timeoutMs);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    external?.removeEventListener('abort', onExternalAbort);
+    if (!completed && iterator) {
+      void iterator.return?.(undefined).catch(() => {});
+    }
+  }
+}
+
+async function generateNonGeminiFallbackTranslation(params: {
+  text: string;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  partnerLang: PartnerLanguage;
+  systemInstruction: string;
+  contextHistory?: ContextMessage[];
+  maxOutputTokens?: number;
+  temperature?: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<SchemaLockedTranslationParseResult> {
+  const providers: Array<'anthropic' | 'openrouter'> = [];
+  if (isAnthropicConfigured()) providers.push('anthropic');
+  if (isOpenRouterConfigured()) providers.push('openrouter');
+  if (providers.length === 0) {
+    throw new Error(
+      'No non-Gemini text translation fallback provider is configured.'
+    );
+  }
+  const userPrompt = buildNativeTranslationUserContent({
+    text: params.text,
+    sourceLang: params.sourceLang,
+    targetLang: params.targetLang,
+    contextHistory: params.contextHistory,
+  });
+  const fallbackSystemInstruction = `${params.systemInstruction}\nReturn ONLY a single JSON object (no markdown fences, no commentary) with keys: "status" ("translated" | "noop_same_language" | "noop_noise"), "source_lang" ("en" | "et" | "th" | "other"), "target_lang" ("en" | "et" | "th"), "translation" (string), "phonetic" (string), and "alternatives" (array of up to 3 strings).`;
+  let lastErr: unknown = null;
+  for (const provider of providers) {
+    if (params.signal?.aborted) {
+      const reason = params.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new Error('Fallback translation aborted.');
+    }
+    try {
+      const result = await runNonGeminiTextFallbackAttempt({
+        provider,
+        systemInstruction: fallbackSystemInstruction,
+        userPrompt,
+        maxTokens: params.maxOutputTokens ?? 1024,
+        ...(typeof params.temperature === 'number'
+          ? { temperature: params.temperature }
+          : {}),
+        timeoutMs: params.timeoutMs,
+        signal: params.signal,
+      });
+      const parsed = parseNonGeminiTranslationFallbackOutput(result.text);
+      if (parsed.status === 'translated') {
+        const verdict = evaluateLiveOutputGate({
+          sourceText: params.text,
+          outputText: parsed.translation,
+          targetLang: params.targetLang,
+          sourceLang: params.sourceLang,
+          partnerLang: params.partnerLang,
+          isFinal: true,
+        });
+        if (!verdict.ok) {
+          throw new TranslationGuardrailError(
+            verdict.reason ?? 'meta_commentary',
+            verdict.detail
+          );
+        }
+      }
+      return parsed;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Non-Gemini text translation fallback failed.');
+}
+
 /**
  * Schema-locked, guardrail-verified translation pass for HTTP translate,
  * voice-turn and live register polishing. Uses `gemini-3.5-flash-lite` with
@@ -186,7 +619,22 @@ export async function generateNativeTranslation(params: {
     };
   };
 }) {
-  const ai = params.aiClient ?? getGeminiClient();
+  let resolvedAi:
+    | NonNullable<typeof params.aiClient>
+    | ReturnType<typeof getGeminiClient>
+    | undefined = params.aiClient;
+  const ensureAi = () => {
+    if (!resolvedAi) {
+      resolvedAi = getGeminiClient();
+    }
+    return resolvedAi;
+  };
+  const trackGeminiCircuit =
+    params.aiClient === undefined && params.polishOnly !== true;
+  const canCascadeNonGemini =
+    params.polishOnly !== true &&
+    params.disableRetry !== true &&
+    params.aiClient === undefined;
   const partnerLang: PartnerLanguage =
     params.partnerLanguage === 'et' ||
     params.sourceLang === 'et' ||
@@ -238,6 +686,7 @@ export async function generateNativeTranslation(params: {
     timeoutMs: number,
     timeoutMsg: string
   ) => {
+    const ai = ensureAi();
     const response = await withAbortableTimeout(
       (abortSignal) =>
         ai.models.generateContent({
@@ -280,59 +729,131 @@ export async function generateNativeTranslation(params: {
     return parsed;
   };
 
+  const runTrackedGeminiTranslation = async (
+    model: string,
+    contextHistory: ContextMessage[] | undefined,
+    timeoutMs: number,
+    timeoutMsg: string
+  ): Promise<SchemaLockedTranslationParseResult> => {
+    try {
+      const parsed = await runTranslation(
+        model,
+        contextHistory,
+        timeoutMs,
+        timeoutMsg
+      );
+      if (trackGeminiCircuit) {
+        noteGeminiTextSuccess();
+      }
+      return parsed;
+    } catch (err) {
+      if (trackGeminiCircuit) {
+        noteGeminiTextError(err);
+      }
+      throw err;
+    }
+  };
+
   const primaryTimeoutMs =
     typeof params.primaryTimeoutMs === 'number' &&
     Number.isFinite(params.primaryTimeoutMs) &&
     params.primaryTimeoutMs > 0
       ? params.primaryTimeoutMs
       : 10000;
-  let parsed: SchemaLockedTranslationParseResult;
-  try {
-    parsed = await runTranslation(
-      primaryModel,
-      params.contextHistory,
-      primaryTimeoutMs,
-      'Primary translation request timed out.'
-    );
-  } catch (primaryErr) {
-    if (params.signal?.aborted) throw primaryErr;
-    if (params.disableRetry) throw primaryErr;
-    if (primaryErr instanceof TranslationGuardrailError) {
-      // Fail-closed clean zero-history retry to avoid context poisoning.
-      parsed = await runTranslation(
+
+  const runGeminiPipeline = async (): Promise<SchemaLockedTranslationParseResult> => {
+    if (trackGeminiCircuit && isGeminiTextCoolingDown()) {
+      throw createGeminiTextCooldownError();
+    }
+    let parsed: SchemaLockedTranslationParseResult;
+    try {
+      parsed = await runTrackedGeminiTranslation(
         primaryModel,
-        undefined,
-        8500,
-        'Translation timed out — please try again.'
+        params.contextHistory,
+        primaryTimeoutMs,
+        'Primary translation request timed out.'
       );
-    } else if (shouldFallbackTranslationError(primaryErr)) {
-      try {
-        parsed = await runTranslation(
-          fallbackModel,
-          params.contextHistory,
+    } catch (primaryErr) {
+      if (params.signal?.aborted) throw primaryErr;
+      if (params.disableRetry) throw primaryErr;
+      if (
+        trackGeminiCircuit &&
+        isGeminiTextCoolingDown() &&
+        !(primaryErr instanceof TranslationGuardrailError)
+      ) {
+        throw primaryErr;
+      }
+      if (primaryErr instanceof TranslationGuardrailError) {
+        // Fail-closed clean zero-history retry to avoid context poisoning.
+        parsed = await runTrackedGeminiTranslation(
+          primaryModel,
+          undefined,
           8500,
           'Translation timed out — please try again.'
         );
-      } catch (fallbackErr) {
-        if (fallbackErr instanceof TranslationGuardrailError) {
-          parsed = await runTranslation(
+      } else if (shouldFallbackTranslationError(primaryErr)) {
+        try {
+          parsed = await runTrackedGeminiTranslation(
             fallbackModel,
-            undefined,
-            7500,
+            params.contextHistory,
+            8500,
             'Translation timed out — please try again.'
           );
-        } else {
-          throw fallbackErr;
+        } catch (fallbackErr) {
+          if (
+            trackGeminiCircuit &&
+            isGeminiTextCoolingDown() &&
+            !(fallbackErr instanceof TranslationGuardrailError)
+          ) {
+            throw fallbackErr;
+          }
+          if (fallbackErr instanceof TranslationGuardrailError) {
+            parsed = await runTrackedGeminiTranslation(
+              fallbackModel,
+              undefined,
+              7500,
+              'Translation timed out — please try again.'
+            );
+          } else {
+            throw fallbackErr;
+          }
         }
+      } else {
+        throw primaryErr;
       }
-    } else {
-      throw primaryErr;
+    }
+    return parsed;
+  };
+
+  let parsed: SchemaLockedTranslationParseResult;
+  let usedNonGeminiFallback = false;
+  try {
+    parsed = await runGeminiPipeline();
+  } catch (geminiErr) {
+    if (!canCascadeNonGemini || params.signal?.aborted) throw geminiErr;
+    try {
+      parsed = await generateNonGeminiFallbackTranslation({
+        text: params.text,
+        sourceLang: detected,
+        targetLang: target,
+        partnerLang,
+        systemInstruction,
+        contextHistory: params.contextHistory,
+        timeoutMs: primaryTimeoutMs,
+        signal: params.signal,
+      });
+      usedNonGeminiFallback = true;
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof TranslationGuardrailError) throw fallbackErr;
+      // Keep the original Gemini failure so API error mapping stays truthful.
+      throw geminiErr;
     }
   }
 
   // Social-register auto-repair: audit Thai-target REST translations when a
   // relationship preset is set and allow at most ONE silent repair re-prompt
-  // for serious register mismatches. Never runs without a preset.
+  // for serious register mismatches. Never runs without a preset, and never
+  // burns Gemini quota during an active cooldown or after a non-Gemini cascade.
   const relationshipPreset = params.partnerProfile?.relationshipPreset;
   const seriousAuditIssues = new Set([
     'maleFemaleParticle',
@@ -344,7 +865,9 @@ export async function generateNativeTranslation(params: {
     parsed.status === 'translated' &&
     target === 'th' &&
     relationshipPreset &&
-    parsed.translation
+    parsed.translation &&
+    !usedNonGeminiFallback &&
+    !(trackGeminiCircuit && isGeminiTextCoolingDown())
   ) {
     const auditInput = {
       thaiText: parsed.translation,
@@ -370,6 +893,7 @@ export async function generateNativeTranslation(params: {
         seriousFindings
       );
       try {
+        const ai = ensureAi();
         const repairResponse = await withAbortableTimeout(
           (abortSignal) =>
             ai.models.generateContent({
@@ -410,6 +934,9 @@ export async function generateNativeTranslation(params: {
           }
         }
       } catch (repairErr) {
+        if (trackGeminiCircuit) {
+          noteGeminiTextError(repairErr);
+        }
         console.warn(
           '[register-audit] repair pass skipped:',
           repairErr instanceof Error ? repairErr.message : repairErr
@@ -464,37 +991,57 @@ export async function polishRegisterTranslation(params: {
   model: string;
   usedGuardrailFallback: false;
 }> {
-  const result = await generateNativeTranslation({
-    text: params.sourceText,
-    sourceLang: params.sourceLang,
-    targetLang: params.targetLang,
-    partnerLanguage:
-      params.partnerLanguage ??
-      (params.sourceLang === 'et' || params.targetLang === 'et' ? 'et' : 'en'),
-    tone: params.tone,
-    speakerGender: params.speakerGender,
-    contextHistory: (params.verifiedContext ?? []).slice(-3),
-    partnerProfile: params.partnerProfile,
-    proMode: false,
-    primaryModel: params.primaryModel,
-    fallbackModel: params.fallbackModel,
-    ...(typeof params.maxLatencyMs === 'number'
-      ? { primaryTimeoutMs: params.maxLatencyMs }
-      : {}),
-    disableRetry: Boolean(params.singleAttempt),
-    polishOnly: true,
-    signal: params.signal,
-    aiClient: params.aiClient,
-  });
+  const trackGeminiCircuit = params.aiClient === undefined;
+  if (trackGeminiCircuit && isGeminiTextCoolingDown()) {
+    throw createGeminiTextCooldownError();
+  }
+  let result: Awaited<ReturnType<typeof generateNativeTranslation>>;
+  try {
+    result = await generateNativeTranslation({
+      text: params.sourceText,
+      sourceLang: params.sourceLang,
+      targetLang: params.targetLang,
+      partnerLanguage:
+        params.partnerLanguage ??
+        (params.sourceLang === 'et' || params.targetLang === 'et' ? 'et' : 'en'),
+      tone: params.tone,
+      speakerGender: params.speakerGender,
+      contextHistory: (params.verifiedContext ?? []).slice(-3),
+      partnerProfile: params.partnerProfile,
+      proMode: false,
+      primaryModel: params.primaryModel,
+      fallbackModel: params.fallbackModel,
+      ...(typeof params.maxLatencyMs === 'number'
+        ? { primaryTimeoutMs: params.maxLatencyMs }
+        : {}),
+      disableRetry: Boolean(params.singleAttempt),
+      polishOnly: true,
+      signal: params.signal,
+      aiClient: params.aiClient,
+    });
+  } catch (err) {
+    if (trackGeminiCircuit) {
+      noteGeminiTextError(err);
+    }
+    throw err;
+  }
   if (
     result.status === 'translated' &&
     result.translation.trim().length > 0
   ) {
+    if (trackGeminiCircuit) {
+      noteGeminiTextSuccess();
+    }
     return {
       translation: result.translation.trim(),
       model: params.primaryModel?.trim() || 'gemini-3.5-flash-lite',
       usedGuardrailFallback: false,
     };
+  }
+  if (trackGeminiCircuit) {
+    noteGeminiTextError(
+      new TranslationGuardrailError('empty_output', 'noop polish response')
+    );
   }
   throw new TranslationGuardrailError('empty_output', 'noop polish response');
 }
@@ -664,6 +1211,18 @@ export async function streamLiveTextTranslation(
     params.anthropicStreamOpener ?? openAnthropicTextStream;
   const openrouterOpener =
     params.openrouterStreamOpener ?? openOpenRouterTextStream;
+  const trackGeminiCircuit = params.aiClient === undefined;
+  const canUseAnthropicFallback = (): boolean =>
+    params.anthropicStreamOpener !== undefined ||
+    (params.aiClient === undefined && isAnthropicConfigured());
+  const canUseOpenRouterFallback = (): boolean =>
+    params.openrouterStreamOpener !== undefined ||
+    (params.aiClient === undefined && isOpenRouterConfigured());
+  const attemptedNonGeminiProviders = new Set<LiveLlmProvider>();
+  const isGeminiCooling = (): boolean =>
+    trackGeminiCircuit && isGeminiTextCoolingDown();
+  const abortIsActive = (): boolean =>
+    Boolean(params.signal?.aborted || params.isAborted?.());
 
   let primaryProvider: LiveLlmProvider = params.primaryProvider ?? 'gemini';
   let primaryModel = params.primaryModel ?? 'gemini-4-helium';
@@ -789,6 +1348,8 @@ export async function streamLiveTextTranslation(
     thinkingLevel: ThinkingLevel;
     attemptOpenTimeoutMs: number;
     attemptFirstChunkTimeoutMs: number;
+    anthropicThinkingModeOverride?: AnthropicThinkingMode;
+    openrouterServiceTierOverride?: OpenRouterServiceTier;
   }): Promise<{ text: string; ttftMs: number | null }> => {
     const attemptStartedAt = Date.now();
     const streamController = new AbortController();
@@ -830,7 +1391,9 @@ export async function streamLiveTextTranslation(
                   systemInstruction: cacheStableSystemInstruction,
                   userPrompt: effectiveTurnPrompt,
                   maxTokens: params.maxOutputTokens,
-                  thinkingMode: effectiveAnthropicThinkingMode,
+                  thinkingMode:
+                    attempt.anthropicThinkingModeOverride ??
+                    effectiveAnthropicThinkingMode,
                   signal: streamController.signal,
                 })
               : attempt.provider === 'openrouter'
@@ -839,7 +1402,9 @@ export async function streamLiveTextTranslation(
                   systemInstruction: cacheStableSystemInstruction,
                   userPrompt: effectiveTurnPrompt,
                   maxTokens: params.maxOutputTokens,
-                  serviceTier: params.openrouterServiceTier,
+                  serviceTier:
+                    attempt.openrouterServiceTierOverride ??
+                    params.openrouterServiceTier,
                   ...(geminiTemperature !== undefined
                     ? { temperature: geminiTemperature }
                     : {}),
@@ -968,39 +1533,157 @@ export async function streamLiveTextTranslation(
     }
   };
 
-  try {
-    const primaryAttempt = await runStreamModel({
-      provider: primaryProvider,
-      model: primaryModel,
-      thinkingLevel: primaryThinkingLevel,
-      attemptOpenTimeoutMs: openTimeoutMs,
-      attemptFirstChunkTimeoutMs: firstChunkTimeoutMs,
-    });
-    const trimmed = primaryAttempt.text.trim();
-    if (!trimmed) {
-      throw new Error('Empty streaming translation response.');
+  const runStreamAttemptTracked = async (attempt: {
+    provider: LiveLlmProvider;
+    model: string;
+    thinkingLevel: ThinkingLevel;
+    attemptOpenTimeoutMs: number;
+    attemptFirstChunkTimeoutMs: number;
+    anthropicThinkingModeOverride?: AnthropicThinkingMode;
+    openrouterServiceTierOverride?: OpenRouterServiceTier;
+  }): Promise<{ text: string; ttftMs: number | null }> => {
+    if (attempt.provider === 'gemini' && isGeminiCooling()) {
+      throw createGeminiTextCooldownError();
     }
-    return {
-      producedOutput: true,
-      fullText: trimmed,
-      model: primaryModel,
-      usedFallback: false,
-      ttftMs: primaryAttempt.ttftMs,
-      durationMs: Math.max(0, Date.now() - overallStartedAt),
+    if (attempt.provider !== 'gemini') {
+      attemptedNonGeminiProviders.add(attempt.provider);
+    }
+    try {
+      return await runStreamModel(attempt);
+    } catch (err) {
+      if (attempt.provider === 'gemini' && trackGeminiCircuit) {
+        noteGeminiTextError(err);
+      }
+      throw err;
+    }
+  };
+
+  const streamNonGeminiFallbackTranslation =
+    async (): Promise<StreamLiveTextTranslationResult | null> => {
+      const candidates: Array<'anthropic' | 'openrouter'> = [];
+      if (canUseAnthropicFallback()) candidates.push('anthropic');
+      if (canUseOpenRouterFallback()) candidates.push('openrouter');
+      let lastFallbackGuardrailError: TranslationGuardrailError | null = null;
+      for (const provider of candidates) {
+        if (attemptedNonGeminiProviders.has(provider)) continue;
+        if (deliveredAnyOutput || abortIsActive()) return null;
+        const providerSpec =
+          provider === 'anthropic'
+            ? getLiveModelSpec('claude-haiku-5-5')
+            : getLiveModelSpec('gpt-6-luna-fast');
+        const model =
+          provider === 'anthropic'
+            ? resolveAnthropicTextFallbackModel()
+            : resolveOpenRouterTextFallbackModel();
+        try {
+          const attempt = await runStreamAttemptTracked({
+            provider,
+            model,
+            thinkingLevel: ThinkingLevel.MINIMAL,
+            attemptOpenTimeoutMs: fallbackOpenTimeoutMs,
+            attemptFirstChunkTimeoutMs: fallbackFirstChunkTimeoutMs,
+            ...(provider === 'anthropic' && providerSpec.anthropicThinkingMode
+              ? {
+                  anthropicThinkingModeOverride:
+                    providerSpec.anthropicThinkingMode,
+                }
+              : {}),
+            ...(provider === 'openrouter' && providerSpec.openrouterServiceTier
+              ? {
+                  openrouterServiceTierOverride:
+                    providerSpec.openrouterServiceTier,
+                }
+              : {}),
+          });
+          const trimmed = attempt.text.trim();
+          if (!trimmed) {
+            continue;
+          }
+          return {
+            producedOutput: true,
+            fullText: trimmed,
+            model,
+            usedFallback: true,
+            ttftMs: attempt.ttftMs,
+            durationMs: Math.max(0, Date.now() - overallStartedAt),
+          };
+        } catch (err) {
+          if (abortIsActive()) throw err;
+          if (err instanceof TranslationGuardrailError) {
+            lastFallbackGuardrailError = err;
+          }
+        }
+      }
+      if (lastFallbackGuardrailError) {
+        throw lastFallbackGuardrailError;
+      }
+      return null;
     };
-  } catch (primaryErr) {
-    const isEmptyPrimary =
-      primaryErr instanceof Error &&
-      primaryErr.message === 'Empty streaming translation response.';
-    if (
+
+  {
+    let primaryError: unknown = null;
+    let primaryEmpty = false;
+    let primarySkippedForCooldown = false;
+    let geminiFailedOrSkipped = false;
+
+    if (primaryProvider === 'gemini' && isGeminiCooling()) {
+      primarySkippedForCooldown = true;
+      geminiFailedOrSkipped = true;
+      primaryError = createGeminiTextCooldownError();
+    } else {
+      try {
+        const primaryAttempt = await runStreamAttemptTracked({
+          provider: primaryProvider,
+          model: primaryModel,
+          thinkingLevel: primaryThinkingLevel,
+          attemptOpenTimeoutMs: openTimeoutMs,
+          attemptFirstChunkTimeoutMs: firstChunkTimeoutMs,
+        });
+        const trimmed = primaryAttempt.text.trim();
+        if (!trimmed) {
+          throw new Error('Empty streaming translation response.');
+        }
+        if (primaryProvider === 'gemini' && trackGeminiCircuit) {
+          noteGeminiTextSuccess();
+        }
+        return {
+          producedOutput: true,
+          fullText: trimmed,
+          model: primaryModel,
+          usedFallback: false,
+          ttftMs: primaryAttempt.ttftMs,
+          durationMs: Math.max(0, Date.now() - overallStartedAt),
+        };
+      } catch (primaryErr) {
+        primaryError = primaryErr;
+        primaryEmpty =
+          primaryErr instanceof Error &&
+          primaryErr.message === 'Empty streaming translation response.';
+        if (primaryProvider === 'gemini') {
+          geminiFailedOrSkipped = true;
+        }
+      }
+    }
+
+    const geminiCooldownBlocksFallback =
+      fallbackProvider === 'gemini' && isGeminiCooling();
+    if (geminiCooldownBlocksFallback) {
+      geminiFailedOrSkipped = true;
+    }
+
+    const canAttemptConfiguredFallback =
       hasFallback &&
       !deliveredAnyOutput &&
-      !params.signal?.aborted &&
-      !params.isAborted?.() &&
-      (isEmptyPrimary || shouldFallbackTranslationError(primaryErr))
-    ) {
+      !abortIsActive() &&
+      !geminiCooldownBlocksFallback &&
+      (primaryEmpty ||
+        primarySkippedForCooldown ||
+        shouldFallbackTranslationError(primaryError));
+
+    let fallbackError: unknown = null;
+    if (canAttemptConfiguredFallback) {
       try {
-        const fallbackAttempt = await runStreamModel({
+        const fallbackAttempt = await runStreamAttemptTracked({
           provider: fallbackProvider!,
           model: fallbackModel!,
           thinkingLevel: fallbackThinkingLevel,
@@ -1008,6 +1691,13 @@ export async function streamLiveTextTranslation(
           attemptFirstChunkTimeoutMs: fallbackFirstChunkTimeoutMs,
         });
         const trimmedFallback = fallbackAttempt.text.trim();
+        if (
+          trimmedFallback &&
+          fallbackProvider === 'gemini' &&
+          trackGeminiCircuit
+        ) {
+          noteGeminiTextSuccess();
+        }
         return {
           producedOutput: trimmedFallback.length > 0,
           fullText: trimmedFallback,
@@ -1017,6 +1707,10 @@ export async function streamLiveTextTranslation(
           durationMs: Math.max(0, Date.now() - overallStartedAt),
         };
       } catch (fallbackErr) {
+        fallbackError = fallbackErr;
+        if (fallbackProvider === 'gemini') {
+          geminiFailedOrSkipped = true;
+        }
         if (
           (primaryProvider === 'anthropic' ||
             primaryProvider === 'openrouter') &&
@@ -1024,14 +1718,34 @@ export async function streamLiveTextTranslation(
           fallbackErr instanceof Error &&
           !/gemini/i.test(fallbackErr.message)
         ) {
-          throw new Error(`Gemini fallback failed: ${fallbackErr.message}`, {
-            cause: fallbackErr,
-          });
+          fallbackError = new Error(
+            `Gemini fallback failed: ${fallbackErr.message}`,
+            { cause: fallbackErr }
+          );
         }
-        throw fallbackErr;
       }
     }
-    throw primaryErr;
+
+    const lastError = fallbackError ?? primaryError;
+
+    const canCascadeToNonGemini =
+      geminiFailedOrSkipped &&
+      !deliveredAnyOutput &&
+      !abortIsActive() &&
+      !(lastError instanceof TranslationGuardrailError);
+
+    if (canCascadeToNonGemini) {
+      const cascadeResult = await streamNonGeminiFallbackTranslation();
+      if (cascadeResult) {
+        return cascadeResult;
+      }
+    }
+
+    throw (
+      lastError ??
+      primaryError ??
+      new Error('Empty streaming translation response.')
+    );
   }
 }
 

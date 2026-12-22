@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -45,12 +45,19 @@ import type {
   SonioxVoiceEnrollCallbacks,
 } from './sonioxVoiceCloneClient.ts';
 import {
+  isGeminiTextCoolingDown,
+  noteGeminiTextError,
+  resetGeminiTextCooldownForTesting,
   streamLiveTextTranslation,
   type StreamLiveTextTranslationParams,
   type StreamNativeSpeechParams,
 } from './translationService.ts';
 import { isTrivialNonThaiBackchannel } from './liveTranslators/sonioxDirectTurnTranslator.ts';
 import { attachLiveTranslateWebSocket } from './liveBridge.ts';
+
+afterEach(() => {
+  resetGeminiTextCooldownForTesting();
+});
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -14325,6 +14332,245 @@ test('Simultaneous soniox-direct flushes short pending Thai text on the 550ms ti
     await waitForCondition(() => completes.length === 1, 2_500, 'turn complete');
     assert.equal(completes[0]?.empty, false);
   } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Soniox Gemini Polish skips Gemini polish during active Gemini 429 cooldown and emits direct Soniox translation cleanly', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) return;
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          ws.send(
+            JSON.stringify({
+              tokens: [
+                { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+                {
+                  text: 'สวัสดีครับ',
+                  is_final: true,
+                  language: 'th',
+                  source_language: 'en',
+                  translation_status: 'translation',
+                },
+                { text: '<fin>', is_final: true },
+              ],
+            })
+          );
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test_polish_cooldown_skip_key';
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error('Gemini polish must not fetch during active cooldown');
+  };
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    noteGeminiTextError({
+      status: 429,
+      message: 'You exceeded your current quota',
+    });
+    assert.equal(isGeminiTextCoolingDown(), true);
+    const outputs: string[] = [];
+    const replacements: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_polish_cooldown_skip',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, _turnId, _langs, options) => {
+        outputs.push(text);
+        if (options?.replaceText) replacements.push(options.replaceText);
+      },
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      canUseGeminiFallback: () => true,
+      manualFinalizeSettleMs: 40,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+    });
+    assert.ok(sttWs, 'Expected STT websocket to connect');
+    const startedAt = Date.now();
+    controller.onActivityEnd();
+    await waitForCondition(
+      () => completes.length === 1,
+      2_000,
+      'polish cooldown direct turn complete'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.match(outputs.join(''), /สวัสดีครับ/);
+    assert.equal(replacements.length, 0);
+    assert.equal(fetchCalls, 0, 'Gemini polish must be skipped during cooldown');
+    assert.equal(isGeminiTextCoolingDown(), true);
+    assert.ok(
+      Date.now() - startedAt < 1_500,
+      'Cooldown polish skip must complete without polish latency'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    resetGeminiTextCooldownForTesting();
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('soniox-direct missing-translation fallback still translates via Anthropic cascade while Gemini is cooling down', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) return;
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  const origFetch = globalThis.fetch;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  process.env.GEMINI_API_KEY = 'test_soniox_direct_cooldown_gemini_key';
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-test-bridge-cascade';
+  delete process.env.OPENROUTER_API_KEY;
+  const fetchUrls: string[] = [];
+  const payloadText = 'สวัสดีครับ';
+  globalThis.fetch = async (input) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    fetchUrls.push(url);
+    if (url.includes('api.anthropic.com')) {
+      return new Response(
+        `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: payloadText },
+        })}\n\nevent: message_stop\ndata: ${JSON.stringify({
+          type: 'message_stop',
+        })}\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    if (url.includes('openrouter.ai')) {
+      return new Response(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: payloadText } }],
+        })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    }
+    throw new Error(`Unexpected fetch while Gemini cooling down: ${url}`);
+  };
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    noteGeminiTextError({
+      status: 429,
+      message: 'You exceeded your current quota',
+    });
+    assert.equal(isGeminiTextCoolingDown(), true);
+    const outputs: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_soniox_direct_cooldown_cascade',
+      params: makeBaseParams({
+        liveModel: 'soniox-direct',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text) => outputs.push(text),
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      trailingSettleMs: 40,
+      maxSettleMs: 120,
+      waitAfterEndMs: 80,
+      canUseGeminiFallback: () => true,
+    });
+    assert.ok(sttWs, 'Expected STT websocket to connect');
+    assert.equal(
+      controller.model,
+      'soniox-stt-rt-v6+soniox-direct-text'
+    );
+    requireWs(sttWs, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      2_500,
+      'soniox-direct missing translation cascade fallback turn'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.match(outputs.join(''), /สวัสดีครับ/);
+    assert.equal(fetchUrls.length, 1);
+    assert.match(fetchUrls[0] ?? '', /api\.anthropic\.com/);
+    assert.equal(
+      fetchUrls.some((url) => url.includes('googleapis.com')),
+      false,
+      'Gemini must be skipped while cooling down'
+    );
+    assert.equal(isGeminiTextCoolingDown(), true);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+    resetGeminiTextCooldownForTesting();
     controller?.close();
     wss.close();
     await closeServer(server);
