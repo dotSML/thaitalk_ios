@@ -504,7 +504,7 @@ public final class SessionConnectionStore {
 
     func updateEchoShieldFullDuplex() {
         if let sessionModel = diagnostics.sessionModel, !sessionModel.isEmpty {
-            let effectiveAec = audioEngine.isVoiceProcessingActive
+            let effectiveAec = !audioEngine.isCapturing || audioEngine.isVoiceProcessingActive
             diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
                 turnMode: liveMode ?? "auto",
                 sessionModel: sessionModel,
@@ -733,7 +733,7 @@ public final class SessionConnectionStore {
             cfg.voiceProcessingAGC = false
         }
 
-        let effectiveAec = cfg.aecConfirmedOn && (liveMode == nil || audioEngine.isVoiceProcessingActive)
+        let effectiveAec = cfg.aecConfirmedOn && (liveMode == nil || !audioEngine.isCapturing || audioEngine.isVoiceProcessingActive)
         if let sessionModel = diagnostics.sessionModel, !sessionModel.isEmpty {
             diagnostics.isFullDuplex = AdaptiveEchoShield.isFullDuplexLiveSession(
                 turnMode: liveMode ?? "auto",

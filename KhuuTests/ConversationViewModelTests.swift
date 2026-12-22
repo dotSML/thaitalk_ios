@@ -240,11 +240,13 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var startCaptureCount: Int = 0
         var isMuted: Bool = false
         var voiceProcessingActive: Bool = true
+        var capturing: Bool = true
         var configs: [AudioCaptureConfig] = []
         var enqueuedPCM16: [RecordedPCM16Enqueue] = []
         var enqueueBase64Count: Int = 0
         var stopCaptureCount: Int = 0
         var modelRespondingTrueCount: Int = 0
+        var noteModelProgressCount: Int = 0
         var flushPlaybackCount: Int = 0
     }
 
@@ -271,6 +273,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         set { lock.withLockUnchecked { $0.onAmbientNoisyChanged = newValue } }
     }
     var isVoiceProcessingActive: Bool { lock.withLockUnchecked { $0.voiceProcessingActive } }
+    var isCapturing: Bool { lock.withLockUnchecked { $0.capturing } }
     var isDualRouteChannelMapApplied: Bool { false }
 
     var playedWavCount: Int { lock.withLockUnchecked { $0.playedWavCount } }
@@ -283,6 +286,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var enqueueBase64Count: Int { lock.withLockUnchecked { $0.enqueueBase64Count } }
     var stopCaptureCount: Int { lock.withLockUnchecked { $0.stopCaptureCount } }
     var modelRespondingTrueCount: Int { lock.withLockUnchecked { $0.modelRespondingTrueCount } }
+    var noteModelProgressCount: Int { lock.withLockUnchecked { $0.noteModelProgressCount } }
     var flushPlaybackCount: Int { lock.withLockUnchecked { $0.flushPlaybackCount } }
 
     func setManualWavBase64(_ value: String?) {
@@ -291,6 +295,10 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
 
     func setVoiceProcessingActive(_ value: Bool) {
         lock.withLockUnchecked { $0.voiceProcessingActive = value }
+    }
+
+    func setCapturing(_ value: Bool) {
+        lock.withLockUnchecked { $0.capturing = value }
     }
 
     func updateConfig(_ config: AudioCaptureConfig) {
@@ -309,6 +317,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
             lock.withLockUnchecked { $0.modelRespondingTrueCount += 1 }
         }
     }
+    func noteModelProgress() { lock.withLockUnchecked { $0.noteModelProgressCount += 1 } }
     func setForcedHold(ms: Double) {}
     func notifyTurnCompleted() {}
     func hasRecentSpeechActivity(windowMs: Double) -> Bool { false }
@@ -2884,6 +2893,106 @@ final class ConversationViewModelTests: XCTestCase {
             true,
             "VPIO turning active after .ready must re-send ambientUpdate with aecActive: true"
         )
+    }
+
+    // MARK: - Sprint 16 startup AEC flap
+
+    func testLiveReadyBeforeCaptureBootKeepsAecActiveWithoutStartupFlap() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setCapturing(false)
+        env.engine.setVoiceProcessingActive(false)
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(
+            vm.diagnostics.aecActive,
+            "Pre-capture boot window must keep AEC assumed active until the tap is installed"
+        )
+        XCTAssertEqual(ambientUpdateAecValues(in: env.ws.sentFrames).last, true)
+        XCTAssertFalse(
+            ambientUpdateAecValues(in: env.ws.sentFrames).contains(false),
+            "Startup must not emit a spurious ambientUpdate(aecActive: false)"
+        )
+    }
+
+    func testLiveCaptureStartWithVpioUnavailableFlipsAecInactiveAndNotifiesServer() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setCapturing(false)
+        env.engine.setVoiceProcessingActive(false)
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.diagnostics.aecActive)
+        let sentBefore = env.ws.sentFrames.count
+
+        env.engine.setCapturing(true)
+        env.engine.emitStateChangeForTesting()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(
+            vm.diagnostics.aecActive,
+            "Once capture is running, missing VPIO must report AEC inactive"
+        )
+        let newFrames = Array(env.ws.sentFrames.dropFirst(sentBefore))
+        XCTAssertEqual(
+            ambientUpdateAecValues(in: newFrames).last,
+            false,
+            "VPIO failure after capture starts must notify the server immediately"
+        )
+    }
+
+    func testOutputTranscriptWithActiveAecRefreshesModelProgress() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.diagnostics.aecActive)
+        let beforeProgress = env.engine.noteModelProgressCount
+
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(env.engine.noteModelProgressCount, beforeProgress + 1)
+        XCTAssertEqual(env.engine.modelRespondingTrueCount, 0)
     }
 
 

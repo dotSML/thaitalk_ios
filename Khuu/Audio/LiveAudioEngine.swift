@@ -194,6 +194,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
     var onMutedSpeechDetected: (@Sendable () -> Void)? { get set }
     var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)? { get set }
     var isVoiceProcessingActive: Bool { get }
+    var isCapturing: Bool { get }
     var isDualRouteChannelMapApplied: Bool { get }
     var hasPendingLivePlayback: Bool { get }
 
@@ -227,6 +228,7 @@ public protocol LiveAudioEngineProviding: AnyObject, Sendable {
 }
 
 public extension LiveAudioEngineProviding {
+    var isCapturing: Bool { true }
     var hasPendingLivePlayback: Bool { false }
 
     @discardableResult
@@ -453,6 +455,11 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Real hardware VPIO activation state (may differ from requested `config.aecConfirmedOn` on Simulator/non-VPIO routes).
     public var isVoiceProcessingActive: Bool {
         stateStore.withLockUnchecked { $0.isVoiceProcessingActive }
+    }
+
+    /// True once capture has started and the input tap / VPIO graph is installed.
+    public var isCapturing: Bool {
+        stateStore.withLockUnchecked { $0.isCapturing }
     }
 
     public var isDualRouteChannelMapApplied: Bool {

@@ -1785,6 +1785,10 @@ public final class ConversationViewModel {
                !isInterrupted,
                !(diagnostics.aecActive || sessionConnection.isIsolatedEarbudRoute) {
                 audioEngine.setModelResponding(true)
+            } else if settings.autoPlayAudio,
+                      !isInterrupted,
+                      (!text.isEmpty || replaceText?.isEmpty == false) {
+                audioEngine.noteModelProgress()
             }
             let engineId = diagnostics.activeEngine ?? ""
             let isFinalToken = engineId == "soniox_sts_v6"

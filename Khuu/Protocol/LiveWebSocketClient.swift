@@ -1257,11 +1257,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     }
 
     private func handleSendError(_ error: Error, task: URLSessionWebSocketTask, generation: UInt64) {
-        logger.notice("Live WS send error: \(error.localizedDescription, privacy: .public)")
         let shouldAbortTask = lock.withLock { state in
             state.activeGeneration == generation && !state.isExplicitlyClosed && state.task === task
         }
         if shouldAbortTask {
+            logger.notice("Live WS send error: \(error.localizedDescription, privacy: .public)")
             task.cancel(with: .goingAway, reason: nil)
         }
     }
