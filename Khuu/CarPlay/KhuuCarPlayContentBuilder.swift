@@ -84,21 +84,30 @@ enum KhuuCarPlayContentBuilder {
 
         var items: [KhuuCarPlayLiveItem] = []
         if isSessionActive {
-            items.append(KhuuCarPlayLiveItem(
-                title: primary,
-                detail: secondary.isEmpty ? "\(state.statusLabel) · \(direction)" : secondary
-            ))
-            if !state.phoneticText.isEmpty {
-                items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))
+            if state.hasTranslationContent {
+                // Direction/status live in the CPInformationItem title so the full
+                // translation wraps in the detail slot instead of being truncated.
+                items.append(KhuuCarPlayLiveItem(
+                    title: "\(direction) · \(state.statusLabel)",
+                    detail: primary
+                ))
+                if !secondary.isEmpty {
+                    items.append(KhuuCarPlayLiveItem(title: "Original", detail: secondary))
+                }
+                if !state.phoneticText.isEmpty {
+                    items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))
+                }
+            } else {
+                items.append(KhuuCarPlayLiveItem(
+                    title: "\(state.statusLabel) · \(direction)",
+                    detail: primary
+                ))
+                items.append(KhuuCarPlayLiveItem(title: "Tone", detail: state.toneLabel))
             }
-            items.append(KhuuCarPlayLiveItem(
-                title: "Status",
-                detail: "\(state.statusLabel) · \(direction) · \(state.toneLabel)"
-            ))
         } else {
             items.append(KhuuCarPlayLiveItem(
-                title: primary,
-                detail: secondary.isEmpty ? "Session ended · \(direction)" : "Session ended · \(secondary)"
+                title: "Session ended · \(direction)",
+                detail: primary
             ))
             if !state.phoneticText.isEmpty {
                 items.append(KhuuCarPlayLiveItem(title: "Pronunciation", detail: state.phoneticText))

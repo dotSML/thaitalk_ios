@@ -69,11 +69,17 @@ public struct LiveActivityUpdateGate: Sendable {
             return .sendNow
         }
         let elapsed = nowMs - lastSentAtMs
+        let firstTranslatedAppearance = prev.translatedText.isEmpty && !state.translatedText.isEmpty
+        if firstTranslatedAppearance {
+            lastSentState = state
+            lastSentAtMs = nowMs
+            return .sendNow
+        }
         let charDelta = abs(state.originalText.count - prev.originalText.count)
             + abs(state.translatedText.count - prev.translatedText.count)
-        let firstTranslatedAppearance = prev.translatedText.isEmpty && !state.translatedText.isEmpty
+        let minCharDelta = minPartialIntervalMs <= 500 ? 6 : 16
         let softStateChanged = prev.isPlayingAudio != state.isPlayingAudio || prev.status != state.status
-        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || firstTranslatedAppearance || charDelta >= 16 || softStateChanged) {
+        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || charDelta >= minCharDelta || softStateChanged) {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
@@ -171,6 +177,10 @@ public final class LiveActivityController {
         heartbeatTask != nil
     }
 
+    internal var currentMinPartialIntervalMsForTesting: Double {
+        updateGate.minPartialIntervalMs
+    }
+
     internal func seedActiveActivityForTesting(
         id: String,
         initialState: KhuuLiveActivityAttributes.ContentState,
@@ -250,8 +260,10 @@ public final class LiveActivityController {
         !activitiesEnabled()
     }
 
-    private func refreshUpdateGateCadence() {
-        updateGate.minPartialIntervalMs = resolvedFrequentPushesEnabled() ? 1_200 : 2_500
+    /// Local ActivityKit updates (`pushType: nil`) are not governed by APNs
+    /// `frequentPushesEnabled`, so sideloaded builds keep the fast CarPlay cadence.
+    private func refreshUpdateGateCadence(isCarAudio: Bool, isForeground: Bool) {
+        updateGate.minPartialIntervalMs = (isCarAudio || !isForeground) ? 350 : 1_000
     }
 
     private func isAppInForeground() -> Bool {
@@ -518,7 +530,11 @@ public final class LiveActivityController {
 
         suppressedByUserDismissal = false
         needsForegroundStartRetry = false
-        refreshUpdateGateCadence()
+        let initialState = contentState ?? Self.makeContentState(from: snapshot)
+        refreshUpdateGateCadence(
+            isCarAudio: initialState.isCarAudio,
+            isForeground: isAppInForeground()
+        )
 
         if isStarting {
             pendingStartSnapshot = snapshot
@@ -532,7 +548,6 @@ public final class LiveActivityController {
         pendingUpdate = nil
         updateGate.reset()
 
-        let initialState = contentState ?? Self.makeContentState(from: snapshot)
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
         lastSubmittedState = initialState
@@ -623,6 +638,10 @@ public final class LiveActivityController {
         }
 
         let nextState = contentState ?? Self.makeContentState(from: snapshot)
+        refreshUpdateGateCadence(
+            isCarAudio: nextState.isCarAudio,
+            isForeground: isAppInForeground()
+        )
         guard let activityId = activeActivityId else {
             if !suppressedByUserDismissal && !needsForegroundStartRetry {
                 start(snapshot: snapshot, contentState: nextState)
@@ -630,7 +649,6 @@ public final class LiveActivityController {
             return
         }
 
-        refreshUpdateGateCadence()
         // Foreground non-CarPlay active-flow flips and streaming partials churn ActivityKit
         // IPC (and watchdog errors) without the user seeing them; skip unless the state is
         // significant (mute/reconnect/error, finalized turn, config) or explicit immediate.

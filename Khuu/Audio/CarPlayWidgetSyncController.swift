@@ -164,13 +164,19 @@ public struct CarPlayWidgetReloadGate: Sendable {
             return .sendNow
         }
 
-        let elapsed = max(0, nowMs - (lastSentAtMs ?? nowMs))
         let firstTranslatedAppearance = previous.translatedText.isEmpty && !next.translatedText.isEmpty
+        if firstTranslatedAppearance {
+            lastSentKey = next
+            lastSentAtMs = nowMs
+            return .sendNow
+        }
+
+        let elapsed = max(0, nowMs - (lastSentAtMs ?? nowMs))
         let charDelta = abs(next.originalText.count - previous.originalText.count)
             + abs(next.translatedText.count - previous.translatedText.count)
 
         if elapsed >= minPartialReloadIntervalMs,
-           allowTrailingFlush || firstTranslatedAppearance || charDelta >= 20 {
+           allowTrailingFlush || charDelta >= 20 {
             lastSentKey = next
             lastSentAtMs = nowMs
             return .sendNow
@@ -218,9 +224,10 @@ public struct CarPlayWidgetReloadGate: Sendable {
 /// the active widget fresh during quiet driving with a low-frequency heartbeat.
 @MainActor
 public final class CarPlayWidgetSyncController {
-    private static let activeHeartbeatIntervalSeconds: TimeInterval = 120
-    private static let mutedHeartbeatIntervalSeconds: TimeInterval = 300
+    private static let activeHeartbeatIntervalSeconds: TimeInterval = 900
+    private static let mutedHeartbeatIntervalSeconds: TimeInterval = 1_800
     private static let previousTurnLimit = 200
+    private static let defaultNonCarFinalizedMinIntervalMs: Double = 15_000
 
     private let isStoreAvailableProvider: @Sendable () -> Bool
     private let usesDefaultStoreAvailableProvider: Bool
@@ -228,6 +235,7 @@ public final class CarPlayWidgetSyncController {
     private let writeHandler: @Sendable (KhuuSharedWidgetPayload) -> Bool
     private let readHandler: @Sendable () -> KhuuSharedWidgetPayload?
     private let reloadHandler: @Sendable () -> Void
+    private let nonCarFinalizedMinIntervalMs: Double
 
     private let syncQueue = DispatchQueue(
         label: "ee.personal.khuu.widget-sync",
@@ -248,7 +256,8 @@ public final class CarPlayWidgetSyncController {
         isStoreAvailableProvider: (@Sendable () -> Bool)? = nil,
         writeHandler: (@Sendable (KhuuSharedWidgetPayload) -> Bool)? = nil,
         readHandler: (@Sendable () -> KhuuSharedWidgetPayload?)? = nil,
-        reloadHandler: (@Sendable () -> Void)? = nil
+        reloadHandler: (@Sendable () -> Void)? = nil,
+        nonCarFinalizedMinIntervalMs: Double? = nil
     ) {
         if let isStoreAvailableProvider {
             self.isStoreAvailableProvider = isStoreAvailableProvider
@@ -264,6 +273,15 @@ public final class CarPlayWidgetSyncController {
         self.readHandler = readHandler ?? { KhuuSharedWidgetStore.read() }
         self.reloadHandler = reloadHandler ?? {
             WidgetCenter.shared.reloadTimelines(ofKind: KhuuAppGroupConfig.widgetKind)
+        }
+        if let nonCarFinalizedMinIntervalMs {
+            self.nonCarFinalizedMinIntervalMs = max(0, nonCarFinalizedMinIntervalMs)
+        } else {
+            // Production (system WidgetCenter) protects the daily chronod reload budget
+            // outside CarPlay; test seams injecting a reload handler opt out unless set.
+            self.nonCarFinalizedMinIntervalMs = reloadHandler == nil
+                ? Self.defaultNonCarFinalizedMinIntervalMs
+                : 0
         }
     }
 
@@ -406,16 +424,29 @@ public final class CarPlayWidgetSyncController {
         nowMs: Double,
         isSessionActive: Bool
     ) {
+        let previous = lastWrittenPayload
+        let shouldReload =
+            payload.state.isCarAudio
+            || !isSessionActive
+            || previous == nil
+            || previous?.isSessionActive != isSessionActive
+            || previous?.state.status != payload.state.status
+            || previous?.state.isCarAudio != payload.state.isCarAudio
+            || nonCarFinalizedMinIntervalMs <= 0
+            || (nowMs - lastReloadAtMs) >= nonCarFinalizedMinIntervalMs
+
         lastWrittenPayload = payload
         lastDeliveredContentKey = Self.contentKey(for: payload)
         lastEndedPayload = nil
-        lastReloadAtMs = nowMs
+        if shouldReload {
+            lastReloadAtMs = nowMs
+        }
         if isSessionActive {
             ensureHeartbeatRunning()
         } else {
             cancelHeartbeatTask()
         }
-        dispatchWrite(payload)
+        dispatchWrite(payload, shouldReload: shouldReload)
     }
 
     private func bumpWriteGeneration() {
@@ -424,7 +455,7 @@ public final class CarPlayWidgetSyncController {
         }
     }
 
-    private func dispatchWrite(_ payload: KhuuSharedWidgetPayload) {
+    private func dispatchWrite(_ payload: KhuuSharedWidgetPayload, shouldReload: Bool = true) {
         let expectedGeneration = writeGeneration.withLock { generation -> UInt64 in
             generation &+= 1
             return generation
@@ -442,7 +473,9 @@ public final class CarPlayWidgetSyncController {
                 generation == expectedGeneration
             }
             guard didWrite, stillCurrent else { return }
-            reloader()
+            if shouldReload {
+                reloader()
+            }
         }
     }
 
@@ -548,21 +581,14 @@ public final class CarPlayWidgetSyncController {
         guard nowMs - lastReloadAtMs >= interval * 1000 * 0.8 else { return }
         guard resolvedStoreAvailable() else { return }
 
-        // Quiet-drive heartbeat: skip redundant disk writes and WidgetCenter reloads when
-        // only `updatedAt` would change. Stop the idle heartbeat until content changes and
-        // `deliver` restarts it.
-        guard Self.contentKey(for: payload) != lastDeliveredContentKey else {
-            heartbeatTask?.cancel()
-            heartbeatTask = nil
-            return
-        }
-
+        // Quiet-drive heartbeat refreshes `updatedAt` so the widget's stale window never
+        // triggers mid-drive while Live is active, even with unchanged transcript content.
         var refreshed = payload
         refreshed.updatedAt = Date()
         lastWrittenPayload = refreshed
         lastDeliveredContentKey = Self.contentKey(for: refreshed)
         lastReloadAtMs = nowMs
-        dispatchWrite(refreshed)
+        dispatchWrite(refreshed, shouldReload: true)
     }
 
     // MARK: Ended Payload Construction

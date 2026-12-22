@@ -60,22 +60,18 @@ enum KhuuCarPlayTemplateBuilder {
     }
 
     static func makeHistoryDetailTemplate(for summary: KhuuCarPlayTurnSummary) -> CPInformationTemplate {
-        var items: [CPInformationItem] = []
-        if !summary.translatedText.isEmpty {
-            items.append(CPInformationItem(
-                title: summary.translatedText,
-                detail: summary.originalText.isEmpty ? summary.directionBadge : summary.originalText
-            ))
-        } else {
-            items.append(CPInformationItem(title: summary.originalText, detail: summary.directionBadge))
+        var items: [CPInformationItem] = [
+            CPInformationItem(
+                title: summary.directionBadge,
+                detail: summary.translatedText.isEmpty ? summary.originalText : summary.translatedText
+            )
+        ]
+        if !summary.originalText.isEmpty && !summary.translatedText.isEmpty {
+            items.append(CPInformationItem(title: "Original", detail: summary.originalText))
         }
         if !summary.phoneticText.isEmpty {
             items.append(CPInformationItem(title: "Pronunciation", detail: summary.phoneticText))
         }
-        items.append(CPInformationItem(
-            title: "Tone & Direction",
-            detail: "\(summary.directionBadge) · \(summary.toneLabel)"
-        ))
         return CPInformationTemplate(
             title: "Translation",
             layout: .leading,

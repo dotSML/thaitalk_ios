@@ -256,6 +256,75 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(muted.primaryDisplayText, "Microphone paused")
     }
 
+    func testContentStateTailFitCompactPrimaryTextAndAsciiDirectionBadge() {
+        let base = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: "Where?",
+            translatedText: "ที่ไหน",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: false,
+            turnSequence: 1
+        )
+
+        // Short text stays untouched; compact primary uses primaryDisplayText.
+        XCTAssertEqual(
+            KhuuLiveActivityAttributes.ContentState.tailFit("Hello there", maxChars: 20),
+            "Hello there"
+        )
+        XCTAssertEqual(base.compactPrimaryText(maxChars: 20), "ที่ไหน")
+        XCTAssertEqual(base.asciiDirectionBadge, "EN → TH")
+
+        // Long EN tails at a word boundary and keeps the newest words.
+        let longEN = "Where is the station?"
+        XCTAssertEqual(
+            KhuuLiveActivityAttributes.ContentState.tailFit(longEN, maxChars: 12),
+            "…station?"
+        )
+        let fittedEN = KhuuLiveActivityAttributes.ContentState.tailFit(longEN, maxChars: 14)
+        XCTAssertTrue(fittedEN.hasPrefix("…"))
+        XCTAssertLessThanOrEqual(fittedEN.count, 14)
+
+        // Stacked Thai grapheme clusters are never split and never start on a combining mark.
+        let denseCluster = "\u{0E01}\u{0E37}\u{0E49}"
+        let longTH = String(repeating: denseCluster, count: 12)
+        var longTHState = base
+        longTHState.translatedText = longTH
+        let fittedTH = longTHState.compactPrimaryText(maxChars: 8)
+        XCTAssertEqual(fittedTH, "…" + String(repeating: denseCluster, count: 7))
+        XCTAssertEqual(fittedTH.count, 8)
+        XCTAssertEqual(fittedTH.unicodeScalars.dropFirst().first?.value, 0x0E01)
+
+        let partnerOnly = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "th",
+            targetLangRaw: "en",
+            partnerLangRaw: "et",
+            speakerName: "",
+            originalText: "",
+            translatedText: "",
+            phoneticText: "",
+            toneLabel: "",
+            toneRaw: "casual",
+            isGathering: false,
+            isCarAudio: false,
+            isVoiceOutputEnabled: false,
+            isPlayingAudio: false,
+            isStreamingPartial: false,
+            turnSequence: 0
+        )
+        XCTAssertEqual(partnerOnly.asciiDirectionBadge, "ET ↔ TH")
+    }
+
     func testLiveActivityUpdateGateDeduplicatesAndThrottlesStreamingPartials() {
         var gate = LiveActivityUpdateGate(minPartialIntervalMs: 450)
         let baseState = KhuuLiveActivityAttributes.ContentState(
@@ -329,6 +398,71 @@ final class CarPlaySupportTests: XCTestCase {
         finalState.translatedText = "final translation text"
         finalState.isStreamingPartial = false
         XCTAssertEqual(gate.evaluate(state: finalState, immediate: false, nowMs: 3_000), .sendNow)
+    }
+
+    func testLiveActivityUpdateGateFlushesFirstTranslatedAppearanceImmediately() {
+        var gate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
+        let base = KhuuLiveActivityAttributes.ContentState(
+            status: .translating,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: "Where is the station?",
+            translatedText: "",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: true,
+            turnSequence: 1
+        )
+        XCTAssertEqual(gate.evaluate(state: base, immediate: false, nowMs: 1_000), .sendNow)
+
+        var firstTranslation = base
+        firstTranslation.translatedText = "สถานีอยู่ที่ไหน"
+        // First translated words flush immediately inside the 1,200 ms floor.
+        XCTAssertEqual(gate.evaluate(state: firstTranslation, immediate: false, nowMs: 1_050), .sendNow)
+    }
+
+    @MainActor
+    func testLiveActivityControllerFastLocalCarPlayCadenceIgnoresFrequentPushesDisabled() {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { false }
+        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
+        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+
+        let carSnapshot = makeKhuuCarPlaySnapshot(isCarAudio: true)
+        controller.seedActiveActivityForTesting(
+            id: "car-local",
+            initialState: LiveActivityController.makeContentState(from: carSnapshot)
+        )
+
+        // Sideloaded builds report frequentPushesEnabled == false, yet local pushType:nil
+        // updates keep the 350 ms CarPlay cadence instead of throttling to 2,500 ms.
+        controller.update(
+            snapshot: makeKhuuCarPlaySnapshot(translatedText: "สถานีอยู่ที่ไหนครับ", isCarAudio: true)
+        )
+        XCTAssertEqual(controller.currentMinPartialIntervalMsForTesting, 350, accuracy: 0.1)
+
+        // Foreground non-CarPlay stays at 1,000 ms; background tightens to 350 ms.
+        controller.update(snapshot: makeKhuuCarPlaySnapshot(isCarAudio: false))
+        XCTAssertEqual(controller.currentMinPartialIntervalMsForTesting, 1_000, accuracy: 0.1)
+
+        foreground.withLock { $0 = false }
+        controller.update(
+            snapshot: makeKhuuCarPlaySnapshot(translatedText: "สถานีอยู่ที่ไหนอีก", isCarAudio: false)
+        )
+        XCTAssertEqual(controller.currentMinPartialIntervalMsForTesting, 350, accuracy: 0.1)
+        XCTAssertFalse(deliveries.withLock { $0 }.isEmpty)
     }
 
     func testLiveActivityUpdateGateThrottlesListeningSpeakingVADFlicker() {
@@ -595,6 +729,100 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertFalse(liveActivity.hasActiveHeartbeatForTesting)
     }
 
+    func testCarPlayWidgetReloadGateFlushesFirstTranslatedAppearanceImmediately() {
+        var gate = CarPlayWidgetReloadGate()
+        XCTAssertEqual(gate.minPartialReloadIntervalMs, 2_000)
+        let base = KhuuSharedWidgetPayload(
+            updatedAt: Date(timeIntervalSince1970: 100),
+            isSessionActive: true,
+            state: makeWidgetContentState(
+                translatedText: "",
+                isStreamingPartial: true
+            )
+        )
+        XCTAssertEqual(gate.evaluate(payload: base, immediate: false, nowMs: 10_000), .sendNow)
+
+        var firstTranslation = base
+        firstTranslation.updatedAt = Date(timeIntervalSince1970: 101)
+        firstTranslation.state.translatedText = "ใกล้ถึงหรือยัง"
+        // First translated words bypass the 2,000 ms partial reload floor.
+        XCTAssertEqual(gate.evaluate(payload: firstTranslation, immediate: false, nowMs: 10_100), .sendNow)
+    }
+
+    @MainActor
+    func testCarPlayWidgetSyncControllerThrottlesNonCarFinalizedReloadsButStillWritesJSON() async {
+        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
+        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
+        let controller = CarPlayWidgetSyncController(
+            writeHandler: { payload in
+                written.withLock { $0.append(payload) }
+                stored.withLock { $0 = payload }
+                return true
+            },
+            readHandler: { stored.withLock { $0 } },
+            reloadHandler: { reloads.withLock { $0 += 1 } },
+            nonCarFinalizedMinIntervalMs: 15_000
+        )
+
+        let base = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: base, previousTurn: nil, isSessionActive: true, immediate: true)
+        await waitUntil { written.withLock { $0 }.count == 1 && reloads.withLock { $0 } == 1 }
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Routine finalized turn outside CarPlay inside the throttle window writes JSON
+        // immediately without spending a WidgetKit chronod reload.
+        let finalized = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: finalized, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 2 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับ")
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Entering CarPlay reloads immediately regardless of the non-CarPlay throttle.
+        let carPlay = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: true
+        )
+        controller.sync(snapshot: carPlay, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 2 }
+        XCTAssertEqual(reloads.withLock { $0 }, 2)
+
+        // Mute transitions reload immediately.
+        let muted = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: muted, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 4 && reloads.withLock { $0 } == 3 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.status, .muted)
+
+        // Ending the session always reloads.
+        controller.markSessionEnded(lastSnapshot: finalized, previousTurn: nil)
+        await waitUntil { written.withLock { $0 }.count == 5 && reloads.withLock { $0 } == 4 }
+        XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, false)
+        XCTAssertEqual(reloads.withLock { $0 }, 4)
+    }
+
+    func testWidgetStaleIntervalsStayLongEnoughForQuietDriving() {
+        XCTAssertEqual(KhuuAppGroupConfig.widgetActiveStaleIntervalSeconds, 1_800)
+        XCTAssertEqual(KhuuAppGroupConfig.widgetMutedStaleIntervalSeconds, 3_600)
+    }
+
     private func makeKhuuCarPlaySnapshot(
         isMuted: Bool = false,
         originalText: String = "Where is the station?",
@@ -633,13 +861,12 @@ final class CarPlaySupportTests: XCTestCase {
         )
         XCTAssertEqual(active.title, "Khuu Live")
         XCTAssertEqual(active.items.count, 3)
-        XCTAssertEqual(active.items[0].title, "สถานีอยู่ที่ไหน")
-        XCTAssertEqual(active.items[0].detail, "Sten: Where is the station?")
-        XCTAssertEqual(active.items[1].title, "Pronunciation")
-        XCTAssertEqual(active.items[1].detail, "sà-thǎa-nii yùu thîi nǎi")
-        XCTAssertTrue(active.items[2].detail.contains("Listening"))
-        XCTAssertTrue(active.items[2].detail.contains("EN → ไทย"))
-        XCTAssertTrue(active.items[2].detail.contains("Couple"))
+        XCTAssertEqual(active.items[0].title, "EN → ไทย · Listening")
+        XCTAssertEqual(active.items[0].detail, "สถานีอยู่ที่ไหน")
+        XCTAssertEqual(active.items[1].title, "Original")
+        XCTAssertEqual(active.items[1].detail, "Sten: Where is the station?")
+        XCTAssertEqual(active.items[2].title, "Pronunciation")
+        XCTAssertEqual(active.items[2].detail, "sà-thǎa-nii yùu thîi nǎi")
         XCTAssertEqual(active.buttons.map(\.action), [.toggleMute, .replay, .stop])
         XCTAssertEqual(active.buttons.map(\.title), ["Mute", "Replay", "Stop"])
         XCTAssertEqual(active.buttons.map(\.style), [.normal, .normal, .cancel])
@@ -650,14 +877,29 @@ final class CarPlaySupportTests: XCTestCase {
         )
         XCTAssertEqual(muted.buttons.first?.action, .toggleMute)
         XCTAssertEqual(muted.buttons.first?.title, "Unmute")
-        XCTAssertTrue(muted.items.last?.detail.contains("Muted") == true)
+        XCTAssertEqual(muted.items.first?.title, "EN → ไทย · Muted")
+        XCTAssertEqual(muted.items.first?.detail, "สถานีอยู่ที่ไหน")
 
         let empty = KhuuCarPlayContentBuilder.liveContent(
             snapshot: makeKhuuCarPlaySnapshot(originalText: "", translatedText: "", phoneticText: ""),
             isSessionActive: true
         )
         XCTAssertEqual(empty.items.count, 2)
+        XCTAssertEqual(empty.items[0].title, "Listening · EN ↔ ไทย")
+        XCTAssertEqual(empty.items[0].detail, "Listening · Just speak")
+        XCTAssertEqual(empty.items[1].title, "Tone")
+        XCTAssertEqual(empty.items[1].detail, "Couple")
         XCTAssertEqual(empty.buttons.map(\.action), [.toggleMute, .stop])
+
+        let ended = KhuuCarPlayContentBuilder.liveContent(
+            snapshot: makeKhuuCarPlaySnapshot(),
+            isSessionActive: false
+        )
+        XCTAssertEqual(ended.items.count, 2)
+        XCTAssertEqual(ended.items[0].title, "Session ended · EN → ไทย")
+        XCTAssertEqual(ended.items[0].detail, "สถานีอยู่ที่ไหน")
+        XCTAssertEqual(ended.items[1].title, "Pronunciation")
+        XCTAssertEqual(ended.buttons.map(\.action), [.start])
 
         let idle = KhuuCarPlayContentBuilder.liveContent(snapshot: nil, isSessionActive: false)
         XCTAssertEqual(idle.items.first?.title, "Khuu Live")
@@ -770,7 +1012,8 @@ final class CarPlaySupportTests: XCTestCase {
         )
         XCTAssertEqual(liveTemplate.title, "Khuu Live")
         XCTAssertEqual(liveTemplate.items.count, 3)
-        XCTAssertEqual(liveTemplate.items.first?.title, "สถานีอยู่ที่ไหน")
+        XCTAssertEqual(liveTemplate.items.first?.title, "EN → ไทย · Listening")
+        XCTAssertEqual(liveTemplate.items.first?.detail, "สถานีอยู่ที่ไหน")
         XCTAssertEqual(liveTemplate.actions.map(\.title), ["Mute", "Replay", "Stop"])
         XCTAssertEqual(liveTemplate.actions.first?.textStyle.rawValue, CPTextButtonStyle.normal.rawValue)
         XCTAssertEqual(liveTemplate.actions.last?.textStyle.rawValue, CPTextButtonStyle.cancel.rawValue)
@@ -810,8 +1053,26 @@ final class CarPlaySupportTests: XCTestCase {
 
         let detailTemplate = KhuuCarPlayTemplateBuilder.makeHistoryDetailTemplate(for: summary)
         XCTAssertEqual(detailTemplate.title, "Translation")
-        XCTAssertEqual(detailTemplate.items.first?.title, "Thank you")
         XCTAssertEqual(detailTemplate.items.count, 3)
+        XCTAssertEqual(detailTemplate.items[0].title, "ไทย → EN")
+        XCTAssertEqual(detailTemplate.items[0].detail, "Thank you")
+        XCTAssertEqual(detailTemplate.items[1].title, "Original")
+        XCTAssertEqual(detailTemplate.items[1].detail, "ขอบคุณ")
+        XCTAssertEqual(detailTemplate.items[2].title, "Pronunciation")
+        XCTAssertEqual(detailTemplate.items[2].detail, "khàawp-khun")
+
+        let originalOnly = KhuuCarPlayTurnSummary(
+            id: "turn-2",
+            translatedText: "",
+            originalText: "ขอบคุณ",
+            phoneticText: "",
+            directionBadge: "ไทย → EN",
+            toneLabel: "Polite"
+        )
+        let originalOnlyTemplate = KhuuCarPlayTemplateBuilder.makeHistoryDetailTemplate(for: originalOnly)
+        XCTAssertEqual(originalOnlyTemplate.items.count, 1)
+        XCTAssertEqual(originalOnlyTemplate.items[0].title, "ไทย → EN")
+        XCTAssertEqual(originalOnlyTemplate.items[0].detail, "ขอบคุณ")
     }
 
     // MARK: - Shared CarPlay Widget Tests

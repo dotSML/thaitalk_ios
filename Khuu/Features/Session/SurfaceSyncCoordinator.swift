@@ -87,7 +87,9 @@ public final class SurfaceSyncCoordinator {
             activeTurns: transcriptStage.activeTurns,
             turns: carPlayHistoryTurns(),
             committedTurnCount: transcriptStage.committedTurnCount,
-            isCarAudio: audioRoute.isCarAudioRoute || audioRoute.effectiveProfile == .carAudio,
+            isCarAudio: audioRoute.isCarAudioRoute
+                || audioRoute.isCarAudioAvailable
+                || audioRoute.effectiveProfile == .carAudio,
             carPortName: audioRoute.carPortName
         )
     }
