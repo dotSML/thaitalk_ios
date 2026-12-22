@@ -47,20 +47,20 @@ public struct AudioBarsView: View {
             voiceDetected: voiceDetected,
             reduceMotion: reduceMotion
         )
+        // Without GPU/transaction animation, a non-animating meter holds a steady resting
+        // height (e.g. Reduce Motion) instead of jittering at the raw meter rate.
+        let restingLevel = active ? min(effectiveLevel, 0.14) : 0.0
+        let renderedLevel = animateBars ? effectiveLevel : restingLevel
 
         HStack(spacing: 2) {
             ForEach(0..<Self.weights.count, id: \.self) { idx in
                 let raw: Double = active
-                    ? max(0.18, min(1.0, effectiveLevel * Self.weights[idx] + (voiceDetected ? 0.16 : 0.08)))
+                    ? max(0.18, min(1.0, renderedLevel * Self.weights[idx] + (voiceDetected ? 0.16 : 0.08)))
                     : 0.20
                 Capsule(style: .continuous)
                     .fill(color.opacity(active ? (voiceDetected ? 0.95 : 0.65) : 0.38))
                     .frame(width: 2, height: barHeight)
                     .scaleEffect(x: 1.0, y: raw, anchor: .center)
-                    .animation(
-                        animateBars ? .linear(duration: 0.05) : nil,
-                        value: raw
-                    )
             }
         }
         .frame(height: barHeight)

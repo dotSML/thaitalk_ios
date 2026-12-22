@@ -2921,4 +2921,279 @@ final class ConversationViewModelTests: XCTestCase {
         )
     }
 
+    func testOverlappingTurnsPreservePerTurnTelemetryTimings() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = false
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Turn 1: input -> output -> audio.
+        env.ws.onFrame?(.inputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        let pcm = Data(repeating: 0x22, count: 320).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // Turn 2 starts input BEFORE turn 1 completes (overlapping turns previously clobbered scalar timing).
+        env.ws.onFrame?(.inputTranscript(
+            text: "How are you",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.trackedTurnTelemetryCountForTesting, 2)
+
+        // Turn 1 completes while turn 2 timing is live.
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(
+            vm.trackedTurnTelemetryCountForTesting,
+            1,
+            "Completing turn 1 must only remove turn 1 timing, never turn 2"
+        )
+
+        // Turn 2 receives output and audio after turn 1 completed, then completes.
+        env.ws.onFrame?(.outputTranscript(
+            text: "สบายดีไหม",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.trackedTurnTelemetryCountForTesting, 0)
+
+        let records = vm.loggedTurnTelemetryForTesting
+        let turn1 = records.first { $0.turnId == 1 }
+        let turn2 = records.first { $0.turnId == 2 }
+        XCTAssertNotNil(turn1, "Turn 1 must log telemetry")
+        XCTAssertNotNil(turn2, "Turn 2 must log telemetry")
+        for record in [turn1, turn2].compactMap({ $0 }) {
+            XCTAssertGreaterThanOrEqual(record.firstOutMs, 0, "turn \(record.turnId) firstOutMs must not be -1")
+            XCTAssertGreaterThanOrEqual(record.firstAudioMs, 0, "turn \(record.turnId) firstAudioMs must not be -1")
+            XCTAssertGreaterThanOrEqual(record.mtToAudioMs, 0, "turn \(record.turnId) mtToAudioMs must not be -1")
+            XCTAssertGreaterThanOrEqual(record.totalMs, 0, "turn \(record.turnId) totalMs must not be -1")
+        }
+    }
+
+    func testPerTurnUnderrunsAreLoggedAsDeltaNotCumulative() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = false
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Turn 1 starts at cumulative underrun count 0.
+        env.ws.onFrame?(.inputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        // Playback engine reports cumulative underrun count 1 during turn 1.
+        env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
+            isPlaying: true,
+            isSpeakerAudible: true,
+            remainingMs: 20,
+            hardwareTailMs: 0,
+            underrunCount: 1
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "seg-1"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // Turn 2 starts with cumulative count still 1 (no new underrun during turn 2).
+        env.ws.onFrame?(.inputTranscript(
+            text: "How are you",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            provisional: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            echoFiltered: false,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สบายดีไหม",
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 2,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 2,
+            segmentId: "seg-2"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let records = vm.loggedTurnTelemetryForTesting
+        XCTAssertEqual(
+            records.first { $0.turnId == 1 }?.underruns,
+            1,
+            "Turn 1 must log the single underrun that occurred during it"
+        )
+        XCTAssertEqual(
+            records.first { $0.turnId == 2 }?.underruns,
+            0,
+            "Cumulative diagnostic must not stick as underruns=1 on later turns"
+        )
+    }
+
 }

@@ -220,7 +220,8 @@ public struct PartnerTurnStageView: View {
             .padding(.horizontal, 6)
         } else {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small).tint(dotColor)
+                PulsingDot(color: dotColor, size: 10)
+                    .fixedSize()
                 Text(isIncoming ? copy.translating : copy.hearingYou)
                     .font(.title3.weight(.bold))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))

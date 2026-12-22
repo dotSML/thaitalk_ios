@@ -49,12 +49,13 @@ enum KhuuUsageTelemetry: Sendable {
         fallback: Bool,
         firstOutMs: Int,
         firstAudioMs: Int,
+        mtToAudioMs: Int,
         totalMs: Int,
         underruns: Int,
         vpio: Bool
     ) {
         logger.notice(
-            "telemetry turn_complete mode=\(mode, privacy: .public) turn=\(turnId, privacy: .public) src=\(src, privacy: .public) tgt=\(tgt, privacy: .public) in_chars=\(inChars, privacy: .public) out_chars=\(outChars, privacy: .public) empty=\(empty, privacy: .public) fallback=\(fallback, privacy: .public) first_out_ms=\(firstOutMs, privacy: .public) first_audio_ms=\(firstAudioMs, privacy: .public) total_ms=\(totalMs, privacy: .public) underruns=\(underruns, privacy: .public) vpio=\(vpio, privacy: .public)"
+            "telemetry turn_complete mode=\(mode, privacy: .public) turn=\(turnId, privacy: .public) src=\(src, privacy: .public) tgt=\(tgt, privacy: .public) in_chars=\(inChars, privacy: .public) out_chars=\(outChars, privacy: .public) empty=\(empty, privacy: .public) fallback=\(fallback, privacy: .public) first_out_ms=\(firstOutMs, privacy: .public) first_audio_ms=\(firstAudioMs, privacy: .public) mt_to_audio_ms=\(mtToAudioMs, privacy: .public) total_ms=\(totalMs, privacy: .public) underruns=\(underruns, privacy: .public) vpio=\(vpio, privacy: .public)"
         )
     }
 

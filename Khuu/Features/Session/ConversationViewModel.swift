@@ -72,10 +72,13 @@ public final class ConversationViewModel {
     @ObservationIgnored private var sessionFallbackCount: Int = 0
     @ObservationIgnored private var sessionVpioFlipCount: Int = 0
     @ObservationIgnored private var lastObservedVpioState: Bool?
-    @ObservationIgnored private var turnTelemetryTurnId: Int?
-    @ObservationIgnored private var turnFirstInputAtMs: Double = 0
-    @ObservationIgnored private var turnFirstOutputAtMs: Double = 0
-    @ObservationIgnored private var turnFirstAudioAtMs: Double = 0
+    @ObservationIgnored private var turnTelemetryById: [Int: TurnTelemetryTiming] = [:]
+    @ObservationIgnored private var turnTelemetryOrder: [Int] = []
+    @ObservationIgnored internal var loggedTurnTelemetryForTesting: [TurnTelemetryLogRecord] = []
+
+    internal var trackedTurnTelemetryCountForTesting: Int {
+        turnTelemetryById.count
+    }
 
     // MARK: - Facade State Forwarding
 
@@ -1693,10 +1696,7 @@ public final class ConversationViewModel {
                 spkVoice != nil
             if text.isEmpty && !provisional && !hasInputMeta { return }
             if !text.isEmpty {
-                beginTurnTelemetryIfNeeded(turnId: turnId)
-                if turnFirstInputAtMs == 0 {
-                    turnFirstInputAtMs = telemetryNowMs()
-                }
+                noteTurnTelemetryInput(turnId: turnId, atMs: telemetryNowMs())
             }
             if !provisional && !text.isEmpty {
                 lastTurnCommitMonotonicMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -1744,10 +1744,7 @@ public final class ConversationViewModel {
             let turnSeq, let segmentId, let replaceText
         ):
             if !text.isEmpty || replaceText?.isEmpty == false {
-                beginTurnTelemetryIfNeeded(turnId: turnId)
-                if turnFirstOutputAtMs == 0 {
-                    turnFirstOutputAtMs = telemetryNowMs()
-                }
+                noteTurnTelemetryOutput(turnId: turnId, atMs: telemetryNowMs())
             }
             // If a REST fallback is already in flight, let the late WS stream win and cancel it.
             // Otherwise keep the manual fallback timer and hard-deadline watchdog armed so
@@ -1813,10 +1810,7 @@ public final class ConversationViewModel {
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
             if !base64Pcm24k.isEmpty {
-                beginTurnTelemetryIfNeeded(turnId: turnId)
-                if turnFirstAudioAtMs == 0 {
-                    turnFirstAudioAtMs = telemetryNowMs()
-                }
+                noteTurnTelemetryAudio(turnId: turnId, atMs: telemetryNowMs())
             }
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty && !isInterrupted {
                 let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
@@ -1918,11 +1912,10 @@ public final class ConversationViewModel {
                 }
             }
 
+            let timing = consumeTurnTelemetryTiming(turnId: turnId)
             let turnNowMs = telemetryNowMs()
-            let totalMs = turnFirstInputAtMs > 0
-                ? Int(max(0, turnNowMs - turnFirstInputAtMs).rounded())
-                : -1
-            KhuuUsageTelemetry.logTurnComplete(
+            let underruns = max(0, diagnostics.playbackUnderrunCount - timing.startUnderruns)
+            emitTurnTelemetry(
                 mode: liveMode ?? "unknown",
                 turnId: turnId,
                 src: logSrcRaw,
@@ -1931,11 +1924,9 @@ public final class ConversationViewModel {
                 outChars: cleanOut.count,
                 empty: empty || !didAppendTurn,
                 fallback: false,
-                firstOutMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstOutputAtMs),
-                firstAudioMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstAudioAtMs),
-                totalMs: totalMs,
-                underruns: diagnostics.playbackUnderrunCount,
-                vpio: audioEngine.isVoiceProcessingActive
+                timing: timing,
+                nowMs: turnNowMs,
+                underruns: underruns
             )
             if didAppendTurn {
                 sessionTurnCount += 1
@@ -1943,7 +1934,6 @@ public final class ConversationViewModel {
             if empty || !didAppendTurn {
                 sessionEmptyTurnCount += 1
             }
-            resetTurnTelemetryTiming()
 
             if liveMode == "manual" {
                 let expectedGen = sessionGeneration
@@ -2040,10 +2030,7 @@ public final class ConversationViewModel {
     ) {
         sessionConnection.noteServerFrameReceived()
         if pcmByteCount > 0 {
-            beginTurnTelemetryIfNeeded(turnId: turnId)
-            if turnFirstAudioAtMs == 0 {
-                turnFirstAudioAtMs = telemetryNowMs()
-            }
+            noteTurnTelemetryAudio(turnId: turnId, atMs: telemetryNowMs())
         }
         guard settings.autoPlayAudio, !isInterrupted else { return }
         let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
@@ -2309,31 +2296,29 @@ public final class ConversationViewModel {
             sessionTurnCount += 1
             let nowMs = telemetryNowMs()
             let elapsedMs = Int(max(0, nowMs - startedMs).rounded())
-            let totalMs = turnFirstInputAtMs > 0
-                ? Int(max(0, nowMs - turnFirstInputAtMs).rounded())
-                : elapsedMs
+            let fallbackTurnId = turnTelemetryOrder.last ?? -1
+            let timing = consumeTurnTelemetryTiming(turnId: fallbackTurnId)
+            let underruns = max(0, diagnostics.playbackUnderrunCount - timing.startUnderruns)
             KhuuUsageTelemetry.logManualFallback(
                 reason: "rest",
                 wavBytes: wavBytes,
                 ok: true,
                 ms: elapsedMs
             )
-            KhuuUsageTelemetry.logTurnComplete(
+            emitTurnTelemetry(
                 mode: liveMode ?? "manual",
-                turnId: turnTelemetryTurnId ?? -1,
+                turnId: fallbackTurnId,
                 src: src.rawValue,
                 tgt: tgt.rawValue,
                 inChars: res.transcript.count,
                 outChars: res.translation.count,
                 empty: false,
                 fallback: true,
-                firstOutMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstOutputAtMs),
-                firstAudioMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstAudioAtMs),
-                totalMs: totalMs,
-                underruns: diagnostics.playbackUnderrunCount,
-                vpio: audioEngine.isVoiceProcessingActive
+                timing: timing,
+                nowMs: nowMs,
+                underruns: underruns,
+                fallbackTotalMs: elapsedMs
             )
-            resetTurnTelemetryTiming()
             haptics?.play(.translationReceived)
             if settings.autoPlayAudio,
                let audioB64 = res.audioBase64,
@@ -2476,10 +2461,112 @@ public final class ConversationViewModel {
         return Int((endMs - startMs).rounded())
     }
 
-    private func resetTurnTelemetryTiming() {
-        turnFirstInputAtMs = 0
-        turnFirstOutputAtMs = 0
-        turnFirstAudioAtMs = 0
+    private static let maxTrackedTurnTelemetryTurns = 16
+
+    private func beginTurnTelemetryIfNeeded(turnId: Int) {
+        guard turnTelemetryById[turnId] == nil else { return }
+        turnTelemetryOrder.append(turnId)
+        let overflow = turnTelemetryOrder.count - Self.maxTrackedTurnTelemetryTurns
+        if overflow > 0 {
+            for evicted in turnTelemetryOrder.prefix(overflow) {
+                turnTelemetryById.removeValue(forKey: evicted)
+            }
+            turnTelemetryOrder.removeFirst(overflow)
+        }
+        turnTelemetryById[turnId] = TurnTelemetryTiming(
+            startUnderruns: diagnostics.playbackUnderrunCount
+        )
+    }
+
+    private func noteTurnTelemetryInput(turnId: Int, atMs: Double) {
+        beginTurnTelemetryIfNeeded(turnId: turnId)
+        guard var timing = turnTelemetryById[turnId], timing.firstInputAtMs == 0 else { return }
+        timing.firstInputAtMs = atMs
+        turnTelemetryById[turnId] = timing
+    }
+
+    private func noteTurnTelemetryOutput(turnId: Int, atMs: Double) {
+        beginTurnTelemetryIfNeeded(turnId: turnId)
+        guard var timing = turnTelemetryById[turnId], timing.firstOutputAtMs == 0 else { return }
+        timing.firstOutputAtMs = atMs
+        turnTelemetryById[turnId] = timing
+    }
+
+    private func noteTurnTelemetryAudio(turnId: Int, atMs: Double) {
+        beginTurnTelemetryIfNeeded(turnId: turnId)
+        guard var timing = turnTelemetryById[turnId], timing.firstAudioAtMs == 0 else { return }
+        timing.firstAudioAtMs = atMs
+        turnTelemetryById[turnId] = timing
+    }
+
+    /// Removes and returns ONLY the timing for `turnId`; overlapping turns keep their own state.
+    private func consumeTurnTelemetryTiming(turnId: Int) -> TurnTelemetryTiming {
+        if turnId != -1, let timing = turnTelemetryById.removeValue(forKey: turnId) {
+            turnTelemetryOrder.removeAll { $0 == turnId }
+            return timing
+        }
+        return TurnTelemetryTiming(startUnderruns: diagnostics.playbackUnderrunCount)
+    }
+
+    private func emitTurnTelemetry(
+        mode: String,
+        turnId: Int,
+        src: String,
+        tgt: String,
+        inChars: Int,
+        outChars: Int,
+        empty: Bool,
+        fallback: Bool,
+        timing: TurnTelemetryTiming,
+        nowMs: Double,
+        underruns: Int,
+        fallbackTotalMs: Int? = nil
+    ) {
+        let firstOutMs = telemetryDeltaMs(from: timing.firstInputAtMs, to: timing.firstOutputAtMs)
+        let firstAudioMs = telemetryDeltaMs(from: timing.firstInputAtMs, to: timing.firstAudioAtMs)
+        let mtToAudioMs = telemetryDeltaMs(from: timing.firstOutputAtMs, to: timing.firstAudioAtMs)
+        let totalMs: Int
+        if timing.firstInputAtMs > 0 {
+            totalMs = Int(max(0, nowMs - timing.firstInputAtMs).rounded())
+        } else {
+            totalMs = fallbackTotalMs ?? -1
+        }
+        KhuuUsageTelemetry.logTurnComplete(
+            mode: mode,
+            turnId: turnId,
+            src: src,
+            tgt: tgt,
+            inChars: inChars,
+            outChars: outChars,
+            empty: empty,
+            fallback: fallback,
+            firstOutMs: firstOutMs,
+            firstAudioMs: firstAudioMs,
+            mtToAudioMs: mtToAudioMs,
+            totalMs: totalMs,
+            underruns: underruns,
+            vpio: audioEngine.isVoiceProcessingActive
+        )
+        loggedTurnTelemetryForTesting.append(
+            TurnTelemetryLogRecord(
+                mode: mode,
+                turnId: turnId,
+                src: src,
+                tgt: tgt,
+                inChars: inChars,
+                outChars: outChars,
+                empty: empty,
+                fallback: fallback,
+                firstOutMs: firstOutMs,
+                firstAudioMs: firstAudioMs,
+                mtToAudioMs: mtToAudioMs,
+                totalMs: totalMs,
+                underruns: underruns
+            )
+        )
+        if loggedTurnTelemetryForTesting.count > 64 {
+            loggedTurnTelemetryForTesting.removeFirst(loggedTurnTelemetryForTesting.count - 64)
+        }
     }
 
     private func resetSessionTelemetry() {
@@ -2490,8 +2577,9 @@ public final class ConversationViewModel {
         sessionFallbackCount = 0
         sessionVpioFlipCount = 0
         lastObservedVpioState = nil
-        turnTelemetryTurnId = nil
-        resetTurnTelemetryTiming()
+        turnTelemetryById.removeAll(keepingCapacity: true)
+        turnTelemetryOrder.removeAll(keepingCapacity: true)
+        loggedTurnTelemetryForTesting.removeAll(keepingCapacity: true)
     }
 
     private func beginSessionTelemetry(mode: String) {
@@ -2510,13 +2598,6 @@ public final class ConversationViewModel {
             isBluetooth: audioRoute.isBluetoothRoute,
             vpio: vpio
         )
-    }
-
-    private func beginTurnTelemetryIfNeeded(turnId: Int) {
-        if turnTelemetryTurnId != turnId {
-            turnTelemetryTurnId = turnId
-            resetTurnTelemetryTiming()
-        }
     }
 
     private func noteVpioTelemetryIfNeeded() {
@@ -2646,6 +2727,29 @@ public final class ConversationViewModel {
 }
 
 // MARK: - Inbound Audio Fast Path (nonisolated from server receive loop)
+
+private struct TurnTelemetryTiming {
+    var firstInputAtMs: Double = 0
+    var firstOutputAtMs: Double = 0
+    var firstAudioAtMs: Double = 0
+    var startUnderruns: Int = 0
+}
+
+struct TurnTelemetryLogRecord: Equatable, Sendable {
+    let mode: String
+    let turnId: Int
+    let src: String
+    let tgt: String
+    let inChars: Int
+    let outChars: Int
+    let empty: Bool
+    let fallback: Bool
+    let firstOutMs: Int
+    let firstAudioMs: Int
+    let mtToAudioMs: Int
+    let totalMs: Int
+    let underruns: Int
+}
 
 private struct PendingManualFallback: Sendable {
     let speaker: LanguageCode

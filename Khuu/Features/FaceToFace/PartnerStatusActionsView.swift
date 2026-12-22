@@ -172,15 +172,39 @@ public struct PartnerStatusActionsView: View {
     }
 
     public var body: some View {
-        ViewThatFits(in: .horizontal) {
-            headerRow(.full)
-            headerRow(.iconSecondary)
-            headerRow(.iconAll)
-            headerRow(.minimal)
-            compactMenuHeaderRow
+        Group {
+            if showsPrimaryStatusOnly {
+                livePrimaryHeaderRow
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    headerRow(.full)
+                    headerRow(.iconSecondary)
+                    headerRow(.iconAll)
+                    headerRow(.minimal)
+                    compactMenuHeaderRow
+                }
+            }
         }
         .frame(minHeight: 44)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    /// Lightweight single-row header used while Auto Live or manual translation is active.
+    /// No history stepper or turn action chips render in this mode, so running the 5-tier
+    /// `ViewThatFits` on every streaming token is pure layout churn (830 UIKit update-cycle stalls).
+    private var livePrimaryHeaderRow: some View {
+        HStack(spacing: 8) {
+            profileButton(showsName: true)
+
+            if lang != .th {
+                partnerLanguageSegmentedControl
+            }
+
+            Spacer(minLength: 4)
+
+            rightStatusOrActions(.full)
+                .layoutPriority(1)
+        }
     }
 
     private func headerRow(_ tier: HeaderTier) -> some View {
