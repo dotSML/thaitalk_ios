@@ -141,6 +141,7 @@ struct WireSerializationPropertyTests {
         settings.offlineFallbackEnabled = rng.bool()
         settings.autoCarAudioProfile = rng.bool()
         settings.carPlayLiveActivityEnabled = rng.bool()
+        settings.keepScreenAwake = rng.bool()
         settings.partnerProfile = randomPartnerProfile(&rng)
         return settings
     }
@@ -554,6 +555,25 @@ struct WireSerializationPropertyTests {
         #expect(!encoded.contains("\"gemini-4-live\""))
     }
 
+    @Test("UserSettings keepScreenAwake defaults to false for legacy JSON and round-trips true")
+    func keepScreenAwakeBackwardCompatibility() throws {
+        // Legacy payloads created before keepScreenAwake existed omit the key.
+        var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(UserSettings())) as? [String: Any] ?? [:]
+        legacyJSON.removeValue(forKey: "keepScreenAwake")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let legacyDecoded = try JSONDecoder().decode(UserSettings.self, from: legacyData)
+        #expect(legacyDecoded.keepScreenAwake == false)
+
+        // Explicit true must survive encode/decode.
+        var enabled = UserSettings()
+        enabled.keepScreenAwake = true
+        let encoded = try JSONEncoder().encode(enabled)
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: encoded)
+        #expect(decoded.keepScreenAwake == true)
+        let canonical = try PropCheck.canonicalJSON(decoded)
+        #expect(canonical.contains("\"keepScreenAwake\":true"))
+    }
+
     // MARK: - Defensive decoding properties
 
     private static func randomJSONValue(_ rng: inout SeededPRNG, depth: Int = 0) -> Any {
@@ -586,7 +606,7 @@ struct WireSerializationPropertyTests {
         "gatheringAutoClone", "dualRouteOutputPolicy", "dualRouteWearer", "hapticsEnabled",
         "nowPlayingEnabled", // legacy ignored key
         "offlineFallbackEnabled", "autoCarAudioProfile",
-        "carPlayLiveActivityEnabled", "partnerProfile",
+        "carPlayLiveActivityEnabled", "keepScreenAwake", "partnerProfile",
     ]
 
     private static let conversationTurnKeys = [

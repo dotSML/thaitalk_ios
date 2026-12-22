@@ -964,6 +964,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var offlineFallbackEnabled: Bool = true
     public var autoCarAudioProfile: Bool = true
     public var carPlayLiveActivityEnabled: Bool = true
+    public var keepScreenAwake: Bool = false
     public var partnerProfile: PartnerProfile = PartnerProfile()
 
     public init() {}
@@ -994,6 +995,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case offlineFallbackEnabled
         case autoCarAudioProfile
         case carPlayLiveActivityEnabled
+        case keepScreenAwake
         case partnerProfile
     }
 
@@ -1042,6 +1044,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         offlineFallbackEnabled = (try? c.decode(Bool.self, forKey: .offlineFallbackEnabled)) ?? true
         autoCarAudioProfile = (try? c.decode(Bool.self, forKey: .autoCarAudioProfile)) ?? true
         carPlayLiveActivityEnabled = (try? c.decode(Bool.self, forKey: .carPlayLiveActivityEnabled)) ?? true
+        keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? false
         partnerProfile = (try? c.decode(PartnerProfile.self, forKey: .partnerProfile)) ?? PartnerProfile()
     }
 
@@ -1072,6 +1075,7 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(offlineFallbackEnabled, forKey: .offlineFallbackEnabled)
         try c.encode(autoCarAudioProfile, forKey: .autoCarAudioProfile)
         try c.encode(carPlayLiveActivityEnabled, forKey: .carPlayLiveActivityEnabled)
+        try c.encode(keepScreenAwake, forKey: .keepScreenAwake)
         try c.encode(partnerProfile, forKey: .partnerProfile)
     }
 
