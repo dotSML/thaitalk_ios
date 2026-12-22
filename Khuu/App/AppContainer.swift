@@ -345,6 +345,11 @@ public final class AppContainer {
             self.sessionConnection.handleNetworkInterfaceChanged()
             self.walkieRoom.handleNetworkInterfaceChanged()
         }
+        networkMonitor.onForegroundResume = { [weak self] in
+            guard let self else { return }
+            self.sessionConnection.handleForegroundNetworkResume()
+            self.walkieRoom.handleNetworkInterfaceChanged()
+        }
 
         // Only toast genuinely new incoming Walkie messages while outside Walkie screen (never on snapshot loads).
         walkieRoom.onIncomingPartnerMessage = { [weak self] msg in

@@ -841,6 +841,17 @@ public final class SessionConnectionStore {
         }
     }
 
+    func handleForegroundNetworkResume() {
+        guard isAutoLiveActive else { return }
+        ws.updateOptions(buildSessionStartOptions(direction: .auto, turnMode: "auto"))
+        if ws.currentRecoverySnapshot().phase == .connected {
+            ws.probeLiveness()
+        } else {
+            ws.forceReconnect(reason: .networkChanged)
+            syncCarPlaySurfacesHook(true)
+        }
+    }
+
     func handleAudioInterruption(began: Bool, shouldResume: Bool) {
         if began {
             if isAutoLiveActive {

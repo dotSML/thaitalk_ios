@@ -24,12 +24,12 @@ public final class NetworkMonitor {
     public var isOnline: Bool { isConnected }
     public var onBecameOnline: (() -> Void)?
     public var onInterfaceChanged: ((NetworkInterfaceKind) -> Void)?
+    public var onForegroundResume: (() -> Void)?
 
     private struct PathSnapshot: Sendable {
         let satisfied: Bool
         let kind: NetworkInterfaceKind
         let primaryInterfaceName: String
-        let interfaceSignature: String
 
         init(path: NWPath) {
             satisfied = (path.status == .satisfied)
@@ -45,24 +45,24 @@ public final class NetworkMonitor {
                 kind = .other
             }
             let interfaces = path.availableInterfaces
-            primaryInterfaceName = (interfaces.first(where: {
-                $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
-            }) ?? interfaces.first)?.name ?? ""
-            interfaceSignature = interfaces
-                .map { "\(Self.interfaceTypeLabel($0.type)):\($0.name)" }
-                .sorted()
-                .joined(separator: ",")
+            switch kind {
+            case .wifi:
+                primaryInterfaceName = (interfaces.first(where: { $0.type == .wifi }) ?? interfaces.first)?.name ?? ""
+            case .cellular:
+                primaryInterfaceName = (interfaces.first(where: { $0.type == .cellular }) ?? interfaces.first)?.name ?? ""
+            case .wired:
+                primaryInterfaceName = (interfaces.first(where: { $0.type == .wiredEthernet }) ?? interfaces.first)?.name ?? ""
+            case .other:
+                primaryInterfaceName = interfaces.first?.name ?? ""
+            case .offline:
+                primaryInterfaceName = ""
+            }
         }
 
-        private static func interfaceTypeLabel(_ type: NWInterface.InterfaceType) -> String {
-            switch type {
-            case .wifi: return "wifi"
-            case .cellular: return "cellular"
-            case .wiredEthernet: return "wired"
-            case .loopback: return "loopback"
-            case .other: return "other"
-            @unknown default: return "unknown"
-            }
+        init(satisfied: Bool, kind: NetworkInterfaceKind, primaryInterfaceName: String) {
+            self.satisfied = satisfied
+            self.kind = kind
+            self.primaryInterfaceName = primaryInterfaceName
         }
     }
 
@@ -106,10 +106,10 @@ public final class NetworkMonitor {
         let needsSocketRefresh = wasBackgrounded
         wasBackgrounded = false
         // A momentary background suspension can leave a WebSocket half-open while
-        // NWPathMonitor reports no interface change. Re-emit one interface change on
-        // foreground so consumers tear down/reconnect on their cooldown budget.
+        // NWPathMonitor reports no interface change. Signal a foreground resume so
+        // consumers can probe liveness instead of tearing down a healthy socket.
         guard needsSocketRefresh, hasReceivedInitialPath, isConnected else { return }
-        onInterfaceChanged?(interfaceKind)
+        onForegroundResume?()
     }
 
     private func enqueuePathUpdate(_ snapshot: PathSnapshot) {
@@ -127,27 +127,41 @@ public final class NetworkMonitor {
         let wasConnected = isConnected
         let prevKind = interfaceKind
         let prevPrimary = primaryInterfaceName
-        let prevSignature = lastInterfaceSignature
         let isFirstPath = !hasReceivedInitialPath
         hasReceivedInitialPath = true
         isConnected = snapshot.satisfied
         interfaceKind = snapshot.kind
         primaryInterfaceName = snapshot.primaryInterfaceName
-        lastInterfaceSignature = snapshot.interfaceSignature
 
         guard !isFirstPath else { return }
 
         if !wasConnected && snapshot.satisfied {
             onBecameOnline?()
-        } else if snapshot.satisfied &&
+        } else if wasConnected && snapshot.satisfied &&
                     (prevKind != snapshot.kind ||
-                     prevPrimary != snapshot.primaryInterfaceName ||
-                     prevSignature != snapshot.interfaceSignature) {
+                     prevPrimary != snapshot.primaryInterfaceName) {
             onInterfaceChanged?(snapshot.kind)
         }
     }
 
-    private var lastInterfaceSignature: String = ""
+    /// Test seam: applies a deterministic path snapshot without waiting for NWPathMonitor debounce.
+    internal func applyPathSnapshotForTesting(
+        satisfied: Bool,
+        kind: NetworkInterfaceKind,
+        primaryInterfaceName: String
+    ) {
+        applyPath(PathSnapshot(
+            satisfied: satisfied,
+            kind: kind,
+            primaryInterfaceName: primaryInterfaceName
+        ))
+    }
+
+    /// Test seam: simulates background -> foreground resume without UIApplication notifications.
+    internal func simulateForegroundResumeForTesting() {
+        wasBackgrounded = true
+        handleWillEnterForeground()
+    }
 
     /// Waits briefly for the first NWPathMonitor snapshot, which is debounced, so cold-start
     /// actions do not misclassify the device as offline before any path has arrived.

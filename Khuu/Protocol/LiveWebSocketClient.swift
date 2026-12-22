@@ -87,7 +87,7 @@ public struct LiveSessionStartOptions: Sendable {
     }
 }
 
-public enum LiveReconnectReason: Sendable, Equatable {
+public enum LiveReconnectReason: String, Sendable, Equatable {
     case userRequested
     case watchdog
     case serverConfigChanged
@@ -115,12 +115,16 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     func sendAudioPCM16(_ pcm16LE: Data)
     func currentRecoverySnapshot() -> WebSocketRecoverySnapshot
     func outboundBufferHealth() -> OutboundBufferHealth
+    func probeLiveness()
 }
 
 public extension LiveWebSocketProviding {
     func forceReconnect(reason: LiveReconnectReason) {
         forceReconnect()
     }
+
+    /// Default no-op liveness probe so existing fakes/mocks compile unchanged.
+    func probeLiveness() {}
 
     var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? {
         get { nil }
@@ -158,12 +162,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     private static let maxBufferedOutboundFrames = ManualTurnResilience.reconnectAudioMaxFrames
     private static let maxBufferedOutboundBytes = ManualTurnResilience.reconnectAudioMaxBytes
     private static let maxBufferedAudioDurationMs = ManualTurnResilience.reconnectAudioMaxDurationMs
+    private static let livenessProbeRecentFrameWindowSeconds: Double = 5.0
+    private static let livenessProbeTimeoutSeconds: Double = 3.5
 
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
         var receiveLoopTask: Task<Void, Never>?
         var pingLoopTask: Task<Void, Never>?
         var handshakeWatchdogTask: Task<Void, Never>?
+        var livenessProbeTask: Task<Void, Never>?
         var lastPingSentUptime: TimeInterval = 0
         var awaitingPongSinceUptime: TimeInterval? = nil
         var lastFrameReceivedUptime: TimeInterval = 0
@@ -347,6 +354,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             Task<Void, Never>?,
             Task<Void, Never>?,
             Task<Void, Never>?,
+            Task<Void, Never>?,
             Task<Void, Never>?
         ) = lock.withLock { state in
             state.activeGeneration &+= 1
@@ -378,18 +386,21 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let p = state.pingLoopTask
             let h = state.handshakeWatchdogTask
             let s = state.reconnectSleepTask
+            let l = state.livenessProbeTask
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
             state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
-            return (state.activeGeneration, t, r, p, h, s)
+            state.livenessProbeTask = nil
+            return (state.activeGeneration, t, r, p, h, s, l)
         }
-        let (gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep) = info
+        let (gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep, oldLiveness) = info
         oldSleep?.cancel()
         oldRecv?.cancel()
         oldPing?.cancel()
         oldWatchdog?.cancel()
+        oldLiveness?.cancel()
         oldTask?.cancel(with: .normalClosure, reason: nil)
         emitRecoverySnapshot(
             Self.recoverySnapshot(phase: .connecting, attempt: 0),
@@ -412,10 +423,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         (@Sendable (WebSocketRecoverySnapshot) -> Void)?,
         WebSocketRecoverySnapshot
     ) {
-        let (generation, task, recv, ping, watchdog, sleepTask, recoveryCb) = lock.withLock {
+        let (generation, task, recv, ping, watchdog, sleepTask, livenessTask, recoveryCb) = lock.withLock {
             state -> (
                 UInt64,
                 URLSessionWebSocketTask?,
+                Task<Void, Never>?,
                 Task<Void, Never>?,
                 Task<Void, Never>?,
                 Task<Void, Never>?,
@@ -446,18 +458,21 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let p = state.pingLoopTask
             let h = state.handshakeWatchdogTask
             let s = state.reconnectSleepTask
+            let l = state.livenessProbeTask
             let recoveryCb = state.onRecoveryStateChange
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
             state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
-            return (state.activeGeneration, t, r, p, h, s, recoveryCb)
+            state.livenessProbeTask = nil
+            return (state.activeGeneration, t, r, p, h, s, l, recoveryCb)
         }
         sleepTask?.cancel()
         recv?.cancel()
         ping?.cancel()
         watchdog?.cancel()
+        livenessTask?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
         return (generation, recoveryCb, Self.recoverySnapshot(phase: .idle, attempt: 0))
     }
@@ -467,6 +482,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         let retryInfo: (
             LiveSessionStartOptions,
             UInt64,
+            Task<Void, Never>?,
             Task<Void, Never>?
         )? = lock.withLock { state in
             guard !state.isExplicitlyClosed,
@@ -478,7 +494,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let opts = state.optionsProvider?() ?? fallback
             state.lastOptions = opts
             let sleepTask = state.reconnectSleepTask
+            let livenessTask = state.livenessProbeTask
             state.reconnectSleepTask = nil
+            state.livenessProbeTask = nil
             state.reconnectAttempt = 0
             state.connectedAtUptime = 0
             state.socketOpenedAtUptime = 0
@@ -492,10 +510,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             // Keep bounded outbound PCM/manual boundaries so a transient network return
             // resumes the in-flight utterance instead of discarding it.
             state.activeGeneration &+= 1
-            return (opts, state.activeGeneration, sleepTask)
+            return (opts, state.activeGeneration, sleepTask, livenessTask)
         }
-        guard let (opts, gen, sleepTask) = retryInfo else { return }
+        guard let (opts, gen, sleepTask, livenessTask) = retryInfo else { return }
         sleepTask?.cancel()
+        livenessTask?.cancel()
         emitRecoverySnapshot(
             Self.recoverySnapshot(phase: .reconnecting, attempt: 0),
             generation: gen
@@ -513,6 +532,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             LiveSessionStartOptions,
             UInt64,
             URLSessionWebSocketTask?,
+            Task<Void, Never>?,
             Task<Void, Never>?,
             Task<Void, Never>?,
             Task<Void, Never>?,
@@ -559,11 +579,13 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             let oldPing = state.pingLoopTask
             let oldWatchdog = state.handshakeWatchdogTask
             let oldSleep = state.reconnectSleepTask
+            let oldLiveness = state.livenessProbeTask
             state.task = nil
             state.receiveLoopTask = nil
             state.pingLoopTask = nil
             state.handshakeWatchdogTask = nil
             state.reconnectSleepTask = nil
+            state.livenessProbeTask = nil
             state.awaitingPongSinceUptime = nil
             state.lastFrameReceivedUptime = 0
             state.binaryAudioNegotiated = false
@@ -591,16 +613,18 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 oldPing,
                 oldWatchdog,
                 oldSleep,
+                oldLiveness,
                 state.onReconnecting
             )
         }
-        guard let (opts, gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep, onReconnecting) = info else {
+        guard let (opts, gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep, oldLiveness, onReconnecting) = info else {
             return
         }
         oldSleep?.cancel()
         oldRecv?.cancel()
         oldPing?.cancel()
         oldWatchdog?.cancel()
+        oldLiveness?.cancel()
         oldTask?.cancel(with: .goingAway, reason: nil)
         emitRecoverySnapshot(
             Self.recoverySnapshot(phase: .reconnecting, attempt: 1),
@@ -609,7 +633,90 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         if isGenerationCurrent(gen, requireOpen: true) {
             onReconnecting?(1)
         }
+        logger.notice("Live WS force reconnect (reason=\(reason.rawValue, privacy: .public))")
         openSocket(options: opts, generation: gen)
+    }
+
+    /// Foreground/network-resume liveness probe: skips healthy sockets that recently received
+    /// traffic, pings idle connected sockets and tears down only if no inbound frame arrives
+    /// within `livenessProbeTimeoutSeconds`.
+    public func probeLiveness() {
+        enum ProbeAction {
+            case none
+            case reconnectIfAuto
+            case sendPing(URLSessionWebSocketTask, UInt64, TimeInterval)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let action: ProbeAction = lock.withLock { state in
+            if state.isExplicitlyClosed { return .none }
+            guard let task = state.task else {
+                if state.lastOptions?.turnMode == "auto" {
+                    return .reconnectIfAuto
+                }
+                return .none
+            }
+            if state.awaitingReady { return .none }
+            if state.lastFrameReceivedUptime > 0,
+               (now - state.lastFrameReceivedUptime) < Self.livenessProbeRecentFrameWindowSeconds {
+                return .none
+            }
+            if state.livenessProbeTask != nil { return .none }
+            state.lastPingSentUptime = now
+            if state.awaitingPongSinceUptime == nil {
+                state.awaitingPongSinceUptime = now
+            }
+            return .sendPing(task, state.activeGeneration, now)
+        }
+        switch action {
+        case .none:
+            return
+        case .reconnectIfAuto:
+            forceReconnect(reason: .networkChanged)
+            return
+        case .sendPing(let task, let generation, let sentAt):
+            let probeBox = TaskBox(task)
+            let probeTask = Task<Void, Never> { [weak self] in
+                try? await Task.sleep(for: .seconds(Self.livenessProbeTimeoutSeconds))
+                guard !Task.isCancelled, let self else { return }
+                let shouldCancel = self.lock.withLock { state -> Bool in
+                    guard state.activeGeneration == generation else { return false }
+                    if state.task === probeBox.task {
+                        state.livenessProbeTask = nil
+                    }
+                    guard !state.isExplicitlyClosed,
+                          state.task === probeBox.task,
+                          state.lastFrameReceivedUptime < sentAt else {
+                        return false
+                    }
+                    return true
+                }
+                if shouldCancel {
+                    self.logger.warning("Live WS liveness probe timed out after \(Self.livenessProbeTimeoutSeconds)s; forcing reconnect")
+                    probeBox.task.cancel(with: .goingAway, reason: nil)
+                }
+            }
+            let stored = lock.withLock { state -> Bool in
+                guard state.activeGeneration == generation,
+                      !state.isExplicitlyClosed,
+                      state.task === task,
+                      state.livenessProbeTask == nil else {
+                    return false
+                }
+                state.livenessProbeTask = probeTask
+                return true
+            }
+            guard stored else {
+                probeTask.cancel()
+                return
+            }
+            if let pingText = try? ClientLiveFrame.ping.encodeJSON() {
+                task.send(.string(pingText)) { [weak self] err in
+                    if let err {
+                        self?.handleSendError(err, task: probeBox.task, generation: generation)
+                    }
+                }
+            }
+        }
     }
 
     /// Thread-safe wrapper allowing `URLSessionWebSocketTask` to cross `@Sendable` closure boundaries.
@@ -1510,6 +1617,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             }
             state.pingLoopTask?.cancel()
             state.pingLoopTask = nil
+            state.livenessProbeTask?.cancel()
+            state.livenessProbeTask = nil
             state.handshakeWatchdogTask?.cancel()
             state.handshakeWatchdogTask = nil
             state.awaitingPongSinceUptime = nil

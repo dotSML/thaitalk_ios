@@ -119,6 +119,8 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var updatedOptions: [LiveSessionStartOptions] = []
         var sentFrames: [ClientLiveFrame] = []
         var forceReconnectCount: Int = 0
+        var forceReconnectReasons: [LiveReconnectReason] = []
+        var probeLivenessCount: Int = 0
         var emitLifecycleRecoverySnapshots: Bool = false
     }
 
@@ -157,6 +159,8 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var updatedOptions: [LiveSessionStartOptions] { lock.withLockUnchecked { $0.updatedOptions } }
     var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
     var forceReconnectCount: Int { lock.withLockUnchecked { $0.forceReconnectCount } }
+    var forceReconnectReasons: [LiveReconnectReason] { lock.withLockUnchecked { $0.forceReconnectReasons } }
+    var probeLivenessCount: Int { lock.withLockUnchecked { $0.probeLivenessCount } }
     var emitLifecycleRecoverySnapshots: Bool {
         get { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots } }
         set { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots = newValue } }
@@ -201,6 +205,15 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     func reconnectNowIfWaiting() {}
     func forceReconnect() {
         lock.withLockUnchecked { $0.forceReconnectCount += 1 }
+    }
+    func forceReconnect(reason: LiveReconnectReason) {
+        lock.withLockUnchecked {
+            $0.forceReconnectCount += 1
+            $0.forceReconnectReasons.append(reason)
+        }
+    }
+    func probeLiveness() {
+        lock.withLockUnchecked { $0.probeLivenessCount += 1 }
     }
     func send(_ frame: ClientLiveFrame) {
         lock.withLockUnchecked { $0.sentFrames.append(frame) }
@@ -2140,6 +2153,49 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertFalse(vm.isAutoLiveActive)
         XCTAssertGreaterThan(env.engine.stopAllCount, stopAllBefore)
+    }
+
+    // MARK: - Sprint 15: Foreground liveness probe
+
+    func testForegroundResumeProbesConnectedSocketInsteadOfReconnecting() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected, attempt: 0))
+        let forceBefore = env.ws.forceReconnectCount
+        let probeBefore = env.ws.probeLivenessCount
+        let updatedBefore = env.ws.updatedOptions.count
+
+        vm.sessionConnection.handleForegroundNetworkResume()
+
+        XCTAssertEqual(env.ws.probeLivenessCount, probeBefore + 1)
+        XCTAssertEqual(env.ws.forceReconnectCount, forceBefore)
+        XCTAssertEqual(env.ws.forceReconnectReasons, [])
+        XCTAssertEqual(env.ws.updatedOptions.count, updatedBefore + 1)
+    }
+
+    func testForegroundResumeForceReconnectsWhenPausedOrOffline() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(
+            phase: .offline,
+            attempt: 5,
+            maxAttempts: 5,
+            message: "You're offline. Waiting for network."
+        ))
+        let forceBefore = env.ws.forceReconnectCount
+        let probeBefore = env.ws.probeLivenessCount
+
+        vm.sessionConnection.handleForegroundNetworkResume()
+
+        XCTAssertEqual(env.ws.forceReconnectCount, forceBefore + 1)
+        XCTAssertEqual(env.ws.forceReconnectReasons.last, .networkChanged)
+        XCTAssertEqual(env.ws.probeLivenessCount, probeBefore)
     }
 
     // MARK: - Sprint 3 Issue 7: Double-tap Stop Live & scheduled restart race
