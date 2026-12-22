@@ -3242,4 +3242,77 @@ final class ConversationViewModelTests: XCTestCase {
         )
     }
 
+    func testReconnectReadyPreservesCumulativeWsReconnectCountAndResetsForFreshSession() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
+        let initialConnectBaseline = vm.connectAttemptStartedAtUptimeMsForTesting
+        XCTAssertGreaterThan(initialConnectBaseline, 0)
+
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
+        XCTAssertGreaterThanOrEqual(vm.lastSessionReadyHandshakeMsForTesting ?? -1, 0)
+
+        // Reconnect #1 followed by ready: per-attempt counter resets, cumulative count persists.
+        env.ws.onReconnecting?(1)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.diagnostics.reconnectAttempts, 1)
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 1)
+        XCTAssertGreaterThan(
+            vm.connectAttemptStartedAtUptimeMsForTesting,
+            initialConnectBaseline,
+            "Reconnect must rebase the handshake baseline to the new connect attempt"
+        )
+
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            vm.diagnostics.reconnectAttempts,
+            0,
+            "ready must reset the per-attempt reconnectAttempts counter"
+        )
+        XCTAssertEqual(
+            vm.diagnostics.wsReconnectCount,
+            1,
+            "Cumulative wsReconnectCount must survive ready for session_end telemetry"
+        )
+        XCTAssertGreaterThanOrEqual(vm.lastSessionReadyHandshakeMsForTesting ?? -1, 0)
+
+        // Reconnect #2 followed by ready: cumulative count continues to accumulate.
+        env.ws.onReconnecting?(2)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 2)
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.diagnostics.reconnectAttempts, 0)
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 2)
+
+        // Ending the session and starting a fresh one must start reconnect telemetry from 0.
+        vm.stopLiveSession()
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
+        XCTAssertGreaterThan(vm.connectAttemptStartedAtUptimeMsForTesting, 0)
+    }
+
 }

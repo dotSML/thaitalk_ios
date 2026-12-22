@@ -69,6 +69,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private var sessionTelemetryActive = false
     @ObservationIgnored private var sessionTelemetryGathering = false
     @ObservationIgnored private var sessionStartedAtUptimeMs: Double = 0
+    @ObservationIgnored private var connectAttemptStartedAtUptimeMs: Double = 0
     @ObservationIgnored private var sessionTurnCount: Int = 0
     @ObservationIgnored private var sessionEmptyTurnCount: Int = 0
     @ObservationIgnored private var sessionFallbackCount: Int = 0
@@ -77,9 +78,14 @@ public final class ConversationViewModel {
     @ObservationIgnored private var turnTelemetryById: [Int: TurnTelemetryTiming] = [:]
     @ObservationIgnored private var turnTelemetryOrder: [Int] = []
     @ObservationIgnored internal var loggedTurnTelemetryForTesting: [TurnTelemetryLogRecord] = []
+    @ObservationIgnored internal var lastSessionReadyHandshakeMsForTesting: Int?
 
     internal var trackedTurnTelemetryCountForTesting: Int {
         turnTelemetryById.count
+    }
+
+    internal var connectAttemptStartedAtUptimeMsForTesting: Double {
+        connectAttemptStartedAtUptimeMs
     }
 
     // MARK: - Facade State Forwarding
@@ -1040,7 +1046,7 @@ public final class ConversationViewModel {
         let telemetryTurns = sessionTurnCount
         let telemetryEmptyTurns = sessionEmptyTurnCount
         let telemetryFallbacks = sessionFallbackCount
-        let telemetryReconnects = diagnostics.reconnectAttempts
+        let telemetryReconnects = diagnostics.wsReconnectCount
         let telemetryUnderruns = diagnostics.playbackUnderrunCount
         let telemetryVpioFlips = sessionVpioFlipCount
         let telemetryGathering = sessionTelemetryGathering
@@ -1453,6 +1459,7 @@ public final class ConversationViewModel {
                 self.diagnostics.isStreamStalled = false
                 self.diagnostics.reconnectAttempts = attempt
                 self.diagnostics.wsReconnectCount += 1
+                self.connectAttemptStartedAtUptimeMs = self.telemetryNowMs()
                 self.turnBuffer.clear()
                 self.activeTurns = []
                 self.transcriptStage.resetTurnSignatures()
@@ -1683,9 +1690,13 @@ public final class ConversationViewModel {
                         outputIsolated: sessionConnection.isIsolatedEarbudRoute
                     )
                 )
-                let handshakeMs = sessionStartedAtUptimeMs > 0
-                    ? Int(max(0, telemetryNowMs() - sessionStartedAtUptimeMs).rounded())
+                let handshakeBaselineMs = connectAttemptStartedAtUptimeMs > 0
+                    ? connectAttemptStartedAtUptimeMs
+                    : sessionStartedAtUptimeMs
+                let handshakeMs = handshakeBaselineMs > 0
+                    ? Int(max(0, telemetryNowMs() - handshakeBaselineMs).rounded())
                     : -1
+                lastSessionReadyHandshakeMsForTesting = handshakeMs
                 KhuuUsageTelemetry.logSessionReady(
                     mode: liveMode ?? "unknown",
                     handshakeMs: handshakeMs,
@@ -2589,6 +2600,7 @@ public final class ConversationViewModel {
         sessionTelemetryActive = false
         sessionTelemetryGathering = false
         sessionStartedAtUptimeMs = 0
+        connectAttemptStartedAtUptimeMs = 0
         sessionTurnCount = 0
         sessionEmptyTurnCount = 0
         sessionFallbackCount = 0
@@ -2607,6 +2619,8 @@ public final class ConversationViewModel {
         sessionTelemetryActive = true
         sessionTelemetryGathering = gathering
         sessionStartedAtUptimeMs = nowMs
+        connectAttemptStartedAtUptimeMs = nowMs
+        diagnostics.wsReconnectCount = 0
         lastObservedVpioState = vpio
         KhuuUsageTelemetry.logSessionStart(
             mode: mode,
