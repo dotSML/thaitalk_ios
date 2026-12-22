@@ -2927,6 +2927,28 @@
         }
       }
     },
+    "pane.liveSettings.keepScreenAwakeLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Screen Awake"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoia ekraan ärkvel"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดหน้าจอค้างไว้"
+          }
+        }
+      }
+    },
     "pane.liveSettings.liveActivityLabel": {
       "localizations": {
         "en": {

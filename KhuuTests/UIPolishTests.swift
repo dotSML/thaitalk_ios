@@ -41,6 +41,7 @@ final class UIPolishTests: XCTestCase {
                 XCTAssertFalse(copy.moreActionsAria.isEmpty)
                 XCTAssertFalse(copy.copyTurnLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.iosSectionLabel.isEmpty)
+                XCTAssertFalse(copy.liveSettings.keepScreenAwakeLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceAppleOfflineLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceGeminiLiveTranslateLabel.isEmpty)
                 XCTAssertEqual(copy.appearanceSystem.isEmpty, false)
@@ -544,6 +545,7 @@ final class UIPolishTests: XCTestCase {
                 spine.a11yValueActive, spine.a11yValueInactive,
                 spine.a11yValueMuted, spine.a11yValueUnmuted,
                 spine.a11yValuePaired, spine.a11yValueUnpaired,
+                spine.keepScreenAwakeLabel,
             ]
             for value in spineStrings {
                 XCTAssertFalse(value.isEmpty, "Empty spine accessibility copy for \(lang)")

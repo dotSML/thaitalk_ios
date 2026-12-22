@@ -200,7 +200,9 @@ public struct FaceToFaceScreen: View {
             onToggleGathering: { vm.setGatheringMode(!vm.settings.gatheringMode) },
             onOpenWalkie: onOpenWalkie,
             onOpenServerSettings: onOpenServerSettings,
-            onClearTurns: { showClearConfirm = true }
+            onClearTurns: { showClearConfirm = true },
+            keepScreenAwake: vm.settings.keepScreenAwake,
+            onToggleKeepScreenAwake: { vm.toggleKeepScreenAwake() }
         )
     }
 

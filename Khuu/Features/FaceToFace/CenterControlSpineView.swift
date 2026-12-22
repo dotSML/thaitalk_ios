@@ -33,6 +33,7 @@ public struct CenterControlSpineView: View {
     public let walkieRoomPaired: Bool
     public let hasTurns: Bool
     public let hapticsEnabled: Bool
+    public let keepScreenAwake: Bool
     private let copy: SpineCopy
 
     public let onCycleTone: () -> Void
@@ -46,6 +47,7 @@ public struct CenterControlSpineView: View {
     public let onOpenWalkie: () -> Void
     public let onOpenServerSettings: () -> Void
     public let onClearTurns: () -> Void
+    public let onToggleKeepScreenAwake: () -> Void
 
     public init(
         mainLang: LanguageCode,
@@ -77,7 +79,9 @@ public struct CenterControlSpineView: View {
         onToggleGathering: @escaping () -> Void,
         onOpenWalkie: @escaping () -> Void,
         onOpenServerSettings: @escaping () -> Void,
-        onClearTurns: @escaping () -> Void
+        onClearTurns: @escaping () -> Void,
+        keepScreenAwake: Bool = false,
+        onToggleKeepScreenAwake: @escaping () -> Void = {}
     ) {
         self.mainLang = mainLang
         self.partnerLang = partnerLang
@@ -98,6 +102,7 @@ public struct CenterControlSpineView: View {
         self.walkieRoomPaired = walkieRoomPaired
         self.hasTurns = hasTurns
         self.hapticsEnabled = hapticsEnabled
+        self.keepScreenAwake = keepScreenAwake
         self.copy = SpineCopy.make(
             mainLang: mainLang,
             tone: tone,
@@ -118,6 +123,7 @@ public struct CenterControlSpineView: View {
         self.onOpenWalkie = onOpenWalkie
         self.onOpenServerSettings = onOpenServerSettings
         self.onClearTurns = onClearTurns
+        self.onToggleKeepScreenAwake = onToggleKeepScreenAwake
     }
 
     private var autoLiveValue: String {
@@ -596,6 +602,9 @@ public struct CenterControlSpineView: View {
                     systemImage: sideBySide ? "rectangle.split.1x2" : "rectangle.split.2x1"
                 )
             }
+            Toggle(isOn: Binding(get: { keepScreenAwake }, set: { _ in onToggleKeepScreenAwake() })) {
+                Label(copy.keepScreenAwakeLabel, systemImage: keepScreenAwake ? "sun.max.fill" : "sun.max")
+            }
             if hasTurns && !isAutoLiveActive {
                 Divider()
                 Button(role: .destructive, action: onClearTurns) {
@@ -648,7 +657,7 @@ public struct CenterControlSpineView: View {
                     VStack(spacing: 5) {
                         if isAutoLiveActive {
                             if liveState == .connecting || liveState == .reconnecting {
-                                ProgressView().controlSize(.mini).tint(.white)
+                                PulsingDot(color: .white, size: 7)
                                 Text(copy.autoLiveConnecting)
                                     .font(.caption2.weight(.bold))
                                     .minimumScaleFactor(0.75)
@@ -672,7 +681,7 @@ public struct CenterControlSpineView: View {
                     HStack(spacing: 7) {
                         if isAutoLiveActive {
                             if liveState == .connecting || liveState == .reconnecting {
-                                ProgressView().controlSize(.mini).tint(.white)
+                                PulsingDot(color: .white, size: 7)
                                 Text(copy.autoLiveConnecting)
                                     .font(.subheadline.weight(.bold))
                                     .atomicLabel()

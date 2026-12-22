@@ -225,6 +225,9 @@ public struct GatheringScreen: View {
                         systemImage: colorScheme == .dark ? "sun.max.fill" : "moon.fill"
                     )
                 }
+                Toggle(isOn: Binding(get: { vm.settings.keepScreenAwake }, set: { _ in vm.toggleKeepScreenAwake() })) {
+                    Label(spineCopy.keepScreenAwakeLabel, systemImage: vm.settings.keepScreenAwake ? "sun.max.fill" : "sun.max")
+                }
                 if !vm.transcriptStage.turns.isEmpty || !vm.transcriptStage.gatheringSpeakers.isEmpty {
                     Divider()
                     Button(role: .destructive) {

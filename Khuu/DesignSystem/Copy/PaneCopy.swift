@@ -44,6 +44,7 @@ public struct PaneCopy: Sendable {
         public let serverDevConfigDisabledNote: String
         public let iosSectionLabel: String
         public let hapticCuesLabel: String
+        public let keepScreenAwakeLabel: String
         public let liveActivityLabel: String
         public let autoCarProfileLabel: String
         public let offlineFallbackLabel: String
@@ -568,6 +569,7 @@ public struct PaneCopy: Sendable {
             serverDevConfigDisabledNote: String(localized: "pane.liveSettings.serverDevConfigDisabledNote", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             iosSectionLabel: String(localized: "pane.liveSettings.iosSectionLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             hapticCuesLabel: String(localized: "pane.liveSettings.hapticCuesLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            keepScreenAwakeLabel: String(localized: "pane.liveSettings.keepScreenAwakeLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             liveActivityLabel: String(localized: "pane.liveSettings.liveActivityLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             autoCarProfileLabel: String(localized: "pane.liveSettings.autoCarProfileLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             offlineFallbackLabel: String(localized: "pane.liveSettings.offlineFallbackLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
