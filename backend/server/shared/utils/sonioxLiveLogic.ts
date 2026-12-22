@@ -1768,6 +1768,11 @@ export class SonioxLiveTurnAssembler {
 const STANDALONE_HESITATION_FILLER_RE =
   /^(?:uh+|um+|er+|err+|hm+|hmm+|mm+|ah+|oh+|เอ่อ+|อ่า+|ฮึ|อะ|อ่ะ|ee+|öö+|äh+)[.!?…]*$/i;
 
+export function isStandaloneHesitationFiller(cleanedText: string): boolean {
+  const trimmed = cleanedText.replace(/\s+/g, ' ').trim();
+  return STANDALONE_HESITATION_FILLER_RE.test(trimmed);
+}
+
 // Natural Thai/English conversational backchannels ("เออ" = yeah/right, "อือ/อืม", "หืม?", "uh-huh"):
 // only drop when calibrated ASR confidence is low (< 0.65), preserving clear spoken replies.
 const STANDALONE_BORDERLINE_BACKCHANNEL_RE =
@@ -1797,7 +1802,7 @@ export function isLowConfidenceAutoNoiseFragment(
   if (turnMode !== 'auto') return false;
   const trimmed = cleanedText.replace(/\s+/g, ' ').trim();
   if (!trimmed) return true;
-  if (STANDALONE_HESITATION_FILLER_RE.test(trimmed)) {
+  if (isStandaloneHesitationFiller(trimmed)) {
     return true;
   }
 

@@ -8362,7 +8362,7 @@ test('Cross-matrix: gemini-4-live uses streaming streamNativeSpeech for silent-t
   }
 });
 
-test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF) and devTelemetry dropReason for phantom & echo drops', async () => {
+test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF) and devTelemetry dropReason for phantom, echo, oscillation, & hesitation drops', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
@@ -8576,6 +8576,35 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
       () => droppedTelemetries.some((t) => t.dropReason === 'echo-oscillation'),
       2_000,
       'echo-oscillation drop telemetry'
+    );
+
+    // Turn 6: high-confidence standalone hesitation filler must be labeled
+    // 'hesitation-filler' instead of 'low-conf'.
+    droppedTelemetries.length = 0;
+    requireWs(sttWs, 'STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'hmm',
+            is_final: true,
+            language: 'en',
+            confidence: 0.96,
+            start_ms: 8000,
+            end_ms: 8600,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => droppedTelemetries.some((t) => t.dropReason === 'hesitation-filler'),
+      2_000,
+      'hesitation-filler drop telemetry'
+    );
+    assert.equal(
+      droppedTelemetries.some((t) => t.dropReason === 'low-conf'),
+      false,
+      'high-confidence hesitation filler must not be labeled low-conf'
     );
   } finally {
     controller?.close();
@@ -13189,6 +13218,182 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     globalThis.fetch = origFetch;
     if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    cleanup();
+    for (const ws of sttWss.clients) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    sttWss.close();
+    await closeServer(sttServer);
+    await closeServer(server);
+  }
+});
+
+test('Echo oscillation breaker marks echoDrop on turn telemetry and increments session_end echoDrops once', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const sttServer = http.createServer();
+  const sttWss = new WebSocketServer({ noServer: true });
+  let sttSocket: WebSocket | null = null;
+  sttServer.on('upgrade', (_req, socket, head) => {
+    sttWss.handleUpgrade(_req, socket, head, (ws) => {
+      sttSocket = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const sttPort = await listenEphemeral(sttServer);
+  const port = await listenEphemeral(server);
+
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'test_live_telemetry_key',
+    connectUnified: async (opts) =>
+      connectUnifiedLiveBridge({
+        ...opts,
+        sttCandidateUrls: [`ws://127.0.0.1:${sttPort}/transcribe-websocket`],
+        streamTextTranslation: async (p) => {
+          const reply = 'สวัสดีครับ';
+          p.onTextDelta(reply);
+          return {
+            producedOutput: true,
+            fullText: reply,
+            model: 'gemini-4-helium',
+            usedFallback: false,
+            ttftMs: 5,
+            durationMs: 10,
+          };
+        },
+        streamNativeSpeech: async (p) => {
+          p.onAudioChunk(makeFakePcmBase64(9600, 0x2b));
+          return {
+            emittedAudio: true,
+            totalBytes: 9600,
+            chunkCount: 1,
+            model: 'gemini-3.8-flash-tts',
+          };
+        },
+        params: {
+          ...opts.params,
+          devConfig: {
+            ...(opts.params.devConfig ?? {}),
+            echoGuardEnabled: false,
+          },
+        },
+      }),
+  });
+
+  const parseTelemetry = (line: string) =>
+    JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>;
+  const telemetryEvents = (event: string) =>
+    telemetryLines
+      .map(parseTelemetry)
+      .filter((entry) => entry.event === event);
+
+  try {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live-translate?liveModel=gemini-4-helium&liveTts=gemini-3.8-tts&direction=auto&turnMode=auto&binaryAudio=1&binaryTts=1`
+    );
+    let ready = false;
+    ws.on('message', (raw) => {
+      const text = wsRawDataToUtf8(raw);
+      if (!text.startsWith('{')) return;
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (parsed.type === 'ready') ready = true;
+    });
+
+    await waitForCondition(() => ready, 2_000, 'ready frame');
+    await waitForCondition(() => sttSocket !== null, 2_000, 'STT socket');
+    const stt = requireWs(sttSocket, 'STT');
+
+    // Turn 1: speak and produce audible Thai output so the oscillation breaker
+    // remembers the spoken output.
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Hello there', is_final: true, language: 'en' },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => telemetryEvents('turn').length >= 1,
+      2_500,
+      'first turn usage telemetry'
+    );
+
+    // Turn 2: feed Turn 1's spoken Thai output straight back into STT.
+    // With the echo guard disabled the oscillation circuit breaker must drop it.
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'สวัสดีครับ',
+            is_final: true,
+            language: 'th',
+            confidence: 0.88,
+            start_ms: 2000,
+            end_ms: 3200,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => telemetryEvents('turn').length >= 2,
+      2_500,
+      'oscillation drop turn usage telemetry'
+    );
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close(1000);
+    });
+    await waitForCondition(
+      () => telemetryEvents('session_end').length === 1,
+      2_000,
+      'session_end telemetry'
+    );
+
+    const turns = telemetryEvents('turn');
+    assert.equal(turns.length, 2);
+    assert.equal(
+      turns.filter((turn) => turn.echoDrop === true).length,
+      1,
+      'only the oscillation-breaker turn must be marked echoDrop=true'
+    );
+    const secondTurn = turns[1]!;
+    assert.equal(secondTurn.echoDrop, true);
+    assert.equal(secondTurn.empty, true);
+    const sessionEnd = telemetryEvents('session_end')[0]!;
+    assert.equal(
+      sessionEnd.echoDrops,
+      1,
+      'oscillation breaker drop must increment session_end echoDrops exactly once'
+    );
+  } finally {
+    console.info = origConsoleInfo;
     if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
     else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
     cleanup();

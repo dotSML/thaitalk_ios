@@ -77,6 +77,7 @@ import {
   SonioxSessionContextTracker,
   buildSonioxLiveStartConfig,
   isLowConfidenceAutoNoiseFragment,
+  isStandaloneHesitationFiller,
   resolveLaneAwareTurnLanguages,
   restoreMissingQuestionMark,
   type AutoTurnCoalesceTuning,
@@ -1798,6 +1799,11 @@ export async function connectUnifiedLiveBridge(
         enableRatePhantomGate: devConfig.enableRatePhantomGate,
         phantomFilterConfidence: devConfig.phantomFilterConfidence,
       });
+    const isHesitationFiller =
+      !isForeignOrNoise &&
+      !isRatePhantom &&
+      params.turnMode === 'auto' &&
+      isStandaloneHesitationFiller(cleanedOriginal);
 
     if (isForeignOrNoise || isRatePhantom || isLowConfNoise) {
       const dropReason = !rawCleaned
@@ -1810,6 +1816,8 @@ export async function connectUnifiedLiveBridge(
         ? 'foreign-noise'
         : isRatePhantom
         ? 'rate-phantom'
+        : isHesitationFiller
+        ? 'hesitation-filler'
         : 'low-conf';
       console.info(
         `[UnifiedLiveBridge] Dropped turn ${turnId} (${lane ?? 'all'}, ${cleanedOriginal.length} chars, conf=${confLabel}, reason=${dropReason}).`
@@ -1869,6 +1877,10 @@ export async function connectUnifiedLiveBridge(
             targetLang: langs.targetLang,
             echoFiltered: true,
           });
+          if (!echoDroppedTurnIds.has(turnId)) {
+            echoDroppedTurnIds.add(turnId);
+            usageStats.echoDrops += 1;
+          }
           engageSimultaneousEchoHold(now);
           emitHealthEvent({
             code: 'echo_leak',
@@ -2198,8 +2210,10 @@ export async function connectUnifiedLiveBridge(
           ...(langs ?? {}),
           echoFiltered: true,
         });
-        echoDroppedTurnIds.add(turnId);
-        usageStats.echoDrops += 1;
+        if (!echoDroppedTurnIds.has(turnId)) {
+          echoDroppedTurnIds.add(turnId);
+          usageStats.echoDrops += 1;
+        }
         translator.onEchoDropped?.(lane, turnId);
         console.info(
           `[UnifiedLiveBridge] Dropped speaker echo (${lane}, turn ${turnId}, ${turn.text.length} chars).`

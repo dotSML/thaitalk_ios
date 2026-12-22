@@ -27,6 +27,7 @@ import {
   isLowConfidenceAutoNoiseFragment,
   isSonioxLiveEnabled,
   isStaleContextParrotOutput,
+  isStandaloneHesitationFiller,
   mergeCompletedSonioxTurns,
   pickSonioxGeminiSlotForTurn,
   resolveAutoTurnCoalesceDelayMs,
@@ -1854,6 +1855,24 @@ test('isLowConfidenceAutoNoiseFragment splits hesitation fillers from confidence
     ),
     false
   );
+});
+
+test('isStandaloneHesitationFiller matches bare fillers only and never real short replies', () => {
+  for (const filler of [
+    'hmm',
+    'uh',
+    'เอ่อ',
+    '  hmm  ',
+    'mm...',
+    'uh!',
+    'อ่า',
+    'ฮึ',
+  ]) {
+    assert.equal(isStandaloneHesitationFiller(filler), true, `filler: ${filler}`);
+  }
+  for (const reply of ['yes', 'why', 'ครับ', 'no', 'ok', 'เออ', 'อืม', 'uh-huh']) {
+    assert.equal(isStandaloneHesitationFiller(reply), false, `reply: ${reply}`);
+  }
 });
 
 test('isStaleContextParrotOutput catches parroted prior translations while preserving genuine human repetitions and short common phrases', () => {
