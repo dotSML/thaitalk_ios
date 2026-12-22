@@ -170,10 +170,17 @@ public struct LiveStreamWatchdog: Sendable, Equatable {
             return clearStall()
         }
 
+        // Only an active server-side translation or an in-flight turn means the server
+        // owes us frames. Local RMS `isVoiceDetected` must NOT be treated as an expectation
+        // of server output: in a car or noisy room, road/engine/AC noise can keep RMS high
+        // while Soniox STT correctly suppresses non-speech and emits no transcript frames.
+        // Trusting ambient RMS here caused healthy silent sessions to be force-reconnected
+        // (close=1001) every ~22.5s (6s stall + 15s force delay). Truly dead/half-open
+        // sockets are caught independently by `evaluateSocketLiveness` (WS ping/pong).
+        // `isVoiceDetected` is intentionally retained in the signature for source compatibility.
         let expectingServerResponse =
             liveState == .translating ||
-            activeTurnsCount > 0 ||
-            (liveMode == "auto" && liveState == .speaking && isVoiceDetected)
+            activeTurnsCount > 0
         guard expectingServerResponse else {
             return clearStall()
         }

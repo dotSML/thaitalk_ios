@@ -55,6 +55,87 @@ struct CoreReducerTests {
         #expect(!watchdog.isStreamStalled)
     }
 
+    @Test("Ambient road noise never trips stream stall; translating and active turns still force-reconnect")
+    func streamWatchdogIgnoresAmbientNoise() {
+        // Sustained road/engine/AC noise keeps local RMS isVoiceDetected true for 35s while
+        // Soniox suppresses non-speech and emits no frames. The watchdog must stay healthy.
+        var noiseWatchdog = LiveStreamWatchdog()
+        noiseWatchdog.lastServerFrameAtMs = 1_000
+        var nowMs = 1_000.0
+        while nowMs <= 36_000 {
+            let decision = noiseWatchdog.evaluate(
+                liveMode: "auto",
+                liveState: .speaking,
+                activeTurnsCount: 0,
+                isVoiceDetected: true,
+                nowMs: nowMs
+            )
+            #expect(!decision.stalled)
+            #expect(!decision.stallStateChanged)
+            #expect(!decision.shouldForceReconnect)
+            #expect(noiseWatchdog.awaitingServerSinceMs == nil)
+            nowMs += 250
+        }
+
+        // Translating still stalls at 6s and force-reconnects at 21s after the last frame.
+        var translatingWatchdog = LiveStreamWatchdog()
+        translatingWatchdog.lastServerFrameAtMs = 1_000
+        _ = translatingWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 1_000
+        )
+        let translatingStalled = translatingWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 1_000 + 6_001
+        )
+        #expect(translatingStalled.stalled)
+        #expect(!translatingStalled.shouldForceReconnect)
+        let translatingForced = translatingWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 1_000 + 6_001 + 15_000
+        )
+        #expect(translatingForced.stalled)
+        #expect(translatingForced.shouldForceReconnect)
+
+        // Active turns still stall at 6s and force-reconnect at 21s even while listening.
+        var activeTurnsWatchdog = LiveStreamWatchdog()
+        activeTurnsWatchdog.lastServerFrameAtMs = 1_000
+        _ = activeTurnsWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .speaking,
+            activeTurnsCount: 1,
+            isVoiceDetected: true,
+            nowMs: 1_000
+        )
+        let activeTurnsStalled = activeTurnsWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .speaking,
+            activeTurnsCount: 1,
+            isVoiceDetected: true,
+            nowMs: 1_000 + 6_001
+        )
+        #expect(activeTurnsStalled.stalled)
+        #expect(!activeTurnsStalled.shouldForceReconnect)
+        let activeTurnsForced = activeTurnsWatchdog.evaluate(
+            liveMode: "auto",
+            liveState: .speaking,
+            activeTurnsCount: 1,
+            isVoiceDetected: true,
+            nowMs: 1_000 + 6_001 + 15_000
+        )
+        #expect(activeTurnsForced.stalled)
+        #expect(activeTurnsForced.shouldForceReconnect)
+    }
+
     @Test("TurnSignatureRegistry deduplicates and evicts oldest entries")
     func turnSignatureRegistryDedup() {
         var registry = TurnSignatureRegistry(maxEntries: 2)
