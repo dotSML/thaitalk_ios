@@ -22,10 +22,12 @@ public struct LiveActivityUpdateGate: Sendable {
         self.minPartialIntervalMs = max(100, minPartialIntervalMs)
     }
 
-    /// VAD `.listening ↔ .speaking` flicker is a soft status change, never a structural bypass.
+    /// VAD `.listening ↔ .speaking ↔ .translating` flicker is a soft status change,
+    /// never a structural bypass. Only `.muted`, `.connecting`, `.reconnecting`, etc.
+    /// remain structural status transitions.
     private static func structuralStatusBucket(_ status: KhuuActivityLiveStatus) -> KhuuActivityLiveStatus {
         switch status {
-        case .speaking:
+        case .speaking, .translating:
             return .listening
         default:
             return status
@@ -46,6 +48,22 @@ public struct LiveActivityUpdateGate: Sendable {
             lastSentAtMs = nowMs
             return .sendNow
         }
+        if immediate {
+            lastSentState = state
+            lastSentAtMs = nowMs
+            return .sendNow
+        }
+        // Collapse soft active-flow status bounces and playback-only flips: if nothing
+        // meaningful changed after normalization, never burn an Activity.update().
+        var normalizedPrev = prev
+        normalizedPrev.status = Self.structuralStatusBucket(prev.status)
+        normalizedPrev.isPlayingAudio = false
+        var normalizedState = state
+        normalizedState.status = Self.structuralStatusBucket(state.status)
+        normalizedState.isPlayingAudio = false
+        if normalizedPrev == normalizedState {
+            return .skipDuplicate
+        }
         let isFinalCommitOrTextChange =
             (prev.isStreamingPartial && !state.isStreamingPartial) ||
             (!state.isStreamingPartial && (
@@ -63,7 +81,7 @@ public struct LiveActivityUpdateGate: Sendable {
             prev.toneRaw != state.toneRaw ||
             prev.isCarAudio != state.isCarAudio ||
             prev.isGathering != state.isGathering
-        if immediate || isStructuralChange {
+        if isStructuralChange {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
@@ -77,9 +95,8 @@ public struct LiveActivityUpdateGate: Sendable {
         }
         let charDelta = abs(state.originalText.count - prev.originalText.count)
             + abs(state.translatedText.count - prev.translatedText.count)
-        let minCharDelta = minPartialIntervalMs <= 500 ? 6 : 16
-        let softStateChanged = prev.isPlayingAudio != state.isPlayingAudio || prev.status != state.status
-        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || charDelta >= minCharDelta || softStateChanged) {
+        let minCharDelta = minPartialIntervalMs >= 1_500 ? 28 : 16
+        if elapsed >= minPartialIntervalMs && (allowTrailingFlush || charDelta >= minCharDelta) {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
@@ -138,7 +155,7 @@ public final class LiveActivityController {
     nonisolated public static let mutedStaleIntervalSeconds: TimeInterval = 600
     /// Remote ActivityKit push is intentionally unsupported (`pushType: nil`).
     nonisolated public static let supportsRemotePushUpdates: Bool = false
-    nonisolated private static let heartbeatIntervalSeconds: TimeInterval = 60
+    nonisolated private static let heartbeatIntervalSeconds: TimeInterval = 120
     nonisolated private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveActivityController")
 
     public var isEnabled: Bool = true
@@ -161,6 +178,7 @@ public final class LiveActivityController {
     private var needsForegroundStartRetry: Bool = false
     private var cachedActivitiesEnabled: Bool?
     private var cachedFrequentPushesEnabled: Bool?
+    private var updatesSentForCurrentActivity: Int = 0
 
     // MARK: - Headless CI Test Seams
 
@@ -181,6 +199,12 @@ public final class LiveActivityController {
         updateGate.minPartialIntervalMs
     }
 
+    internal static let foregroundRotationUpdateThreshold = 180
+
+    internal var updatesSentForCurrentActivityForTesting: Int {
+        updatesSentForCurrentActivity
+    }
+
     internal func seedActiveActivityForTesting(
         id: String,
         initialState: KhuuLiveActivityAttributes.ContentState,
@@ -190,6 +214,7 @@ public final class LiveActivityController {
         activeActivityId = id
         lastSubmittedState = initialState
         lastSubmittedAtMs = nowMs
+        updatesSentForCurrentActivity = 0
         updateGate.reset()
         _ = updateGate.evaluate(state: initialState, immediate: true, nowMs: nowMs)
     }
@@ -261,9 +286,9 @@ public final class LiveActivityController {
     }
 
     /// Local ActivityKit updates (`pushType: nil`) are not governed by APNs
-    /// `frequentPushesEnabled`, so sideloaded builds keep the fast CarPlay cadence.
+    /// `frequentPushesEnabled`, so sideloaded builds keep the local CarPlay cadence.
     private func refreshUpdateGateCadence(isCarAudio: Bool, isForeground: Bool) {
-        updateGate.minPartialIntervalMs = (isCarAudio || !isForeground) ? 350 : 1_000
+        updateGate.minPartialIntervalMs = (isCarAudio || !isForeground) ? 1_800 : 2_000
     }
 
     private func isAppInForeground() -> Bool {
@@ -378,6 +403,7 @@ public final class LiveActivityController {
         activityId: String,
         nowMs: Double
     ) {
+        updatesSentForCurrentActivity += 1
         lastSubmittedState = state
         lastSubmittedAtMs = nowMs
         let staleDate = Date().addingTimeInterval(Self.staleInterval(for: state))
@@ -392,6 +418,35 @@ public final class LiveActivityController {
             guard let self else { return }
             await self.runStateUpdatePump()
         }
+    }
+
+    /// Rotates to a fresh Activity before the current one approaches chronod's ~240-update
+    /// per-Activity ceiling. Only ever runs in the foreground because ActivityKit rejects
+    /// `Activity.request` from the background.
+    @discardableResult
+    private func rotateActivityForForegroundBudget(
+        snapshot: CarPlaySurfaceSnapshot,
+        state: KhuuLiveActivityAttributes.ContentState
+    ) -> Bool {
+        guard isEnabled,
+              resolvedActivitiesEnabled(),
+              isAppInForeground(),
+              !state.isStreamingPartial,
+              !isStarting,
+              activeActivityId != nil,
+              updatesSentForCurrentActivity >= Self.foregroundRotationUpdateThreshold else {
+            return false
+        }
+        updatesSentForCurrentActivity = 0
+        if onUpdateSentForTesting != nil {
+            // Headless test seam: reset rotation bookkeeping without touching ActivityKit.
+            lastSubmittedState = state
+            lastSubmittedAtMs = ProcessInfo.processInfo.systemUptime * 1000.0
+            return true
+        }
+        end(finalSnapshot: nil)
+        start(snapshot: snapshot, contentState: state)
+        return true
     }
 
     /// Drains only the newest pending state on the serialized ActivityKit command chain.
@@ -495,6 +550,7 @@ public final class LiveActivityController {
         pendingStartSnapshot = nil
         lastSubmittedState = nil
         lastSubmittedAtMs = 0
+        updatesSentForCurrentActivity = 0
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil
@@ -543,6 +599,7 @@ public final class LiveActivityController {
         pendingTrailingState = nil
         pendingStartSnapshot = nil
         pendingUpdate = nil
+        updatesSentForCurrentActivity = 0
         updateGate.reset()
 
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -670,6 +727,9 @@ public final class LiveActivityController {
             trailingTask?.cancel()
             trailingTask = nil
             pendingTrailingState = nil
+            if rotateActivityForForegroundBudget(snapshot: snapshot, state: nextState) {
+                return
+            }
             sendStateNow(nextState, activityId: activityId, nowMs: nowMs)
         case .deferTrailing(let delayMs):
             scheduleTrailingStateFlush(state: nextState, activityId: activityId, delayMs: delayMs)
@@ -704,6 +764,7 @@ public final class LiveActivityController {
         pendingStartSnapshot = nil
         lastSubmittedState = nil
         lastSubmittedAtMs = 0
+        updatesSentForCurrentActivity = 0
         trailingTask?.cancel()
         trailingTask = nil
         pendingTrailingState = nil
@@ -754,6 +815,7 @@ public final class LiveActivityController {
                     self.activeActivityId = nil
                     self.suppressedByUserDismissal = true
                     self.needsForegroundStartRetry = false
+                    self.updatesSentForCurrentActivity = 0
                     self.heartbeatTask?.cancel()
                     self.heartbeatTask = nil
                     self.trailingTask?.cancel()

@@ -21,7 +21,6 @@ public struct CarPlayWidgetReloadGate: Sendable {
         case connecting
         case reconnecting
         case listening
-        case translating
         case muted
 
         init(_ status: KhuuActivityLiveStatus) {
@@ -30,10 +29,8 @@ public struct CarPlayWidgetReloadGate: Sendable {
                 self = .connecting
             case .reconnecting:
                 self = .reconnecting
-            case .listening, .speaking:
+            case .listening, .speaking, .translating:
                 self = .listening
-            case .translating:
-                self = .translating
             case .muted:
                 self = .muted
             }
@@ -94,25 +91,14 @@ public struct CarPlayWidgetReloadGate: Sendable {
         lastSentAtMs = nil
     }
 
-    /// Active-flow statuses (`.listening ↔ .speaking ↔ .translating`) are soft bounces outside
-    /// CarPlay; `.muted`, `.connecting`, `.reconnecting`, etc. remain significant.
-    private static func foregroundFlowBucket(_ status: NormalizedStatus) -> NormalizedStatus {
-        switch status {
-        case .translating:
-            return .listening
-        default:
-            return status
-        }
-    }
-
-    /// Read-only probe used by the controller to skip non-CarPlay active-flow status bounces
-    /// and streaming partial churn while still delivering session start/end, mute/reconnect,
-    /// finalized turn commits, and language/tone/voice/car/gathering changes.
+    /// Active-flow statuses (`.listening ↔ .speaking ↔ .translating`) collapse into a single
+    /// `.listening` bucket in `NormalizedStatus`, so they never trigger structural reloads;
+    /// `.muted`, `.connecting`, `.reconnecting`, etc. remain significant.
     func isNonCarSignificantChange(to payload: KhuuSharedWidgetPayload) -> Bool {
         let next = NormalizedWidgetKey(payload)
         guard let previous = lastSentKey else { return true }
         if previous.isSessionActive != next.isSessionActive { return true }
-        if Self.foregroundFlowBucket(previous.status) != Self.foregroundFlowBucket(next.status) {
+        if previous.status != next.status {
             return true
         }
         if !next.isStreamingPartial && (
@@ -138,6 +124,14 @@ public struct CarPlayWidgetReloadGate: Sendable {
             return true
         }
         return false
+    }
+
+    /// Non-mutating structural-change probe used by the controller to decide whether a
+    /// streaming partial carries a lifecycle/config transition that must still reach WidgetKit.
+    func isStructuralChange(to payload: KhuuSharedWidgetPayload) -> Bool {
+        let next = NormalizedWidgetKey(payload)
+        guard let previous = lastSentKey else { return true }
+        return Self.isStructuralChange(from: previous, to: next)
     }
 
     public mutating func evaluate(
@@ -191,10 +185,10 @@ public struct CarPlayWidgetReloadGate: Sendable {
     ) -> Bool {
         if previous.isSessionActive != next.isSessionActive { return true }
         if previous.status != next.status { return true }
-        if previous.turnSequence != next.turnSequence { return true }
-        if previous.isStreamingPartial && !next.isStreamingPartial { return true }
-        if !previous.isStreamingPartial && !next.isStreamingPartial {
-            if previous.originalText != next.originalText
+        if !next.isStreamingPartial {
+            if previous.isStreamingPartial { return true }
+            if previous.turnSequence != next.turnSequence
+                || previous.originalText != next.originalText
                 || previous.translatedText != next.translatedText
                 || previous.phoneticText != next.phoneticText {
                 return true
@@ -228,6 +222,7 @@ public final class CarPlayWidgetSyncController {
     private static let mutedHeartbeatIntervalSeconds: TimeInterval = 1_800
     private static let previousTurnLimit = 200
     private static let defaultNonCarFinalizedMinIntervalMs: Double = 15_000
+    private static let defaultCarFinalizedMinIntervalMs: Double = 5_000
 
     private let isStoreAvailableProvider: @Sendable () -> Bool
     private let usesDefaultStoreAvailableProvider: Bool
@@ -236,6 +231,7 @@ public final class CarPlayWidgetSyncController {
     private let readHandler: @Sendable () -> KhuuSharedWidgetPayload?
     private let reloadHandler: @Sendable () -> Void
     private let nonCarFinalizedMinIntervalMs: Double
+    private let carFinalizedMinIntervalMs: Double
 
     private let syncQueue = DispatchQueue(
         label: "ee.personal.khuu.widget-sync",
@@ -257,7 +253,8 @@ public final class CarPlayWidgetSyncController {
         writeHandler: (@Sendable (KhuuSharedWidgetPayload) -> Bool)? = nil,
         readHandler: (@Sendable () -> KhuuSharedWidgetPayload?)? = nil,
         reloadHandler: (@Sendable () -> Void)? = nil,
-        nonCarFinalizedMinIntervalMs: Double? = nil
+        nonCarFinalizedMinIntervalMs: Double? = nil,
+        carFinalizedMinIntervalMs: Double? = nil
     ) {
         if let isStoreAvailableProvider {
             self.isStoreAvailableProvider = isStoreAvailableProvider
@@ -281,6 +278,14 @@ public final class CarPlayWidgetSyncController {
             // outside CarPlay; test seams injecting a reload handler opt out unless set.
             self.nonCarFinalizedMinIntervalMs = reloadHandler == nil
                 ? Self.defaultNonCarFinalizedMinIntervalMs
+                : 0
+        }
+        if let carFinalizedMinIntervalMs {
+            self.carFinalizedMinIntervalMs = max(0, carFinalizedMinIntervalMs)
+        } else {
+            // Production CarPlay finalized-turn floor: 5s instead of 1,203 reloads/5h.
+            self.carFinalizedMinIntervalMs = reloadHandler == nil
+                ? Self.defaultCarFinalizedMinIntervalMs
                 : 0
         }
     }
@@ -318,9 +323,17 @@ public final class CarPlayWidgetSyncController {
             previousTurnTranslated: previous.translated,
             previousTurnOriginal: previous.original
         )
-        // Outside CarPlay, active-flow status bounces and streaming partials only churn
-        // WidgetKit/chronod without the user seeing the widget. Skip them unless this is a
-        // significant transition (session, mute/reconnect, finalized turn, config) or immediate.
+        // Streaming partials (CarPlay or not) are handled by the Live Activity; WidgetKit
+        // reloadTimelines is reserved for finalized turns and structural lifecycle changes.
+        if !immediate,
+           payload.state.isStreamingPartial,
+           !reloadGate.isStructuralChange(to: payload) {
+            cancelTrailingTask()
+            return
+        }
+        // Outside CarPlay, active-flow status bounces only churn WidgetKit/chronod without
+        // the user seeing the widget. Skip them unless this is a significant transition
+        // (session, mute/reconnect, finalized turn, config) or immediate.
         if !payload.state.isCarAudio,
            !immediate,
            !reloadGate.isNonCarSignificantChange(to: payload) {
@@ -440,15 +453,19 @@ public final class CarPlayWidgetSyncController {
             guard let previous else { return true }
             return Self.reloadStatusBucket(previous.state.status) != Self.reloadStatusBucket(payload.state.status)
         }()
-        let shouldReload =
-            payload.state.isCarAudio
-            || !isSessionActive
+        let alwaysReload =
+            !isSessionActive
             || previous == nil
             || previous?.isSessionActive != isSessionActive
             || statusChangedStructurally
             || previous?.state.isCarAudio != payload.state.isCarAudio
-            || nonCarFinalizedMinIntervalMs <= 0
-            || (nowMs - lastReloadAtMs) >= nonCarFinalizedMinIntervalMs
+        let finalizedMinIntervalMs = payload.state.isCarAudio
+            ? carFinalizedMinIntervalMs
+            : nonCarFinalizedMinIntervalMs
+        let finalizedFloorSatisfied = finalizedMinIntervalMs <= 0
+            || payload.state.isStreamingPartial
+            || (nowMs - lastReloadAtMs) >= finalizedMinIntervalMs
+        let shouldReload = alwaysReload || finalizedFloorSatisfied
 
         lastWrittenPayload = payload
         lastDeliveredContentKey = Self.contentKey(for: payload)

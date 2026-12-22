@@ -254,20 +254,22 @@ private struct KhuuCarPlayBigWidgetView: View {
         }
     }
 
+    @ViewBuilder
     private func activeHero(state: KhuuLiveActivityAttributes.ContentState) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            if widgetFamily == .systemMedium {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(KhuuCarPalette.accent(for: state))
-                    .frame(width: 3.5)
-                    .frame(maxHeight: .infinity)
-                    .widgetAccentable()
-            }
-
+        if widgetFamily == .systemMedium {
+            heroLadder(state: state)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(KhuuCarPalette.accent(for: state))
+                        .frame(width: 3.5)
+                        .widgetAccentable()
+                }
+        } else {
             heroLadder(state: state)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     private func heroLadder(state: KhuuLiveActivityAttributes.ContentState) -> some View {

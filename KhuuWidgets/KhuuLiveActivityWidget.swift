@@ -50,37 +50,35 @@ struct KhuuLiveActivityWidget: Widget {
                         if context.isStale {
                             KhuuStaleBannerContent(compact: true)
                         } else {
-                            HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                KhuuWidgetText(
+                                    context.state.compactPrimaryText(maxChars: 100),
+                                    size: 15,
+                                    weight: .bold,
+                                    color: .white,
+                                    lineLimit: 2
+                                )
+                                if !context.state.phoneticText.isEmpty {
+                                    Text(context.state.phoneticText)
+                                        .font(KhuuWidgetType.font(for: context.state.phoneticText, size: 11, weight: .semibold))
+                                        .foregroundStyle(KhuuCarPalette.tealBright)
+                                        .lineLimit(1)
+                                }
+                                if !context.state.secondaryDisplayText.isEmpty {
+                                    KhuuWidgetText(
+                                        context.state.secondaryDisplayText,
+                                        size: 11,
+                                        weight: .regular,
+                                        color: KhuuCarPalette.mutedText,
+                                        lineLimit: 1
+                                    )
+                                }
+                            }
+                            .padding(.leading, 12)
+                            .overlay(alignment: .leading) {
                                 RoundedRectangle(cornerRadius: 2, style: .continuous)
                                     .fill(KhuuCarPalette.accent(for: context.state))
                                     .frame(width: 4)
-                                    .frame(minHeight: 24)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    KhuuWidgetText(
-                                        context.state.compactPrimaryText(maxChars: 100),
-                                        size: 15,
-                                        weight: .bold,
-                                        color: .white,
-                                        lineLimit: 2
-                                    )
-                                    if !context.state.phoneticText.isEmpty {
-                                        Text(context.state.phoneticText)
-                                            .font(KhuuWidgetType.font(for: context.state.phoneticText, size: 11, weight: .semibold))
-                                            .foregroundStyle(KhuuCarPalette.tealBright)
-                                            .lineLimit(1)
-                                    }
-                                    if !context.state.secondaryDisplayText.isEmpty {
-                                        KhuuWidgetText(
-                                            context.state.secondaryDisplayText,
-                                            size: 11,
-                                            weight: .regular,
-                                            color: KhuuCarPalette.mutedText,
-                                            lineLimit: 1
-                                        )
-                                    }
-                                }
-                                Spacer(minLength: 0)
                             }
                             .fixedSize(horizontal: false, vertical: true)
                         }
@@ -159,16 +157,14 @@ private struct CarPlayCompactLiveActivityView: View {
                 KhuuStaleBannerContent(compact: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             } else {
-                HStack(alignment: .center, spacing: 6) {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(accent)
-                        .frame(width: 3)
-                        .frame(maxHeight: .infinity)
-
-                    compactAdaptiveHero
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                compactAdaptiveHero
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .padding(.leading, 9)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(accent)
+                            .frame(width: 3)
+                    }
             }
         }
         .padding(.horizontal, 12)
