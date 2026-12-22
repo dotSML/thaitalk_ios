@@ -383,6 +383,8 @@ export interface ConnectUnifiedLiveBridgeOptions {
   manualFinalizeSettleMs?: number;
   manualFinalizeMaxSettleMs?: number;
   manualFinalizeWaitEmptyMs?: number;
+  /** First-audio watchdog for simultaneous Soniox TTS clauses (default 1100ms). */
+  simultaneousFirstAudioSealMs?: number;
   /** Optional translator & TTS overrides for deterministic unit tests. */
   streamTextTranslation?: UnifiedStreamTextTranslationFn;
   streamNativeSpeech?: typeof streamNativeSpeech;
@@ -485,6 +487,8 @@ export interface LiveTranslatorHost {
     turnId: number,
     outcome: PolishOutcome
   ) => void;
+  /** Internal server-only early simultaneous TTS clause seal counter. */
+  readonly noteTurnClauseSeal?: (turnId: number) => void;
   readonly emitRuntimeError: (message: string) => void;
   readonly reportProviderAuthOrConfigError: (
     err: unknown,

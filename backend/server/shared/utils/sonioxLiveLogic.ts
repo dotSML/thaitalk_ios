@@ -126,6 +126,45 @@ export function extractStreamingTtsChunk(
   };
 }
 
+/**
+ * Timer-driven TTS flush helper: emits as much of `pending` as is grapheme-safe
+ * without waiting for the normal punctuation/min-break thresholds. Holds back
+ * any trailing Thai leading vowels (`เ แ โ ใ ไ`) so they stay attached to their
+ * following consonant on the next delta, and never starts a remainder with a
+ * Thai combining mark/tone mark.
+ */
+export function extractStreamingTtsGraphemeSafePrefix(
+  pending: string,
+  targetLang?: LanguageCode
+): { emit: string; remainder: string } {
+  if (!pending) return { emit: '', remainder: '' };
+  const isThai =
+    targetLang === 'th' || ANY_THAI_SCRIPT_RE.test(pending);
+  if (!isThai) {
+    return { emit: pending, remainder: '' };
+  }
+  let cut = pending.length;
+  while (cut > 0 && THAI_LEADING_VOWEL_RE.test(pending[cut - 1]!)) {
+    cut -= 1;
+  }
+  if (cut <= 0) {
+    return { emit: '', remainder: pending };
+  }
+  // Defensive grapheme guard: never leave a combining mark/vowel/tone at the
+  // start of the remainder; pull it into the emitted prefix instead.
+  let safeCut = cut;
+  while (
+    safeCut < pending.length &&
+    THAI_COMBINING_MARK_RE.test(pending[safeCut]!)
+  ) {
+    safeCut += 1;
+  }
+  return {
+    emit: pending.slice(0, safeCut),
+    remainder: pending.slice(safeCut),
+  };
+}
+
 export interface SonioxLiveConfigParams {
   direction: LiveDirection;
   partnerLang: PartnerLanguage;

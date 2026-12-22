@@ -28,6 +28,7 @@ export interface UsageSessionStats {
   echoDrops: number;
   ttsFallbacks: number;
   aecFlips: number;
+  clauseSeals: number;
 }
 
 export function isUsageTelemetryEnabled(): boolean {

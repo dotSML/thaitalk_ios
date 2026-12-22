@@ -13204,3 +13204,547 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     await closeServer(server);
   }
 });
+
+test('Simultaneous soniox-direct stalls with zero TTS audio auto-seals Clause 1, streams Clause 2 without losing or duplicating text, and reports clauseSeals telemetry', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsFrames: Array<Record<string, unknown>> = [];
+  const configStreamIds: string[] = [];
+  let sealSeen = false;
+  let releaseSealAudio: (() => void) | null = null;
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          ttsFrames.push(msg);
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.model === 'string') {
+            configStreamIds.push(msg.stream_id);
+            return;
+          }
+          if (msg.text_end === true) {
+            if (!sealSeen) {
+              sealSeen = true;
+              const sealedStreamId = msg.stream_id;
+              releaseSealAudio = () => {
+                if (ws.readyState !== WebSocket.OPEN) return;
+                ws.send(
+                  JSON.stringify({
+                    stream_id: sealedStreamId,
+                    audio: Buffer.alloc(4800, 0x33).toString('base64'),
+                    audio_end: true,
+                  })
+                );
+              };
+              return;
+            }
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x34).toString('base64'),
+                audio_end: true,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+  const port = await listenEphemeral(server);
+
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const outputs: Array<{ turnId: number; text: string }> = [];
+    const audioByTurn = new Map<number, string[]>();
+    const completes: Array<{
+      turnId: number;
+      empty: boolean | undefined;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_clause_seal',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text, turnId) => outputs.push({ turnId, text }),
+      onAudioChunk: (chunk, turnId) => {
+        const list = audioByTurn.get(turnId) ?? [];
+        list.push(chunk);
+        audioByTurn.set(turnId, list);
+        return true;
+      },
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({ turnId, empty, meta }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 60,
+      maxSettleMs: 200,
+      simultaneousFirstAudioSealMs: 40,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    const clause1 = 'สวัสดีครับ, ';
+    const clause2 = 'ไปกินข้าวด้วยกันนะครับวันนี้, ';
+
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello everyone today I want to order food',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: clause1,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+
+    await waitForCondition(
+      () => configStreamIds.length === 1 && sealSeen && releaseSealAudio != null,
+      2_000,
+      'Clause 1 auto-sealed via finishText after first-audio watchdog'
+    );
+
+    // Send Clause 2 while Clause 1 is sealed but still waiting for its first/last audio.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: clause2,
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => outputs.some((entry) => entry.text.includes(clause2)),
+      1_500,
+      'Clause 2 output emitted while Clause 1 sealed'
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    releaseSealAudio!();
+
+    await waitForCondition(
+      () => configStreamIds.length >= 2,
+      1_500,
+      'Clause 2 continuation TTS stream starts after sealed Clause 1 settles'
+    );
+
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(() => completes.length === 1, 2_500, 'turn complete');
+    assert.equal(completes[0]?.empty, false);
+
+    const textByStream = new Map<string, string>();
+    for (const frame of ttsFrames) {
+      if (typeof frame.stream_id !== 'string') continue;
+      if (typeof frame.text !== 'string' || frame.text.length === 0) continue;
+      textByStream.set(
+        frame.stream_id,
+        (textByStream.get(frame.stream_id) ?? '') + frame.text
+      );
+    }
+    assert.equal(textByStream.size, 2, 'Expected exactly 2 clause streams');
+    const streamTexts = Array.from(textByStream.values());
+    assert.equal(`${streamTexts[0]}${streamTexts[1]}`, `${clause1}${clause2}`);
+    assert.equal(configStreamIds.length, 2);
+    assert.ok((audioByTurn.get(completes[0]?.turnId ?? 0)?.length ?? 0) >= 2);
+
+    const turnTelemetry = telemetryLines
+      .map((line) =>
+        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>
+      )
+      .filter((event) => event.event === 'turn');
+    assert.equal(turnTelemetry.length, 1);
+    assert.equal(turnTelemetry[0]?.clauseSeals, 1);
+    assert.equal(turnTelemetry[0]?.empty, false);
+    assert.equal(
+      telemetryLines.some(
+        (line) => line.includes(clause1) || line.includes(clause2)
+      ),
+      false
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        completes[0]?.meta?.telemetry ?? {},
+        'clauseSeals'
+      ),
+      false,
+      'clauseSeals must remain internal telemetry, not wire contract'
+    );
+  } finally {
+    console.info = origConsoleInfo;
+    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Simultaneous soniox-direct that receives first TTS audio within the watchdog window never seals early', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const configStreamIds: string[] = [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.model === 'string') {
+            configStreamIds.push(msg.stream_id);
+            return;
+          }
+          if (typeof msg.text === 'string' && msg.text_end === true) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2a).toString('base64'),
+                audio_end: true,
+              })
+            );
+          } else if (typeof msg.text === 'string' && msg.text.length > 0) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2a).toString('base64'),
+                audio_end: false,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+  const port = await listenEphemeral(server);
+
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) telemetryLines.push(line);
+  };
+  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const audioTurns: number[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_no_early_seal',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: (_chunk, turnId) => {
+        audioTurns.push(turnId);
+        return true;
+      },
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 60,
+      maxSettleMs: 200,
+      simultaneousFirstAudioSealMs: 40,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello everyone today I want to order food',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => audioTurns.length >= 1,
+      2_000,
+      'first simultaneous audio immediately'
+    );
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(completes.length, 0);
+    assert.equal(configStreamIds.length, 1, 'no early clause seal / second stream');
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(() => completes.length === 1, 2_500, 'turn complete');
+    assert.equal(completes[0]?.empty, false);
+    assert.equal(configStreamIds.length, 1);
+    const turnTelemetry = telemetryLines
+      .map((line) =>
+        JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<string, unknown>
+      )
+      .filter((event) => event.event === 'turn');
+    assert.equal(turnTelemetry.length, 1);
+    assert.equal(turnTelemetry[0]?.clauseSeals, 0);
+  } finally {
+    console.info = origConsoleInfo;
+    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('Simultaneous soniox-direct flushes short pending Thai text on the 550ms timer without splitting combining marks or trailing leading vowels', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsTextFrames: Array<{ streamId: string; text: string; textEnd: boolean }> =
+    [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (typeof msg.stream_id !== 'string') return;
+          if (typeof msg.text === 'string') {
+            ttsTextFrames.push({
+              streamId: msg.stream_id,
+              text: msg.text,
+              textEnd: msg.text_end === true,
+            });
+          }
+          if (typeof msg.text === 'string' && msg.text_end === true) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio_end: true,
+              })
+            );
+          } else if (typeof msg.text === 'string' && msg.text.length > 0) {
+            ws.send(
+              JSON.stringify({
+                stream_id: msg.stream_id,
+                audio: Buffer.alloc(4800, 0x2b).toString('base64'),
+                audio_end: false,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw) => {
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_sim_thai_flush_timer',
+      params: makeBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        simultaneousSpeech: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      trailingSettleMs: 60,
+      maxSettleMs: 200,
+      simultaneousFirstAudioSealMs: 5_000,
+    });
+    const ws = requireWs(sttWs, 'STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello today I want to order food',
+            is_final: true,
+            language: 'en',
+            translation_status: 'original',
+          },
+          {
+            text: 'สวัสดีครับ, ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        ttsTextFrames.some(
+          (frame) => frame.text.length > 0 && frame.textEnd === false
+        ),
+      2_000,
+      'initial simultaneous TTS text frame'
+    );
+
+    // Short Thai delta (<24 chars) stays in pendingTtsAppend; timer flushes it
+    // after 550ms while holding the trailing leading vowel `เ`.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ไปกินข้าวเ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () =>
+        ttsTextFrames.filter((frame) => frame.text.length > 0).length >= 2,
+      1_500,
+      '550ms timer flush of pending Thai prefix'
+    );
+    const nonEmptyFrames = () =>
+      ttsTextFrames.filter((frame) => frame.text.length > 0);
+    const startsWithThaiCombiningMark = (text: string): boolean => {
+      const code = text.charCodeAt(0);
+      return (
+        code === 0x0e31 ||
+        code === 0x0e33 ||
+        (code >= 0x0e34 && code <= 0x0e3a) ||
+        (code >= 0x0e47 && code <= 0x0e4e)
+      );
+    };
+    const endsWithThaiLeadingVowel = (text: string): boolean => {
+      const code = text.charCodeAt(text.length - 1);
+      return code >= 0x0e40 && code <= 0x0e44;
+    };
+    assert.equal(nonEmptyFrames()[1]?.text, 'ไปกินข้าว');
+    assert.equal(endsWithThaiLeadingVowel(nonEmptyFrames()[1]!.text), false);
+
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ล้ย',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => nonEmptyFrames().length >= 3,
+      1_500,
+      '550ms timer flush of held leading vowel with its consonant'
+    );
+    assert.equal(nonEmptyFrames()[2]?.text, 'เล้ย');
+    for (const frame of nonEmptyFrames()) {
+      assert.equal(startsWithThaiCombiningMark(frame.text), false);
+      assert.equal(endsWithThaiLeadingVowel(frame.text), false);
+    }
+    assert.equal(
+      nonEmptyFrames()
+        .map((frame) => frame.text)
+        .join(''),
+      'สวัสดีครับ, ไปกินข้าวเล้ย'
+    );
+
+    ws.send(JSON.stringify({ tokens: [{ text: '<end>', is_final: true }] }));
+    await waitForCondition(() => completes.length === 1, 2_500, 'turn complete');
+    assert.equal(completes[0]?.empty, false);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});

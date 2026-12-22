@@ -636,6 +636,7 @@ export async function connectUnifiedLiveBridge(
   };
   const polishOutcomeByTurn = new Map<number, PolishOutcome>();
   const guardrailReasonByTurn = new Map<number, string>();
+  const clauseSealsByTurn = new Map<number, number>();
   const usageStats: UsageSessionStats = {
     turns: 0,
     emptyTurns: 0,
@@ -647,6 +648,7 @@ export async function connectUnifiedLiveBridge(
     echoDrops: 0,
     ttsFallbacks: 0,
     aecFlips: 0,
+    clauseSeals: 0,
   };
 
   const laneTtsFirstAudioBarrier = new Map<LanguageCode, Promise<void>>();
@@ -940,6 +942,14 @@ export async function connectUnifiedLiveBridge(
     outcome: PolishOutcome
   ): void => {
     polishOutcomeByTurn.set(turnId, outcome);
+  };
+
+  const noteTurnClauseSeal = (turnId: number): void => {
+    clauseSealsByTurn.set(
+      turnId,
+      (clauseSealsByTurn.get(turnId) ?? 0) + 1
+    );
+    usageStats.clauseSeals += 1;
   };
 
   const emitTurnTelemetry = (telemetry: LiveTurnTelemetry) => {
@@ -1275,6 +1285,7 @@ export async function connectUnifiedLiveBridge(
       const turnPolishOutcome: PolishOutcome =
         polishOutcomeByTurn.get(turnId) ?? 'off';
       const turnGuardrailReason = guardrailReasonByTurn.get(turnId);
+      const turnClauseSeals = clauseSealsByTurn.get(turnId) ?? 0;
       const echoDrop = echoDroppedTurnIds.has(turnId);
       const turnSubMode = resolveUsageSubMode(storedTelemetry);
       const turnSttLagMs =
@@ -1292,6 +1303,7 @@ export async function connectUnifiedLiveBridge(
       }
       polishOutcomeByTurn.delete(turnId);
       guardrailReasonByTurn.delete(turnId);
+      clauseSealsByTurn.delete(turnId);
       emitUsageTelemetry('turn', {
         sid: telemetrySid,
         turnId,
@@ -1313,6 +1325,7 @@ export async function connectUnifiedLiveBridge(
         guardrail: turnGuardrailReason ?? null,
         echoDrop,
         aec: currentAecActive,
+        clauseSeals: turnClauseSeals,
       });
       turnSourceLangById.delete(turnId);
       turnTargetLangById.delete(turnId);
@@ -1555,6 +1568,7 @@ export async function connectUnifiedLiveBridge(
     attachTurnTelemetry,
     emitTurnTelemetry,
     noteTurnPolishOutcome,
+    noteTurnClauseSeal,
     emitRuntimeError: (message) => {
       if (!closed && !isAborted()) {
         options.onRuntimeError(message);
@@ -2233,6 +2247,7 @@ export async function connectUnifiedLiveBridge(
             echoDroppedTurnIds.delete(turnId);
             polishOutcomeByTurn.delete(turnId);
             guardrailReasonByTurn.delete(turnId);
+            clauseSealsByTurn.delete(turnId);
             echoTracker.forget(turnId);
           }
         });
@@ -2372,6 +2387,7 @@ export async function connectUnifiedLiveBridge(
     echoDroppedTurnIds.clear();
     polishOutcomeByTurn.clear();
     guardrailReasonByTurn.clear();
+    clauseSealsByTurn.clear();
     laneTtsFirstAudioBarrier.clear();
     recentSpokenOutputs.length = 0;
     clientPlaybackActiveUntilAt = 0;

@@ -942,6 +942,7 @@ async function handleClientConnection(
     echoDrops: 0,
     ttsFallbacks: 0,
     aecFlips: 0,
+    clauseSeals: 0,
   };
 
   let clientClosed = false;
@@ -1165,6 +1166,7 @@ async function handleClientConnection(
       echoDrops: stats.echoDrops,
       ttsFallbacks: stats.ttsFallbacks,
       aecFlips: stats.aecFlips,
+      clauseSeals: stats.clauseSeals,
       closeCode,
     });
   };
