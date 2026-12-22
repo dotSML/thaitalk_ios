@@ -650,6 +650,10 @@ export async function connectUnifiedLiveBridge(
     ttsFallbacks: 0,
     aecFlips: 0,
     clauseSeals: 0,
+    gatheringSpeakers: 0,
+    gatheringClones: 0,
+    gatheringCloneFails: 0,
+    voiceOutputToggles: 0,
   };
 
   const laneTtsFirstAudioBarrier = new Map<LanguageCode, Promise<void>>();
@@ -1327,6 +1331,13 @@ export async function connectUnifiedLiveBridge(
         echoDrop,
         aec: currentAecActive,
         clauseSeals: turnClauseSeals,
+        ...(gatheringMode
+          ? {
+              gathering: true,
+              hasSpeakerId: Boolean(storedMeta?.speakerId),
+              voiceStatus: storedMeta?.speakerVoiceStatus ?? 'none',
+            }
+          : {}),
       });
       turnSourceLangById.delete(turnId);
       turnTargetLangById.delete(turnId);
@@ -1734,6 +1745,71 @@ export async function connectUnifiedLiveBridge(
         })
       : null;
 
+  const maybeStartSpeakerVoiceClone = (
+    speakerId: string,
+    enrollmentPcm: Buffer,
+    sampleRate: number
+  ): GatheringSpeakerProfile | undefined => {
+    if (
+      isTextOnly ||
+      !voiceManager ||
+      !gatheringAutoClone ||
+      !speakerRegistry ||
+      closed ||
+      isAborted()
+    ) {
+      return undefined;
+    }
+    if (!speakerRegistry.markCloning(speakerId)) {
+      return undefined;
+    }
+    let profile = speakerRegistry.getProfile(speakerId);
+    if (profile) {
+      options.onGatheringSpeaker?.(profile);
+    }
+    getOrCreateSonioxTtsClient().prewarm();
+    const started = voiceManager.enrollSpeakerVoice(
+      speakerId,
+      enrollmentPcm,
+      sampleRate,
+      {
+        onReady: (voiceId) => {
+          if (closed || isAborted()) return;
+          if (speakerRegistry.markCloned(speakerId, voiceId)) {
+            usageStats.gatheringClones += 1;
+            const updated = speakerRegistry.getProfile(speakerId);
+            if (updated) {
+              profile = updated;
+              options.onGatheringSpeaker?.(updated);
+            }
+          }
+        },
+        onFailed: () => {
+          if (closed || isAborted()) return;
+          if (speakerRegistry.markCloneFailed(speakerId)) {
+            usageStats.gatheringCloneFails += 1;
+            const updated = speakerRegistry.getProfile(speakerId);
+            if (updated) {
+              profile = updated;
+              options.onGatheringSpeaker?.(updated);
+            }
+          }
+        },
+      }
+    );
+    if (!started) {
+      if (speakerRegistry.markCloneFailed(speakerId)) {
+        usageStats.gatheringCloneFails += 1;
+        const failedProfile = speakerRegistry.getProfile(speakerId);
+        if (failedProfile) {
+          profile = failedProfile;
+          options.onGatheringSpeaker?.(failedProfile);
+        }
+      }
+    }
+    return profile;
+  };
+
   translator.onSttConnected?.();
 
   const dispatchValidatedTurn = (
@@ -1979,57 +2055,14 @@ export async function connectUnifiedLiveBridge(
         options.onGatheringSpeaker?.(profile);
       }
 
-      if (
-        readyClonePcm &&
-        voiceManager &&
-        gatheringAutoClone &&
-        !closed &&
-        !isAborted()
-      ) {
-        if (speakerRegistry.markCloning(resolvedSpeakerId)) {
-          const cloningProfile = speakerRegistry.getProfile(resolvedSpeakerId);
-          if (cloningProfile) {
-            profile = cloningProfile;
-            options.onGatheringSpeaker?.(cloningProfile);
-          }
-          if (!isTextOnly) {
-            getOrCreateSonioxTtsClient().prewarm();
-          }
-          const started = voiceManager.enrollSpeakerVoice(
-            resolvedSpeakerId,
-            readyClonePcm,
-            inputSampleRate,
-            {
-              onReady: (voiceId) => {
-                if (closed || isAborted()) return;
-                if (speakerRegistry.markCloned(resolvedSpeakerId, voiceId)) {
-                  const updated = speakerRegistry.getProfile(resolvedSpeakerId);
-                  if (updated) {
-                    options.onGatheringSpeaker?.(updated);
-                  }
-                }
-              },
-              onFailed: () => {
-                if (closed || isAborted()) return;
-                if (speakerRegistry.markCloneFailed(resolvedSpeakerId)) {
-                  const updated = speakerRegistry.getProfile(resolvedSpeakerId);
-                  if (updated) {
-                    options.onGatheringSpeaker?.(updated);
-                  }
-                }
-              },
-            }
-          );
-          if (!started) {
-            if (speakerRegistry.markCloneFailed(resolvedSpeakerId)) {
-              const failedProfile =
-                speakerRegistry.getProfile(resolvedSpeakerId);
-              if (failedProfile) {
-                profile = failedProfile;
-                options.onGatheringSpeaker?.(failedProfile);
-              }
-            }
-          }
+      if (!isTextOnly && readyClonePcm) {
+        const startedProfile = maybeStartSpeakerVoiceClone(
+          resolvedSpeakerId,
+          readyClonePcm,
+          inputSampleRate
+        );
+        if (startedProfile) {
+          profile = startedProfile;
         }
       }
 
@@ -2564,7 +2597,25 @@ export async function connectUnifiedLiveBridge(
       const nextTextOnly = Boolean(muted);
       if (isTextOnly === nextTextOnly) return;
       isTextOnly = nextTextOnly;
+      usageStats.voiceOutputToggles += 1;
       translator.onVoiceOutputUpdate?.(nextTextOnly);
+      if (
+        !nextTextOnly &&
+        gatheringMode &&
+        gatheringAutoClone &&
+        voiceManager &&
+        speakerRegistry &&
+        !closed &&
+        !isAborted()
+      ) {
+        for (const ready of speakerRegistry.getCloneReadySpeakers()) {
+          maybeStartSpeakerVoiceClone(
+            ready.speakerId,
+            ready.enrollmentPcm,
+            ready.sampleRate
+          );
+        }
+      }
     },
     onContextSeed: (turns: ContextMessage[]) => {
       if (closed) return;
@@ -2865,7 +2916,12 @@ export async function connectUnifiedLiveBridge(
     },
     getAppliedDevConfig: () => ({ ...devOverrides }),
     getSttRegion: () => getCurrentSttRegion(),
-    getUsageStats: () => ({ ...usageStats }),
+    getUsageStats: () => ({
+      ...usageStats,
+      gatheringSpeakers: speakerRegistry
+        ? speakerRegistry.getAllProfiles().length
+        : 0,
+    }),
     close: () => {
       if (closed) return;
       closed = true;

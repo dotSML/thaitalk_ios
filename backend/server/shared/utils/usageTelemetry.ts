@@ -29,6 +29,10 @@ export interface UsageSessionStats {
   ttsFallbacks: number;
   aecFlips: number;
   clauseSeals: number;
+  gatheringSpeakers: number;
+  gatheringClones: number;
+  gatheringCloneFails: number;
+  voiceOutputToggles: number;
 }
 
 export function isUsageTelemetryEnabled(): boolean {

@@ -278,3 +278,51 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   assert.equal(maleVoices.size, 6);
   clock += 100;
 });
+
+test('GatheringSpeakerRegistry.getCloneReadySpeakers returns ready preset speakers in order, enforces min speech and slot cap, and skips cloning/cloned/failed', () => {
+  const reg = new GatheringSpeakerRegistry({ maxClonedSpeakers: 2 });
+
+  // Below cloneMinSpeechMs threshold -> not ready
+  reg.recordSpeakerSpeech('1', synthVoicedPcm16(120, 2000, 16000), 16000);
+  assert.deepEqual(reg.getCloneReadySpeakers(), []);
+
+  // Speaker 1 crosses threshold (2s + 3s = 5s); speaker 2 ready at 8 kHz; speaker 3 exceeds 2-slot cap
+  reg.recordSpeakerSpeech('1', synthVoicedPcm16(120, 3000, 16000), 16000);
+  reg.recordSpeakerSpeech('2', synthVoicedPcm16(200, 5000, 8000), 8000);
+  reg.recordSpeakerSpeech('3', synthVoicedPcm16(120, 5000, 16000), 16000);
+
+  const ready = reg.getCloneReadySpeakers();
+  assert.deepEqual(
+    ready.map((r) => r.speakerId),
+    ['1', '2']
+  );
+  assert.equal(ready[0]?.sampleRate, 16000);
+  assert.equal(ready[0]?.enrollmentPcm.byteLength, 5000 * 32);
+  assert.equal(ready[1]?.sampleRate, 8000);
+  assert.equal(ready[1]?.enrollmentPcm.byteLength, 5000 * 16);
+
+  // Mark 1 cloning -> skips cloning speaker, leaves one remaining slot for speaker 2
+  assert.equal(reg.markCloning('1'), true);
+  assert.deepEqual(
+    reg.getCloneReadySpeakers().map((r) => r.speakerId),
+    ['2']
+  );
+
+  // Mark 1 cloned -> skips cloned speaker too
+  assert.equal(reg.markCloned('1', 'voice_1'), true);
+  assert.deepEqual(
+    reg.getCloneReadySpeakers().map((r) => r.speakerId),
+    ['2']
+  );
+
+  // Speaker 2 fails -> failed speaker skipped, active clone count remains 1, slot opens for speaker 3
+  assert.equal(reg.markCloneFailed('2'), true);
+  assert.deepEqual(
+    reg.getCloneReadySpeakers().map((r) => r.speakerId),
+    ['3']
+  );
+
+  // Speaker 3 starts cloning -> all 2 slots active -> no ready speakers returned
+  assert.equal(reg.markCloning('3'), true);
+  assert.deepEqual(reg.getCloneReadySpeakers(), []);
+});

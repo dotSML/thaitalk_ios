@@ -943,6 +943,10 @@ async function handleClientConnection(
     ttsFallbacks: 0,
     aecFlips: 0,
     clauseSeals: 0,
+    gatheringSpeakers: 0,
+    gatheringClones: 0,
+    gatheringCloneFails: 0,
+    voiceOutputToggles: 0,
   };
 
   let clientClosed = false;
@@ -1167,6 +1171,15 @@ async function handleClientConnection(
       ttsFallbacks: stats.ttsFallbacks,
       aecFlips: stats.aecFlips,
       clauseSeals: stats.clauseSeals,
+      gathering: Boolean(params.gatheringMode),
+      voiceToggles: stats.voiceOutputToggles,
+      ...(params.gatheringMode
+        ? {
+            gatheringSpeakers: stats.gatheringSpeakers,
+            gatheringClones: stats.gatheringClones,
+            gatheringCloneFails: stats.gatheringCloneFails,
+          }
+        : {}),
       closeCode,
     });
   };
@@ -1996,6 +2009,8 @@ async function handleClientConnection(
         binaryAudio: bridge.binaryAudio === true,
         binaryTts: params.binaryTts,
         region: sttRegion ?? 'unknown',
+        gathering: Boolean(params.gatheringMode),
+        textOnly: Boolean(params.textOnly),
         handshakeMs: Math.max(0, Date.now() - connectionStartedAt),
       });
     }

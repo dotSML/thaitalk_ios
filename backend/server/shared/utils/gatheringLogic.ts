@@ -699,6 +699,42 @@ export class GatheringSpeakerRegistry {
     };
   }
 
+  /**
+   * Returns speakers whose clean enrollment PCM is already long enough to
+   * clone, in registration order, capped to the remaining available clone
+   * slots. Used to start deferred voice cloning when voice output is turned
+   * back on mid-session.
+   */
+  getCloneReadySpeakers(): Array<{
+    speakerId: string;
+    enrollmentPcm: Buffer;
+    sampleRate: number;
+  }> {
+    const availableSlots = Math.max(
+      0,
+      this.maxClonedSpeakers - this.countActiveClones()
+    );
+    if (availableSlots <= 0) return [];
+    const ready: Array<{
+      speakerId: string;
+      enrollmentPcm: Buffer;
+      sampleRate: number;
+    }> = [];
+    for (const entry of this.speakers.values()) {
+      if (ready.length >= availableSlots) break;
+      if (entry.voiceStatus !== 'preset') continue;
+      if (entry.enrollmentDurationMs < this.cloneMinSpeechMs) continue;
+      if (entry.enrollmentChunks.length === 0) continue;
+      if (entry.enrollmentSampleRate === null) continue;
+      ready.push({
+        speakerId: entry.speakerId,
+        enrollmentPcm: Buffer.concat(entry.enrollmentChunks),
+        sampleRate: entry.enrollmentSampleRate,
+      });
+    }
+    return ready;
+  }
+
   applyUserUpdate(
     speakerId: string,
     update: { customName?: string; gender?: SpeakerGender }

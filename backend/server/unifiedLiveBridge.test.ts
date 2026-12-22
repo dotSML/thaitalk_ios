@@ -40,6 +40,10 @@ import {
   SONIOX_TTS_STREAM_MAX_TIMEOUT_MS,
   SonioxTtsWebSocketClient,
 } from './sonioxTtsClient.ts';
+import type {
+  SonioxEphemeralVoiceManager,
+  SonioxVoiceEnrollCallbacks,
+} from './sonioxVoiceCloneClient.ts';
 import {
   streamLiveTextTranslation,
   type StreamLiveTextTranslationParams,
@@ -5096,6 +5100,17 @@ test('Gathering Mode resolves EU vs Global Soniox Voice API baseUrl from active 
       })
     );
     await waitForCondition(
+      () => euSpeakers.some((s) => s.voiceStatus === 'preset'),
+      2_000,
+      'EU speaker registered while voice output is off'
+    );
+    assert.equal(
+      fetchCalls.some((c) => c.method === 'POST'),
+      false,
+      'EU clone must not upload while textOnly=true'
+    );
+    euController.onVoiceOutputUpdate(false);
+    await waitForCondition(
       () => euSpeakers.some((s) => s.voiceStatus === 'cloned'),
       2_000,
       'EU voice clone ready'
@@ -5167,6 +5182,17 @@ test('Gathering Mode resolves EU vs Global Soniox Voice API baseUrl from active 
         ],
       })
     );
+    await waitForCondition(
+      () => globalSpeakers.some((s) => s.voiceStatus === 'preset'),
+      2_000,
+      'Global speaker registered while voice output is off'
+    );
+    assert.equal(
+      fetchCalls.some((c) => c.method === 'POST'),
+      false,
+      'Global clone must not upload while textOnly=true'
+    );
+    globalController.onVoiceOutputUpdate(false);
     await waitForCondition(
       () => globalSpeakers.some((s) => s.voiceStatus === 'cloned'),
       2_000,
@@ -5350,6 +5376,352 @@ test('Gathering Mode manual tap-to-speak never splits mid-recording on speaker_c
     wss.close();
     await closeServer(wsServer);
     await closeServer(voiceApiServer);
+  }
+});
+
+async function createGatheringSttHarness(): Promise<{
+  wsPort: number;
+  getSttWs: () => WebSocket | null;
+  close: () => Promise<void>;
+}> {
+  const wsServer = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  wsServer.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ws.on('message', () => {});
+        return;
+      }
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const wsPort = await listenEphemeral(wsServer);
+  return {
+    wsPort,
+    getSttWs: () => sttWs,
+    close: async () => {
+      for (const ws of wss.clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await closeServer(wsServer);
+    },
+  };
+}
+
+test('Gathering Mode textOnly defers voice cloning until voice output is enabled and reports Gathering usage stats', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  const telemetryLines: string[] = [];
+  const origConsoleInfo = console.info;
+  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+
+  const enrollRequests: Array<{
+    speakerId: string;
+    pcmBytes: number;
+    sampleRate: number;
+    callbacks?: SonioxVoiceEnrollCallbacks;
+  }> = [];
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (
+      speakerId: string,
+      pcm: Buffer | Uint8Array,
+      sampleRate: number,
+      callbacks?: SonioxVoiceEnrollCallbacks
+    ) => {
+      enrollRequests.push({
+        speakerId,
+        pcmBytes: pcm.byteLength,
+        sampleRate,
+        callbacks,
+      });
+      return true;
+    },
+    cleanupAll: async () => {},
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: Array<{ turnId: number; meta?: LiveTurnCompleteMeta }> =
+      [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_deferred_clone',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId, meta) =>
+        completes.push({ turnId, meta }),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'วันนี้อากาศดีมากเลยครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const initialStats = controller.getUsageStats?.();
+    assert.ok(initialStats);
+    assert.equal(initialStats.gatheringSpeakers, 0);
+    assert.equal(initialStats.gatheringClones, 0);
+    assert.equal(initialStats.gatheringCloneFails, 0);
+    assert.equal(initialStats.voiceOutputToggles, 0);
+
+    sendSinePcmAudio(controller, 125, 5000);
+    requireWs(harness.getSttWs(), 'Gathering STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'textOnly Gathering turn complete'
+    );
+    await waitForCondition(
+      () =>
+        speakerEvents.some(
+          (s) =>
+            s.speakerId === '1' &&
+            s.voiceStatus === 'preset' &&
+            s.gender === 'male'
+        ),
+      2_000,
+      'speaker registered with pitch gender while voices are off'
+    );
+
+    // (a) Voices are OFF: speaker registers cleanly, but no clone enrollment starts.
+    assert.equal(
+      enrollRequests.length,
+      0,
+      'Must not enroll a cloned voice while textOnly=true'
+    );
+    const beforeUnmuteStats = controller.getUsageStats?.();
+    assert.ok(beforeUnmuteStats);
+    assert.equal(beforeUnmuteStats.gatheringSpeakers, 1);
+    assert.equal(beforeUnmuteStats.gatheringClones, 0);
+    assert.equal(beforeUnmuteStats.gatheringCloneFails, 0);
+    assert.equal(beforeUnmuteStats.voiceOutputToggles, 0);
+
+    const turnTelemetry = telemetryLines
+      .map(
+        (line) =>
+          JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
+            string,
+            unknown
+          >
+      )
+      .filter((entry) => entry.event === 'turn');
+    assert.equal(turnTelemetry.length, 1);
+    assert.equal(turnTelemetry[0]?.gathering, true);
+    assert.equal(turnTelemetry[0]?.hasSpeakerId, true);
+    assert.equal(turnTelemetry[0]?.voiceStatus, 'preset');
+    assert.equal('speakerLabel' in (turnTelemetry[0] ?? {}), false);
+    assert.equal(
+      JSON.stringify(turnTelemetry[0] ?? {}).includes('Speaker 1'),
+      false
+    );
+    assert.equal(
+      JSON.stringify(turnTelemetry[0] ?? {}).includes('Täna on'),
+      false
+    );
+
+    // (b) Voices turn back ON mid-session: deferred enrollment starts immediately.
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(
+      enrollRequests.length,
+      1,
+      'Expected immediate deferred enrollSpeakerVoice on unmute'
+    );
+    assert.equal(enrollRequests[0]?.speakerId, '1');
+    assert.equal(enrollRequests[0]?.sampleRate, 16000);
+    assert.equal(enrollRequests[0]?.pcmBytes, 5000 * 32);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 1);
+    assert.ok(
+      speakerEvents.some(
+        (s) => s.speakerId === '1' && s.voiceStatus === 'cloning'
+      )
+    );
+
+    // Complete the async clone callback -> gatheringClones increments.
+    enrollRequests[0]?.callbacks?.onReady?.('voice_deferred_1');
+    await waitForCondition(
+      () => speakerEvents.some((s) => s.voiceStatus === 'cloned'),
+      2_000,
+      'deferred clone completes'
+    );
+
+    // (c) getUsageStats reports Gathering telemetry accurately.
+    const afterUnmuteStats = controller.getUsageStats?.();
+    assert.ok(afterUnmuteStats);
+    assert.equal(afterUnmuteStats.gatheringSpeakers, 1);
+    assert.equal(afterUnmuteStats.gatheringClones, 1);
+    assert.equal(afterUnmuteStats.gatheringCloneFails, 0);
+    assert.equal(afterUnmuteStats.voiceOutputToggles, 1);
+    const clonedProfile = speakerEvents.find(
+      (s) => s.speakerId === '1' && s.voiceStatus === 'cloned'
+    );
+    assert.equal(clonedProfile?.clonedVoiceId, 'voice_deferred_1');
+
+    // Re-sending the same muted value is ignored; real toggles count and never re-clone.
+    controller.onVoiceOutputUpdate(false);
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 3);
+    assert.equal(enrollRequests.length, 1);
+  } finally {
+    console.info = origConsoleInfo;
+    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Gathering Mode deferred clone failure increments gatheringCloneFails and marks speaker failed', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  const enrollCalls: string[] = [];
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (speakerId: string) => {
+      enrollCalls.push(speakerId);
+      return false;
+    },
+    cleanupAll: async () => {},
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: number[] = [];
+
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_deferred_clone_fail',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'วันนี้อากาศดีมากเลยครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    sendSinePcmAudio(controller, 125, 5000);
+    requireWs(harness.getSttWs(), 'Gathering STT').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'turn complete');
+    await waitForCondition(
+      () =>
+        speakerEvents.some(
+          (s) => s.speakerId === '1' && s.voiceStatus === 'preset'
+        ),
+      2_000,
+      'speaker registered while voices are off'
+    );
+    assert.equal(enrollCalls.length, 0);
+
+    controller.onVoiceOutputUpdate(false);
+    assert.deepEqual(enrollCalls, ['1']);
+    assert.ok(
+      speakerEvents.some(
+        (s) => s.speakerId === '1' && s.voiceStatus === 'failed'
+      ),
+      'Expected failed speaker profile after enrollSpeakerVoice returned false'
+    );
+    const stats = controller.getUsageStats?.();
+    assert.ok(stats);
+    assert.equal(stats.gatheringSpeakers, 1);
+    assert.equal(stats.gatheringClones, 0);
+    assert.equal(stats.gatheringCloneFails, 1);
+    assert.equal(stats.voiceOutputToggles, 1);
+  } finally {
+    controller?.close();
+    await harness.close();
   }
 });
 
@@ -13163,6 +13535,8 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     assert.equal(sessionStart.binaryTts, true);
     assert.equal(typeof sessionStart.region, 'string');
     assert.equal(typeof sessionStart.handshakeMs, 'number');
+    assert.equal(sessionStart.gathering, false);
+    assert.equal(sessionStart.textOnly, true);
 
     const turns = telemetryEvents('turn');
     assert.equal(turns.length, 3);
@@ -13205,6 +13579,9 @@ test('live bridge emits zero-PII session_start, turn (polished/skipped_trivial/r
     assert.equal(sessionEnd.echoDrops, 0);
     assert.equal(sessionEnd.ttsFallbacks, 0);
     assert.equal(sessionEnd.aecFlips, 1);
+    assert.equal(sessionEnd.gathering, false);
+    assert.equal(sessionEnd.voiceToggles, 0);
+    assert.equal('gatheringSpeakers' in sessionEnd, false);
     assert.equal(sessionEnd.closeCode, 1000);
 
     for (const line of telemetryLines) {
