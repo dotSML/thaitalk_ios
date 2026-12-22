@@ -91,6 +91,35 @@ final class UIPolishTests: XCTestCase {
     }
 
     @MainActor
+    func testReconnectingBannerShowsOnlyForActualReconnectNotBriefStalls() {
+        let nonReconnectingStates: [LiveStreamState] = [
+            .idle, .connecting, .listening, .speaking, .translating, .muted,
+        ]
+        for state in nonReconnectingStates {
+            for stalled in [false, true] {
+                XCTAssertFalse(
+                    FaceToFaceScreen.shouldShowReconnectingBanner(liveState: state, isStreamStalled: stalled),
+                    "FaceToFaceScreen should not show Reconnecting banner for \(state) (stalled: \(stalled))"
+                )
+                XCTAssertFalse(
+                    GatheringScreen.shouldShowReconnectingBanner(liveState: state, isStreamStalled: stalled),
+                    "GatheringScreen should not show Reconnecting banner for \(state) (stalled: \(stalled))"
+                )
+            }
+        }
+        for stalled in [false, true] {
+            XCTAssertTrue(
+                FaceToFaceScreen.shouldShowReconnectingBanner(liveState: .reconnecting, isStreamStalled: stalled),
+                "FaceToFaceScreen must show Reconnecting banner when liveState == .reconnecting (stalled: \(stalled))"
+            )
+            XCTAssertTrue(
+                GatheringScreen.shouldShowReconnectingBanner(liveState: .reconnecting, isStreamStalled: stalled),
+                "GatheringScreen must show Reconnecting banner when liveState == .reconnecting (stalled: \(stalled))"
+            )
+        }
+    }
+
+    @MainActor
     func testSideBySideSpineSwitchesToCompactLayoutOnShortLandscapeHeights() {
         XCTAssertTrue(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 390))
         XCTAssertTrue(CenterControlSpineView.usesCompactVerticalLayout(forHeight: 430))

@@ -33,6 +33,12 @@ public struct FaceToFaceScreen: View {
         self.onOpenDevSettings = onOpenDevSettings
     }
 
+    /// Show the orange Reconnecting banner only during actual socket reconnects.
+    /// Brief turn stalls (`isStreamStalled`) while the WebSocket is still connected must not show it.
+    internal static func shouldShowReconnectingBanner(liveState: LiveStreamState, isStreamStalled: Bool) -> Bool {
+        liveState == .reconnecting
+    }
+
     private var topLang: LanguageCode {
         vm.panesSwapped ? vm.partnerLangCode : .th
     }
@@ -93,7 +99,7 @@ public struct FaceToFaceScreen: View {
                 .id(bottomLang)
             }
             .overlay(alignment: .center) {
-                if vm.sessionConnection.isStreamStalled || vm.sessionConnection.liveState == .reconnecting {
+                if Self.shouldShowReconnectingBanner(liveState: vm.sessionConnection.liveState, isStreamStalled: vm.sessionConnection.isStreamStalled) {
                     let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting
                     Text(reconnectText)
                         .font(.caption.weight(.bold))

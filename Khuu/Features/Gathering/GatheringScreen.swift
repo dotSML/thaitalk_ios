@@ -31,6 +31,12 @@ public struct GatheringScreen: View {
         self.onOpenDevSettings = onOpenDevSettings
     }
 
+    /// Show the orange Reconnecting banner only during actual socket reconnects.
+    /// Brief turn stalls (`isStreamStalled`) while the WebSocket is still connected must not show it.
+    internal static func shouldShowReconnectingBanner(liveState: LiveStreamState, isStreamStalled: Bool) -> Bool {
+        liveState == .reconnecting
+    }
+
     private var uiLang: LanguageCode {
         vm.panesSwapped ? .th : vm.partnerLangCode
     }
@@ -54,7 +60,7 @@ public struct GatheringScreen: View {
         VStack(spacing: 0) {
             topHeader
 
-            if vm.sessionConnection.isStreamStalled || vm.sessionConnection.liveState == .reconnecting {
+            if Self.shouldShowReconnectingBanner(liveState: vm.sessionConnection.liveState, isStreamStalled: vm.sessionConnection.isStreamStalled) {
                 Text(PaneCopy.make(pane: uiLang, partner: vm.settings.partnerLanguage).reconnecting)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.white)
