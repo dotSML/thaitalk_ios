@@ -24,9 +24,11 @@ import {
   type SonioxTtsVoice,
 } from './shared/utils/devSettings.ts';
 import {
+  FaceToFaceVoiceCloneTracker,
   GATHERING_RING_BUFFER_DEFAULT_MS,
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
+  type FaceToFaceVoiceSlot,
 } from './shared/utils/gatheringLogic.ts';
 import { getLiveModelSpec, parseLiveModel } from './shared/utils/liveModels.ts';
 import {
@@ -541,9 +543,13 @@ export async function connectUnifiedLiveBridge(
       ? 'soniox-stt-rt-v6'
       : requestedStt;
   const gatheringAutoClone =
-    gatheringMode &&
     params.turnMode === 'auto' &&
     (options.gatheringAutoClone ?? params.gatheringAutoClone) === true;
+  const faceToFaceAutoClone =
+    !gatheringMode &&
+    params.turnMode === 'auto' &&
+    gatheringAutoClone &&
+    modelSpec.supportsTtsSelection;
   const enableSpeakerDiarization =
     gatheringMode || Boolean(params.enableSpeakerDiarization);
   const provisionalThrottleMs =
@@ -732,17 +738,23 @@ export async function connectUnifiedLiveBridge(
       ? devConfig.maxClonedSpeakers
       : options.voiceCloneClientOptions?.maxClones;
 
-  const pcmRingBuffer = gatheringMode
-    ? new SpeakerPcmRingBuffer({
-        maxDurationMs: GATHERING_RING_BUFFER_DEFAULT_MS,
-        sampleRate: inputSampleRate,
-      })
-    : null;
+  const pcmRingBuffer =
+    gatheringMode || faceToFaceAutoClone
+      ? new SpeakerPcmRingBuffer({
+          maxDurationMs: GATHERING_RING_BUFFER_DEFAULT_MS,
+          sampleRate: inputSampleRate,
+        })
+      : null;
   const speakerRegistry = gatheringMode
     ? new GatheringSpeakerRegistry({
         ...(effectiveMaxClonedSpeakers !== undefined
           ? { maxClonedSpeakers: effectiveMaxClonedSpeakers }
           : {}),
+        cloneMinSpeechMs: devConfig.cloneMinSpeechMs,
+      })
+    : null;
+  const faceToFaceVoiceTracker = faceToFaceAutoClone
+    ? new FaceToFaceVoiceCloneTracker({
         cloneMinSpeechMs: devConfig.cloneMinSpeechMs,
       })
     : null;
@@ -1545,7 +1557,11 @@ export async function connectUnifiedLiveBridge(
             (profile) =>
               profile.voiceStatus === 'cloning' ||
               profile.voiceStatus === 'cloned'
-          )
+          ) || faceToFaceVoiceTracker?.hasActiveOrPendingClones()
+      ),
+    resolveFaceToFaceClonedVoice: (sourceLang) =>
+      faceToFaceVoiceTracker?.getClonedVoiceId(
+        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner'
       ),
     contextTracker,
     audioSequencer,
@@ -1737,15 +1753,22 @@ export async function connectUnifiedLiveBridge(
     throw setupErr;
   }
 
+  const faceToFaceMaxClones =
+    devOverrides.maxClonedSpeakers !== undefined
+      ? devConfig.maxClonedSpeakers
+      : options.voiceCloneClientOptions?.maxClones ?? 2;
+  const voiceManagerMaxClones = gatheringMode
+    ? effectiveMaxClonedSpeakers
+    : faceToFaceMaxClones;
   voiceManager =
-    gatheringMode && gatheringAutoClone
+    (gatheringMode || faceToFaceAutoClone) && gatheringAutoClone
       ? options.voiceManager ??
         new SonioxEphemeralVoiceManager({
           apiKey,
           sessionTag: gatheringSessionTag,
           ...(options.voiceCloneClientOptions ?? {}),
-          ...(effectiveMaxClonedSpeakers !== undefined
-            ? { maxClones: effectiveMaxClonedSpeakers }
+          ...(voiceManagerMaxClones !== undefined
+            ? { maxClones: voiceManagerMaxClones }
             : {}),
           baseUrl:
             options.voiceCloneClientOptions?.baseUrl ??
@@ -1817,6 +1840,58 @@ export async function connectUnifiedLiveBridge(
       }
     }
     return profile;
+  };
+
+  const maybeStartFaceToFaceVoiceClone = (
+    slot: FaceToFaceVoiceSlot,
+    enrollmentPcm: Buffer,
+    sampleRate: number
+  ): void => {
+    if (
+      isTextOnly ||
+      !voiceManager ||
+      !faceToFaceAutoClone ||
+      !faceToFaceVoiceTracker ||
+      closed ||
+      isAborted()
+    ) {
+      return;
+    }
+    if (!faceToFaceVoiceTracker.markCloning(slot)) return;
+    getOrCreateSonioxTtsClient().prewarm();
+    const started = voiceManager.enrollSpeakerVoice(
+      slot,
+      enrollmentPcm,
+      sampleRate,
+      {
+        onReady: (voiceId) => {
+          if (
+            !closed &&
+            !isAborted() &&
+            faceToFaceVoiceTracker.markCloned(slot, voiceId)
+          ) {
+            usageStats.gatheringClones += 1;
+            console.info(
+              `[UnifiedLiveBridge][VoiceClone] Face-to-Face cloned voice ready (slot=${slot}).`
+            );
+          }
+        },
+        onFailed: () => {
+          if (
+            !closed &&
+            !isAborted() &&
+            faceToFaceVoiceTracker.markCloneFailed(slot)
+          ) {
+            usageStats.gatheringCloneFails += 1;
+          }
+        },
+      }
+    );
+    if (!started) {
+      if (faceToFaceVoiceTracker.markCloneFailed(slot)) {
+        usageStats.gatheringCloneFails += 1;
+      }
+    }
   };
 
   translator.onSttConnected?.();
@@ -2076,6 +2151,43 @@ export async function connectUnifiedLiveBridge(
       }
 
       gatheringSpeakerProfile = profile;
+    }
+
+    // 3c. Face-to-Face Auto Live per-speaker clean PCM extraction & ephemeral voice auto-cloning
+    if (
+      faceToFaceAutoClone &&
+      faceToFaceVoiceTracker &&
+      pcmRingBuffer &&
+      typeof turn.turnStartMs === 'number' &&
+      typeof turn.turnEndMs === 'number' &&
+      typeof turn.durationMs === 'number' &&
+      turn.durationMs >= 700 &&
+      (turn.avgConfidence ?? 1) >= 0.65
+    ) {
+      const slot: FaceToFaceVoiceSlot =
+        langs.sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      const cleanSlice = pcmRingBuffer.extractCleanRange(
+        turn.turnStartMs,
+        turn.turnEndMs
+      );
+      if (cleanSlice.pcm.byteLength > 0) {
+        const speechResult = faceToFaceVoiceTracker.recordSpeech(
+          slot,
+          cleanSlice.pcm,
+          inputSampleRate
+        );
+        if (
+          !isTextOnly &&
+          speechResult.readyForClone &&
+          speechResult.enrollmentPcm
+        ) {
+          maybeStartFaceToFaceVoiceClone(
+            slot,
+            speechResult.enrollmentPcm,
+            speechResult.sampleRate
+          );
+        }
+      }
     }
 
     const turnCompleteMeta: LiveTurnCompleteMeta = {
@@ -2625,6 +2737,21 @@ export async function connectUnifiedLiveBridge(
           );
         }
       }
+      if (
+        !nextTextOnly &&
+        faceToFaceAutoClone &&
+        faceToFaceVoiceTracker &&
+        !closed &&
+        !isAborted()
+      ) {
+        for (const pending of faceToFaceVoiceTracker.getPendingCloneSlots()) {
+          maybeStartFaceToFaceVoiceClone(
+            pending.slot,
+            pending.enrollmentPcm,
+            pending.sampleRate
+          );
+        }
+      }
     },
     onContextSeed: (turns: ContextMessage[]) => {
       if (closed) return;
@@ -2900,6 +3027,7 @@ export async function connectUnifiedLiveBridge(
       });
 
       speakerRegistry?.setCloneMinSpeechMs(devConfig.cloneMinSpeechMs);
+      faceToFaceVoiceTracker?.setCloneMinSpeechMs(devConfig.cloneMinSpeechMs);
 
       if (sonioxTtsClient) {
         sonioxTtsClient.setPcmCoalesceMaxWaitMs(

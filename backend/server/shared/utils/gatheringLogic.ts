@@ -372,6 +372,215 @@ export class SpeakerPcmRingBuffer {
   }
 }
 
+export type FaceToFaceVoiceSlot = 'f2f-partner' | 'f2f-th';
+
+export interface FaceToFaceVoiceCloneTrackerOptions {
+  cloneMinSpeechMs?: number;
+  cloneMaxAudioMs?: number;
+}
+
+export interface FaceToFaceSpeechRecordResult {
+  readyForClone: boolean;
+  enrollmentPcm?: Buffer;
+  sampleRate: number;
+}
+
+export interface FaceToFacePendingCloneSlot {
+  slot: FaceToFaceVoiceSlot;
+  enrollmentPcm: Buffer;
+  sampleRate: number;
+}
+
+interface FaceToFaceVoiceSlotState {
+  voiceStatus: GatheringSpeakerVoiceStatus;
+  clonedVoiceId?: string;
+  pcmChunks: Buffer[];
+  bufferedBytes: number;
+  accumulatedMs: number;
+  sampleRate: number;
+  pendingEnrollmentPcm?: Buffer;
+}
+
+const FACE_TO_FACE_VOICE_SLOTS: readonly FaceToFaceVoiceSlot[] = [
+  'f2f-partner',
+  'f2f-th',
+];
+
+/**
+ * Session-scoped Face-to-Face Auto Live ephemeral voice clone tracker.
+ * Accumulates clean, echo-free PCM per speaker slot in RAM until enough speech
+ * has been heard to enroll a zero-setup cloned voice, then tracks clone state
+ * transitions independently for each side without blocking live TTS.
+ */
+export class FaceToFaceVoiceCloneTracker {
+  private cloneMinSpeechMs: number;
+  private readonly cloneMaxAudioMs: number;
+  private readonly slots: Record<FaceToFaceVoiceSlot, FaceToFaceVoiceSlotState> =
+    {
+      'f2f-partner': {
+        voiceStatus: 'preset',
+        pcmChunks: [],
+        bufferedBytes: 0,
+        accumulatedMs: 0,
+        sampleRate: 16000,
+      },
+      'f2f-th': {
+        voiceStatus: 'preset',
+        pcmChunks: [],
+        bufferedBytes: 0,
+        accumulatedMs: 0,
+        sampleRate: 16000,
+      },
+    };
+
+  constructor(options: FaceToFaceVoiceCloneTrackerOptions = {}) {
+    this.cloneMinSpeechMs =
+      typeof options.cloneMinSpeechMs === 'number' &&
+      Number.isFinite(options.cloneMinSpeechMs) &&
+      options.cloneMinSpeechMs > 0
+        ? Math.max(1000, Math.round(options.cloneMinSpeechMs))
+        : GATHERING_CLONE_MIN_SPEECH_MS;
+    this.cloneMaxAudioMs =
+      typeof options.cloneMaxAudioMs === 'number' &&
+      Number.isFinite(options.cloneMaxAudioMs) &&
+      options.cloneMaxAudioMs > 0
+        ? Math.max(1, Math.round(options.cloneMaxAudioMs))
+        : GATHERING_CLONE_MAX_AUDIO_MS;
+  }
+
+  setCloneMinSpeechMs(ms: number): void {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+      this.cloneMinSpeechMs = Math.max(1000, Math.round(ms));
+    }
+  }
+
+  recordSpeech(
+    slot: FaceToFaceVoiceSlot,
+    pcm: Buffer | Uint8Array,
+    sampleRate: number
+  ): FaceToFaceSpeechRecordResult {
+    const state = this.slots[slot];
+    const validSampleRate =
+      Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
+    if (
+      state.voiceStatus === 'cloning' ||
+      state.voiceStatus === 'cloned' ||
+      state.voiceStatus === 'failed'
+    ) {
+      return { readyForClone: false, sampleRate: state.sampleRate };
+    }
+
+    const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
+    if (evenBytes <= 0) {
+      return { readyForClone: false, sampleRate: state.sampleRate };
+    }
+
+    if (state.sampleRate !== validSampleRate) {
+      state.pcmChunks = [];
+      state.bufferedBytes = 0;
+      state.accumulatedMs = 0;
+      state.pendingEnrollmentPcm = undefined;
+      state.sampleRate = validSampleRate;
+    }
+
+    const maxTotalBytes =
+      Math.floor((this.cloneMaxAudioMs / 1000) * validSampleRate) * 2;
+    const remainingBytes = Math.max(0, maxTotalBytes - state.bufferedBytes);
+    const takeBytes = Math.min(evenBytes, remainingBytes - (remainingBytes % 2));
+    if (takeBytes > 0) {
+      state.pcmChunks.push(Buffer.from(pcm.subarray(0, takeBytes)));
+      state.bufferedBytes += takeBytes;
+      state.accumulatedMs =
+        (state.bufferedBytes / 2 / validSampleRate) * 1000;
+    }
+
+    if (
+      state.voiceStatus === 'preset' &&
+      state.accumulatedMs >= this.cloneMinSpeechMs
+    ) {
+      const cappedBytes = Math.min(state.bufferedBytes, maxTotalBytes);
+      const enrollmentPcm =
+        state.pcmChunks.length > 0
+          ? Buffer.concat(state.pcmChunks, cappedBytes)
+          : Buffer.alloc(0);
+      state.pendingEnrollmentPcm = enrollmentPcm;
+      return {
+        readyForClone: true,
+        enrollmentPcm,
+        sampleRate: state.sampleRate,
+      };
+    }
+
+    return { readyForClone: false, sampleRate: state.sampleRate };
+  }
+
+  markCloning(slot: FaceToFaceVoiceSlot): boolean {
+    const state = this.slots[slot];
+    if (state.voiceStatus !== 'preset') return false;
+    state.voiceStatus = 'cloning';
+    state.pendingEnrollmentPcm = undefined;
+    state.pcmChunks = [];
+    state.bufferedBytes = 0;
+    state.accumulatedMs = 0;
+    return true;
+  }
+
+  markCloned(slot: FaceToFaceVoiceSlot, voiceId: string): boolean {
+    const state = this.slots[slot];
+    const cleanVoiceId =
+      typeof voiceId === 'string' ? voiceId.trim() : '';
+    if (state.voiceStatus !== 'cloning' || !cleanVoiceId) return false;
+    state.voiceStatus = 'cloned';
+    state.clonedVoiceId = cleanVoiceId;
+    state.pendingEnrollmentPcm = undefined;
+    state.pcmChunks = [];
+    state.bufferedBytes = 0;
+    return true;
+  }
+
+  markCloneFailed(slot: FaceToFaceVoiceSlot): boolean {
+    const state = this.slots[slot];
+    if (state.voiceStatus !== 'cloning') return false;
+    state.voiceStatus = 'failed';
+    state.clonedVoiceId = undefined;
+    state.pendingEnrollmentPcm = undefined;
+    state.pcmChunks = [];
+    state.bufferedBytes = 0;
+    return true;
+  }
+
+  getClonedVoiceId(slot: FaceToFaceVoiceSlot): string | undefined {
+    const state = this.slots[slot];
+    return state.voiceStatus === 'cloned' ? state.clonedVoiceId : undefined;
+  }
+
+  hasActiveOrPendingClones(): boolean {
+    return FACE_TO_FACE_VOICE_SLOTS.some((slot) => {
+      const status = this.slots[slot].voiceStatus;
+      return status === 'cloning' || status === 'cloned';
+    });
+  }
+
+  getPendingCloneSlots(): FaceToFacePendingCloneSlot[] {
+    const pending: FaceToFacePendingCloneSlot[] = [];
+    for (const slot of FACE_TO_FACE_VOICE_SLOTS) {
+      const state = this.slots[slot];
+      if (
+        state.voiceStatus === 'preset' &&
+        state.pendingEnrollmentPcm &&
+        state.pendingEnrollmentPcm.byteLength > 0
+      ) {
+        pending.push({
+          slot,
+          enrollmentPcm: state.pendingEnrollmentPcm,
+          sampleRate: state.sampleRate,
+        });
+      }
+    }
+    return pending;
+  }
+}
+
 interface InternalSpeakerState {
   speakerId: string;
   ordinal: number;

@@ -7,6 +7,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { float32ToInt16Base64, pcmChunksToWavBase64 } from './shared/utils/audioCodec.ts';
 import type {
   GatheringSpeakerProfile,
+  LanguageCode,
   LiveHealthEvent,
   LiveTurnTelemetry,
 } from './shared/types/translator.ts';
@@ -5743,6 +5744,791 @@ test('Gathering Mode deferred clone failure increments gatheringCloneFails and m
   } finally {
     controller?.close();
     await harness.close();
+  }
+});
+
+async function createFaceToFaceLiveHarness(): Promise<{
+  port: number;
+  getSttWs: () => WebSocket | null;
+  ttsStartConfigs: Array<Record<string, unknown>>;
+  close: () => Promise<void>;
+}> {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  const ttsStartConfigs: Array<Record<string, unknown>> = [];
+
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        let activeStreamId = '';
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          if (typeof msg.stream_id === 'string' && typeof msg.model === 'string') {
+            activeStreamId = msg.stream_id;
+            ttsStartConfigs.push(msg);
+          }
+          if (msg.text_end === true && activeStreamId) {
+            ws.send(
+              JSON.stringify({
+                stream_id: activeStreamId,
+                audio: makeFakePcmBase64(4800, 0x33),
+                audio_end: true,
+              })
+            );
+          }
+        });
+      } else {
+        sttWs = ws;
+        ws.on('message', (raw, isBinary) => {
+          if (isBinary) return;
+          const text = wsRawDataToUtf8(raw);
+          if (!text.startsWith('{')) return;
+          const msg = JSON.parse(text) as Record<string, unknown>;
+          if (msg.type === 'ping') {
+            ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          }
+        });
+      }
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  return {
+    port,
+    getSttWs: () => sttWs,
+    ttsStartConfigs,
+    close: async () => {
+      for (const ws of wss.clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await closeServer(server);
+    },
+  };
+}
+
+test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accented presets first, switches each side to cloned UUIDs, and cleans up both voices on close()', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const origFetch = globalThis.fetch;
+  const pendingPosts = new Map<
+    string,
+    { name: string; wavBytes: number; resolve: (response: Response) => void }
+  >();
+  const postSlots: string[] = [];
+  const postWavBytesBySlot = new Map<string, number>();
+  const deletedVoiceIds: string[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && url.endsWith('/v1/voices')) {
+      const form = init?.body as FormData | undefined;
+      const rawName = form?.get('name');
+      const name = typeof rawName === 'string' ? rawName : '';
+      const slot = name.includes('f2f-th')
+        ? 'f2f-th'
+        : name.includes('f2f-partner')
+        ? 'f2f-partner'
+        : 'unknown';
+      const file = form?.get('file');
+      const wavBytes = file instanceof Blob ? file.size : 0;
+      postSlots.push(slot);
+      postWavBytesBySlot.set(slot, wavBytes);
+      return new Promise<Response>((resolve) => {
+        pendingPosts.set(slot, { name, wavBytes, resolve });
+      });
+    }
+    if (method === 'DELETE') {
+      const id = url.split('/').pop() ?? '';
+      deletedVoiceIds.push(decodeURIComponent(id));
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch ${method} ${url}`);
+  };
+
+  const releaseClone = async (slot: string, id: string) => {
+    await waitForCondition(
+      () => pendingPosts.has(slot),
+      2_000,
+      `clone POST for ${slot}`
+    );
+    const pending = pendingPosts.get(slot)!;
+    pendingPosts.delete(slot);
+    pending.resolve(
+      new Response(
+        JSON.stringify({
+          id,
+          name: pending.name,
+          models: [{ model: 'tts-rt-v2', status: 'ready' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+  };
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_autoclone',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      voiceCloneClientOptions: {
+        baseUrl: 'https://voice-f2f.test',
+        pollIntervalMs: 15,
+        pollTimeoutMs: 2_000,
+      },
+      streamTextTranslation: async (p) => {
+        const source = p.sourceText ?? '';
+        const out = /Täna on Tallinnas/.test(source)
+          ? 'วันนี้อากาศที่ทาลลินน์ดีมากและเราทุกคนยินดีมากที่ได้อยู่ที่นี่ด้วยกันครับ'
+          : /วันนี้อากาศดีมาก/.test(source)
+          ? 'Täna on väga ilus ilm ja mul on väga hea meel, et sain siia kõigi teie juurde tulla.'
+          : /ขอบคุณมากนะคะ/.test(source)
+          ? 'Suur aitäh teile kõigile, et aitasite täna kõige selle juures nii hoolivalt kaasa.'
+          : 'คืนนี้พวกเราไปทานอาหารเย็นที่ร้านอาหารด้วยกันไหมครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Face-to-Face STT');
+
+    // Clean pre-playback PCM for both sides: [0..5000ms] partner (male 125 Hz),
+    // [5000..10000ms] Thai speaker (female 220 Hz).
+    sendSinePcmAudio(controller, 125, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+
+    // Turn 1 (partner -> TH): still preset accented Western male voice "Adrian"
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'F2F turn 1');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 1,
+      2_000,
+      'F2F turn 1 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[0]?.voice,
+      'Adrian',
+      'Western male speaker must start with accented Adrian preset before cloning'
+    );
+    assert.deepEqual(postSlots, ['f2f-partner']);
+    assert.ok(
+      (postWavBytesBySlot.get('f2f-partner') ?? 0) >= 4_500 * 32,
+      'Partner clone enrollment must include >= 4.5s of clean PCM'
+    );
+
+    await releaseClone('f2f-partner', 'voice_clone_f2f_partner');
+    await waitForCondition(
+      () => controller?.getUsageStats?.()?.gatheringClones === 1,
+      2_000,
+      'partner ephemeral clone ready'
+    );
+
+    // Turn 2 (TH -> partner): preset accented Thai female voice "Huong" while cloning
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'F2F turn 2');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 2,
+      2_000,
+      'F2F turn 2 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[1]?.voice,
+      'Huong',
+      'Thai female speaker must start with accented Huong preset before cloning'
+    );
+    assert.deepEqual(postSlots, ['f2f-partner', 'f2f-th']);
+    assert.ok(
+      (postWavBytesBySlot.get('f2f-th') ?? 0) >= 4_500 * 32,
+      'Thai speaker clone enrollment must include >= 4.5s of clean PCM'
+    );
+
+    await releaseClone('f2f-th', 'voice_clone_f2f_th');
+    await waitForCondition(
+      () => controller?.getUsageStats?.()?.gatheringClones === 2,
+      2_000,
+      'Thai ephemeral clone ready'
+    );
+
+    // Turn 3 (TH -> partner) must now use the cloned Thai voice UUID
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ขอบคุณมากนะคะที่ช่วยดูแลทุกอย่างวันนี้',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 10000,
+            end_ms: 11500,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 3, 3_000, 'F2F turn 3');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 3,
+      2_000,
+      'F2F turn 3 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[2]?.voice,
+      'voice_clone_f2f_th',
+      'Thai speaker must switch to cloned voice UUID after ready'
+    );
+
+    // Turn 4 (partner -> TH) must now use the cloned partner voice UUID
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Kas lähme täna õhtul koos restorani sööma?',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 11500,
+            end_ms: 13000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 4, 3_000, 'F2F turn 4');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 4,
+      2_000,
+      'F2F turn 4 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[3]?.voice,
+      'voice_clone_f2f_partner',
+      'Western speaker must switch to cloned voice UUID after ready'
+    );
+    assert.deepEqual(postSlots, ['f2f-partner', 'f2f-th']);
+    const stats = controller.getUsageStats?.();
+    assert.equal(stats?.gatheringClones, 2);
+    assert.equal(stats?.gatheringCloneFails, 0);
+
+    controller.close();
+    controller = null;
+    await waitForCondition(
+      () =>
+        deletedVoiceIds.includes('voice_clone_f2f_partner') &&
+        deletedVoiceIds.includes('voice_clone_f2f_th'),
+      2_000,
+      'both ephemeral Face-to-Face voices deleted on close()'
+    );
+    assert.deepEqual([...deletedVoiceIds].sort(), [
+      'voice_clone_f2f_partner',
+      'voice_clone_f2f_th',
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollment until unmute, then starts cloning both slots', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const enrollRequests: Array<{
+    speakerId: string;
+    pcmBytes: number;
+    sampleRate: number;
+    callbacks?: SonioxVoiceEnrollCallbacks;
+  }> = [];
+  let cleanupCalls = 0;
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (
+      speakerId: string,
+      pcm: Buffer | Uint8Array,
+      sampleRate: number,
+      callbacks?: SonioxVoiceEnrollCallbacks
+    ) => {
+      enrollRequests.push({
+        speakerId,
+        pcmBytes: pcm.byteLength,
+        sampleRate,
+        callbacks,
+      });
+      return true;
+    },
+    cleanupAll: async () => {
+      cleanupCalls += 1;
+    },
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_deferred',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        textOnly: true,
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'สวัสดีครับ วันนี้อากาศดีมากเลยครับ'
+            : 'Tere, täna on väga ilus ilm.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Deferred F2F STT');
+    sendSinePcmAudio(controller, 125, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'muted turn 1');
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'muted turn 2');
+
+    assert.equal(
+      enrollRequests.length,
+      0,
+      'Must not enroll cloned voices while textOnly=true'
+    );
+    const mutedStats = controller.getUsageStats?.();
+    assert.equal(mutedStats?.gatheringClones, 0);
+    assert.equal(mutedStats?.gatheringCloneFails, 0);
+
+    // Enabling voice output must immediately flush both buffered pending slots.
+    controller.onVoiceOutputUpdate(false);
+    assert.deepEqual(
+      enrollRequests.map((r) => r.speakerId),
+      ['f2f-partner', 'f2f-th']
+    );
+    for (const request of enrollRequests) {
+      assert.equal(request.pcmBytes, 5000 * 32);
+      assert.equal(request.sampleRate, 16000);
+    }
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 1);
+
+    enrollRequests[0]?.callbacks?.onReady?.('voice_deferred_f2f_partner');
+    enrollRequests[1]?.callbacks?.onReady?.('voice_deferred_f2f_th');
+    const unmutedStats = controller.getUsageStats?.();
+    assert.equal(unmutedStats?.gatheringClones, 2);
+    assert.equal(unmutedStats?.gatheringCloneFails, 0);
+
+    // Repeated ON/OFF must not re-enroll already cloned slots.
+    controller.onVoiceOutputUpdate(false);
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(enrollRequests.length, 2);
+
+    controller.close();
+    controller = null;
+    await waitForCondition(
+      () => cleanupCalls === 1,
+      2_000,
+      'voiceManager cleanupAll called on close()'
+    );
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Face-to-Face Auto Live with gatheringAutoClone disabled performs zero clone calls and still uses Thai male / Western female accented presets', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const enrollCalls: string[] = [];
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (speakerId: string) => {
+      enrollCalls.push(speakerId);
+      return true;
+    },
+    cleanupAll: async () => {},
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_no_clone',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        enSpeakerGender: 'female',
+        thSpeakerGender: 'male',
+        gatheringMode: false,
+        gatheringAutoClone: false,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'สวัสดีค่ะ วันนี้อากาศดีมากเลยค่ะ'
+            : 'Tere, täna on väga ilus ilm.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'No-clone F2F STT');
+    sendSinePcmAudio(controller, 220, 5000);
+    sendSinePcmAudio(controller, 125, 5000);
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'no-clone turn 1');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 1,
+      2_000,
+      'no-clone turn 1 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[0]?.voice,
+      'Emma',
+      'Western female speaker must use accented Emma preset when cloning is disabled'
+    );
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'no-clone turn 2');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 2,
+      2_000,
+      'no-clone turn 2 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[1]?.voice,
+      'Bayu',
+      'Thai male speaker must use accented Bayu preset when cloning is disabled'
+    );
+    assert.equal(enrollCalls.length, 0, 'No voice clone calls when disabled');
+    assert.equal(controller.getUsageStats?.()?.gatheringClones, 0);
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Face-to-Face Auto Live forwards sourceLang into LLM Gemini streaming TTS for both directions', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const ttsCalls: StreamNativeSpeechParams[] = [];
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_gemini_sourcelang',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'gemini-3.8-tts',
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: false,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'วันนี้อากาศที่ทาลลินน์ดีมากและเราทุกคนยินดีมากที่ได้อยู่ที่นี่ด้วยกันครับ'
+            : 'Täna on väga ilus ilm ja mul on väga hea meel, et sain siia kõigi teie juurde tulla.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+      streamNativeSpeech: async (p) => {
+        ttsCalls.push(p);
+        p.onAudioChunk(makeFakePcmBase64(4800, 0x22));
+        return {
+          emittedAudio: true,
+          totalBytes: 4800,
+          chunkCount: 1,
+          model: 'gemini-3.8-flash-tts',
+        };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Gemini sourceLang STT');
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 2000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'gemini sourceLang turn 1');
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 2000,
+            end_ms: 4000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'gemini sourceLang turn 2');
+
+    assert.equal(ttsCalls.length, 2);
+    assert.equal(ttsCalls[0]?.sourceLang, 'et');
+    assert.equal(ttsCalls[0]?.targetLang, 'th');
+    assert.equal(ttsCalls[0]?.voiceGender, 'male');
+    assert.equal(ttsCalls[1]?.sourceLang, 'th');
+    assert.equal(ttsCalls[1]?.targetLang, 'et');
+    assert.equal(ttsCalls[1]?.voiceGender, 'female');
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('soniox-direct forwards sourceLang to Gemini TTS and prefers a ready Face-to-Face cloned voice over Gemini TTS', async () => {
+  const ttsCalls: StreamNativeSpeechParams[] = [];
+  let faceToFaceClone: string | undefined;
+  const harness = createDirectTranslatorTestHarness({
+    params: {
+      liveTts: 'gemini-3.8-tts',
+      direction: 'auto',
+      partnerLang: 'et',
+      enSpeakerGender: 'male',
+      thSpeakerGender: 'female',
+    },
+    resolveFaceToFaceClonedVoice: (sourceLang) =>
+      sourceLang === 'th' ? faceToFaceClone : undefined,
+    streamTextTranslation: async (p) => {
+      const out = (p.turnPrompt ?? '').includes('ขอบคุณมากนะคะ')
+        ? 'Suur aitäh, et aitasite täna kõiges kaasa.'
+        : 'Täna on väga ilus ilm ja mul on väga hea meel siin olla.';
+      return { producedOutput: true, fullText: out };
+    },
+    streamNativeSpeech: async (p) => {
+      ttsCalls.push(p);
+      p.onAudioChunk(makeFakePcmBase64(4800, 0x22));
+      return {
+        emittedAudio: true,
+        totalBytes: 4800,
+        chunkCount: 1,
+        model: 'gemini-3.8-flash-tts',
+      };
+    },
+  });
+  try {
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(
+        1,
+        'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+        {
+          sourceLang: 'th',
+          targetLang: 'et',
+        }
+      )
+    );
+    await waitForCondition(
+      () => harness.completes.length === 1,
+      1_500,
+      'direct Gemini TTS turn with sourceLang'
+    );
+    assert.equal(ttsCalls.length, 1);
+    assert.equal(ttsCalls[0]?.sourceLang, 'th');
+    assert.equal(ttsCalls[0]?.targetLang, 'et');
+    assert.equal(ttsCalls[0]?.voiceGender, 'female');
+    assert.equal(harness.ttsStarts.length, 0);
+
+    faceToFaceClone = 'voice_f2f_th_cloned';
+    harness.translator.onTurnDispatched(
+      makeDispatchedTurnTask(2, 'ขอบคุณมากนะคะที่ช่วยดูแลทุกอย่างวันนี้', {
+        sourceLang: 'th',
+        targetLang: 'et',
+      })
+    );
+    await waitForCondition(
+      () => harness.completes.length === 2,
+      1_500,
+      'direct cloned voice turn'
+    );
+    assert.equal(
+      ttsCalls.length,
+      1,
+      'Ready Face-to-Face cloned voice must bypass Gemini TTS'
+    );
+    assert.equal(harness.ttsStarts.at(-1)?.voice, 'voice_f2f_th_cloned');
+  } finally {
+    harness.translator.dispose();
   }
 });
 
@@ -14611,8 +15397,14 @@ function createDirectTranslatorTestHarness(
     streamTextTranslation?: NonNullable<
       ConnectUnifiedLiveBridgeOptions['streamTextTranslation']
     >;
+    streamNativeSpeech?: NonNullable<
+      ConnectUnifiedLiveBridgeOptions['streamNativeSpeech']
+    >;
     ttsAutoComplete?: boolean;
     ttsReceivedAudio?: boolean;
+    resolveFaceToFaceClonedVoice?: (
+      sourceLang: LanguageCode
+    ) => string | undefined;
   } = {}
 ) {
   const params = makeBaseParams({
@@ -14715,6 +15507,12 @@ function createDirectTranslatorTestHarness(
     getSttRegion: () => 'eu',
     resolveGeminiVoiceOverride: () => undefined,
     resolveSonioxVoiceOverride: () => undefined,
+    ...(overrides.resolveFaceToFaceClonedVoice
+      ? {
+          resolveFaceToFaceClonedVoice:
+            overrides.resolveFaceToFaceClonedVoice,
+        }
+      : {}),
     getEffectiveSpeakerMemory: () => params.speakerMemory,
     getKnownCopyThroughTerms: () => [],
     isSimultaneousSpeechActive: () => false,
@@ -14778,6 +15576,9 @@ function createDirectTranslatorTestHarness(
     ...(overrides.streamTextTranslation !== undefined
       ? { streamTextTranslation: overrides.streamTextTranslation }
       : {}),
+    ...(overrides.streamNativeSpeech !== undefined
+      ? { streamNativeSpeech: overrides.streamNativeSpeech }
+      : {}),
   };
   const translator = createSonioxDirectTurnTranslator(host, options);
   return {
@@ -14795,12 +15596,13 @@ function createDirectTranslatorTestHarness(
 
 function makeDispatchedTurnTask(
   turnId: number,
-  sourceText: string
+  sourceText: string,
+  langs: LiveTurnLanguagePair = { sourceLang: 'en', targetLang: 'th' }
 ): DispatchedLiveTurnTask {
   return {
     turn: { text: sourceText, reason: 'endpoint' },
     turnId,
-    langs: { sourceLang: 'en', targetLang: 'th' },
+    langs,
     cleanedOriginal: sourceText,
     mtInputText: sourceText,
     enqueuedAt: Date.now(),

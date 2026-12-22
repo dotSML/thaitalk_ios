@@ -10,6 +10,7 @@ import {
   GATHERING_SONIOX_FEMALE_VOICES,
   GATHERING_SONIOX_MALE_VOICES,
   GATHERING_SONIOX_NEUTRAL_VOICES,
+  FaceToFaceVoiceCloneTracker,
   GatheringSpeakerRegistry,
   SpeakerPcmRingBuffer,
   estimateSpeakerPitchHz,
@@ -325,4 +326,120 @@ test('GatheringSpeakerRegistry.getCloneReadySpeakers returns ready preset speake
   // Speaker 3 starts cloning -> all 2 slots active -> no ready speakers returned
   assert.equal(reg.markCloning('3'), true);
   assert.deepEqual(reg.getCloneReadySpeakers(), []);
+});
+
+test('FaceToFaceVoiceCloneTracker accumulates clean PCM per slot, caps enrollment audio, defers pending slots, and enforces clone state transitions', () => {
+  const tracker = new FaceToFaceVoiceCloneTracker({
+    cloneMinSpeechMs: 4_500,
+    cloneMaxAudioMs: 12_000,
+  });
+
+  // Empty PCM is ignored
+  const empty = tracker.recordSpeech('f2f-partner', Buffer.alloc(0), 16000);
+  assert.equal(empty.readyForClone, false);
+
+  // Below threshold -> buffers silently and returns current sample rate
+  const p1 = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 2500, 16000),
+    16000
+  );
+  assert.equal(p1.readyForClone, false);
+  assert.equal(p1.enrollmentPcm, undefined);
+  assert.equal(p1.sampleRate, 16000);
+  assert.deepEqual(tracker.getPendingCloneSlots(), []);
+  assert.equal(tracker.hasActiveOrPendingClones(), false);
+
+  // Aggregate reaches threshold -> ready with capped enrollment PCM
+  const p2 = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 2500, 16000),
+    16000
+  );
+  assert.equal(p2.readyForClone, true);
+  assert.equal(p2.sampleRate, 16000);
+  assert.equal(p2.enrollmentPcm?.byteLength, 5000 * 32);
+
+  // Pending slot for deferred unmute trigger (still 'preset')
+  let pending = tracker.getPendingCloneSlots();
+  assert.deepEqual(
+    pending.map((p) => p.slot),
+    ['f2f-partner']
+  );
+  assert.equal(pending[0]?.sampleRate, 16000);
+  assert.equal(pending[0]?.enrollmentPcm.byteLength, 5000 * 32);
+
+  // Further speech while preset keeps capped at cloneMaxAudioMs (12s @ 16kHz)
+  const p3 = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 10_000, 16000),
+    16000
+  );
+  assert.equal(p3.readyForClone, true);
+  assert.equal(p3.enrollmentPcm?.byteLength, 12_000 * 32);
+
+  // markCloning clears pending PCM and transitions preset -> cloning
+  assert.equal(tracker.markCloning('f2f-partner'), true);
+  assert.equal(tracker.markCloning('f2f-partner'), false);
+  assert.deepEqual(tracker.getPendingCloneSlots(), []);
+  assert.equal(tracker.hasActiveOrPendingClones(), true);
+  assert.equal(tracker.getClonedVoiceId('f2f-partner'), undefined);
+
+  // Speech during cloning/cloned/failed is ignored
+  const ignored = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 5000, 16000),
+    16000
+  );
+  assert.equal(ignored.readyForClone, false);
+  assert.equal(tracker.getClonedVoiceId('f2f-partner'), undefined);
+
+  // markCloned stores UUID only from cloning
+  assert.equal(tracker.markCloned('f2f-partner', ''), false);
+  assert.equal(tracker.markCloned('f2f-partner', 'voice_uuid_partner'), true);
+  assert.equal(tracker.markCloned('f2f-partner', 'other'), false);
+  assert.equal(
+    tracker.getClonedVoiceId('f2f-partner'),
+    'voice_uuid_partner'
+  );
+  assert.equal(tracker.hasActiveOrPendingClones(), true);
+
+  // Second slot can accumulate at 8 kHz independently and fail cleanly
+  const th1 = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 5000, 8000),
+    8000
+  );
+  assert.equal(th1.readyForClone, true);
+  assert.equal(th1.sampleRate, 8000);
+  assert.equal(th1.enrollmentPcm?.byteLength, 5000 * 16);
+  assert.equal(tracker.markCloning('f2f-th'), true);
+  assert.equal(tracker.markCloneFailed('f2f-th'), true);
+  assert.equal(tracker.markCloneFailed('f2f-th'), false);
+  assert.equal(tracker.getClonedVoiceId('f2f-th'), undefined);
+
+  // Failed slot ignores future speech forever; setCloneMinSpeechMs clamps >= 1000
+  const failed = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 5000, 8000),
+    8000
+  );
+  assert.equal(failed.readyForClone, false);
+
+  const clamped = new FaceToFaceVoiceCloneTracker({
+    cloneMinSpeechMs: 100,
+  });
+  clamped.setCloneMinSpeechMs(500);
+  const belowClamp = clamped.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 900, 16000),
+    16000
+  );
+  assert.equal(belowClamp.readyForClone, false);
+  const atClamp = clamped.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 100, 16000),
+    16000
+  );
+  assert.equal(atClamp.readyForClone, true);
 });

@@ -227,8 +227,28 @@ export function createSonioxDirectTurnTranslator(
     requestedTts === 'soniox-tts-rt-v2' || !canAttemptGeminiTts();
   const isSimultaneousActive = (): boolean =>
     host.isSimultaneousSpeechActive?.() === true;
-  const shouldUseSonioxForTurn = (): boolean =>
-    useSonioxPrimary || isSimultaneousActive();
+  const hasClonedVoiceForState = (
+    state: DirectTurnRuntimeState
+  ): boolean => {
+    const profile =
+      state.gatheringSpeakerId && state.targetLang === 'th'
+        ? host.getGatheringSpeakerProfile(state.gatheringSpeakerId)
+        : undefined;
+    if (
+      profile?.voiceStatus === 'cloned' &&
+      Boolean(profile.clonedVoiceId)
+    ) {
+      return true;
+    }
+    return Boolean(
+      state.sourceLang &&
+        host.resolveFaceToFaceClonedVoice?.(state.sourceLang)
+    );
+  };
+  const shouldUseSonioxForTurn = (state?: DirectTurnRuntimeState): boolean =>
+    useSonioxPrimary ||
+    isSimultaneousActive() ||
+    (state ? hasClonedVoiceForState(state) : false);
   const simultaneousFirstAudioSealMs =
     typeof options.simultaneousFirstAudioSealMs === 'number' &&
     Number.isFinite(options.simultaneousFirstAudioSealMs) &&
@@ -470,6 +490,7 @@ export function createSonioxDirectTurnTranslator(
         const wavBase64 = await synthesizeFallbackSpeechFn({
           text,
           targetLang: state.targetLang,
+          sourceLang: state.sourceLang,
           tone,
           voiceGender,
           ...(geminiVoiceNameOverride
@@ -495,6 +516,7 @@ export function createSonioxDirectTurnTranslator(
       const ttsResult = await streamTtsFn({
         text,
         targetLang: state.targetLang,
+        sourceLang: state.sourceLang,
         tone,
         voiceGender,
         ...(geminiVoiceNameOverride
@@ -543,24 +565,26 @@ export function createSonioxDirectTurnTranslator(
       state.gatheringSpeakerId && state.targetLang === 'th'
         ? host.getGatheringSpeakerProfile(state.gatheringSpeakerId)
         : undefined;
-    if (profile) {
-      if (profile.voiceStatus === 'cloned' && profile.clonedVoiceId) {
-        return profile.clonedVoiceId;
-      }
-      if (profile.sonioxVoiceName) {
-        return profile.sonioxVoiceName;
-      }
+    if (profile?.voiceStatus === 'cloned' && profile.clonedVoiceId) {
+      return profile.clonedVoiceId;
     }
     const override = state.targetLang
       ? host.resolveSonioxVoiceOverride(state.targetLang)
       : undefined;
     if (override) return override;
+    const faceToFaceClonedVoice = state.sourceLang
+      ? host.resolveFaceToFaceClonedVoice?.(state.sourceLang)
+      : undefined;
+    if (faceToFaceClonedVoice) return faceToFaceClonedVoice;
+    if (profile?.sonioxVoiceName) {
+      return profile.sonioxVoiceName;
+    }
     const speakerGender = resolveSonioxFastSpeakerGender({
       sourceLang: state.sourceLang ?? 'en',
       enSpeakerGender: host.getEnSpeakerGender(),
       thSpeakerGender: host.getThSpeakerGender(),
     });
-    return resolveSonioxTtsVoice(speakerGender);
+    return resolveSonioxTtsVoice(speakerGender, state.sourceLang);
   };
 
   const runSonioxSingleShotTts = async (
@@ -1161,7 +1185,7 @@ export function createSonioxDirectTurnTranslator(
         finalizeTurnNow(state, !state.emittedAnyOutput);
         return;
       }
-      if (shouldUseSonioxForTurn()) {
+      if (shouldUseSonioxForTurn(state)) {
         startSonioxTtsStream(state, spokenText, true);
         maybeCompleteOrFallbackTts(state);
       } else {
@@ -1330,7 +1354,7 @@ export function createSonioxDirectTurnTranslator(
         return;
       }
 
-      if (shouldUseSonioxForTurn()) {
+      if (shouldUseSonioxForTurn(state)) {
         const ttsResult = await runSonioxSingleShotTts(
           state,
           cleanFallback,
@@ -1474,7 +1498,7 @@ export function createSonioxDirectTurnTranslator(
         if (isPolishMode && !isSimultaneousActive()) {
           return;
         }
-        if (!shouldUseSonioxForTurn()) {
+        if (!shouldUseSonioxForTurn(state)) {
           return;
         }
         if (!passesFastPrefixGate(cleanInitial, targetLang)) {
@@ -1504,7 +1528,7 @@ export function createSonioxDirectTurnTranslator(
           return;
         }
 
-        if (!state.ttsStarted && !shouldUseSonioxForTurn()) {
+        if (!state.ttsStarted && !shouldUseSonioxForTurn(state)) {
           if (!state.outputReleased && state.heldOutputPrefix) {
             const candidate = cleanLiveTranscript(state.rawSonioxOutput).trim();
             if (
@@ -1693,7 +1717,7 @@ export function createSonioxDirectTurnTranslator(
           return;
         }
 
-        if (!shouldUseSonioxForTurn() && !state.ttsStarted) {
+        if (!shouldUseSonioxForTurn(state) && !state.ttsStarted) {
           void runGeminiPrimaryTtsWithSonioxFallback(state, cleanFull);
           return;
         }
@@ -2004,7 +2028,9 @@ export function createSonioxDirectTurnTranslator(
         host.echoTracker.notePlaybackCancelled();
       } else if (
         !host.isClosedOrAborted() &&
-        (useSonioxPrimary || isSimultaneousActive())
+        (useSonioxPrimary ||
+          isSimultaneousActive() ||
+          host.hasActiveOrPendingClonedVoices())
       ) {
         host.getOrCreateSonioxTtsClient().prewarm();
       }

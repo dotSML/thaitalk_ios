@@ -364,16 +364,25 @@ export function createLlmTurnTranslator(
       activeSpeakerProfile.clonedVoiceId
         ? activeSpeakerProfile.clonedVoiceId
         : undefined;
-    const useClonedSonioxVoice = Boolean(clonedVoiceId);
-    const useSonioxTtsForTurn = useClonedSonioxVoice || useSonioxPrimary;
     const devSonioxVoice = host.resolveSonioxVoiceOverride(targetLang);
+    const faceToFaceClonedVoice =
+      !isGatheringRoomTurn
+        ? host.resolveFaceToFaceClonedVoice?.(sourceLang)
+        : undefined;
+    const useClonedSonioxVoice = Boolean(
+      clonedVoiceId || (!devSonioxVoice && faceToFaceClonedVoice)
+    );
+    const useSonioxTtsForTurn = useClonedSonioxVoice || useSonioxPrimary;
     const devGeminiVoice = host.resolveGeminiVoiceOverride(targetLang);
     const presetSonioxVoice =
       devSonioxVoice ??
       (isGatheringRoomTurn && activeSpeakerProfile
         ? activeSpeakerProfile.sonioxVoiceName
-        : resolveSonioxTtsVoice(effectiveSpeakerGender));
-    const ttsVoice = clonedVoiceId ?? presetSonioxVoice;
+        : resolveSonioxTtsVoice(effectiveSpeakerGender, sourceLang));
+    const ttsVoice =
+      clonedVoiceId ??
+      (!devSonioxVoice ? faceToFaceClonedVoice : undefined) ??
+      presetSonioxVoice;
     const geminiVoiceNameOverride =
       devGeminiVoice ??
       (isGatheringRoomTurn && activeSpeakerProfile
@@ -459,6 +468,7 @@ export function createLlmTurnTranslator(
         const ttsResult = await streamTtsFn({
           text,
           targetLang,
+          sourceLang,
           tone: effectiveTtsTone,
           voiceGender: effectiveSpeakerGender,
           ...(geminiVoiceNameOverride

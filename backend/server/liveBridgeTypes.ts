@@ -436,6 +436,10 @@ export interface LiveTranslatorHost {
   readonly resolveSonioxVoiceOverride: (
     targetLang: LanguageCode
   ) => SonioxTtsVoice | undefined;
+  /** Ephemeral Face-to-Face cloned voice UUID for the source speaker language, if ready. */
+  resolveFaceToFaceClonedVoice?: (
+    sourceLang: LanguageCode
+  ) => string | undefined;
   readonly getEffectiveSpeakerMemory: () => SpeakerMemory;
   readonly getKnownCopyThroughTerms: () => string[];
   /** True when Simultaneous Speech is enabled, in auto turn mode, Soniox-direct/polish, echo-safe, and not in echo cooldown. */
