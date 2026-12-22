@@ -4,6 +4,7 @@ import SwiftUI
 /// Multi-speaker Gathering Live mode with diarized speaker pills, two-sided feed, and Tap-to-Speak fallback.
 public struct GatheringScreen: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable public var vm: ConversationViewModel
     public let onExitGathering: () -> Void
     public let onOpenLiveSettings: () -> Void
@@ -82,7 +83,8 @@ public struct GatheringScreen: View {
                     editingSpeaker = speaker
                     draftSpeakerName = speaker.customName ?? ""
                     draftSpeakerGender = speaker.gender
-                }
+                },
+                isVoiceOutputEnabled: vm.settings.autoPlayAudio
             )
 
             GatheringFeedView(
@@ -91,7 +93,7 @@ public struct GatheringScreen: View {
                 onRequestClearConversation: { showClearConfirm = true }
             )
 
-            GatheringFooterView(vm: vm, copy: copy)
+            GatheringFooterView(vm: vm, copy: copy, spineCopy: spineCopy)
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
         .confirmationDialog(copy.gathering.clearHistoryAria, isPresented: $showClearConfirm, titleVisibility: .visible) {
@@ -107,12 +109,13 @@ public struct GatheringScreen: View {
     // MARK: - Adaptive Header
 
     private var topHeader: some View {
-        ViewThatFits(in: .horizontal) {
-            headerContent(showTitleBadge: true, showDirectionSuffix: true, showEngineText: true)
-            headerContent(showTitleBadge: true, showDirectionSuffix: false, showEngineText: false)
-            headerContent(showTitleBadge: false, showDirectionSuffix: false, showEngineText: false)
-            headerContent(showTitleBadge: false, showDirectionSuffix: false, showEngineText: false, showBackLabel: false)
-        }
+        let isRegularWidth = horizontalSizeClass == .regular
+        return headerContent(
+            showTitleBadge: isRegularWidth,
+            showDirectionSuffix: isRegularWidth,
+            showEngineText: isRegularWidth,
+            showBackLabel: true
+        )
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .frame(maxWidth: 720)
         .frame(maxWidth: .infinity)

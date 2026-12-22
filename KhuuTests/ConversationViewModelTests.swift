@@ -232,6 +232,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var enqueueBase64Count: Int = 0
         var stopCaptureCount: Int = 0
         var modelRespondingTrueCount: Int = 0
+        var flushPlaybackCount: Int = 0
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -269,6 +270,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var enqueueBase64Count: Int { lock.withLockUnchecked { $0.enqueueBase64Count } }
     var stopCaptureCount: Int { lock.withLockUnchecked { $0.stopCaptureCount } }
     var modelRespondingTrueCount: Int { lock.withLockUnchecked { $0.modelRespondingTrueCount } }
+    var flushPlaybackCount: Int { lock.withLockUnchecked { $0.flushPlaybackCount } }
 
     func setManualWavBase64(_ value: String?) {
         lock.withLockUnchecked { $0.manualWavBase64 = value }
@@ -320,7 +322,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
             )
         }
     }
-    func flushLivePlayback() {}
+    func flushLivePlayback() { lock.withLockUnchecked { $0.flushPlaybackCount += 1 } }
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         lock.withLockUnchecked { $0.playedWavCount += 1 }
         onComplete?()
@@ -590,6 +592,50 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.connectedOptions.last?.gatheringMode, true)
         // Saved non-Gathering preference is preserved.
         XCTAssertEqual(vm.settings.liveStt, .geminiTranscribeLive1)
+    }
+
+    func testGatheringAutoLiveWithVoiceOffSendsTextOnlyStartOptions() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.settings.gatheringMode = true
+        vm.settings.autoPlayAudio = false
+        await vm.startAutoLive()
+
+        XCTAssertEqual(env.ws.connectedOptions.last?.gatheringMode, true)
+        XCTAssertEqual(env.ws.connectedOptions.last?.textOnly, true)
+    }
+
+    func testGatheringToggleVoiceOutputFlushesAndSendsVoiceOutputWithoutReconnect() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.settings.gatheringMode = true
+        vm.settings.autoPlayAudio = true
+        vm.persistSettings()
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+        let reconnectCountBefore = env.ws.forceReconnectCount
+        let flushCountBefore = env.engine.flushPlaybackCount
+
+        vm.toggleVoiceOutput()
+        XCTAssertFalse(vm.settings.autoPlayAudio)
+        XCTAssertEqual(env.engine.flushPlaybackCount, flushCountBefore + 1)
+
+        vm.toggleVoiceOutput()
+        XCTAssertTrue(vm.settings.autoPlayAudio)
+        XCTAssertEqual(env.engine.flushPlaybackCount, flushCountBefore + 1)
+        XCTAssertEqual(env.ws.connectedOptions.count, 1)
+        XCTAssertEqual(env.ws.forceReconnectCount, reconnectCountBefore)
+
+        let mutedFrames: [Bool] = env.ws.sentFrames.compactMap { frame in
+            if case .voiceOutputUpdate(let muted) = frame { return muted }
+            return nil
+        }
+        XCTAssertEqual(mutedFrames, [true, false])
     }
 
     func testPersistDevSettingsDisabledClearsServerOverridesAndGatheringPreservesTwoPersonModel() async {

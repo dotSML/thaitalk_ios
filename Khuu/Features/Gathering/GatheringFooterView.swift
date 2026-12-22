@@ -7,10 +7,35 @@ public struct GatheringFooterView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var vm: ConversationViewModel
     public let copy: PaneCopy
+    public let spineCopy: SpineCopy?
 
-    public init(vm: ConversationViewModel, copy: PaneCopy) {
+    public init(vm: ConversationViewModel, copy: PaneCopy, spineCopy: SpineCopy? = nil) {
         self.vm = vm
         self.copy = copy
+        self.spineCopy = spineCopy
+    }
+
+    private var voiceEnabled: Bool {
+        vm.settings.autoPlayAudio
+    }
+
+    private var voiceToggleForeground: Color {
+        if voiceEnabled {
+            return KhuuTheme.primaryText(colorScheme)
+        }
+        return colorScheme == .dark ? Tw.amber300 : Tw.amber800
+    }
+
+    private var voiceToggleBackground: Color {
+        voiceEnabled ? KhuuTheme.elevatedSurface(colorScheme) : Tw.amber500.opacity(0.16)
+    }
+
+    private var voiceToggleBorder: Color {
+        voiceEnabled ? KhuuTheme.subtleBorder(colorScheme) : Tw.amber500.opacity(0.4)
+    }
+
+    private var voiceToggleAccessibilityLabel: String {
+        spineCopy?.voiceAria ?? (voiceEnabled ? copy.voiceOn : copy.textOnly)
     }
 
     private var isManualBusy: Bool {
@@ -43,7 +68,7 @@ public struct GatheringFooterView: View {
                 )
             }
 
-            if vm.settings.gatheringAutoClone {
+            if vm.settings.gatheringAutoClone && voiceEnabled {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.caption2)
@@ -54,6 +79,18 @@ public struct GatheringFooterView: View {
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                         .thaiTextIfNeeded(copy.gathering.ephemeralVoicesNotice, lineSpacing: 2, relativeTo: .caption2)
+                }
+            } else if !voiceEnabled {
+                HStack(spacing: 5) {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.caption2)
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .accessibilityHidden(true)
+                    Text(copy.textOnly)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiTextIfNeeded(copy.textOnly, lineSpacing: 2, relativeTo: .caption2)
                 }
             }
 
@@ -99,7 +136,7 @@ public struct GatheringFooterView: View {
                     HStack(spacing: 9) {
                         if vm.sessionConnection.isAutoLiveActive {
                             if vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting {
-                                ProgressView().controlSize(.small).tint(.white)
+                                PulsingDot(color: .white, size: 7)
                             } else {
                                 AudioMeterBarsLeaf(
                                     meter: vm.audioMeter,
@@ -185,6 +222,8 @@ public struct GatheringFooterView: View {
                     .accessibilityHint(vm.sessionConnection.isMicMuted ? copy.a11yResumeMicHint : copy.a11yPauseMicHint)
                     .accessibilityAddTraits(vm.sessionConnection.isMicMuted ? .isSelected : [])
                 }
+
+                voiceToggleButton
             }
 
             if !vm.sessionConnection.isAutoLiveActive {
@@ -212,7 +251,53 @@ public struct GatheringFooterView: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: vm.sessionConnection.isAutoLiveActive)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: vm.sessionConnection.isMicMuted)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: voiceEnabled)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    @ViewBuilder
+    private var voiceToggleButton: some View {
+        let voiceLabel = voiceEnabled ? copy.voiceOn : copy.textOnly
+        let iconName = voiceEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill"
+
+        Button {
+            vm.toggleVoiceOutput()
+        } label: {
+            if canShowMuteToggle {
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(voiceToggleForeground)
+                    .frame(width: 52, height: 52)
+                    .background(voiceToggleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(voiceToggleBorder, lineWidth: 1)
+                    )
+            } else {
+                HStack(spacing: 5) {
+                    Image(systemName: iconName)
+                        .font(.subheadline.weight(.semibold))
+                    Text(voiceLabel)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .thaiTextIfNeeded(voiceLabel, lineSpacing: 2, relativeTo: .caption)
+                }
+                .foregroundStyle(voiceToggleForeground)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 52)
+                .background(voiceToggleBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(voiceToggleBorder, lineWidth: 1)
+                )
+            }
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: voiceEnabled) { _, _ in vm.settings.hapticsEnabled }
+        .accessibilityLabel(voiceToggleAccessibilityLabel)
+        .accessibilityValue(voiceEnabled ? copy.a11yValueActive : copy.a11yValueMuted)
+        .accessibilityAddTraits(voiceEnabled ? .isSelected : [])
     }
 
     private var activeStopButtonTitle: String {
@@ -267,7 +352,7 @@ public struct GatheringFooterView: View {
             } label: {
                 HStack(spacing: 6) {
                     if isTranslating || isConnecting {
-                        ProgressView().controlSize(.mini).tint(.white)
+                        PulsingDot(color: .white, size: 7)
                         Text(isConnecting ? copy.connecting : copy.translating)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)

@@ -66,6 +66,7 @@ public final class ConversationViewModel {
 
     // MARK: - Zero-PII persisted usage telemetry (no @Observable overhead)
     @ObservationIgnored private var sessionTelemetryActive = false
+    @ObservationIgnored private var sessionTelemetryGathering = false
     @ObservationIgnored private var sessionStartedAtUptimeMs: Double = 0
     @ObservationIgnored private var sessionTurnCount: Int = 0
     @ObservationIgnored private var sessionEmptyTurnCount: Int = 0
@@ -521,11 +522,11 @@ public final class ConversationViewModel {
 
     public func toggleVoiceOutput() {
         settings.autoPlayAudio.toggle()
-        if !settings.autoPlayAudio {
-            audioEngine.flushLivePlayback()
-            stopReplay()
-        }
         persistSettings()
+        KhuuUsageTelemetry.logVoiceOutputToggle(
+            gathering: settings.gatheringMode,
+            voiceOn: settings.autoPlayAudio
+        )
     }
 
     public func togglePanesSwapped() {
@@ -1031,6 +1032,8 @@ public final class ConversationViewModel {
         let telemetryReconnects = diagnostics.reconnectAttempts
         let telemetryUnderruns = diagnostics.playbackUnderrunCount
         let telemetryVpioFlips = sessionVpioFlipCount
+        let telemetryGathering = sessionTelemetryGathering
+        let telemetrySpeakers = gatheringSpeakers.count
         invalidatePendingManualStart()
         let hasPendingOrActiveLivePlayback = isPlayingLiveAudio
             || playbackProgressTracker.hasPendingTurns
@@ -1129,7 +1132,9 @@ public final class ConversationViewModel {
                 reconnects: telemetryReconnects,
                 underruns: telemetryUnderruns,
                 vpioFlips: telemetryVpioFlips,
-                reason: endReason
+                reason: endReason,
+                gathering: telemetryGathering,
+                speakers: telemetrySpeakers
             )
             resetSessionTelemetry()
         }
@@ -2571,6 +2576,7 @@ public final class ConversationViewModel {
 
     private func resetSessionTelemetry() {
         sessionTelemetryActive = false
+        sessionTelemetryGathering = false
         sessionStartedAtUptimeMs = 0
         sessionTurnCount = 0
         sessionEmptyTurnCount = 0
@@ -2586,7 +2592,9 @@ public final class ConversationViewModel {
         resetSessionTelemetry()
         let nowMs = telemetryNowMs()
         let vpio = audioEngine.isVoiceProcessingActive
+        let gathering = settings.gatheringMode && mode == "auto"
         sessionTelemetryActive = true
+        sessionTelemetryGathering = gathering
         sessionStartedAtUptimeMs = nowMs
         lastObservedVpioState = vpio
         KhuuUsageTelemetry.logSessionStart(
@@ -2596,7 +2604,9 @@ public final class ConversationViewModel {
             profile: audioRoute.effectiveProfile.rawValue,
             isCar: audioRoute.isCarAudioRoute,
             isBluetooth: audioRoute.isBluetoothRoute,
-            vpio: vpio
+            vpio: vpio,
+            gathering: gathering,
+            voiceOn: settings.autoPlayAudio
         )
     }
 

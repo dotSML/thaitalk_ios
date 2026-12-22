@@ -105,7 +105,7 @@ public struct GatheringFeedView: View {
                     isNearBottom = false
                 }
                 if !isUserScrolling && isNearBottom && newMetrics.contentHeight > oldMetrics.contentHeight {
-                    scrollToBottom(proxy: proxy, animated: !reduceMotion)
+                    scrollToBottom(proxy: proxy, animated: false)
                 }
             }
             .animation(reduceMotion ? nil : .snappy, value: vm.transcriptStage.turns.count)
@@ -226,12 +226,13 @@ public struct GatheringFeedView: View {
         let speakerInk = KhuuTheme.speakerInk(index: colorIndex, colorScheme)
         let label = liveProfile?.displayName ?? turn.speakerLabel ?? copy.gathering.roomSpeakerFallback
         let voiceStatus = liveProfile?.voiceStatus ?? .preset
+        let voiceOutputEnabled = vm.settings.autoPlayAudio
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(voiceStatus == .cloned ? Tw.emerald500 : speakerColor)
+                        .fill((voiceOutputEnabled && voiceStatus == .cloned) ? Tw.emerald500 : speakerColor)
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                     Text(label)
@@ -243,14 +244,16 @@ public struct GatheringFeedView: View {
                 .background(KhuuTheme.speakerTint(index: colorIndex, colorScheme), in: Capsule())
                 .overlay(Capsule().stroke(speakerColor.opacity(0.3), lineWidth: 1))
 
-                if voiceStatus == .cloned {
-                    Text(copy.gathering.voiceMatched)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.successText(colorScheme))
-                } else if voiceStatus == .cloning {
-                    Text(copy.gathering.matchingVoice)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(KhuuTheme.violetText(colorScheme))
+                if voiceOutputEnabled {
+                    if voiceStatus == .cloned {
+                        Text(copy.gathering.voiceMatched)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.successText(colorScheme))
+                    } else if voiceStatus == .cloning {
+                        Text(copy.gathering.matchingVoice)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(KhuuTheme.violetText(colorScheme))
+                    }
                 }
 
                 Spacer()
@@ -375,6 +378,15 @@ public struct GatheringFeedView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                 }
+
+                if vm.settings.showPhonetics, !turn.phonetic.isEmpty {
+                    Text(turn.phonetic)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(KhuuTheme.phoneticText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiTextIfNeeded(turn.phonetic, lineSpacing: 2, relativeTo: .caption)
+                        .textSelection(.enabled)
+                }
             }
         }
         .padding(14)
@@ -432,8 +444,7 @@ public struct GatheringFeedView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini).tint(speakerColor)
-                        .accessibilityHidden(true)
+                    PulsingDot(color: speakerColor, size: 7)
                     Text(copy.translating)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(KhuuTheme.secondaryText(colorScheme))

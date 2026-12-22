@@ -18,10 +18,12 @@ enum KhuuUsageTelemetry: Sendable {
         profile: String,
         isCar: Bool,
         isBluetooth: Bool,
-        vpio: Bool
+        vpio: Bool,
+        gathering: Bool = false,
+        voiceOn: Bool = true
     ) {
         logger.notice(
-            "telemetry session_start mode=\(mode, privacy: .public) model=\(model, privacy: .public) tts=\(tts, privacy: .public) profile=\(profile, privacy: .public) car=\(isCar, privacy: .public) bt=\(isBluetooth, privacy: .public) vpio=\(vpio, privacy: .public)"
+            "telemetry session_start mode=\(mode, privacy: .public) model=\(model, privacy: .public) tts=\(tts, privacy: .public) profile=\(profile, privacy: .public) car=\(isCar, privacy: .public) bt=\(isBluetooth, privacy: .public) vpio=\(vpio, privacy: .public) gathering=\(gathering, privacy: .public) voice_on=\(voiceOn, privacy: .public)"
         )
     }
 
@@ -98,10 +100,18 @@ enum KhuuUsageTelemetry: Sendable {
         reconnects: Int,
         underruns: Int,
         vpioFlips: Int,
-        reason: String
+        reason: String,
+        gathering: Bool = false,
+        speakers: Int = 0
     ) {
         logger.notice(
-            "telemetry session_end mode=\(mode, privacy: .public) dur_sec=\(durSec, privacy: .public) turns=\(turns, privacy: .public) empty_turns=\(emptyTurns, privacy: .public) fallbacks=\(fallbacks, privacy: .public) reconnects=\(reconnects, privacy: .public) underruns=\(underruns, privacy: .public) vpio_flips=\(vpioFlips, privacy: .public) reason=\(reason, privacy: .public)"
+            "telemetry session_end mode=\(mode, privacy: .public) dur_sec=\(durSec, privacy: .public) turns=\(turns, privacy: .public) empty_turns=\(emptyTurns, privacy: .public) fallbacks=\(fallbacks, privacy: .public) reconnects=\(reconnects, privacy: .public) underruns=\(underruns, privacy: .public) vpio_flips=\(vpioFlips, privacy: .public) reason=\(reason, privacy: .public) gathering=\(gathering, privacy: .public) speakers=\(speakers, privacy: .public)"
+        )
+    }
+
+    static func logVoiceOutputToggle(gathering: Bool, voiceOn: Bool) {
+        logger.notice(
+            "telemetry voice_output gathering=\(gathering, privacy: .public) voice_on=\(voiceOn, privacy: .public)"
         )
     }
 }

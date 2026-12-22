@@ -433,7 +433,7 @@ public struct LiveSettingsSheet: View {
                         }
                     ))
                     Toggle(copy.gathering.autoMatchVoices, isOn: $vm.settings.gatheringAutoClone)
-                        .disabled(isLiveLocked)
+                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
                         .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
                 }
 

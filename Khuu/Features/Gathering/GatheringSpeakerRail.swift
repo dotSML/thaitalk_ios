@@ -10,19 +10,22 @@ public struct GatheringSpeakerRail: View {
     public let copy: PaneCopy
     public let selectedSpeakerId: String?
     public let onSelectSpeaker: (GatheringSpeakerProfile) -> Void
+    public let isVoiceOutputEnabled: Bool
 
     public init(
         speakers: [GatheringSpeakerProfile],
         isAutoLiveActive: Bool,
         copy: PaneCopy,
         selectedSpeakerId: String?,
-        onSelectSpeaker: @escaping (GatheringSpeakerProfile) -> Void
+        onSelectSpeaker: @escaping (GatheringSpeakerProfile) -> Void,
+        isVoiceOutputEnabled: Bool = true
     ) {
         self.speakers = speakers
         self.isAutoLiveActive = isAutoLiveActive
         self.copy = copy
         self.selectedSpeakerId = selectedSpeakerId
         self.onSelectSpeaker = onSelectSpeaker
+        self.isVoiceOutputEnabled = isVoiceOutputEnabled
     }
 
     public var body: some View {
@@ -85,11 +88,11 @@ public struct GatheringSpeakerRail: View {
             onSelectSpeaker(speaker)
         } label: {
             HStack(spacing: 6) {
-                if speaker.voiceStatus == .cloning {
+                if isVoiceOutputEnabled && speaker.voiceStatus == .cloning {
                     PulsingDot(color: Tw.violet600, size: 7)
                 } else {
                     Circle()
-                        .fill(speaker.voiceStatus == .cloned ? Tw.emerald500 : baseColor)
+                        .fill((isVoiceOutputEnabled && speaker.voiceStatus == .cloned) ? Tw.emerald500 : baseColor)
                         .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
                 }
@@ -101,14 +104,16 @@ public struct GatheringSpeakerRail: View {
                     .minimumScaleFactor(0.8)
                     .frame(maxWidth: 120, alignment: .leading)
 
-                Text(statusText)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(statusColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(statusColor.opacity(0.12), in: Capsule())
+                if isVoiceOutputEnabled {
+                    Text(statusText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(statusColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(statusColor.opacity(0.12), in: Capsule())
+                }
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 44)
@@ -120,7 +125,9 @@ public struct GatheringSpeakerRail: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.gathering.editSpeakerAria(speaker.displayName))
-        .accessibilityValue(statusText)
+        .if(isVoiceOutputEnabled) { view in
+            view.accessibilityValue(statusText)
+        }
         .accessibilityHint(copy.gathering.renameSpeaker)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
