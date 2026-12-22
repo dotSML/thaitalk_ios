@@ -64,6 +64,19 @@ public final class ConversationViewModel {
     @ObservationIgnored private var playbackProgressTracker = LivePlaybackProgressTracker()
     internal static let streamStallThresholdMs: Double = 6_000
 
+    // MARK: - Zero-PII persisted usage telemetry (no @Observable overhead)
+    @ObservationIgnored private var sessionTelemetryActive = false
+    @ObservationIgnored private var sessionStartedAtUptimeMs: Double = 0
+    @ObservationIgnored private var sessionTurnCount: Int = 0
+    @ObservationIgnored private var sessionEmptyTurnCount: Int = 0
+    @ObservationIgnored private var sessionFallbackCount: Int = 0
+    @ObservationIgnored private var sessionVpioFlipCount: Int = 0
+    @ObservationIgnored private var lastObservedVpioState: Bool?
+    @ObservationIgnored private var turnTelemetryTurnId: Int?
+    @ObservationIgnored private var turnFirstInputAtMs: Double = 0
+    @ObservationIgnored private var turnFirstOutputAtMs: Double = 0
+    @ObservationIgnored private var turnFirstAudioAtMs: Double = 0
+
     // MARK: - Facade State Forwarding
 
     public var devSettings: DevSettingsState {
@@ -640,7 +653,7 @@ public final class ConversationViewModel {
             // Only bail if a live/manual session is genuinely active; recover cleanly
             // instead of deadlocking if liveState was cleared to .idle while liveMode remained set.
             guard liveState == .idle else { return }
-            stopLiveSession(flushPlayback: true, deactivateAudioSession: false)
+            stopLiveSession(flushPlayback: true, deactivateAudioSession: false, endReason: "restart")
         }
         isStartingAutoLive = true
         defer { isStartingAutoLive = false }
@@ -686,7 +699,7 @@ public final class ConversationViewModel {
         }
         guard sessionGeneration == startGen else { return }
 
-        stopLiveSession(flushPlayback: true, deactivateAudioSession: false)
+        stopLiveSession(flushPlayback: true, deactivateAudioSession: false, endReason: "restart")
         // Advance WS callback epoch after tearing down any prior socket so async `.idle`
         // recovery snapshots queued by `ws.disconnect()` cannot clobber `.connecting`.
         wsCallbackEpoch.withLock { $0 &+= 1 }
@@ -724,6 +737,7 @@ public final class ConversationViewModel {
         audioRoute.setHardwareInputMuted(false)
         activeSessionSampleRateHz = audioRoute.isNarrowbandHardware ? 8_000 : 16_000
         syncAudioConfig()
+        beginSessionTelemetry(mode: "auto")
 
         let options = sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
         ws.connect(options: options)
@@ -811,7 +825,7 @@ public final class ConversationViewModel {
             }
         }
         if liveMode != nil || liveState != .idle {
-            stopLiveSession(flushPlayback: false, deactivateAudioSession: false)
+            stopLiveSession(flushPlayback: false, deactivateAudioSession: false, endReason: "restart")
         }
         wsCallbackEpoch.withLock { $0 &+= 1 }
         sessionGeneration &+= 1
@@ -872,6 +886,7 @@ public final class ConversationViewModel {
         case (.th, .en): direction = .thToEn
         }
 
+        beginSessionTelemetry(mode: "manual")
         let options = sessionConnection.buildSessionStartOptions(direction: direction, turnMode: "manual")
         ws.connect(options: options)
         audioEngine.setMuted(false)
@@ -903,7 +918,7 @@ public final class ConversationViewModel {
             guard self.liveMode == "manual", self.liveState == .translating else { return }
             self.ws.disconnect()
             self.errorMessage = "Translation did not complete. Tap to retry."
-            self.stopLiveSession(flushPlayback: true)
+            self.stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "manual_timeout")
         }
 
         activeManualFallbackTask?.cancel()
@@ -913,7 +928,7 @@ public final class ConversationViewModel {
             guard !Task.isCancelled, self.sessionGeneration == expectedGen, self.liveMode == "manual" else { return }
             guard let capturedWav, !capturedWav.isEmpty else {
                 self.errorMessage = "No audio was captured. Hold the button a little longer and try again."
-                self.stopLiveSession(flushPlayback: true)
+                self.stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "no_audio")
                 return
             }
 
@@ -997,10 +1012,22 @@ public final class ConversationViewModel {
     }
 
     public func stopLiveSession(flushPlayback: Bool = true) {
-        stopLiveSession(flushPlayback: flushPlayback, deactivateAudioSession: true)
+        stopLiveSession(flushPlayback: flushPlayback, deactivateAudioSession: true, endReason: "user")
     }
 
-    private func stopLiveSession(flushPlayback: Bool, deactivateAudioSession: Bool) {
+    private func stopLiveSession(
+        flushPlayback: Bool,
+        deactivateAudioSession: Bool,
+        endReason: String = "stop"
+    ) {
+        let telemetryWasActive = sessionTelemetryActive
+        let telemetryMode = liveMode ?? "unknown"
+        let telemetryTurns = sessionTurnCount
+        let telemetryEmptyTurns = sessionEmptyTurnCount
+        let telemetryFallbacks = sessionFallbackCount
+        let telemetryReconnects = diagnostics.reconnectAttempts
+        let telemetryUnderruns = diagnostics.playbackUnderrunCount
+        let telemetryVpioFlips = sessionVpioFlipCount
         invalidatePendingManualStart()
         let hasPendingOrActiveLivePlayback = isPlayingLiveAudio
             || playbackProgressTracker.hasPendingTurns
@@ -1085,6 +1112,24 @@ public final class ConversationViewModel {
         setIdleTimerDisabled(false)
         refreshInboundAudioGate(resetTurnState: true)
         syncCarPlayAppBridge(snapshot: nil)
+        if telemetryWasActive {
+            let nowMs = telemetryNowMs()
+            let durationSec = sessionStartedAtUptimeMs > 0
+                ? Int(max(0, (nowMs - sessionStartedAtUptimeMs) / 1000.0).rounded())
+                : 0
+            KhuuUsageTelemetry.logSessionEnd(
+                mode: telemetryMode,
+                durSec: durationSec,
+                turns: telemetryTurns,
+                emptyTurns: telemetryEmptyTurns,
+                fallbacks: telemetryFallbacks,
+                reconnects: telemetryReconnects,
+                underruns: telemetryUnderruns,
+                vpioFlips: telemetryVpioFlips,
+                reason: endReason
+            )
+            resetSessionTelemetry()
+        }
     }
 
     public func switchToPushToTalk() {
@@ -1267,7 +1312,26 @@ public final class ConversationViewModel {
                     guard let self,
                           self.audioCallbackEpoch.withLock({ $0 }) == callbackEpoch,
                           self.audioEngineLease != nil, self.liveMode != nil else { return }
+                    self.noteVpioTelemetryIfNeeded()
+                    let previousAec = self.diagnostics.aecActive
                     self.syncAudioConfig()
+                    if self.diagnostics.aecActive != previousAec {
+                        let shouldSend = self.handshakeBuffer.isReady()
+                        if shouldSend {
+                            self.ws.send(
+                                .ambientUpdate(
+                                    ambientNoisy: self.diagnostics.isAmbientNoisy,
+                                    aecActive: self.diagnostics.aecActive,
+                                    outputIsolated: self.sessionConnection.isIsolatedEarbudRoute
+                                )
+                            )
+                        }
+                        KhuuUsageTelemetry.logAecState(
+                            vpio: self.audioEngine.isVoiceProcessingActive,
+                            aecActive: self.diagnostics.aecActive,
+                            resent: shouldSend
+                        )
+                    }
                 }
             }
         )
@@ -1514,7 +1578,7 @@ public final class ConversationViewModel {
             if case .error(let message, let fatal) = frame {
                 errorMessage = message
                 if fatal {
-                    stopLiveSession()
+                    stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "error")
                 }
             }
             return
@@ -1600,6 +1664,17 @@ public final class ConversationViewModel {
                         outputIsolated: sessionConnection.isIsolatedEarbudRoute
                     )
                 )
+                let handshakeMs = sessionStartedAtUptimeMs > 0
+                    ? Int(max(0, telemetryNowMs() - sessionStartedAtUptimeMs).rounded())
+                    : -1
+                KhuuUsageTelemetry.logSessionReady(
+                    mode: liveMode ?? "unknown",
+                    handshakeMs: handshakeMs,
+                    sttRegion: sttRegion ?? "unknown",
+                    engine: diagnostics.activeEngine ?? "unknown",
+                    vpio: audioEngine.isVoiceProcessingActive,
+                    aecSent: true
+                )
             }
 
         case .inputTranscript(
@@ -1617,6 +1692,12 @@ public final class ConversationViewModel {
                 spkColor != nil ||
                 spkVoice != nil
             if text.isEmpty && !provisional && !hasInputMeta { return }
+            if !text.isEmpty {
+                beginTurnTelemetryIfNeeded(turnId: turnId)
+                if turnFirstInputAtMs == 0 {
+                    turnFirstInputAtMs = telemetryNowMs()
+                }
+            }
             if !provisional && !text.isEmpty {
                 lastTurnCommitMonotonicMs = ProcessInfo.processInfo.systemUptime * 1000.0
             }
@@ -1662,6 +1743,12 @@ public final class ConversationViewModel {
             let text, let turnId, let sourceLang, let targetLang,
             let turnSeq, let segmentId, let replaceText
         ):
+            if !text.isEmpty || replaceText?.isEmpty == false {
+                beginTurnTelemetryIfNeeded(turnId: turnId)
+                if turnFirstOutputAtMs == 0 {
+                    turnFirstOutputAtMs = telemetryNowMs()
+                }
+            }
             // If a REST fallback is already in flight, let the late WS stream win and cancel it.
             // Otherwise keep the manual fallback timer and hard-deadline watchdog armed so
             // partial output alone can never leave the turn stuck.
@@ -1721,6 +1808,12 @@ public final class ConversationViewModel {
             }
 
         case .audio(let base64Pcm24k, let turnId, let targetLang):
+            if !base64Pcm24k.isEmpty {
+                beginTurnTelemetryIfNeeded(turnId: turnId)
+                if turnFirstAudioAtMs == 0 {
+                    turnFirstAudioAtMs = telemetryNowMs()
+                }
+            }
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty && !isInterrupted {
                 let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
                 if !blocked {
@@ -1743,6 +1836,7 @@ public final class ConversationViewModel {
             let avgConf, let spans, _, let spkId, let spkLabel, let spkColor, let spkVoice, let telemetry,
             let turnSeq, let segmentId
         ):
+            beginTurnTelemetryIfNeeded(turnId: turnId)
             lastTurnCommitMonotonicMs = nil
             if let terminalUpdate = playbackProgressTracker.markStreamCompleted(turnId: turnId) {
                 sendPlaybackProgressUpdates([terminalUpdate])
@@ -1764,10 +1858,12 @@ public final class ConversationViewModel {
             playbackProgressTracker.updateText(turnId: turnId, text: completed.output)
             activeTurns = turnBuffer.getActiveTurns()
 
+            let cleanIn = completed.input.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanOut = completed.output.trimmingCharacters(in: .whitespacesAndNewlines)
             var didAppendTurn = false
+            var logSrcRaw = sourceLang?.rawValue ?? completed.sourceLang?.rawValue ?? "unknown"
+            var logTgtRaw = targetLang?.rawValue ?? completed.targetLang?.rawValue ?? "unknown"
             if !empty {
-                let cleanIn = completed.input.trimmingCharacters(in: .whitespacesAndNewlines)
-                let cleanOut = completed.output.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanIn.isEmpty || !cleanOut.isEmpty {
                     didAppendTurn = true
                     let resolvedLangs = LiveTurnLanguageResolver.resolveLanguages(
@@ -1780,6 +1876,8 @@ public final class ConversationViewModel {
                     )
                     let src = resolvedLangs.source
                     let tgt = resolvedLangs.target
+                    logSrcRaw = src.rawValue
+                    logTgtRaw = tgt.rawValue
                     let newTurn = ConversationTurn(
                         speaker: src,
                         sourceLang: src,
@@ -1816,6 +1914,33 @@ public final class ConversationViewModel {
                 }
             }
 
+            let turnNowMs = telemetryNowMs()
+            let totalMs = turnFirstInputAtMs > 0
+                ? Int(max(0, turnNowMs - turnFirstInputAtMs).rounded())
+                : -1
+            KhuuUsageTelemetry.logTurnComplete(
+                mode: liveMode ?? "unknown",
+                turnId: turnId,
+                src: logSrcRaw,
+                tgt: logTgtRaw,
+                inChars: cleanIn.count,
+                outChars: cleanOut.count,
+                empty: empty || !didAppendTurn,
+                fallback: false,
+                firstOutMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstOutputAtMs),
+                firstAudioMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstAudioAtMs),
+                totalMs: totalMs,
+                underruns: diagnostics.playbackUnderrunCount,
+                vpio: audioEngine.isVoiceProcessingActive
+            )
+            if didAppendTurn {
+                sessionTurnCount += 1
+            }
+            if empty || !didAppendTurn {
+                sessionEmptyTurnCount += 1
+            }
+            resetTurnTelemetryTiming()
+
             if liveMode == "manual" {
                 let expectedGen = sessionGeneration
                 activeManualFallbackTask?.cancel()
@@ -1831,7 +1956,7 @@ public final class ConversationViewModel {
                     }
                 } else {
                     // Keep the translated TTS audio playing to completion after the turn commits.
-                    stopLiveSession(flushPlayback: false)
+                    stopLiveSession(flushPlayback: false, deactivateAudioSession: true, endReason: "manual_turn_complete")
                 }
             } else if liveMode == "auto" {
                 updateLiveState(isMicMuted ? .muted : .listening)
@@ -1859,6 +1984,10 @@ public final class ConversationViewModel {
             }
 
         case .health(let event):
+            KhuuUsageTelemetry.logHealthEvent(
+                code: event.code.rawValue,
+                severity: event.severity
+            )
             sessionConnection.handleHealthEvent(event)
 
         case .devTelemetry(let telemetry):
@@ -1877,7 +2006,7 @@ public final class ConversationViewModel {
         case .error(let message, let fatal):
             errorMessage = message
             if fatal {
-                stopLiveSession()
+                stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "error")
             }
 
         case .pong, .unknown:
@@ -1906,6 +2035,12 @@ public final class ConversationViewModel {
         audioFastEnqueued: Bool
     ) {
         sessionConnection.noteServerFrameReceived()
+        if pcmByteCount > 0 {
+            beginTurnTelemetryIfNeeded(turnId: turnId)
+            if turnFirstAudioAtMs == 0 {
+                turnFirstAudioAtMs = telemetryNowMs()
+            }
+        }
         guard settings.autoPlayAudio, !isInterrupted else { return }
         let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
         guard !blocked else { return }
@@ -2009,7 +2144,7 @@ public final class ConversationViewModel {
             } else if errorMessage == nil {
                 errorMessage = "Live connection lost. Tap Live to reconnect."
             }
-            stopLiveSession()
+            stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "disconnect")
             return
         }
 
@@ -2062,7 +2197,7 @@ public final class ConversationViewModel {
         } else if liveState != .idle {
             errorMessage = "Live connection lost. Tap Live to reconnect."
         }
-        stopLiveSession()
+        stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "disconnect")
     }
 
     private func pauseAutoLiveForOffline(reason: String?) {
@@ -2080,6 +2215,7 @@ public final class ConversationViewModel {
 
     private func runManualVoiceTurnFallback(speaker: LanguageCode, wavBase64: String?, expectedGen: UInt64) async {
         guard !isManualFallbackInFlight, sessionGeneration == expectedGen else { return }
+        let startedMs = telemetryNowMs()
         pendingManualFallback = nil
         isManualFallbackInFlight = true
         var startedAudioReplay = false
@@ -2087,16 +2223,28 @@ public final class ConversationViewModel {
         defer {
             isManualFallbackInFlight = false
             if didTakeFallbackOwnership && sessionGeneration == expectedGen {
-                stopLiveSession(flushPlayback: !startedAudioReplay)
+                stopLiveSession(
+                    flushPlayback: !startedAudioReplay,
+                    deactivateAudioSession: true,
+                    endReason: "fallback"
+                )
             }
         }
         guard let wavBase64, !wavBase64.isEmpty else {
+            KhuuUsageTelemetry.logManualFallback(
+                reason: "no_wav",
+                wavBytes: 0,
+                ok: false,
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+            )
             errorMessage = "No audio was captured. Hold the button a little longer and try again."
-            stopLiveSession(flushPlayback: true)
+            stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "no_audio")
             return
         }
+        let wavBytes = Data(base64Encoded: wavBase64)?.count ?? 0
         ws.disconnect()
         didTakeFallbackOwnership = true
+        sessionFallbackCount += 1
         manualCompletionDeadlineTask?.cancel()
         manualCompletionDeadlineTask = nil
 
@@ -2122,10 +2270,24 @@ public final class ConversationViewModel {
                     partnerProfile: settings.partnerProfile
                 )
             )
-            guard sessionGeneration == expectedGen else { return }
+            guard sessionGeneration == expectedGen else {
+                KhuuUsageTelemetry.logManualFallback(
+                    reason: "superseded",
+                    wavBytes: wavBytes,
+                    ok: false,
+                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                )
+                return
+            }
             let src = res.detectedSourceLang ?? speaker
             let tgt = res.targetLang ?? target
             guard passesGuardrail(sourceText: res.transcript, translation: res.translation, targetLang: tgt) else {
+                KhuuUsageTelemetry.logManualFallback(
+                    reason: "guardrail",
+                    wavBytes: wavBytes,
+                    ok: false,
+                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                )
                 errorMessage = guardrailErrorMessage
                 return
             }
@@ -2140,6 +2302,34 @@ public final class ConversationViewModel {
                 tone: settings.defaultTone
             )
             appendTurn(turn)
+            sessionTurnCount += 1
+            let nowMs = telemetryNowMs()
+            let elapsedMs = Int(max(0, nowMs - startedMs).rounded())
+            let totalMs = turnFirstInputAtMs > 0
+                ? Int(max(0, nowMs - turnFirstInputAtMs).rounded())
+                : elapsedMs
+            KhuuUsageTelemetry.logManualFallback(
+                reason: "rest",
+                wavBytes: wavBytes,
+                ok: true,
+                ms: elapsedMs
+            )
+            KhuuUsageTelemetry.logTurnComplete(
+                mode: liveMode ?? "manual",
+                turnId: turnTelemetryTurnId ?? -1,
+                src: src.rawValue,
+                tgt: tgt.rawValue,
+                inChars: res.transcript.count,
+                outChars: res.translation.count,
+                empty: false,
+                fallback: true,
+                firstOutMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstOutputAtMs),
+                firstAudioMs: telemetryDeltaMs(from: turnFirstInputAtMs, to: turnFirstAudioAtMs),
+                totalMs: totalMs,
+                underruns: diagnostics.playbackUnderrunCount,
+                vpio: audioEngine.isVoiceProcessingActive
+            )
+            resetTurnTelemetryTiming()
             haptics?.play(.translationReceived)
             if settings.autoPlayAudio,
                let audioB64 = res.audioBase64,
@@ -2154,9 +2344,21 @@ public final class ConversationViewModel {
         } catch is CancellationError {
             // A WebSocket output frame won the race and cancelled the fallback task;
             // do not tear down the live session or its buffered TTS.
+            KhuuUsageTelemetry.logManualFallback(
+                reason: "canceled",
+                wavBytes: wavBytes,
+                ok: false,
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+            )
             didTakeFallbackOwnership = false
             return
         } catch {
+            KhuuUsageTelemetry.logManualFallback(
+                reason: "error",
+                wavBytes: wavBytes,
+                ok: false,
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+            )
             noteUnauthorizedIfNeeded(error)
             if sessionGeneration == expectedGen {
                 errorMessage = error.localizedDescription
@@ -2198,7 +2400,11 @@ public final class ConversationViewModel {
         defer {
             isManualFallbackInFlight = false
             if sessionGeneration == expectedGen {
-                stopLiveSession(flushPlayback: !startedOfflineReplay)
+                stopLiveSession(
+                    flushPlayback: !startedOfflineReplay,
+                    deactivateAudioSession: true,
+                    endReason: "fallback"
+                )
             }
         }
         guard let wavBase64, !wavBase64.isEmpty, let wavData = Data(base64Encoded: wavBase64),
@@ -2255,6 +2461,66 @@ public final class ConversationViewModel {
 
     private func buildSessionStartOptions(direction: LiveDirection, turnMode: String) -> LiveSessionStartOptions {
         sessionConnection.buildSessionStartOptions(direction: direction, turnMode: turnMode)
+    }
+
+    private func telemetryNowMs() -> Double {
+        ProcessInfo.processInfo.systemUptime * 1000.0
+    }
+
+    private func telemetryDeltaMs(from startMs: Double, to endMs: Double) -> Int {
+        guard startMs > 0, endMs > 0, endMs >= startMs else { return -1 }
+        return Int((endMs - startMs).rounded())
+    }
+
+    private func resetTurnTelemetryTiming() {
+        turnFirstInputAtMs = 0
+        turnFirstOutputAtMs = 0
+        turnFirstAudioAtMs = 0
+    }
+
+    private func resetSessionTelemetry() {
+        sessionTelemetryActive = false
+        sessionStartedAtUptimeMs = 0
+        sessionTurnCount = 0
+        sessionEmptyTurnCount = 0
+        sessionFallbackCount = 0
+        sessionVpioFlipCount = 0
+        lastObservedVpioState = nil
+        turnTelemetryTurnId = nil
+        resetTurnTelemetryTiming()
+    }
+
+    private func beginSessionTelemetry(mode: String) {
+        resetSessionTelemetry()
+        let nowMs = telemetryNowMs()
+        let vpio = audioEngine.isVoiceProcessingActive
+        sessionTelemetryActive = true
+        sessionStartedAtUptimeMs = nowMs
+        lastObservedVpioState = vpio
+        KhuuUsageTelemetry.logSessionStart(
+            mode: mode,
+            model: settings.liveModel.rawValue,
+            tts: settings.liveTts.rawValue,
+            profile: audioRoute.effectiveProfile.rawValue,
+            isCar: audioRoute.isCarAudioRoute,
+            isBluetooth: audioRoute.isBluetoothRoute,
+            vpio: vpio
+        )
+    }
+
+    private func beginTurnTelemetryIfNeeded(turnId: Int) {
+        if turnTelemetryTurnId != turnId {
+            turnTelemetryTurnId = turnId
+            resetTurnTelemetryTiming()
+        }
+    }
+
+    private func noteVpioTelemetryIfNeeded() {
+        let vpio = audioEngine.isVoiceProcessingActive
+        if let previous = lastObservedVpioState, previous != vpio {
+            sessionVpioFlipCount += 1
+        }
+        lastObservedVpioState = vpio
     }
 
     public func syncAudioConfig() {

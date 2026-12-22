@@ -94,12 +94,50 @@ public struct CarPlayWidgetReloadGate: Sendable {
         lastSentAtMs = nil
     }
 
-    /// Read-only structural-change probe used by the controller to keep session/status
-    /// transitions flowing while skipping foreground non-CarPlay streaming partial churn.
-    func isStructuralChange(to payload: KhuuSharedWidgetPayload) -> Bool {
+    /// Active-flow statuses (`.listening ↔ .speaking ↔ .translating`) are soft bounces outside
+    /// CarPlay; `.muted`, `.connecting`, `.reconnecting`, etc. remain significant.
+    private static func foregroundFlowBucket(_ status: NormalizedStatus) -> NormalizedStatus {
+        switch status {
+        case .translating:
+            return .listening
+        default:
+            return status
+        }
+    }
+
+    /// Read-only probe used by the controller to skip non-CarPlay active-flow status bounces
+    /// and streaming partial churn while still delivering session start/end, mute/reconnect,
+    /// finalized turn commits, and language/tone/voice/car/gathering changes.
+    func isNonCarSignificantChange(to payload: KhuuSharedWidgetPayload) -> Bool {
         let next = NormalizedWidgetKey(payload)
         guard let previous = lastSentKey else { return true }
-        return Self.isStructuralChange(from: previous, to: next)
+        if previous.isSessionActive != next.isSessionActive { return true }
+        if Self.foregroundFlowBucket(previous.status) != Self.foregroundFlowBucket(next.status) {
+            return true
+        }
+        if !next.isStreamingPartial && (
+            previous.isStreamingPartial
+                || previous.turnSequence != next.turnSequence
+                || previous.originalText != next.originalText
+                || previous.translatedText != next.translatedText
+                || previous.phoneticText != next.phoneticText
+        ) {
+            return true
+        }
+        if previous.sourceLangRaw != next.sourceLangRaw
+            || previous.targetLangRaw != next.targetLangRaw
+            || previous.partnerLangRaw != next.partnerLangRaw
+            || previous.toneRaw != next.toneRaw
+            || previous.isVoiceOutputEnabled != next.isVoiceOutputEnabled
+            || previous.isGathering != next.isGathering
+            || previous.isCarAudio != next.isCarAudio {
+            return true
+        }
+        if previous.previousTurnTranslated != next.previousTurnTranslated
+            || previous.previousTurnOriginal != next.previousTurnOriginal {
+            return true
+        }
+        return false
     }
 
     public mutating func evaluate(
@@ -262,13 +300,12 @@ public final class CarPlayWidgetSyncController {
             previousTurnTranslated: previous.translated,
             previousTurnOriginal: previous.original
         )
-        // Outside CarPlay, streaming partials only churn WidgetKit/chronod without the user
-        // seeing the widget. Skip them unless this is a structural transition (mute, reconnect,
-        // session start, turn boundary, etc.) or an explicit immediate sync.
+        // Outside CarPlay, active-flow status bounces and streaming partials only churn
+        // WidgetKit/chronod without the user seeing the widget. Skip them unless this is a
+        // significant transition (session, mute/reconnect, finalized turn, config) or immediate.
         if !payload.state.isCarAudio,
-           payload.state.isStreamingPartial,
            !immediate,
-           !reloadGate.isStructuralChange(to: payload) {
+           !reloadGate.isNonCarSignificantChange(to: payload) {
             cancelTrailingTask()
             return
         }
@@ -434,7 +471,8 @@ public final class CarPlayWidgetSyncController {
 
         var payload = pending
         payload.updatedAt = Date()
-        if !payload.state.isCarAudio, payload.state.isStreamingPartial {
+        if !payload.state.isCarAudio,
+           !reloadGate.isNonCarSignificantChange(to: payload) {
             return
         }
         let nowMs = Self.currentUptimeMs()

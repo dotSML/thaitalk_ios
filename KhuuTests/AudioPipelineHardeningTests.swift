@@ -739,4 +739,49 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertFalse(coordinator.isSessionActive)
     }
 
+
+    // MARK: - Sprint 8 capture generation fence
+
+    func testStopCaptureAndStopAllAdvanceGenerationAndCancelSupersededStart() {
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.fence")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.fence.dsp")
+        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
+        engine.onEngineError = { message in errors.withLock { $0.append(message) } }
+
+        let gate = AudioHardeningApplyGate()
+        audioQueue.async {
+            gate.markStarted()
+            gate.waitForRelease()
+        }
+        let startDeadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while !gate.hasStarted && ProcessInfo.processInfo.systemUptime < startDeadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        XCTAssertTrue(gate.hasStarted)
+
+        XCTAssertEqual(engine.captureGenerationForTesting, 0)
+        engine.startCapture(clearManualBuffer: true)
+        let afterStart = engine.captureGenerationForTesting
+        XCTAssertEqual(afterStart, 1)
+
+        // Quick-cancel increments the generation synchronously before the queued start runs.
+        engine.stopCapture()
+        let afterStop = engine.captureGenerationForTesting
+        XCTAssertEqual(afterStop, afterStart + 1)
+
+        gate.releaseNow()
+        audioQueue.sync {}
+        XCTAssertFalse(engine.isCapturingForTesting)
+        XCTAssertTrue(errors.withLock { $0 }.isEmpty, "Superseded start must return before touching AVAudioSession/VPIO")
+
+        // `stopAll()` also advances the fence synchronously and rejects stale generations.
+        let staleGeneration = engine.captureGenerationForTesting
+        engine.stopAll()
+        XCTAssertGreaterThan(engine.captureGenerationForTesting, staleGeneration)
+        engine.attemptCaptureStartForTesting(expectedGeneration: staleGeneration)
+        XCTAssertFalse(engine.isCapturingForTesting)
+        audioQueue.sync {}
+    }
+
 }

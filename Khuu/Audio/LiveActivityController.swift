@@ -265,25 +265,34 @@ public final class LiveActivityController {
         #endif
     }
 
-    /// Mirrors `LiveActivityUpdateGate` structural rules without mutating the gate.
-    /// VAD `.listening ↔ .speaking` flicker is soft; status/turn/language/mute transitions
-    /// are structural and must still reach ActivityKit even while foregrounded.
-    private func isStructuralActivityChange(
+    /// Active-flow statuses (`.listening ↔ .speaking ↔ .translating`) are soft foreground
+    /// transitions; only `.muted`, `.connecting`, `.reconnecting`, etc. bypass the skip.
+    private static func foregroundFlowBucket(_ status: KhuuActivityLiveStatus) -> KhuuActivityLiveStatus {
+        switch status {
+        case .speaking, .translating:
+            return .listening
+        default:
+            return status
+        }
+    }
+
+    /// Read-only foreground significance probe. Skips active-flow status bounces,
+    /// `isPlayingAudio` flips, and streaming partial jitter outside CarPlay while keeping
+    /// mute/reconnect/error status transitions, finalized turn commits, and config changes.
+    private func isForegroundNonCarSignificantChange(
         to state: KhuuLiveActivityAttributes.ContentState
     ) -> Bool {
         guard let prev = lastSubmittedState else { return true }
-        let prevBucket: KhuuActivityLiveStatus = prev.status == .speaking ? .listening : prev.status
-        let nextBucket: KhuuActivityLiveStatus = state.status == .speaking ? .listening : state.status
-        if prevBucket != nextBucket { return true }
-        if prev.turnSequence != state.turnSequence { return true }
-        let isFinalCommitOrTextChange =
-            (prev.isStreamingPartial && !state.isStreamingPartial) ||
-            (!state.isStreamingPartial && (
-                prev.translatedText != state.translatedText ||
-                prev.originalText != state.originalText ||
-                prev.phoneticText != state.phoneticText
-            ))
-        if isFinalCommitOrTextChange { return true }
+        if Self.foregroundFlowBucket(prev.status) != Self.foregroundFlowBucket(state.status) {
+            return true
+        }
+        if !state.isStreamingPartial && (
+            prev.turnSequence != state.turnSequence ||
+            prev.translatedText != state.translatedText ||
+            prev.originalText != state.originalText
+        ) {
+            return true
+        }
         if prev.sourceLangRaw != state.sourceLangRaw
             || prev.targetLangRaw != state.targetLangRaw
             || prev.isVoiceOutputEnabled != state.isVoiceOutputEnabled
@@ -409,8 +418,7 @@ public final class LiveActivityController {
             self.pendingTrailingState = nil
             if self.isAppInForeground(),
                !flushed.isCarAudio,
-               flushed.isStreamingPartial,
-               !self.isStructuralActivityChange(to: flushed) {
+               !self.isForegroundNonCarSignificantChange(to: flushed) {
                 return
             }
             let flushNow = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -623,13 +631,13 @@ public final class LiveActivityController {
         }
 
         refreshUpdateGateCadence()
-        // Foreground non-CarPlay streaming partials churn ActivityKit IPC (and watchdog
-        // errors) without the user seeing them; skip unless structural or explicit immediate.
+        // Foreground non-CarPlay active-flow flips and streaming partials churn ActivityKit
+        // IPC (and watchdog errors) without the user seeing them; skip unless the state is
+        // significant (mute/reconnect/error, finalized turn, config) or explicit immediate.
         if isAppInForeground(),
            !nextState.isCarAudio,
-           nextState.isStreamingPartial,
            !immediate,
-           !isStructuralActivityChange(to: nextState) {
+           !isForegroundNonCarSignificantChange(to: nextState) {
             trailingTask?.cancel()
             trailingTask = nil
             pendingTrailingState = nil

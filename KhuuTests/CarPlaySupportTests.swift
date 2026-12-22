@@ -1221,4 +1221,188 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertTrue(carDeliveredOrDeferred)
     }
 
+
+    @MainActor
+    func testLiveActivityControllerSkipsForegroundNonCarActiveFlowStatusBouncesButDeliversSignificantChanges() {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { true }
+        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
+        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+
+        let base = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.seedActiveActivityForTesting(
+            id: "test-flow",
+            initialState: LiveActivityController.makeContentState(from: base)
+        )
+
+        // `.listening ↔ .translating` and `.speaking` active-flow flips are soft even when
+        // the snapshot is finalized (isStreamingPartial == false).
+        let translating = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            status: .translating,
+            isCarAudio: false
+        )
+        controller.update(snapshot: translating)
+        let speaking = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            status: .speaking,
+            isCarAudio: false
+        )
+        controller.update(snapshot: speaking)
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+
+        // Playback flag flips alone are also soft while foregrounded outside CarPlay.
+        let playing = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            isPlayingAudio: true,
+            isCarAudio: false
+        )
+        controller.update(snapshot: playing)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+
+        // Finalized turn commit with new text still delivers.
+        let finalized = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            status: .translating,
+            isCarAudio: false
+        )
+        controller.update(snapshot: finalized)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "สถานีอยู่ที่ไหนครับ")
+
+        // Mute/reconnect status changes remain significant.
+        let muted = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.update(snapshot: muted)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 2)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .muted)
+
+        // Backgrounded active-flow updates still flow.
+        foreground.withLock { $0 = false }
+        let backgrounded = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            status: .translating,
+            isCarAudio: false
+        )
+        controller.update(snapshot: backgrounded)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 3)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .translating)
+
+        // CarPlay active-flow updates still flow while foregrounded.
+        foreground.withLock { $0 = true }
+        let carPlay = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            status: .translating,
+            isCarAudio: true
+        )
+        controller.update(snapshot: carPlay)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 4)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.isCarAudio, true)
+    }
+
+    @MainActor
+    func testCarPlayWidgetSyncControllerSkipsNonCarActiveFlowStatusBouncesButDeliversMuteFinalAndEnd() async {
+        let written = OSAllocatedUnfairLock<[KhuuSharedWidgetPayload]>(initialState: [])
+        let reloads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stored = OSAllocatedUnfairLock<KhuuSharedWidgetPayload?>(initialState: nil)
+        let controller = CarPlayWidgetSyncController(
+            writeHandler: { payload in
+                written.withLock { $0.append(payload) }
+                stored.withLock { $0 = payload }
+                return true
+            },
+            readHandler: { stored.withLock { $0 } },
+            reloadHandler: { reloads.withLock { $0 += 1 } }
+        )
+
+        let base = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: base, previousTurn: nil, isSessionActive: true, immediate: true)
+        await waitUntil { written.withLock { $0 }.count == 1 && reloads.withLock { $0 } == 1 }
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+
+        // `.listening ↔ .translating` and `.speaking` status bounces outside CarPlay are
+        // active-flow noise even when the snapshot is finalized.
+        let translating = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            status: .translating,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: translating, previousTurn: nil, isSessionActive: true, immediate: false)
+        let speaking = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            isStreamingPartial: false,
+            status: .speaking,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: speaking, previousTurn: nil, isSessionActive: true, immediate: false)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+        XCTAssertEqual(written.withLock { $0 }.count, 1)
+        XCTAssertEqual(reloads.withLock { $0 }, 1)
+
+        // Finalized turn commits still deliver.
+        let finalized = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: finalized, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 2 && reloads.withLock { $0 } == 2 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับ")
+
+        // Mute transitions still deliver.
+        let muted = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหนครับ",
+            isStreamingPartial: false,
+            isCarAudio: false
+        )
+        controller.sync(snapshot: muted, previousTurn: nil, isSessionActive: true, immediate: false)
+        await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 3 }
+        XCTAssertEqual(written.withLock { $0 }.last?.state.status, .muted)
+
+        // Session end still writes the ended payload.
+        controller.markSessionEnded(lastSnapshot: finalized, previousTurn: nil)
+        await waitUntil { written.withLock { $0 }.count == 4 && reloads.withLock { $0 } == 4 }
+        XCTAssertEqual(written.withLock { $0 }.last?.isSessionActive, false)
+    }
+
 }

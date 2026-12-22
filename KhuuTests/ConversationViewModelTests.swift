@@ -220,6 +220,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var onEngineError: (@Sendable (String) -> Void)?
         var onMutedSpeechDetected: (@Sendable () -> Void)?
         var onAmbientNoisyChanged: (@Sendable (Bool) -> Void)?
+        var stateChangeListener: (@Sendable () -> Void)?
         var manualWavBase64: String? = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="
         var playedWavCount: Int = 0
         var stopAllCount: Int = 0
@@ -281,6 +282,13 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         lock.withLockUnchecked { $0.configs.append(config) }
     }
     func setMuted(_ muted: Bool) { lock.withLockUnchecked { $0.isMuted = muted } }
+    func setStateChangeListener(_ listener: (@Sendable () -> Void)?) {
+        lock.withLockUnchecked { $0.stateChangeListener = listener }
+    }
+    func emitStateChangeForTesting() {
+        let listener = lock.withLockUnchecked { $0.stateChangeListener }
+        listener?()
+    }
     func setModelResponding(_ responding: Bool) {
         if responding {
             lock.withLockUnchecked { $0.modelRespondingTrueCount += 1 }
@@ -1424,6 +1432,15 @@ final class ConversationViewModelTests: XCTestCase {
         frames.compactMap { frame in
             if case .ambientUpdate(_, _, let outputIsolated) = frame {
                 return outputIsolated
+            }
+            return nil
+        }
+    }
+
+    private func ambientUpdateAecValues(in frames: [ClientLiveFrame]) -> [Bool] {
+        frames.compactMap { frame in
+            if case .ambientUpdate(_, let aecActive, _) = frame {
+                return aecActive
             }
             return nil
         }
@@ -2724,6 +2741,47 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.diagnostics.rejectedNoiseConfidence, 0.9, accuracy: 0.0001)
         XCTAssertTrue(vm.diagnostics.isAmbientNoisy)
         XCTAssertEqual(vm.diagnostics.echoGateSuppressedMs, 20, accuracy: 0.0001)
+    }
+
+
+    // MARK: - Sprint 8 AEC resync
+
+    func testLiveAecResyncPushesAmbientUpdateWhenVpioTurnsActiveAfterReady() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setVoiceProcessingActive(false)
+
+        await vm.startAutoLive()
+        XCTAssertEqual(vm.liveMode, "auto")
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(vm.diagnostics.aecActive, "VPIO not ready at .ready must report AEC inactive")
+        XCTAssertEqual(ambientUpdateAecValues(in: env.ws.sentFrames).last, false)
+        let sentBefore = env.ws.sentFrames.count
+
+        // Capture tap installation later flips VPIO active and fires onStateChanged.
+        // The ViewModel must immediately resync .ambientUpdate(aecActive: true) to the server.
+        env.engine.setVoiceProcessingActive(true)
+        env.engine.emitStateChangeForTesting()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(vm.diagnostics.aecActive)
+        let newFrames = Array(env.ws.sentFrames.dropFirst(sentBefore))
+        XCTAssertEqual(
+            ambientUpdateAecValues(in: newFrames).last,
+            true,
+            "VPIO turning active after .ready must re-send ambientUpdate with aecActive: true"
+        )
     }
 
 }

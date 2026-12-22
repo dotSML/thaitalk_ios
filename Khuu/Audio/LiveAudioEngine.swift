@@ -405,6 +405,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private let telemetry: AudioTelemetryPublisher
     private let playback: AudioPlaybackPipeline
     private let capture: AudioCapturePipeline
+    /// Synchronous start/stop fence so a quick-cancel `stopCapture()`/`stopAll()` invalidates
+    /// a queued `startCapture()` before it waits on `sessionIOQueue` or boots VPIO.
+    private let captureGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let captureRequested = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     // Owned exclusively by audioQueue
     private var engine: AVAudioEngine?
@@ -522,6 +526,24 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         try audioQueue.sync {
             let eng = try ensureEnginePreparedOnQueue()
             return eng.inputNode.isVoiceProcessingEnabled
+        }
+    }
+
+    internal var captureGenerationForTesting: UInt64 {
+        captureGeneration.withLock { $0 }
+    }
+
+    internal var isCapturingForTesting: Bool {
+        stateStore.withLockUnchecked { $0.isCapturing }
+    }
+
+    /// Test seam: synchronously runs the generation fence on `audioQueue` for `expectedGeneration`.
+    internal func attemptCaptureStartForTesting(expectedGeneration: UInt64) {
+        audioQueue.sync {
+            startCaptureOnQueue(
+                clearManualBuffer: false,
+                expectedGeneration: expectedGeneration
+            )
         }
     }
 
@@ -1066,7 +1088,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// Stops capture tap on `audioQueue` and drains any in-flight `dspQueue` tap buffers before exporting WAV.
     public func stopCaptureAndExportManualWavBase64() async -> String? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+        captureRequested.withLock { $0 = false }
+        captureGeneration.withLock { $0 &+= 1 }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             audioQueue.async { [weak self] in
                 guard let self else {
                     continuation.resume(returning: nil)
@@ -1122,13 +1146,23 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// Starts the shared `AVAudioEngine` with VPIO hardware AEC and begins microphone capture.
     public func startCapture(clearManualBuffer: Bool) {
+        captureRequested.withLock { $0 = true }
+        let expectedGen = captureGeneration.withLock { generation -> UInt64 in
+            generation &+= 1
+            return generation
+        }
         audioQueue.async { [weak self] in
-            self?.startCaptureOnQueue(clearManualBuffer: clearManualBuffer)
+            self?.startCaptureOnQueue(
+                clearManualBuffer: clearManualBuffer,
+                expectedGeneration: expectedGen
+            )
         }
     }
 
     /// Stops microphone capture tap while keeping playback capable.
     public func stopCapture() {
+        captureRequested.withLock { $0 = false }
+        captureGeneration.withLock { $0 &+= 1 }
         audioQueue.async { [weak self] in
             self?.stopCaptureOnQueue()
         }
@@ -1136,6 +1170,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     /// Stops the entire engine (capture + playback) and resets buffered turn audio.
     public func stopAll() {
+        captureRequested.withLock { $0 = false }
+        captureGeneration.withLock { $0 &+= 1 }
         audioQueue.async { [weak self] in
             self?.stopAllOnQueue()
         }
@@ -1327,11 +1363,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     private func rebuildEnginePreservingStateOnQueue() {
         let (wasCapturing, wasProbe) = stateStore.withLockUnchecked { ($0.isCapturing, $0.isMicModeProbeActive) }
+        let captureRestartGen = wasCapturing ? internalCaptureRestartGenerationOnQueue() : nil
         teardownEngineGraphOnQueue(preserveTurnAudio: true)
         do {
             _ = try ensureEnginePreparedOnQueue()
             if wasCapturing {
-                startCaptureOnQueue(clearManualBuffer: false)
+                if let captureRestartGen {
+                    startCaptureOnQueue(
+                        clearManualBuffer: false,
+                        expectedGeneration: captureRestartGen
+                    )
+                }
             } else if wasProbe {
                 try startMicModeProbeOnQueue()
             }
@@ -1725,6 +1767,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 )
             )
         }
+        let captureRestartGen = wasCapturing ? internalCaptureRestartGenerationOnQueue() : nil
 
         do {
             if !eng.isRunning {
@@ -1752,7 +1795,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             playback.applyRoutingAndChannelMapOnQueue()
             emitEngineStateChanged()
             if wasCapturing {
-                startCaptureOnQueue(clearManualBuffer: false)
+                if let captureRestartGen {
+                    startCaptureOnQueue(
+                        clearManualBuffer: false,
+                        expectedGeneration: captureRestartGen
+                    )
+                }
             } else if wasProbe {
                 try startMicModeProbeOnQueue()
             }
@@ -1768,14 +1816,22 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     // MARK: - Capture Lifecycle (audioQueue)
 
-    private func startCaptureOnQueue(clearManualBuffer: Bool, retryAttempt: Int = 0) {
+    private func startCaptureOnQueue(
+        clearManualBuffer: Bool,
+        expectedGeneration: UInt64,
+        retryAttempt: Int = 0
+    ) {
+        let generationLock = captureGeneration
+        guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
         // Ensure the audio session FIFO finished configuring before installing the capture tap.
         AudioSessionCoordinator.waitForPendingSessionWorkOffMainThread()
+        guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = nil
 
         do {
             let eng = try ensureEnginePreparedOnQueue()
+            guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
             let inputNode = eng.inputNode
             capture.removeTap(from: eng)
 
@@ -1784,7 +1840,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
                 if retryAttempt == 0 {
-                    scheduleCaptureRetryOnQueue(clearManualBuffer: clearManualBuffer)
+                    scheduleCaptureRetryOnQueue(
+                        clearManualBuffer: clearManualBuffer,
+                        expectedGeneration: expectedGeneration
+                    )
                     return
                 }
                 rollbackFailedCaptureStartOnQueue()
@@ -1860,7 +1919,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             emitEngineStateChanged()
         } catch {
             if retryAttempt == 0, Self.isRouteNotReadyError(error) {
-                scheduleCaptureRetryOnQueue(clearManualBuffer: clearManualBuffer)
+                scheduleCaptureRetryOnQueue(
+                    clearManualBuffer: clearManualBuffer,
+                    expectedGeneration: expectedGeneration
+                )
                 return
             }
             rollbackFailedCaptureStartOnQueue()
@@ -1916,21 +1978,39 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     }
 
     /// Schedules one bounded 150 ms retry on `audioQueue` for transient route settling.
-    private func scheduleCaptureRetryOnQueue(clearManualBuffer: Bool) {
+    private func scheduleCaptureRetryOnQueue(
+        clearManualBuffer: Bool,
+        expectedGeneration: UInt64
+    ) {
         let expectedGen = stateStore.withLockUnchecked { $0.captureGeneration }
+        let generationLock = captureGeneration
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             guard let pending = self.captureRetryWorkItem, !pending.isCancelled else { return }
             self.captureRetryWorkItem = nil
+            guard generationLock.withLock({ $0 }) == expectedGeneration else { return }
             let stillCurrent = self.stateStore.withLockUnchecked { state -> Bool in
                 state.captureGeneration == expectedGen
             }
             guard stillCurrent else { return }
-            self.startCaptureOnQueue(clearManualBuffer: clearManualBuffer, retryAttempt: 1)
+            self.startCaptureOnQueue(
+                clearManualBuffer: clearManualBuffer,
+                expectedGeneration: expectedGeneration,
+                retryAttempt: 1
+            )
         }
         captureRetryWorkItem?.cancel()
         captureRetryWorkItem = item
         audioQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: item)
+    }
+
+    /// Internal route/config/VPIO rebuilds continue the currently active capture epoch.
+    /// Returns nil when a synchronous `stopCapture()`/`stopAll()` cancelled capture.
+    private func internalCaptureRestartGenerationOnQueue() -> UInt64? {
+        guard captureRequested.withLock({ $0 }) else { return nil }
+        let gen = captureGeneration.withLock { $0 }
+        guard captureRequested.withLock({ $0 }) else { return nil }
+        return gen
     }
 
     private func startMicModeProbeOnQueue() throws {
