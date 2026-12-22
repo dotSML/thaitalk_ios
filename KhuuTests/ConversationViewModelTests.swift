@@ -2784,4 +2784,141 @@ final class ConversationViewModelTests: XCTestCase {
         )
     }
 
+
+    // MARK: - Sprint 9 modelResponding gating
+
+    func testOutputTranscriptSkipsModelRespondingWhenAutoPlayIsDisabled() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setVoiceProcessingActive(false)
+        vm.settings.autoPlayAudio = false
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(vm.diagnostics.aecActive)
+        XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
+
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.modelRespondingTrueCount,
+            0,
+            "Text-only mode must not arm a phantom 2.5s modelResponding deadline"
+        )
+    }
+
+    func testOutputTranscriptSkipsModelRespondingWithHardwareAecButAudioChunksStillArmIt() async throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+
+        // Default fake engine reports VPIO active and route is non-isolated speakerphone,
+        // so syncAudioConfig marks hardware AEC active.
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(vm.diagnostics.aecActive)
+        XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
+
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.modelRespondingTrueCount,
+            0,
+            "Hardware VPIO AEC makes early text-only modelResponding shielding redundant"
+        )
+
+        // Real speaker audio still arms modelResponding immediately so echo shielding stays intact.
+        let pcm = Data(repeating: 0x22, count: 320).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        let afterJsonAudio = env.engine.modelRespondingTrueCount
+        XCTAssertGreaterThan(afterJsonAudio, 0, "JSON .audio chunk must arm modelResponding")
+
+        // Binary TTS chunks also arm modelResponding.
+        let binaryFrame = try LiveBinaryTtsFrame(
+            turnId: 2,
+            targetLang: .th,
+            pcm16LE: Data(repeating: 0x33, count: 320)
+        )
+        env.ws.onBinaryAudio?(binaryFrame)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertGreaterThan(
+            env.engine.modelRespondingTrueCount,
+            afterJsonAudio,
+            "Binary KPT1 TTS chunk must arm modelResponding"
+        )
+    }
+
+    func testOutputTranscriptArmsModelRespondingOnNonAecSpeakerphoneAndAudioStillArmsIt() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setVoiceProcessingActive(false)
+        vm.settings.autoPlayAudio = true
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(vm.diagnostics.aecActive)
+        XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
+
+        env.ws.onFrame?(.outputTranscript(
+            text: "Hello",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(
+            env.engine.modelRespondingTrueCount,
+            1,
+            "Non-AEC speakerphone keeps early pre-audio shielding on output text"
+        )
+
+        let afterTranscript = env.engine.modelRespondingTrueCount
+        let pcm = Data(repeating: 0x44, count: 320).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertGreaterThan(
+            env.engine.modelRespondingTrueCount,
+            afterTranscript,
+            "Actual .audio chunk must also arm modelResponding"
+        )
+    }
+
 }

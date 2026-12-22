@@ -59,6 +59,9 @@ public final class HapticsController {
     private let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var lastPlayedAtMs: [KhuuHapticCue: Double] = [:]
     internal var onPlayDispatchedForTesting: (@Sendable (KhuuHapticCue) -> Void)?
+    private lazy var lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+    private lazy var notificationGenerator = UINotificationFeedbackGenerator()
 
     nonisolated private static let hapticsQueue = DispatchQueue(
         label: "ee.personal.khuu.haptics",
@@ -274,13 +277,13 @@ public final class HapticsController {
     private func playFallbackUIKit(_ cue: KhuuHapticCue) {
         switch cue {
         case .speechGateOpened, .micMuted, .micUnmuted:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            lightImpactGenerator.impactOccurred()
         case .bargeInInterrupt, .walkiePTTDown, .walkiePTTUp:
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            mediumImpactGenerator.impactOccurred()
         case .translationReceived:
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            notificationGenerator.notificationOccurred(.success)
         case .connectionWarning:
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            notificationGenerator.notificationOccurred(.warning)
         }
     }
 }

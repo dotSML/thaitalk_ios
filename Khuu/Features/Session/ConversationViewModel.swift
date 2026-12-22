@@ -1540,7 +1540,7 @@ public final class ConversationViewModel {
             if event.gateOpen && !self.wasGateOpenLastFrame && self.liveMode == "auto" && !self.isMicMuted,
                (self.liveState == .listening || self.liveState == .speaking) {
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-                if nowMs - self.lastSpeechGateHapticAtMs >= 900 {
+                if nowMs - self.lastSpeechGateHapticAtMs >= 1_500 {
                     self.lastSpeechGateHapticAtMs = nowMs
                     self.haptics?.play(.speechGateOpened)
                 }
@@ -1757,7 +1757,11 @@ public final class ConversationViewModel {
                 activeManualFallbackTask = nil
                 pendingManualFallback = nil
             }
-            audioEngine.setModelResponding(true)
+            if settings.autoPlayAudio,
+               !isInterrupted,
+               !(diagnostics.aecActive || sessionConnection.isIsolatedEarbudRoute) {
+                audioEngine.setModelResponding(true)
+            }
             let engineId = diagnostics.activeEngine ?? ""
             let isFinalToken = engineId == "soniox_sts_v6"
                 || engineId == "soniox_gemini_polish"

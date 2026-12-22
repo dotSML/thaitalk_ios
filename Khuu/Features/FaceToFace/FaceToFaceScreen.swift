@@ -129,9 +129,6 @@ public struct FaceToFaceScreen: View {
             }
         }
         .background(KhuuTheme.canvasBackground(colorScheme))
-        .sensoryFeedback(.impact(weight: .light), trigger: vm.sessionConnection.liveState == .listening) { _, isListening in
-            isListening && vm.settings.hapticsEnabled
-        }
         .onChange(of: vm.settings.partnerLanguage) { oldValue, _ in
             let oldLang: LanguageCode = oldValue == .et ? .et : .en
             var state = paneStates[oldLang]
