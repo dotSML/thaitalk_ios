@@ -2978,6 +2978,60 @@ final class ConversationViewModelTests: XCTestCase {
         )
     }
 
+    func testRapidStopStartResyncsAecAfterLateVpioSpinUp() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setVoiceProcessingActive(true)
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(ambientUpdateAecValues(in: env.ws.sentFrames).last, true)
+
+        // Stop and restart quickly; engine teardown cleared VPIO and tap installation is late.
+        vm.stopLiveSession()
+        env.engine.setVoiceProcessingActive(false)
+        env.engine.setCapturing(true)
+
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "direct_s2s",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertFalse(vm.diagnostics.aecActive, "Restart .ready before VPIO spin-up must report AEC inactive")
+        XCTAssertEqual(ambientUpdateAecValues(in: env.ws.sentFrames).last, false)
+        let sentBefore = env.ws.sentFrames.count
+
+        // Capture tap installed late: VPIO becomes active ~300 ms after .ready.
+        env.engine.setVoiceProcessingActive(true)
+        env.engine.emitStateChangeForTesting()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(vm.diagnostics.aecActive)
+        let newFrames = Array(env.ws.sentFrames.dropFirst(sentBefore))
+        XCTAssertEqual(
+            ambientUpdateAecValues(in: newFrames).last,
+            true,
+            "Late VPIO spin-up after rapid restart must resync ambientUpdate(aecActive: true)"
+        )
+    }
+
     // MARK: - Sprint 16 startup AEC flap
 
     func testLiveReadyBeforeCaptureBootKeepsAecActiveWithoutStartupFlap() async {

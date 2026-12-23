@@ -1171,6 +1171,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     public func stopCapture() {
         captureRequested.withLock { $0 = false }
         captureGeneration.withLock { $0 &+= 1 }
+        // Clear VPIO state synchronously so an immediate restart's session_start telemetry
+        // never reports a stale vpio=true while the engine is stopping or not capturing yet.
+        stateStore.withLockUnchecked { $0.isVoiceProcessingActive = false }
         audioQueue.async { [weak self] in
             self?.stopCaptureOnQueue()
         }
@@ -1180,6 +1183,12 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     public func stopAll() {
         captureRequested.withLock { $0 = false }
         captureGeneration.withLock { $0 &+= 1 }
+        // Clear VPIO state synchronously so an immediate restart's session_start telemetry
+        // never reports a stale vpio=true before the async teardown lands on audioQueue.
+        stateStore.withLockUnchecked { state in
+            state.isVoiceProcessingActive = false
+            state.isRunning = false
+        }
         audioQueue.async { [weak self] in
             self?.stopAllOnQueue()
         }
@@ -1923,7 +1932,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     return
                 }
             }
-            Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(eng.inputNode.isVoiceProcessingEnabled, privacy: .public)")
+            let vpioActiveNow = (try? KhuuObjCException.perform {
+                inputNode.isVoiceProcessingEnabled
+            }) ?? false
+            stateStore.withLockUnchecked { state in
+                state.isRunning = eng.isRunning
+                state.isVoiceProcessingActive = vpioActiveNow
+            }
+            Self.logger.notice("Capture tap installed: \(hwFormat.sampleRate, privacy: .public) Hz / \(hwFormat.channelCount, privacy: .public) ch, tap=\(tapFrames, privacy: .public) frames, running=\(eng.isRunning, privacy: .public), vpio=\(vpioActiveNow, privacy: .public)")
+            // Always publish the freshly observed VPIO state so ConversationViewModel can
+            // resync ambientUpdate(aecActive:) with the server after async tap installation.
             emitEngineStateChanged()
         } catch {
             if retryAttempt == 0, Self.isRouteNotReadyError(error) {
@@ -2069,6 +2087,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         capture.clearTapBufferPool()
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
+            state.isVoiceProcessingActive = false
             state.isMicModeProbeActive = false
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)

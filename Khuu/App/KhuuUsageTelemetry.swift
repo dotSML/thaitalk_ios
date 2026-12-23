@@ -54,11 +54,25 @@ enum KhuuUsageTelemetry: Sendable {
         mtToAudioMs: Int,
         totalMs: Int,
         underruns: Int,
-        vpio: Bool
+        vpio: Bool,
+        dropReason: String? = nil
     ) {
+        let dropToken = Self.sanitizedDropReason(dropReason)
         logger.notice(
-            "telemetry turn_complete mode=\(mode, privacy: .public) turn=\(turnId, privacy: .public) src=\(src, privacy: .public) tgt=\(tgt, privacy: .public) in_chars=\(inChars, privacy: .public) out_chars=\(outChars, privacy: .public) empty=\(empty, privacy: .public) fallback=\(fallback, privacy: .public) first_out_ms=\(firstOutMs, privacy: .public) first_audio_ms=\(firstAudioMs, privacy: .public) mt_to_audio_ms=\(mtToAudioMs, privacy: .public) total_ms=\(totalMs, privacy: .public) underruns=\(underruns, privacy: .public) vpio=\(vpio, privacy: .public)"
+            "telemetry turn_complete mode=\(mode, privacy: .public) turn=\(turnId, privacy: .public) src=\(src, privacy: .public) tgt=\(tgt, privacy: .public) in_chars=\(inChars, privacy: .public) out_chars=\(outChars, privacy: .public) empty=\(empty, privacy: .public) fallback=\(fallback, privacy: .public) first_out_ms=\(firstOutMs, privacy: .public) first_audio_ms=\(firstAudioMs, privacy: .public) mt_to_audio_ms=\(mtToAudioMs, privacy: .public) total_ms=\(totalMs, privacy: .public) underruns=\(underruns, privacy: .public) vpio=\(vpio, privacy: .public) drop_reason=\(dropToken, privacy: .public)"
         )
+    }
+
+    /// Zero-PII allowlist for server enum-like drop codes (e.g. `guardrail_reject`,
+    /// `echo_suppressed`, `empty_transcript`): lowercase ASCII alphanumerics, `_`, `-` only.
+    private static func sanitizedDropReason(_ raw: String?) -> String {
+        guard let raw else { return "none" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "none" }
+        let filtered = String(trimmed.filter { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-")
+        }.prefix(48))
+        return filtered.isEmpty ? "none" : filtered
     }
 
     static func logManualFallback(

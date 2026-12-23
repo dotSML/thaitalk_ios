@@ -84,6 +84,9 @@ public final class ConversationViewModel {
     @ObservationIgnored private var sessionFallbackCount: Int = 0
     @ObservationIgnored private var sessionVpioFlipCount: Int = 0
     @ObservationIgnored private var lastObservedVpioState: Bool?
+    /// Last `aecActive` value actually transmitted to the server in this session so a
+    /// slow VPIO spin-up after `.ready` always triggers a corrective `.ambientUpdate`.
+    @ObservationIgnored private var lastSentAecActiveToServer: Bool?
     @ObservationIgnored private var turnTelemetryById: [Int: TurnTelemetryTiming] = [:]
     @ObservationIgnored private var turnTelemetryOrder: [Int] = []
     @ObservationIgnored internal var loggedTurnTelemetryForTesting: [TurnTelemetryLogRecord] = []
@@ -1539,6 +1542,7 @@ public final class ConversationViewModel {
                                 outputIsolated: self.sessionConnection.isIsolatedEarbudRoute
                             )
                         )
+                        self.lastSentAecActiveToServer = self.diagnostics.aecActive
                     }
                 }
             },
@@ -1550,21 +1554,25 @@ public final class ConversationViewModel {
                     self.noteVpioTelemetryIfNeeded()
                     let previousAec = self.diagnostics.aecActive
                     self.syncAudioConfig()
-                    if self.diagnostics.aecActive != previousAec {
+                    let currentAec = self.diagnostics.aecActive
+                    let needsServerResync = currentAec != self.lastSentAecActiveToServer
+                    if currentAec != previousAec || needsServerResync {
                         let shouldSend = self.handshakeBuffer.isReady()
-                        if shouldSend {
+                        let didSend = shouldSend && needsServerResync
+                        if didSend {
                             self.ws.send(
                                 .ambientUpdate(
                                     ambientNoisy: self.diagnostics.isAmbientNoisy,
-                                    aecActive: self.diagnostics.aecActive,
+                                    aecActive: currentAec,
                                     outputIsolated: self.sessionConnection.isIsolatedEarbudRoute
                                 )
                             )
+                            self.lastSentAecActiveToServer = currentAec
                         }
                         KhuuUsageTelemetry.logAecState(
                             vpio: self.audioEngine.isVoiceProcessingActive,
-                            aecActive: self.diagnostics.aecActive,
-                            resent: shouldSend
+                            aecActive: currentAec,
+                            resent: didSend
                         )
                     }
                 }
@@ -1900,6 +1908,7 @@ public final class ConversationViewModel {
                         outputIsolated: sessionConnection.isIsolatedEarbudRoute
                     )
                 )
+                lastSentAecActiveToServer = diagnostics.aecActive
                 let handshakeBaselineMs = connectAttemptStartedAtUptimeMs > 0
                     ? connectAttemptStartedAtUptimeMs
                     : sessionStartedAtUptimeMs
@@ -2167,7 +2176,8 @@ public final class ConversationViewModel {
                 fallback: false,
                 timing: timing,
                 nowMs: turnNowMs,
-                underruns: underruns
+                underruns: underruns,
+                dropReason: telemetry?.dropReason
             )
             if didAppendTurn {
                 sessionTurnCount += 1
@@ -2762,7 +2772,8 @@ public final class ConversationViewModel {
         timing: TurnTelemetryTiming,
         nowMs: Double,
         underruns: Int,
-        fallbackTotalMs: Int? = nil
+        fallbackTotalMs: Int? = nil,
+        dropReason: String? = nil
     ) {
         let firstOutMs = telemetryDeltaMs(from: timing.firstInputAtMs, to: timing.firstOutputAtMs)
         let firstAudioMs = telemetryDeltaMs(from: timing.firstInputAtMs, to: timing.firstAudioAtMs)
@@ -2787,7 +2798,8 @@ public final class ConversationViewModel {
             mtToAudioMs: mtToAudioMs,
             totalMs: totalMs,
             underruns: underruns,
-            vpio: audioEngine.isVoiceProcessingActive
+            vpio: audioEngine.isVoiceProcessingActive,
+            dropReason: dropReason
         )
         loggedTurnTelemetryForTesting.append(
             TurnTelemetryLogRecord(
@@ -2821,6 +2833,7 @@ public final class ConversationViewModel {
         sessionFallbackCount = 0
         sessionVpioFlipCount = 0
         lastObservedVpioState = nil
+        lastSentAecActiveToServer = nil
         turnTelemetryById.removeAll(keepingCapacity: true)
         turnTelemetryOrder.removeAll(keepingCapacity: true)
         loggedTurnTelemetryForTesting.removeAll(keepingCapacity: true)
