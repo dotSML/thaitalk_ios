@@ -53,6 +53,12 @@ public struct PaneCopy: Sendable {
         public let voiceAppleOfflineHint: String
         public let voiceGeminiLiveTranslateLabel: String
         public let voiceGeminiLiveTranslateHint: String
+        public let voiceAutoMatchSubtitle: String
+        public let voiceCloningLabel: String
+        public let voiceCloningSubtitle: String
+        public let voiceModeAmericanDefaultHint: String
+        public let voiceModePresetMatchHint: String
+        public let voiceModeCloningHint: String
     }
 
     public struct GatheringCopy: Sendable {
@@ -578,6 +584,12 @@ public struct PaneCopy: Sendable {
             voiceAppleOfflineHint: String(localized: "pane.liveSettings.voiceAppleOfflineHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             voiceGeminiLiveTranslateLabel: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             voiceGeminiLiveTranslateHint: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            voiceAutoMatchSubtitle: fallback("pane.liveSettings.voiceAutoMatchSubtitle", "Pick the closest Soniox studio voice to match each speaker", locale: locale),
+            voiceCloningLabel: fallback("pane.liveSettings.voiceCloningLabel", "Voice cloning", locale: locale),
+            voiceCloningSubtitle: fallback("pane.liveSettings.voiceCloningSubtitle", "Clone actual voices live or from saved samples", locale: locale),
+            voiceModeAmericanDefaultHint: fallback("pane.liveSettings.voiceModeAmericanDefaultHint", "Both off: default American voices matching gender only (Adrian / Grace).", locale: locale),
+            voiceModePresetMatchHint: fallback("pane.liveSettings.voiceModePresetMatchHint", "Preset matching on: picks a fitting Soniox studio voice for each speaker without cloning.", locale: locale),
+            voiceModeCloningHint: fallback("pane.liveSettings.voiceModeCloningHint", "Voice cloning on: uses Saved Voices below or clones new speakers automatically.", locale: locale),
         )
     }
 

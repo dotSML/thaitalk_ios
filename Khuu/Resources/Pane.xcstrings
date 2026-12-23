@@ -3983,6 +3983,28 @@
         }
       }
     },
+    "pane.liveSettings.voiceAutoMatchSubtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick the closest Soniox studio voice to match each speaker"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valib iga kõneleja häälega sobivaima Soniox stuudiohääle"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เลือกเสียงสตูดิโอ Soniox ที่ใกล้เคียงกับผู้พูดแต่ละคน"
+          }
+        }
+      }
+    },
     "pane.liveSettings.voiceAppleOfflineHint": {
       "localizations": {
         "en": {
@@ -4067,6 +4089,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "เสียงในตัวของ Gemini"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceCloningLabel": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice cloning"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โคลนเสียงผู้พูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceCloningSubtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clone actual voices live or from saved samples"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Klooni pärishääli reaalajas või salvestatud näidistest"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โคลนเสียงจริงแบบสดหรือจากเสียงที่บันทึกไว้"
           }
         }
       }
@@ -4177,6 +4243,72 @@
           "stringUnit": {
             "state": "translated",
             "value": "เสียงพูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceModeAmericanDefaultHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Both off: default American voices matching gender only (Adrian / Grace)."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mõlemad väljas: vaikimisi Ameerika hääled ainult soo järgi (Adrian / Grace)."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปิดทั้งคู่: ใช้เสียงอเมริกันมาตรฐานตามเพศเท่านั้น (Adrian / Grace)"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceModeCloningHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice cloning on: uses Saved Voices below or clones new speakers automatically."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine sees: kasutab allpool salvestatud hääli või kloonib uued kõnelejad automaatselt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โคลนเสียงเปิดอยู่: ใช้เสียงที่บันทึกไว้ด้านล่างหรือโคลนเสียงผู้พูดใหม่อัตโนมัติ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceModePresetMatchHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preset matching on: picks a fitting Soniox studio voice for each speaker without cloning."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Häälesobitus sees: valib igale kõnelejale sobiva Soniox stuudiohääle ilma kloonimata."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "จับคู่เสียงเปิดอยู่: เลือกเสียงสตูดิโอ Soniox ที่เหมาะสมให้ผู้พูดโดยไม่โคลนเสียง"
           }
         }
       }

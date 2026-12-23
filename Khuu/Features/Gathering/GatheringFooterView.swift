@@ -68,7 +68,7 @@ public struct GatheringFooterView: View {
                 )
             }
 
-            if vm.settings.gatheringAutoClone && voiceEnabled {
+            if vm.settings.voiceCloningEnabled && voiceEnabled {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.caption2)

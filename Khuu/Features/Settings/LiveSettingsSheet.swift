@@ -33,6 +33,12 @@ public struct LiveSettingsSheet: View {
         }
     }
 
+    private var voiceModeHint: String {
+        if vm.settings.voiceCloningEnabled { return ls.voiceModeCloningHint }
+        if vm.settings.voiceAutoMatch { return ls.voiceModePresetMatchHint }
+        return ls.voiceModeAmericanDefaultHint
+    }
+
     private var modifiedDevCount: Int {
         DevSettingCatalog.modifiedCount(client: vm.sessionConnection.devSettings.client, server: vm.sessionConnection.devSettings.server)
     }
@@ -346,23 +352,50 @@ public struct LiveSettingsSheet: View {
                         LabeledContent(ls.voiceLabel, value: builtInVoiceLabel)
                     }
 
-                    Toggle(copy.gathering.autoMatchVoices, isOn: $vm.settings.gatheringAutoClone)
-                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
-                        .onChange(of: vm.settings.gatheringAutoClone) { _, _ in vm.persistSettings() }
+                    Toggle(isOn: $vm.settings.voiceAutoMatch) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(copy.gathering.autoMatchVoices)
+                            Text(ls.voiceAutoMatchSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(ls.voiceAutoMatchSubtitle, lineSpacing: 3)
+                        }
+                    }
+                    .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
+                    .onChange(of: vm.settings.voiceAutoMatch) { _, _ in vm.persistSettings() }
+
+                    Toggle(isOn: $vm.settings.voiceCloningEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ls.voiceCloningLabel)
+                            Text(ls.voiceCloningSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(ls.voiceCloningSubtitle, lineSpacing: 3)
+                        }
+                    }
+                    .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
+                    .onChange(of: vm.settings.voiceCloningEnabled) { _, _ in vm.persistSettings() }
                 } header: {
                     Text(ls.voiceLabel)
                 } footer: {
-                    if vm.settings.liveModel.supportsTtsSelection {
-                        if let hint = ls.voiceHints[vm.settings.liveTts] {
-                            Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if vm.settings.liveModel.supportsTtsSelection {
+                            if let hint = ls.voiceHints[vm.settings.liveTts] {
+                                Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
+                            }
+                        } else {
+                            Text(builtInVoiceHint).thaiTextIfNeeded(builtInVoiceHint, lineSpacing: 3)
                         }
-                    } else {
-                        Text(builtInVoiceHint).thaiTextIfNeeded(builtInVoiceHint, lineSpacing: 3)
+                        Text(voiceModeHint).thaiTextIfNeeded(voiceModeHint, lineSpacing: 3)
                     }
                 }
 
                 // Saved Voices (persistent Soniox voice cloning)
-                SavedVoicesSectionView(vm: vm, isLiveLocked: isLiveLocked)
+                if vm.settings.voiceCloningEnabled {
+                    SavedVoicesSectionView(vm: vm, isLiveLocked: isLiveLocked)
+                }
 
                 // Context & Glossary (400 char cap, debounced persistence)
                 Section {

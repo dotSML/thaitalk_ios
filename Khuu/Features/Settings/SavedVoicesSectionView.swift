@@ -47,8 +47,8 @@ struct SavedVoicesSectionView: View {
             }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-match their voice instead.")
-                    .thaiTextIfNeeded("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-match their voice instead.", lineSpacing: 3)
+                Text("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-clone or match their voice instead.")
+                    .thaiTextIfNeeded("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-clone or match their voice instead.", lineSpacing: 3)
                 if !vm.sonioxVoiceCloningAvailable {
                     Text("Voice cloning is not configured on the server right now.")
                         .foregroundStyle(KhuuTheme.warningText(colorScheme))
