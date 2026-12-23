@@ -26,6 +26,11 @@ import {
 import { sanitizePartnerProfile } from './shared/utils/liveProtocolLogic.ts';
 import { sanitizeSpeakerMemory } from './shared/utils/speakerMemoryLogic.ts';
 import { isSonioxLiveEnabled } from './shared/utils/sonioxLiveLogic.ts';
+import { resolveSonioxTtsVoice } from './shared/utils/sonioxFastLiveLogic.ts';
+import {
+  extractVoiceAcousticProfileFromWav,
+  matchSonioxPresetVoice,
+} from './shared/utils/sonioxVoiceMatcher.ts';
 import type {
   ContextMessage,
   LanguageCode,
@@ -710,6 +715,10 @@ export function registerApiRoutes(
         partner_profile,
       } = req.body ?? {};
       const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
+      const hasVoiceAutoMatch = typeof req.body?.voiceAutoMatch === 'boolean';
+      const voiceAutoMatch: boolean | undefined = hasVoiceAutoMatch
+        ? Boolean(req.body.voiceAutoMatch)
+        : undefined;
 
       if (
         typeof audioBase64 !== 'string' ||
@@ -828,6 +837,7 @@ export function registerApiRoutes(
       // Step 3: Native voice TTS playback bounded within overall request budget
       // (returns text cleanly without audio if noop, budget tight, or TTS fails)
       let ttsBase64: string | undefined;
+      let matchedVoiceId: string | undefined;
       const remainingBudgetMs = 36_000 - (Date.now() - startedAt);
       if (
         includeAudio &&
@@ -842,7 +852,11 @@ export function registerApiRoutes(
         );
         try {
           let clonedAudioBase64: string | undefined;
-          const sonioxKey = voiceId ? getConfiguredSonioxApiKey() : undefined;
+          let presetAudioBase64: string | undefined;
+          const sonioxKey =
+            voiceId || hasVoiceAutoMatch
+              ? getConfiguredSonioxApiKey()
+              : undefined;
           if (voiceId && sonioxKey) {
             const savedState = savedVoicesStore.getAll();
             const matchedRegion =
@@ -869,13 +883,57 @@ export function registerApiRoutes(
               );
             }
           }
-          if (clonedAudioBase64) {
-            ttsBase64 = clonedAudioBase64;
+          if (
+            !voiceId &&
+            hasVoiceAutoMatch &&
+            sonioxKey
+          ) {
+            const matchedPreset =
+              voiceAutoMatch === true
+                ? matchSonioxPresetVoice({
+                    gender: validGender,
+                    sourceLang: effectiveSource,
+                    acoustics: extractVoiceAcousticProfileFromWav(
+                      Buffer.from(audioBase64, 'base64')
+                    ),
+                  })
+                : undefined;
+            const presetVoiceId =
+              voiceAutoMatch === true
+                ? matchedPreset!.voiceId
+                : resolveSonioxTtsVoice(validGender, effectiveSource, {
+                    voiceAutoMatch: false,
+                  });
+            try {
+              presetAudioBase64 = await synthesizeSoniox({
+                apiKey: sonioxKey,
+                voice: presetVoiceId,
+                targetLang: effectiveTarget,
+                text: translated.translation,
+                region: resolveDefaultSonioxRegion(),
+                timeoutMs: voiceTurnTtsTimeoutMs,
+                signal,
+              });
+              if (matchedPreset) {
+                matchedVoiceId = matchedPreset.voiceId;
+              }
+            } catch (sonioxErr) {
+              if (signal.aborted || res.writableEnded) return;
+              console.warn(
+                '[Khuu API] Soniox preset-voice TTS failed for voice-turn; falling back to Gemini TTS:',
+                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+              );
+            }
+          }
+          if (clonedAudioBase64 || presetAudioBase64) {
+            ttsBase64 = clonedAudioBase64 ?? presetAudioBase64;
           } else {
             ttsBase64 = await synthesizeSpeech({
               text: translated.translation,
               targetLang: effectiveTarget,
-              sourceLang: effectiveSource,
+              ...(voiceAutoMatch === false
+                ? {}
+                : { sourceLang: effectiveSource }),
               tone: validTone,
               voiceGender: validGender,
               maxTimeoutMs: voiceTurnTtsTimeoutMs,
@@ -910,6 +968,7 @@ export function registerApiRoutes(
         ...translated,
         audioBase64: ttsBase64,
         audioMimeType: ttsBase64 ? 'audio/wav' : undefined,
+        ...(matchedVoiceId ? { matchedVoiceId } : {}),
       });
     } catch (err) {
       if (signal.aborted || res.writableEnded) return;
@@ -975,10 +1034,17 @@ export function registerApiRoutes(
       const targetForTts: LanguageCode =
         targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th';
       const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
+      const hasVoiceAutoMatch = typeof req.body?.voiceAutoMatch === 'boolean';
+      const voiceAutoMatch: boolean | undefined = hasVoiceAutoMatch
+        ? Boolean(req.body.voiceAutoMatch)
+        : undefined;
+      const parsedVoiceGender = parseGender(voiceGender, 'female');
       const isSlowPlayback = Boolean(slow);
       let audioBase64: string | undefined;
       const sonioxKey =
-        voiceId && !isSlowPlayback ? getConfiguredSonioxApiKey() : undefined;
+        (voiceId || hasVoiceAutoMatch) && !isSlowPlayback
+          ? getConfiguredSonioxApiKey()
+          : undefined;
       if (voiceId && !isSlowPlayback && sonioxKey) {
         const savedState = savedVoicesStore.getAll();
         const matchedRegion =
@@ -1005,13 +1071,47 @@ export function registerApiRoutes(
           );
         }
       }
+      if (
+        !audioBase64 &&
+        !voiceId &&
+        !isSlowPlayback &&
+        hasVoiceAutoMatch &&
+        sonioxKey
+      ) {
+        const presetVoice = resolveSonioxTtsVoice(
+          parsedVoiceGender,
+          parsedSourceLang,
+          { voiceAutoMatch }
+        );
+        try {
+          audioBase64 = await synthesizeSoniox({
+            apiKey: sonioxKey,
+            voice: presetVoice,
+            targetLang: targetForTts,
+            text: text.trim(),
+            region: resolveDefaultSonioxRegion(),
+            timeoutMs: REST_SONIOX_TTS_TIMEOUT_MS,
+            signal,
+          });
+        } catch (sonioxErr) {
+          if (signal.aborted || res.writableEnded) return;
+          console.warn(
+            '[Khuu API] Soniox preset-voice TTS failed; falling back to Gemini TTS:',
+            sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+          );
+        }
+      }
       if (!audioBase64) {
         audioBase64 = await synthesizeSpeech({
           text: text.trim(),
           targetLang: targetForTts,
-          ...(parsedSourceLang ? { sourceLang: parsedSourceLang } : {}),
+          ...(voiceAutoMatch === false
+            ? {}
+            : parsedSourceLang
+              ? { sourceLang: parsedSourceLang }
+              : {}),
           tone: parseTone(tone),
-          voiceGender: parseGender(voiceGender, 'female'),
+          voiceGender: parsedVoiceGender,
           slow: isSlowPlayback,
           signal,
         });

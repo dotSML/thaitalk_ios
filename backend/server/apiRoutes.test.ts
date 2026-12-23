@@ -1008,13 +1008,14 @@ test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text
 function makeEnrollmentWavBase64(
   durationSec = 2,
   sampleRate = 16_000,
-  amplitude = 12_000
+  amplitude = 12_000,
+  frequencyHz = 440
 ): string {
   const sampleCount = Math.round(durationSec * sampleRate);
   const pcm = Buffer.alloc(sampleCount * 2);
   for (let i = 0; i < sampleCount; i++) {
     const sample =
-      Math.sin((2 * Math.PI * 440 * i) / sampleRate) * amplitude;
+      Math.sin((2 * Math.PI * frequencyHz * i) / sampleRate) * amplitude;
     pcm.writeInt16LE(Math.round(sample), i * 2);
   }
   const wav = Buffer.alloc(44 + pcm.byteLength);
@@ -1572,4 +1573,435 @@ test('POST /api/tts uses Soniox cloned voice first, skips on slow, and falls bac
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('POST /api/voice-turn supports acoustic voiceAutoMatch, American gender-only defaults, cloned voice priority, and legacy Gemini fallback', async () => {
+  const origFetch = globalThis.fetch;
+  let mockTranscript = 'Hello there';
+  let mockTranslation = 'สวัสดีครับ';
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) {
+      return origFetch(input, init);
+    }
+    if (/transcribe/i.test(url)) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            { content: { parts: [{ text: mockTranscript }] } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation: mockTranslation,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const sonioxCalls: Array<{
+    voice: string;
+    targetLang: string;
+    text: string;
+  }> = [];
+  const geminiCalls: Array<{
+    hasSourceLang: boolean;
+    sourceLang?: string;
+  }> = [];
+  let sonioxShouldThrow = false;
+
+  const synthesizeSonioxTts: typeof synthesizeSonioxTtsWavBase64 = async (
+    params
+  ) => {
+    sonioxCalls.push({
+      voice: params.voice,
+      targetLang: params.targetLang,
+      text: params.text,
+    });
+    if (sonioxShouldThrow) throw new Error('soniox voice-turn outage');
+    return Buffer.from('SONIOX_VOICE_TURN_AUDIO').toString('base64');
+  };
+  const synthesizeNativeSpeechOverride: typeof synthesizeNativeSpeech = async (
+    params
+  ) => {
+    geminiCalls.push({
+      hasSourceLang: Object.prototype.hasOwnProperty.call(
+        params,
+        'sourceLang'
+      ),
+      ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
+    });
+    return Buffer.from('GEMINI_VOICE_TURN_AUDIO').toString('base64');
+  };
+
+  try {
+    await withEnv(
+      { SONIOX_API_KEY: 'sx_voice_turn_key', GEMINI_API_KEY: 'gm_voice_turn_key' },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const postVoiceTurn = (body: Record<string, unknown>) =>
+              fetch(`${baseUrl}/api/voice-turn`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+
+            // Acoustic auto-match: low-pitch male English speaker matches Nathan
+            // (not the gender-only starter Adrian) and returns matchedVoiceId.
+            const autoRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(1.5, 16_000, 12_000, 100),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              speakerGender: 'male',
+              voiceAutoMatch: true,
+            });
+            assert.equal(autoRes.status, 200);
+            const autoBody = (await autoRes.json()) as Record<string, unknown>;
+            assert.equal(autoBody.matchedVoiceId, 'Nathan');
+            assert.equal(
+              autoBody.audioBase64,
+              Buffer.from('SONIOX_VOICE_TURN_AUDIO').toString('base64')
+            );
+            assert.equal(sonioxCalls.length, 1);
+            assert.equal(sonioxCalls[0]?.voice, 'Nathan');
+            assert.equal(sonioxCalls[0]?.targetLang, 'th');
+            assert.equal(geminiCalls.length, 0);
+
+            // voiceAutoMatch:false uses default American gender-only voices even
+            // when sourceLang is Thai, and omits matchedVoiceId.
+            mockTranscript = 'สวัสดีครับ';
+            mockTranslation = 'Hello there';
+            const defaultMaleRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'th',
+              targetLang: 'en',
+              speakerGender: 'male',
+              voiceAutoMatch: false,
+            });
+            assert.equal(defaultMaleRes.status, 200);
+            const defaultMaleBody = (await defaultMaleRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal('matchedVoiceId' in defaultMaleBody, false);
+            assert.equal(sonioxCalls.length, 2);
+            assert.equal(sonioxCalls[1]?.voice, 'Adrian');
+            assert.equal(sonioxCalls[1]?.targetLang, 'en');
+
+            const defaultFemaleRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'th',
+              targetLang: 'en',
+              speakerGender: 'female',
+              voiceAutoMatch: false,
+            });
+            assert.equal(defaultFemaleRes.status, 200);
+            const defaultFemaleBody = (await defaultFemaleRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal('matchedVoiceId' in defaultFemaleBody, false);
+            assert.equal(sonioxCalls.length, 3);
+            assert.equal(sonioxCalls[2]?.voice, 'Grace');
+
+            // Cloned voiceId takes priority over voiceAutoMatch:true.
+            mockTranscript = 'Hello there';
+            mockTranslation = 'สวัสดีครับ';
+            const clonedRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              speakerGender: 'male',
+              voiceId: 'voice_cloned_priority',
+              voiceAutoMatch: true,
+            });
+            assert.equal(clonedRes.status, 200);
+            const clonedBody = (await clonedRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal('matchedVoiceId' in clonedBody, false);
+            assert.equal(sonioxCalls.length, 4);
+            assert.equal(sonioxCalls[3]?.voice, 'voice_cloned_priority');
+
+            // Soniox failure with voiceAutoMatch:false falls back to Gemini
+            // without accent-styling sourceLang.
+            mockTranscript = 'สวัสดีครับ';
+            mockTranslation = 'Hello there';
+            sonioxShouldThrow = true;
+            const fallbackRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'th',
+              targetLang: 'en',
+              speakerGender: 'female',
+              voiceAutoMatch: false,
+            });
+            assert.equal(fallbackRes.status, 200);
+            const fallbackBody = (await fallbackRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal(
+              fallbackBody.audioBase64,
+              Buffer.from('GEMINI_VOICE_TURN_AUDIO').toString('base64')
+            );
+            assert.equal(sonioxCalls.length, 5);
+            assert.equal(sonioxCalls[4]?.voice, 'Grace');
+            assert.equal(geminiCalls.length, 1);
+            assert.equal(geminiCalls[0]?.hasSourceLang, false);
+
+            // Legacy client without voiceAutoMatch/voiceId keeps Gemini TTS
+            // behavior with sourceLang preserved.
+            sonioxShouldThrow = false;
+            mockTranscript = 'Hello there';
+            mockTranslation = 'สวัสดีครับ';
+            const legacyRes = await postVoiceTurn({
+              audioBase64: makeEnrollmentWavBase64(0.5),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+              speakerGender: 'male',
+            });
+            assert.equal(legacyRes.status, 200);
+            const legacyBody = (await legacyRes.json()) as Record<
+              string,
+              unknown
+            >;
+            assert.equal('matchedVoiceId' in legacyBody, false);
+            assert.equal(sonioxCalls.length, 5);
+            assert.equal(geminiCalls.length, 2);
+            assert.equal(geminiCalls[1]?.hasSourceLang, true);
+            assert.equal(geminiCalls[1]?.sourceLang, 'en');
+          },
+          {
+            synthesizeSonioxTts,
+            synthesizeNativeSpeech: synthesizeNativeSpeechOverride,
+          }
+        );
+      }
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('POST /api/tts routes voiceAutoMatch presets, American gender-only defaults, slow playback, and legacy Gemini behavior', async () => {
+  const sonioxCalls: Array<{
+    voice: string;
+    targetLang: string;
+  }> = [];
+  const geminiCalls: Array<{
+    hasSourceLang: boolean;
+    sourceLang?: string;
+    slow: boolean;
+  }> = [];
+  let sonioxShouldThrow = false;
+
+  const synthesizeSonioxTts: typeof synthesizeSonioxTtsWavBase64 = async (
+    params
+  ) => {
+    sonioxCalls.push({
+      voice: params.voice,
+      targetLang: params.targetLang,
+    });
+    if (sonioxShouldThrow) throw new Error('soniox tts preset outage');
+    return Buffer.from('SONIOX_TTS_AUDIO').toString('base64');
+  };
+  const synthesizeNativeSpeechOverride: typeof synthesizeNativeSpeech = async (
+    params
+  ) => {
+    geminiCalls.push({
+      hasSourceLang: Object.prototype.hasOwnProperty.call(
+        params,
+        'sourceLang'
+      ),
+      ...(params.sourceLang ? { sourceLang: params.sourceLang } : {}),
+      slow: Boolean(params.slow),
+    });
+    return Buffer.from('GEMINI_TTS_AUDIO').toString('base64');
+  };
+  const postTts = (baseUrl: string, body: Record<string, unknown>) =>
+    fetch(`${baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  await withEnv(
+    { SONIOX_API_KEY: 'sx_tts_match_key', GEMINI_API_KEY: 'gm_tts_match_key' },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const cases: Array<{
+            body: Record<string, unknown>;
+            expectedVoice: string;
+          }> = [
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'th',
+                voiceGender: 'male',
+                voiceAutoMatch: true,
+              },
+              expectedVoice: 'Bayu',
+            },
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'th',
+                voiceGender: 'female',
+                voiceAutoMatch: true,
+              },
+              expectedVoice: 'Huong',
+            },
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'et',
+                voiceGender: 'male',
+                voiceAutoMatch: true,
+              },
+              expectedVoice: 'Tobias',
+            },
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'th',
+                voiceGender: 'male',
+                voiceAutoMatch: false,
+              },
+              expectedVoice: 'Adrian',
+            },
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'th',
+                voiceGender: 'female',
+                voiceAutoMatch: false,
+              },
+              expectedVoice: 'Grace',
+            },
+            {
+              body: {
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                sourceLang: 'th',
+                voiceGender: 'neutral',
+                voiceAutoMatch: false,
+              },
+              expectedVoice: 'Grace',
+            },
+          ];
+
+          for (const c of cases) {
+            const res = await postTts(baseUrl, c.body);
+            assert.equal(res.status, 200);
+            const body = (await res.json()) as { audioBase64?: string };
+            assert.equal(
+              body.audioBase64,
+              Buffer.from('SONIOX_TTS_AUDIO').toString('base64')
+            );
+            assert.equal(
+              sonioxCalls[sonioxCalls.length - 1]?.voice,
+              c.expectedVoice,
+              JSON.stringify(c.body)
+            );
+          }
+          assert.equal(sonioxCalls.length, cases.length);
+          assert.equal(geminiCalls.length, 0);
+
+          // slow playback still forces Gemini even with voiceAutoMatch set.
+          const slowRes = await postTts(baseUrl, {
+            text: 'สวัสดีครับ',
+            targetLang: 'th',
+            sourceLang: 'th',
+            voiceGender: 'male',
+            voiceAutoMatch: true,
+            slow: true,
+          });
+          assert.equal(slowRes.status, 200);
+          assert.equal(sonioxCalls.length, cases.length);
+          assert.equal(geminiCalls.length, 1);
+          assert.equal(geminiCalls[0]?.slow, true);
+          assert.equal(geminiCalls[0]?.hasSourceLang, true);
+
+          // Legacy client without voiceAutoMatch or voiceId keeps Gemini behavior.
+          const legacyRes = await postTts(baseUrl, {
+            text: 'สวัสดีครับ',
+            targetLang: 'th',
+            sourceLang: 'et',
+          });
+          assert.equal(legacyRes.status, 200);
+          assert.equal(sonioxCalls.length, cases.length);
+          assert.equal(geminiCalls.length, 2);
+          assert.equal(geminiCalls[1]?.hasSourceLang, true);
+          assert.equal(geminiCalls[1]?.sourceLang, 'et');
+
+          // Soniox failure with voiceAutoMatch:false falls back to Gemini
+          // without accent-styling sourceLang.
+          sonioxShouldThrow = true;
+          const fallbackRes = await postTts(baseUrl, {
+            text: 'สวัสดีครับ',
+            targetLang: 'th',
+            sourceLang: 'th',
+            voiceGender: 'male',
+            voiceAutoMatch: false,
+          });
+          assert.equal(fallbackRes.status, 200);
+          const fallbackBody = (await fallbackRes.json()) as {
+            audioBase64?: string;
+          };
+          assert.equal(
+            fallbackBody.audioBase64,
+            Buffer.from('GEMINI_TTS_AUDIO').toString('base64')
+          );
+          assert.equal(sonioxCalls.length, cases.length + 1);
+          assert.equal(sonioxCalls[sonioxCalls.length - 1]?.voice, 'Adrian');
+          assert.equal(geminiCalls.length, 3);
+          assert.equal(geminiCalls[2]?.hasSourceLang, false);
+        },
+        {
+          synthesizeSonioxTts,
+          synthesizeNativeSpeech: synthesizeNativeSpeechOverride,
+        }
+      );
+    }
+  );
 });
