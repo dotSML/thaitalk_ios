@@ -180,7 +180,7 @@ public final class LiveSpeechGate: Sendable {
     public static let hangoverMs: Double = 1900
     public static let playbackHangoverMs: Double = 700
     public static let softOnsetMs: Double = 40
-    public static let playbackOnsetMs: Double = 80
+    public static let playbackOnsetMs: Double = 60
     public static let boundaryFadeMs: Double = 15
     public static let coalesceSingleMaxBytes: Int = 6400
 
@@ -502,9 +502,9 @@ public final class LiveSpeechGate: Sendable {
             let minFloor = (input.whisperSafe || overrideIdleRmsMin != nil) ? 0.0002 : 0.0015
             let safeFloor = input.noiseFloor.isFinite ? max(minFloor, input.noiseFloor) : 0.004
 
-            let playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.004 : 0.022)
-            let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn) ? 1.8 : 3.5
-            let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0015 : 0.0055)
+            let playbackRmsMin = overridePlaybackRmsMin ?? (input.whisperSafe && input.aecConfirmedOn ? 0.0030 : 0.022)
+            let playbackFloorMult = (input.whisperSafe && input.aecConfirmedOn) ? 1.65 : 3.5
+            let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0010 : 0.0055)
             let idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65)
 
             let activeThreshold = input.playbackActive

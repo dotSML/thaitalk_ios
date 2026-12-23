@@ -42,7 +42,6 @@ public struct AmbientSoundTracker: Sendable {
         "engine",
         "wind",
         "siren",
-        "chatter",
         "crowd",
         "laughter",
         "crying_sobbing",
@@ -57,6 +56,23 @@ public struct AmbientSoundTracker: Sendable {
     private var ambientNoisy: Bool = false
 
     public init() {}
+
+    /// Reduces raw SoundAnalysis label confidences to the speech/noise maxima used by the tracker.
+    static func classificationConfidences(
+        _ classifications: [(identifier: String, confidence: Double)]
+    ) -> (speech: Double, noise: Double) {
+        var maxSpeech = 0.0
+        var maxNoise = 0.0
+        for item in classifications {
+            let confidence = item.confidence.isFinite ? max(0, min(1, item.confidence)) : 0
+            if speechLabels.contains(item.identifier) {
+                maxSpeech = max(maxSpeech, confidence)
+            } else if nonSpeechNoiseLabels.contains(item.identifier) {
+                maxNoise = max(maxNoise, confidence)
+            }
+        }
+        return (maxSpeech, maxNoise)
+    }
 
     public mutating func reset() {
         smoothedSpeech = 0
@@ -350,19 +366,11 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     fileprivate func handleClassificationResult(_ result: SNResult, generation: UInt64) {
         guard let classificationResult = result as? SNClassificationResult else { return }
 
-        var maxSpeech: Double = 0
-        var maxNoise: Double = 0
-
-        for item in classificationResult.classifications {
-            if AmbientSoundTracker.speechLabels.contains(item.identifier) {
-                maxSpeech = max(maxSpeech, item.confidence)
-            } else if AmbientSoundTracker.nonSpeechNoiseLabels.contains(item.identifier) {
-                maxNoise = max(maxNoise, item.confidence)
+        let (finalSpeech, finalNoise) = AmbientSoundTracker.classificationConfidences(
+            classificationResult.classifications.map {
+                (identifier: $0.identifier, confidence: Double($0.confidence))
             }
-        }
-
-        let finalSpeech = maxSpeech
-        let finalNoise = maxNoise
+        )
         let nowMs = Self.monotonicNowMs()
         let (isCurrent, changed, isNoisy, callback) = lock.withLockUnchecked { state -> (Bool, Bool, Bool, (@Sendable (Bool) -> Void)?) in
             guard state.enabled, state.generation == generation else { return (false, false, false, nil) }

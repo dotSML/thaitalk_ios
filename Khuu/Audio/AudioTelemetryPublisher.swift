@@ -10,7 +10,7 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
     static let uiMeterMinIntervalMs: Double = 50.0 // ~20 Hz
 
     private struct State {
-        var meter = LiveAudioMeterState(noiseFloor: 0.005)
+        var meter = LiveAudioMeterState(noiseFloor: 0.0025)
         var throttle: LiveAudioMeterThrottle
         var ambientCallback: (@Sendable (Bool) -> Void)? = nil
     }
@@ -56,7 +56,7 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
     /// Resets the adaptive noise floor and meter windows for a brand-new session.
     func resetMeterForNewSession() {
         lock.withLockUnchecked { state in
-            state.meter.noiseFloor = 0.005
+            state.meter.noiseFloor = 0.0025
             state.meter.totalSamplesWindow = 0
             state.meter.clippedSamplesWindow = 0
         }

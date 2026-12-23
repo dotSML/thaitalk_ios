@@ -370,9 +370,9 @@ final class LiveSpeechGateTests: XCTestCase {
         )
         XCTAssertFalse(quietDuringPlayback.gateOpen)
 
-        // Sustained loud barge-in (4 frames = 80ms = playbackOnsetMs) re-opens during playback
+        // Sustained loud barge-in (3 frames = 60ms = playbackOnsetMs) re-opens during playback
         var bargeRes = quietDuringPlayback
-        for i in 0..<4 {
+        for i in 0..<3 {
             bargeRes = gate.evaluateFrame(
                 SpeechGateFrameInput(
                     pcmBase64: frame,
@@ -384,6 +384,9 @@ final class LiveSpeechGateTests: XCTestCase {
                     nowMs: 240 + Double(i * 20)
                 )
             )
+            if i < 2 {
+                XCTAssertFalse(bargeRes.gateOpen)
+            }
         }
         XCTAssertTrue(bargeRes.gateOpen)
     }
@@ -464,7 +467,7 @@ final class LiveSpeechGateTests: XCTestCase {
             XCTAssertFalse(res.gateOpen, "Playback bleed opened gate at frame \(i)")
         }
 
-        // Real loud barge-in still opens after the 80 ms playback onset window.
+        // Real loud barge-in still opens after the 60 ms playback onset window.
         var barge = quietStart
         for i in 0..<4 {
             barge = gate.evaluateFrame(

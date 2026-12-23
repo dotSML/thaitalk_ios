@@ -1514,7 +1514,7 @@ struct PostParitySpeechGateAndManualTests {
             )
             #expect(!res.gateOpen)
         }
-        for index in 0..<4 {
+        for index in 0..<3 {
             let res = preRollGate.evaluateFrame(
                 gateFrame(
                     pcm: "pb\(index)",
@@ -1523,11 +1523,11 @@ struct PostParitySpeechGateAndManualTests {
                     nowMs: 400 + Double(index) * 20
                 )
             )
-            if index < 3 {
+            if index < 2 {
                 #expect(!res.gateOpen)
             } else {
                 #expect(res.gateOpen)
-                #expect(res.framesToSend == ["pre18", "pre19", "pb0", "pb1", "pb2", "pb3"])
+                #expect(res.framesToSend == ["pre17", "pre18", "pre19", "pb0", "pb1", "pb2"])
             }
         }
     }

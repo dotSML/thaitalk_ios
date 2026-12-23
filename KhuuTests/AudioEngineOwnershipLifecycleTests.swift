@@ -344,7 +344,7 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
 
     func testAudioTelemetryPublisherMeterTracksNoiseFloorAndClippingWindow() {
         let telemetry = AudioTelemetryPublisher()
-        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
 
         telemetry.resetMeterWindowForNewCapture()
         let frozen = telemetry.updateMeter(
@@ -353,7 +353,7 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
             clippedSamples: 5,
             freezeNoiseFloor: true
         )
-        XCTAssertEqual(frozen.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(frozen.noiseFloor, 0.0025, accuracy: 0.0001)
         XCTAssertEqual(frozen.clippingRatio, 0.05, accuracy: 0.0001)
 
         let quiet = telemetry.updateMeter(
@@ -362,7 +362,7 @@ final class AudioEngineOwnershipLifecycleTests: XCTestCase {
             clippedSamples: 0,
             freezeNoiseFloor: false
         )
-        XCTAssertLessThan(quiet.noiseFloor, 0.005)
+        XCTAssertLessThan(quiet.noiseFloor, 0.0025)
     }
 
     func testAudioCapturePipelineIdleSilencePauseSuppressesRedundantFrames() {

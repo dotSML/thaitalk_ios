@@ -559,6 +559,56 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(state.2)
     }
 
+    // MARK: - Far-field tabletop capture
+
+    func testTabletopSpeakerphoneOptionsIncludeFarFieldOnlyForTabletopFarField() {
+        let tabletop = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .tabletopFarField)
+        XCTAssertTrue(tabletop.contains(.farFieldInput))
+        XCTAssertTrue(tabletop.contains(.defaultToSpeaker))
+        XCTAssertTrue(tabletop.contains(.allowBluetoothHFP))
+
+        let fallback = AudioSessionCoordinator.tabletopSpeakerphoneOptions(
+            for: .tabletopFarField,
+            includeFarField: false
+        )
+        XCTAssertFalse(fallback.contains(.farFieldInput))
+        XCTAssertTrue(fallback.contains(.defaultToSpeaker))
+        XCTAssertTrue(fallback.contains(.allowBluetoothHFP))
+
+        let handheld = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .handheldDirectional)
+        XCTAssertFalse(handheld.contains(.farFieldInput))
+        XCTAssertTrue(handheld.contains(.defaultToSpeaker))
+        XCTAssertTrue(handheld.contains(.allowBluetoothHFP))
+    }
+
+    func testAmbientSoundTrackerDoesNotTreatChatterAsRejectedNoise() {
+        XCTAssertFalse(AmbientSoundTracker.nonSpeechNoiseLabels.contains("chatter"))
+
+        let chatter = AmbientSoundTracker.classificationConfidences([
+            (identifier: "chatter", confidence: 0.95),
+        ])
+        XCTAssertEqual(chatter.speech, 0, accuracy: 1e-6)
+        XCTAssertEqual(chatter.noise, 0, accuracy: 1e-6)
+
+        var tracker = AmbientSoundTracker()
+        var snap = AmbientSoundSnapshot.neutral
+        for i in 0..<4 {
+            snap = tracker.ingest(
+                speechConfidence: chatter.speech,
+                noiseConfidence: chatter.noise,
+                noiseFloor: 0.004,
+                nowMs: Double(i * 100)
+            )
+        }
+        XCTAssertFalse(snap.isRejectedNoise)
+
+        // True environmental noise labels still reject as noise.
+        let music = AmbientSoundTracker.classificationConfidences([
+            (identifier: "music", confidence: 0.95),
+        ])
+        XCTAssertEqual(music.noise, 0.95, accuracy: 1e-6)
+    }
+
     // MARK: - Long-session audio hygiene
 
     func testAmbientSoundTrackerExitsAmbientNoisyAfter2_5SecondsAtNormalRoomLevels() {
@@ -632,7 +682,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
     func testAudioTelemetryPublisherResetMeterForNewSessionRestoresFloorAndWindows() {
         let telemetry = AudioTelemetryPublisher()
-        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
 
         _ = telemetry.updateMeter(
             frameRms: 0.001,
@@ -640,7 +690,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
             clippedSamples: 0,
             freezeNoiseFloor: false
         )
-        XCTAssertLessThan(telemetry.noiseFloor, 0.005)
+        XCTAssertLessThan(telemetry.noiseFloor, 0.0025)
         _ = telemetry.updateMeter(
             frameRms: 0.001,
             sampleCount: 100,
@@ -649,14 +699,14 @@ final class AudioPipelineHardeningTests: XCTestCase {
         )
 
         telemetry.resetMeterForNewSession()
-        XCTAssertEqual(telemetry.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(telemetry.noiseFloor, 0.0025, accuracy: 0.0001)
         let after = telemetry.updateMeter(
             frameRms: 0.02,
             sampleCount: 100,
             clippedSamples: 0,
             freezeNoiseFloor: true
         )
-        XCTAssertEqual(after.noiseFloor, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(after.noiseFloor, 0.0025, accuracy: 0.0001)
         XCTAssertEqual(after.clippingRatio, 0, accuracy: 0.0001)
     }
 

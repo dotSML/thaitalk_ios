@@ -300,6 +300,65 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(fourth.gateOpen)
     }
 
+    @Test("Whisper-safe far-field speech and soft playback barge-in open at tuned thresholds")
+    func whisperSafeFarFieldSoftVoiceThresholds() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+
+        // Soft far-field speech (~0.0012 RMS) at a low tabletop noise floor opens on the
+        // 40ms whisperSafe onset instead of being clipped.
+        let idleGate = LiveSpeechGate()
+        for index in 0..<2 {
+            let res = idleGate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0012,
+                    noiseFloor: 0.0006,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    aecConfirmedOn: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            if index == 0 {
+                #expect(!res.gateOpen)
+            } else {
+                #expect(res.gateOpen)
+            }
+        }
+
+        // Soft playback barge-in (~0.0032 RMS) opens after the 60ms playback onset.
+        let playbackGate = LiveSpeechGate()
+        for index in 0..<3 {
+            let res = playbackGate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0032,
+                    noiseFloor: 0.0006,
+                    playbackActive: true,
+                    nowMs: Double(index * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    aecConfirmedOn: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false
+                )
+            )
+            if index < 2 {
+                #expect(!res.gateOpen)
+            } else {
+                #expect(res.gateOpen)
+            }
+        }
+        #expect(LiveSpeechGate.playbackOnsetMs == 60)
+    }
+
     @Test("Speech gate opens for high-SNR speech despite rejected-noise flag and blocks low-SNR road noise")
     func speechGateRejectedNoiseStrongForegroundOnset() {
         let gate = LiveSpeechGate(

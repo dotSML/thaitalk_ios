@@ -739,12 +739,36 @@ final class AudioSessionCoordinator {
         }
     }
 
+    /// Category options for the tabletop speakerphone profile.
+    /// `.farFieldInput` disables the near-field telephony beamformer so the far/softer speaker
+    /// across the table is not suppressed; `.handheldDirectional` intentionally omits it.
+    nonisolated static func tabletopSpeakerphoneOptions(
+        for intent: AudioCaptureIntent,
+        includeFarField: Bool = true
+    ) -> AVAudioSession.CategoryOptions {
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        if intent == .tabletopFarField && includeFarField {
+            options.insert(.farFieldInput)
+        }
+        return options
+    }
+
     private nonisolated static func configureTabletopSpeakerphone(session: AVAudioSession, intent: AudioCaptureIntent) throws {
-        try session.setCategory(
-            .playAndRecord,
-            mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetoothHFP]
-        )
+        do {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: tabletopSpeakerphoneOptions(for: intent)
+            )
+        } catch {
+            // Never let a hardware/toolchain rejection of `.farFieldInput` block session activation.
+            guard intent == .tabletopFarField else { throw error }
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: tabletopSpeakerphoneOptions(for: intent, includeFarField: false)
+            )
+        }
         try? session.setPreferredInput(nil)
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
@@ -963,15 +987,18 @@ final class AudioSessionCoordinator {
               let dataSources = builtInMic.dataSources else { return }
 
         let desiredPatterns: [AVAudioSession.PolarPattern]
+        let orderedSources: [AVAudioSessionDataSourceDescription]
         switch intent {
         case .tabletopFarField:
             desiredPatterns = [.omnidirectional]
+            orderedSources = prioritizedFarFieldDataSources(dataSources)
         case .handheldDirectional:
             desiredPatterns = [.cardioid, .subcardioid, .omnidirectional]
+            orderedSources = dataSources
         }
 
         for pattern in desiredPatterns {
-            for source in dataSources {
+            for source in orderedSources {
                 if let supported = source.supportedPolarPatterns, supported.contains(pattern) {
                     try source.setPreferredPolarPattern(pattern)
                     try builtInMic.setPreferredDataSource(source)
@@ -980,6 +1007,32 @@ final class AudioSessionCoordinator {
                 }
             }
         }
+    }
+
+    /// Prefers built-in mic data sources pointing forward/upward (Front/Top/Upper) over the
+    /// Bottom mic, which can muffle against a table or point only at the phone holder.
+    /// Preserves the system ordering as the stable tie-breaker.
+    private nonisolated static func prioritizedFarFieldDataSources(
+        _ dataSources: [AVAudioSessionDataSourceDescription]
+    ) -> [AVAudioSessionDataSourceDescription] {
+        dataSources.enumerated().sorted { lhs, rhs in
+            let lhsPriority = farFieldDataSourcePriority(lhs.element)
+            let rhsPriority = farFieldDataSourcePriority(rhs.element)
+            if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private nonisolated static func farFieldDataSourcePriority(
+        _ source: AVAudioSessionDataSourceDescription
+    ) -> Int {
+        if source.orientation == .front || source.orientation == .top {
+            return 0
+        }
+        if source.location == .upper {
+            return 1
+        }
+        return 2
     }
 
     private func hasEligibleSecondaryDevice(session: AVAudioSession) -> Bool {
