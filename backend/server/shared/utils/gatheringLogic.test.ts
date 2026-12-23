@@ -418,13 +418,27 @@ test('FaceToFaceVoiceCloneTracker accumulates clean PCM per slot, caps enrollmen
   assert.equal(tracker.markCloneFailed('f2f-th'), false);
   assert.equal(tracker.getClonedVoiceId('f2f-th'), undefined);
 
-  // Failed slot ignores future speech forever; setCloneMinSpeechMs clamps >= 1000
+  // First failure resets slot to 'preset' so fresh speech can retry once
+  const retry = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 5000, 8000),
+    8000
+  );
+  assert.equal(retry.readyForClone, true);
+  assert.equal(retry.sampleRate, 8000);
+  assert.equal(tracker.markCloning('f2f-th'), true);
+  assert.equal(tracker.markCloneFailed('f2f-th'), true);
+
+  // Second failure permanently marks slot failed and ignores future speech
   const failed = tracker.recordSpeech(
     'f2f-th',
     synthVoicedPcm16(220, 5000, 8000),
     8000
   );
   assert.equal(failed.readyForClone, false);
+  assert.equal(tracker.markCloning('f2f-th'), false);
+
+  // setCloneMinSpeechMs clamps >= 1000
 
   const clamped = new FaceToFaceVoiceCloneTracker({
     cloneMinSpeechMs: 100,
@@ -442,4 +456,71 @@ test('FaceToFaceVoiceCloneTracker accumulates clean PCM per slot, caps enrollmen
     16000
   );
   assert.equal(atClamp.readyForClone, true);
+});
+
+test('FaceToFaceVoiceCloneTracker ignores near-silent PCM chunks and only accumulates speech-bearing audio', () => {
+  const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 1000 });
+
+  // Pure silence and faint noise below RMS 0.008 are skipped without diluting samples
+  const silent = tracker.recordSpeech(
+    'f2f-partner',
+    Buffer.alloc(16000 * 2),
+    16000
+  );
+  assert.equal(silent.readyForClone, false);
+  const faint = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(180, 1000, 16000, 0.005),
+    16000
+  );
+  assert.equal(faint.readyForClone, false);
+  assert.deepEqual(tracker.getPendingCloneSlots(), []);
+
+  // Voiced audio alone reaches the 1s threshold; silence contributes zero bytes
+  const firstHalf = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(180, 500, 16000),
+    16000
+  );
+  assert.equal(firstHalf.readyForClone, false);
+  const secondHalf = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(180, 500, 16000),
+    16000
+  );
+  assert.equal(secondHalf.readyForClone, true);
+  assert.equal(secondHalf.enrollmentPcm?.byteLength, 1000 * 32);
+});
+
+test('FaceToFaceVoiceCloneTracker retries a failed clone once on fresh speech then fails permanently', () => {
+  const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 1000 });
+
+  const first = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 1000, 16000),
+    16000
+  );
+  assert.equal(first.readyForClone, true);
+  assert.equal(tracker.markCloning('f2f-th'), true);
+  assert.equal(tracker.markCloneFailed('f2f-th'), true);
+  assert.deepEqual(tracker.getPendingCloneSlots(), []);
+
+  // Slot returned to preset; fresh speech retriggers enrollment
+  const retry = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 1000, 16000),
+    16000
+  );
+  assert.equal(retry.readyForClone, true);
+  assert.equal(tracker.markCloning('f2f-th'), true);
+  assert.equal(tracker.markCloneFailed('f2f-th'), true);
+
+  // Second failure is permanent
+  const afterSecondFailure = tracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 1000, 16000),
+    16000
+  );
+  assert.equal(afterSecondFailure.readyForClone, false);
+  assert.equal(tracker.markCloning('f2f-th'), false);
 });

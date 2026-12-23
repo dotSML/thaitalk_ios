@@ -960,3 +960,196 @@ test('SonioxEphemeralVoiceManager handles immediate POST ready/failed responses 
     }
   );
 });
+
+test('SonioxEphemeralVoiceManager upsamples 8 kHz HFP PCM16 to a 16 kHz WAV and leaves >=16 kHz PCM untouched', async () => {
+  const uploadedWavByName = new Map<string, Buffer>();
+  let nextVoiceId = 0;
+
+  await withMockServer(
+    async (req, res) => {
+      const url = req.url ?? '';
+      if (req.method === 'POST' && url === '/v1/voices') {
+        const raw = await readRequestBuffer(req);
+        const parts = parseMultipartFormData(req.headers['content-type'], raw);
+        const name =
+          parts.find((p) => p.name === 'name')?.body.toString('utf8') ?? '';
+        const wav = parts.find((p) => p.name === 'file')?.body;
+        assert.ok(wav, 'Expected WAV file part');
+        uploadedWavByName.set(name, wav);
+        nextVoiceId += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: `v_up_${nextVoiceId}`,
+            name,
+            models: [{ model: 'tts-rt-v2', status: 'ready' }],
+          })
+        );
+        return;
+      }
+      if (req.method === 'DELETE' && url.startsWith('/v1/voices/')) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const manager = new SonioxEphemeralVoiceManager({
+        apiKey: 'sx_upsample_key',
+        sessionTag: 'upsample',
+        baseUrl,
+      });
+
+      const pcm8k = Buffer.alloc(800 * 2);
+      for (let i = 0; i < 800; i++) {
+        const sample = Math.sin((2 * Math.PI * 440 * i) / 8000) * 12000;
+        pcm8k.writeInt16LE(Math.round(sample), i * 2);
+      }
+      const pcm16k = Buffer.alloc(800 * 2);
+      for (let i = 0; i < 800; i++) {
+        const sample = Math.sin((2 * Math.PI * 440 * i) / 16000) * 12000;
+        pcm16k.writeInt16LE(Math.round(sample), i * 2);
+      }
+
+      await new Promise<void>((resolve) => {
+        assert.equal(
+          manager.enrollSpeakerVoice('8k', pcm8k, 8000, {
+            onReady: () => resolve(),
+          }),
+          true
+        );
+      });
+      await new Promise<void>((resolve) => {
+        assert.equal(
+          manager.enrollSpeakerVoice('16k', pcm16k, 16000, {
+            onReady: () => resolve(),
+          }),
+          true
+        );
+      });
+
+      const wav8k = uploadedWavByName.get('khuu-upsample-spk-8k');
+      const wav16k = uploadedWavByName.get('khuu-upsample-spk-16k');
+      assert.ok(wav8k, 'Expected 8k upload');
+      assert.ok(wav16k, 'Expected 16k upload');
+
+      // 8 kHz (40 ms) -> 16 kHz (80 ms): doubled sample count, 16 kHz header
+      assert.equal(wav8k.subarray(0, 4).toString('ascii'), 'RIFF');
+      assert.equal(wav8k.readUInt32LE(24), 16000);
+      assert.equal(wav8k.readUInt32LE(28), 16000 * 2);
+      assert.equal(wav8k.readUInt32LE(40), 800 * 4);
+      assert.equal(wav8k.byteLength, 44 + 800 * 4);
+
+      // >= 16 kHz bypasses resampling with zero extra copy
+      assert.equal(wav16k.readUInt32LE(24), 16000);
+      assert.equal(wav16k.readUInt32LE(40), pcm16k.byteLength);
+      assert.deepEqual(wav16k.subarray(44), pcm16k);
+
+      await manager.cleanupAll();
+    }
+  );
+});
+
+test('waitForSonioxVoiceReady survives transient poll errors, resets consecutive error count, and fails after >3 consecutive errors', async () => {
+  const callsByVoice = new Map<string, number>();
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url ?? '';
+      const voiceId = url.startsWith('/v1/voices/')
+        ? decodeURIComponent(url.slice('/v1/voices/'.length))
+        : '';
+      const calls = (callsByVoice.get(voiceId) ?? 0) + 1;
+      callsByVoice.set(voiceId, calls);
+
+      if (voiceId === 'flaky') {
+        // First two polls fail transiently (503, 429), then processing, then ready
+        if (calls === 1) {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'upstream unavailable' }));
+          return;
+        }
+        if (calls === 2) {
+          res.writeHead(429, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'rate limited' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'flaky',
+            name: 'flaky',
+            models: [
+              {
+                model: 'tts-rt-v2',
+                status: calls === 3 ? 'processing' : 'ready',
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      if (voiceId === 'reset') {
+        // Two failures, a successful status, then two more failures must still survive
+        if (calls <= 2 || (calls >= 4 && calls <= 5)) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'blip' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'reset',
+            name: 'reset',
+            models: [
+              {
+                model: 'tts-rt-v2',
+                status: calls === 6 ? 'ready' : 'processing',
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      // Always failing voice
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'bad gateway' }));
+    },
+    async (baseUrl) => {
+      const flakyReady = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'flaky',
+        baseUrl,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+      });
+      assert.equal(flakyReady, true);
+      assert.equal(callsByVoice.get('flaky'), 4);
+
+      const resetReady = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'reset',
+        baseUrl,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+      });
+      assert.equal(resetReady, true);
+      assert.equal(callsByVoice.get('reset'), 6);
+
+      const failed = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'always-down',
+        baseUrl,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10,
+      });
+      assert.equal(failed, false);
+      // 3 consecutive errors tolerated; 4th consecutive error returns false
+      assert.equal(callsByVoice.get('always-down'), 4);
+    }
+  );
+});

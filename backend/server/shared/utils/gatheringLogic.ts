@@ -50,6 +50,8 @@ export const GATHERING_RING_BUFFER_DEFAULT_MS = 45_000;
 const PITCH_MIN_HZ = 75;
 const PITCH_MAX_HZ = 340;
 const PITCH_VOICED_RMS_MIN = 0.012;
+const FACE_TO_FACE_CLONE_SPEECH_RMS_MIN = 0.008;
+const FACE_TO_FACE_MAX_CLONE_ATTEMPTS = 2;
 const PITCH_FRAME_SECONDS = 0.03;
 const PITCH_HOP_SECONDS = 0.015;
 const PITCH_MAX_FRAMES = 240;
@@ -377,6 +379,7 @@ export type FaceToFaceVoiceSlot = 'f2f-partner' | 'f2f-th';
 export interface FaceToFaceVoiceCloneTrackerOptions {
   cloneMinSpeechMs?: number;
   cloneMaxAudioMs?: number;
+  maxCloneAttempts?: number;
 }
 
 export interface FaceToFaceSpeechRecordResult {
@@ -398,7 +401,21 @@ interface FaceToFaceVoiceSlotState {
   bufferedBytes: number;
   accumulatedMs: number;
   sampleRate: number;
+  attempts: number;
   pendingEnrollmentPcm?: Buffer;
+}
+
+function isSpeechBearingPcm16(pcm: Buffer | Uint8Array, evenBytes: number): boolean {
+  const sampleCount = evenBytes / 2;
+  if (sampleCount <= 0) return false;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, evenBytes);
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = view.getInt16(i * 2, true) / 32768;
+    sumSq += sample * sample;
+  }
+  const rms = Math.sqrt(sumSq / sampleCount);
+  return rms >= FACE_TO_FACE_CLONE_SPEECH_RMS_MIN;
 }
 
 const FACE_TO_FACE_VOICE_SLOTS: readonly FaceToFaceVoiceSlot[] = [
@@ -415,6 +432,7 @@ const FACE_TO_FACE_VOICE_SLOTS: readonly FaceToFaceVoiceSlot[] = [
 export class FaceToFaceVoiceCloneTracker {
   private cloneMinSpeechMs: number;
   private readonly cloneMaxAudioMs: number;
+  private readonly maxCloneAttempts: number;
   private readonly slots: Record<FaceToFaceVoiceSlot, FaceToFaceVoiceSlotState> =
     {
       'f2f-partner': {
@@ -423,6 +441,7 @@ export class FaceToFaceVoiceCloneTracker {
         bufferedBytes: 0,
         accumulatedMs: 0,
         sampleRate: 16000,
+        attempts: 0,
       },
       'f2f-th': {
         voiceStatus: 'preset',
@@ -430,6 +449,7 @@ export class FaceToFaceVoiceCloneTracker {
         bufferedBytes: 0,
         accumulatedMs: 0,
         sampleRate: 16000,
+        attempts: 0,
       },
     };
 
@@ -446,6 +466,12 @@ export class FaceToFaceVoiceCloneTracker {
       options.cloneMaxAudioMs > 0
         ? Math.max(1, Math.round(options.cloneMaxAudioMs))
         : GATHERING_CLONE_MAX_AUDIO_MS;
+    this.maxCloneAttempts =
+      typeof options.maxCloneAttempts === 'number' &&
+      Number.isFinite(options.maxCloneAttempts) &&
+      options.maxCloneAttempts > 0
+        ? Math.max(1, Math.floor(options.maxCloneAttempts))
+        : FACE_TO_FACE_MAX_CLONE_ATTEMPTS;
   }
 
   setCloneMinSpeechMs(ms: number): void {
@@ -472,6 +498,10 @@ export class FaceToFaceVoiceCloneTracker {
 
     const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
     if (evenBytes <= 0) {
+      return { readyForClone: false, sampleRate: state.sampleRate };
+    }
+
+    if (!isSpeechBearingPcm16(pcm, evenBytes)) {
       return { readyForClone: false, sampleRate: state.sampleRate };
     }
 
@@ -541,11 +571,14 @@ export class FaceToFaceVoiceCloneTracker {
   markCloneFailed(slot: FaceToFaceVoiceSlot): boolean {
     const state = this.slots[slot];
     if (state.voiceStatus !== 'cloning') return false;
-    state.voiceStatus = 'failed';
+    state.attempts += 1;
     state.clonedVoiceId = undefined;
     state.pendingEnrollmentPcm = undefined;
     state.pcmChunks = [];
     state.bufferedBytes = 0;
+    state.accumulatedMs = 0;
+    state.voiceStatus =
+      state.attempts < this.maxCloneAttempts ? 'preset' : 'failed';
     return true;
   }
 

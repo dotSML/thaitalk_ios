@@ -1,3 +1,5 @@
+import { resampleFloat32 } from './shared/utils/audioCodec.ts';
+
 export const SONIOX_VOICE_API_BASE_URL = 'https://api.soniox.com';
 export const SONIOX_VOICE_EU_API_BASE_URL = 'https://api.eu.soniox.com';
 
@@ -14,6 +16,8 @@ const DEFAULT_POLL_TIMEOUT_MS = 25_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_200;
 const DEFAULT_DELETE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_CLONES = 6;
+const CLONE_UPLOAD_SAMPLE_RATE = 16_000;
+const MAX_CONSECUTIVE_POLL_ERRORS = 3;
 const MAX_VOICE_NAME_LENGTH = 128;
 const MAX_ERROR_BODY_CHARS = 2_048;
 const FALLBACK_VOICE_NAME = 'ephemeral-voice';
@@ -507,6 +511,7 @@ export async function waitForSonioxVoiceReady(
         : DEFAULT_POLL_INTERVAL_MS;
 
     const deadline = Date.now() + timeoutMs;
+    let consecutiveErrors = 0;
 
     while (true) {
       if (params.signal?.aborted) {
@@ -517,13 +522,31 @@ export async function waitForSonioxVoiceReady(
         return false;
       }
 
-      const status = await getSonioxVoiceStatus({
-        apiKey: params.apiKey,
-        voiceId: params.voiceId,
-        baseUrl: params.baseUrl,
-        timeoutMs: Math.min(remainingMs, DEFAULT_STATUS_TIMEOUT_MS),
-        signal: params.signal,
-      });
+      let status: SonioxClonedVoiceResponse;
+      try {
+        status = await getSonioxVoiceStatus({
+          apiKey: params.apiKey,
+          voiceId: params.voiceId,
+          baseUrl: params.baseUrl,
+          timeoutMs: Math.min(remainingMs, DEFAULT_STATUS_TIMEOUT_MS),
+          signal: params.signal,
+        });
+      } catch {
+        if (params.signal?.aborted) {
+          return false;
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors > MAX_CONSECUTIVE_POLL_ERRORS) {
+          return false;
+        }
+        const retrySleepMs = Math.min(pollIntervalMs, deadline - Date.now());
+        if (retrySleepMs <= 0) {
+          return false;
+        }
+        await sleepAbortable(retrySleepMs, params.signal);
+        continue;
+      }
+      consecutiveErrors = 0;
 
       const evalResult = evaluateVoiceModelsReadiness(status.models, targetModel);
       if (evalResult.state === 'ready') {
@@ -691,6 +714,47 @@ export class SonioxEphemeralVoiceManager {
     }
   }
 
+  private prepareUploadWav(
+    pcm16: Buffer | Uint8Array,
+    sampleRate: number
+  ): Buffer {
+    if (
+      !Number.isFinite(sampleRate) ||
+      sampleRate <= 0 ||
+      sampleRate >= CLONE_UPLOAD_SAMPLE_RATE
+    ) {
+      return pcm16BufferToWavBuffer(pcm16, sampleRate);
+    }
+
+    // Narrowband Bluetooth HFP / CarPlay 8 kHz streams are upsampled to 16 kHz
+    // so Soniox voice cloning sees a full-band 16 kHz WAV instead of 8 kHz phone audio.
+    const sampleCount = Math.floor(pcm16.byteLength / 2);
+    if (sampleCount === 0) {
+      return pcm16BufferToWavBuffer(pcm16, sampleRate);
+    }
+    const view = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+    const floatSamples = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      floatSamples[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    const upsampled = resampleFloat32(
+      floatSamples,
+      sampleRate,
+      CLONE_UPLOAD_SAMPLE_RATE
+    );
+    const out = Buffer.allocUnsafe(upsampled.length * 2);
+    for (let i = 0; i < upsampled.length; i++) {
+      const raw = upsampled[i] ?? 0;
+      const finite = Number.isFinite(raw) ? raw : 0;
+      const clamped = finite > 1 ? 1 : finite < -1 ? -1 : finite;
+      out.writeInt16LE(
+        clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff),
+        i * 2
+      );
+    }
+    return pcm16BufferToWavBuffer(out, CLONE_UPLOAD_SAMPLE_RATE);
+  }
+
   /**
    * Starts a non-blocking ephemeral voice enrollment for `speakerId`.
    * Returns `false` if closed, already cloning/cloned for `speakerId`, missing
@@ -724,7 +788,7 @@ export class SonioxEphemeralVoiceManager {
     }
 
     this.speakerStates.set(normalizedSpeakerId, 'cloning');
-    const wavBuffer = pcm16BufferToWavBuffer(pcm16, sampleRate);
+    const wavBuffer = this.prepareUploadWav(pcm16, sampleRate);
     const voiceName = sanitizeVoiceName(
       `khuu-${this.sessionTag}-spk-${normalizedSpeakerId}`
     );
