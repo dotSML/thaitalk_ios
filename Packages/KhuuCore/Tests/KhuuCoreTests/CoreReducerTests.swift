@@ -525,6 +525,487 @@ struct CoreReducerTests {
         #expect(room?.roomCode == "KH7M4P")
     }
 
+    @Test("TurnReplayGuard key precedence, signature updates, eviction, and reset")
+    func turnReplayGuardKeyPrecedenceAndLifecycle() {
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: nil, segmentId: nil) == "turn:7")
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: nil, segmentId: "   ") == "turn:7")
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: nil, segmentId: "  seg  ") == "seg:seg")
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: 0, segmentId: "seg") == "seq:0")
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: -3, segmentId: nil) == "seq:-3")
+        #expect(TurnReplayGuard.key(turnId: 7, turnSeq: nil, segmentId: "") == "turn:7")
+
+        var replayGuard = TurnReplayGuard(maxEntries: 2)
+        let acceptNew = replayGuard.accept(turnId: 1, turnSeq: nil, segmentId: "s1", signature: "a")
+        #expect(acceptNew)
+        let acceptDuplicate = replayGuard.accept(turnId: 1, turnSeq: nil, segmentId: "s1", signature: "a")
+        #expect(!acceptDuplicate)
+        // Same trimmed segment key ignores turnId and surrounding whitespace.
+        let acceptTrimmedDuplicate = replayGuard.accept(turnId: 99, turnSeq: nil, segmentId: "  s1  ", signature: "a")
+        #expect(!acceptTrimmedDuplicate)
+        // Updated signature for an existing key commits again without reordering.
+        let acceptUpdated = replayGuard.accept(turnId: 1, turnSeq: nil, segmentId: "s1", signature: "b")
+        #expect(acceptUpdated)
+
+        let acceptSeq5 = replayGuard.accept(turnId: 1, turnSeq: 5, segmentId: "ignored", signature: "x")
+        #expect(acceptSeq5)
+        let acceptSeq5Duplicate = replayGuard.accept(turnId: 2, turnSeq: 5, segmentId: "other", signature: "x")
+        #expect(!acceptSeq5Duplicate)
+        let acceptSeq5Updated = replayGuard.accept(turnId: 2, turnSeq: 5, segmentId: "other", signature: "y")
+        #expect(acceptSeq5Updated)
+
+        // Adding seq:6 evicts the oldest key (seg:s1), not the updated seq:5 entry.
+        let acceptSeq6 = replayGuard.accept(turnId: 3, turnSeq: 6, segmentId: nil, signature: "z")
+        #expect(acceptSeq6)
+        let acceptReinserted = replayGuard.accept(turnId: 1, turnSeq: nil, segmentId: "s1", signature: "b")
+        #expect(acceptReinserted)
+        // Reinserting seg:s1 pushes order back over maxEntries and evicts updated seq:5.
+        let acceptSeq5Evicted = replayGuard.accept(turnId: 1, turnSeq: 5, segmentId: nil, signature: "y")
+        #expect(acceptSeq5Evicted)
+
+        replayGuard.reset()
+        let acceptAfterReset = replayGuard.accept(turnId: 1, turnSeq: 5, segmentId: nil, signature: "y")
+        #expect(acceptAfterReset)
+
+        // Zero/negative maxEntries disables storage entirely.
+        var disabled = TurnReplayGuard(maxEntries: 0)
+        let disabledFirst = disabled.accept(turnId: 1, turnSeq: 1, segmentId: nil, signature: "a")
+        let disabledSecond = disabled.accept(turnId: 1, turnSeq: 1, segmentId: nil, signature: "a")
+        #expect(!disabledFirst)
+        #expect(!disabledSecond)
+        var negative = TurnReplayGuard(maxEntries: -5)
+        let negativeFirst = negative.accept(turnId: 1, turnSeq: 1, segmentId: nil, signature: "a")
+        #expect(!negativeFirst)
+    }
+
+    @Test("evaluateSocketLiveness resets on disconnect, tracks observed max, and seeds from lastServerFrame")
+    func socketLivenessDisconnectObservedAndInitialization() {
+        var watchdog = LiveStreamWatchdog()
+        let seed = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_000,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(seed == SocketLivenessDecision(stale: false, staleStateChanged: false, shouldForceReconnect: false))
+        #expect(watchdog.lastInboundAtMs == 1_000)
+
+        // Smaller observed value is ignored; strict > threshold boundary stays healthy.
+        let smaller = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 500,
+            nowMs: 1_050,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(!smaller.stale)
+        #expect(watchdog.lastInboundAtMs == 1_000)
+
+        // Zero, negative, and non-finite observed values are ignored.
+        for invalidObserved in [0.0, -50.0, Double.nan, Double.infinity] {
+            _ = watchdog.evaluateSocketLiveness(
+                isConnected: true,
+                lastInboundAtMs: invalidObserved,
+                nowMs: 1_100,
+                staleThresholdMs: 100,
+                forceReconnectAfterMs: 500
+            )
+            #expect(watchdog.lastInboundAtMs == 1_000)
+            #expect(!watchdog.isSocketStale)
+        }
+
+        let stale = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 1_101,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(stale == SocketLivenessDecision(stale: true, staleStateChanged: true, shouldForceReconnect: false))
+
+        // Newer observed inbound updates max and heals stale state.
+        let healed = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 2_000,
+            nowMs: 2_100,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(healed == SocketLivenessDecision(stale: false, staleStateChanged: true, shouldForceReconnect: false))
+        #expect(watchdog.lastInboundAtMs == 2_000)
+
+        // Disconnect resets inbound and stale flags even if observedInbound is passed.
+        _ = watchdog.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 2_101,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(watchdog.isSocketStale)
+        let disconnected = watchdog.evaluateSocketLiveness(
+            isConnected: false,
+            lastInboundAtMs: 9_000,
+            nowMs: 2_102,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(disconnected == SocketLivenessDecision(stale: false, staleStateChanged: true, shouldForceReconnect: false))
+        #expect(watchdog.lastInboundAtMs == 0)
+        #expect(!watchdog.isSocketStale)
+        #expect(!watchdog.didForceReconnectForSocketStale)
+        let disconnectedAgain = watchdog.evaluateSocketLiveness(
+            isConnected: false,
+            lastInboundAtMs: nil,
+            nowMs: 2_103,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(disconnectedAgain == SocketLivenessDecision(stale: false, staleStateChanged: false, shouldForceReconnect: false))
+
+        // Initialization prefers a positive finite lastServerFrameAtMs over safeNow.
+        var seeded = LiveStreamWatchdog()
+        seeded.lastServerFrameAtMs = 5_000
+        let atBoundary = seeded.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 5_100,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(!atBoundary.stale)
+        #expect(seeded.lastInboundAtMs == 5_000)
+        let pastBoundary = seeded.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 5_101,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(pastBoundary.stale)
+
+        // With no server frame baseline, safeNow seeds lastInboundAtMs.
+        var fresh = LiveStreamWatchdog()
+        let freshDecision = fresh.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 10_000,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(!freshDecision.stale)
+        #expect(fresh.lastInboundAtMs == 10_000)
+
+        var nonFiniteFrame = LiveStreamWatchdog()
+        nonFiniteFrame.lastServerFrameAtMs = .infinity
+        _ = nonFiniteFrame.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 7_000,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(nonFiniteFrame.lastInboundAtMs == 7_000)
+    }
+
+    @Test("evaluateSocketLiveness thresholds, force deadlines, one-shot reconnect, and clock fallback")
+    func socketLivenessThresholdsForceAndNonFiniteClock() {
+        // Nil threshold falls back to configured socketStaleThresholdMs.
+        var configured = LiveStreamWatchdog()
+        configured.socketStaleThresholdMs = 200
+        let atThreshold = configured.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_200,
+            staleThresholdMs: nil,
+            forceReconnectAfterMs: 500
+        )
+        #expect(!atThreshold.stale)
+        let pastThreshold = configured.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_201,
+            staleThresholdMs: nil,
+            forceReconnectAfterMs: 500
+        )
+        #expect(pastThreshold == SocketLivenessDecision(stale: true, staleStateChanged: true, shouldForceReconnect: false))
+
+        // Invalid passed threshold falls back to configured threshold.
+        for invalid in [0.0, -1.0, Double.nan, Double.infinity] {
+            var fallback = LiveStreamWatchdog()
+            fallback.socketStaleThresholdMs = 100
+            let decision = fallback.evaluateSocketLiveness(
+                isConnected: true,
+                lastInboundAtMs: 1_000,
+                nowMs: 1_100,
+                staleThresholdMs: invalid,
+                forceReconnectAfterMs: 500
+            )
+            #expect(!decision.stale)
+        }
+
+        // Invalid configured threshold also falls back to the 35_000 ms default.
+        var defaulted = LiveStreamWatchdog()
+        defaulted.socketStaleThresholdMs = 0
+        let atDefault = defaulted.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 36_000,
+            staleThresholdMs: Double.nan,
+            forceReconnectAfterMs: 500
+        )
+        #expect(!atDefault.stale)
+        let pastDefault = defaulted.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 36_001,
+            staleThresholdMs: Double.nan,
+            forceReconnectAfterMs: 500
+        )
+        #expect(pastDefault.stale)
+
+        // Force deadline is exclusive (> forceDeadline) and one-shot until healthy again.
+        var forcing = LiveStreamWatchdog()
+        let staleNotForced = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_500,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(staleNotForced == SocketLivenessDecision(stale: true, staleStateChanged: true, shouldForceReconnect: false))
+        let forced = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 1_501,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(forced == SocketLivenessDecision(stale: true, staleStateChanged: false, shouldForceReconnect: true))
+        #expect(forcing.didForceReconnectForSocketStale)
+        let duplicate = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 1_502,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(duplicate == SocketLivenessDecision(stale: true, staleStateChanged: false, shouldForceReconnect: false))
+
+        let healthyAgain = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_600,
+            nowMs: 1_600,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(healthyAgain == SocketLivenessDecision(stale: false, staleStateChanged: true, shouldForceReconnect: false))
+        #expect(!forcing.didForceReconnectForSocketStale)
+        _ = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 1_701,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        let secondForce = forcing.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: nil,
+            nowMs: 2_101,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 500
+        )
+        #expect(secondForce.shouldForceReconnect)
+
+        // A force delay below the stale threshold clamps up to the threshold.
+        var clampedForce = LiveStreamWatchdog()
+        let clamped = clampedForce.evaluateSocketLiveness(
+            isConnected: true,
+            lastInboundAtMs: 1_000,
+            nowMs: 1_101,
+            staleThresholdMs: 100,
+            forceReconnectAfterMs: 50
+        )
+        #expect(clamped == SocketLivenessDecision(stale: true, staleStateChanged: true, shouldForceReconnect: true))
+
+        // Invalid force delay falls back to the stale threshold (immediate force once stale).
+        for invalidForce in [0.0, -5.0, Double.nan, Double.infinity] {
+            var fallbackForce = LiveStreamWatchdog()
+            let decision = fallbackForce.evaluateSocketLiveness(
+                isConnected: true,
+                lastInboundAtMs: 1_000,
+                nowMs: 1_101,
+                staleThresholdMs: 100,
+                forceReconnectAfterMs: invalidForce
+            )
+            #expect(decision == SocketLivenessDecision(stale: true, staleStateChanged: true, shouldForceReconnect: true))
+        }
+
+        // Non-finite nowMs falls back to monotonic clock and seeds inbound without stale flap.
+        for nonFiniteNow in [Double.nan, Double.infinity] {
+            var monotonic = LiveStreamWatchdog()
+            let decision = monotonic.evaluateSocketLiveness(
+                isConnected: true,
+                lastInboundAtMs: nil,
+                nowMs: nonFiniteNow,
+                staleThresholdMs: 100,
+                forceReconnectAfterMs: 500
+            )
+            #expect(decision == SocketLivenessDecision(stale: false, staleStateChanged: false, shouldForceReconnect: false))
+            #expect(monotonic.lastInboundAtMs.isFinite)
+            #expect(monotonic.lastInboundAtMs > 0)
+        }
+    }
+
+    @Test("evaluate clears stalls for nil mode and non-active states while retaining force flag")
+    func streamWatchdogEvaluateClearPathsAndFlagRetention() {
+        func stalledWatchdog() -> LiveStreamWatchdog {
+            var watchdog = LiveStreamWatchdog()
+            _ = watchdog.evaluate(
+                liveMode: "auto",
+                liveState: .translating,
+                activeTurnsCount: 0,
+                isVoiceDetected: false,
+                nowMs: 0
+            )
+            let stalled = watchdog.evaluate(
+                liveMode: "auto",
+                liveState: .translating,
+                activeTurnsCount: 0,
+                isVoiceDetected: false,
+                nowMs: 6_001
+            )
+            #expect(stalled.stalled)
+            #expect(stalled.stallStateChanged)
+            return watchdog
+        }
+
+        var nilMode = stalledWatchdog()
+        #expect(nilMode.awaitingServerSinceMs == 0)
+        #expect(nilMode.stallFirstObservedAtMs == 6_001)
+        let clearedNil = nilMode.evaluate(
+            liveMode: nil,
+            liveState: .translating,
+            activeTurnsCount: 1,
+            isVoiceDetected: true,
+            nowMs: 6_002
+        )
+        #expect(clearedNil == StreamWatchdogDecision(stalled: false, stallStateChanged: true, shouldForceReconnect: false))
+        #expect(nilMode.awaitingServerSinceMs == nil)
+        #expect(nilMode.stallFirstObservedAtMs == nil)
+        #expect(!nilMode.isStreamStalled)
+        let clearedNilAgain = nilMode.evaluate(
+            liveMode: nil,
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 6_003
+        )
+        #expect(clearedNilAgain == StreamWatchdogDecision(stalled: false, stallStateChanged: false, shouldForceReconnect: false))
+
+        for state in [LiveStreamState.idle, .connecting, .reconnecting] {
+            var watchdog = stalledWatchdog()
+            let cleared = watchdog.evaluate(
+                liveMode: "auto",
+                liveState: state,
+                activeTurnsCount: 1,
+                isVoiceDetected: true,
+                nowMs: 6_010
+            )
+            #expect(cleared == StreamWatchdogDecision(stalled: false, stallStateChanged: true, shouldForceReconnect: false))
+            #expect(watchdog.awaitingServerSinceMs == nil)
+            #expect(watchdog.stallFirstObservedAtMs == nil)
+            #expect(!watchdog.isStreamStalled)
+        }
+
+        // No expected server response clears a stall even in a healthy live mode.
+        for (state, activeTurns) in [(LiveStreamState.listening, 0), (.speaking, 0)] {
+            var watchdog = stalledWatchdog()
+            let cleared = watchdog.evaluate(
+                liveMode: "auto",
+                liveState: state,
+                activeTurnsCount: activeTurns,
+                isVoiceDetected: true,
+                nowMs: 6_010
+            )
+            #expect(cleared == StreamWatchdogDecision(stalled: false, stallStateChanged: true, shouldForceReconnect: false))
+            #expect(watchdog.awaitingServerSinceMs == nil)
+            #expect(watchdog.stallFirstObservedAtMs == nil)
+            #expect(!watchdog.isStreamStalled)
+        }
+
+        // clearStall deliberately retains didForceReconnectForStall, so a second episode
+        // cannot force another reconnect until noteServerFrame/reset clears the flag.
+        var forced = LiveStreamWatchdog()
+        _ = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 0
+        )
+        _ = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 6_001
+        )
+        let force = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 21_001
+        )
+        #expect(force.shouldForceReconnect)
+        #expect(forced.didForceReconnectForStall)
+
+        let reconnect = forced.evaluate(
+            liveMode: "auto",
+            liveState: .reconnecting,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 21_010
+        )
+        #expect(!reconnect.stalled)
+        #expect(reconnect.stallStateChanged)
+        #expect(forced.didForceReconnectForStall)
+
+        let newWaiter = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 22_000
+        )
+        #expect(!newWaiter.stalled)
+        #expect(forced.awaitingServerSinceMs == 22_000)
+        let restalled = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 28_001
+        )
+        #expect(restalled.stalled)
+        #expect(restalled.stallStateChanged)
+        let noSecondForce = forced.evaluate(
+            liveMode: "auto",
+            liveState: .translating,
+            activeTurnsCount: 0,
+            isVoiceDetected: false,
+            nowMs: 43_001
+        )
+        #expect(noSecondForce.stalled)
+        #expect(!noSecondForce.shouldForceReconnect)
+        #expect(forced.didForceReconnectForStall)
+
+        let recovered = forced.noteServerFrame(nowMs: 43_100)
+        #expect(recovered)
+        #expect(!forced.didForceReconnectForStall)
+    }
+
     @Test("WalkieLogic store helpers sort, upsert, and resolve target language")
     func walkieMessageStoreHelpers() {
         let newer = WalkieMessage(

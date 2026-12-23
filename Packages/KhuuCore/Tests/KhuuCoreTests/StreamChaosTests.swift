@@ -647,6 +647,54 @@ struct StreamChaosTests {
         #expect(manualDecision.reason == .open)
     }
 
+    @Test("Manual resilience Base64 estimator rejects malformed payloads and floors odd bytes")
+    func manualResilienceBase64EstimatorEdges() {
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("   \n\t") == 0)
+        // Lengths not divisible by 4.
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("A") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAA") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAAAA") == 0)
+        // Padding placement and count.
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAAA") == 3)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAA=") == 2)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA==") == 1)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("A===") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("=AAA") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("A=AA") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA=A") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAAA====") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAAAAA==") == 4)
+        // Non-canonical trailing bits are still accepted by the length estimator.
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AB==") == 1)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAB=") == 2)
+        // Embedded whitespace, non-ASCII, URL-safe, and other non-alphabet bytes.
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA A") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA\nA") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA\u{00A0}A") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("éééé") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA-_") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("!!!!") == 0)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AA+/") == 3)
+        // Leading/trailing whitespace is trimmed before validation.
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount(" \n AA== \t") == 1)
+
+        // Duration floors odd decoded bytes to whole PCM16 samples.
+        #expect(abs(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAAA") - 0.0625) < 1e-12)
+        #expect(abs(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAA=") - 0.0625) < 1e-12)
+        #expect(abs(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAAAAAE=") - 0.125) < 1e-12)
+        #expect(ManualTurnResilience.estimateBase64DecodedByteCount("AAAAAAE=") == 5)
+        #expect(abs(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAAAAA==") - 0.125) < 1e-12)
+        #expect(abs(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAAA", sampleRate: 8_000) - 0.125) < 1e-12)
+
+        // Fewer than two decoded bytes or invalid sample rates yield zero.
+        #expect(ManualTurnResilience.estimatePcm16DurationMs(base64: "AA==") == 0)
+        #expect(ManualTurnResilience.estimatePcm16DurationMs(base64: "!!!!") == 0)
+        for invalidRate in [0.0, -16_000.0, Double.nan, Double.infinity, -Double.infinity] {
+            #expect(ManualTurnResilience.estimatePcm16DurationMs(base64: "AAAA", sampleRate: invalidRate) == 0)
+        }
+    }
+
     @Test("Walkie reconciliation deduplicates retries, resolves late slots, and sanitizes errors")
     func walkieReconciliationChaos() {
         let reconciler = WalkieRoomReconciler()

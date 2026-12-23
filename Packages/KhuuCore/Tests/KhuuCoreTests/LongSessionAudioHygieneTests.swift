@@ -290,4 +290,140 @@ struct LongSessionAudioHygieneTests {
         #expect(ButterworthHighPassFilter(cutoffHz: .nan, sampleRate: 16_000).cutoffHz == 40)
         #expect(ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000).cutoffHz == 65)
     }
+
+    @Test("audio meter characterizes non-finite floor/RMS, negative windows, and integer EMA truncation")
+    func audioMeterNonFiniteNegativeAndTruncationEdges() {
+        // NaN RMS takes the upward-adaptation branch: min/max clamp the NaN result to 0.06.
+        var nanRms = LiveAudioMeterState(noiseFloor: 0.01)
+        let nanResult = nanRms.update(
+            frameRms: .nan,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(nanResult.noiseFloor == 0.06)
+        #expect(nanRms.noiseFloor == 0.06)
+        #expect(nanRms.totalSamplesWindow == 320)
+        #expect(nanRms.clippedSamplesWindow == 0)
+        #expect(nanResult.clippingRatio == 0)
+
+        var frozenNan = LiveAudioMeterState(noiseFloor: 0.01)
+        let frozenNanResult = frozenNan.update(
+            frameRms: .nan,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: true
+        )
+        #expect(frozenNanResult.noiseFloor == 0.01)
+
+        // +infinity freezes upward adaptation; -infinity clamps the floor to its lower bound.
+        var posInf = LiveAudioMeterState(noiseFloor: 0.01)
+        #expect(
+            posInf.update(frameRms: .infinity, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false).noiseFloor == 0.01
+        )
+        var negInf = LiveAudioMeterState(noiseFloor: 0.01)
+        #expect(
+            negInf.update(frameRms: -.infinity, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false).noiseFloor == 0.0004
+        )
+
+        // Non-finite existing noise floors deterministically clamp/reject through min/max.
+        var nanFloor = LiveAudioMeterState(noiseFloor: .nan)
+        #expect(
+            nanFloor.update(frameRms: 0.005, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false).noiseFloor == 0.06
+        )
+        var infFloor = LiveAudioMeterState(noiseFloor: .infinity)
+        #expect(
+            infFloor.update(frameRms: 0.005, sampleCount: 320, clippedSamples: 0, freezeNoiseFloor: false).noiseFloor == 0.06
+        )
+        var negInfFloor = LiveAudioMeterState(noiseFloor: -.infinity)
+        let negInfFloorResult = negInfFloor.update(
+            frameRms: 0.005,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(negInfFloorResult.noiseFloor == -Double.infinity)
+        #expect(negInfFloor.noiseFloor == -Double.infinity)
+
+        // Negative sampleCount/clippedSamples floor the window counters to 1 and 0.
+        var negative = LiveAudioMeterState(noiseFloor: 0.005)
+        let negativeFirst = negative.update(
+            frameRms: 0.005,
+            sampleCount: -10,
+            clippedSamples: -5,
+            freezeNoiseFloor: true
+        )
+        #expect(negative.totalSamplesWindow == 1)
+        #expect(negative.clippedSamplesWindow == 0)
+        #expect(negativeFirst.clippingRatio == 0)
+        _ = negative.update(
+            frameRms: 0.005,
+            sampleCount: -1,
+            clippedSamples: -1,
+            freezeNoiseFloor: true
+        )
+        #expect(negative.totalSamplesWindow == 1)
+        #expect(negative.clippedSamplesWindow == 0)
+
+        // Clipping ratio caps at 1.0; negative clipped samples drain an existing window.
+        var capped = LiveAudioMeterState(noiseFloor: 0.005)
+        let cappedResult = capped.update(
+            frameRms: 0.005,
+            sampleCount: 10,
+            clippedSamples: 50,
+            freezeNoiseFloor: true
+        )
+        #expect(capped.totalSamplesWindow == 10)
+        #expect(capped.clippedSamplesWindow == 50)
+        #expect(cappedResult.clippingRatio == 1.0)
+
+        var drained = LiveAudioMeterState(noiseFloor: 0.005)
+        let drainedFirst = drained.update(
+            frameRms: 0.005,
+            sampleCount: 1_000,
+            clippedSamples: 100,
+            freezeNoiseFloor: true
+        )
+        #expect(abs(drainedFirst.clippingRatio - 0.1) < 1e-12)
+        let drainedSecond = drained.update(
+            frameRms: 0.005,
+            sampleCount: 0,
+            clippedSamples: -200,
+            freezeNoiseFloor: true
+        )
+        #expect(drained.totalSamplesWindow == 950)
+        #expect(drained.clippedSamplesWindow == 0)
+        #expect(drainedSecond.clippingRatio == 0)
+
+        // Integer EMA uses (window * 95) / 100 truncation toward zero.
+        var truncating = LiveAudioMeterState(noiseFloor: 0.005)
+        _ = truncating.update(frameRms: 0.005, sampleCount: 10, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(truncating.totalSamplesWindow == 10)
+        _ = truncating.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(truncating.totalSamplesWindow == 9)
+        _ = truncating.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(truncating.totalSamplesWindow == 8)
+        _ = truncating.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(truncating.totalSamplesWindow == 7)
+
+        var floorClamped = LiveAudioMeterState(noiseFloor: 0.005)
+        _ = floorClamped.update(frameRms: 0.005, sampleCount: 1, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(floorClamped.totalSamplesWindow == 1)
+        _ = floorClamped.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(floorClamped.totalSamplesWindow == 1)
+
+        var clipDecay = LiveAudioMeterState(noiseFloor: 0.005)
+        _ = clipDecay.update(frameRms: 0.005, sampleCount: 1_000, clippedSamples: 10, freezeNoiseFloor: true)
+        #expect(clipDecay.clippedSamplesWindow == 10)
+        let decayed = clipDecay.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(clipDecay.totalSamplesWindow == 950)
+        #expect(clipDecay.clippedSamplesWindow == 9)
+        #expect(abs(decayed.clippingRatio - (9.0 / 950.0)) < 1e-12)
+
+        var singleClip = LiveAudioMeterState(noiseFloor: 0.005)
+        _ = singleClip.update(frameRms: 0.005, sampleCount: 100, clippedSamples: 1, freezeNoiseFloor: true)
+        #expect(singleClip.clippedSamplesWindow == 1)
+        _ = singleClip.update(frameRms: 0.005, sampleCount: 0, clippedSamples: 0, freezeNoiseFloor: true)
+        #expect(singleClip.clippedSamplesWindow == 0)
+    }
 }
