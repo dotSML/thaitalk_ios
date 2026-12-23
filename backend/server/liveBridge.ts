@@ -45,6 +45,7 @@ import {
 import { safeWsSend } from './shared/utils/requestResilience.ts';
 import { isSonioxLiveEnabled } from './shared/utils/sonioxLiveLogic.ts';
 import { parseSpeakerMemoryFromQuery } from './shared/utils/speakerMemoryLogic.ts';
+import { sanitizeClonedVoiceId } from './savedVoicesStore.ts';
 import { isAnthropicConfigured } from './anthropicClient.ts';
 import { isGeminiConfigured } from './geminiClient.ts';
 import { isOpenRouterConfigured } from './openrouterClient.ts';
@@ -212,6 +213,8 @@ interface ParsedLiveParams {
   thSpeakerGender: SpeakerGender;
   enSpeakerName: string;
   thSpeakerName: string;
+  enVoiceId?: string;
+  thVoiceId?: string;
   recentContext: ContextMessage[];
   speakerMemory: SpeakerMemory;
   partnerProfile?: PartnerProfile;
@@ -580,6 +583,12 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
   const pausePacing: LivePausePacing = parsePausePacing(
     url.searchParams.get('pausePacing')
   );
+  const enVoiceId = sanitizeClonedVoiceId(
+    url.searchParams.get('enVoiceId')
+  );
+  const thVoiceId = sanitizeClonedVoiceId(
+    url.searchParams.get('thVoiceId')
+  );
 
   return {
     liveModel,
@@ -600,6 +609,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     thSpeakerGender: parseGender(url.searchParams.get('thGender')),
     enSpeakerName: (url.searchParams.get('enName') ?? '').trim().slice(0, 24),
     thSpeakerName: (url.searchParams.get('thName') ?? '').trim().slice(0, 24),
+    ...(enVoiceId ? { enVoiceId } : {}),
+    ...(thVoiceId ? { thVoiceId } : {}),
     recentContext: [],
     speakerMemory: parseSpeakerMemoryFromQuery(
       url.searchParams.get('mem') ?? ''
@@ -1732,6 +1743,8 @@ async function handleClientConnection(
         thSpeakerGender: params.thSpeakerGender,
         enSpeakerName: params.enSpeakerName,
         thSpeakerName: params.thSpeakerName,
+        ...(params.enVoiceId ? { enVoiceId: params.enVoiceId } : {}),
+        ...(params.thVoiceId ? { thVoiceId: params.thVoiceId } : {}),
         recentContext: params.recentContext,
         speakerMemory: params.speakerMemory,
         ...(params.partnerProfile

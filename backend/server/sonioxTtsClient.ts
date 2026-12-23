@@ -12,6 +12,7 @@ import {
 } from './shared/utils/sonioxFastLiveLogic.ts';
 import type { SonioxWebSocketFactory } from './liveBridgeTypes.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
+import { pcm16BufferToWavBuffer } from './sonioxVoiceCloneClient.ts';
 
 export type SonioxRegion = 'eu' | 'global';
 
@@ -1422,4 +1423,182 @@ export class SonioxTtsWebSocketClient {
     }
     this.detachSocket(true);
   }
+}
+
+const REST_SONIOX_TTS_TIMEOUT_MS = 12_000;
+
+export interface SonioxTtsSynthesisClient {
+  startStream: SonioxTtsWebSocketClient['startStream'];
+  close: () => void;
+  cancelTurn?: (turnId: number) => void;
+}
+
+export interface SynthesizeSonioxTtsWavBase64Params {
+  apiKey: string;
+  voice: string;
+  targetLang: LanguageCode;
+  text: string;
+  region?: SonioxRegion;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  clientFactory?: (context: {
+    apiKey: string;
+    region?: SonioxRegion;
+    isClosed: () => boolean;
+  }) => SonioxTtsSynthesisClient;
+}
+
+/**
+ * One-shot REST-friendly synthesis using the multiplexed Soniox TTS WebSocket
+ * (which still benefits from the shared warm-socket pool). Collects every PCM16
+ * chunk for a single stream and returns a base64 24 kHz WAV.
+ */
+export async function synthesizeSonioxTtsWavBase64(
+  params: SynthesizeSonioxTtsWavBase64Params
+): Promise<string> {
+  const apiKey = typeof params.apiKey === 'string' ? params.apiKey.trim() : '';
+  if (!apiKey || apiKey.toLowerCase() === 'unused') {
+    throw new Error('Soniox API key is required for cloned-voice TTS.');
+  }
+  const voice = typeof params.voice === 'string' ? params.voice.trim() : '';
+  if (!voice) {
+    throw new Error('Soniox voice id is required.');
+  }
+  const text = typeof params.text === 'string' ? params.text.trim() : '';
+  if (!text) {
+    throw new Error('Text is required for Soniox TTS synthesis.');
+  }
+  if (params.signal?.aborted) {
+    throw new Error('Soniox TTS synthesis aborted.');
+  }
+
+  const timeoutMs =
+    typeof params.timeoutMs === 'number' &&
+    Number.isFinite(params.timeoutMs) &&
+    params.timeoutMs > 0
+      ? Math.floor(params.timeoutMs)
+      : REST_SONIOX_TTS_TIMEOUT_MS;
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let client: SonioxTtsSynthesisClient | null = null;
+    const pcmChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbortListener: (() => void) | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (onAbortListener) {
+        params.signal?.removeEventListener('abort', onAbortListener);
+        onAbortListener = null;
+      }
+    };
+
+    const settle = (
+      err: Error | null,
+      value?: string,
+      cancelActiveStream = false
+    ) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (cancelActiveStream) {
+        try {
+          client?.cancelTurn?.(1);
+        } catch {
+          // Ignore cancellation errors during teardown
+        }
+      }
+      try {
+        client?.close();
+      } catch {
+        // Ignore close errors; synthesis result/error already determined
+      }
+      if (err) reject(err);
+      else resolve(value ?? '');
+    };
+
+    const isClosed = () => settled || Boolean(params.signal?.aborted);
+
+    try {
+      client = params.clientFactory
+        ? params.clientFactory({
+            apiKey,
+            region: params.region,
+            isClosed,
+          })
+        : new SonioxTtsWebSocketClient({
+            apiKey,
+            isClosed,
+            initialRegion: params.region,
+            regionPreference: params.region ?? 'auto',
+            streamIdPrefix: 'rest',
+            logPrefix: '[SonioxRestTTS]',
+          });
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    const failActiveStream = (message: string) => {
+      settle(new Error(message), undefined, true);
+    };
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        settle(new Error('Soniox TTS synthesis aborted.'));
+        return;
+      }
+      onAbortListener = () => {
+        failActiveStream('Soniox TTS synthesis aborted.');
+      };
+      params.signal.addEventListener('abort', onAbortListener, { once: true });
+    }
+
+    timer = setTimeout(() => {
+      failActiveStream(`Soniox TTS synthesis timed out after ${timeoutMs}ms.`);
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      client.startStream({
+        turnId: 1,
+        targetLang: params.targetLang,
+        voice,
+        initialText: text,
+        textEnd: true,
+        onAudio: (audioBase64) => {
+          if (settled || typeof audioBase64 !== 'string' || !audioBase64) {
+            return;
+          }
+          const chunk = Buffer.from(audioBase64, 'base64');
+          if (chunk.byteLength <= 0) return;
+          pcmChunks.push(chunk);
+          totalBytes += chunk.byteLength;
+        },
+        onDone: (result) => {
+          if (settled) return;
+          if (result.hadError) {
+            settle(new Error('Soniox TTS synthesis failed.'));
+            return;
+          }
+          if (totalBytes <= 0 || pcmChunks.length === 0) {
+            settle(new Error('Soniox TTS synthesis returned no audio.'));
+            return;
+          }
+          const wavBase64 = pcm16BufferToWavBuffer(
+            Buffer.concat(pcmChunks),
+            24_000
+          ).toString('base64');
+          settle(null, wavBase64);
+        },
+      });
+    } catch (err) {
+      settle(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 }

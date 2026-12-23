@@ -96,6 +96,10 @@ export interface SonioxLiveSessionParams {
   thSpeakerGender: SpeakerGender;
   enSpeakerName: string;
   thSpeakerName: string;
+  /** Optional persistent saved Soniox cloned voice ID for the partner side. */
+  enVoiceId?: string;
+  /** Optional persistent saved Soniox cloned voice ID for the Thai side. */
+  thVoiceId?: string;
   recentContext: ContextMessage[];
   speakerMemory: SpeakerMemory;
   partnerProfile?: PartnerProfile;
@@ -314,6 +318,10 @@ export interface ConnectUnifiedLiveBridgeOptions {
   apiKey: string;
   geminiApiKey?: string;
   params: SonioxLiveSessionParams;
+  /** Optional persistent saved Soniox cloned voice ID for the partner side. */
+  enVoiceId?: string;
+  /** Optional persistent saved Soniox cloned voice ID for the Thai side. */
+  thVoiceId?: string;
   /** Optional short telemetry session id passed from the WS gateway. */
   telemetrySid?: string;
   /** Negotiated `binaryAudio=1` client capability; defaults to false. */

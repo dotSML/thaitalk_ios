@@ -131,6 +131,7 @@ import {
   SonioxEphemeralVoiceManager,
   resolveSonioxVoiceApiBaseUrl,
 } from './sonioxVoiceCloneClient.ts';
+import { sanitizeClonedVoiceId } from './savedVoicesStore.ts';
 
 export {
   MAX_PENDING_TURNS_PER_LANE,
@@ -550,6 +551,24 @@ export async function connectUnifiedLiveBridge(
     params.turnMode === 'auto' &&
     gatheringAutoClone &&
     modelSpec.supportsTtsSelection;
+  // Persistent saved voices work independently of ephemeral autoClone and apply
+  // from turn #1 in Face-to-Face Auto Live.
+  const persistentFaceToFaceVoices: Partial<Record<FaceToFaceVoiceSlot, string>> =
+    {};
+  if (
+    !gatheringMode &&
+    params.turnMode === 'auto' &&
+    modelSpec.supportsTtsSelection
+  ) {
+    const enVoiceId = sanitizeClonedVoiceId(
+      options.enVoiceId ?? params.enVoiceId
+    );
+    const thVoiceId = sanitizeClonedVoiceId(
+      options.thVoiceId ?? params.thVoiceId
+    );
+    if (enVoiceId) persistentFaceToFaceVoices['f2f-partner'] = enVoiceId;
+    if (thVoiceId) persistentFaceToFaceVoices['f2f-th'] = thVoiceId;
+  }
   const enableSpeakerDiarization =
     gatheringMode || Boolean(params.enableSpeakerDiarization);
   const provisionalThrottleMs =
@@ -1550,6 +1569,7 @@ export async function connectUnifiedLiveBridge(
     getGatheringSpeakerProfile: (speakerId) =>
       speakerRegistry?.getProfile(speakerId),
     hasActiveOrPendingClonedVoices: () =>
+      Object.keys(persistentFaceToFaceVoices).length > 0 ||
       Boolean(
         speakerRegistry
           ?.getAllProfiles()
@@ -1559,10 +1579,14 @@ export async function connectUnifiedLiveBridge(
               profile.voiceStatus === 'cloned'
           ) || faceToFaceVoiceTracker?.hasActiveOrPendingClones()
       ),
-    resolveFaceToFaceClonedVoice: (sourceLang) =>
-      faceToFaceVoiceTracker?.getClonedVoiceId(
-        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner'
-      ),
+    resolveFaceToFaceClonedVoice: (sourceLang) => {
+      const slot: FaceToFaceVoiceSlot =
+        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      return (
+        persistentFaceToFaceVoices[slot] ??
+        faceToFaceVoiceTracker?.getClonedVoiceId(slot)
+      );
+    },
     contextTracker,
     audioSequencer,
     echoTracker,
@@ -1852,6 +1876,7 @@ export async function connectUnifiedLiveBridge(
       !voiceManager ||
       !faceToFaceAutoClone ||
       !faceToFaceVoiceTracker ||
+      persistentFaceToFaceVoices[slot] ||
       closed ||
       isAborted()
     ) {
@@ -2166,26 +2191,28 @@ export async function connectUnifiedLiveBridge(
     ) {
       const slot: FaceToFaceVoiceSlot =
         langs.sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
-      const cleanSlice = pcmRingBuffer.extractCleanRange(
-        turn.turnStartMs,
-        turn.turnEndMs
-      );
-      if (cleanSlice.pcm.byteLength > 0) {
-        const speechResult = faceToFaceVoiceTracker.recordSpeech(
-          slot,
-          cleanSlice.pcm,
-          inputSampleRate
+      if (!persistentFaceToFaceVoices[slot]) {
+        const cleanSlice = pcmRingBuffer.extractCleanRange(
+          turn.turnStartMs,
+          turn.turnEndMs
         );
-        if (
-          !isTextOnly &&
-          speechResult.readyForClone &&
-          speechResult.enrollmentPcm
-        ) {
-          maybeStartFaceToFaceVoiceClone(
+        if (cleanSlice.pcm.byteLength > 0) {
+          const speechResult = faceToFaceVoiceTracker.recordSpeech(
             slot,
-            speechResult.enrollmentPcm,
-            speechResult.sampleRate
+            cleanSlice.pcm,
+            inputSampleRate
           );
+          if (
+            !isTextOnly &&
+            speechResult.readyForClone &&
+            speechResult.enrollmentPcm
+          ) {
+            maybeStartFaceToFaceVoiceClone(
+              slot,
+              speechResult.enrollmentPcm,
+              speechResult.sampleRate
+            );
+          }
         }
       }
     }
@@ -2621,6 +2648,15 @@ export async function connectUnifiedLiveBridge(
     },
   });
 
+  if (
+    !isTextOnly &&
+    Object.keys(persistentFaceToFaceVoices).length > 0
+  ) {
+    // Persistent cloned voices are usable on turn #1; warm the TTS socket now
+    // so the first turn never pays the Soniox TTS handshake cost.
+    getOrCreateSonioxTtsClient().prewarm();
+  }
+
   const triggerFinalize = (emitEmptyIfMissing: boolean) => {
     if (closed || isAborted()) {
       return;
@@ -2745,6 +2781,7 @@ export async function connectUnifiedLiveBridge(
         !isAborted()
       ) {
         for (const pending of faceToFaceVoiceTracker.getPendingCloneSlots()) {
+          if (persistentFaceToFaceVoices[pending.slot]) continue;
           maybeStartFaceToFaceVoiceClone(
             pending.slot,
             pending.enrollmentPcm,

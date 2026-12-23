@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
-import { registerApiRoutes, sanitizeAudioMimeType } from './apiRoutes.ts';
+import {
+  registerApiRoutes,
+  sanitizeAudioMimeType,
+  type SavedVoiceCloneApiOps,
+} from './apiRoutes.ts';
 import { securityHeadersMiddleware } from './httpSecurity.ts';
 import {
   createMetricsRegistry,
   type MetricsRegistry,
 } from './metrics.ts';
 import { WalkieStore } from './walkieStore.ts';
+import { SavedVoicesStore } from './savedVoicesStore.ts';
+import type { synthesizeSonioxTtsWavBase64 } from './sonioxTtsClient.ts';
+import type { synthesizeNativeSpeech } from './translationService.ts';
 
 async function withEnv<T>(
   overrides: Record<string, string | undefined>,
@@ -36,12 +46,17 @@ async function withTestServer(
     walkieStore?: WalkieStore;
     metrics?: MetricsRegistry;
     getWalkieActiveRooms?: () => number;
+    savedVoicesStore?: SavedVoicesStore;
+    voiceCloneOps?: SavedVoiceCloneApiOps;
+    synthesizeSonioxTts?: typeof synthesizeSonioxTtsWavBase64;
+    synthesizeNativeSpeech?: typeof synthesizeNativeSpeech;
   }
 ): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
   app.use('/api/voice-turn', express.json({ limit: '15mb' }));
+  app.use('/api/voices/enroll', express.json({ limit: '10mb' }));
   app.use(express.json({ limit: '512kb' }));
 
   registerApiRoutes(app, {
@@ -49,6 +64,16 @@ async function withTestServer(
     ...(options?.metrics ? { metrics: options.metrics } : {}),
     ...(options?.getWalkieActiveRooms
       ? { getWalkieActiveRooms: options.getWalkieActiveRooms }
+      : {}),
+    ...(options?.savedVoicesStore
+      ? { savedVoicesStore: options.savedVoicesStore }
+      : {}),
+    ...(options?.voiceCloneOps ? { voiceCloneOps: options.voiceCloneOps } : {}),
+    ...(options?.synthesizeSonioxTts
+      ? { synthesizeSonioxTts: options.synthesizeSonioxTts }
+      : {}),
+    ...(options?.synthesizeNativeSpeech
+      ? { synthesizeNativeSpeech: options.synthesizeNativeSpeech }
       : {}),
   });
   app.all('/api/*', (_req, res) => {
@@ -977,5 +1002,473 @@ test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text
   } finally {
     globalThis.fetch = origFetch;
     console.info = origConsoleInfo;
+  }
+});
+
+function makeEnrollmentWavBase64(
+  durationSec = 2,
+  sampleRate = 16_000,
+  amplitude = 12_000
+): string {
+  const sampleCount = Math.round(durationSec * sampleRate);
+  const pcm = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    const sample =
+      Math.sin((2 * Math.PI * 440 * i) / sampleRate) * amplitude;
+    pcm.writeInt16LE(Math.round(sample), i * 2);
+  }
+  const wav = Buffer.alloc(44 + pcm.byteLength);
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + pcm.byteLength, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(pcm.byteLength, 40);
+  pcm.copy(wav, 44);
+  return wav.toString('base64');
+}
+
+test('GET/POST/DELETE /api/voices enroll, list, replace (deletes old voice), and delete saved voices', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const createCalls: Array<{ name: string; wavBytes: number; baseUrl: string }> = [];
+  const waitCalls: Array<{ voiceId: string; timeoutMs?: number }> = [];
+  const deleteCalls: Array<{ voiceId: string; baseUrl: string }> = [];
+  let nextVoiceId = 'voice_partner_v1';
+
+  const voiceCloneOps: SavedVoiceCloneApiOps = {
+    create: async (params) => {
+      createCalls.push({
+        name: params.name,
+        wavBytes: params.wavBuffer.byteLength,
+        baseUrl: params.baseUrl ?? '',
+      });
+      return {
+        id: nextVoiceId,
+        name: params.name,
+        models: [{ model: 'tts-rt-v2', status: 'ready' }],
+      };
+    },
+    waitForReady: async (params) => {
+      waitCalls.push({ voiceId: params.voiceId, timeoutMs: params.timeoutMs });
+      return true;
+    },
+    delete: async (params) => {
+      deleteCalls.push({
+        voiceId: params.voiceId,
+        baseUrl: params.baseUrl ?? '',
+      });
+      return true;
+    },
+  };
+
+  try {
+    await withEnv({ SONIOX_API_KEY: 'sx_enroll_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const emptyRes = await fetch(`${baseUrl}/api/voices`);
+          assert.equal(emptyRes.status, 200);
+          const emptyBody = (await emptyRes.json()) as {
+            voices: { partner: unknown; th: unknown };
+            sonioxConfigured: boolean;
+          };
+          assert.deepEqual(emptyBody.voices, { partner: null, th: null });
+          assert.equal(emptyBody.sonioxConfigured, true);
+
+          const enrollRes = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(enrollRes.status, 200);
+          const enrollBody = (await enrollRes.json()) as {
+            voice: {
+              slot: string;
+              voiceId: string;
+              name: string;
+              createdAt: string;
+              durationSec?: number;
+              region?: string;
+            };
+            voices: { partner: { voiceId: string } | null; th: unknown };
+          };
+          assert.equal(enrollBody.voice.slot, 'partner');
+          assert.equal(enrollBody.voice.voiceId, 'voice_partner_v1');
+          assert.equal(enrollBody.voice.name, 'khuu-saved-partner');
+          assert.equal(enrollBody.voice.region, 'eu');
+          assert.ok(
+            Math.abs((enrollBody.voice.durationSec ?? 0) - 2) < 0.05,
+            `Expected ~2s duration, got ${enrollBody.voice.durationSec}`
+          );
+          assert.equal(enrollBody.voices.partner?.voiceId, 'voice_partner_v1');
+          assert.equal(createCalls.length, 1);
+          assert.equal(createCalls[0]?.baseUrl, 'https://api.eu.soniox.com');
+          assert.equal(createCalls[0]?.name, 'khuu-saved-partner');
+          assert.equal(createCalls[0]?.wavBytes, 44 + 16_000 * 2 * 2);
+          assert.equal(waitCalls[0]?.voiceId, 'voice_partner_v1');
+          assert.equal(waitCalls[0]?.timeoutMs, 30_000);
+
+          // Replace partner slot: new record persisted, old Soniox voice deleted.
+          nextVoiceId = 'voice_partner_v2';
+          const replaceRes = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              name: 'Sten',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(replaceRes.status, 200);
+          const replaceBody = (await replaceRes.json()) as {
+            voice: { voiceId: string; name: string };
+            voices: { partner: { voiceId: string } | null };
+          };
+          assert.equal(replaceBody.voice.voiceId, 'voice_partner_v2');
+          assert.equal(replaceBody.voice.name, 'khuu-saved-partner-Sten');
+          assert.equal(replaceBody.voices.partner?.voiceId, 'voice_partner_v2');
+          assert.deepEqual(deleteCalls, [
+            {
+              voiceId: 'voice_partner_v1',
+              baseUrl: 'https://api.eu.soniox.com',
+            },
+          ]);
+          assert.equal(store.get('partner')?.voiceId, 'voice_partner_v2');
+
+          const listRes = await fetch(`${baseUrl}/api/voices`);
+          assert.equal(listRes.status, 200);
+          const listBody = (await listRes.json()) as {
+            voices: { partner: { voiceId: string } | null };
+          };
+          assert.equal(listBody.voices.partner?.voiceId, 'voice_partner_v2');
+
+          const deleteRes = await fetch(`${baseUrl}/api/voices/partner`, {
+            method: 'DELETE',
+          });
+          assert.equal(deleteRes.status, 200);
+          const deleteBody = (await deleteRes.json()) as {
+            deleted: boolean;
+            voices: { partner: unknown; th: unknown };
+          };
+          assert.equal(deleteBody.deleted, true);
+          assert.deepEqual(deleteBody.voices, { partner: null, th: null });
+          assert.deepEqual(deleteCalls[1], {
+            voiceId: 'voice_partner_v2',
+            baseUrl: 'https://api.eu.soniox.com',
+          });
+
+          const secondDelete = await fetch(`${baseUrl}/api/voices/partner`, {
+            method: 'DELETE',
+          });
+          assert.equal(secondDelete.status, 200);
+          assert.equal(
+            ((await secondDelete.json()) as { deleted: boolean }).deleted,
+            false
+          );
+
+          const badSlotDelete = await fetch(`${baseUrl}/api/voices/other`, {
+            method: 'DELETE',
+          });
+          assert.equal(badSlotDelete.status, 400);
+        },
+        { savedVoicesStore: store, voiceCloneOps }
+      );
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and missing Soniox key cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-reject-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  let createCalls = 0;
+  let deleteCalls = 0;
+  const voiceCloneOps: SavedVoiceCloneApiOps = {
+    create: async () => {
+      createCalls += 1;
+      return { id: 'voice_should_not_exist', name: 'n' };
+    },
+    waitForReady: async () => true,
+    delete: async () => {
+      deleteCalls += 1;
+      return true;
+    },
+  };
+
+  // Build a valid-shape silent WAV (2s @ 16kHz all zeroes).
+  const silentPcm = Buffer.alloc(16_000 * 2 * 2, 0);
+  const silentWav = Buffer.alloc(44 + silentPcm.byteLength);
+  silentWav.write('RIFF', 0, 'ascii');
+  silentWav.writeUInt32LE(36 + silentPcm.byteLength, 4);
+  silentWav.write('WAVE', 8, 'ascii');
+  silentWav.write('fmt ', 12, 'ascii');
+  silentWav.writeUInt32LE(16, 16);
+  silentWav.writeUInt16LE(1, 20);
+  silentWav.writeUInt16LE(1, 22);
+  silentWav.writeUInt32LE(16_000, 24);
+  silentWav.writeUInt32LE(32_000, 28);
+  silentWav.writeUInt16LE(2, 32);
+  silentWav.writeUInt16LE(16, 34);
+  silentWav.write('data', 36, 'ascii');
+  silentWav.writeUInt32LE(silentPcm.byteLength, 40);
+
+  try {
+    await withEnv({ SONIOX_API_KEY: 'sx_reject_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const silentRes = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'th',
+              audioBase64: silentWav.toString('base64'),
+            }),
+          });
+          assert.equal(silentRes.status, 400);
+          const silentBody = (await silentRes.json()) as { error: string };
+          assert.match(silentBody.error, /silent|quiet/i);
+
+          const shortRes = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'th',
+              audioBase64: makeEnrollmentWavBase64(0.5),
+            }),
+          });
+          assert.equal(shortRes.status, 400);
+          assert.match(
+            ((await shortRes.json()) as { error: string }).error,
+            /too short/i
+          );
+
+          const badSlot = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'invalid',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(badSlot.status, 400);
+
+          const missingAudio = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slot: 'partner', audioBase64: '' }),
+          });
+          assert.equal(missingAudio.status, 400);
+
+          assert.equal(createCalls, 0);
+          assert.deepEqual(store.getAll(), { partner: null, th: null });
+        },
+        { savedVoicesStore: store, voiceCloneOps }
+      );
+    });
+
+    await withEnv({ SONIOX_API_KEY: undefined }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(res.status, 503);
+          const listRes = await fetch(`${baseUrl}/api/voices`);
+          const listBody = (await listRes.json()) as {
+            sonioxConfigured: boolean;
+          };
+          assert.equal(listBody.sonioxConfigured, false);
+          assert.equal(createCalls, 0);
+        },
+        { savedVoicesStore: store, voiceCloneOps }
+      );
+    });
+    assert.equal(deleteCalls, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/voices/enroll cleans up created voice on readiness timeout and returns 502', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-timeout-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const deleted: string[] = [];
+  const voiceCloneOps: SavedVoiceCloneApiOps = {
+    create: async (params) => ({
+      id: 'voice_never_ready',
+      name: params.name,
+      models: [{ model: 'tts-rt-v2', status: 'processing' }],
+    }),
+    waitForReady: async () => false,
+    delete: async (params) => {
+      deleted.push(params.voiceId);
+      return true;
+    },
+  };
+  try {
+    await withEnv({ SONIOX_API_KEY: 'sx_timeout_key' }, async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voices/enroll`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              slot: 'partner',
+              audioBase64: makeEnrollmentWavBase64(),
+            }),
+          });
+          assert.equal(res.status, 502);
+          const body = (await res.json()) as { error: string };
+          assert.match(body.error, /did not finish in time/i);
+          assert.deepEqual(deleted, ['voice_never_ready']);
+          assert.deepEqual(store.getAll(), { partner: null, th: null });
+        },
+        { savedVoicesStore: store, voiceCloneOps }
+      );
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/tts uses Soniox cloned voice first, skips on slow, and falls back to Gemini TTS on failure', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-tts-voice-'));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const sonioxCalls: Array<{
+    apiKey: string;
+    voice: string;
+    targetLang: string;
+    text: string;
+  }> = [];
+  let geminiCalls = 0;
+  let sonioxShouldThrow = false;
+
+  const synthesizeSonioxTts: typeof synthesizeSonioxTtsWavBase64 = async (
+    params
+  ) => {
+    sonioxCalls.push({
+      apiKey: params.apiKey,
+      voice: params.voice,
+      targetLang: params.targetLang,
+      text: params.text,
+    });
+    if (sonioxShouldThrow) throw new Error('soniox tts outage');
+    return Buffer.from('SONIOX_AUDIO').toString('base64');
+  };
+  const synthesizeNativeSpeechOverride: typeof synthesizeNativeSpeech = async () => {
+    geminiCalls += 1;
+    return Buffer.from('GEMINI_AUDIO').toString('base64');
+  };
+
+  try {
+    await withEnv(
+      { SONIOX_API_KEY: 'sx_tts_key', GEMINI_API_KEY: 'gm_tts_key' },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const sonioxRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: '  voice_partner_123  ',
+              }),
+            });
+            assert.equal(sonioxRes.status, 200);
+            const sonioxBody = (await sonioxRes.json()) as {
+              audioBase64: string;
+              mimeType: string;
+            };
+            assert.equal(
+              sonioxBody.audioBase64,
+              Buffer.from('SONIOX_AUDIO').toString('base64')
+            );
+            assert.equal(sonioxBody.mimeType, 'audio/wav');
+            assert.equal(sonioxCalls.length, 1);
+            assert.equal(sonioxCalls[0]?.voice, 'voice_partner_123');
+            assert.equal(sonioxCalls[0]?.targetLang, 'th');
+            assert.equal(sonioxCalls[0]?.text, 'สวัสดีครับ');
+            assert.equal(sonioxCalls[0]?.apiKey, 'sx_tts_key');
+            assert.equal(geminiCalls, 0);
+
+            // Soniox failure falls back to Gemini TTS cleanly.
+            sonioxShouldThrow = true;
+            const fallbackRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: 'voice_partner_123',
+              }),
+            });
+            assert.equal(fallbackRes.status, 200);
+            const fallbackBody = (await fallbackRes.json()) as {
+              audioBase64: string;
+            };
+            assert.equal(
+              fallbackBody.audioBase64,
+              Buffer.from('GEMINI_AUDIO').toString('base64')
+            );
+            assert.equal(sonioxCalls.length, 2);
+            assert.equal(geminiCalls, 1);
+
+            // slow=true forces Gemini pronunciation-practice path, never Soniox clone.
+            sonioxShouldThrow = false;
+            const slowRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: 'voice_partner_123',
+                slow: true,
+              }),
+            });
+            assert.equal(slowRes.status, 200);
+            assert.equal(sonioxCalls.length, 2);
+            assert.equal(geminiCalls, 2);
+
+            // Invalid/sanitized-out voiceId skips Soniox and goes straight to Gemini.
+            const badVoiceRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: 'invalid voice!!',
+              }),
+            });
+            assert.equal(badVoiceRes.status, 200);
+            assert.equal(sonioxCalls.length, 2);
+            assert.equal(geminiCalls, 3);
+          },
+          {
+            savedVoicesStore: store,
+            synthesizeSonioxTts,
+            synthesizeNativeSpeech: synthesizeNativeSpeechOverride,
+          }
+        );
+      }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

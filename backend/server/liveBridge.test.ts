@@ -2867,3 +2867,50 @@ test('liveBridge manual turnMode with binaryAudio=1 forwards binary audio into p
     await closeServer(server);
   }
 });
+
+test('liveBridge parses and sanitizes enVoiceId and thVoiceId query params into session params', async () => {
+  const server = http.createServer();
+  const captured: Array<{ enVoiceId?: string; thVoiceId?: string }> = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      captured.push({
+        ...(opts.params.enVoiceId
+          ? { enVoiceId: opts.params.enVoiceId }
+          : {}),
+        ...(opts.params.thVoiceId
+          ? { thVoiceId: opts.params.thVoiceId }
+          : {}),
+      });
+      return createMockController(
+        buildLiveSessionModelName(
+          opts.params.liveModel,
+          Boolean(opts.params.textOnly),
+          opts.params.liveTts
+        )
+      ).controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    await openForReady(
+      port,
+      'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&enVoiceId=voice_en-1.2:3&thVoiceId=voice_th_456'
+    );
+    await openForReady(
+      port,
+      `liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&enVoiceId=${encodeURIComponent(
+        'bad voice id'
+      )}&thVoiceId=${'a'.repeat(129)}`
+    );
+    assert.deepEqual(captured[0], {
+      enVoiceId: 'voice_en-1.2:3',
+      thVoiceId: 'voice_th_456',
+    });
+    assert.deepEqual(captured[1], {});
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});

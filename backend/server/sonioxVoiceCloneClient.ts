@@ -333,6 +333,252 @@ export function pcm16BufferToWavBuffer(
 }
 
 /**
+ * Converts raw mono PCM16LE samples into a Soniox voice-clone upload WAV.
+ * Streams narrower than 16 kHz (e.g. 8 kHz HFP/CarPlay) are upsampled to
+ * 16 kHz so Soniox voice cloning always receives full-band 16 kHz WAV audio.
+ */
+export function prepareSonioxCloneUploadWav(
+  pcm16: Buffer | Uint8Array,
+  sampleRate: number
+): Buffer {
+  if (
+    !Number.isFinite(sampleRate) ||
+    sampleRate <= 0 ||
+    sampleRate >= CLONE_UPLOAD_SAMPLE_RATE
+  ) {
+    return pcm16BufferToWavBuffer(pcm16, sampleRate);
+  }
+
+  // Narrowband Bluetooth HFP / CarPlay 8 kHz streams are upsampled to 16 kHz
+  // so Soniox voice cloning sees a full-band 16 kHz WAV instead of 8 kHz phone audio.
+  const sampleCount = Math.floor(pcm16.byteLength / 2);
+  if (sampleCount === 0) {
+    return pcm16BufferToWavBuffer(pcm16, sampleRate);
+  }
+  const view = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+  const floatSamples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    floatSamples[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  const upsampled = resampleFloat32(
+    floatSamples,
+    sampleRate,
+    CLONE_UPLOAD_SAMPLE_RATE
+  );
+  const out = Buffer.allocUnsafe(upsampled.length * 2);
+  for (let i = 0; i < upsampled.length; i++) {
+    const raw = upsampled[i] ?? 0;
+    const finite = Number.isFinite(raw) ? raw : 0;
+    const clamped = finite > 1 ? 1 : finite < -1 ? -1 : finite;
+    out.writeInt16LE(
+      clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff),
+      i * 2
+    );
+  }
+  return pcm16BufferToWavBuffer(out, CLONE_UPLOAD_SAMPLE_RATE);
+}
+
+const ENROLLMENT_MIN_DURATION_SEC = 2.0;
+const ENROLLMENT_MAX_DURATION_SEC = 30.0;
+const ENROLLMENT_MIN_SPEECH_RMS = 0.008;
+const ENROLLMENT_MIN_SAMPLE_RATE = 4_000;
+const ENROLLMENT_MAX_SAMPLE_RATE = 192_000;
+
+interface ParsedPcm16Wav {
+  pcm16: Buffer;
+  sampleRate: number;
+}
+
+function parsePcm16WavBuffer(
+  input: Buffer
+): ParsedPcm16Wav | { error: string } {
+  let offset = 12;
+  let fmt:
+    | {
+        audioFormat: number;
+        numChannels: number;
+        sampleRate: number;
+        bitsPerSample: number;
+      }
+    | null = null;
+  let dataStart = -1;
+  let dataSize = 0;
+
+  while (offset + 8 <= input.byteLength) {
+    const chunkId = input.toString('ascii', offset, offset + 4);
+    const chunkSize = input.readUInt32LE(offset + 4);
+    const chunkDataOffset = offset + 8;
+    const availableBytes = input.byteLength - chunkDataOffset;
+
+    if (chunkId === 'fmt ') {
+      if (chunkSize < 16 || chunkDataOffset + 16 > input.byteLength) {
+        return { error: 'WAV file is missing a valid format header.' };
+      }
+      fmt = {
+        audioFormat: input.readUInt16LE(chunkDataOffset),
+        numChannels: input.readUInt16LE(chunkDataOffset + 2),
+        sampleRate: input.readUInt32LE(chunkDataOffset + 4),
+        bitsPerSample: input.readUInt16LE(chunkDataOffset + 14),
+      };
+    } else if (chunkId === 'data' && dataStart < 0) {
+      dataStart = chunkDataOffset;
+      dataSize = Math.min(chunkSize, Math.max(0, availableBytes));
+    }
+
+    const paddedChunkSize = chunkSize + (chunkSize % 2);
+    const advance = 8 + paddedChunkSize;
+    if (!Number.isFinite(advance) || advance <= 0) break;
+    offset += advance;
+  }
+
+  if (!fmt) {
+    return { error: 'WAV file is missing a valid format header.' };
+  }
+  if (fmt.audioFormat !== 1) {
+    return {
+      error: 'Unsupported WAV encoding. Please upload 16-bit uncompressed PCM WAV audio.',
+    };
+  }
+  if (fmt.bitsPerSample !== 16) {
+    return {
+      error: 'Unsupported WAV bit depth. Please upload 16-bit uncompressed PCM WAV audio.',
+    };
+  }
+  if (!Number.isFinite(fmt.sampleRate) || fmt.sampleRate <= 0) {
+    return { error: 'WAV file has an invalid sample rate.' };
+  }
+  if (
+    fmt.sampleRate < ENROLLMENT_MIN_SAMPLE_RATE ||
+    fmt.sampleRate > ENROLLMENT_MAX_SAMPLE_RATE
+  ) {
+    return { error: 'WAV file has an unsupported sample rate.' };
+  }
+  if (!Number.isFinite(fmt.numChannels) || fmt.numChannels < 1) {
+    return { error: 'WAV file has an invalid channel count.' };
+  }
+  if (dataStart < 0) {
+    return { error: 'WAV file is missing audio data.' };
+  }
+
+  const bytesPerFrame = fmt.numChannels * 2;
+  const frameCount = Math.floor(dataSize / bytesPerFrame);
+  if (frameCount <= 0) {
+    return { error: 'No audio was recorded. Please try again.' };
+  }
+
+  if (fmt.numChannels === 1) {
+    const pcm16 = Buffer.from(
+      input.subarray(dataStart, dataStart + frameCount * 2)
+    );
+    return { pcm16, sampleRate: fmt.sampleRate };
+  }
+
+  const mono = Buffer.allocUnsafe(frameCount * 2);
+  for (let frame = 0; frame < frameCount; frame++) {
+    const frameOffset = dataStart + frame * bytesPerFrame;
+    let sum = 0;
+    for (let channel = 0; channel < fmt.numChannels; channel++) {
+      sum += input.readInt16LE(frameOffset + channel * 2);
+    }
+    const averaged = Math.round(sum / fmt.numChannels);
+    const clamped =
+      averaged > 32767 ? 32767 : averaged < -32768 ? -32768 : averaged;
+    mono.writeInt16LE(clamped, frame * 2);
+  }
+  return { pcm16: mono, sampleRate: fmt.sampleRate };
+}
+
+/**
+ * Normalizes an enrollment audio upload (RIFF/WAVE 16-bit PCM or raw mono PCM16
+ * with `fallbackSampleRate`) into a validated 16 kHz-ready WAV for Soniox cloning.
+ */
+export function normalizeEnrollmentAudioToWav(
+  audioBuffer: Buffer,
+  fallbackSampleRate?: number
+): { wavBuffer: Buffer; durationSec: number; sampleRate: number } | { error: string } {
+  if (!audioBuffer || audioBuffer.byteLength === 0) {
+    return { error: 'No audio was recorded. Please try again.' };
+  }
+
+  let pcm16: Buffer;
+  let sampleRate: number;
+
+  const magic = audioBuffer.toString('ascii', 0, Math.min(4, audioBuffer.byteLength));
+  if (magic === 'RIFF') {
+    if (audioBuffer.byteLength < 12 || audioBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+      return {
+        error: 'Unsupported audio file. Please upload a valid PCM WAV recording.',
+      };
+    }
+    const parsed = parsePcm16WavBuffer(audioBuffer);
+    if ('error' in parsed) {
+      return parsed;
+    }
+    pcm16 = parsed.pcm16;
+    sampleRate = parsed.sampleRate;
+  } else if (
+    typeof fallbackSampleRate === 'number' &&
+    Number.isFinite(fallbackSampleRate) &&
+    fallbackSampleRate > 0
+  ) {
+    const roundedRate = Math.round(fallbackSampleRate);
+    if (
+      roundedRate < ENROLLMENT_MIN_SAMPLE_RATE ||
+      roundedRate > ENROLLMENT_MAX_SAMPLE_RATE
+    ) {
+      return { error: 'Audio has an unsupported sample rate.' };
+    }
+    const evenBytes = audioBuffer.byteLength - (audioBuffer.byteLength % 2);
+    if (evenBytes <= 0) {
+      return { error: 'No audio was recorded. Please try again.' };
+    }
+    pcm16 = Buffer.from(audioBuffer.subarray(0, evenBytes));
+    sampleRate = roundedRate;
+  } else {
+    return {
+      error: 'Unsupported audio format. Please upload a valid PCM WAV recording.',
+    };
+  }
+
+  const sampleCount = Math.floor(pcm16.byteLength / 2);
+  if (sampleCount <= 0) {
+    return { error: 'No audio was recorded. Please try again.' };
+  }
+
+  const durationSec = sampleCount / sampleRate;
+  if (durationSec < ENROLLMENT_MIN_DURATION_SEC) {
+    return {
+      error: 'Audio clip is too short. Please record at least 2 seconds of clear speech.',
+    };
+  }
+  if (durationSec > ENROLLMENT_MAX_DURATION_SEC) {
+    return {
+      error: 'Audio clip is too long. Please keep the recording under 30 seconds.',
+    };
+  }
+
+  const view = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+  let sumSquares = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = view.getInt16(i * 2, true) / 32768;
+    sumSquares += sample * sample;
+  }
+  const rms = Math.sqrt(sumSquares / sampleCount);
+  if (!(rms >= ENROLLMENT_MIN_SPEECH_RMS)) {
+    return {
+      error:
+        'Audio clip is silent or too quiet. Please record again speaking clearly near the microphone.',
+    };
+  }
+
+  return {
+    wavBuffer: prepareSonioxCloneUploadWav(pcm16, sampleRate),
+    durationSec,
+    sampleRate,
+  };
+}
+
+/**
  * Uploads a WAV sample to `POST ${baseUrl}/v1/voices` to create an ephemeral
  * Soniox cloned voice.
  */
@@ -722,47 +968,6 @@ export class SonioxEphemeralVoiceManager {
     }
   }
 
-  private prepareUploadWav(
-    pcm16: Buffer | Uint8Array,
-    sampleRate: number
-  ): Buffer {
-    if (
-      !Number.isFinite(sampleRate) ||
-      sampleRate <= 0 ||
-      sampleRate >= CLONE_UPLOAD_SAMPLE_RATE
-    ) {
-      return pcm16BufferToWavBuffer(pcm16, sampleRate);
-    }
-
-    // Narrowband Bluetooth HFP / CarPlay 8 kHz streams are upsampled to 16 kHz
-    // so Soniox voice cloning sees a full-band 16 kHz WAV instead of 8 kHz phone audio.
-    const sampleCount = Math.floor(pcm16.byteLength / 2);
-    if (sampleCount === 0) {
-      return pcm16BufferToWavBuffer(pcm16, sampleRate);
-    }
-    const view = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
-    const floatSamples = new Float32Array(sampleCount);
-    for (let i = 0; i < sampleCount; i++) {
-      floatSamples[i] = view.getInt16(i * 2, true) / 32768;
-    }
-    const upsampled = resampleFloat32(
-      floatSamples,
-      sampleRate,
-      CLONE_UPLOAD_SAMPLE_RATE
-    );
-    const out = Buffer.allocUnsafe(upsampled.length * 2);
-    for (let i = 0; i < upsampled.length; i++) {
-      const raw = upsampled[i] ?? 0;
-      const finite = Number.isFinite(raw) ? raw : 0;
-      const clamped = finite > 1 ? 1 : finite < -1 ? -1 : finite;
-      out.writeInt16LE(
-        clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff),
-        i * 2
-      );
-    }
-    return pcm16BufferToWavBuffer(out, CLONE_UPLOAD_SAMPLE_RATE);
-  }
-
   /**
    * Starts a non-blocking ephemeral voice enrollment for `speakerId`.
    * Returns `false` if closed, already cloning/cloned for `speakerId`, missing
@@ -796,7 +1001,7 @@ export class SonioxEphemeralVoiceManager {
     }
 
     this.speakerStates.set(normalizedSpeakerId, 'cloning');
-    const wavBuffer = this.prepareUploadWav(pcm16, sampleRate);
+    const wavBuffer = prepareSonioxCloneUploadWav(pcm16, sampleRate);
     const voiceName = sanitizeVoiceName(
       `khuu-${this.sessionTag}-spk-${normalizedSpeakerId}`
     );

@@ -9,7 +9,9 @@ import {
   createSonioxClonedVoice,
   deleteSonioxClonedVoice,
   getSonioxVoiceStatus,
+  normalizeEnrollmentAudioToWav,
   pcm16BufferToWavBuffer,
+  prepareSonioxCloneUploadWav,
   resolveSonioxVoiceApiBaseUrl,
   waitForSonioxVoiceReady,
 } from './sonioxVoiceCloneClient.ts';
@@ -1192,4 +1194,226 @@ test('waitForSonioxVoiceReady ramps the first three pending polls at <= 300ms be
       );
     }
   );
+});
+
+function makeSinePcm16(
+  durationSec: number,
+  sampleRate: number,
+  frequencyHz = 440,
+  amplitude = 12000
+): Buffer {
+  const sampleCount = Math.round(durationSec * sampleRate);
+  const pcm = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = Math.sin((2 * Math.PI * frequencyHz * i) / sampleRate) * amplitude;
+    pcm.writeInt16LE(Math.round(sample), i * 2);
+  }
+  return pcm;
+}
+
+function buildWavWithChunks(params: {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample?: number;
+  audioFormat?: number;
+  data: Buffer;
+  extraChunks?: Array<{ id: string; data: Buffer }>;
+  includeFmt?: boolean;
+  includeData?: boolean;
+}): Buffer {
+  const bitsPerSample = params.bitsPerSample ?? 16;
+  const audioFormat = params.audioFormat ?? 1;
+  const fmtData = Buffer.alloc(16);
+  fmtData.writeUInt16LE(audioFormat, 0);
+  fmtData.writeUInt16LE(params.numChannels, 2);
+  fmtData.writeUInt32LE(params.sampleRate, 4);
+  fmtData.writeUInt32LE(
+    params.sampleRate * params.numChannels * (bitsPerSample / 8),
+    8
+  );
+  fmtData.writeUInt16LE(params.numChannels * (bitsPerSample / 8), 12);
+  fmtData.writeUInt16LE(bitsPerSample, 14);
+
+  const chunkBuffers: Buffer[] = [];
+  const pushChunk = (id: string, body: Buffer) => {
+    const header = Buffer.alloc(8);
+    header.write(id, 0, 'ascii');
+    header.writeUInt32LE(body.byteLength, 4);
+    chunkBuffers.push(header, body);
+    if (body.byteLength % 2 === 1) {
+      chunkBuffers.push(Buffer.from([0]));
+    }
+  };
+
+  if (params.includeFmt !== false) {
+    pushChunk('fmt ', fmtData);
+  }
+  for (const extra of params.extraChunks ?? []) {
+    pushChunk(extra.id, extra.data);
+  }
+  if (params.includeData !== false) {
+    pushChunk('data', params.data);
+  }
+
+  const body = Buffer.concat(chunkBuffers);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + body.byteLength, 4);
+  header.write('WAVE', 8, 'ascii');
+  return Buffer.concat([header, body]);
+}
+
+test('prepareSonioxCloneUploadWav upsamples 8 kHz PCM16 to a 16 kHz WAV and preserves >=16 kHz PCM', () => {
+  const pcm8k = makeSinePcm16(0.1, 8000, 440, 12000);
+  const wavFrom8k = prepareSonioxCloneUploadWav(pcm8k, 8000);
+  assert.equal(wavFrom8k.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wavFrom8k.readUInt32LE(24), 16_000);
+  assert.equal(wavFrom8k.readUInt32LE(28), 16_000 * 2);
+  const frames8k = pcm8k.byteLength / 2;
+  assert.equal(wavFrom8k.readUInt32LE(40), frames8k * 4);
+
+  const pcm16k = makeSinePcm16(0.1, 16_000, 440, 12000);
+  const wavFrom16k = prepareSonioxCloneUploadWav(pcm16k, 16_000);
+  assert.equal(wavFrom16k.readUInt32LE(24), 16_000);
+  assert.equal(wavFrom16k.readUInt32LE(40), pcm16k.byteLength);
+  assert.deepEqual(wavFrom16k.subarray(44), pcm16k);
+});
+
+test('normalizeEnrollmentAudioToWav accepts raw mono PCM16 with fallback sample rate and upsamples <16 kHz', () => {
+  const pcm8k = makeSinePcm16(2, 8000, 440, 12000);
+  const normalized = normalizeEnrollmentAudioToWav(pcm8k, 8000);
+  assert.ok(!('error' in normalized), `Unexpected error: ${'error' in normalized ? normalized.error : ''}`);
+  if ('error' in normalized) return;
+  assert.equal(normalized.sampleRate, 8000);
+  assert.equal(normalized.durationSec, 2);
+  const wav = normalized.wavBuffer;
+  assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wav.readUInt32LE(24), 16_000);
+  assert.equal(wav.readUInt32LE(40), pcm8k.byteLength * 2);
+
+  // Odd trailing byte is ignored safely for raw PCM16.
+  const oddPcm = Buffer.concat([makeSinePcm16(2, 16000, 440, 12000), Buffer.from([0])]);
+  const oddNormalized = normalizeEnrollmentAudioToWav(oddPcm, 16000);
+  assert.ok(!('error' in oddNormalized));
+});
+
+test('normalizeEnrollmentAudioToWav parses extra WAV chunks and downmixes stereo PCM16 to mono', () => {
+  const sampleRate = 16_000;
+  const frameCount = sampleRate * 2;
+  const stereo = Buffer.alloc(frameCount * 4);
+  for (let frame = 0; frame < frameCount; frame++) {
+    const base = Math.sin((2 * Math.PI * 300 * frame) / sampleRate) * 8000;
+    const left = 6000 + Math.round(base);
+    const right = 2000 + Math.round(base);
+    stereo.writeInt16LE(left, frame * 4);
+    stereo.writeInt16LE(right, frame * 4 + 2);
+  }
+  const wav = buildWavWithChunks({
+    sampleRate,
+    numChannels: 2,
+    data: stereo,
+    extraChunks: [
+      { id: 'JUNK', data: Buffer.alloc(7, 0x11) },
+      { id: 'LIST', data: Buffer.from('INFOnot-real-metadata', 'ascii') },
+      { id: 'FLLR', data: Buffer.alloc(3, 0x22) },
+    ],
+  });
+
+  const normalized = normalizeEnrollmentAudioToWav(wav);
+  assert.ok(!('error' in normalized), `Unexpected error: ${'error' in normalized ? normalized.error : ''}`);
+  if ('error' in normalized) return;
+  assert.equal(normalized.sampleRate, sampleRate);
+  assert.equal(normalized.durationSec, 2);
+  const outWav = normalized.wavBuffer;
+  assert.equal(outWav.readUInt32LE(24), sampleRate);
+  assert.equal(outWav.readUInt32LE(40), frameCount * 2);
+  // Downmixed sample frames equal the average of the original stereo channels.
+  for (const frame of [0, 1, 100, 1000]) {
+    const expected = Math.round(
+      (stereo.readInt16LE(frame * 4) + stereo.readInt16LE(frame * 4 + 2)) / 2
+    );
+    assert.equal(outWav.readInt16LE(44 + frame * 2), expected);
+  }
+
+  // Same-phase stereo downmix must average to the channel value (1000, 3000 -> 2000).
+  const monoFrames = sampleRate * 2;
+  const stereoConst = Buffer.alloc(monoFrames * 4);
+  for (let frame = 0; frame < monoFrames; frame++) {
+    stereoConst.writeInt16LE(1000, frame * 4);
+    stereoConst.writeInt16LE(3000, frame * 4 + 2);
+  }
+  const stereoWav = buildWavWithChunks({
+    sampleRate,
+    numChannels: 2,
+    data: stereoConst,
+  });
+  const stereoNorm = normalizeEnrollmentAudioToWav(stereoWav);
+  assert.ok(!('error' in stereoNorm));
+  if ('error' in stereoNorm) return;
+  assert.equal(stereoNorm.wavBuffer.readInt16LE(44), 2000);
+});
+
+test('normalizeEnrollmentAudioToWav rejects short, long, silent, and unsupported audio with human-friendly errors', () => {
+  const shortPcm = makeSinePcm16(1.5, 16_000, 440, 12000);
+  const shortRes = normalizeEnrollmentAudioToWav(shortPcm, 16_000);
+  assert.ok('error' in shortRes);
+  if ('error' in shortRes) assert.match(shortRes.error, /too short/i);
+
+  const longPcm = makeSinePcm16(31, 8000, 440, 12000);
+  const longRes = normalizeEnrollmentAudioToWav(longPcm, 8000);
+  assert.ok('error' in longRes);
+  if ('error' in longRes) assert.match(longRes.error, /too long/i);
+
+  const silentPcm = Buffer.alloc(16_000 * 2 * 2, 0);
+  const silentRes = normalizeEnrollmentAudioToWav(silentPcm, 16_000);
+  assert.ok('error' in silentRes);
+  if ('error' in silentRes) assert.match(silentRes.error, /silent|quiet/i);
+
+  const tinyNoise = Buffer.alloc(16_000 * 2 * 2);
+  for (let i = 0; i < tinyNoise.byteLength; i += 2) {
+    tinyNoise.writeInt16LE(i % 4 === 0 ? 40 : -40, i);
+  }
+  const quietRes = normalizeEnrollmentAudioToWav(tinyNoise, 16_000);
+  assert.ok('error' in quietRes);
+  if ('error' in quietRes) assert.match(quietRes.error, /silent|quiet/i);
+
+  const floatWav = buildWavWithChunks({
+    sampleRate: 16_000,
+    numChannels: 1,
+    audioFormat: 3,
+    data: makeSinePcm16(2, 16_000, 440, 12000),
+  });
+  const formatRes = normalizeEnrollmentAudioToWav(floatWav);
+  assert.ok('error' in formatRes);
+  if ('error' in formatRes) assert.match(formatRes.error, /PCM|encoding/i);
+
+  const eightBitWav = buildWavWithChunks({
+    sampleRate: 16_000,
+    numChannels: 1,
+    bitsPerSample: 8,
+    data: makeSinePcm16(2, 16_000, 440, 12000),
+  });
+  const bitsRes = normalizeEnrollmentAudioToWav(eightBitWav);
+  assert.ok('error' in bitsRes);
+  if ('error' in bitsRes) assert.match(bitsRes.error, /16-bit|bit depth/i);
+
+  const missingDataWav = buildWavWithChunks({
+    sampleRate: 16_000,
+    numChannels: 1,
+    data: Buffer.alloc(0),
+    includeData: false,
+  });
+  const dataRes = normalizeEnrollmentAudioToWav(missingDataWav);
+  assert.ok('error' in dataRes);
+  if ('error' in dataRes) assert.match(dataRes.error, /audio data/i);
+
+  // Raw bytes without a fallback sample rate are rejected clearly.
+  const rawNoRate = normalizeEnrollmentAudioToWav(
+    makeSinePcm16(2, 16_000, 440, 12000)
+  );
+  assert.ok('error' in rawNoRate);
+  if ('error' in rawNoRate) assert.match(rawNoRate.error, /WAV/i);
+
+  const truncatedRiff = normalizeEnrollmentAudioToWav(Buffer.from('RIFFxxxx', 'ascii'));
+  assert.ok('error' in truncatedRiff);
 });

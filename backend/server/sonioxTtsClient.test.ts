@@ -6,7 +6,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   SonioxTtsWebSocketClient,
   clearWarmSonioxTtsPoolForTests,
+  synthesizeSonioxTtsWavBase64,
   type SonioxTtsStreamResult,
+  type SonioxTtsSynthesisClient,
 } from './sonioxTtsClient.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 
@@ -404,4 +406,139 @@ test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min
     clearWarmSonioxTtsPoolForTests();
     await server.close();
   }
+});
+
+test('synthesizeSonioxTtsWavBase64 collects streamed PCM chunks into a valid 24 kHz WAV and closes the client', async () => {
+  const captured: {
+    params: Parameters<SonioxTtsSynthesisClient['startStream']>[0] | null;
+  } = { params: null };
+  let closeCalls = 0;
+  let factoryApiKey = '';
+  let factoryRegion: string | undefined;
+
+  const fakeClient: SonioxTtsSynthesisClient = {
+    startStream: (params) => {
+      captured.params = params;
+      const first = Buffer.alloc(2400, 0x11);
+      const second = Buffer.alloc(2400, 0x22);
+      params.onAudio(first.toString('base64'));
+      params.onAudio(second.toString('base64'));
+      params.onDone({ hadError: false, receivedAudio: true });
+    },
+    close: () => {
+      closeCalls += 1;
+    },
+  };
+
+  const wavBase64 = await synthesizeSonioxTtsWavBase64({
+    apiKey: '  sx_rest_key  ',
+    voice: 'voice_partner_123',
+    targetLang: 'th',
+    text: '  สวัสดีครับ  ',
+    region: 'eu',
+    clientFactory: (context) => {
+      factoryApiKey = context.apiKey;
+      factoryRegion = context.region;
+      return fakeClient;
+    },
+  });
+
+  assert.equal(factoryApiKey, 'sx_rest_key');
+  assert.equal(factoryRegion, 'eu');
+  assert.equal(closeCalls, 1);
+  assert.ok(captured.params);
+  const capturedParams = captured.params;
+  assert.equal(capturedParams.turnId, 1);
+  assert.equal(capturedParams.targetLang, 'th');
+  assert.equal(capturedParams.voice, 'voice_partner_123');
+  assert.equal(capturedParams.initialText, 'สวัสดีครับ');
+  assert.equal(capturedParams.textEnd, true);
+
+  const wav = Buffer.from(wavBase64, 'base64');
+  assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(wav.readUInt32LE(24), 24_000);
+  assert.equal(wav.readUInt32LE(40), 4_800);
+  assert.equal(wav.byteLength, 44 + 4_800);
+  assert.equal(wav[44], 0x11);
+  assert.equal(wav[44 + 2400], 0x22);
+});
+
+test('synthesizeSonioxTtsWavBase64 rejects hadError, zero-audio, aborted, and timed-out streams and closes the client', async () => {
+  let closeCalls = 0;
+  const makeClient = (
+    onStart: (params: Parameters<SonioxTtsSynthesisClient['startStream']>[0]) => void,
+    cancelCalls?: { count: number }
+  ): SonioxTtsSynthesisClient => ({
+    startStream: (params) => {
+      onStart(params);
+    },
+    close: () => {
+      closeCalls += 1;
+    },
+    cancelTurn: () => {
+      if (cancelCalls) cancelCalls.count += 1;
+    },
+  });
+
+  const baseParams = {
+    apiKey: 'sx_key',
+    voice: 'voice_th',
+    targetLang: 'th' as const,
+    text: 'ทดสอบ',
+  };
+
+  await assert.rejects(
+    () =>
+      synthesizeSonioxTtsWavBase64({
+        ...baseParams,
+        clientFactory: () =>
+          makeClient((params) => {
+            params.onDone({ hadError: true, receivedAudio: false });
+          }),
+      }),
+    /failed/i
+  );
+
+  await assert.rejects(
+    () =>
+      synthesizeSonioxTtsWavBase64({
+        ...baseParams,
+        clientFactory: () =>
+          makeClient((params) => {
+            params.onDone({ hadError: false, receivedAudio: false });
+          }),
+      }),
+    /no audio/i
+  );
+
+  const cancelCalls = { count: 0 };
+  const controller = new AbortController();
+  const pendingAbort = synthesizeSonioxTtsWavBase64({
+    ...baseParams,
+    signal: controller.signal,
+    clientFactory: () =>
+      makeClient((params) => {
+        params.onAudio(Buffer.alloc(8, 0x33).toString('base64'));
+      }, cancelCalls),
+  });
+  controller.abort();
+  await assert.rejects(() => pendingAbort, /aborted/i);
+  assert.equal(cancelCalls.count, 1);
+
+  const cancelCallsTimeout = { count: 0 };
+  await assert.rejects(
+    () =>
+      synthesizeSonioxTtsWavBase64({
+        ...baseParams,
+        timeoutMs: 20,
+        clientFactory: () =>
+          makeClient((params) => {
+            params.onAudio(Buffer.alloc(8, 0x44).toString('base64'));
+          }, cancelCallsTimeout),
+      }),
+    /timed out/i
+  );
+  assert.equal(cancelCallsTimeout.count, 1);
+  assert.equal(closeCalls, 4);
 });

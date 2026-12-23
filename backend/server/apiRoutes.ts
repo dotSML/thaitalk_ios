@@ -1,4 +1,6 @@
 import type { Express, Request, Response } from 'express';
+import os from 'os';
+import path from 'path';
 import {
   detectPrimaryLanguage,
   isForeignOrNoiseHallucination,
@@ -57,8 +59,26 @@ import {
 } from './translationService.ts';
 import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
 import { emitUsageTelemetry } from './shared/utils/usageTelemetry.ts';
+import {
+  SavedVoicesStore,
+  sanitizeClonedVoiceId,
+  type SavedVoiceRecord,
+  type SavedVoiceSlot,
+} from './savedVoicesStore.ts';
+import {
+  createSonioxClonedVoice,
+  deleteSonioxClonedVoice,
+  normalizeEnrollmentAudioToWav,
+  resolveSonioxVoiceApiBaseUrl,
+  waitForSonioxVoiceReady,
+  type SonioxClonedVoiceResponse,
+} from './sonioxVoiceCloneClient.ts';
+import { synthesizeSonioxTtsWavBase64 } from './sonioxTtsClient.ts';
 
 const MAX_VOICE_AUDIO_BASE64_LENGTH = 16_000_000; // ~12 MB raw audio ceiling
+const MAX_SAVED_VOICE_AUDIO_BASE64_LENGTH = 14_000_000; // ~10 MB JSON upload ceiling
+const SAVED_VOICE_ENROLL_POLL_TIMEOUT_MS = 30_000;
+const REST_SONIOX_TTS_TIMEOUT_MS = 12_000;
 const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/wav',
   'audio/wave',
@@ -148,6 +168,33 @@ function enforceAiRateLimit(req: Request, res: Response): boolean {
   );
 }
 
+export interface SavedVoiceCloneApiOps {
+  create?: typeof createSonioxClonedVoice;
+  waitForReady?: typeof waitForSonioxVoiceReady;
+  delete?: typeof deleteSonioxClonedVoice;
+}
+
+function getConfiguredSonioxApiKey(): string | undefined {
+  const raw = process.env.SONIOX_API_KEY;
+  if (!isSonioxLiveEnabled(raw)) return undefined;
+  return raw!.trim();
+}
+
+function parseSavedVoiceSlot(value: unknown): SavedVoiceSlot | undefined {
+  return value === 'partner' || value === 'th' ? value : undefined;
+}
+
+function buildSavedVoiceName(slot: SavedVoiceSlot, rawLabel: unknown): string {
+  const base = `khuu-saved-${slot}`;
+  if (typeof rawLabel !== 'string') return base;
+  const sanitized = rawLabel
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return sanitized ? `${base}-${sanitized}` : base;
+}
+
 export function registerApiRoutes(
   app: Express,
   options: {
@@ -155,9 +202,48 @@ export function registerApiRoutes(
     metrics?: MetricsRegistry;
     /** Optional read-only callback for the Walkie room gauge (Wave 3 wiring). */
     getWalkieActiveRooms?: () => number;
+    /** Persistent saved cloned-voice store; falls back to a temp-backed store in tests. */
+    savedVoicesStore?: SavedVoicesStore;
+    /** Optional Soniox voice-cloning operation overrides for deterministic tests. */
+    voiceCloneOps?: SavedVoiceCloneApiOps;
+    /** Optional Soniox REST TTS override for deterministic tests. */
+    synthesizeSonioxTts?: typeof synthesizeSonioxTtsWavBase64;
+    /** Optional Gemini native speech synthesis override for deterministic tests. */
+    synthesizeNativeSpeech?: typeof synthesizeNativeSpeech;
   }
 ): void {
   const metrics = options.metrics ?? defaultMetricsRegistry;
+  const savedVoicesStore =
+    options.savedVoicesStore ??
+    new SavedVoicesStore(
+      path.join(
+        os.tmpdir(),
+        `khuu-saved-voices-fallback-${process.pid}-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2)}.json`
+      )
+    );
+  const createClonedVoice =
+    options.voiceCloneOps?.create ?? createSonioxClonedVoice;
+  const waitForClonedVoiceReady =
+    options.voiceCloneOps?.waitForReady ?? waitForSonioxVoiceReady;
+  const deleteClonedVoice =
+    options.voiceCloneOps?.delete ?? deleteSonioxClonedVoice;
+  const synthesizeSoniox =
+    options.synthesizeSonioxTts ?? synthesizeSonioxTtsWavBase64;
+  const synthesizeSpeech =
+    options.synthesizeNativeSpeech ?? synthesizeNativeSpeech;
+  const bestEffortDeleteClonedVoice = async (
+    apiKey: string,
+    voiceId: string,
+    baseUrl: string
+  ): Promise<boolean> => {
+    try {
+      return await deleteClonedVoice({ apiKey, voiceId, baseUrl });
+    } catch {
+      return false;
+    }
+  };
   const recordGuardrailIntervention = (provider: string, reason: unknown): void => {
     metrics.incGuardrailIntervention(
       provider,
@@ -324,6 +410,166 @@ export function registerApiRoutes(
     });
   });
 
+  app.get('/api/voices', (req, res) => {
+    if (!enforceApiAuth(req, res)) return;
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      voices: savedVoicesStore.getAll(),
+      sonioxConfigured: isSonioxLiveEnabled(process.env.SONIOX_API_KEY),
+    });
+  });
+
+  app.post('/api/voices/enroll', asyncRoute(async (req, res) => {
+    if (!enforceApiAuth(req, res)) return;
+    if (!enforceAiRateLimit(req, res)) return;
+    const { signal, cleanup } = createResponseAbortController(res);
+    try {
+      const slot = parseSavedVoiceSlot(req.body?.slot);
+      if (!slot) {
+        return res.status(400).json({
+          error: 'Invalid voice slot. Expected "partner" or "th".',
+        });
+      }
+      const audioBase64 = req.body?.audioBase64;
+      if (typeof audioBase64 !== 'string' || audioBase64.trim().length === 0) {
+        return res.status(400).json({
+          error: 'Audio recording is required to enroll a voice.',
+        });
+      }
+      if (audioBase64.length > MAX_SAVED_VOICE_AUDIO_BASE64_LENGTH) {
+        return res.status(400).json({
+          error:
+            'Audio recording is too large. Please keep voice samples under 30 seconds.',
+        });
+      }
+      const apiKey = getConfiguredSonioxApiKey();
+      if (!apiKey) {
+        return res.status(503).json({
+          error:
+            'Voice cloning is not configured on this server (missing SONIOX_API_KEY).',
+        });
+      }
+
+      const audioBuffer = Buffer.from(audioBase64, 'base64');
+      if (audioBuffer.byteLength === 0) {
+        return res.status(400).json({
+          error: 'Invalid audio recording. Please send a base64 WAV recording.',
+        });
+      }
+      const parsedSampleRate =
+        typeof req.body?.sampleRate === 'number' &&
+        Number.isFinite(req.body.sampleRate) &&
+        req.body.sampleRate > 0
+          ? Math.round(req.body.sampleRate)
+          : undefined;
+      const normalized = normalizeEnrollmentAudioToWav(
+        audioBuffer,
+        parsedSampleRate
+      );
+      if ('error' in normalized) {
+        return res.status(400).json({ error: normalized.error });
+      }
+
+      const baseUrl = resolveSonioxVoiceApiBaseUrl('eu');
+      const requestedLabel = req.body?.name ?? req.body?.userName;
+      const voiceName = buildSavedVoiceName(slot, requestedLabel);
+
+      let created: SonioxClonedVoiceResponse;
+      try {
+        created = await createClonedVoice({
+          apiKey,
+          name: voiceName,
+          wavBuffer: normalized.wavBuffer,
+          baseUrl,
+          signal,
+        });
+      } catch (err) {
+        if (signal.aborted || res.writableEnded) return;
+        console.warn(
+          '[Khuu API] Soniox voice enrollment failed:',
+          err instanceof Error ? err.message : err
+        );
+        return res.status(502).json({
+          error: 'Voice cloning failed. Please try again.',
+        });
+      }
+
+      if (signal.aborted || res.writableEnded) {
+        void bestEffortDeleteClonedVoice(apiKey, created.id, baseUrl);
+        return;
+      }
+
+      let isReady = false;
+      try {
+        isReady = await waitForClonedVoiceReady({
+          apiKey,
+          voiceId: created.id,
+          baseUrl,
+          timeoutMs: SAVED_VOICE_ENROLL_POLL_TIMEOUT_MS,
+          signal,
+        });
+      } catch {
+        isReady = false;
+      }
+
+      if (!isReady) {
+        await bestEffortDeleteClonedVoice(apiKey, created.id, baseUrl);
+        if (signal.aborted || res.writableEnded) return;
+        return res.status(502).json({
+          error: 'Voice cloning did not finish in time. Please try again.',
+        });
+      }
+
+      const previous = savedVoicesStore.get(slot);
+      const record: SavedVoiceRecord = {
+        slot,
+        voiceId: created.id,
+        name:
+          typeof created.name === 'string' && created.name.trim()
+            ? created.name.trim()
+            : voiceName,
+        createdAt: new Date().toISOString(),
+        durationSec: Math.round(normalized.durationSec * 100) / 100,
+        region: 'eu',
+      };
+      const voices = savedVoicesStore.set(record);
+      if (previous && previous.voiceId !== record.voiceId) {
+        await bestEffortDeleteClonedVoice(
+          apiKey,
+          previous.voiceId,
+          resolveSonioxVoiceApiBaseUrl(previous.region ?? 'eu')
+        );
+      }
+
+      if (signal.aborted || res.writableEnded) return;
+      res.set('Cache-Control', 'no-store');
+      return res.json({ voice: record, voices });
+    } finally {
+      cleanup();
+    }
+  }));
+
+  app.delete('/api/voices/:slot', asyncRoute(async (req, res) => {
+    if (!enforceApiAuth(req, res)) return;
+    const slot = parseSavedVoiceSlot(req.params?.slot);
+    if (!slot) {
+      return res.status(400).json({
+        error: 'Invalid voice slot. Expected "partner" or "th".',
+      });
+    }
+    const { removed, state } = savedVoicesStore.delete(slot);
+    const apiKey = getConfiguredSonioxApiKey();
+    if (removed && apiKey) {
+      await bestEffortDeleteClonedVoice(
+        apiKey,
+        removed.voiceId,
+        resolveSonioxVoiceApiBaseUrl(removed.region ?? 'eu')
+      );
+    }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ deleted: Boolean(removed), voices: state });
+  }));
+
   // Native English/Estonian <-> Thai text translation
   app.post('/api/translate', asyncRoute(async (req, res) => {
     if (!enforceApiAuth(req, res)) return;
@@ -461,6 +707,7 @@ export function registerApiRoutes(
         partnerProfile,
         partner_profile,
       } = req.body ?? {};
+      const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
 
       if (
         typeof audioBase64 !== 'string' ||
@@ -587,17 +834,53 @@ export function registerApiRoutes(
         remainingBudgetMs >= 4_500
       ) {
         const ttsStartedAt = Date.now();
+        const voiceTurnTtsTimeoutMs = Math.min(
+          REST_SONIOX_TTS_TIMEOUT_MS,
+          remainingBudgetMs - 500
+        );
         try {
-          ttsBase64 = await synthesizeNativeSpeech({
-            text: translated.translation,
-            targetLang: effectiveTarget,
-            sourceLang: effectiveSource,
-            tone: validTone,
-            voiceGender: validGender,
-            maxTimeoutMs: Math.min(12_000, remainingBudgetMs - 500),
-            skipRetry: remainingBudgetMs < 18_000,
-            signal,
-          });
+          let clonedAudioBase64: string | undefined;
+          const sonioxKey = voiceId ? getConfiguredSonioxApiKey() : undefined;
+          if (voiceId && sonioxKey) {
+            const savedState = savedVoicesStore.getAll();
+            const matchedRegion =
+              savedState.partner?.voiceId === voiceId
+                ? savedState.partner.region
+                : savedState.th?.voiceId === voiceId
+                  ? savedState.th.region
+                  : undefined;
+            try {
+              clonedAudioBase64 = await synthesizeSoniox({
+                apiKey: sonioxKey,
+                voice: voiceId,
+                targetLang: effectiveTarget,
+                text: translated.translation,
+                region: matchedRegion ?? 'eu',
+                timeoutMs: voiceTurnTtsTimeoutMs,
+                signal,
+              });
+            } catch (sonioxErr) {
+              if (signal.aborted || res.writableEnded) return;
+              console.warn(
+                '[Khuu API] Soniox cloned-voice TTS failed for voice-turn; falling back to Gemini TTS:',
+                sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+              );
+            }
+          }
+          if (clonedAudioBase64) {
+            ttsBase64 = clonedAudioBase64;
+          } else {
+            ttsBase64 = await synthesizeSpeech({
+              text: translated.translation,
+              targetLang: effectiveTarget,
+              sourceLang: effectiveSource,
+              tone: validTone,
+              voiceGender: validGender,
+              maxTimeoutMs: voiceTurnTtsTimeoutMs,
+              skipRetry: remainingBudgetMs < 18_000,
+              signal,
+            });
+          }
         } catch (ttsErr) {
           console.error(
             'TTS synthesis fallback (returning text without audio):',
@@ -687,16 +970,50 @@ export function registerApiRoutes(
       }
 
       const parsedSourceLang = parseLanguageCode(req.body?.sourceLang);
-      const audioBase64 = await synthesizeNativeSpeech({
-        text: text.trim(),
-        targetLang:
-          targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th',
-        ...(parsedSourceLang ? { sourceLang: parsedSourceLang } : {}),
-        tone: parseTone(tone),
-        voiceGender: parseGender(voiceGender, 'female'),
-        slow: Boolean(slow),
-        signal,
-      });
+      const targetForTts: LanguageCode =
+        targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th';
+      const voiceId = sanitizeClonedVoiceId(req.body?.voiceId);
+      const isSlowPlayback = Boolean(slow);
+      let audioBase64: string | undefined;
+      const sonioxKey =
+        voiceId && !isSlowPlayback ? getConfiguredSonioxApiKey() : undefined;
+      if (voiceId && !isSlowPlayback && sonioxKey) {
+        const savedState = savedVoicesStore.getAll();
+        const matchedRegion =
+          savedState.partner?.voiceId === voiceId
+            ? savedState.partner.region
+            : savedState.th?.voiceId === voiceId
+              ? savedState.th.region
+              : undefined;
+        try {
+          audioBase64 = await synthesizeSoniox({
+            apiKey: sonioxKey,
+            voice: voiceId,
+            targetLang: targetForTts,
+            text: text.trim(),
+            region: matchedRegion ?? 'eu',
+            timeoutMs: REST_SONIOX_TTS_TIMEOUT_MS,
+            signal,
+          });
+        } catch (sonioxErr) {
+          if (signal.aborted || res.writableEnded) return;
+          console.warn(
+            '[Khuu API] Soniox cloned-voice TTS failed; falling back to Gemini TTS:',
+            sonioxErr instanceof Error ? sonioxErr.message : sonioxErr
+          );
+        }
+      }
+      if (!audioBase64) {
+        audioBase64 = await synthesizeSpeech({
+          text: text.trim(),
+          targetLang: targetForTts,
+          ...(parsedSourceLang ? { sourceLang: parsedSourceLang } : {}),
+          tone: parseTone(tone),
+          voiceGender: parseGender(voiceGender, 'female'),
+          slow: isSlowPlayback,
+          signal,
+        });
+      }
 
       if (signal.aborted || res.writableEnded) return;
       return res.json({ audioBase64, mimeType: 'audio/wav' });

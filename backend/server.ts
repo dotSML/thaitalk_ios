@@ -17,6 +17,7 @@ import {
 } from './server/httpSecurity.ts';
 import { createWalkieHub } from './server/walkieBridge.ts';
 import { WalkieStore } from './server/walkieStore.ts';
+import { SavedVoicesStore } from './server/savedVoicesStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,9 +42,11 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
 
-  // Large JSON limit is scoped specifically to /api/voice-turn (base64 audio uploads);
-  // all other routes stay tightly bounded at 512 KB to prevent memory/prompt DoS.
+  // Large JSON limit is scoped specifically to /api/voice-turn and /api/voices/enroll
+  // (base64 audio uploads); all other routes stay tightly bounded at 512 KB to
+  // prevent memory/prompt DoS.
   app.use('/api/voice-turn', express.json({ limit: '15mb' }));
+  app.use('/api/voices/enroll', express.json({ limit: '10mb' }));
   app.use(express.json({ limit: '512kb' }));
 
   const dataDir = process.env.KHUU_DATA_DIR?.trim()
@@ -51,10 +54,14 @@ async function startServer() {
     : path.resolve(__dirname, 'data');
   const walkieStore = new WalkieStore(path.join(dataDir, 'khuu.db'));
   const walkieHub = createWalkieHub(walkieStore);
+  const savedVoicesStore = new SavedVoicesStore(
+    path.join(dataDir, 'saved-voices.json')
+  );
 
   registerApiRoutes(app, {
     walkieStore,
     getWalkieActiveRooms: () => walkieStore.countRooms(),
+    savedVoicesStore,
   });
   walkieHub.registerRoutes(app);
 

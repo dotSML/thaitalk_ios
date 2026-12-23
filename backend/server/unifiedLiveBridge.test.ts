@@ -15845,3 +15845,224 @@ test('live bridge: hygiene-dropped turn emits dropReason on turn telemetry and i
     await closeServer(server);
   }
 });
+
+test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral enrollment, is not deleted on close, while unset th slot still auto-clones ephemerally', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const origFetch = globalThis.fetch;
+  const pendingPosts = new Map<
+    string,
+    { name: string; resolve: (response: Response) => void }
+  >();
+  const postSlots: string[] = [];
+  const deletedVoiceIds: string[] = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+        ? input.toString()
+        : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && url.endsWith('/v1/voices')) {
+      const form = init?.body as FormData | undefined;
+      const rawName = form?.get('name');
+      const name = typeof rawName === 'string' ? rawName : '';
+      const slot = name.includes('f2f-th')
+        ? 'f2f-th'
+        : name.includes('f2f-partner')
+        ? 'f2f-partner'
+        : 'unknown';
+      postSlots.push(slot);
+      return new Promise<Response>((resolve) => {
+        pendingPosts.set(slot, { name, resolve });
+      });
+    }
+    if (method === 'DELETE') {
+      const id = url.split('/').pop() ?? '';
+      deletedVoiceIds.push(decodeURIComponent(id));
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch ${method} ${url}`);
+  };
+
+  const releaseClone = async (slot: string, id: string) => {
+    await waitForCondition(
+      () => pendingPosts.has(slot),
+      2_000,
+      `clone POST for ${slot}`
+    );
+    const pending = pendingPosts.get(slot)!;
+    pendingPosts.delete(slot);
+    pending.resolve(
+      new Response(
+        JSON.stringify({
+          id,
+          name: pending.name,
+          models: [{ model: 'tts-rt-v2', status: 'ready' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+  };
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_persistent',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: true,
+        enVoiceId: 'voice_saved_partner',
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      voiceCloneClientOptions: {
+        baseUrl: 'https://voice-persistent.test',
+        pollIntervalMs: 15,
+        pollTimeoutMs: 2_000,
+      },
+      streamTextTranslation: async (p) => {
+        const source = p.sourceText ?? '';
+        const out = /Täna on Tallinnas/.test(source)
+          ? 'วันนี้อากาศที่ทาลลินน์ดีมากและเราทุกคนยินดีมากที่ได้อยู่ที่นี่ด้วยกันครับ'
+          : /วันนี้อากาศดีมาก/.test(source)
+          ? 'Täna on väga ilus ilm ja mul on väga hea meel, et sain siia kõigi teie juurde tulla.'
+          : /ขอบคุณมากนะคะ/.test(source)
+          ? 'Suur aitäh teile kõigile, et aitasite täna kõige selle juures nii hoolivalt kaasa.'
+          : 'คืนนี้พวกเราไปทานอาหารเย็นที่ร้านอาหารด้วยกันไหมครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Persistent Face-to-Face STT');
+
+    // Clean PCM for partner [0..5000ms] and Thai speaker [5000..10000ms].
+    sendSinePcmAudio(controller, 125, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+
+    // Turn 1 (partner -> TH) MUST already use the saved persistent voice.
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'turn 1');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 1,
+      2_000,
+      'turn 1 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[0]?.voice,
+      'voice_saved_partner',
+      'Turn #1 partner TTS must use the persistent saved voice UUID immediately'
+    );
+    // Partner slot is persistent and must never trigger ephemeral enrollment.
+    assert.deepEqual(postSlots, []);
+
+    // Turn 2 (TH -> partner): Thai slot is unset -> still auto-clones ephemerally.
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'turn 2');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 2,
+      2_000,
+      'turn 2 TTS start'
+    );
+    assert.equal(harness.ttsStartConfigs[1]?.voice, 'Huong');
+    assert.deepEqual(postSlots, ['f2f-th']);
+
+    await releaseClone('f2f-th', 'voice_ephemeral_th');
+    await waitForCondition(
+      () => controller?.getUsageStats?.()?.gatheringClones === 1,
+      2_000,
+      'Thai ephemeral clone ready'
+    );
+
+    // Turn 3 (TH -> partner) must use the ephemeral Thai cloned voice UUID.
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'ขอบคุณมากนะคะที่ช่วยดูแลทุกอย่างวันนี้',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 10000,
+            end_ms: 11500,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 3, 3_000, 'turn 3');
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 3,
+      2_000,
+      'turn 3 TTS start'
+    );
+    assert.equal(harness.ttsStartConfigs[2]?.voice, 'voice_ephemeral_th');
+    assert.deepEqual(postSlots, ['f2f-th']);
+
+    controller.close();
+    controller = null;
+    await waitForCondition(
+      () => deletedVoiceIds.includes('voice_ephemeral_th'),
+      2_000,
+      'ephemeral Thai face-to-face voice deleted on close()'
+    );
+    assert.equal(
+      deletedVoiceIds.includes('voice_saved_partner'),
+      false,
+      'Persistent saved voice must never be deleted by ephemeral cleanupAll()'
+    );
+    assert.deepEqual(deletedVoiceIds, ['voice_ephemeral_th']);
+  } finally {
+    globalThis.fetch = origFetch;
+    controller?.close();
+    await harness.close();
+  }
+});
