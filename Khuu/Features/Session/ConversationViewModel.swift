@@ -1212,6 +1212,11 @@ public final class ConversationViewModel {
         await transcriptStage.backTranslateTurn(turn)
     }
 
+    /// Prioritizes phonetic backfill for the currently viewed history turn.
+    public func ensurePhonetic(for turn: ConversationTurn) {
+        transcriptStage.ensurePhoneticEnrichment(for: turn)
+    }
+
     /// Cancels in-flight text translation/TTS work when switching into Walkie mode.
     public func cancelPendingTextWork() {
         transcriptStage.cancelPendingTextWork()

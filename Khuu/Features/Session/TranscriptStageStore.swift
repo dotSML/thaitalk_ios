@@ -28,8 +28,10 @@ public final class TranscriptStageStore {
     @ObservationIgnored private var volatileDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPhoneticEnrichments: [PendingPhoneticEnrichment] = []
     @ObservationIgnored private var activePhoneticEnrichTask: Task<Void, Never>?
+    @ObservationIgnored private var activePhoneticEnrichTurnId: String? = nil
     @ObservationIgnored private var phoneticEnrichGeneration: UInt64 = 0
     @ObservationIgnored private var isBackTranslationInFlight = false
+    @ObservationIgnored private var backTranslationGeneration: UInt64 = 0
     @ObservationIgnored private var recordingTimerTask: Task<Void, Never>?
     @ObservationIgnored private var replayGeneration: UInt64 = 0
     // 24-entry true-LRU WAV cache for instant replay & slow mode, also byte-bounded.
@@ -191,19 +193,33 @@ public final class TranscriptStageStore {
         }
     }
 
-    private func updateBackTranslation(turnId: String, value: String) {
-        guard let idx = turns.firstIndex(where: { $0.id == turnId }) else { return }
+    private func updateBackTranslation(
+        turnId: String,
+        value: String,
+        expectedGeneration: UInt64,
+        expectedOriginalText: String,
+        expectedTranslatedText: String,
+        expectedPartnerLanguage: PartnerLanguage
+    ) -> Bool {
+        guard expectedGeneration == backTranslationGeneration,
+              settings.partnerLanguage == expectedPartnerLanguage,
+              let idx = turns.firstIndex(where: { $0.id == turnId }),
+              turns[idx].originalText == expectedOriginalText,
+              turns[idx].translatedText == expectedTranslatedText else { return false }
         turns[idx].backTranslation = value
         turnsRevision &+= 1
         persistence.saveTurns(turns)
+        return true
     }
 
     func clearTranscript() {
         textWorkGeneration &+= 1
         replayGeneration &+= 1
         phoneticEnrichGeneration &+= 1
+        backTranslationGeneration &+= 1
         activePhoneticEnrichTask?.cancel()
         activePhoneticEnrichTask = nil
+        activePhoneticEnrichTurnId = nil
         finalizedHoldTask?.cancel()
         finalizedHoldTask = nil
         isHoldingFinalizedTurn = false
@@ -320,6 +336,48 @@ public final class TranscriptStageStore {
         startNextPhoneticEnrichIfNeeded()
     }
 
+    /// On-demand phonetic backfill when the user views an older turn (or after
+    /// a correction) without disturbing the newest-first background queue.
+    func ensurePhoneticEnrichment(for turn: ConversationTurn) {
+        guard settings.liveModel != .appleOffline,
+              settings.showPhonetics,
+              turn.phonetic.isEmpty else { return }
+        guard let currentIdx = turns.firstIndex(where: { $0.id == turn.id }),
+              turns[currentIdx].phonetic.isEmpty else { return }
+        let current = turns[currentIdx]
+        let thaiCandidate: String
+        if current.targetLang == .th {
+            thaiCandidate = current.translatedText
+        } else if current.sourceLang == .th {
+            thaiCandidate = current.originalText
+        } else {
+            return
+        }
+        guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        if activePhoneticEnrichTurnId == current.id { return }
+        if let existingIdx = pendingPhoneticEnrichments.firstIndex(where: { $0.turnId == current.id }) {
+            let existing = pendingPhoneticEnrichments.remove(at: existingIdx)
+            pendingPhoneticEnrichments.insert(existing, at: 0)
+            startNextPhoneticEnrichIfNeeded()
+            return
+        }
+        pendingPhoneticEnrichments.insert(
+            PendingPhoneticEnrichment(
+                turnId: current.id,
+                thaiText: thaiCandidate,
+                partnerLanguage: settings.partnerLanguage,
+                expectedOriginalText: current.originalText,
+                expectedTranslatedText: current.translatedText
+            ),
+            at: 0
+        )
+        if pendingPhoneticEnrichments.count > 4 {
+            pendingPhoneticEnrichments.removeLast(pendingPhoneticEnrichments.count - 4)
+        }
+        startNextPhoneticEnrichIfNeeded()
+    }
+
     /// Cancels stale phonetic work and optionally clears existing EN phonetics so
     /// the latest Thai-bearing turns refresh immediately after an EN <-> ET switch
     /// or when Show Phonetics is toggled back on.
@@ -327,14 +385,21 @@ public final class TranscriptStageStore {
         phoneticEnrichGeneration &+= 1
         activePhoneticEnrichTask?.cancel()
         activePhoneticEnrichTask = nil
+        activePhoneticEnrichTurnId = nil
         pendingPhoneticEnrichments.removeAll()
 
         if clearExisting {
+            backTranslationGeneration &+= 1
+            checkingMeaningTurnId = nil
             var didClear = false
             for idx in turns.indices {
                 let isThaiBearing = turns[idx].sourceLang == .th || turns[idx].targetLang == .th
                 if isThaiBearing && !turns[idx].phonetic.isEmpty {
                     turns[idx].phonetic = ""
+                    didClear = true
+                }
+                if turns[idx].backTranslation != nil {
+                    turns[idx].backTranslation = nil
                     didClear = true
                 }
             }
@@ -383,6 +448,7 @@ public final class TranscriptStageStore {
         guard activePhoneticEnrichTask == nil, !pendingPhoneticEnrichments.isEmpty else { return }
         let item = pendingPhoneticEnrichments.removeFirst()
         let generation = phoneticEnrichGeneration
+        activePhoneticEnrichTurnId = item.turnId
         activePhoneticEnrichTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let phonetic = await self.api.enrichThaiPhonetics(
@@ -411,6 +477,7 @@ public final class TranscriptStageStore {
                 }
             }
             self.activePhoneticEnrichTask = nil
+            self.activePhoneticEnrichTurnId = nil
             self.startNextPhoneticEnrichIfNeeded()
         }
     }
@@ -578,6 +645,9 @@ public final class TranscriptStageStore {
                 turns[updatedIdx].phonetic = ""
                 turns[updatedIdx].alternatives = []
                 turns[updatedIdx].uncertainSpans = nil
+                turns[updatedIdx].backTranslation = nil
+                backTranslationGeneration &+= 1
+                if checkingMeaningTurnId == turnId { checkingMeaningTurnId = nil }
                 turnsRevision &+= 1
                 persistence.saveTurns(turns)
                 recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
@@ -616,8 +686,14 @@ public final class TranscriptStageStore {
             turns[updatedIdx].phonetic = res.phonetic
             turns[updatedIdx].alternatives = res.alternatives
             turns[updatedIdx].uncertainSpans = nil
+            turns[updatedIdx].backTranslation = nil
+            backTranslationGeneration &+= 1
+            if checkingMeaningTurnId == turnId { checkingMeaningTurnId = nil }
             turnsRevision &+= 1
             persistence.saveTurns(turns)
+            if res.phonetic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ensurePhoneticEnrichment(for: turns[updatedIdx])
+            }
 
             recordLearnedCorrection(heard: oldTurn.originalText, meant: clean, lang: oldTurn.sourceLang)
             return true
@@ -645,6 +721,10 @@ public final class TranscriptStageStore {
         guard !isBackTranslationInFlight else { return nil }
         isBackTranslationInFlight = true
         defer { isBackTranslationInFlight = false }
+        let expectedGeneration = backTranslationGeneration
+        let expectedOriginal = turn.originalText
+        let expectedTranslated = turn.translatedText
+        let expectedPartnerLanguage = settings.partnerLanguage
         checkingMeaningTurnId = turn.id
         defer {
             if checkingMeaningTurnId == turn.id { checkingMeaningTurnId = nil }
@@ -659,8 +739,15 @@ public final class TranscriptStageStore {
             if let verified = try? await offlineService.backTranslate(text, from: fromLang, to: targetSource),
                !verified.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                passesGuardrail(sourceText: text, translation: verified, targetLang: targetSource) {
-                updateBackTranslation(turnId: turn.id, value: verified)
-                return verified
+                let applied = updateBackTranslation(
+                    turnId: turn.id,
+                    value: verified,
+                    expectedGeneration: expectedGeneration,
+                    expectedOriginalText: expectedOriginal,
+                    expectedTranslatedText: expectedTranslated,
+                    expectedPartnerLanguage: expectedPartnerLanguage
+                )
+                return applied ? verified : nil
             }
         }
         if settings.liveModel == .appleOffline {
@@ -692,8 +779,15 @@ public final class TranscriptStageStore {
                   passesGuardrail(sourceText: text, translation: clean, targetLang: targetSource) else {
                 return nil
             }
-            updateBackTranslation(turnId: turn.id, value: clean)
-            return clean
+            let applied = updateBackTranslation(
+                turnId: turn.id,
+                value: clean,
+                expectedGeneration: expectedGeneration,
+                expectedOriginalText: expectedOriginal,
+                expectedTranslatedText: expectedTranslated,
+                expectedPartnerLanguage: expectedPartnerLanguage
+            )
+            return applied ? clean : nil
         } catch {
             noteUnauthorizedIfNeeded(error)
             errorMessage = error.localizedDescription

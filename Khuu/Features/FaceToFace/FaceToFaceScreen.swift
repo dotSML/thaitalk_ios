@@ -350,6 +350,9 @@ public struct FaceToFaceScreen: View {
                 Task { @MainActor in
                     _ = await vm.backTranslateTurn(turn)
                 }
+            },
+            onEnsurePhonetic: { turn in
+                vm.ensurePhonetic(for: turn)
             }
         )
     }

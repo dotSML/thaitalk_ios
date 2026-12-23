@@ -32,7 +32,6 @@ public struct PartnerStatusActionsView: View {
     public let replayingTurnId: String?
     public let replayingSlow: Bool
     public let editingTurnId: String?
-    public let backTranslationText: String?
     public let isCheckingMeaning: Bool
 
     public let onOpenProfile: () -> Void
@@ -68,7 +67,6 @@ public struct PartnerStatusActionsView: View {
         replayingTurnId: String?,
         replayingSlow: Bool,
         editingTurnId: String?,
-        backTranslationText: String? = nil,
         isCheckingMeaning: Bool = false,
         onOpenProfile: @escaping () -> Void,
         onChangePartnerLanguage: @escaping (PartnerLanguage) -> Void,
@@ -102,7 +100,6 @@ public struct PartnerStatusActionsView: View {
         self.replayingTurnId = replayingTurnId
         self.replayingSlow = replayingSlow
         self.editingTurnId = editingTurnId
-        self.backTranslationText = backTranslationText
         self.isCheckingMeaning = isCheckingMeaning
         self.onOpenProfile = onOpenProfile
         self.onChangePartnerLanguage = onChangePartnerLanguage
@@ -231,29 +228,17 @@ public struct PartnerStatusActionsView: View {
         }
     }
 
-    /// Narrowest fallback: profile collapses to an icon, secondary actions fold into one menu,
-    /// and the back-translation pill moves to its own full-width line so the header can never
-    /// force a side-by-side pane wider than its share of the split.
+    /// Narrowest fallback: profile collapses to an icon and secondary actions fold into one menu
+    /// so the header can never force a side-by-side pane wider than its share of the split.
     private var compactMenuHeaderRow: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack(spacing: 4) {
-                profileButton(showsName: false)
-                if lang != .th && !isStepperShown {
-                    partnerLanguageSegmentedControl
-                }
-                Spacer(minLength: 2)
-                compactRightStatusOrActions
+        HStack(spacing: 4) {
+            profileButton(showsName: false)
+            if lang != .th && !isStepperShown {
+                partnerLanguageSegmentedControl
             }
-            if let back = trimmedBackTranslation {
-                backTranslationPill(back)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
+            Spacer(minLength: 2)
+            compactRightStatusOrActions
         }
-    }
-
-    private var trimmedBackTranslation: String? {
-        guard let back = backTranslationText?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty else { return nil }
-        return back
     }
 
     private var showsPrimaryStatusOnly: Bool {
@@ -568,9 +553,6 @@ public struct PartnerStatusActionsView: View {
                         }
                     }
                 }
-                if let back = trimmedBackTranslation {
-                    backTranslationPill(back)
-                }
             }
         }
     }
@@ -666,21 +648,6 @@ public struct PartnerStatusActionsView: View {
                 }
             }
         }
-    }
-
-    private func backTranslationPill(_ back: String) -> some View {
-        Text("↩ \(back)")
-            .font(.caption2.weight(.bold))
-            .foregroundStyle(colorScheme == .dark ? Tw.emerald200 : Tw.emerald800)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .truncationMode(.tail)
-            .thaiTextIfNeeded(back, lineSpacing: 2, relativeTo: .caption2)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Tw.emerald500.opacity(0.13), in: Capsule())
-            .overlay(Capsule().stroke(Tw.emerald500.opacity(0.28), lineWidth: 1))
-            .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
     }
 
     private func actionChip(

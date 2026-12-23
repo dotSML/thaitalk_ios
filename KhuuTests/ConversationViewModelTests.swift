@@ -3652,4 +3652,166 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.turns.first?.phonetic, "et-phonetic:ขอบคุณ")
     }
 
+    // MARK: - Check Meaning & On-Demand History Phonetics
+
+    func testCorrectTurnClearsStaleBackTranslationAndReEnrichesPhonetic() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let turnId = "turn-correct-1"
+        let turn = ConversationTurn(
+            id: turnId,
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            phonetic: "stale-phonetic",
+            alternatives: ["alt"],
+            tone: .couple,
+            backTranslation: "stale-back"
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+        vm.transcriptStage.checkingMeaningTurnId = turnId
+        vm.settings.showPhonetics = true
+
+        env.api.setTranslateHandler { _ in
+            TranslateResponseDTO(translation: "สวัสดีครับ", phonetic: "", alternatives: [])
+        }
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            "\(partnerLanguage.rawValue)-phonetic:\(thaiText)"
+        }
+
+        let corrected = await vm.correctTurn(turnId: turnId, correctedOriginal: "Hello there")
+        XCTAssertTrue(corrected)
+        XCTAssertEqual(vm.turns.first?.originalText, "Hello there")
+        XCTAssertEqual(vm.turns.first?.translatedText, "สวัสดีครับ")
+        XCTAssertNil(vm.turns.first?.backTranslation)
+        XCTAssertNil(vm.transcriptStage.checkingMeaningTurnId)
+
+        for _ in 0..<100 {
+            if vm.turns.first?.phonetic == "en-phonetic:สวัสดีครับ" { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.phoneticRequests.count, 1)
+        XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดีครับ")
+        XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .en)
+        XCTAssertEqual(vm.turns.first?.phonetic, "en-phonetic:สวัสดีครับ")
+    }
+
+    func testSetPartnerLanguageClearsBackTranslationsAndDropsInFlightCheckMeaning() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.showPhonetics = false
+
+        let turn = ConversationTurn(
+            id: "turn-back-1",
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดีครับ",
+            phonetic: "sa-wat-di",
+            tone: .couple,
+            backTranslation: "stale-back"
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<String, Never>?>(initialState: nil)
+        env.api.setTranslateHandler { _ in
+            let translation = await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
+                gate.withLock { $0 = continuation }
+            }
+            return TranslateResponseDTO(translation: translation, phonetic: "", alternatives: [])
+        }
+
+        let checkTask = Task { @MainActor in
+            await vm.backTranslateTurn(turn)
+        }
+        while gate.withLock({ $0 == nil }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(vm.transcriptStage.checkingMeaningTurnId, turn.id)
+
+        vm.setPartnerLanguage(.et)
+
+        XCTAssertNil(vm.turns.first?.backTranslation)
+        XCTAssertNil(vm.transcriptStage.checkingMeaningTurnId)
+
+        gate.withLock { continuation in
+            continuation?.resume(returning: "Hello")
+            continuation = nil
+        }
+        let result = await checkTask.value
+        XCTAssertNil(result)
+        XCTAssertNil(vm.turns.first?.backTranslation)
+    }
+
+    func testEnsurePhoneticPrioritizesHistoryTurnDedupesAndSkipsPopulated() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.showPhonetics = true
+
+        var turns: [ConversationTurn] = []
+        for idx in 0..<6 {
+            let turn = ConversationTurn(
+                id: "turn-\(idx)",
+                speaker: .en,
+                sourceLang: .en,
+                targetLang: .th,
+                originalText: "Hello \(idx)",
+                translatedText: "สวัสดี \(idx)",
+                phonetic: idx == 5 ? "already-present" : "",
+                tone: .couple
+            )
+            XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+            turns.append(turn)
+        }
+
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<String, Never>?>(initialState: nil)
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            if thaiText == "สวัสดี 4" {
+                return await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
+                    gate.withLock { $0 = continuation }
+                }
+            }
+            return "\(partnerLanguage.rawValue)-phonetic:\(thaiText)"
+        }
+
+        // Occupy the active slot with turn 4, then queue turns 3 and history turn 0.
+        vm.ensurePhonetic(for: turns[4])
+        while gate.withLock({ $0 == nil }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        vm.ensurePhonetic(for: turns[3])
+        vm.ensurePhonetic(for: turns[0])
+        vm.ensurePhonetic(for: turns[0]) // duplicate of queued history turn
+        vm.ensurePhonetic(for: turns[4]) // duplicate of in-flight turn
+        vm.ensurePhonetic(for: turns[5]) // already populated -> no-op
+
+        gate.withLock { continuation in
+            continuation?.resume(returning: "en-phonetic:สวัสดี 4")
+            continuation = nil
+        }
+
+        for _ in 0..<100 {
+            if vm.turns.filter({ !$0.phonetic.isEmpty }).count >= 4 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        // brief settle so no extra request could slip through
+        try? await Task.sleep(for: .milliseconds(20))
+
+        let requestedTexts = env.api.phoneticRequests.map(\.thaiText)
+        XCTAssertEqual(requestedTexts, ["สวัสดี 4", "สวัสดี 0", "สวัสดี 3"])
+        XCTAssertEqual(vm.turns[0].phonetic, "en-phonetic:สวัสดี 0")
+        XCTAssertEqual(vm.turns[3].phonetic, "en-phonetic:สวัสดี 3")
+        XCTAssertEqual(vm.turns[4].phonetic, "en-phonetic:สวัสดี 4")
+        XCTAssertEqual(vm.turns[5].phonetic, "already-present")
+        XCTAssertTrue(vm.turns[1].phonetic.isEmpty)
+        XCTAssertTrue(vm.turns[2].phonetic.isEmpty)
+    }
+
 }

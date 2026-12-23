@@ -45,6 +45,7 @@ public struct PartnerPaneView: View {
     public let uncertainConfidenceThreshold: Double
     public let checkingMeaningTurnId: String?
     public let onCheckMeaning: ((ConversationTurn) -> Void)?
+    public let onEnsurePhonetic: (ConversationTurn) -> Void
 
     @Binding public var settings: UserSettings
     @Binding public var speakerMemory: SpeakerMemory
@@ -135,7 +136,8 @@ public struct PartnerPaneView: View {
         onRequestClearConversation: (() -> Void)? = nil,
         uncertainConfidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
         checkingMeaningTurnId: String? = nil,
-        onCheckMeaning: ((ConversationTurn) -> Void)? = nil
+        onCheckMeaning: ((ConversationTurn) -> Void)? = nil,
+        onEnsurePhonetic: @escaping (ConversationTurn) -> Void = { _ in }
     ) {
         self.lang = lang
         self.partnerLanguage = partnerLanguage
@@ -174,6 +176,7 @@ public struct PartnerPaneView: View {
         self.uncertainConfidenceThreshold = uncertainConfidenceThreshold
         self.checkingMeaningTurnId = checkingMeaningTurnId
         self.onCheckMeaning = onCheckMeaning
+        self.onEnsurePhonetic = onEnsurePhonetic
         self._settings = settings
         self._speakerMemory = speakerMemory
         self._draftText = draftText
@@ -341,7 +344,6 @@ public struct PartnerPaneView: View {
             replayingTurnId: replayingTurnId,
             replayingSlow: replayingSlow,
             editingTurnId: paneState.editingTurnId,
-            backTranslationText: displayedTurn?.backTranslation,
             isCheckingMeaning: checkingMeaningTurnId != nil && checkingMeaningTurnId == displayedTurn?.id,
             onOpenProfile: openProfile,
             onChangePartnerLanguage: onChangePartnerLanguage,
@@ -595,6 +597,15 @@ public struct PartnerPaneView: View {
                 if !turns.contains(where: { $0.id == id }) {
                     cancelFix()
                 }
+            }
+            .onAppear {
+                if let turn = displayedTurn { onEnsurePhonetic(turn) }
+            }
+            .onChange(of: displayedTurn?.id) { _, _ in
+                if let turn = displayedTurn { onEnsurePhonetic(turn) }
+            }
+            .onChange(of: showPhonetics) { _, show in
+                if show, let turn = displayedTurn { onEnsurePhonetic(turn) }
             }
     }
 

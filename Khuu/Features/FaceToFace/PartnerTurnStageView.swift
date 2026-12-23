@@ -360,6 +360,29 @@ public struct PartnerTurnStageView: View {
                     .selectableText(!isRotated)
             }
 
+            if let back = turn.backTranslation?.trimmingCharacters(in: .whitespacesAndNewlines), !back.isEmpty {
+                Text("↩ \(back)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(colorScheme == .dark ? Tw.emerald200 : Tw.emerald800)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiTextIfNeeded(back, lineSpacing: 2, relativeTo: .caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Tw.emerald500.opacity(0.13),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Tw.emerald500.opacity(0.28), lineWidth: 1)
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(copy.backTranslationCheckAria): \(back)")
+                    .padding(.horizontal, 4)
+            }
+
             if isIncoming, !turn.alternatives.isEmpty {
                 FlowLayout(spacing: 8) {
                     ForEach(turn.alternatives, id: \.self) { alt in
