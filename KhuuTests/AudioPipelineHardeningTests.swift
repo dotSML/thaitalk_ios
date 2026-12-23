@@ -1,39 +1,14 @@
 import AVFAudio
 import Foundation
 import KhuuCore
-import ObjectiveC.runtime
 import os
 import XCTest
 @testable import Khuu
 
-private enum FakeFarFieldDataSourceFactory {
-    static func make(
-        name: String,
-        orientation: AVAudioSession.Orientation?,
-        location: AVAudioSession.Location?
-    ) -> AVAudioSessionDataSourceDescription {
-        let className = "KhuuFakeDataSource_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        guard let cls = objc_allocateClassPair(AVAudioSessionDataSourceDescription.self, className, 0) else {
-            fatalError("Unable to allocate fake AVAudioSessionDataSourceDescription subclass")
-        }
-        let nameBlock: @convention(block) (AnyObject) -> NSString = { _ in name as NSString }
-        let orientationBlock: @convention(block) (AnyObject) -> AnyObject? = { _ in
-            guard let orientation else { return nil }
-            return orientation.rawValue as NSString
-        }
-        let locationBlock: @convention(block) (AnyObject) -> AnyObject? = { _ in
-            guard let location else { return nil }
-            return location.rawValue as NSString
-        }
-        _ = class_addMethod(cls, NSSelectorFromString("dataSourceName"), imp_implementationWithBlock(nameBlock), "@@:")
-        _ = class_addMethod(cls, NSSelectorFromString("orientation"), imp_implementationWithBlock(orientationBlock), "@@:")
-        _ = class_addMethod(cls, NSSelectorFromString("location"), imp_implementationWithBlock(locationBlock), "@@:")
-        objc_registerClassPair(cls)
-        guard let instance = class_createInstance(cls, 0) else {
-            fatalError("Unable to create fake AVAudioSessionDataSourceDescription instance")
-        }
-        return unsafeDowncast(instance, to: AVAudioSessionDataSourceDescription.self)
-    }
+private struct FarFieldDataSourceStub {
+    let dataSourceName: String
+    let orientation: AVAudioSession.Orientation?
+    let location: AVAudioSession.Location?
 }
 
 private final class AudioHardeningCounter: @unchecked Sendable {
@@ -1282,17 +1257,16 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
     // MARK: - Sprint 26 audio regression hardening
 
-    @MainActor
     func testPrioritizedFarFieldDataSourcesPrefersFrontTopUpperOverBottom() {
-        let bottom = FakeFarFieldDataSourceFactory.make(name: "Bottom", orientation: .bottom, location: .lower)
-        let back = FakeFarFieldDataSourceFactory.make(name: "Back", orientation: .back, location: .lower)
-        let upper = FakeFarFieldDataSourceFactory.make(name: "Upper", orientation: nil, location: .upper)
-        let front = FakeFarFieldDataSourceFactory.make(name: "Front", orientation: .front, location: .upper)
-        let top = FakeFarFieldDataSourceFactory.make(name: "Top", orientation: .top, location: .upper)
+        let bottom = FarFieldDataSourceStub(dataSourceName: "Bottom", orientation: .bottom, location: .lower)
+        let back = FarFieldDataSourceStub(dataSourceName: "Back", orientation: .back, location: .lower)
+        let upper = FarFieldDataSourceStub(dataSourceName: "Upper", orientation: nil, location: .upper)
+        let front = FarFieldDataSourceStub(dataSourceName: "Front", orientation: .front, location: .upper)
+        let top = FarFieldDataSourceStub(dataSourceName: "Top", orientation: .top, location: .upper)
 
-        let ordered = AudioSessionCoordinator.prioritizedFarFieldDataSources([
+        let ordered = AudioSessionCoordinator.prioritizedFarFieldOrder([
             bottom, back, upper, front, top,
-        ])
+        ]) { ($0.orientation, $0.location) }
         XCTAssertEqual(
             ordered.map(\.dataSourceName),
             ["Front", "Top", "Upper", "Bottom", "Back"],
@@ -1301,11 +1275,11 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
         // System order remains the stable tie-breaker within each priority tier.
         XCTAssertEqual(
-            AudioSessionCoordinator.prioritizedFarFieldDataSources([bottom, back]).map(\.dataSourceName),
+            AudioSessionCoordinator.prioritizedFarFieldOrder([bottom, back]) { ($0.orientation, $0.location) }.map(\.dataSourceName),
             ["Bottom", "Back"]
         )
         XCTAssertEqual(
-            AudioSessionCoordinator.prioritizedFarFieldDataSources([front, top]).map(\.dataSourceName),
+            AudioSessionCoordinator.prioritizedFarFieldOrder([front, top]) { ($0.orientation, $0.location) }.map(\.dataSourceName),
             ["Front", "Top"]
         )
     }

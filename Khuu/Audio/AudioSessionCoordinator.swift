@@ -1102,21 +1102,37 @@ final class AudioSessionCoordinator {
     nonisolated static func prioritizedFarFieldDataSources(
         _ dataSources: [AVAudioSessionDataSourceDescription]
     ) -> [AVAudioSessionDataSourceDescription] {
-        dataSources.enumerated().sorted { lhs, rhs in
-            let lhsPriority = farFieldDataSourcePriority(lhs.element)
-            let rhsPriority = farFieldDataSourcePriority(rhs.element)
+        prioritizedFarFieldOrder(dataSources) { ($0.orientation, $0.location) }
+    }
+
+    nonisolated static func prioritizedFarFieldOrder<T>(
+        _ items: [T],
+        attributes: (T) -> (orientation: AVAudioSession.Orientation?, location: AVAudioSession.Location?)
+    ) -> [T] {
+        items.enumerated().sorted { lhs, rhs in
+            let lhsAttr = attributes(lhs.element)
+            let rhsAttr = attributes(rhs.element)
+            let lhsPriority = farFieldDataSourcePriority(
+                orientation: lhsAttr.orientation,
+                location: lhsAttr.location
+            )
+            let rhsPriority = farFieldDataSourcePriority(
+                orientation: rhsAttr.orientation,
+                location: rhsAttr.location
+            )
             if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
             return lhs.offset < rhs.offset
         }.map(\.element)
     }
 
     private nonisolated static func farFieldDataSourcePriority(
-        _ source: AVAudioSessionDataSourceDescription
+        orientation: AVAudioSession.Orientation?,
+        location: AVAudioSession.Location?
     ) -> Int {
-        if source.orientation == .front || source.orientation == .top {
+        if orientation == .front || orientation == .top {
             return 0
         }
-        if source.location == .upper {
+        if location == .upper {
             return 1
         }
         return 2
