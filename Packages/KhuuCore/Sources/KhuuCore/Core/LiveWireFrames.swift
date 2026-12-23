@@ -191,25 +191,28 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
     }
 }
 
-public struct TTSRequestDTO: Codable, Sendable {
+public struct TTSRequestDTO: Codable, Sendable, Equatable {
     public let text: String
     public let targetLang: LanguageCode
     public let tone: ToneRegister
     public let voiceGender: SpeakerGender
     public let slow: Bool
+    public let sourceLang: LanguageCode?
 
     public init(
         text: String,
         targetLang: LanguageCode,
         tone: ToneRegister,
         voiceGender: SpeakerGender,
-        slow: Bool
+        slow: Bool,
+        sourceLang: LanguageCode? = nil
     ) {
         self.text = text
         self.targetLang = targetLang
         self.tone = tone
         self.voiceGender = voiceGender
         self.slow = slow
+        self.sourceLang = sourceLang
     }
 }
 

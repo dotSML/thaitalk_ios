@@ -543,6 +543,45 @@ struct WireSerializationPropertyTests {
         PropCheck.expectNoFailure(failure)
     }
 
+    @Test("TTSRequestDTO optional sourceLang omits nil key and round-trips en/et/th")
+    func ttsRequestSourceLangBackwardCompatibility() throws {
+        let legacy = TTSRequestDTO(
+            text: "สวัสดีครับ",
+            targetLang: .th,
+            tone: .polite,
+            voiceGender: .male,
+            slow: false
+        )
+        let legacyData = try JSONEncoder().encode(legacy)
+        let legacyObject = try JSONSerialization.jsonObject(with: legacyData) as? [String: Any] ?? [:]
+        #expect(legacyObject["sourceLang"] == nil)
+        let legacyDecoded = try JSONDecoder().decode(TTSRequestDTO.self, from: legacyData)
+        #expect(legacyDecoded == legacy)
+        #expect(legacyDecoded.sourceLang == nil)
+
+        for lang in [LanguageCode.th, .en, .et] {
+            let withSource = TTSRequestDTO(
+                text: "Hello",
+                targetLang: .th,
+                tone: .couple,
+                voiceGender: .female,
+                slow: true,
+                sourceLang: lang
+            )
+            let data = try JSONEncoder().encode(withSource)
+            let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+            #expect(object["sourceLang"] as? String == lang.rawValue)
+            let decoded = try JSONDecoder().decode(TTSRequestDTO.self, from: data)
+            #expect(decoded == withSource)
+            #expect(decoded.sourceLang == lang)
+        }
+
+        // Legacy JSON payload produced without a sourceLang key decodes to nil.
+        let legacyPayload = Data(#"{"text":"Hi","targetLang":"th","tone":"couple","voiceGender":"female","slow":false}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(TTSRequestDTO.self, from: legacyPayload)
+        #expect(decodedLegacy.sourceLang == nil)
+    }
+
     @Test("UserSettings legacy gemini-4-live alias round-trips to canonical gemini-live-1")
     func legacyModelAliasRoundTrip() throws {
         var settings = UserSettings()
