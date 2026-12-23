@@ -23,6 +23,7 @@ public struct LiveSessionStartOptions: Sendable {
     public let ambientNoisy: Bool
     public let gatheringMode: Bool
     public let gatheringAutoClone: Bool
+    public let voiceAutoMatch: Bool
     public let textOnly: Bool
     public let devConfig: ServerDevConfig?
     public let walkieMemberToken: String?
@@ -52,7 +53,7 @@ public struct LiveSessionStartOptions: Sendable {
         inputSampleRate: Int = 16_000,
         ambientNoisy: Bool = false,
         gatheringMode: Bool = false,
-        gatheringAutoClone: Bool = true,
+        gatheringAutoClone: Bool = false,
         textOnly: Bool = false,
         devConfig: ServerDevConfig? = nil,
         walkieMemberToken: String? = nil,
@@ -60,7 +61,8 @@ public struct LiveSessionStartOptions: Sendable {
         simultaneousSpeech: Bool = false,
         binaryAudioEnabled: Bool = true,
         enVoiceId: String? = nil,
-        thVoiceId: String? = nil
+        thVoiceId: String? = nil,
+        voiceAutoMatch: Bool = true
     ) {
         self.direction = direction
         self.partnerLang = partnerLang
@@ -90,6 +92,7 @@ public struct LiveSessionStartOptions: Sendable {
         self.binaryAudioEnabled = binaryAudioEnabled
         self.enVoiceId = enVoiceId
         self.thVoiceId = thVoiceId
+        self.voiceAutoMatch = voiceAutoMatch
     }
 }
 
@@ -1044,6 +1047,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             URLQueryItem(name: "liveModel", value: options.liveModel.rawValue),
             URLQueryItem(name: "enGender", value: options.enSpeakerGender.rawValue),
             URLQueryItem(name: "thGender", value: options.thSpeakerGender.rawValue),
+            URLQueryItem(name: "voiceMatch", value: options.voiceAutoMatch ? "1" : "0"),
             URLQueryItem(name: "inputSampleRate", value: String(options.inputSampleRate)),
             URLQueryItem(name: "scene", value: options.scenePreset.rawValue),
             URLQueryItem(name: "pausePacing", value: options.pausePacing.rawValue),

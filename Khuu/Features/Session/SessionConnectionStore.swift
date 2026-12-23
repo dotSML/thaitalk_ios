@@ -379,12 +379,18 @@ public final class SessionConnectionStore {
         }
         let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
         let savedEnVoiceId: String? = {
-            guard !currentSettings.gatheringMode, turnMode == "auto", currentSettings.useSavedEnVoice else { return nil }
+            guard currentSettings.voiceCloningEnabled,
+                  !currentSettings.gatheringMode,
+                  turnMode == "auto",
+                  currentSettings.useSavedEnVoice else { return nil }
             let trimmed = currentSettings.savedEnVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : trimmed
         }()
         let savedThVoiceId: String? = {
-            guard !currentSettings.gatheringMode, turnMode == "auto", currentSettings.useSavedThVoice else { return nil }
+            guard currentSettings.voiceCloningEnabled,
+                  !currentSettings.gatheringMode,
+                  turnMode == "auto",
+                  currentSettings.useSavedThVoice else { return nil }
             let trimmed = currentSettings.savedThVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : trimmed
         }()
@@ -408,14 +414,15 @@ public final class SessionConnectionStore {
             inputSampleRate: rate,
             ambientNoisy: diagnostics.isAmbientNoisy,
             gatheringMode: isGatheringSession,
-            gatheringAutoClone: currentSettings.gatheringAutoClone,
+            gatheringAutoClone: currentSettings.voiceCloningEnabled,
             textOnly: !currentSettings.autoPlayAudio,
             devConfig: effectiveServerDevConfig(),
             partnerProfile: currentSettings.partnerProfile,
             simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech,
             binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true,
             enVoiceId: savedEnVoiceId,
-            thVoiceId: savedThVoiceId
+            thVoiceId: savedThVoiceId,
+            voiceAutoMatch: currentSettings.voiceAutoMatch
         )
         sessionOptionsSnapshot.withLock { $0 = options }
         return options

@@ -61,6 +61,7 @@ final class WebSocketLifecycleTests: XCTestCase {
     private func makeLiveOptions(
         gathering: Bool = false,
         gatheringAutoClone: Bool = true,
+        voiceAutoMatch: Bool = true,
         turnMode: String = "auto",
         binaryAudioEnabled: Bool = true,
         enVoiceId: String? = nil,
@@ -89,7 +90,8 @@ final class WebSocketLifecycleTests: XCTestCase {
             textOnly: false,
             binaryAudioEnabled: binaryAudioEnabled,
             enVoiceId: enVoiceId,
-            thVoiceId: thVoiceId
+            thVoiceId: thVoiceId,
+            voiceAutoMatch: voiceAutoMatch
         )
     }
 
@@ -303,7 +305,8 @@ final class WebSocketLifecycleTests: XCTestCase {
             ambientNoisy: options.ambientNoisy,
             gatheringMode: options.gatheringMode,
             gatheringAutoClone: options.gatheringAutoClone,
-            textOnly: options.textOnly
+            textOnly: options.textOnly,
+            voiceAutoMatch: options.voiceAutoMatch
         )
         let live1URL = try XCTUnwrap(
             LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.test", options: options)
@@ -870,6 +873,58 @@ final class WebSocketLifecycleTests: XCTestCase {
         let gatheringDisabledQuery = gatheringDisabledURL.query ?? ""
         XCTAssertTrue(gatheringDisabledQuery.contains("gathering=1"))
         XCTAssertTrue(gatheringDisabledQuery.contains("autoClone=0"))
+    }
+
+    func testLiveWebSocketURLSerializesVoiceMatchAndAutoCloneIndependently() throws {
+        func query(_ options: LiveSessionStartOptions) throws -> String {
+            let url = try XCTUnwrap(
+                LiveWebSocketClient.buildWebSocketURL(
+                    baseURLString: "https://khuu.test",
+                    options: options
+                )
+            )
+            return url.query ?? ""
+        }
+
+        // Auto-match ON, cloning OFF (new defaults): voiceMatch=1, autoClone=0.
+        let autoMatchOnly = try query(makeLiveOptions(
+            gathering: false,
+            gatheringAutoClone: false,
+            voiceAutoMatch: true,
+            turnMode: "auto"
+        ))
+        XCTAssertTrue(autoMatchOnly.contains("voiceMatch=1"))
+        XCTAssertTrue(autoMatchOnly.contains("autoClone=0"))
+
+        // Auto-match OFF, cloning ON: independent flags.
+        let cloningOnly = try query(makeLiveOptions(
+            gathering: false,
+            gatheringAutoClone: true,
+            voiceAutoMatch: false,
+            turnMode: "auto"
+        ))
+        XCTAssertTrue(cloningOnly.contains("voiceMatch=0"))
+        XCTAssertTrue(cloningOnly.contains("autoClone=1"))
+
+        // Manual Tap-to-Speak always sends voiceMatch but omits autoClone outside Gathering.
+        let manual = try query(makeLiveOptions(
+            gathering: false,
+            gatheringAutoClone: true,
+            voiceAutoMatch: false,
+            turnMode: "manual"
+        ))
+        XCTAssertTrue(manual.contains("voiceMatch=0"))
+        XCTAssertFalse(manual.contains("autoClone="))
+
+        // Gathering Mode sends both flags.
+        let gathering = try query(makeLiveOptions(
+            gathering: true,
+            gatheringAutoClone: true,
+            voiceAutoMatch: true,
+            turnMode: "manual"
+        ))
+        XCTAssertTrue(gathering.contains("voiceMatch=1"))
+        XCTAssertTrue(gathering.contains("autoClone=1"))
     }
 
     func testReadyBinaryTtsNegotiationParsesRawReadyJSON() {

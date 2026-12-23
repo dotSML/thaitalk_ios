@@ -800,6 +800,7 @@ public final class TranscriptStageStore {
 
     private func activeSavedVoiceId(for sourceLang: LanguageCode) -> String? {
         let current = settings
+        guard current.voiceCloningEnabled else { return nil }
         let raw: String?
         if sourceLang == .th {
             raw = current.useSavedThVoice ? current.savedThVoiceId : nil
@@ -818,7 +819,9 @@ public final class TranscriptStageStore {
         text: String,
         voiceId: String? = nil
     ) -> String {
-        "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)|\(voiceId ?? "preset")"
+        let current = settings
+        let voiceState = "vm:\(current.voiceAutoMatch ? 1 : 0)|vc:\(current.voiceCloningEnabled ? 1 : 0)|v:\(voiceId ?? "none")"
+        return "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)|\(voiceState)"
     }
 
     public func replayTurn(_ turn: ConversationTurn, slow: Bool) async {
@@ -880,8 +883,9 @@ public final class TranscriptStageStore {
                     tone: turn.tone,
                     voiceGender: voiceGender,
                     slow: false,
-                    sourceLang: turn.sourceLang,
-                    voiceId: savedVoiceId
+                    sourceLang: (settings.voiceAutoMatch || settings.voiceCloningEnabled) ? turn.sourceLang : nil,
+                    voiceId: savedVoiceId,
+                    voiceAutoMatch: settings.voiceAutoMatch
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
@@ -967,8 +971,9 @@ public final class TranscriptStageStore {
                     tone: settings.defaultTone,
                     voiceGender: voiceGender,
                     slow: false,
-                    sourceLang: sourceLang,
-                    voiceId: savedVoiceId
+                    sourceLang: (settings.voiceAutoMatch || settings.voiceCloningEnabled) ? sourceLang : nil,
+                    voiceId: savedVoiceId,
+                    voiceAutoMatch: settings.voiceAutoMatch
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)

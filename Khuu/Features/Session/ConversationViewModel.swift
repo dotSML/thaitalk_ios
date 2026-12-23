@@ -412,6 +412,7 @@ public final class ConversationViewModel {
     /// Returns the active cloned voice ID for a turn whose source language is `sourceLang`,
     /// respecting the per-speaker toggle and trimming blank persisted IDs.
     public func activeSavedVoiceId(for sourceLang: LanguageCode) -> String? {
+        guard settings.voiceCloningEnabled else { return nil }
         let raw: String?
         if sourceLang == .th {
             raw = settings.useSavedThVoice ? settings.savedThVoiceId : nil
@@ -501,7 +502,9 @@ public final class ConversationViewModel {
             previous.savedEnVoiceId != settings.savedEnVoiceId ||
             previous.savedThVoiceId != settings.savedThVoiceId ||
             previous.useSavedEnVoice != settings.useSavedEnVoice ||
-            previous.useSavedThVoice != settings.useSavedThVoice
+            previous.useSavedThVoice != settings.useSavedThVoice ||
+            previous.voiceAutoMatch != settings.voiceAutoMatch ||
+            previous.voiceCloningEnabled != settings.voiceCloningEnabled
         ws.updateOptions(sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
         if connectTimeChanged {
             ws.forceReconnect(reason: .serverConfigChanged)
@@ -2510,7 +2513,8 @@ public final class ConversationViewModel {
                     includeAudio: settings.autoPlayAudio,
                     proMode: settings.liveModel == .gemini4Helium || settings.liveModel == .gemini4Neon,
                     partnerProfile: settings.partnerProfile,
-                    voiceId: activeSavedVoiceId(for: speaker)
+                    voiceId: activeSavedVoiceId(for: speaker),
+                    voiceAutoMatch: settings.voiceAutoMatch
                 )
             )
             guard sessionGeneration == expectedGen else {

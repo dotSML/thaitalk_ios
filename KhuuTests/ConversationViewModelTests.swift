@@ -12,6 +12,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         var voiceTurnHandler: (@Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO)?
         var ttsHandler: (@Sendable (TTSRequestDTO) async throws -> Data)?
         var voiceTurnCalls: Int = 0
+        var voiceTurnRequests: [VoiceTurnRequestDTO] = []
         var ttsRequests: [TTSRequestDTO] = []
         var phoneticHandler: (@Sendable (String, PartnerLanguage) async -> String)?
         var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] = []
@@ -39,6 +40,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     }
 
     var voiceTurnCallCount: Int { lock.withLockUnchecked { $0.voiceTurnCalls } }
+    var voiceTurnRequests: [VoiceTurnRequestDTO] { lock.withLockUnchecked { $0.voiceTurnRequests } }
     var ttsRequests: [TTSRequestDTO] { lock.withLockUnchecked { $0.ttsRequests } }
     var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] {
         lock.withLockUnchecked { $0.phoneticRequests }
@@ -91,6 +93,7 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     func submitVoiceTurn(_ request: VoiceTurnRequestDTO, walkieToken: String?) async throws -> VoiceTurnResponseDTO {
         let handler = lock.withLockUnchecked { state -> (@Sendable (VoiceTurnRequestDTO) async throws -> VoiceTurnResponseDTO)? in
             state.voiceTurnCalls += 1
+            state.voiceTurnRequests.append(request)
             return state.voiceTurnHandler
         }
         if let handler { return try await handler(request) }
@@ -4054,6 +4057,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.savedThVoiceId = "v_partner"
         vm.settings.useSavedEnVoice = true
         vm.settings.useSavedThVoice = true
+        vm.settings.voiceCloningEnabled = true
 
         let enToTh = ConversationTurn(
             speaker: .en,
@@ -4066,6 +4070,7 @@ final class ConversationViewModelTests: XCTestCase {
         await vm.replayTurn(enToTh, slow: false)
         XCTAssertEqual(env.api.ttsRequests.count, 1)
         XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceAutoMatch, true)
 
         // Same turn hits the cloned-voice cache entry.
         await vm.replayTurn(enToTh, slow: false)
@@ -4125,6 +4130,154 @@ final class ConversationViewModelTests: XCTestCase {
         await vm.speakAlternativeText("สวัสดีค่ะ", targetLang: .th)
         XCTAssertEqual(env.api.ttsRequests.count, beforeAlt + 2)
         XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+    }
+
+    // MARK: - Sprint 23: Smart Voice Matching + Opt-In Cloning
+
+    func testSessionConnectionOptionsGateSavedVoicesAndForwardVoiceFlags() throws {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.savedEnVoiceId = "v_me"
+        vm.settings.savedThVoiceId = "v_partner"
+        vm.settings.useSavedEnVoice = true
+        vm.settings.useSavedThVoice = true
+
+        // Cloning OFF (default): saved voice IDs are withheld and autoClone=0 even though
+        // useSaved*Voice toggles and saved IDs exist. Auto-match defaults ON.
+        vm.settings.voiceCloningEnabled = false
+        vm.settings.voiceAutoMatch = true
+        let gated = vm.sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
+        XCTAssertNil(gated.enVoiceId)
+        XCTAssertNil(gated.thVoiceId)
+        XCTAssertFalse(gated.gatheringAutoClone)
+        XCTAssertTrue(gated.voiceAutoMatch)
+        let gatedURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.test", options: gated)
+        )
+        let gatedQuery = gatedURL.query ?? ""
+        XCTAssertTrue(gatedQuery.contains("voiceMatch=1"))
+        XCTAssertTrue(gatedQuery.contains("autoClone=0"))
+        XCTAssertFalse(gatedQuery.contains("enVoiceId="))
+        XCTAssertFalse(gatedQuery.contains("thVoiceId="))
+
+        // Cloning ON + auto-match OFF: saved IDs are sent, autoClone=1, voiceMatch=0.
+        vm.settings.voiceCloningEnabled = true
+        vm.settings.voiceAutoMatch = false
+        let enabled = vm.sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
+        XCTAssertEqual(enabled.enVoiceId, "v_me")
+        XCTAssertEqual(enabled.thVoiceId, "v_partner")
+        XCTAssertTrue(enabled.gatheringAutoClone)
+        XCTAssertFalse(enabled.voiceAutoMatch)
+        let enabledURL = try XCTUnwrap(
+            LiveWebSocketClient.buildWebSocketURL(baseURLString: "https://khuu.test", options: enabled)
+        )
+        let enabledQuery = enabledURL.query ?? ""
+        XCTAssertTrue(enabledQuery.contains("voiceMatch=0"))
+        XCTAssertTrue(enabledQuery.contains("autoClone=1"))
+        XCTAssertTrue(enabledQuery.contains("enVoiceId=v_me"))
+        XCTAssertTrue(enabledQuery.contains("thVoiceId=v_partner"))
+    }
+
+    func testReplayTTSGatesClonedVoiceAndIsolatesCacheByVoiceFlags() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.savedEnVoiceId = "v_me"
+        vm.settings.useSavedEnVoice = true
+        vm.settings.voiceAutoMatch = true
+        vm.settings.voiceCloningEnabled = false
+
+        let turn = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+
+        // Cloning OFF: activeSavedVoiceId returns nil even when useSavedEnVoice is true.
+        XCTAssertNil(vm.activeSavedVoiceId(for: .en))
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceAutoMatch, true)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .en)
+
+        // Same flags hit cache.
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+
+        // Toggling auto-match OFF must invalidate cache and send sourceLang=nil (default American).
+        vm.settings.voiceAutoMatch = false
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 2)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceAutoMatch, false)
+        XCTAssertNil(env.api.ttsRequests.last?.sourceLang)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+
+        // Enabling cloning (auto-match still OFF) invalidates cache again, sends voiceId and sourceLang.
+        vm.settings.voiceCloningEnabled = true
+        XCTAssertEqual(vm.activeSavedVoiceId(for: .en), "v_me")
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 3)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceAutoMatch, false)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .en)
+
+        // Repeat with identical flags hits cache.
+        await vm.replayTurn(turn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 3)
+
+        // Alternative phrasing uses the same gating and flag forwarding.
+        let beforeAlt = env.api.ttsRequests.count
+        vm.settings.partnerLanguage = .en
+        await vm.speakAlternativeText("สวัสดีค่ะ", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.count, beforeAlt + 1)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceAutoMatch, false)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+    }
+
+    func testManualVoiceTurnPassesVoiceAutoMatchAndWithholdsClonedVoiceWhenDisabled() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.savedEnVoiceId = "v_me"
+        vm.settings.useSavedEnVoice = true
+        vm.settings.voiceCloningEnabled = false
+        vm.settings.voiceAutoMatch = false
+
+        await vm.startManualTurn(for: .en)
+        env.ws.onDisconnected?("Socket closed")
+        try? await Task.sleep(for: .milliseconds(30))
+        vm.finishManualTurn()
+        for _ in 0..<50 {
+            if env.api.voiceTurnCallCount >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertNil(env.api.voiceTurnRequests.last?.voiceId)
+        XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, false)
+        for _ in 0..<50 {
+            if vm.liveState == .idle { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Enabling cloning + auto-match forwards both on the next manual fallback turn.
+        vm.settings.voiceCloningEnabled = true
+        vm.settings.voiceAutoMatch = true
+        await vm.startManualTurn(for: .en)
+        env.ws.onDisconnected?("Socket closed")
+        try? await Task.sleep(for: .milliseconds(30))
+        vm.finishManualTurn()
+        for _ in 0..<50 {
+            if env.api.voiceTurnCallCount >= 2 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.voiceTurnCallCount, 2)
+        XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceId, "v_me")
+        XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, true)
     }
 
 }
