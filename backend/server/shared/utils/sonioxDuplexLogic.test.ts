@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ECHO_DROP_MIN_SCORE,
+  ECHO_RELEASE_MIN_CHARS_TH,
   LANE_IDLE_FLUSH_MS,
   SonioxLanguageLaneRouter,
   SpokenAudioTurnSequencer,
@@ -290,6 +291,53 @@ test('echo tracker releases held captions as soon as same-language speech clearl
   assert.equal(h.dispatched.length, 1);
   assert.equal(h.dispatched[0]?.turn.text, 'ไม่อยากไปเพราะพรุ่งนี้ต้องทำงาน');
   assert.equal(h.captionsFor(h.dispatched[0]?.turnId ?? -1), 'ไม่อยากไปเพราะพรุ่งนี้ต้องทำงาน');
+});
+
+test('echo tracker releases held Thai captions at 6 chars once clearly diverging from playback', () => {
+  assert.equal(ECHO_RELEASE_MIN_CHARS_TH, 6);
+  const h = createRouterHarness({ withEchoTracker: true });
+  const tracker = h.tracker!;
+  tracker.noteOutputText(90, 'th', 'ไปกินข้าวกันมั้ยจ๊ะ');
+  tracker.noteAudioEmitted(90, 'th', 2000);
+
+  h.advance(400);
+  // 6-char Thai reply ("ไม่หิวแล้ว" = 9 compact chars, starts diverging immediately)
+  h.router.pushMessage({
+    tokens: [{ text: 'ไม่หิว', is_final: true, language: 'th' }],
+  });
+  // 6 Thai chars diverging from playback -> released promptly during echo-risk window
+  assert.ok(h.transcripts.length > 0);
+  assert.equal(h.captionsFor(1), 'ไม่หิว');
+  // ...whereas a 5-char Thai echo-risk fragment stays held until more evidence arrives
+  const hShort = createRouterHarness({ withEchoTracker: true });
+  hShort.tracker!.noteOutputText(90, 'th', 'ไปกินข้าวกันมั้ยจ๊ะ');
+  hShort.tracker!.noteAudioEmitted(90, 'th', 2000);
+  hShort.advance(400);
+  hShort.router.pushMessage({
+    tokens: [{ text: 'ไม่มา', is_final: true, language: 'th' }],
+  });
+  assert.equal(hShort.transcripts.length, 0);
+});
+
+test('short everyday Thai quick replies right after playback end survive echo drops', () => {
+  for (const phrase of ['หิว', 'ร้อน', 'เอา', 'ครับ', 'ค่ะ', 'เปล่า', 'ไม่รู้', 'อะไร', 'ดีมาก']) {
+    const h = createRouterHarness({ withEchoTracker: true });
+    const tracker = h.tracker!;
+    tracker.noteOutputText(96, 'th', 'คืนนี้อยากกินอะไรไหมครับ');
+    tracker.noteAudioEmitted(96, 'th', 1200);
+    h.advance(1200);
+    tracker.noteClientPlaybackEnded({ turnId: 96, hardwareTailMs: 150 });
+    h.advance(250);
+    h.router.pushMessage({
+      tokens: [
+        { text: phrase, is_final: true, language: 'th' },
+        { text: '<end>', is_final: true },
+      ],
+    });
+    assert.equal(h.echoDropped.length, 0, `Expected Thai quick reply "${phrase}" not to be echo-dropped`);
+    assert.equal(h.dispatched.length, 1, `Expected Thai quick reply "${phrase}" to dispatch`);
+    assert.equal(h.dispatched[0]?.turn.text, phrase);
+  }
 });
 
 test('echo tracker never holds the other language lane (English speaker during Thai playback)', () => {

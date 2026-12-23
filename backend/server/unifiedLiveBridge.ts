@@ -1734,7 +1734,7 @@ export async function connectUnifiedLiveBridge(
       enableReconnect: true,
       idleTimeoutMs: 15000,
       endpointLatencyAdjustmentLevel: 1,
-      endpointSensitivity: 0.2,
+      endpointSensitivity: 0.0,
       ...(devOverrides.maxEndpointDelayMs !== undefined
         ? { maxEndpointDelayMs: devConfig.maxEndpointDelayMs }
         : {}),

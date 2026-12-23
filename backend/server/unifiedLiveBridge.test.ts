@@ -3716,7 +3716,7 @@ test('Pro Live configures sampleRate/scene/glossary/pausePacing/diarization, pre
       0,
       'Clean STT memory refresh must NOT close the live session'
     );
-    assert.equal(startPayloads[1]?.max_endpoint_delay_ms, 1200);
+    assert.equal(startPayloads[1]?.max_endpoint_delay_ms, 1500);
     const ctx2 = startPayloads[1]?.context as {
       general?: Array<{ key: string; value: string }>;
       terms?: string[];
@@ -10033,8 +10033,9 @@ test('DevConfig: echoGuardEnabled=false & bargeInEnabled=false bypass echo/barge
     });
 
     assert.equal(sttStartPayloads.length, 1);
-    assert.equal(sttStartPayloads[0]?.max_endpoint_delay_ms, 1200);
-    assert.equal(sttStartPayloads[0]?.language_hints_strict, undefined);
+    assert.equal(sttStartPayloads[0]?.max_endpoint_delay_ms, 1500);
+    assert.equal(sttStartPayloads[0]?.language_hints_strict, true);
+    assert.equal(sttStartPayloads[0]?.endpoint_sensitivity, 0.0);
 
     // Hot-update: start with bargeInEnabled=true, then disable echoGuard & bargeIn + change maxEndpointDelayMs & languageHintsStrict + request session-only keys
     const ack = controller.updateDevConfig?.({

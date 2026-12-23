@@ -37,6 +37,8 @@ export const LANE_IDLE_FLUSH_MS = 1500;
 export const LANE_OTHER_ACTIVE_WINDOW_MS = 700;
 /** Held (echo-risk) captions are released early once this many compact chars clearly differ from playback. */
 export const ECHO_RELEASE_MIN_CHARS = 10;
+/** Thai chars are full syllables/words: 6 Thai chars is already 2+ words, so release promptly. */
+export const ECHO_RELEASE_MIN_CHARS_TH = 6;
 export const ECHO_RELEASE_MAX_SCORE = 0.3;
 /** A held turn whose text overlaps recent playback at least this much is dropped as speaker echo. */
 export const ECHO_DROP_MIN_SCORE = 0.55;
@@ -52,7 +54,7 @@ const BRIDGE_BLOCKED_FUNCTION_WORD_RE =
   /^(?:i|you|we|they|he|she|it|the|a|an|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|want|to|for|with|from|this|that|what|where|when|why|how|and|but|or|if|so|not|my|your|our|ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)$/i;
 const CROSS_LANE_ECHO_DROP_MIN_SCORE = 0.85;
 const SHORT_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|แป๊บ|แป๊บนึง|เดี๋ยว|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$/i;
 
 const BRIDGE_BLOCKED_THAI_REPLY_OR_CLAUSE_RE =
   /^(?:ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|สวัสดี|ขอบคุณ|ขอบคุณนะ|ขอโทษ|จริงเหรอ|เดี๋ยว|แล้ว|แต่|เพราะ|ถ้า|คือ|ไป|มา|กิน|ข้าว|กัน|ดู|ทำ|เอา|อยู่|มี|เป็น|จะ|ให้|อยาก|ต้อง|ว่า|ที่|ของ|กับ|และ|หรือ|ยัง|กำลัง|ผม|ฉัน|เค้า|เธอ|เรา|เขา|พี่|หนู|คุณ|มัน|นี่|นั่น|อันนี้|วันนี้|พรุ่งนี้|เมื่อวาน)$|(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง|เลย|จัง|สิ|เถอะ)$/;
@@ -1475,10 +1477,12 @@ export class SonioxLanguageLaneRouter {
       return;
     }
     st.buffer += text;
+    const minReleaseChars =
+      lane.id === 'th' ? ECHO_RELEASE_MIN_CHARS_TH : ECHO_RELEASE_MIN_CHARS;
     if (
       !echoGuard ||
       (!echoGuard.hasUnpopulatedAudio?.(lane.id, st.firstAt) &&
-        normalizeForEchoCompare(st.text).length >= ECHO_RELEASE_MIN_CHARS &&
+        normalizeForEchoCompare(st.text).length >= minReleaseChars &&
         echoGuard.echoScore(lane.id, st.text, st.firstAt) < ECHO_RELEASE_MAX_SCORE)
     ) {
       st.held = false;

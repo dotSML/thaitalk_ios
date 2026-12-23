@@ -356,7 +356,7 @@ function resolveDirectionalSourceTarget(
   }
 }
 
-export const SONIOX_MAX_ENDPOINT_DELAY_MS = 1200;
+export const SONIOX_MAX_ENDPOINT_DELAY_MS = 1500;
 export const SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS = 2100;
 export const SONIOX_CONTEXT_MAX_TERMS = 48;
 export const SONIOX_CONTEXT_MAX_CHARS = 7800;
@@ -435,6 +435,13 @@ export function buildSonioxLiveStartConfig(
       key: 'tone',
       value: params.tone,
     },
+    {
+      key: 'languages',
+      value:
+        params.partnerLang === 'et'
+          ? 'spoken Thai (colloquial and polite) and spoken Estonian'
+          : 'spoken Thai (colloquial and polite) and spoken English',
+    },
   ];
   if (scenePreset !== 'everyday') {
     general.push({
@@ -492,16 +499,12 @@ export function buildSonioxLiveStartConfig(
   }
 
   const isAuto = params.turnMode === 'auto';
-  // Lock `language_hints_strict: true` for ALL single-language directional streams
-  // (manual PTT and directional Auto Live) to stop Estonian/English drift into third languages.
-  // Keep it OFF for bidirectional `['th', partnerLang]` Auto Live where multi-language strict
-  // mode degrades LID and forces ambient noise into hinted words.
-  const useStrictLanguageHint =
-    params.languageHintsStrict === 'on'
-      ? true
-      : params.languageHintsStrict === 'off'
-      ? false
-      : Boolean(directional);
+  // Lock `language_hints_strict: true` by default for ALL streams, including bidirectional
+  // `['th', partnerLang]` Auto Live: official Soniox stt-rt-v6 guidance for bilingual
+  // two-way live sessions is strict hints so tonal/soft Thai never drifts across 60+
+  // languages (mis-tagged Lao/Vietnamese/Burmese/Chinese or short English misfires).
+  // Explicit `languageHintsStrict: 'off'` remains available as an override.
+  const useStrictLanguageHint = params.languageHintsStrict === 'off' ? false : true;
   const sampleRate: 8000 | 16000 = params.sampleRate === 8000 ? 8000 : 16000;
   const maxEndpointDelayMs =
     typeof params.maxEndpointDelayMs === 'number' &&
@@ -520,7 +523,7 @@ export function buildSonioxLiveStartConfig(
     typeof params.endpointSensitivity === 'number' &&
     Number.isFinite(params.endpointSensitivity)
       ? Math.max(-1, Math.min(1, params.endpointSensitivity))
-      : 0.2;
+      : 0.0;
   const idleTimeoutMs =
     typeof params.idleTimeoutMs === 'number' &&
     Number.isFinite(params.idleTimeoutMs)
@@ -646,7 +649,7 @@ const OPENING_BUFFER_META_RISK_PREFIX_RE =
   /^(?:[["'“”‘’„<]|(?:translation|translated|meaning|note|tõlge)\b|(?:this|the|in|sure|i|it|let\s+me|hmm|wait|as\s+an|here(?:'s|\s+is)|please|sorry|there\s+is)\b|คำว่า|tai\s+keeles|sõna\b)/i;
 
 const STANDALONE_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|สวัสดี|จริงเหรอ|อร่อย|อร่อยมาก|ja|jah|jaa|ei|ei tea|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|สวัสดี|จริงเหรอ|อร่อย|อร่อยมาก|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|แป๊บ|แป๊บนึง|เดี๋ยว|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|ja|jah|jaa|ei|ei tea|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?]*$/i;
 
 const NUMERIC_OR_CURRENCY_COPY_THROUGH_RE =
   /^[฿$€£¥\s]*(?:[0-9\u0E50-\u0E59]+(?:[.,:/-][0-9\u0E50-\u0E59]+)*)(?:\s*(?:%|฿|\$|€|£|¥|thb|usd|eur|am|pm))?[.!?]*$/i;
@@ -1808,17 +1811,17 @@ export class SonioxLiveTurnAssembler {
 
 // Non-lexical hesitation noises dropped unconditionally in Auto Live
 const STANDALONE_HESITATION_FILLER_RE =
-  /^(?:uh+|um+|er+|err+|hm+|hmm+|mm+|ah+|oh+|เอ่อ+|อ่า+|ฮึ|อะ|อ่ะ|ee+|öö+|äh+)[.!?…]*$/i;
+  /^(?:uh+|um+|er+|err+|hm+|hmm+|mm+|ah+|oh+|เอ่อ+|อ่า+|ฮึ|ee+|öö+|äh+)[.!?…]*$/i;
 
 export function isStandaloneHesitationFiller(cleanedText: string): boolean {
   const trimmed = cleanedText.replace(/\s+/g, ' ').trim();
   return STANDALONE_HESITATION_FILLER_RE.test(trimmed);
 }
 
-// Natural Thai/English conversational backchannels ("เออ" = yeah/right, "อือ/อืม", "หืม?", "uh-huh"):
-// only drop when calibrated ASR confidence is low (< 0.65), preserving clear spoken replies.
+// Natural Thai/English conversational backchannels ("เออ" = yeah/right, "อือ/อืม", "หืม?", "อะ/อ่ะ", "uh-huh"):
+// only drop when calibrated ASR confidence is low, preserving clear spoken replies.
 const STANDALONE_BORDERLINE_BACKCHANNEL_RE =
-  /^(?:mhm|uh-huh|huh|อืม+|อือ+|เออ+|หืม+|noh)[.!?…]*$/i;
+  /^(?:mhm|uh-huh|huh|อืม+|อือ+|เออ+|หืม+|อะ+|อ่ะ+|noh)[.!?…]*$/i;
 
 export interface AutoNoiseFragmentOptions {
   minConfidenceFloor?: number;
@@ -1934,7 +1937,9 @@ export function isLowConfidenceAutoNoiseFragment(
       !STANDALONE_QUICK_REPLY_RE.test(trimmed) &&
       STANDALONE_BORDERLINE_BACKCHANNEL_RE.test(trimmed)
     ) {
-      return calibratedConf < 0.65;
+      // Clear spoken Thai affirmations ("อืม", "เออ" = yeah/right) are common genuine replies:
+      // use a gentler confidence floor than Latin backchannels.
+      return calibratedConf < (inferredLang === 'th' ? 0.5 : 0.65);
     }
     const customFloor =
       typeof effectiveOptions?.minConfidenceFloor === 'number' &&
@@ -1944,18 +1949,22 @@ export function isLowConfidenceAutoNoiseFragment(
     if (customFloor !== undefined && customFloor <= 0) {
       return false;
     }
+    // 2–4 Thai chars are full meaningful words ("ไป", "หิว", "ร้อน", "เอา", "ดี"),
+    // so Thai short fragments get gentler floors than Latin ultra-short misfires.
+    const defaultQuickReplyFloor = inferredLang === 'th' ? 0.34 : 0.38;
+    const defaultUltraShortFloor = inferredLang === 'th' ? 0.38 : 0.45;
     const quickReplyFloor =
       customFloor === undefined
-        ? 0.38
+        ? defaultQuickReplyFloor
         : customFloor < 0.32
         ? customFloor
-        : Math.max(0.38, customFloor);
+        : Math.max(defaultQuickReplyFloor, customFloor);
     const ultraShortFloor =
       customFloor === undefined
-        ? 0.45
+        ? defaultUltraShortFloor
         : customFloor < 0.32
         ? customFloor
-        : Math.max(0.45, customFloor);
+        : Math.max(defaultUltraShortFloor, customFloor);
     const shortFloor =
       customFloor === undefined
         ? 0.38

@@ -79,15 +79,22 @@ test('buildSonioxLiveStartConfig builds two-way auto live config with Estonian a
   assert.equal(cfg.sample_rate, 16000);
   assert.equal(cfg.num_channels, 1);
   assert.deepEqual(cfg.language_hints, ['th', 'et']);
-  assert.equal(cfg.language_hints_strict, undefined);
+  assert.equal(cfg.language_hints_strict, true);
   assert.equal(cfg.enable_language_identification, true);
   assert.equal(cfg.enable_endpoint_detection, true);
-  assert.equal(cfg.max_endpoint_delay_ms, 1200);
+  assert.equal(cfg.max_endpoint_delay_ms, 1500);
   assert.equal(cfg.enable_agent_text_input, true);
   assert.equal(cfg.enable_reconnect, true);
   assert.equal(cfg.idle_timeout_ms, 15000);
   assert.equal(cfg.endpoint_latency_adjustment_level, 1);
-  assert.equal(cfg.endpoint_sensitivity, 0.2);
+  assert.equal(cfg.endpoint_sensitivity, 0.0);
+  assert.ok(
+    cfg.context?.general?.some(
+      (g) =>
+        g.key === 'languages' &&
+        g.value === 'spoken Thai (colloquial and polite) and spoken Estonian'
+    )
+  );
   assert.equal(cfg.translation, undefined);
   assert.ok(cfg.context?.terms?.includes('Mart'));
   assert.ok(cfg.context?.terms?.includes('Ploy'));
@@ -139,7 +146,7 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
     assert.equal(cfg.language_hints_strict, true);
     assert.equal(cfg.enable_endpoint_detection, false);
 
-    // Single-language directional Auto Live ALSO enables strict hints (only bidirectional Auto Live omits strict)
+    // Single-language directional Auto Live ALSO enables strict hints
     const autoCfg = buildSonioxLiveStartConfig({
       direction: item.direction,
       partnerLang: item.partnerLang,
@@ -150,18 +157,27 @@ test('buildSonioxLiveStartConfig locks all four manual directions to strict sing
     assert.equal(autoCfg.enable_endpoint_detection, true);
   }
 
-  // Bidirectional Auto Live keeps language_hints_strict OFF
+  // Bidirectional Auto Live ALSO enables strict bilingual hints (Soniox stt-rt-v6 official
+  // guidance for two-way ['th', partnerLang] sessions) unless explicitly overridden 'off'
   const biAutoCfg = buildSonioxLiveStartConfig({
     direction: 'auto',
     partnerLang: 'et',
     turnMode: 'auto',
     tone: 'couple',
   });
-  assert.equal(biAutoCfg.language_hints_strict, undefined);
+  assert.equal(biAutoCfg.language_hints_strict, true);
+  const biAutoStrictOffCfg = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    languageHintsStrict: 'off',
+  });
+  assert.equal(biAutoStrictOffCfg.language_hints_strict, undefined);
 });
 
 test('SONIOX_MAX_ENDPOINT_DELAY_MS stays inside Soniox 500..3000ms bounds', () => {
-  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_MS, 1200);
+  assert.equal(SONIOX_MAX_ENDPOINT_DELAY_MS, 1500);
 });
 
 test('SonioxLiveTurnAssembler emits only finalized deltas and completes on <end> in auto mode', () => {
@@ -1804,18 +1820,27 @@ test('isLowConfidenceAutoNoiseFragment splits hesitation fillers from confidence
   assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'อ่า'), true);
   assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'ฮึ'), true);
 
-  // Borderline conversational backchannels: dropped on low conf (<0.65), preserved on clear speech
+  // Borderline conversational backchannels: dropped on low conf, preserved on clear speech.
+  // Thai backchannels use a gentler 0.50 floor so clear spoken "เออ/อืม" (yeah/right) survive.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.45 }, 'auto', 'เออ'),
+    true
+  );
   assert.equal(
     isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.52 }, 'auto', 'เออ'),
-    true
+    false
   );
   assert.equal(
     isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.88 }, 'auto', 'เออ'),
     false
   );
   assert.equal(
-    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.5 }, 'auto', 'อืม'),
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.45 }, 'auto', 'อืม'),
     true
+  );
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.5 }, 'auto', 'อืม'),
+    false
   );
   assert.equal(
     isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.85 }, 'auto', 'อืม'),
@@ -1830,10 +1855,15 @@ test('isLowConfidenceAutoNoiseFragment splits hesitation fillers from confidence
     false
   );
 
-  // Restored 9fde122 thresholds: 0.38 quick replies, 0.38 <=10c, 0.32 general
+  // Restored 9fde122 thresholds with Thai-aware floors:
+  // Thai quick replies 0.34, Thai ultra-short 0.38, <=10c 0.38, general 0.32
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.33 }, 'auto', 'ใช่'),
+    true
+  );
   assert.equal(
     isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.34 }, 'auto', 'ใช่'),
-    true
+    false
   );
   assert.equal(
     isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.36 }, 'auto', 'ไปกินข้าว'),
@@ -1870,8 +1900,95 @@ test('isStandaloneHesitationFiller matches bare fillers only and never real shor
   ]) {
     assert.equal(isStandaloneHesitationFiller(filler), true, `filler: ${filler}`);
   }
-  for (const reply of ['yes', 'why', 'ครับ', 'no', 'ok', 'เออ', 'อืม', 'uh-huh']) {
+  for (const reply of ['yes', 'why', 'ครับ', 'no', 'ok', 'เออ', 'อืม', 'uh-huh', 'อะ', 'อ่ะ']) {
     assert.equal(isStandaloneHesitationFiller(reply), false, `reply: ${reply}`);
+  }
+});
+
+test('Thai pickup: everyday short Thai replies/replies survive and Thai short floors are gentler', () => {
+  // Everyday short spoken Thai replies survive moderate ASR confidence (quickReplyFloor 0.34)
+  for (const phrase of [
+    'หิว',
+    'ร้อน',
+    'เอา',
+    'ครับ',
+    'ค่ะ',
+    'เปล่า',
+    'ไม่รู้',
+    'ดีมาก',
+    'อะไร',
+    'อะไรนะ',
+    'ทำไม',
+    'เมื่อไหร่',
+    'เท่าไหร่',
+    'กี่โมง',
+    'ไม่เป็นไร',
+    'เดี๋ยว',
+    'ไปกัน',
+    'มาแล้ว',
+    'ไม่เอา',
+    'อันนี้',
+    'ตรงนี้',
+    'ที่ไหน',
+    'หิวแล้ว',
+    'อิ่ม',
+    'หนาว',
+    'เหนื่อย',
+    'ง่วง',
+    'รักนะ',
+    'คิดถึง',
+    'รู้แล้ว',
+    'เข้าใจ',
+    'ดี',
+    'สวย',
+    'น่ารัก',
+    'เก่ง',
+    'เผ็ด',
+    'หวาน',
+    'เค็ม',
+    'เปรี้ยว',
+    'จริง',
+    'จริงดิ',
+    'จริงอ่ะ',
+    'เหรอ',
+    'ไปไหม',
+    'ไปมั้ย',
+    'เอาไหม',
+    'เอามั้ย',
+  ]) {
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.35 }, 'auto', phrase),
+      false,
+      `Expected Thai quick reply "${phrase}" to survive at 0.35`
+    );
+  }
+
+  // Non-listed ultra-short Thai words use 0.38 floor instead of the Latin 0.45 cliff
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.39 }, 'auto', 'หนู'),
+    false
+  );
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.39 }, 'auto', 'ไป'),
+    false
+  );
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.37 }, 'auto', 'หนู'),
+    true
+  );
+
+  // Thai borderline backchannels (อะ/อ่ะ/เออ/อืม) survive clear speech at >= 0.50
+  for (const phrase of ['อะ', 'อ่ะ', 'เออ', 'อืม', 'อือ']) {
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.55 }, 'auto', phrase),
+      false,
+      `Expected Thai backchannel "${phrase}" to survive at 0.55`
+    );
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.45 }, 'auto', phrase),
+      true,
+      `Expected low-confidence Thai backchannel "${phrase}" to drop at 0.45`
+    );
   }
 });
 
@@ -2148,9 +2265,16 @@ test('buildSonioxLiveStartConfig supports sampleRate 8000, scenePreset, sessionG
   assert.equal(cfg.sample_rate, 8000);
   assert.equal(cfg.max_endpoint_delay_ms, SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS);
   assert.equal(cfg.enable_speaker_diarization, true);
-  assert.equal(cfg.language_hints_strict, undefined);
+  assert.equal(cfg.language_hints_strict, true);
   assert.ok(cfg.context?.general?.some((g) => g.key === 'scene' && g.value === 'dining'));
   assert.ok(cfg.context?.general?.some((g) => g.key === 'domain' && /restaurant dining/i.test(g.value)));
+  assert.ok(
+    cfg.context?.general?.some(
+      (g) =>
+        g.key === 'languages' &&
+        g.value === 'spoken Thai (colloquial and polite) and spoken English'
+    )
+  );
   assert.ok(cfg.context?.terms?.includes('Som Tam'));
   assert.ok(cfg.context?.terms?.includes('Thonglor'));
   assert.ok(cfg.context?.terms?.includes('BTS Asok'));
