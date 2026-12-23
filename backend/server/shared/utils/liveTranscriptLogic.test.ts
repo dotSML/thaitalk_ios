@@ -4,6 +4,7 @@ import {
   CONFIDENCE_GATED_BOH_RE,
   HARD_NON_SPEECH_PHANTOM_RE,
   deloopTranscript,
+  detectPrimaryLanguage,
   isConfidenceGatedPhantom,
   isForeignOrNoiseHallucination,
   isRepeatedTokenHallucinationLoop,
@@ -185,4 +186,18 @@ test('isShortTurnRatePhantom drops < 2000ms impossible-rate bursts at low calibr
 
   // Normal short Thai reply in 700ms at 0.65 -> survives!
   assert.equal(isShortTurnRatePhantom('หิวมากเลย', 700, 0.65, 'th'), false);
+});
+
+test('detectPrimaryLanguage treats Thai-matrix speech with English loanwords as Thai for Estonian partners', () => {
+  // With partnerLang 'et', English function words/loanwords must not flip Thai speech to Estonian.
+  assert.equal(detectPrimaryLanguage('ไป The Mall กัน', 'et'), 'th');
+  assert.equal(detectPrimaryLanguage('ไป the mall กัน', 'et'), 'th');
+  assert.equal(detectPrimaryLanguage('for you นะ', 'et'), 'th');
+  assert.equal(detectPrimaryLanguage('order Grab Food มั้ย', 'et'), 'th');
+  // Genuine Estonian still detects as partner language.
+  assert.equal(detectPrimaryLanguage('Kas sa tuled täna?', 'et'), 'et');
+  assert.equal(detectPrimaryLanguage('Ma lähen koju', 'et'), 'et');
+  // English partner behavior remains intact.
+  assert.equal(detectPrimaryLanguage('ไป The Mall กัน', 'en'), 'th');
+  assert.equal(detectPrimaryLanguage('I think we should go', 'en'), 'en');
 });

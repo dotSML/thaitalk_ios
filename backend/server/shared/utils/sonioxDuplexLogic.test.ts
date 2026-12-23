@@ -17,6 +17,7 @@ import type { CompletedSonioxTurn } from './sonioxLiveLogic.ts';
 
 function createRouterHarness(opts?: {
   direction?: 'auto' | 'en-to-th';
+  partnerLang?: 'en' | 'et';
   turnMode?: 'auto' | 'manual';
   withEchoTracker?: boolean;
 }) {
@@ -34,7 +35,7 @@ function createRouterHarness(opts?: {
 
   const router = new SonioxLanguageLaneRouter({
     direction: opts?.direction ?? 'auto',
-    partnerLang: 'en',
+    partnerLang: opts?.partnerLang ?? 'en',
     turnMode: opts?.turnMode ?? 'auto',
     echoGuard: tracker,
     now,
@@ -1297,6 +1298,67 @@ test('SonioxLanguageLaneRouter bridges embedded Thai nouns inside EN turns, keep
     ],
   });
   assert.equal(hThirdLang.dispatched.length, 0);
+});
+
+test('Estonian partner keeps English loanwords and Finnish-mis-tagged Latin tokens while dropping foreign scripts, and short ET replies do not trigger echo oscillation', () => {
+  // Estonians mix English brands/loanwords and Soniox mis-tags Estonian as Finnish.
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Bolt', is_final: true, language: 'en', confidence: 0.2 },
+      'et'
+    ),
+    false
+  );
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Tere', is_final: true, language: 'fi', confidence: 0.2 },
+      'et'
+    ),
+    false
+  );
+  // Truly foreign scripts / non-Latin third languages still drop.
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Привет', is_final: true, language: 'ru', confidence: 0.99 },
+      'et'
+    ),
+    true
+  );
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'مرحبا', is_final: true, language: 'ar', confidence: 0.99 },
+      'et'
+    ),
+    true
+  );
+  // Non-exempt third-language Latin token still gated on low confidence.
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Gracias', is_final: true, language: 'es', confidence: 0.4 },
+      'et'
+    ),
+    true
+  );
+
+  const hEt = createRouterHarness({ partnerLang: 'et' });
+  hEt.router.pushMessage({
+    tokens: [
+      { text: 'Bolt ', is_final: true, language: 'en', confidence: 0.3 },
+      { text: 'tuleb', is_final: true, language: 'fi', confidence: 0.3 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(hEt.dispatched.length, 1);
+  assert.equal(hEt.dispatched[0]?.lane, 'partner');
+  assert.equal(hEt.dispatched[0]?.turn.text, 'Bolt tuleb');
+
+  // Short ET quick replies are exempt from consecutive-turn echo oscillation.
+  assert.equal(detectEchoOscillation('Kas sa palun tuled?', 'palun', 1500), false);
+  assert.equal(detectEchoOscillation('Oota mind', 'oota', 1500), false);
+  assert.equal(detectEchoOscillation('Mis see on?', 'mis', 1500), false);
+  assert.equal(detectEchoOscillation('Halba mõtet', 'halba', 1500), false);
+  assert.equal(detectEchoOscillation('Noh olgu', 'noh', 1500), false);
+  assert.equal(detectEchoOscillation('Mhm', 'mhm', 1500), false);
 });
 
 test('SpokenOutputEchoTracker calibrates raw confidence and detectEchoOscillation catches consecutive-turn feedback loops', () => {

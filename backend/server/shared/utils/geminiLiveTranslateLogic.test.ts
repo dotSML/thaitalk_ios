@@ -121,7 +121,9 @@ test('Gemini Live Translate resolves polite particle from active speaker gender 
     register: 'polite',
     speakerGender: 'neutral',
   });
-  assert.match(neutralDefault, /Polite particle: ค่ะ\./);
+  assert.doesNotMatch(neutralDefault, /Polite particle: ค่ะ\./);
+  assert.doesNotMatch(neutralDefault, /Polite particle: ครับ\./);
+  assert.match(neutralDefault, /neutral consistent polite endings/);
 
   const neutralWithKha = buildGeminiLiveTranslateInstruction({
     targetLanguageCode: 'th',
@@ -131,4 +133,68 @@ test('Gemini Live Translate resolves polite particle from active speaker gender 
     speakerGender: 'neutral',
   });
   assert.match(neutralWithKha, /Polite particle: ค่ะ\./);
+});
+
+test('Gemini Live Translate treats an untouched default casual/none profile as neutral so polite tone still applies', () => {
+  const untouched = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'casual',
+    politeParticle: 'none',
+    speakerGender: 'male',
+  });
+  assert.match(untouched, /Register: polite/);
+  assert.match(untouched, /Polite particle: ครับ\./);
+  assert.doesNotMatch(untouched, /Polite particle: none\./);
+});
+
+test('Gemini Live Translate adds Estonian source lock, ET accuracy guidance, relationship policy, scene, session glossary, and speaker memory', () => {
+  const instruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    sourceLang: 'et',
+    tone: 'polite',
+    relationshipPreset: 'elder',
+    speakerGender: 'female',
+    scenePreset: 'dining',
+    sessionGlossary: 'Bolt, Kadriorg, ส้มตำ',
+    speakerMemory: {
+      vocabulary: ['Kadriorg', 'Ploy'],
+      corrections: [{ id: 'c1', heard: 'soome', meant: 'Eesti', lang: 'et' }],
+    },
+    enSpeakerName: 'Mart',
+    thSpeakerName: 'Ploy',
+  });
+  assert.match(
+    instruction,
+    /Input audio is strictly Estonian or Thai\. Never interpret Estonian as Finnish, English, Swedish, or any other language\./
+  );
+  assert.match(instruction, /ä\/ö\/ü\/õ\/š\/ž/);
+  assert.match(instruction, /never use Finnish forms like minä, sinä, or kyllä/i);
+  assert.match(instruction, /sina\/sinu vs teie\/teid/);
+  assert.match(instruction, /ma, sa, ei viitsi, noh, vä/);
+  assert.match(instruction, /24-hour Estonian time/);
+  assert.match(instruction, /subtracting 543/);
+  assert.match(instruction, /Preserve English brands and loanwords/);
+  assert.match(instruction, /Relationship preset \(elder, female speaker\)/);
+  assert.match(instruction, /Scene: dining\./);
+  assert.match(instruction, /Session glossary terms: Bolt, Kadriorg, ส้มตำ\./);
+  assert.match(instruction, /Kadriorg, Ploy/);
+  assert.match(instruction, /"soome" → "Eesti"/);
+  assert.match(instruction, /Speakers: Ploy and Mart\./);
+});
+
+test('Gemini Live Translate omits Thai polite particle line for non-Thai target and uses Estonian relationship policy', () => {
+  const instruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'et',
+    sourceLang: 'th',
+    tone: 'polite',
+    register: 'polite',
+    politeParticle: 'khrap',
+    relationshipPreset: 'elder',
+    speakerGender: 'male',
+  });
+  assert.match(instruction, /Translate only into Estonian\./);
+  assert.match(instruction, /Input audio is strictly Estonian or Thai/);
+  assert.match(instruction, /Estonian address form: use teie\/teid\/teile/);
+  assert.doesNotMatch(instruction, /Polite particle:/);
 });

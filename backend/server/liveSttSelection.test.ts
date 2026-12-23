@@ -7,6 +7,7 @@ import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 import type { SonioxLiveBridgeController } from './liveBridgeTypes.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import { buildLiveSessionModelName } from './shared/utils/liveModels.ts';
+import { resolveGeminiTranscribeLanguageCodes } from './liveSttSession.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -83,6 +84,29 @@ function mockController(model: string): SonioxLiveBridgeController {
     close: () => {},
   };
 }
+
+test('resolveGeminiTranscribeLanguageCodes sends Estonian + Thai hints in auto and locks directional sessions to source language', () => {
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('auto', 'et'), [
+    'et-EE',
+    'th-TH',
+  ]);
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('auto', 'en'), [
+    'en-US',
+    'th-TH',
+  ]);
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('et-to-th', 'et'), [
+    'et-EE',
+  ]);
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('en-to-th', 'en'), [
+    'en-US',
+  ]);
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('th-to-en', 'en'), [
+    'th-TH',
+  ]);
+  assert.deepEqual(resolveGeminiTranscribeLanguageCodes('th-to-et', 'et'), [
+    'th-TH',
+  ]);
+});
 
 test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without requiring Soniox', async () => {
   const prevDisable = process.env.DISABLE_GEMINI_LIVE_DUPLEX;

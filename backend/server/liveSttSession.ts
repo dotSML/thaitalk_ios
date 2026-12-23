@@ -23,9 +23,12 @@ export function resolveGeminiTranscribeLanguageCodes(
   direction: LiveDirection,
   partnerLang: PartnerLanguage
 ): string[] {
-  if (direction === 'auto') return [];
   const partnerCode = partnerLang === 'et' ? 'et-EE' : 'en-US';
-  return [partnerCode, 'th-TH'];
+  if (direction === 'auto') return [partnerCode, 'th-TH'];
+  if (direction === 'en-to-th' || direction === 'et-to-th') {
+    return [partnerCode];
+  }
+  return ['th-TH'];
 }
 
 export async function connectLiveSttSession(

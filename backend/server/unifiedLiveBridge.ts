@@ -78,6 +78,7 @@ import {
 import {
   SonioxSessionContextTracker,
   buildSonioxLiveStartConfig,
+  computeThirdLangRatio,
   isLowConfidenceAutoNoiseFragment,
   isStandaloneHesitationFiller,
   resolveLaneAwareTurnLanguages,
@@ -1977,16 +1978,32 @@ export async function connectUnifiedLiveBridge(
         langs.sourceLang,
         { confidenceThreshold: devConfig.phantomFilterConfidence }
       );
+    const noiseGateTurn =
+      params.partnerLang === 'et' && Array.isArray(turn.tokens)
+        ? {
+            ...turn,
+            thirdLangRatio: computeThirdLangRatio(
+              turn.tokens,
+              params.partnerLang
+            ),
+          }
+        : turn;
     const isLowConfNoise =
       !isForeignOrNoise &&
       !isRatePhantom &&
-      isLowConfidenceAutoNoiseFragment(turn, params.turnMode, cleanedOriginal, {
-        ...(devOverrides.asrMinConfidenceFloor !== undefined
-          ? { minConfidenceFloor: devConfig.asrMinConfidenceFloor }
-          : {}),
-        enableRatePhantomGate: devConfig.enableRatePhantomGate,
-        phantomFilterConfidence: devConfig.phantomFilterConfidence,
-      });
+      isLowConfidenceAutoNoiseFragment(
+        noiseGateTurn,
+        params.turnMode,
+        cleanedOriginal,
+        {
+          ...(devOverrides.asrMinConfidenceFloor !== undefined
+            ? { minConfidenceFloor: devConfig.asrMinConfidenceFloor }
+            : {}),
+          enableRatePhantomGate: devConfig.enableRatePhantomGate,
+          phantomFilterConfidence: devConfig.phantomFilterConfidence,
+          partnerLang: params.partnerLang,
+        }
+      );
     const isHesitationFiller =
       !isForeignOrNoise &&
       !isRatePhantom &&

@@ -427,9 +427,9 @@ export function detectPrimaryLanguage(
   // Thai script is compact and unspaced; when Thai grammar/particles frame English loanwords
   // without an English/Estonian sentence structure, classify the matrix utterance as Thai.
   const hasPartnerFunctionWord =
-    EN_FUNCTION_WORD_REGEX.test(text) ||
-    LOWERCASE_THE_REGEX.test(text) ||
-    (partnerLang === 'et' && ET_FUNCTION_WORD_REGEX.test(text));
+    partnerLang === 'et'
+      ? ET_FUNCTION_WORD_REGEX.test(text)
+      : EN_FUNCTION_WORD_REGEX.test(text) || LOWERCASE_THE_REGEX.test(text);
   if (
     thaiMatches >= 2 &&
     THAI_GRAMMAR_MARKER_REGEX.test(text) &&

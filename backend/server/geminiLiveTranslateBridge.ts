@@ -406,9 +406,7 @@ export async function connectGeminiLiveTranslateBridge(
     evaluateLiveOutputGate({
       outputText: slot.currentOutputText,
       sourceText: slot.currentInputText,
-      // Preserve prior translate-session behavior: source transcript is used
-      // for echo/parrot checks, while guardrail length/script checks run on output alone.
-      guardrailSourceText: '',
+      guardrailSourceText: slot.currentInputText || '',
       targetLang: slot.targetLang,
       partnerLang: params.partnerLang,
       isFinal,
@@ -619,7 +617,7 @@ export async function connectGeminiLiveTranslateBridge(
               shouldReleaseLiveOutputBuffer({
                 outputText: slot.currentOutputText,
                 sourceText: slot.currentInputText,
-                guardrailSourceText: '',
+                guardrailSourceText: slot.currentInputText || '',
                 targetLang: slot.targetLang,
                 partnerLang: params.partnerLang,
                 knownTerms: slotKnownTerms(),
@@ -784,16 +782,23 @@ export async function connectGeminiLiveTranslateBridge(
       }
       const instruction = buildGeminiLiveTranslateInstruction({
         targetLanguageCode: slot.targetLang,
+        sourceLang: slot.targetLang === 'th' ? params.partnerLang : 'th',
         tone: params.tone,
         speakerGender:
           slot.targetLang === 'th'
             ? params.enSpeakerGender
             : params.thSpeakerGender,
+        speakerMemory: params.speakerMemory,
+        sessionGlossary: params.sessionGlossary,
+        scenePreset: params.scenePreset,
+        enSpeakerName: params.enSpeakerName,
+        thSpeakerName: params.thSpeakerName,
         ...(params.partnerProfile
           ? {
               register: params.partnerProfile.register,
               politeParticle: params.partnerProfile.politeParticle,
               glossary: params.partnerProfile.customGlossary,
+              relationshipPreset: params.partnerProfile.relationshipPreset,
             }
           : {}),
       });

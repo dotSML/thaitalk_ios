@@ -57,6 +57,12 @@ export function buildGeminiLiveNativeS2SInstruction(
     'Do not repeat or translate your own voice or speaker echo. Ignore background noise and chatter that is not directed at the conversation.',
     'Preserve names, numbers, dates, prices, medical details, and intent exactly. Do not invent details.',
     `Tone/register: ${params.tone}. Scene: ${params.scenePreset || 'everyday'}.`,
+    ...(params.partnerLang === 'et'
+      ? [
+          'Input audio is strictly Estonian or Thai. Never interpret Estonian as Finnish, English, Swedish, or any other language.',
+          'Estonian <-> Thai accuracy: write idiomatic spoken Estonian with ä/ö/ü/õ/š/ž; never use Finnish forms (minä, sinä, kyllä). Respect sina/sinu vs teie/teid and keep everyday colloquial Estonian (ma, sa, ei viitsi, noh, vä) natural. Convert Thai clock times to 24-hour Estonian time and Thai Buddhist-era years (พ.ศ.) to Gregorian by subtracting 543. Preserve English brands and loanwords (Bolt, Wi-Fi, check-in) exactly.',
+        ]
+      : []),
   ];
 
   const memory = params.speakerMemory;
@@ -114,5 +120,8 @@ export function resolveGeminiLiveNativeLanguageCodes(
 ): string[] {
   if (direction === 'auto') return [];
   const partnerCode = partnerLang === 'et' ? 'et-EE' : 'en-US';
-  return [partnerCode, 'th-TH'];
+  if (direction === 'en-to-th' || direction === 'et-to-th') {
+    return [partnerCode];
+  }
+  return ['th-TH'];
 }

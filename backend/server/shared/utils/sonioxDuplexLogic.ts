@@ -52,7 +52,7 @@ const BRIDGE_BLOCKED_FUNCTION_WORD_RE =
   /^(?:i|you|we|they|he|she|it|the|a|an|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|want|to|for|with|from|this|that|what|where|when|why|how|and|but|or|if|so|not|my|your|our|ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)$/i;
 const CROSS_LANE_ECHO_DROP_MIN_SCORE = 0.85;
 const SHORT_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea)[.!?？]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$/i;
 
 const BRIDGE_BLOCKED_THAI_REPLY_OR_CLAUSE_RE =
   /^(?:ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|สวัสดี|ขอบคุณ|ขอบคุณนะ|ขอโทษ|จริงเหรอ|เดี๋ยว|แล้ว|แต่|เพราะ|ถ้า|คือ|ไป|มา|กิน|ข้าว|กัน|ดู|ทำ|เอา|อยู่|มี|เป็น|จะ|ให้|อยาก|ต้อง|ว่า|ที่|ของ|กับ|และ|หรือ|ยัง|กำลัง|ผม|ฉัน|เค้า|เธอ|เรา|เขา|พี่|หนู|คุณ|มัน|นี่|นั่น|อันนี้|วันนี้|พรุ่งนี้|เมื่อวาน)$|(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง|เลย|จัง|สิ|เถอะ)$/;
@@ -83,6 +83,17 @@ export function isStrayThirdLanguageNoiseToken(
     .slice(0, 2);
   if (!lang || lang === 'th' || lang === partnerLang) {
     return false;
+  }
+  if (partnerLang === 'et') {
+    // Estonian speakers routinely mix English brands/loanwords (Bolt, Wi-Fi,
+    // check-in) and Soniox's low-resource LID often tags Estonian words as
+    // Finnish. Keep those Latin-script tokens on the Estonian side.
+    if (lang === 'en') return false;
+    if (lang === 'fi' && LATIN_LETTER_RE.test(text)) return false;
+    // Truly foreign scripts (Cyrillic/Arabic/CJK/etc.) or non-Latin third
+    // languages remain stray noise even at high token confidence.
+    const hasLetters = /\p{L}/u.test(text);
+    if (hasLetters && !/\p{Script=Latin}/u.test(text)) return true;
   }
   if (typeof tok.confidence !== 'number' || !Number.isFinite(tok.confidence)) {
     return false;

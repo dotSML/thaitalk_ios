@@ -16066,3 +16066,115 @@ test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral en
     await harness.close();
   }
 });
+
+test('Unified Live Bridge keeps Estonian Auto Live turns tagged fi/en on Latin tokens and routes them et -> th', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const streamCalls: StreamLiveTextTranslationParams[] = [];
+    const completes: Array<{
+      turnId: number;
+      empty: boolean | undefined;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_et_latin_tags',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({ turnId, empty, meta }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      streamTextTranslation: async (p) => {
+        streamCalls.push(p);
+        const out =
+          'สวัสดีครับ ยินดีที่ได้รู้จักครับ วันนี้อากาศดีมากเลยนะครับ';
+        p.onTextDelta(out);
+        return {
+          producedOutput: true,
+          fullText: out,
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 1,
+          durationMs: 2,
+        };
+      },
+    });
+
+    const ws = requireWs(sttWs, 'ET Latin-tag STT');
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Tere hommikust, ',
+            is_final: true,
+            language: 'fi',
+            confidence: 0.55,
+            start_ms: 0,
+            end_ms: 600,
+          },
+          {
+            text: 'Bolt tuleb varsti ',
+            is_final: true,
+            language: 'en',
+            confidence: 0.55,
+            start_ms: 600,
+            end_ms: 1300,
+          },
+          {
+            text: 'koju.',
+            is_final: true,
+            language: 'fi',
+            confidence: 0.55,
+            start_ms: 1300,
+            end_ms: 1800,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'ET Latin-tag turn complete'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.equal(completes[0]?.meta?.sourceLang, 'et');
+    assert.equal(completes[0]?.meta?.targetLang, 'th');
+    assert.equal(streamCalls.length, 1);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});

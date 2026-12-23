@@ -41,7 +41,10 @@ import type {
 } from '../liveBridgeTypes.ts';
 import {
   TranslationGuardrailError,
+  generateNativeTranslation,
   isGeminiTextCoolingDown,
+  noteGeminiTextError,
+  noteGeminiTextSuccess,
   polishRegisterTranslation,
   streamLiveTextTranslation,
   streamNativeSpeech,
@@ -1027,7 +1030,11 @@ export function createSonioxDirectTurnTranslator(
       });
       const directValid = directVerdict.ok;
       const currentLagMs = host.getCurrentSttLagMs?.() ?? 0;
-      const shouldShedPolish = currentLagMs > 1_200;
+      // Estonian polish needs a slightly wider lag budget so mild network jitter
+      // does not drop it back to raw Soniox direct translation.
+      const polishLagBudgetMs =
+        host.params.partnerLang === 'et' ? 2_500 : 1_200;
+      const shouldShedPolish = currentLagMs > polishLagBudgetMs;
       const canPolish =
         canAttemptGeminiRegisterPolish() &&
         Boolean(state.sourceText.trim()) &&
@@ -1078,19 +1085,63 @@ export function createSonioxDirectTurnTranslator(
             enSpeakerGender: host.getEnSpeakerGender(),
             thSpeakerGender: host.getThSpeakerGender(),
           });
-          const polished = await polishRegisterTranslation({
-            sourceText: state.sourceText,
-            sourceLang,
-            targetLang,
-            tone: host.getTone(),
-            speakerGender,
-            partnerLanguage: host.params.partnerLang,
-            partnerProfile: host.getPartnerProfile(),
-            verifiedContext: host.contextTracker.getRecent(3),
-            maxLatencyMs: 1_400,
-            singleAttempt: true,
-            signal: state.textAbortController.signal,
-          });
+          let polished: { translation: string } | null = null;
+          if (host.params.partnerLang === 'et') {
+            // polishRegisterTranslation does not accept proMode yet; Track 1
+            // upgrades generateNativeTranslation for ET pairs with proMode.
+            if (isGeminiTextCoolingDown()) {
+              throw new Error('Gemini text API is cooling down.');
+            }
+            try {
+              const result = await generateNativeTranslation({
+                text: state.sourceText,
+                sourceLang,
+                targetLang,
+                partnerLanguage: host.params.partnerLang,
+                tone: host.getTone(),
+                speakerGender,
+                contextHistory: host.contextTracker.getRecent(3),
+                partnerProfile: host.getPartnerProfile(),
+                proMode: true,
+                primaryTimeoutMs: 1_400,
+                disableRetry: true,
+                polishOnly: true,
+                signal: state.textAbortController.signal,
+              });
+              if (
+                result.status === 'translated' &&
+                result.translation.trim().length > 0
+              ) {
+                noteGeminiTextSuccess();
+                polished = { translation: result.translation.trim() };
+              }
+            } catch (polishErr) {
+              noteGeminiTextError(polishErr);
+              throw polishErr;
+            }
+            if (!polished) {
+              const emptyErr = new TranslationGuardrailError(
+                'empty_output',
+                'noop polish response'
+              );
+              noteGeminiTextError(emptyErr);
+              throw emptyErr;
+            }
+          } else {
+            polished = await polishRegisterTranslation({
+              sourceText: state.sourceText,
+              sourceLang,
+              targetLang,
+              tone: host.getTone(),
+              speakerGender,
+              partnerLanguage: host.params.partnerLang,
+              partnerProfile: host.getPartnerProfile(),
+              verifiedContext: host.contextTracker.getRecent(3),
+              maxLatencyMs: 1_400,
+              singleAttempt: true,
+              signal: state.textAbortController.signal,
+            });
+          }
           if (
             polished.translation.trim() &&
             !state.completed &&

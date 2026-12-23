@@ -3063,3 +3063,116 @@ test('buildSonioxToGeminiLiveSystemInstruction stays compact while strengthening
   assert.doesNotMatch(thToEn, /เค้า\/เธอ|คุณ\/ฉัน|ครับ\/ค่ะ/);
   assert.doesNotMatch(thToEt, /เค้า\/เธอ|คุณ\/ฉัน|ครับ\/ค่ะ/);
 });
+
+test('Estonian short quick replies survive Auto Live noise filtering and fi/en Latin tags do not inflate thirdLangRatio', () => {
+  for (const phrase of [
+    'mis',
+    'kus',
+    'kes',
+    'oota',
+    'palun',
+    'halba',
+    'ei tea',
+    'mhm',
+    'noh',
+  ]) {
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment(
+        { avgConfidence: 0.42 },
+        'auto',
+        phrase,
+        { partnerLang: 'et' }
+      ),
+      false,
+      `Expected ET quick reply "${phrase}" to survive`
+    );
+  }
+  // Also accepts partnerLang as a positional argument or standalone option.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      { avgConfidence: 0.42 },
+      'auto',
+      'palun',
+      'et'
+    ),
+    false
+  );
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      { avgConfidence: 0.42 },
+      'auto',
+      'palun',
+      undefined,
+      'et'
+    ),
+    false
+  );
+
+  // Latin Estonian with fi/en tags and thirdLangRatio=1 must not be dropped.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      { avgConfidence: 0.55, thirdLangRatio: 1 },
+      'auto',
+      'Tere hommikust, kas sa tuled täna?',
+      { partnerLang: 'et' }
+    ),
+    false
+  );
+  // Explicit non-exempt third language tokens still trigger the ratio gate.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      {
+        avgConfidence: 0.55,
+        thirdLangRatio: 1,
+        tokens: [{ text: 'Gracias amigo', language: 'es' }],
+      },
+      'auto',
+      'Gracias amigo',
+      { partnerLang: 'et' }
+    ),
+    true
+  );
+  // Default partnerLang remains 'en' and still drops high thirdLangRatio low-conf turns.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      { avgConfidence: 0.55, thirdLangRatio: 1 },
+      'auto',
+      'Some foreign phrase here',
+      { partnerLang: 'en' }
+    ),
+    true
+  );
+
+  const asm = new SonioxLiveTurnAssembler('auto', 'et');
+  const fiRes = asm.pushMessage({
+    tokens: [
+      { text: 'Tere ', is_final: true, language: 'fi', confidence: 0.9 },
+      { text: 'hommikust', is_final: true, language: 'fi', confidence: 0.9 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.ok(fiRes.completedTurn);
+  assert.equal(fiRes.completedTurn.detectedLangHint, 'et');
+  assert.equal(fiRes.completedTurn.tokens?.[0]?.language, 'et');
+  assert.equal(fiRes.completedTurn.thirdLangRatio, undefined);
+
+  const enRes = asm.pushMessage({
+    tokens: [
+      { text: 'Bolt ', is_final: true, language: 'en', confidence: 0.9 },
+      { text: 'tuleb', is_final: true, language: 'en', confidence: 0.9 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.ok(enRes.completedTurn);
+  assert.equal(enRes.completedTurn.thirdLangRatio, undefined);
+
+  const esRes = asm.pushMessage({
+    tokens: [
+      { text: 'Gracias ', is_final: true, language: 'es', confidence: 0.9 },
+      { text: 'amigo', is_final: true, language: 'es', confidence: 0.9 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.ok(esRes.completedTurn);
+  assert.equal(esRes.completedTurn.thirdLangRatio, 1);
+});

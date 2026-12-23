@@ -646,7 +646,7 @@ const OPENING_BUFFER_META_RISK_PREFIX_RE =
   /^(?:[["'“”‘’„<]|(?:translation|translated|meaning|note|tõlge)\b|(?:this|the|in|sure|i|it|let\s+me|hmm|wait|as\s+an|here(?:'s|\s+is)|please|sorry|there\s+is)\b|คำว่า|tai\s+keeles|sõna\b)/i;
 
 const STANDALONE_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|สวัสดี|จริงเหรอ|อร่อย|อร่อยมาก|ja|jah|jaa|ei|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea)[.!?]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|สวัสดี|จริงเหรอ|อร่อย|อร่อยมาก|ja|jah|jaa|ei|ei tea|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?]*$/i;
 
 const NUMERIC_OR_CURRENCY_COPY_THROUGH_RE =
   /^[฿$€£¥\s]*(?:[0-9\u0E50-\u0E59]+(?:[.,:/-][0-9\u0E50-\u0E59]+)*)(?:\s*(?:%|฿|\$|€|£|¥|thb|usd|eur|am|pm))?[.!?]*$/i;
@@ -1049,6 +1049,15 @@ function resolveAssemblerTokenLang(
   partnerLang: PartnerLanguage
 ): LanguageCode {
   if (langCode === 'th') return 'th';
+  if (
+    partnerLang === 'et' &&
+    langCode === 'fi' &&
+    LANE_LATIN_LETTER_RE.test(text) &&
+    !ANY_THAI_SCRIPT_RE.test(text)
+  ) {
+    // Soniox low-resource LID routinely tags Estonian words as Finnish.
+    return 'et';
+  }
   if (langCode === 'et') return 'et';
   if (langCode === 'en') return 'en';
   if (ANY_THAI_SCRIPT_RE.test(text)) return 'th';
@@ -1094,6 +1103,39 @@ function normalizeTokensForTurnText(
   return out;
 }
 
+/**
+ * Weighted share of language tags outside `{ th, partnerLang }`. For Estonian
+ * partners, Latin-script `fi`/`en` tags are exempt because Soniox low-resource
+ * Estonian LID routinely mis-tags Estonian as Finnish and Estonians mix English
+ * loanwords/brands into everyday speech.
+ */
+export function computeThirdLangRatio(
+  tokens: ReadonlyArray<{ text?: string; language?: string }>,
+  partnerLang: PartnerLanguage
+): number | undefined {
+  let totalLangWeight = 0;
+  let thirdLangWeight = 0;
+  for (const tok of tokens) {
+    const text = typeof tok.text === 'string' ? tok.text : '';
+    if (!ALPHANUM_TOKEN_RE.test(text)) continue;
+    const lang = (tok.language ?? '').trim().toLowerCase().slice(0, 2);
+    if (!lang) continue;
+    const weight = text.trim().length || 1;
+    totalLangWeight += weight;
+    if (lang === 'th' || lang === partnerLang) continue;
+    const isEtLatinExempt =
+      partnerLang === 'et' &&
+      (lang === 'fi' || lang === 'en') &&
+      !ANY_THAI_SCRIPT_RE.test(text);
+    if (!isEtLatinExempt) {
+      thirdLangWeight += weight;
+    }
+  }
+  return totalLangWeight > 0 && thirdLangWeight > 0
+    ? thirdLangWeight / totalLangWeight
+    : undefined;
+}
+
 function summarizeTurnTokens(
   rawTokens: CompletedSonioxTurnToken[],
   dominantLang: LanguageCode,
@@ -1119,8 +1161,6 @@ function summarizeTurnTokens(
   let minConfidence = Infinity;
   let minStart = Infinity;
   let maxEnd = -Infinity;
-  let totalLangWeight = 0;
-  let thirdLangWeight = 0;
   const speakerWeights: Record<string, number> = {};
 
   for (const tok of tokens) {
@@ -1149,12 +1189,6 @@ function summarizeTurnTokens(
       if (tok.startMs < minStart) minStart = tok.startMs;
       if (tok.endMs > maxEnd) maxEnd = tok.endMs;
     }
-    if (isSpeech && tok.language) {
-      totalLangWeight += weight;
-      if (tok.language !== 'th' && tok.language !== partnerLang) {
-        thirdLangWeight += weight;
-      }
-    }
     if (isSpeech && tok.speaker) {
       speakerWeights[tok.speaker] = (speakerWeights[tok.speaker] ?? 0) + weight;
     }
@@ -1171,10 +1205,7 @@ function summarizeTurnTokens(
   const turnEndMs = Number.isFinite(maxEnd) ? maxEnd : undefined;
   const spans = extractUncertainSpans(tokens, dominantLang);
   const rate = computeSpeakingRate(tokens, dominantLang);
-  const thirdLangRatio =
-    totalLangWeight > 0 && thirdLangWeight > 0
-      ? thirdLangWeight / totalLangWeight
-      : undefined;
+  const thirdLangRatio = computeThirdLangRatio(tokens, partnerLang);
   const speaker = pickDominantWeightKey(speakerWeights);
 
   return {
@@ -1557,10 +1588,17 @@ export class SonioxLiveTurnAssembler {
         hasActiveSpeechTokens = true;
       }
       msgOriginalText += text;
-      const langCode = (tok.language || tok.source_language || '')
+      const rawLangCode = (tok.language || tok.source_language || '')
         .trim()
         .toLowerCase()
         .slice(0, 2);
+      const langCode =
+        this.partnerLang === 'et' &&
+        rawLangCode === 'fi' &&
+        LANE_LATIN_LETTER_RE.test(text) &&
+        !ANY_THAI_SCRIPT_RE.test(text)
+          ? 'et'
+          : rawLangCode;
       if (langCode) {
         const msgWeight = text.trim().length || 1;
         msgLangWeights[langCode] = (msgLangWeights[langCode] ?? 0) + msgWeight;
@@ -1577,7 +1615,11 @@ export class SonioxLiveTurnAssembler {
       const rawConfidence = hasValidConf
         ? Math.max(0, Math.min(1, tok.confidence!))
         : undefined;
-      const tokLang = resolveAssemblerTokenLang(langCode, text, this.partnerLang);
+      const tokLang = resolveAssemblerTokenLang(
+        rawLangCode,
+        text,
+        this.partnerLang
+      );
       const calibratedConfidence =
         rawConfidence !== undefined
           ? calibrateTokenConfidence(rawConfidence, tokLang)
@@ -1782,6 +1824,25 @@ export interface AutoNoiseFragmentOptions {
   minConfidenceFloor?: number;
   enableRatePhantomGate?: boolean;
   phantomFilterConfidence?: number;
+  partnerLang?: PartnerLanguage;
+}
+
+function isEtExemptThirdLangTokens(
+  turn: { tokens?: CompletedSonioxTurnToken[] }
+): boolean {
+  const tokens = turn.tokens;
+  if (!Array.isArray(tokens) || tokens.length === 0) return true;
+  for (const tok of tokens) {
+    const text = typeof tok.text === 'string' ? tok.text : '';
+    if (!ALPHANUM_TOKEN_RE.test(text)) continue;
+    const lang = (tok.language ?? '').trim().toLowerCase().slice(0, 2);
+    if (!lang || lang === 'th' || lang === 'et') continue;
+    if ((lang === 'fi' || lang === 'en') && !ANY_THAI_SCRIPT_RE.test(text)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -1793,11 +1854,16 @@ export interface AutoNoiseFragmentOptions {
 export function isLowConfidenceAutoNoiseFragment(
   turn: Pick<
     CompletedSonioxTurn,
-    'avgConfidence' | 'rawAvgConfidence' | 'durationMs' | 'thirdLangRatio'
+    | 'avgConfidence'
+    | 'rawAvgConfidence'
+    | 'durationMs'
+    | 'thirdLangRatio'
+    | 'tokens'
   >,
   turnMode: 'auto' | 'manual',
   cleanedText: string,
-  options?: AutoNoiseFragmentOptions
+  options?: AutoNoiseFragmentOptions | PartnerLanguage,
+  partnerLangArg?: PartnerLanguage
 ): boolean {
   if (turnMode !== 'auto') return false;
   const trimmed = cleanedText.replace(/\s+/g, ' ').trim();
@@ -1806,7 +1872,17 @@ export function isLowConfidenceAutoNoiseFragment(
     return true;
   }
 
-  const inferredLang: LanguageCode = ANY_THAI_SCRIPT_RE.test(trimmed) ? 'th' : 'en';
+  const effectiveOptions: AutoNoiseFragmentOptions | undefined =
+    typeof options === 'string' ? undefined : options;
+  const partnerLang: PartnerLanguage =
+    typeof options === 'string'
+      ? options
+      : partnerLangArg ?? options?.partnerLang ?? 'en';
+  const inferredLang: LanguageCode = ANY_THAI_SCRIPT_RE.test(trimmed)
+    ? 'th'
+    : partnerLang === 'et'
+    ? 'et'
+    : 'en';
   const calibratedConf =
     typeof turn.avgConfidence === 'number' && Number.isFinite(turn.avgConfidence)
       ? turn.avgConfidence
@@ -1816,7 +1892,12 @@ export function isLowConfidenceAutoNoiseFragment(
       : undefined;
 
   if (calibratedConf !== undefined) {
+    const etThirdLangRatioExempt =
+      partnerLang === 'et' &&
+      inferredLang === 'et' &&
+      isEtExemptThirdLangTokens(turn);
     if (
+      !etThirdLangRatioExempt &&
       typeof turn.thirdLangRatio === 'number' &&
       Number.isFinite(turn.thirdLangRatio) &&
       turn.thirdLangRatio >= 0.7 &&
@@ -1825,26 +1906,29 @@ export function isLowConfidenceAutoNoiseFragment(
       return true;
     }
     if (
-      options?.enableRatePhantomGate !== false &&
+      effectiveOptions?.enableRatePhantomGate !== false &&
       isShortTurnRatePhantom(
         trimmed,
         turn.durationMs,
         calibratedConf,
         inferredLang,
-        options?.phantomFilterConfidence !== undefined
-          ? { confidenceThreshold: options.phantomFilterConfidence }
+        effectiveOptions?.phantomFilterConfidence !== undefined
+          ? { confidenceThreshold: effectiveOptions.phantomFilterConfidence }
           : undefined
       )
     ) {
       return true;
     }
-    if (STANDALONE_BORDERLINE_BACKCHANNEL_RE.test(trimmed)) {
+    if (
+      !STANDALONE_QUICK_REPLY_RE.test(trimmed) &&
+      STANDALONE_BORDERLINE_BACKCHANNEL_RE.test(trimmed)
+    ) {
       return calibratedConf < 0.65;
     }
     const customFloor =
-      typeof options?.minConfidenceFloor === 'number' &&
-      Number.isFinite(options.minConfidenceFloor)
-        ? options.minConfidenceFloor
+      typeof effectiveOptions?.minConfidenceFloor === 'number' &&
+      Number.isFinite(effectiveOptions.minConfidenceFloor)
+        ? effectiveOptions.minConfidenceFloor
         : undefined;
     if (customFloor !== undefined && customFloor <= 0) {
       return false;

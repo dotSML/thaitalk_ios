@@ -204,7 +204,7 @@ test('Gemini Live Translate guardrail quarantines meta-commentary output and aud
   });
 
   assert.equal(events.guardrail.length, 1);
-  assert.equal(events.guardrail[0]?.reason, 'meta_commentary');
+  assert.equal(events.guardrail[0]?.reason, 'length_ratio');
   assert.equal(events.guardrail[0]?.action, 'rejected');
   assert.equal(events.outputs.length, 0);
   assert.equal(events.audio.length, 0);
