@@ -326,4 +326,215 @@ struct SimultaneousSpeechCoreTests {
         #expect(!sequencer.hasQueuedAudio)
         #expect(audio.map { "\($0.0):\($0.1)" } == ["10:ten-a", "11:eleven-a", "12:twelve-a"])
     }
+
+    // MARK: - LivePlaybackProgressTracker edge branches
+
+    @Test("Paused open simultaneous turns drained to duration both finalize on resume tick when multiple remain")
+    func playbackTrackerMultipleDrainedOpenTurnsFinalizeOnResumeTick() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
+        tracker.recordChunk(turnId: 2, chunkMs: 200, nowMs: 0, text: "two")
+        #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        let paused = tracker.setPlaybackActive(false, nowMs: 0)
+        #expect(
+            paused == [
+                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "one"),
+                .init(turnId: 2, playedMs: 200, durationMs: 200, audioEnded: false, text: "two"),
+            ]
+        )
+        #expect(tracker.pendingTurnIds == [1, 2])
+        #expect(tracker.setPlaybackActive(true, nowMs: 0).isEmpty)
+        let resumedTick = tracker.tick(nowMs: 0)
+        // Bug-for-bug: entries.count > 1 treats the finished peer as a queued newer turn,
+        // finalizing both open simultaneous turns even though streamCompleted is false.
+        #expect(
+            resumedTick == [
+                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: true, text: "one"),
+                .init(turnId: 2, playedMs: 200, durationMs: 200, audioEnded: true, text: "two"),
+            ]
+        )
+        #expect(!tracker.hasPendingTurns)
+        #expect(tracker.pendingTurnIds.isEmpty)
+        #expect(tracker.activeTurnId == nil)
+
+        // With a single open drained turn the count guard does not finalize it.
+        var single = LivePlaybackProgressTracker()
+        single.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "only")
+        _ = single.setPlaybackActive(true, nowMs: 0)
+        let singlePaused = single.setPlaybackActive(false, nowMs: 0)
+        #expect(
+            singlePaused == [
+                .init(turnId: 1, playedMs: 200, durationMs: 200, audioEnded: false, text: "only"),
+            ]
+        )
+        _ = single.setPlaybackActive(true, nowMs: 0)
+        #expect(single.tick(nowMs: 0).isEmpty)
+        #expect(single.pendingTurnIds == [1])
+        #expect(single.activeTurnId == 1)
+    }
+
+    @Test("cancelTurn(nil) clears all pending entries and reports only a started front turn")
+    func playbackTrackerCancelAllMultiplePending() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 500, nowMs: 0, text: "first")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "second")
+        _ = tracker.setPlaybackActive(true, nowMs: 0)
+        _ = tracker.tick(nowMs: 100)
+        let cancelled = tracker.cancelTurn(turnId: nil)
+        #expect(cancelled == .init(turnId: 1, playedMs: 100, durationMs: 500, audioEnded: true, text: "first"))
+        #expect(!tracker.hasPendingTurns)
+        #expect(tracker.pendingTurnIds.isEmpty)
+        #expect(tracker.activeTurnId == nil)
+
+        var unstarted = LivePlaybackProgressTracker()
+        unstarted.recordChunk(turnId: 1, chunkMs: 300, nowMs: 0, text: "one")
+        unstarted.recordChunk(turnId: 2, chunkMs: 300, nowMs: 0, text: "two")
+        #expect(unstarted.cancelTurn(turnId: nil) == nil)
+        #expect(!unstarted.hasPendingTurns)
+        #expect(unstarted.pendingTurnIds.isEmpty)
+    }
+
+    // MARK: - SpokenAudioTurnSequencer edge branches
+
+    @Test("Reentrant emitAudio completion during advance drops remaining chunks and advances")
+    func sequencerReentrantEmitAudioMutatesAdvance() {
+        var audio: [String] = []
+        var completed: [(turnId: Int, empty: Bool?)] = []
+        var sequencer: SpokenAudioTurnSequencer?
+        sequencer = SpokenAudioTurnSequencer(
+            callbacks: SpokenAudioTurnSequencerCallbacks(
+                emitAudio: { turnId, chunk in
+                    audio.append("\(turnId):\(chunk)")
+                    if turnId == 2 && chunk == "b1" {
+                        sequencer?.complete(turnId: 2, empty: true)
+                    }
+                },
+                emitComplete: { turnId, empty in
+                    completed.append((turnId, empty))
+                }
+            )
+        )
+        let seq = sequencer!
+        seq.pushAudio(turnId: 1, chunk: "a1")
+        seq.pushAudio(turnId: 2, chunk: "b1")
+        seq.pushAudio(turnId: 2, chunk: "b2")
+        seq.pushAudio(turnId: 3, chunk: "c1")
+        seq.complete(turnId: 1, empty: false)
+        // Reentrant complete(2) clears current mid-loop, so b2 is skipped and turn 3 advances.
+        #expect(audio == ["1:a1", "2:b1", "3:c1"])
+        #expect(completed.map(\.turnId) == [1, 2])
+        #expect(completed[0].empty == false)
+        #expect(completed[1].empty == true)
+        #expect(seq.speakingTurnId == 3)
+        #expect(!seq.hasQueuedAudio)
+    }
+
+    @Test("Reentrant emitComplete pushAudio hijacks current and leaves later queued turns waiting")
+    func sequencerReentrantEmitCompleteMutatesCurrentAndQueue() {
+        var audio: [String] = []
+        var completed: [(turnId: Int, empty: Bool?)] = []
+        var sequencer: SpokenAudioTurnSequencer?
+        sequencer = SpokenAudioTurnSequencer(
+            callbacks: SpokenAudioTurnSequencerCallbacks(
+                emitAudio: { turnId, chunk in
+                    audio.append("\(turnId):\(chunk)")
+                },
+                emitComplete: { turnId, empty in
+                    completed.append((turnId, empty))
+                    if turnId == 2 {
+                        sequencer?.pushAudio(turnId: 4, chunk: "d")
+                    }
+                }
+            )
+        )
+        let seq = sequencer!
+        seq.pushAudio(turnId: 1, chunk: "a")
+        seq.pushAudio(turnId: 2, chunk: "b")
+        seq.complete(turnId: 2, empty: false)
+        seq.pushAudio(turnId: 3, chunk: "c")
+        seq.complete(turnId: 1, empty: true)
+        // emitComplete(2) runs after current is cleared, so pushAudio(4) emits synchronously
+        // and makes turn 4 current; advance stops with turn 3 still queued.
+        #expect(audio == ["1:a", "2:b", "4:d"])
+        #expect(completed.map(\.turnId) == [1, 2])
+        #expect(completed[0].empty == true)
+        #expect(completed[1].empty == false)
+        #expect(seq.speakingTurnId == 4)
+        #expect(seq.hasQueuedAudio)
+
+        seq.complete(turnId: 4, empty: nil)
+        #expect(audio == ["1:a", "2:b", "4:d", "3:c"])
+        #expect(completed.map(\.turnId) == [1, 2, 4])
+        #expect(completed[2].empty == nil)
+        #expect(seq.speakingTurnId == 3)
+
+        // Unknown turn completion emits directly without changing current or queue.
+        seq.complete(turnId: 99, empty: true)
+        #expect(audio == ["1:a", "2:b", "4:d", "3:c"])
+        #expect(completed.map(\.turnId) == [1, 2, 4, 99])
+        #expect(completed.last?.empty == true)
+        #expect(seq.speakingTurnId == 3)
+    }
+
+    @Test("cancelAll orders current before queued and emits only pending queued completions")
+    func sequencerCancelAllOrderingAndCompletionEvents() {
+        var audio: [String] = []
+        var completed: [(turnId: Int, empty: Bool?)] = []
+        let seq = SpokenAudioTurnSequencer(
+            callbacks: SpokenAudioTurnSequencerCallbacks(
+                emitAudio: { turnId, chunk in audio.append("\(turnId):\(chunk)") },
+                emitComplete: { turnId, empty in completed.append((turnId, empty)) }
+            )
+        )
+        seq.pushAudio(turnId: 1, chunk: "a1")
+        seq.pushAudio(turnId: 2, chunk: "b1")
+        seq.complete(turnId: 2, empty: true)
+        seq.pushAudio(turnId: 3, chunk: "c1")
+        seq.complete(turnId: 3, empty: nil)
+        seq.pushAudio(turnId: 4, chunk: "d1")
+        seq.pushAudio(turnId: 5, chunk: "e1")
+        seq.complete(turnId: 5, empty: false)
+
+        let cancelled = seq.cancelAll()
+        #expect(cancelled == [1, 2, 3, 4, 5])
+        // Current turn 1 is cancelled without a terminal callback; queued completed turns emit.
+        #expect(completed.map(\.turnId) == [2, 3, 5])
+        #expect(completed[0].empty == true)
+        #expect(completed[1].empty == nil)
+        #expect(completed[2].empty == false)
+        #expect(audio == ["1:a1"])
+        #expect(seq.speakingTurnId == nil)
+        #expect(!seq.hasQueuedAudio)
+        #expect(seq.cancelAll().isEmpty)
+        #expect(completed.map(\.turnId) == [2, 3, 5])
+    }
+
+    @Test("Queued 4000-chunk cap keeps pending completion ordered after the last retained chunk")
+    func sequencerQueuedChunkCapWithPendingCompletion() {
+        var audio: [(turnId: Int, chunk: String)] = []
+        var completed: [(turnId: Int, empty: Bool?)] = []
+        let seq = SpokenAudioTurnSequencer(
+            callbacks: SpokenAudioTurnSequencerCallbacks(
+                emitAudio: { audio.append(($0, $1)) },
+                emitComplete: { completed.append(($0, $1)) }
+            )
+        )
+        seq.pushAudio(turnId: 1, chunk: "start")
+        for index in 0..<4_005 {
+            seq.pushAudio(turnId: 2, chunk: "c\(index)")
+        }
+        seq.complete(turnId: 2, empty: true)
+        #expect(completed.isEmpty)
+        seq.complete(turnId: 1, empty: false)
+
+        let turnTwoChunks = audio.filter { $0.turnId == 2 }.map(\.chunk)
+        #expect(turnTwoChunks.count == 4_000)
+        #expect(turnTwoChunks.first == "c0")
+        #expect(turnTwoChunks.last == "c3999")
+        #expect(completed.map(\.turnId) == [1, 2])
+        #expect(completed[0].empty == false)
+        #expect(completed[1].empty == true)
+        #expect(seq.speakingTurnId == nil)
+        #expect(!seq.hasQueuedAudio)
+    }
 }

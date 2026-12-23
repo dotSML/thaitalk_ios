@@ -409,6 +409,262 @@ struct PostParityAssemblerTests {
         #expect(result.activeSpeechText == "One")
         #expect(result.hasActiveSpeechTokens)
     }
+
+    @Test("Error frames preserve provisional text and pending flush arming until finalize")
+    func errorFramePreservesPendingFlush() throws {
+        let assembler = SonioxLiveTurnAssembler(turnMode: "manual", partnerLang: .en)
+        _ = assembler.pushMessage(
+            SonioxStreamMessage(tokens: [token("Hello ", final: false, language: "en")])
+        )
+        #expect(assembler.hasProvisionalText())
+        assembler.markPendingFlush()
+
+        let error = assembler.pushMessage(
+            SonioxStreamMessage(
+                tokens: [token("ignored", final: true, language: "en")],
+                errorMessage: "boom",
+                errorCode: 7,
+                finalAudioProcMs: 10,
+                totalAudioProcMs: 20
+            )
+        )
+        #expect(error.error == "boom")
+        #expect(error.finalAudioProcMs == 10)
+        #expect(error.totalAudioProcMs == 20)
+        #expect(error.inputDelta.isEmpty)
+        #expect(error.completedTurn == nil)
+        #expect(error.provisionalText == nil)
+        #expect(assembler.hasProvisionalText())
+
+        // pendingFlush survived the error frame and still triggers finalize with provisional text.
+        let final = assembler.pushMessage(
+            SonioxStreamMessage(tokens: [token("<fin>", final: true)])
+        )
+        let completed = try #require(final.completedTurn)
+        #expect(completed.text == "Hello")
+        #expect(completed.reason == "finalize")
+        #expect(completed.unemittedInputDelta == "Hello ")
+        #expect(final.provisionalText == nil)
+        #expect(!assembler.hasPendingText())
+    }
+
+    @Test("Repeated finalize markers consume pending flush once and leave later ack-only frames")
+    func repeatedFinalizeMarkerInteractions() throws {
+        let assembler = SonioxLiveTurnAssembler(turnMode: "manual", partnerLang: .en)
+        _ = assembler.pushMessage(
+            SonioxStreamMessage(tokens: [token("Hello ", final: true, language: "en")])
+        )
+        assembler.markPendingFlush()
+        let finalized = assembler.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("<fin>", final: true),
+                token("<fin>", final: true),
+            ])
+        )
+        let completed = try #require(finalized.completedTurn)
+        #expect(completed.text == "Hello")
+        #expect(completed.reason == "finalize")
+        #expect(finalized.receivedFinalizeAck)
+        #expect(finalized.additionalCompletedTurns.isEmpty)
+        #expect(!assembler.hasPendingText())
+
+        let laterAck = assembler.pushMessage(
+            SonioxStreamMessage(tokens: [token("<fin>", final: true)])
+        )
+        #expect(laterAck.receivedFinalizeAck)
+        #expect(laterAck.completedTurn == nil)
+        #expect(laterAck.provisionalText == nil)
+
+        // A pending flush consumed by an empty-text <fin> still clears pendingFlush.
+        let emptyFlush = SonioxLiveTurnAssembler(turnMode: "manual", partnerLang: .en)
+        emptyFlush.markPendingFlush()
+        let consumed = emptyFlush.pushMessage(
+            SonioxStreamMessage(tokens: [token("<fin>", final: true)])
+        )
+        #expect(consumed.receivedFinalizeAck)
+        #expect(consumed.completedTurn == nil)
+
+        _ = emptyFlush.pushMessage(
+            SonioxStreamMessage(tokens: [token("Hello", final: true, language: "en")])
+        )
+        let unarmedAck = emptyFlush.pushMessage(
+            SonioxStreamMessage(tokens: [token("<fin>", final: true)])
+        )
+        #expect(unarmedAck.receivedFinalizeAck)
+        #expect(unarmedAck.completedTurn == nil)
+        #expect(emptyFlush.hasFinalizedText())
+
+        // A leading <fin> consumes pending flush before the following speech token.
+        let leading = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        leading.markPendingFlush()
+        let leadingResult = leading.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("<fin>", final: true),
+                token("Hi", final: true, language: "en"),
+                token("<fin>", final: true),
+            ])
+        )
+        #expect(leadingResult.receivedFinalizeAck)
+        #expect(leadingResult.completedTurn == nil)
+        #expect(leadingResult.inputDelta == "Hi")
+        #expect(leading.hasFinalizedText())
+    }
+
+    @Test("Boundary segments with only whitespace or provisional text do not add completions")
+    func boundaryWhitespaceAndProvisionalSegments() {
+        let whitespaceSegment = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let whitespaceResult = whitespaceSegment.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("One", final: true, language: "en"),
+                token("<end>", final: true),
+                token("   ", final: true, language: "en"),
+                token("<end>", final: true),
+            ])
+        )
+        #expect(whitespaceResult.inputDelta == "One")
+        #expect(whitespaceResult.completedTurn?.text == "One")
+        #expect(whitespaceResult.completedTurn?.reason == "endpoint")
+        #expect(whitespaceResult.additionalCompletedTurns.isEmpty)
+        #expect(whitespaceResult.postCompleteInputDelta == nil)
+        #expect(whitespaceResult.hasActiveSpeechTokens)
+        #expect(whitespaceResult.activeSpeechText == "One")
+        #expect(whitespaceResult.activeSpeechLangHint == "en")
+        #expect(whitespaceResult.provisionalText == nil)
+        #expect(!whitespaceResult.receivedFinalizeAck)
+        #expect(!whitespaceSegment.hasPendingText())
+        #expect(!whitespaceSegment.hasFinalizedText())
+
+        let provisionalSegment = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let provisionalResult = provisionalSegment.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("One", final: true, language: "en"),
+                token("<end>", final: true),
+                token("Two", final: false, language: "en"),
+                token("<end>", final: true),
+            ])
+        )
+        #expect(provisionalResult.inputDelta == "One")
+        #expect(provisionalResult.completedTurn?.text == "One")
+        #expect(provisionalResult.additionalCompletedTurns.isEmpty)
+        #expect(provisionalResult.postCompleteInputDelta == nil)
+        #expect(provisionalResult.hasActiveSpeechTokens)
+        // Boundary metadata from the first completed segment is not overwritten by the
+        // later provisional-only segment.
+        #expect(provisionalResult.activeSpeechText == "One")
+        #expect(provisionalResult.activeSpeechLangHint == "en")
+        #expect(provisionalResult.provisionalText == nil)
+        #expect(!provisionalSegment.hasPendingText())
+        #expect(!provisionalSegment.hasProvisionalText())
+    }
+
+    @Test("Provisional retraction matrix clears emitted text only without completion, input, or ack")
+    func provisionalRetractionMatrix() {
+        // Whitespace-only provisional frame retracts a previously emitted provisional.
+        let retracting = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let emitted = retracting.pushMessage(
+            SonioxStreamMessage(tokens: [token("hello", final: false, language: "en")])
+        )
+        #expect(emitted.provisionalText == "hello")
+        let retracted = retracting.pushMessage(
+            SonioxStreamMessage(tokens: [token("   ", final: false, language: "en")])
+        )
+        #expect(retracted.provisionalText == "")
+        #expect(retracted.inputDelta.isEmpty)
+        #expect(retracted.completedTurn == nil)
+        #expect(!retracted.receivedFinalizeAck)
+        #expect(!retracting.hasProvisionalText())
+        #expect(retracting.pushMessage(SonioxStreamMessage(tokens: [])).provisionalText == nil)
+
+        // Final inputDelta suppresses retraction notification and clears last emitted provisional.
+        let finalizedInput = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        _ = finalizedInput.pushMessage(
+            SonioxStreamMessage(tokens: [token("hello", final: false, language: "en")])
+        )
+        let inputDelta = finalizedInput.pushMessage(
+            SonioxStreamMessage(tokens: [token("Hello", final: true, language: "en")])
+        )
+        #expect(inputDelta.inputDelta == "Hello")
+        #expect(inputDelta.provisionalText == nil)
+        #expect(inputDelta.activeSpeechText == "Hello")
+        #expect(!finalizedInput.hasProvisionalText())
+        #expect(finalizedInput.pushMessage(SonioxStreamMessage(tokens: [])).provisionalText == nil)
+
+        // Completed turn suppresses retraction and recovers empty arrays as nil afterwards.
+        let completing = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        _ = completing.pushMessage(
+            SonioxStreamMessage(tokens: [token("hello", final: false, language: "en")])
+        )
+        let completed = completing.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("Hi", final: true, language: "en"),
+                token("<end>", final: true),
+            ])
+        )
+        #expect(completed.completedTurn?.text == "Hi")
+        #expect(completed.provisionalText == nil)
+        #expect(!completing.hasPendingText())
+        #expect(completing.pushMessage(SonioxStreamMessage(tokens: [])).provisionalText == nil)
+
+        // finalize ack suppresses retraction but leaves lastEmittedProvisional armed, so a
+        // later explicit empty array still emits the retraction marker.
+        let acked = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        _ = acked.pushMessage(
+            SonioxStreamMessage(tokens: [token("hello", final: false, language: "en")])
+        )
+        let ackResult = acked.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token(" ", final: false, language: "en"),
+                token("<fin>", final: true),
+            ])
+        )
+        #expect(ackResult.receivedFinalizeAck)
+        #expect(ackResult.completedTurn == nil)
+        #expect(ackResult.provisionalText == nil)
+        #expect(acked.pushMessage(SonioxStreamMessage(tokens: [])).provisionalText == "")
+
+        // No previously emitted provisional means whitespace-only frame reports nil.
+        let fresh = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let freshWhitespace = fresh.pushMessage(
+            SonioxStreamMessage(tokens: [token(" ", final: false, language: "en")])
+        )
+        #expect(freshWhitespace.provisionalText == nil)
+    }
+
+    @Test("Translation-only boundary segments emit no completed turn and are reset at endpoints")
+    func translationOnlyBoundarySegments() throws {
+        let firstSegment = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let firstResult = firstSegment.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("Hello", final: true, language: "en"),
+                token("Xin chào", final: true, translation: true),
+                token("<end>", final: true),
+            ])
+        )
+        let completed = try #require(firstResult.completedTurn)
+        #expect(completed.text == "Hello")
+        #expect(completed.fallbackTranslation == "Xin chào")
+        #expect(firstResult.additionalCompletedTurns.isEmpty)
+
+        // A later translation-only segment between endpoints cannot produce a turn and
+        // its accumulated fallback translation is reset by that endpoint.
+        let laterSegment = SonioxLiveTurnAssembler(turnMode: "auto", partnerLang: .en)
+        let result = laterSegment.pushMessage(
+            SonioxStreamMessage(tokens: [
+                token("One", final: true, language: "en"),
+                token("<end>", final: true),
+                token(" traducción ", final: true, translation: true),
+                token("<end>", final: true),
+                token("Two", final: true, language: "en"),
+            ])
+        )
+        #expect(result.completedTurn?.text == "One")
+        #expect(result.additionalCompletedTurns.isEmpty)
+        #expect(result.postCompleteInputDelta == "Two")
+        #expect(result.postCompleteLangHint == "en")
+        #expect(result.hasActiveSpeechTokens)
+        #expect(result.activeSpeechText == "One")
+        #expect(result.provisionalText == nil)
+    }
 }
 
 @Suite("Post-parity harvested invariants — Duplex echo and sequencer")
@@ -758,6 +1014,448 @@ struct PostParityDuplexTests {
         #expect(!isStrayThirdLanguageNoiseToken(strayTranslation, partnerLang: .en))
         let strayMissingConfidence = SonioxStreamToken(text: "Bonjour", language: "fr")
         #expect(!isStrayThirdLanguageNoiseToken(strayMissingConfidence, partnerLang: .en))
+    }
+
+    @Test("Drop rules cover low-confidence garbled echoes, calibrated confidence, quick replies, and question boundaries")
+    func echoTrackerDropEdgeBranches() {
+        let clock = PostParityClock(10_000)
+        func endedTracker(text: String, lane: SpeechLaneId = .partner) -> SpokenOutputEchoTracker {
+            let tracker = SpokenOutputEchoTracker(
+                options: SpokenOutputEchoTrackerOptions(
+                    now: { clock.nowMs },
+                    partnerLang: .en,
+                    tailMs: 1800,
+                    dropMinScore: 0.55
+                )
+            )
+            tracker.noteOutputText(turnId: 1, lane: lane, text: text)
+            tracker.noteAudioEmitted(turnId: 1, lane: lane, durationMs: 500)
+            tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
+            return tracker
+        }
+
+        // Score 0.5 is in [0.3, dropMinScore) and low calibrated confidence allows the drop.
+        let garbled = endedTracker(text: "abcdefghij")
+        #expect(
+            garbled.shouldDropAsEcho(
+                lane: .all,
+                text: "abcdefxxxx",
+                sinceMs: 0,
+                untilMs: 20_000,
+                avgConfidence: 0.5,
+                confidenceIsCalibrated: true
+            )
+        )
+        // Raw 0.63 calibrates below 0.62 (garbled low-confidence echo); calibrated 0.63 does not.
+        #expect(
+            garbled.shouldDropAsEcho(
+                lane: .all,
+                text: "abcdefxxxx",
+                sinceMs: 0,
+                untilMs: 20_000,
+                avgConfidence: 0.63,
+                confidenceIsCalibrated: false
+            )
+        )
+        #expect(
+            !garbled.shouldDropAsEcho(
+                lane: .all,
+                text: "abcdefxxxx",
+                sinceMs: 0,
+                untilMs: 20_000,
+                avgConfidence: 0.63,
+                confidenceIsCalibrated: true
+            )
+        )
+        #expect(
+            !garbled.shouldDropAsEcho(
+                lane: .all,
+                text: "abcdefxxxx",
+                sinceMs: 0,
+                untilMs: 20_000,
+                avgConfidence: .nan,
+                confidenceIsCalibrated: false
+            )
+        )
+
+        // playbackEndAt = 10_000 + 200 = 10_200. Low-confidence quick-reply suffix leak
+        // is protected only above playbackEndAt + 400 (inclusive boundary drops).
+        let quick = endedTracker(text: "I want ok")
+        #expect(
+            quick.shouldDropAsEcho(
+                lane: .all,
+                text: "ok",
+                sinceMs: 10_600,
+                untilMs: 20_000,
+                avgConfidence: 0.5,
+                confidenceIsCalibrated: true
+            )
+        )
+        #expect(
+            !quick.shouldDropAsEcho(
+                lane: .all,
+                text: "ok",
+                sinceMs: 10_601,
+                untilMs: 20_000,
+                avgConfidence: 0.5,
+                confidenceIsCalibrated: true
+            )
+        )
+        #expect(
+            !quick.shouldDropAsEcho(
+                lane: .all,
+                text: "ok",
+                sinceMs: 10_600,
+                untilMs: 20_000,
+                avgConfidence: 0.95,
+                confidenceIsCalibrated: false
+            )
+        )
+
+        // Quick reply embedded in the middle of a much longer reference is never an echo.
+        let nonEdge = endedTracker(text: "I want some coffee")
+        #expect(
+            !nonEdge.shouldDropAsEcho(
+                lane: .all,
+                text: "ok",
+                sinceMs: 0,
+                untilMs: 20_000,
+                avgConfidence: 0.1,
+                confidenceIsCalibrated: true
+            )
+        )
+
+        // Short question reply protection at exact playbackEndAt + 500 (exclusive boundary)
+        // and confidence gating.
+        let question = endedTracker(text: "Do you really want to go now?")
+        #expect(
+            !question.shouldDropAsEcho(
+                lane: .all,
+                text: "now",
+                sinceMs: 10_700,
+                untilMs: 20_000
+            )
+        )
+        #expect(
+            question.shouldDropAsEcho(
+                lane: .all,
+                text: "now",
+                sinceMs: 10_699,
+                untilMs: 20_000
+            )
+        )
+        #expect(
+            question.shouldDropAsEcho(
+                lane: .all,
+                text: "now",
+                sinceMs: 10_700,
+                untilMs: 20_000,
+                avgConfidence: 0.5,
+                confidenceIsCalibrated: true
+            )
+        )
+
+        // Thai question-particle replies are excluded from the question-mark reply protection.
+        let thaiQuestion = endedTracker(text: "คุณจะไปกินข้าวไหม?", lane: .partner)
+        #expect(
+            thaiQuestion.shouldDropAsEcho(
+                lane: .all,
+                text: "ไหม",
+                sinceMs: 10_700,
+                untilMs: 20_000
+            )
+        )
+    }
+
+    @Test("Playback-start fallback targets the last active entry and normalizes startsInMs")
+    func echoTrackerPlaybackStartedFallbackAndStartsInMs() {
+        let clock = PostParityClock(10_000)
+        let tracker = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { clock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800
+            )
+        )
+        tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
+        tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
+        tracker.noteOutputText(turnId: 2, lane: .partner, text: "two")
+        tracker.noteAudioEmitted(turnId: 2, lane: .partner, durationMs: 2_000)
+        // A later no-audio entry must not shadow active audio entries.
+        tracker.noteOutputText(turnId: 3, lane: .th, text: "text only")
+
+        // Nil turnId picks the last active entry in order: turn 2.
+        tracker.noteClientPlaybackStarted(
+            turnId: nil,
+            remainingMs: 5_000,
+            hardwareTailMs: 100,
+            startsInMs: nil
+        )
+        #expect(tracker.isEchoRisk(lane: .th, now: 13_050))
+        #expect(!tracker.isEchoRisk(lane: .th, now: 13_051))
+        // turn 2 end extended to 10_000 + 5_000 + 100 = 15_100; risk through 16_900.
+        #expect(tracker.isEchoRisk(lane: .partner, now: 16_900))
+        #expect(!tracker.isEchoRisk(lane: .partner, now: 16_901))
+
+        // Unknown turnId also falls back to the last active entry (turn 2 extended further).
+        tracker.noteClientPlaybackStarted(
+            turnId: 999,
+            remainingMs: 6_000,
+            hardwareTailMs: 100,
+            startsInMs: 0
+        )
+        #expect(tracker.isEchoRisk(lane: .partner, now: 17_900))
+        #expect(!tracker.isEchoRisk(lane: .partner, now: 17_901))
+
+        func freshTrackedTurn(startsInMs: Double?) -> SpokenOutputEchoTracker {
+            let localClock = PostParityClock(10_000)
+            let local = SpokenOutputEchoTracker(
+                options: SpokenOutputEchoTrackerOptions(
+                    now: { localClock.nowMs },
+                    partnerLang: .en,
+                    tailMs: 1800
+                )
+            )
+            local.noteOutputText(turnId: 1, lane: .th, text: "first")
+            local.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
+            local.noteOutputText(turnId: 2, lane: .partner, text: "second")
+            local.noteAudioEmitted(turnId: 2, lane: .partner, durationMs: 500)
+            local.noteClientPlaybackStarted(turnId: 2, startsInMs: startsInMs)
+            return local
+        }
+
+        // Positive finite startsInMs computes audibleAt=now+starts and takes min(firstAudioAt, audibleAt).
+        let positiveStarts = freshTrackedTurn(startsInMs: 500)
+        #expect(!positiveStarts.isEchoRisk(lane: .partner, now: 10_499))
+        #expect(positiveStarts.isEchoRisk(lane: .partner, now: 10_500))
+
+        for invalidStarts in [0.0, -100.0, Double.nan, Double.infinity, -Double.infinity] {
+            let normalized = freshTrackedTurn(startsInMs: invalidStarts)
+            #expect(!normalized.isEchoRisk(lane: .partner, now: 9_999))
+            #expect(normalized.isEchoRisk(lane: .partner, now: 10_000))
+        }
+    }
+
+    @Test("Multi-queued playback end reflows in emitOrder and preserves cancelled exact turns")
+    func echoTrackerMultiReflowAndCancelledExact() {
+        let clock = PostParityClock(10_000)
+        let tracker = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { clock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800
+            )
+        )
+        // Order array is [1, 2, 3], but audio emitOrder is 1, 3, 2.
+        tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
+        tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
+        tracker.noteOutputText(turnId: 2, lane: .partner, text: "two")
+        tracker.noteOutputText(turnId: 3, lane: .th, text: "three")
+        tracker.noteAudioEmitted(turnId: 3, lane: .th, durationMs: 500)
+        tracker.noteAudioEmitted(turnId: 2, lane: .partner, durationMs: 800)
+
+        clock.nowMs = 12_000
+        tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
+        // Reflow processes turn 3 then turn 2:
+        // turn 3: firstAudioAt 11_000 -> 11_950, playbackEndAt 12_700
+        // turn 2: firstAudioAt 11_500 -> 12_450, playbackEndAt 13_500
+        // Turn 1 (confirmed in .th through 13_750) shadows turn 3's new lower edge, but
+        // turn 3's reflowed end 12_700 extends .th risk to 14_500.
+        #expect(tracker.isEchoRisk(lane: .th, now: 14_500))
+        #expect(!tracker.isEchoRisk(lane: .th, now: 14_501))
+        #expect(!tracker.isEchoRisk(lane: .partner, now: 12_449))
+        #expect(tracker.isEchoRisk(lane: .partner, now: 12_450))
+        #expect(tracker.isEchoRisk(lane: .partner, now: 15_300))
+        #expect(!tracker.isEchoRisk(lane: .partner, now: 15_301))
+
+        // Cancelled exact turn remains cancelled when client playback ended arrives.
+        let cancelledClock = PostParityClock(10_000)
+        let cancelledTracker = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { cancelledClock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800
+            )
+        )
+        cancelledTracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
+        cancelledTracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
+        cancelledClock.nowMs = 10_500
+        cancelledTracker.notePlaybackCancelled()
+        cancelledClock.nowMs = 10_500
+        cancelledTracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
+        // actualEnd = 10_700; cancelled tail 350 keeps risk through 11_050.
+        #expect(cancelledTracker.isEchoRisk(lane: .th, now: 11_050))
+        #expect(!cancelledTracker.isEchoRisk(lane: .th, now: 11_051))
+    }
+
+    @Test("No-exact playback end confirms active entries whose firstAudioAt is not in the future")
+    func echoTrackerNoExactConfirmationBranch() {
+        func makeTracker(turnId: Int?) -> SpokenOutputEchoTracker {
+            let clock = PostParityClock(10_000)
+            let tracker = SpokenOutputEchoTracker(
+                options: SpokenOutputEchoTrackerOptions(
+                    now: { clock.nowMs },
+                    partnerLang: .en,
+                    tailMs: 1800
+                )
+            )
+            tracker.noteOutputText(turnId: 1, lane: .th, text: "one")
+            tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 1_000)
+            clock.nowMs = 11_000
+            tracker.noteOutputText(turnId: 2, lane: .partner, text: "two")
+            tracker.noteAudioEmitted(turnId: 2, lane: .partner, durationMs: 500)
+            // Move clock back between turn 1 and turn 2 firstAudioAt values.
+            clock.nowMs = 10_500
+            tracker.noteClientPlaybackEnded(turnId: turnId, hardwareTailMs: 200)
+            return tracker
+        }
+
+        func assertConfirmed(tracker: SpokenOutputEchoTracker) {
+            // turn 1 confirmed at actualEnd 10_700; risk through 10_700 + 1_550 = 12_250.
+            #expect(tracker.isEchoRisk(lane: .th, now: 10_500))
+            #expect(tracker.isEchoRisk(lane: .th, now: 12_250))
+            #expect(!tracker.isEchoRisk(lane: .th, now: 12_251))
+            // turn 2 firstAudioAt 11_000 > now stays active with end 11_750; risk through 13_550.
+            #expect(!tracker.isEchoRisk(lane: .partner, now: 10_999))
+            #expect(tracker.isEchoRisk(lane: .partner, now: 11_000))
+            #expect(tracker.isEchoRisk(lane: .partner, now: 13_550))
+            #expect(!tracker.isEchoRisk(lane: .partner, now: 13_551))
+        }
+
+        assertConfirmed(tracker: makeTracker(turnId: nil))
+        assertConfirmed(tracker: makeTracker(turnId: 999))
+    }
+
+    @Test("Playback cancellation reclassifies confirmed entries within their inclusive tail")
+    func echoTrackerCancelReclassifiesConfirmedWithinTail() {
+        func makeEndedTracker() -> (SpokenOutputEchoTracker, PostParityClock) {
+            let clock = PostParityClock(10_000)
+            let tracker = SpokenOutputEchoTracker(
+                options: SpokenOutputEchoTrackerOptions(
+                    now: { clock.nowMs },
+                    partnerLang: .en,
+                    tailMs: 1800
+                )
+            )
+            tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
+            tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
+            tracker.noteClientPlaybackEnded(turnId: 1, hardwareTailMs: 200)
+            // playbackEndAt = 10_200; confirmed tail risk ends at 11_750.
+            return (tracker, clock)
+        }
+
+        // At exact playbackEndAt + tailMs (inclusive) the confirmed entry is cancelled.
+        let (atBoundary, boundaryClock) = makeEndedTracker()
+        boundaryClock.nowMs = 10_200 + 1800
+        atBoundary.notePlaybackCancelled()
+        #expect(atBoundary.isEchoRisk(lane: .th, now: 10_200 + 350))
+        #expect(!atBoundary.isEchoRisk(lane: .th, now: 10_200 + 351))
+
+        // One millisecond past the inclusive boundary it remains confirmed.
+        let (pastBoundary, pastClock) = makeEndedTracker()
+        pastClock.nowMs = 10_200 + 1800 + 1
+        pastBoundary.notePlaybackCancelled()
+        #expect(pastBoundary.isEchoRisk(lane: .th, now: 10_200 + 1550))
+        #expect(!pastBoundary.isEchoRisk(lane: .th, now: 10_200 + 1551))
+    }
+
+    @Test("Prune retention boundary, >32 cleanup stopping at 24, and forget semantics")
+    func echoTrackerPruneAndForgetBranches() {
+        func makeRetainedTracker(clock: PostParityClock) -> SpokenOutputEchoTracker {
+            let tracker = SpokenOutputEchoTracker(
+                options: SpokenOutputEchoTrackerOptions(
+                    now: { clock.nowMs },
+                    partnerLang: .en,
+                    tailMs: 1800,
+                    retentionMs: 1000
+                )
+            )
+            tracker.noteOutputText(turnId: 1, lane: .th, text: "hello")
+            tracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
+            // playbackEndAt = 10_750; tail end = 12_550; retention boundary = 13_550.
+            return tracker
+        }
+
+        // Exact retention boundary is retained because prune uses strict >.
+        let boundaryClock = PostParityClock(10_000)
+        let retained = makeRetainedTracker(clock: boundaryClock)
+        boundaryClock.nowMs = 13_550
+        retained.noteOutputText(turnId: 2, lane: .partner, text: "probe")
+        boundaryClock.nowMs = 10_000
+        #expect(retained.isEchoRisk(lane: .th, now: 10_000))
+
+        let pastClock = PostParityClock(10_000)
+        let pruned = makeRetainedTracker(clock: pastClock)
+        pastClock.nowMs = 13_551
+        pruned.noteOutputText(turnId: 2, lane: .partner, text: "probe")
+        pastClock.nowMs = 10_000
+        #expect(!pruned.isEchoRisk(lane: .th, now: 10_000))
+
+        // No-audio entries are exempt from retention pruning.
+        let noAudioClock = PostParityClock(10_000)
+        let noAudioTracker = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { noAudioClock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800,
+                retentionMs: 1000
+            )
+        )
+        noAudioTracker.noteOutputText(turnId: 1, lane: .th, text: "noaudio")
+        noAudioClock.nowMs = 1_000_000
+        noAudioTracker.noteOutputText(turnId: 2, lane: .partner, text: "probe")
+        noAudioClock.nowMs = 10_000
+        noAudioTracker.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
+        #expect(noAudioTracker.echoScore(lane: .th, text: "noaudio", sinceMs: 0) > 0.99)
+
+        // >32 cleanup removes no-audio entries in order and breaks at <=24, leaving the 10th.
+        let cleanupClock = PostParityClock(10_000)
+        let cleanup = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { cleanupClock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800,
+                retentionMs: 20_000
+            )
+        )
+        for id in 1...23 {
+            cleanup.noteOutputText(turnId: id, lane: .th, text: "A\(id)")
+            cleanup.noteAudioEmitted(turnId: id, lane: .th, durationMs: 10)
+        }
+        for id in 24...33 {
+            cleanup.noteOutputText(turnId: id, lane: .partner, text: "T\(id)")
+        }
+        // Trigger prune with 33 entries: removes ids 24...32 (9 entries) and stops at 24.
+        cleanup.noteOutputText(turnId: 34, lane: .partner, text: "T34")
+
+        cleanup.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 10)
+        #expect(cleanup.shouldDropAsEcho(lane: .th, text: "A1", sinceMs: 0, untilMs: 20_000))
+
+        cleanup.noteAudioEmitted(turnId: 32, lane: .partner, durationMs: 10)
+        #expect(!cleanup.shouldDropAsEcho(lane: .partner, text: "T32", sinceMs: 0, untilMs: 20_000))
+
+        cleanup.noteAudioEmitted(turnId: 33, lane: .partner, durationMs: 10)
+        #expect(cleanup.shouldDropAsEcho(lane: .partner, text: "T33", sinceMs: 0, untilMs: 20_000))
+
+        // forget removes only no-audio entries; audio entries remain addressable.
+        let forgetClock = PostParityClock(10_000)
+        let forgettable = SpokenOutputEchoTracker(
+            options: SpokenOutputEchoTrackerOptions(
+                now: { forgetClock.nowMs },
+                partnerLang: .en,
+                tailMs: 1800
+            )
+        )
+        forgettable.noteOutputText(turnId: 1, lane: .th, text: "old")
+        forgettable.forget(turnId: 1)
+        forgettable.noteAudioEmitted(turnId: 1, lane: .th, durationMs: 500)
+        #expect(forgettable.echoScore(lane: .th, text: "old", sinceMs: 0) == 0)
+
+        forgettable.noteOutputText(turnId: 2, lane: .th, text: "keep")
+        forgettable.noteAudioEmitted(turnId: 2, lane: .th, durationMs: 500)
+        forgettable.forget(turnId: 2)
+        forgettable.forget(turnId: 999)
+        #expect(forgettable.shouldDropAsEcho(lane: .th, text: "keep", sinceMs: 0, untilMs: 20_000))
     }
 }
 
@@ -1396,6 +2094,210 @@ struct PostParityGatheringTests {
         #expect(afterReset.label == "Speaker 1")
         #expect(afterReset.colorIndex == 0)
         #expect(registry.resolveEffectiveSpeakerId(rawSpeaker: nil, nowMs: 80_000) == "1")
+    }
+
+    @Test("recordSpeakerSpeech updates pitch but skips enrollment in failed and cloned voice states")
+    func recordSpeechNonPresetVoiceStates() throws {
+        let registry = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(
+                cloneMinSpeechMs: 500,
+                now: { 0 }
+            )
+        )
+        let highPitch = postParitySquareWavePCM16(samples: 700, period: 20) // 300.1 Hz at 6 kHz
+
+        _ = registry.ensureSpeaker("failed")
+        #expect(registry.markCloneFailed("failed"))
+        var failedResult = registry.recordSpeakerSpeech(
+            speakerId: "failed",
+            pcm: highPitch,
+            sampleRate: 6_000,
+            nowMs: 0
+        )
+        let failedPitch = try #require(failedResult.profile.estimatedPitchHz)
+        #expect(abs(failedPitch - 300.1) < 1e-9)
+        #expect(failedResult.profile.gender == .female)
+        #expect(failedResult.profile.voiceStatus == .failed)
+        #expect(failedResult.profile.clonedVoiceId == nil)
+        #expect(failedResult.profile.speechDurationMs == 117)
+        #expect(failedResult.changed)
+        #expect(!failedResult.readyForClone)
+        #expect(failedResult.enrollmentPcmBytes == 0)
+
+        // Repeating past cloneMinSpeechMs still never enrolls or becomes ready in failed state.
+        for index in 1...4 {
+            failedResult = registry.recordSpeakerSpeech(
+                speakerId: "failed",
+                pcm: highPitch,
+                sampleRate: 6_000,
+                nowMs: Double(index)
+            )
+        }
+        #expect(failedResult.profile.speechDurationMs == 583)
+        #expect(failedResult.profile.voiceStatus == .failed)
+        #expect(!failedResult.readyForClone)
+        #expect(failedResult.enrollmentPcmBytes == 0)
+        #expect(!failedResult.changed)
+
+        _ = registry.ensureSpeaker("cloned")
+        #expect(registry.markCloned("cloned", clonedVoiceId: "voice_cloned"))
+        let clonedResult = registry.recordSpeakerSpeech(
+            speakerId: "cloned",
+            pcm: highPitch,
+            sampleRate: 6_000,
+            nowMs: 10
+        )
+        #expect(clonedResult.profile.voiceStatus == .cloned)
+        #expect(clonedResult.profile.clonedVoiceId == "voice_cloned")
+        #expect(clonedResult.profile.gender == .female)
+        #expect(clonedResult.profile.estimatedPitchHz != nil)
+        #expect(!clonedResult.readyForClone)
+        #expect(clonedResult.enrollmentPcmBytes == 0)
+        #expect(clonedResult.changed)
+    }
+
+    @Test("recordSpeakerSpeech rate reset, changed flag delta boundary, and gender lock gating")
+    func recordSpeechRateSwitchChangedAndGenderLock() throws {
+        let registry = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(
+                cloneMinSpeechMs: 500,
+                now: { 0 }
+            )
+        )
+        let chunk16k = Data(count: 8_000)
+        let first = registry.recordSpeakerSpeech(
+            speakerId: "rate",
+            pcm: chunk16k,
+            sampleRate: 16_000,
+            nowMs: 0
+        )
+        #expect(first.changed)
+        #expect(first.profile.speechDurationMs == 250)
+        #expect(!first.readyForClone)
+        let second = registry.recordSpeakerSpeech(
+            speakerId: "rate",
+            pcm: chunk16k,
+            sampleRate: 16_000,
+            nowMs: 1
+        )
+        #expect(!second.changed)
+        #expect(second.readyForClone)
+        #expect(second.enrollmentPcmBytes == 16_000)
+
+        let chunk8k = Data(count: 4_000)
+        let switched = registry.recordSpeakerSpeech(
+            speakerId: "rate",
+            pcm: chunk8k,
+            sampleRate: 8_000,
+            nowMs: 2
+        )
+        #expect(!switched.changed)
+        #expect(switched.profile.speechDurationMs == 750)
+        #expect(!switched.readyForClone)
+        #expect(switched.enrollmentPcmBytes == 0)
+        let reEnrolled = registry.recordSpeakerSpeech(
+            speakerId: "rate",
+            pcm: chunk8k,
+            sampleRate: 8_000,
+            nowMs: 3
+        )
+        #expect(!reEnrolled.changed)
+        #expect(reEnrolled.readyForClone)
+        #expect(reEnrolled.enrollmentPcmBytes == 8_000)
+
+        // At 8 kHz: period 39 -> 205.1 Hz, period 40 -> 200.1 Hz, period 41 -> 195.1 Hz.
+        let p39 = postParitySquareWavePCM16(samples: 1_400, period: 39)
+        let p40 = postParitySquareWavePCM16(samples: 1_400, period: 40)
+        let p41 = postParitySquareWavePCM16(samples: 1_400, period: 41)
+
+        // Median(205.1, 195.1) = 200.1 => exactly 5.0 Hz delta (>= 5 changes).
+        let exactBoundary = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(cloneMinSpeechMs: 500, now: { 0 })
+        )
+        let firstBoundary = exactBoundary.recordSpeakerSpeech(
+            speakerId: "delta",
+            pcm: p39,
+            sampleRate: 8_000,
+            nowMs: 0
+        )
+        #expect(abs((firstBoundary.profile.estimatedPitchHz ?? 0) - 205.1) < 1e-9)
+        #expect(firstBoundary.profile.gender == .female)
+        #expect(firstBoundary.changed)
+        let secondBoundary = exactBoundary.recordSpeakerSpeech(
+            speakerId: "delta",
+            pcm: p41,
+            sampleRate: 8_000,
+            nowMs: 1
+        )
+        #expect(abs((secondBoundary.profile.estimatedPitchHz ?? 0) - 200.1) < 1e-9)
+        #expect(secondBoundary.profile.gender == .female)
+        #expect(secondBoundary.changed)
+        let thirdBoundary = exactBoundary.recordSpeakerSpeech(
+            speakerId: "delta",
+            pcm: p41,
+            sampleRate: 8_000,
+            nowMs: 2
+        )
+        #expect(abs((thirdBoundary.profile.estimatedPitchHz ?? 0) - 195.1) < 1e-9)
+        #expect(thirdBoundary.changed)
+        let fourthBoundary = exactBoundary.recordSpeakerSpeech(
+            speakerId: "delta",
+            pcm: p41,
+            sampleRate: 8_000,
+            nowMs: 3
+        )
+        #expect(abs((fourthBoundary.profile.estimatedPitchHz ?? 0) - 195.1) < 1e-9)
+        #expect(!fourthBoundary.changed)
+
+        // Median(205.1, 200.1) = 202.6 => 2.5 Hz delta (< 5 stays unchanged).
+        let smallDelta = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(cloneMinSpeechMs: 500, now: { 0 })
+        )
+        _ = smallDelta.recordSpeakerSpeech(
+            speakerId: "small",
+            pcm: p39,
+            sampleRate: 8_000,
+            nowMs: 0
+        )
+        let smallSecond = smallDelta.recordSpeakerSpeech(
+            speakerId: "small",
+            pcm: p40,
+            sampleRate: 8_000,
+            nowMs: 1
+        )
+        #expect(abs((smallSecond.profile.estimatedPitchHz ?? 0) - 202.6) < 1e-9)
+        #expect(smallSecond.profile.gender == .female)
+        #expect(!smallSecond.changed)
+
+        // User gender lock suppresses inferred gender/voice updates and their changed flag.
+        let locked = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(cloneMinSpeechMs: 500, now: { 0 })
+        )
+        let userLocked = locked.applyUserUpdate(
+            "locked",
+            update: GatheringSpeakerUpdate(gender: .male)
+        )
+        #expect(userLocked.gender == .male)
+        let highPitch = postParitySquareWavePCM16(samples: 700, period: 20) // 300.1 Hz at 6 kHz
+        let lockedFirst = locked.recordSpeakerSpeech(
+            speakerId: "locked",
+            pcm: highPitch,
+            sampleRate: 6_000,
+            nowMs: 0
+        )
+        #expect(lockedFirst.profile.gender == .male)
+        #expect(GatheringVoices.geminiMale.contains(lockedFirst.profile.geminiVoiceName))
+        #expect(GatheringVoices.sonioxMale.contains(lockedFirst.profile.sonioxVoiceName))
+        #expect(abs((lockedFirst.profile.estimatedPitchHz ?? 0) - 300.1) < 1e-9)
+        #expect(lockedFirst.changed)
+        let lockedSecond = locked.recordSpeakerSpeech(
+            speakerId: "locked",
+            pcm: highPitch,
+            sampleRate: 6_000,
+            nowMs: 1
+        )
+        #expect(lockedSecond.profile.gender == .male)
+        #expect(!lockedSecond.changed)
     }
 }
 
