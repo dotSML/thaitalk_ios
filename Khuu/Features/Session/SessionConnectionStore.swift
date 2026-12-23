@@ -25,7 +25,7 @@ public final class SessionConnectionStore {
     public internal(set) var voiceIsolationWarningActive: Bool = false
     public internal(set) var voiceIsolationWarningDismissed: Bool = false
 
-    public static let tabletopVoiceIsolationWarningMessage =
+    public nonisolated static let tabletopVoiceIsolationWarningMessage =
         "Voice Isolation is on — open Control Center → Mic Mode → Standard so the other person across the table is heard."
 
     struct CaptureTelemetryCounters: Sendable, Equatable {
@@ -847,7 +847,7 @@ public final class SessionConnectionStore {
     // MARK: - Tabletop Voice Isolation Warning
 
     /// Pure predicate for the tabletop/car Auto Live Voice Isolation warning banner.
-    public static func shouldShowVoiceIsolationWarning(
+    public nonisolated static func shouldShowVoiceIsolationWarning(
         liveMode: String?,
         profile: KhuuAudioProfile,
         microphoneMode: AVCaptureDevice.MicrophoneMode,
