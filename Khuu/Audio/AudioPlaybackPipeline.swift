@@ -413,7 +413,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         _ = splitReady
 
         let samplesAdded = rawPCM16.count / 2
-        let (shouldFlushNow, cushionMs) = stateStore.withLockUnchecked { state -> (Bool, Double) in
+        let (shouldFlushNow, remainingDelayMs) = stateStore.withLockUnchecked { state -> (Bool, Int) in
             if turnId >= 0 {
                 // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
                 self.recordCapturedTurnPCM(turnId: turnId, data: rawPCM16)
@@ -425,10 +425,16 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
             let cushion = state.config.playbackFirstBurstCushionMs
             if lane.turnActive {
-                return (true, cushion)
+                return (true, 0)
             }
             let minSamples = Int(round((cushion / 1000.0) * 24_000.0))
-            return (lane.pendingSamples >= max(480, minSamples), cushion)
+            if lane.pendingSamples >= max(480, minSamples) {
+                return (true, 0)
+            }
+            return (
+                false,
+                Self.firstBurstFlushDelayMs(pendingSamples: lane.pendingSamples, cushionMs: cushion)
+            )
         }
 
         if shouldFlushNow {
@@ -438,7 +444,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         } else if flushWorkItem(for: targetKind) == nil {
             schedulePendingFlushOnQueue(
                 kind: targetKind,
-                delayMs: Int(max(60, cushionMs))
+                delayMs: remainingDelayMs
             )
         }
     }
@@ -1217,6 +1223,15 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     }
 
     // MARK: - Pure Helpers
+
+    /// Remaining first-burst flush delay after crediting samples already buffered in the lane.
+    /// Prevents double-counting the full cushion on top of a chunk that already satisfies most of it.
+    static func firstBurstFlushDelayMs(pendingSamples: Int, cushionMs: Double) -> Int {
+        let bufferedMs = Double(max(0, pendingSamples)) / 24.0
+        let safeCushion = cushionMs.isFinite && cushionMs > 0 ? cushionMs : 110.0
+        let remainingMs = max(10.0, safeCushion - bufferedMs)
+        return max(10, Int(ceil(remainingMs)))
+    }
 
     /// Sniffs common audio container magic bytes so `AVAudioFile` gets an accurate format hint.
     static func sniffAudioFileExtension(for data: Data) -> String {

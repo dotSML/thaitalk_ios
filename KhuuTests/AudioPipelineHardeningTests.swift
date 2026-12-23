@@ -284,6 +284,56 @@ final class AudioPipelineHardeningTests: XCTestCase {
 
     // MARK: - AudioPlaybackPipeline
 
+    func testFirstBurstFlushDelaySubtractsAlreadyBufferedSamples() {
+        // 100ms first chunk (2,400 samples @ 24 kHz) with 110ms cushion: only 10ms remains.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_400, cushionMs: 110),
+            10
+        )
+        // Tiny 20ms chunk (480 samples): full 110ms underrun cushion is preserved (90ms remaining).
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 480, cushionMs: 110),
+            90
+        )
+        // Empty buffer waits the full cushion.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 0, cushionMs: 110),
+            110
+        )
+        // A chunk that already meets/exceeds the cushion clamps to the 10ms minimum if queried.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_640, cushionMs: 110),
+            10
+        )
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 4_800, cushionMs: 110),
+            10
+        )
+        // Non-finite, zero, and negative cushions fall back to the safe 110ms default.
+        for badCushion in [Double.nan, .infinity, -.infinity, 0, -40] {
+            XCTAssertEqual(
+                AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 0, cushionMs: badCushion),
+                110,
+                "Invalid cushion \(badCushion) must fall back to 110ms"
+            )
+            XCTAssertEqual(
+                AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 2_400, cushionMs: badCushion),
+                10,
+                "Invalid cushion \(badCushion) still credits buffered 100ms chunk"
+            )
+        }
+        // Negative pending samples are clamped to zero.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: -100, cushionMs: 110),
+            110
+        )
+        // Fractional remaining time rounds up so the cushion is never undercut.
+        XCTAssertEqual(
+            AudioPlaybackPipeline.firstBurstFlushDelayMs(pendingSamples: 1_000, cushionMs: 110),
+            69
+        )
+    }
+
     private func makePipeline() -> AudioHardeningPlaybackEnv {
         let store = AudioEngineStateStore()
         let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.playback.audio")
