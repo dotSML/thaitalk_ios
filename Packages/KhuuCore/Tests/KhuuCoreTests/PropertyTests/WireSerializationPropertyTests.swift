@@ -143,6 +143,10 @@ struct WireSerializationPropertyTests {
         settings.carPlayLiveActivityEnabled = rng.bool()
         settings.keepScreenAwake = rng.bool()
         settings.partnerProfile = randomPartnerProfile(&rng)
+        settings.savedEnVoiceId = PropGen.randomOptionalString(&rng, maxTokens: 3)
+        settings.savedThVoiceId = PropGen.randomOptionalString(&rng, maxTokens: 3)
+        settings.useSavedEnVoice = rng.bool()
+        settings.useSavedThVoice = rng.bool()
         return settings
     }
 
@@ -613,6 +617,195 @@ struct WireSerializationPropertyTests {
         #expect(canonical.contains("\"keepScreenAwake\":true"))
     }
 
+    @Test("voiceId is omitted when nil, emitted when set, and legacy payloads decode without it")
+    func voiceIdOptionalWireCompatibility() throws {
+        let ttsDefault = TTSRequestDTO(
+            text: "Hello",
+            targetLang: .th,
+            tone: .couple,
+            voiceGender: .female,
+            slow: false
+        )
+        let ttsDefaultObject = try Self.jsonObject(ttsDefault) as? [String: Any] ?? [:]
+        #expect(ttsDefaultObject["voiceId"] == nil)
+        let legacyTTS = try JSONDecoder().decode(
+            TTSRequestDTO.self,
+            from: Data(#"{"text":"Hello","targetLang":"th","tone":"couple","voiceGender":"female","slow":false}"#.utf8)
+        )
+        #expect(legacyTTS.voiceId == nil)
+        #expect(legacyTTS == ttsDefault)
+
+        let ttsWithVoice = TTSRequestDTO(
+            text: "Hello",
+            targetLang: .th,
+            tone: .couple,
+            voiceGender: .female,
+            slow: true,
+            sourceLang: .en,
+            voiceId: "soniox-voice-1"
+        )
+        let ttsVoiceObject = try Self.jsonObject(ttsWithVoice) as? [String: Any] ?? [:]
+        #expect(ttsVoiceObject["voiceId"] as? String == "soniox-voice-1")
+        let ttsDecoded = try JSONDecoder().decode(TTSRequestDTO.self, from: JSONEncoder().encode(ttsWithVoice))
+        #expect(ttsDecoded == ttsWithVoice)
+        #expect(ttsDecoded.voiceId == "soniox-voice-1")
+
+        let makeVoiceTurn: (String?) -> VoiceTurnRequestDTO = { voiceId in
+            VoiceTurnRequestDTO(
+                audioBase64: "AAAA",
+                mimeType: "audio/wav",
+                sourceLang: "en",
+                targetLang: .th,
+                partnerLanguage: .en,
+                tone: .couple,
+                speakerGender: .male,
+                enSpeakerName: "You",
+                thSpeakerName: "Partner",
+                ambientNoisy: false,
+                voiceId: voiceId
+            )
+        }
+        let turnDefaultObject = try Self.jsonObject(makeVoiceTurn(nil)) as? [String: Any] ?? [:]
+        #expect(turnDefaultObject["voiceId"] == nil)
+        let legacyTurn = try JSONDecoder().decode(
+            VoiceTurnRequestDTO.self,
+            from: Data(#"{"audioBase64":"AAAA","mimeType":"audio/wav","sourceLang":"en","targetLang":"th","partnerLanguage":"en","tone":"couple","speakerGender":"male","enSpeakerName":"You","thSpeakerName":"Partner","ambientNoisy":false,"contextHistory":[],"includeAudio":true,"proMode":false}"#.utf8)
+        )
+        #expect(legacyTurn.voiceId == nil)
+
+        let turnWithVoice = makeVoiceTurn("soniox-voice-2")
+        let turnVoiceObject = try Self.jsonObject(turnWithVoice) as? [String: Any] ?? [:]
+        #expect(turnVoiceObject["voiceId"] as? String == "soniox-voice-2")
+        let turnDecoded = try JSONDecoder().decode(VoiceTurnRequestDTO.self, from: JSONEncoder().encode(turnWithVoice))
+        #expect(turnDecoded.voiceId == "soniox-voice-2")
+        #expect(turnDecoded.audioBase64 == turnWithVoice.audioBase64)
+        #expect(turnDecoded.targetLang == turnWithVoice.targetLang)
+    }
+
+    @Test("Saved voice DTOs match backend JSON shapes including null slots")
+    func savedVoiceDTOWireShapes() throws {
+        let partnerRecord = SavedVoiceRecordDTO(
+            slot: .partner,
+            voiceId: "voice-partner-1",
+            name: "Partner EN",
+            createdAt: "2026-12-23T10:00:00.000Z",
+            durationSec: 12.5,
+            region: "eu"
+        )
+        let thRecord = SavedVoiceRecordDTO(
+            slot: .th,
+            voiceId: "voice-th-1",
+            name: "Thai Voice",
+            createdAt: "2026-12-23T10:05:00.000Z"
+        )
+        #expect(partnerRecord.slot == .partner)
+        #expect(SavedVoiceSlot.partner.id == "partner")
+        #expect(SavedVoiceSlot.th.id == "th")
+        #expect(SavedVoiceSlot.allCases == [.partner, .th])
+
+        // Full response with both slots populated.
+        let fullState = SavedVoicesStateDTO(partner: partnerRecord, th: thRecord)
+        let fullResponse = SavedVoicesResponseDTO(voices: fullState, sonioxConfigured: true)
+        let fullJSON = #"{"voices":{"partner":{"slot":"partner","voiceId":"voice-partner-1","name":"Partner EN","createdAt":"2026-12-23T10:00:00.000Z","durationSec":12.5,"region":"eu"},"th":{"slot":"th","voiceId":"voice-th-1","name":"Thai Voice","createdAt":"2026-12-23T10:05:00.000Z"}},"sonioxConfigured":true}"#
+        #expect(try PropCheck.canonicalJSON(fullResponse) == PropCheck.canonicalJSONString(fullJSON))
+        let decodedFull = try JSONDecoder().decode(SavedVoicesResponseDTO.self, from: Data(fullJSON.utf8))
+        #expect(decodedFull == fullResponse)
+
+        // Null slots decode cleanly.
+        let nullSlotsJSON = #"{"voices":{"partner":null,"th":null},"sonioxConfigured":false}"#
+        let decodedNull = try JSONDecoder().decode(SavedVoicesResponseDTO.self, from: Data(nullSlotsJSON.utf8))
+        #expect(decodedNull == SavedVoicesResponseDTO(voices: SavedVoicesStateDTO(), sonioxConfigured: false))
+        #expect(decodedNull.voices.partner == nil)
+        #expect(decodedNull.voices.th == nil)
+
+        // Enroll request defaults and optional fields.
+        let defaultEnroll = EnrollVoiceRequestDTO(slot: .th, audioBase64: "UklGRg==")
+        let defaultEnrollObject = try Self.jsonObject(defaultEnroll) as? [String: Any] ?? [:]
+        #expect(defaultEnrollObject["slot"] as? String == "th")
+        #expect(defaultEnrollObject["audioBase64"] as? String == "UklGRg==")
+        #expect(defaultEnrollObject["mimeType"] as? String == "audio/wav")
+        #expect(defaultEnrollObject["sampleRate"] as? Int == 16_000)
+        #expect(defaultEnrollObject["name"] == nil)
+        let explicitEnroll = EnrollVoiceRequestDTO(
+            slot: .partner,
+            audioBase64: "UklGRg==",
+            mimeType: "audio/mp4",
+            sampleRate: 24_000,
+            name: "My Voice"
+        )
+        let explicitEnrollJSON = #"{"slot":"partner","audioBase64":"UklGRg==","mimeType":"audio/mp4","sampleRate":24000,"name":"My Voice"}"#
+        #expect(try PropCheck.canonicalJSON(explicitEnroll) == PropCheck.canonicalJSONString(explicitEnrollJSON))
+        let decodedEnroll = try JSONDecoder().decode(EnrollVoiceRequestDTO.self, from: Data(explicitEnrollJSON.utf8))
+        #expect(decodedEnroll == explicitEnroll)
+
+        // Enroll response.
+        let enrollResponse = EnrollVoiceResponseDTO(voice: thRecord, voices: fullState)
+        let enrollResponseJSON = #"{"voice":{"slot":"th","voiceId":"voice-th-1","name":"Thai Voice","createdAt":"2026-12-23T10:05:00.000Z"},"voices":{"partner":{"slot":"partner","voiceId":"voice-partner-1","name":"Partner EN","createdAt":"2026-12-23T10:00:00.000Z","durationSec":12.5,"region":"eu"},"th":{"slot":"th","voiceId":"voice-th-1","name":"Thai Voice","createdAt":"2026-12-23T10:05:00.000Z"}}}"#
+        #expect(try PropCheck.canonicalJSON(enrollResponse) == PropCheck.canonicalJSONString(enrollResponseJSON))
+        #expect(try JSONDecoder().decode(EnrollVoiceResponseDTO.self, from: Data(enrollResponseJSON.utf8)) == enrollResponse)
+
+        // Delete response with one slot cleared.
+        let deleteResponse = DeleteVoiceResponseDTO(
+            deleted: true,
+            voices: SavedVoicesStateDTO(partner: partnerRecord, th: nil)
+        )
+        let deleteJSON = #"{"deleted":true,"voices":{"partner":{"slot":"partner","voiceId":"voice-partner-1","name":"Partner EN","createdAt":"2026-12-23T10:00:00.000Z","durationSec":12.5,"region":"eu"},"th":null}}"#
+        let decodedDelete = try JSONDecoder().decode(DeleteVoiceResponseDTO.self, from: Data(deleteJSON.utf8))
+        #expect(decodedDelete == deleteResponse)
+        #expect(decodedDelete.voices.th == nil)
+        let reencodedDelete = try JSONDecoder().decode(
+            DeleteVoiceResponseDTO.self,
+            from: JSONEncoder().encode(deleteResponse)
+        )
+        #expect(reencodedDelete == deleteResponse)
+    }
+
+    @Test("UserSettings saved-voice fields default for legacy JSON and round-trip populated values")
+    func userSettingsSavedVoiceFields() throws {
+        var legacyJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(UserSettings())) as? [String: Any] ?? [:]
+        for key in ["savedEnVoiceId", "savedThVoiceId", "useSavedEnVoice", "useSavedThVoice"] {
+            legacyJSON.removeValue(forKey: key)
+        }
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let legacyDecoded = try JSONDecoder().decode(UserSettings.self, from: legacyData)
+        #expect(legacyDecoded.savedEnVoiceId == nil)
+        #expect(legacyDecoded.savedThVoiceId == nil)
+        #expect(legacyDecoded.useSavedEnVoice == true)
+        #expect(legacyDecoded.useSavedThVoice == true)
+
+        let emptyDecoded = try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8))
+        #expect(emptyDecoded.savedEnVoiceId == nil)
+        #expect(emptyDecoded.savedThVoiceId == nil)
+        #expect(emptyDecoded.useSavedEnVoice == true)
+        #expect(emptyDecoded.useSavedThVoice == true)
+
+        var populated = UserSettings()
+        populated.savedEnVoiceId = "voice-en-1"
+        populated.savedThVoiceId = "voice-th-2"
+        populated.useSavedEnVoice = false
+        populated.useSavedThVoice = false
+        let encoded = try JSONEncoder().encode(populated)
+        let object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] ?? [:]
+        #expect(object["savedEnVoiceId"] as? String == "voice-en-1")
+        #expect(object["savedThVoiceId"] as? String == "voice-th-2")
+        #expect(object["useSavedEnVoice"] as? Bool == false)
+        #expect(object["useSavedThVoice"] as? Bool == false)
+        let roundTripped = try JSONDecoder().decode(UserSettings.self, from: encoded)
+        #expect(roundTripped == populated)
+        #expect(roundTripped.savedEnVoiceId == "voice-en-1")
+        #expect(roundTripped.savedThVoiceId == "voice-th-2")
+        #expect(roundTripped.useSavedEnVoice == false)
+        #expect(roundTripped.useSavedThVoice == false)
+
+        // Nil IDs should be omitted from persisted JSON.
+        let nilEncoded = try JSONEncoder().encode(UserSettings())
+        let nilObject = try JSONSerialization.jsonObject(with: nilEncoded) as? [String: Any] ?? [:]
+        #expect(nilObject["savedEnVoiceId"] == nil)
+        #expect(nilObject["savedThVoiceId"] == nil)
+        #expect(nilObject["useSavedEnVoice"] as? Bool == true)
+        #expect(nilObject["useSavedThVoice"] as? Bool == true)
+    }
+
     // MARK: - Defensive decoding properties
 
     private static func randomJSONValue(_ rng: inout SeededPRNG, depth: Int = 0) -> Any {
@@ -646,6 +839,7 @@ struct WireSerializationPropertyTests {
         "nowPlayingEnabled", // legacy ignored key
         "offlineFallbackEnabled", "autoCarAudioProfile",
         "carPlayLiveActivityEnabled", "keepScreenAwake", "partnerProfile",
+        "savedEnVoiceId", "savedThVoiceId", "useSavedEnVoice", "useSavedThVoice",
     ]
 
     private static let conversationTurnKeys = [

@@ -105,6 +105,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
     public let includeAudio: Bool
     public let proMode: Bool
     public let partnerProfile: PartnerProfile?
+    public let voiceId: String?
 
     public init(
         audioBase64: String,
@@ -121,7 +122,8 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         speakerMemory: SpeakerMemory? = nil,
         includeAudio: Bool = true,
         proMode: Bool = false,
-        partnerProfile: PartnerProfile? = nil
+        partnerProfile: PartnerProfile? = nil,
+        voiceId: String? = nil
     ) {
         self.audioBase64 = audioBase64
         self.mimeType = mimeType
@@ -138,6 +140,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         self.includeAudio = includeAudio
         self.proMode = proMode
         self.partnerProfile = partnerProfile
+        self.voiceId = voiceId
     }
 }
 
@@ -198,6 +201,7 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
     public let voiceGender: SpeakerGender
     public let slow: Bool
     public let sourceLang: LanguageCode?
+    public let voiceId: String?
 
     public init(
         text: String,
@@ -205,7 +209,8 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
         tone: ToneRegister,
         voiceGender: SpeakerGender,
         slow: Bool,
-        sourceLang: LanguageCode? = nil
+        sourceLang: LanguageCode? = nil,
+        voiceId: String? = nil
     ) {
         self.text = text
         self.targetLang = targetLang
@@ -213,6 +218,103 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
         self.voiceGender = voiceGender
         self.slow = slow
         self.sourceLang = sourceLang
+        self.voiceId = voiceId
+    }
+}
+
+// MARK: - Persistent Saved Voice DTOs
+
+public enum SavedVoiceSlot: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case partner
+    case th
+
+    public var id: String { rawValue }
+}
+
+public struct SavedVoiceRecordDTO: Codable, Sendable, Equatable {
+    public let slot: SavedVoiceSlot
+    public let voiceId: String
+    public let name: String
+    public let createdAt: String
+    public let durationSec: Double?
+    public let region: String?
+
+    public init(
+        slot: SavedVoiceSlot,
+        voiceId: String,
+        name: String,
+        createdAt: String,
+        durationSec: Double? = nil,
+        region: String? = nil
+    ) {
+        self.slot = slot
+        self.voiceId = voiceId
+        self.name = name
+        self.createdAt = createdAt
+        self.durationSec = durationSec
+        self.region = region
+    }
+}
+
+public struct SavedVoicesStateDTO: Codable, Sendable, Equatable {
+    public let partner: SavedVoiceRecordDTO?
+    public let th: SavedVoiceRecordDTO?
+
+    public init(partner: SavedVoiceRecordDTO? = nil, th: SavedVoiceRecordDTO? = nil) {
+        self.partner = partner
+        self.th = th
+    }
+}
+
+public struct SavedVoicesResponseDTO: Codable, Sendable, Equatable {
+    public let voices: SavedVoicesStateDTO
+    public let sonioxConfigured: Bool
+
+    public init(voices: SavedVoicesStateDTO, sonioxConfigured: Bool) {
+        self.voices = voices
+        self.sonioxConfigured = sonioxConfigured
+    }
+}
+
+public struct EnrollVoiceRequestDTO: Codable, Sendable, Equatable {
+    public let slot: SavedVoiceSlot
+    public let audioBase64: String
+    public let mimeType: String
+    public let sampleRate: Int?
+    public let name: String?
+
+    public init(
+        slot: SavedVoiceSlot,
+        audioBase64: String,
+        mimeType: String = "audio/wav",
+        sampleRate: Int? = 16_000,
+        name: String? = nil
+    ) {
+        self.slot = slot
+        self.audioBase64 = audioBase64
+        self.mimeType = mimeType
+        self.sampleRate = sampleRate
+        self.name = name
+    }
+}
+
+public struct EnrollVoiceResponseDTO: Codable, Sendable, Equatable {
+    public let voice: SavedVoiceRecordDTO
+    public let voices: SavedVoicesStateDTO
+
+    public init(voice: SavedVoiceRecordDTO, voices: SavedVoicesStateDTO) {
+        self.voice = voice
+        self.voices = voices
+    }
+}
+
+public struct DeleteVoiceResponseDTO: Codable, Sendable, Equatable {
+    public let deleted: Bool
+    public let voices: SavedVoicesStateDTO
+
+    public init(deleted: Bool, voices: SavedVoicesStateDTO) {
+        self.deleted = deleted
+        self.voices = voices
     }
 }
 

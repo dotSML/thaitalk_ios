@@ -966,6 +966,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var carPlayLiveActivityEnabled: Bool = true
     public var keepScreenAwake: Bool = false
     public var partnerProfile: PartnerProfile = PartnerProfile()
+    public var savedEnVoiceId: String? = nil
+    public var savedThVoiceId: String? = nil
+    public var useSavedEnVoice: Bool = true
+    public var useSavedThVoice: Bool = true
 
     public init() {}
 
@@ -997,6 +1001,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case carPlayLiveActivityEnabled
         case keepScreenAwake
         case partnerProfile
+        case savedEnVoiceId
+        case savedThVoiceId
+        case useSavedEnVoice
+        case useSavedThVoice
     }
 
     public init(from decoder: Decoder) throws {
@@ -1046,6 +1054,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
         carPlayLiveActivityEnabled = (try? c.decode(Bool.self, forKey: .carPlayLiveActivityEnabled)) ?? true
         keepScreenAwake = (try? c.decode(Bool.self, forKey: .keepScreenAwake)) ?? false
         partnerProfile = (try? c.decode(PartnerProfile.self, forKey: .partnerProfile)) ?? PartnerProfile()
+        savedEnVoiceId = try? c.decodeIfPresent(String.self, forKey: .savedEnVoiceId)
+        savedThVoiceId = try? c.decodeIfPresent(String.self, forKey: .savedThVoiceId)
+        useSavedEnVoice = (try? c.decode(Bool.self, forKey: .useSavedEnVoice)) ?? true
+        useSavedThVoice = (try? c.decode(Bool.self, forKey: .useSavedThVoice)) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1077,6 +1089,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(carPlayLiveActivityEnabled, forKey: .carPlayLiveActivityEnabled)
         try c.encode(keepScreenAwake, forKey: .keepScreenAwake)
         try c.encode(partnerProfile, forKey: .partnerProfile)
+        try c.encodeIfPresent(savedEnVoiceId, forKey: .savedEnVoiceId)
+        try c.encodeIfPresent(savedThVoiceId, forKey: .savedThVoiceId)
+        try c.encode(useSavedEnVoice, forKey: .useSavedEnVoice)
+        try c.encode(useSavedThVoice, forKey: .useSavedThVoice)
     }
 
     public func engineSummary() -> String {
