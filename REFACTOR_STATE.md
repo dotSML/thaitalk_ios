@@ -1,15 +1,15 @@
 # Zero-Drift Refactor State (`integration/refactor`)
 
-**Current Wave:** Wave 1 — Exhaustive Read-Only Audit (in progress)
+**Current Wave:** Wave 2 — Characterization Safety Net (in progress)
 **Base Branch / SHA:** `main` @ `18b65bdb80ab7be55983841e2c806114fc8b0c05`
 **Integration Branch:** `integration/refactor`
 **Worker Model:** `opencode-go/deepseek-v4.1-flash#max` (12-shard topology, rolling concurrency cap 6 per `GEMINI.md`)
 
 ## Wave Progress
 
-- [x] **Wave 0 — Baseline Lock:** Branch `integration/refactor` created, full canonical verification suite green.
-- [ ] **Wave 1 — Exhaustive Read-Only Audit:** 12 `--agent plan` scouts audit 100% of 313 tracked code/test files; synthesize `SHARD_MATRIX.md`, `AUDIT_SUSPECTED_BUGS.md`, `DEFERRED_CROSS_MODULE_REFACTORS.md`.
-- [ ] **Wave 2 — Characterization Safety Net:** Isolated test-only worktrees lock in under-tested edge cases; merged sequentially into `integration/refactor`.
+- [x] **Wave 0 — Baseline Lock:** Branch `integration/refactor` created (`52c90e0`), full canonical verification suite green (1,104 local tests, 7 eval gate checks, 2 contract suites, 0 warnings).
+- [x] **Wave 1 — Exhaustive Read-Only Audit:** All 12 `--agent plan` scouts completed (`exit=0`, 313/313 files / 209,494 LOC read line-by-line, clean tree); synthesized `SHARD_MATRIX.md`, `AUDIT_SUSPECTED_BUGS.md` (61 hands-off entries), and `DEFERRED_CROSS_MODULE_REFACTORS.md` (17 cross-module items).
+- [ ] **Wave 2 — Characterization Safety Net:** Isolated test-only worktrees (`test/shard-05` .. `test/shard-12`) lock in under-tested complex branches on all locally compiled/executed suites (`KhuuCore`, Backend TS, Evals, Python CI); merged sequentially into `integration/refactor`.
 - [ ] **Wave 3 — Parallel Disjoint Structural Refactoring:** 12 sibling worktrees (`refactor/shard-01` .. `refactor/shard-12`) with strict mechanical allowlist enforcement.
 - [ ] **Wave 4 — Hostile Diff Cross-Audit & Sequential Merge Gate:** 12 fresh `--agent plan` reviewers inspect every hunk; revert all `DRIFT_RISK`; merge shards sequentially with full verification gate after every merge.
 
@@ -35,15 +35,15 @@
 
 | Shard | Scope | Wave 1 Audit | Wave 2 Tests | Wave 3 Branch Tip | Wave 4 Audit | Merged |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `shard-01` | iOS App, Storage, Protocol, CarPlay, Shared, Widgets + tests | pending | pending | — | pending | no |
-| `shard-02` | iOS Audio engine, pipelines, coordinators + tests | pending | pending | — | pending | no |
-| `shard-03` | iOS Session, FaceToFace, Gathering + tests | pending | pending | — | pending | no |
-| `shard-04` | iOS Walkie, Settings, DesignSystem + tests | pending | pending | — | pending | no |
-| `shard-05` | `Packages/KhuuCore` Core + Core tests | pending | pending | — | pending | no |
-| `shard-06` | `Packages/KhuuCore` Live, Gathering, Reducers, Walkie + tests | pending | pending | — | pending | no |
-| `shard-07` | Backend HTTP/Security/Walkie/Metrics/Voices/Clients + CI/Release scripts | pending | pending | — | pending | no |
-| `shard-08` | Backend TranslationService + Soniox STT/TTS/VoiceClone + tests | pending | pending | — | pending | no |
-| `shard-09` | Backend LiveBridge, OutputGate, Direct Gemini Bridges, LiveTranslators + tests | pending | pending | — | pending | no |
-| `shard-10` | Backend UnifiedLiveBridge + test suite | pending | pending | — | pending | no |
-| `shard-11` | Backend Shared Logic Part A (Soniox, Gathering, Audio, Calibration, DevSettings) + tests | pending | pending | — | pending | no |
-| `shard-12` | Backend Shared Logic Part B (Types, Models, Protocol, Guardrail, Register, Prompts, Walkie, Resilience, Telemetry) + Evals | pending | pending | — | pending | no |
+| `shard-01` | iOS App, Storage, Protocol, CarPlay, Shared, Widgets + tests | done (33/33) | skipped (macOS CI) | — | pending | no |
+| `shard-02` | iOS Audio engine, pipelines, coordinators + tests | done (23/23) | skipped (macOS CI) | — | pending | no |
+| `shard-03` | iOS Session, FaceToFace, Gathering + tests | done (25/25) | skipped (macOS CI) | — | pending | no |
+| `shard-04` | iOS Walkie, Settings, DesignSystem + tests | done (32/32) | skipped (macOS CI) | — | pending | no |
+| `shard-05` | `Packages/KhuuCore` Core + Core tests | done (33/33) | in_progress | — | pending | no |
+| `shard-06` | `Packages/KhuuCore` Live, Gathering, Reducers, Walkie + tests | done (29/29) | in_progress | — | pending | no |
+| `shard-07` | Backend HTTP/Security/Walkie/Metrics/Voices/Clients + CI/Release scripts | done (31/31) | in_progress | — | pending | no |
+| `shard-08` | Backend TranslationService + Soniox STT/TTS/VoiceClone + tests | done (10/10) | in_progress | — | pending | no |
+| `shard-09` | Backend LiveBridge, OutputGate, Direct Gemini Bridges, LiveTranslators + tests | done (19/19) | in_progress | — | pending | no |
+| `shard-10` | Backend UnifiedLiveBridge + test suite | done (2/2) | in_progress | — | pending | no |
+| `shard-11` | Backend Shared Logic Part A (Soniox, Gathering, Audio, Calibration, DevSettings) + tests | done (18/18) | in_progress | — | pending | no |
+| `shard-12` | Backend Shared Logic Part B (Types, Models, Protocol, Guardrail, Register, Prompts, Walkie, Resilience, Telemetry) + Evals | done (58/58) | in_progress | — | pending | no |

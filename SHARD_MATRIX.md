@@ -1,0 +1,388 @@
+# 12-Shard Disjoint Ownership Matrix (`integration/refactor`)
+
+> **Coverage:** 313/313 tracked non-generated code & test files (209,494 LOC) audited line-by-line in Wave 1 across 12 strictly disjoint shards.
+> **Enforcement:** Every Wave 2 and Wave 3 worker receives its exact allowlist below and is mechanically verified via `git diff --name-only integration/refactor...<branch>` after exit.
+
+## Global Frozen Files (NEVER Modified by Any Worker)
+
+- Root orchestration & spec ledgers: `GEMINI.md`, `PROJECT_SPEC.md`, `PRIORITIZED_BACKLOG.md`, `WRAPUP_REPORT.md`, `REFACTOR_STATE.md`, `SHARD_MATRIX.md`, `AUDIT_SUSPECTED_BUGS.md`, `DEFERRED_CROSS_MODULE_REFACTORS.md`, `audits/**`, `.agents/skills/**/SKILL.md`
+- Build, package, lint, CI & infra manifests: `project.yml`, `Makefile`, `backend/Makefile`, `backend/package.json`, `backend/package-lock.json`, `backend/tsconfig.json`, `backend/.oxlintrc.json`, `backend/eslint.config.js`, `backend/Dockerfile`, `backend/.dockerignore`, `backend/.env.example`, `backend/.gitignore`, `backend/infra/**`, `Packages/KhuuCore/Package.swift`, `.github/workflows/**`, `.gitignore`
+- Frozen wire contracts, fixtures & eval datasets: `contracts/fixtures/v1/**`, `backend/evals/cases/*.jsonl`
+- iOS plists, entitlements, privacy manifests, fonts, assets & localization tables: `Khuu/App/{Info.plist,Khuu.entitlements,Khuu.Sideload.entitlements,PrivacyInfo.xcprivacy}`, `KhuuWidgets/{Info.plist,KhuuWidgets.entitlements,KhuuWidgets.Sideload.entitlements,PrivacyInfo.xcprivacy}`, `Khuu/Resources/**`
+- Frozen code barrels, pure cross-module contract headers & entrypoints: `Khuu/App/Khuu-Bridging-Header.h`, `KhuuWidgets/KhuuWidgetsBundle.swift`, `backend/server/liveBridgeTypes.ts`, `backend/server/shared/utils/translationLogic.ts`
+
+## Wave 2 Characterization Strategy
+
+- **Locally compiled & executed suites (`shard-05` .. `shard-12`):** Run Wave 2 test-only characterization worktrees (`test-shard-05` .. `test-shard-12`) covering `Packages/KhuuCore/Tests/**`, `backend/server/**/*.test.ts`, `backend/evals/**/*.test.ts`, `scripts/ci/test_*.py`, and `backend/scripts/ci/test_*.py`. Every new test is compiled, linted, and executed locally before merge.
+- **macOS-only compiled suites (`shard-01` .. `shard-04`, `KhuuTests/`):** Because Linux runs `swiftc -parse` without UIKit/SwiftUI/AVFoundation SDKs, Wave 2 skips speculative uncompiled `KhuuTests/` additions to prevent silent macOS CI typecheck drift; Wave 3 applies strictly conservative intra-file Swift 6 refactors verified by `make test-all` and hostile Wave 4 review.
+
+## Disjoint Writable Allowlists (`shard-01` .. `shard-12`)
+
+### `shard-01` — iOS App, Storage, Protocol, CarPlay, Shared & Widgets (+ Tests)
+- **Files:** 22 writable prod, 9 writable test (16927 audited LOC) | **Wave 2 Test Worktree:** Skipped on Linux (iOS SDK macOS-only)
+- **Writable Production Files:**
+  - `Khuu/App/AppContainer.swift`
+  - `Khuu/App/AppOrientationPolicy.swift`
+  - `Khuu/App/IdleTimerController.swift`
+  - `Khuu/App/KhuuApp.swift`
+  - `Khuu/App/KhuuAppDelegate.swift`
+  - `Khuu/App/KhuuAppIntents.swift`
+  - `Khuu/App/KhuuUsageTelemetry.swift`
+  - `Khuu/App/NetworkMonitor.swift`
+  - `Khuu/CarPlay/KhuuCarPlayAppBridge.swift`
+  - `Khuu/CarPlay/KhuuCarPlayContentBuilder.swift`
+  - `Khuu/CarPlay/KhuuCarPlaySceneDelegate.swift`
+  - `Khuu/CarPlay/KhuuCarPlayTemplateBuilder.swift`
+  - `Khuu/Protocol/KhuuAPIClient.swift`
+  - `Khuu/Protocol/LiveWebSocketClient.swift`
+  - `Khuu/Protocol/OfflineTranslationService.swift`
+  - `Khuu/Protocol/WalkieWebSocketClient.swift`
+  - `Khuu/Shared/KhuuLiveActivityAttributes.swift`
+  - `Khuu/Shared/KhuuSharedWidgetState.swift`
+  - `Khuu/Storage/KeychainStore.swift`
+  - `Khuu/Storage/LocalPersistence.swift`
+  - `KhuuWidgets/KhuuCarPlayLiveWidget.swift`
+  - `KhuuWidgets/KhuuLiveActivityWidget.swift`
+- **Writable Test Files:**
+  - `KhuuTests/APIAndStreamChaosTests.swift`
+  - `KhuuTests/CarPlaySupportTests.swift`
+  - `KhuuTests/ContractFixtureDecodingTests.swift`
+  - `KhuuTests/DefensiveParsingAndStorageTests.swift`
+  - `KhuuTests/IdleTimerControllerTests.swift`
+  - `KhuuTests/KhuuAPIClientAndURLBuilderTests.swift`
+  - `KhuuTests/NetworkMonitorTests.swift`
+  - `KhuuTests/OfflineTranslationServiceTests.swift`
+  - `KhuuTests/WebSocketLifecycleTests.swift`
+
+### `shard-02` — iOS Audio Engine, Pipelines, Coordinators & ObjC Bridge (+ Tests)
+- **Files:** 15 writable prod, 8 writable test (13317 audited LOC) | **Wave 2 Test Worktree:** Skipped on Linux (iOS SDK macOS-only)
+- **Writable Production Files:**
+  - `Khuu/Audio/AmbientSoundAnalyzer.swift`
+  - `Khuu/Audio/AudioBufferTransferBox.swift`
+  - `Khuu/Audio/AudioCapturePipeline.swift`
+  - `Khuu/Audio/AudioPlaybackPipeline.swift`
+  - `Khuu/Audio/AudioRouteController.swift`
+  - `Khuu/Audio/AudioSessionCoordinator.swift`
+  - `Khuu/Audio/AudioTelemetryPublisher.swift`
+  - `Khuu/Audio/CarPlaySurfaceSnapshot.swift`
+  - `Khuu/Audio/CarPlayWidgetSyncController.swift`
+  - `Khuu/Audio/KhuuObjCExceptionCatcher.h`
+  - `Khuu/Audio/KhuuObjCExceptionCatcher.m`
+  - `Khuu/Audio/LiveActivityController.swift`
+  - `Khuu/Audio/LiveAudioEngine.swift`
+  - `Khuu/Audio/ObjCExceptionBridge.swift`
+  - `Khuu/Audio/VoiceCloneRecorder.swift`
+- **Writable Test Files:**
+  - `KhuuTests/AdaptiveEchoShieldTests.swift`
+  - `KhuuTests/AudioEngineOwnershipLifecycleTests.swift`
+  - `KhuuTests/AudioPipelineHardeningTests.swift`
+  - `KhuuTests/LiveSpeechGateTests.swift`
+  - `KhuuTests/NativeAudioUpgradeTests.swift`
+  - `KhuuTests/ObjCExceptionCatcherTests.swift`
+  - `KhuuTests/PCMCodecAndTurnBufferTests.swift`
+  - `KhuuTests/RawCapturePipelineTests.swift`
+
+### `shard-03` — iOS Session Coordinator, FaceToFace & Gathering Features (+ Tests)
+- **Files:** 20 writable prod, 5 writable test (18889 audited LOC) | **Wave 2 Test Worktree:** Skipped on Linux (iOS SDK macOS-only)
+- **Writable Production Files:**
+  - `Khuu/Features/FaceToFace/AudioMeterLeaves.swift`
+  - `Khuu/Features/FaceToFace/CenterControlSpineView.swift`
+  - `Khuu/Features/FaceToFace/FaceToFacePaneState.swift`
+  - `Khuu/Features/FaceToFace/FaceToFaceScreen.swift`
+  - `Khuu/Features/FaceToFace/HealthBannerView.swift`
+  - `Khuu/Features/FaceToFace/PartnerBottomDockView.swift`
+  - `Khuu/Features/FaceToFace/PartnerPaneView.swift`
+  - `Khuu/Features/FaceToFace/PartnerProfileCardView.swift`
+  - `Khuu/Features/FaceToFace/PartnerStatusActionsView.swift`
+  - `Khuu/Features/FaceToFace/PartnerTurnStageView.swift`
+  - `Khuu/Features/Gathering/GatheringFeedView.swift`
+  - `Khuu/Features/Gathering/GatheringFooterView.swift`
+  - `Khuu/Features/Gathering/GatheringScreen.swift`
+  - `Khuu/Features/Gathering/GatheringSpeakerRail.swift`
+  - `Khuu/Features/Session/AudioMeterStore.swift`
+  - `Khuu/Features/Session/ConversationViewModel.swift`
+  - `Khuu/Features/Session/SessionConnectionStore.swift`
+  - `Khuu/Features/Session/SurfaceSyncCoordinator.swift`
+  - `Khuu/Features/Session/TranscriptStageStore.swift`
+  - `Khuu/Features/Session/TurnTextFormatting.swift`
+- **Writable Test Files:**
+  - `KhuuTests/ConversationViewModelTests.swift`
+  - `KhuuTests/HardeningBatch6Tests.swift`
+  - `KhuuTests/LifecycleHardeningS3Tests.swift`
+  - `KhuuTests/LiveWireFramesTests.swift`
+  - `KhuuTests/PartnerBottomDockLayoutTests.swift`
+
+### `shard-04` — iOS Walkie, Settings & DesignSystem (+ Tests)
+- **Files:** 28 writable prod, 4 writable test (13409 audited LOC) | **Wave 2 Test Worktree:** Skipped on Linux (iOS SDK macOS-only)
+- **Writable Production Files:**
+  - `Khuu/DesignSystem/AudioBarsView.swift`
+  - `Khuu/DesignSystem/Copy/CopyLookup.swift`
+  - `Khuu/DesignSystem/Copy/PaneCopy.swift`
+  - `Khuu/DesignSystem/Copy/SpineCopy.swift`
+  - `Khuu/DesignSystem/Copy/WalkieCopy.swift`
+  - `Khuu/DesignSystem/HapticsController.swift`
+  - `Khuu/DesignSystem/KhuuAccessibility.swift`
+  - `Khuu/DesignSystem/KhuuComponents.swift`
+  - `Khuu/DesignSystem/KhuuTheme.swift`
+  - `Khuu/DesignSystem/KhuuToast.swift`
+  - `Khuu/DesignSystem/KhuuTypography.swift`
+  - `Khuu/DesignSystem/UncertainTextView.swift`
+  - `Khuu/Features/Settings/DevSettingsSheet.swift`
+  - `Khuu/Features/Settings/LiveDiagnosticsHudView.swift`
+  - `Khuu/Features/Settings/LiveSettingsSheet.swift`
+  - `Khuu/Features/Settings/NativeAudioControls.swift`
+  - `Khuu/Features/Settings/SavedVoicesSectionView.swift`
+  - `Khuu/Features/Settings/ServerConnectionSheet.swift`
+  - `Khuu/Features/Walkie/NearbyWalkieDiscovery.swift`
+  - `Khuu/Features/Walkie/QRScannerSheet.swift`
+  - `Khuu/Features/Walkie/WalkieComposerDockView.swift`
+  - `Khuu/Features/Walkie/WalkieMessageFeedView.swift`
+  - `Khuu/Features/Walkie/WalkiePairingView.swift`
+  - `Khuu/Features/Walkie/WalkieRoomStore.swift`
+  - `Khuu/Features/Walkie/WalkieRoomView.swift`
+  - `Khuu/Features/Walkie/WalkieShareSheet.swift`
+  - `Khuu/Features/Walkie/WalkieViewModel.swift`
+  - `Khuu/Features/Walkie/WalkieVoiceStore.swift`
+- **Writable Test Files:**
+  - `KhuuTests/TranslationGuardrailTests.swift`
+  - `KhuuTests/UIPolishTests.swift`
+  - `KhuuTests/UncertainTextTests.swift`
+  - `KhuuTests/WalkieViewModelTests.swift`
+
+### `shard-05` — Packages/KhuuCore Core Domain, Wire, DSP, Guardrails (+ Tests)
+- **Files:** 15 writable prod, 18 writable test (13598 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/AdaptiveEchoShield.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/KhuuContrast.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/KhuuModels.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/KhuuStateLock.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/KhuuTiming.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/KhuuURLBuilder.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/LiveSpeechGate.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/LiveTurnBuffer.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/LiveTurnLanguageResolver.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/LiveWireFrames.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/PCMCodec.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/RegisterAudit.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/TranslationGuardrail.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/UncertainTextSegmenter.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Core/WebSocketReconnectPolicy.swift`
+- **Writable Test Files:**
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/BinaryTtsFrameTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/ColorContrastTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/DeadCoreApiTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/DefensiveParsingTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/EstonianGuardrailTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/GuardrailPlatformTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/LiveModelCatalogTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/MutationHardeningCoreTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/LiveTurnBufferPropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/PCMCodecPropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/SeededPRNG.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/UncertainTextSegmenterPropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/WireSerializationPropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/RegisterAuditTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/TurnBufferAndSpeechGateHardeningTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/URLBuilderTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/UncertainTextHardeningTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/Wave3BBinaryAudioConfigTests.swift`
+
+### `shard-06` — Packages/KhuuCore Live, Gathering, Reducers & Walkie (+ Tests)
+- **Files:** 14 writable prod, 15 writable test (12762 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `Packages/KhuuCore/Sources/KhuuCore/Gathering/GatheringSpeakerRegistry.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Gathering/SpeakerMemoryLogic.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Live/LiveSessionLifecycleReducer.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Live/LiveTranscriptLogic.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Live/SonioxDuplexLogic.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Live/SonioxLiveTurnAssembler.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Reducers/LiveAudioMeter.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Reducers/LivePlaybackProgressTracker.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Reducers/LiveStreamWatchdog.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Reducers/ManualHandshakeBuffer.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Reducers/TurnSignatureRegistry.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Walkie/ManualTurnResilience.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Walkie/WalkieLogic.swift`
+  - `Packages/KhuuCore/Sources/KhuuCore/Walkie/WalkieMessageStore.swift`
+- **Writable Test Files:**
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/CoreReducerTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/LanguageResolverAndLifecycleTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/LongSessionAudioHygieneTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/MutationHardeningGatheringTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/MutationHardeningLiveTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PostParityInvariantTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/LiveSessionLifecyclePropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/PropertyTests/WalkieLogicPropertyTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/RawCaptureCoreTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/SimultaneousModelParityTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/SimultaneousSpeechCoreTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/Sprint26UIHonestyCoreTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/StreamChaosTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/Wave2AStateMachineTests.swift`
+  - `Packages/KhuuCore/Tests/KhuuCoreTests/WireFrameAndWalkieHardeningTests.swift`
+
+### `shard-07` — Backend HTTP/Security/Walkie/Metrics/Voices/Clients & CI/Release Scripts
+- **Files:** 19 writable prod, 12 writable test (18109 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `.agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh`
+  - `backend/scripts/ci/check_contracts.py`
+  - `backend/scripts/ci/smoke_container.sh`
+  - `backend/server.ts`
+  - `backend/server/anthropicClient.ts`
+  - `backend/server/apiRoutes.ts`
+  - `backend/server/geminiClient.ts`
+  - `backend/server/httpSecurity.ts`
+  - `backend/server/metrics.ts`
+  - `backend/server/openrouterClient.ts`
+  - `backend/server/pushService.ts`
+  - `backend/server/savedVoicesStore.ts`
+  - `backend/server/walkieBridge.ts`
+  - `backend/server/walkieStore.ts`
+  - `scripts/ci/check_contracts.py`
+  - `scripts/ci/generate_source_json.py`
+  - `scripts/linux/bootstrap_sidestore.sh`
+  - `scripts/linux/check_ios_host.sh`
+  - `scripts/linux/install_local_ipa.sh`
+- **Writable Test Files:**
+  - `backend/scripts/ci/test_contracts.py`
+  - `backend/server/anthropicClient.test.ts`
+  - `backend/server/apiRoutes.test.ts`
+  - `backend/server/httpSecurity.test.ts`
+  - `backend/server/metrics.test.ts`
+  - `backend/server/openrouterClient.test.ts`
+  - `backend/server/pushService.test.ts`
+  - `backend/server/savedVoicesStore.test.ts`
+  - `backend/server/walkieBridge.test.ts`
+  - `backend/server/walkieStore.test.ts`
+  - `scripts/ci/test_contracts.py`
+  - `scripts/ci/test_generate_source_json.py`
+
+### `shard-08` — Backend TranslationService, Soniox STT/TTS/VoiceClone & LiveSttSession (+ Tests)
+- **Files:** 5 writable prod, 5 writable test (18176 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `backend/server/liveSttSession.ts`
+  - `backend/server/sonioxSttSession.ts`
+  - `backend/server/sonioxTtsClient.ts`
+  - `backend/server/sonioxVoiceCloneClient.ts`
+  - `backend/server/translationService.ts`
+- **Writable Test Files:**
+  - `backend/server/liveSttSelection.test.ts`
+  - `backend/server/sonioxSttSession.test.ts`
+  - `backend/server/sonioxTtsClient.test.ts`
+  - `backend/server/sonioxVoiceCloneClient.test.ts`
+  - `backend/server/translationService.test.ts`
+
+### `shard-09` — Backend LiveBridge, OutputGate, Direct Gemini Bridges & LiveTranslators (+ Tests)
+- **Files:** 10 writable prod, 8 writable test (19285 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `backend/server/geminiLiveDuplexBridge.ts`
+  - `backend/server/geminiLiveNativeBridge.ts`
+  - `backend/server/geminiLiveTranslateBridge.ts`
+  - `backend/server/geminiTranscribeSttSession.ts`
+  - `backend/server/liveBridge.ts`
+  - `backend/server/liveOutputGate.ts`
+  - `backend/server/liveTranslators/geminiLiveSlotTranslator.ts`
+  - `backend/server/liveTranslators/liveTurnPrompts.ts`
+  - `backend/server/liveTranslators/llmTurnTranslator.ts`
+  - `backend/server/liveTranslators/sonioxDirectTurnTranslator.ts`
+- **Writable Test Files:**
+  - `backend/server/geminiLiveDuplexBridge.test.ts`
+  - `backend/server/geminiLiveNativeBridge.test.ts`
+  - `backend/server/geminiLiveTranslateBridge.test.ts`
+  - `backend/server/geminiTranscribeSttSession.test.ts`
+  - `backend/server/liveBridge.test.ts`
+  - `backend/server/liveOutputGate.test.ts`
+  - `backend/server/liveTranslators/liveTurnPrompts.test.ts`
+  - `backend/server/liveTranslators/scopedCancelPlayback.test.ts`
+
+### `shard-10` — Backend UnifiedLiveBridge & Integration Suite
+- **Files:** 1 writable prod, 1 writable test (21005 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `backend/server/unifiedLiveBridge.ts`
+- **Writable Test Files:**
+  - `backend/server/unifiedLiveBridge.test.ts`
+
+### `shard-11` — Backend Shared Utils Part A (Soniox, Gathering, Audio, Calibration, DevSettings)
+- **Files:** 9 writable prod, 9 writable test (22263 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `backend/server/shared/utils/audioCodec.ts`
+  - `backend/server/shared/utils/audioPlaybackLogic.ts`
+  - `backend/server/shared/utils/confidenceCalibration.ts`
+  - `backend/server/shared/utils/devSettings.ts`
+  - `backend/server/shared/utils/gatheringLogic.ts`
+  - `backend/server/shared/utils/sonioxDuplexLogic.ts`
+  - `backend/server/shared/utils/sonioxFastLiveLogic.ts`
+  - `backend/server/shared/utils/sonioxLiveLogic.ts`
+  - `backend/server/shared/utils/sonioxVoiceMatcher.ts`
+- **Writable Test Files:**
+  - `backend/server/shared/utils/audioCodec.test.ts`
+  - `backend/server/shared/utils/audioPlaybackLogic.test.ts`
+  - `backend/server/shared/utils/confidenceCalibration.test.ts`
+  - `backend/server/shared/utils/devSettings.test.ts`
+  - `backend/server/shared/utils/gatheringLogic.test.ts`
+  - `backend/server/shared/utils/sonioxDuplexLogic.test.ts`
+  - `backend/server/shared/utils/sonioxFastLiveLogic.test.ts`
+  - `backend/server/shared/utils/sonioxLiveLogic.test.ts`
+  - `backend/server/shared/utils/sonioxVoiceMatcher.test.ts`
+
+### `shard-12` — Backend Shared Types/Utils Part B (Models, Protocol, Guardrail, Register, Prompts, Walkie, Resilience) & Evals
+- **Files:** 32 writable prod, 25 writable test (21754 audited LOC) | **Wave 2 Test Worktree:** Yes (locally compiled & executed)
+- **Writable Production Files:**
+  - `backend/evals/lib/adapters/index.ts`
+  - `backend/evals/lib/adapters/liveAdapter.ts`
+  - `backend/evals/lib/adapters/textAdapters.ts`
+  - `backend/evals/lib/audio.ts`
+  - `backend/evals/lib/cli.ts`
+  - `backend/evals/lib/dataset.ts`
+  - `backend/evals/lib/judge.ts`
+  - `backend/evals/lib/normalize.ts`
+  - `backend/evals/lib/offlineGate.ts`
+  - `backend/evals/lib/report.ts`
+  - `backend/evals/lib/runner.ts`
+  - `backend/evals/lib/scorers.ts`
+  - `backend/evals/lib/testSupport.ts`
+  - `backend/evals/lib/types.ts`
+  - `backend/evals/run.ts`
+  - `backend/evals/validate.ts`
+  - `backend/server/shared/types/translator.ts`
+  - `backend/server/shared/types/walkie.ts`
+  - `backend/server/shared/utils/geminiLiveDuplexLogic.ts`
+  - `backend/server/shared/utils/geminiLiveNativeLogic.ts`
+  - `backend/server/shared/utils/geminiLiveTranslateLogic.ts`
+  - `backend/server/shared/utils/liveModels.ts`
+  - `backend/server/shared/utils/liveProtocolLogic.ts`
+  - `backend/server/shared/utils/liveSttModels.ts`
+  - `backend/server/shared/utils/liveTranscriptLogic.ts`
+  - `backend/server/shared/utils/registerAudit.ts`
+  - `backend/server/shared/utils/requestResilience.ts`
+  - `backend/server/shared/utils/speakerMemoryLogic.ts`
+  - `backend/server/shared/utils/translationGuardrail.ts`
+  - `backend/server/shared/utils/translationPrompts.ts`
+  - `backend/server/shared/utils/usageTelemetry.ts`
+  - `backend/server/shared/utils/walkieLogic.ts`
+- **Writable Test Files:**
+  - `backend/evals/lib/adapters/liveAdapter.test.ts`
+  - `backend/evals/lib/adapters/textAdapters.test.ts`
+  - `backend/evals/lib/audio.test.ts`
+  - `backend/evals/lib/cli.test.ts`
+  - `backend/evals/lib/dataset.test.ts`
+  - `backend/evals/lib/judge.test.ts`
+  - `backend/evals/lib/offlineGate.test.ts`
+  - `backend/evals/lib/report.test.ts`
+  - `backend/evals/lib/runner.test.ts`
+  - `backend/evals/lib/scorers.test.ts`
+  - `backend/server/shared/utils/geminiLiveDuplexLogic.test.ts`
+  - `backend/server/shared/utils/geminiLiveNativeLogic.test.ts`
+  - `backend/server/shared/utils/geminiLiveTranslateLogic.test.ts`
+  - `backend/server/shared/utils/liveModels.test.ts`
+  - `backend/server/shared/utils/liveProtocolLogic.test.ts`
+  - `backend/server/shared/utils/liveSttModels.test.ts`
+  - `backend/server/shared/utils/liveTranscriptLogic.test.ts`
+  - `backend/server/shared/utils/registerAudit.test.ts`
+  - `backend/server/shared/utils/requestResilience.test.ts`
+  - `backend/server/shared/utils/speakerMemoryLogic.test.ts`
+  - `backend/server/shared/utils/translationGuardrail.adversarial.test.ts`
+  - `backend/server/shared/utils/translationGuardrail.test.ts`
+  - `backend/server/shared/utils/translationLogic.test.ts`
+  - `backend/server/shared/utils/usageTelemetry.test.ts`
+  - `backend/server/shared/utils/walkieLogic.test.ts`
