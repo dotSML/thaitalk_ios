@@ -28,6 +28,7 @@ public final class TranscriptStageStore {
     @ObservationIgnored private var volatileDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPhoneticEnrichments: [PendingPhoneticEnrichment] = []
     @ObservationIgnored private var activePhoneticEnrichTask: Task<Void, Never>?
+    @ObservationIgnored private var phoneticEnrichGeneration: UInt64 = 0
     @ObservationIgnored private var isBackTranslationInFlight = false
     @ObservationIgnored private var recordingTimerTask: Task<Void, Never>?
     @ObservationIgnored private var replayGeneration: UInt64 = 0
@@ -200,6 +201,7 @@ public final class TranscriptStageStore {
     func clearTranscript() {
         textWorkGeneration &+= 1
         replayGeneration &+= 1
+        phoneticEnrichGeneration &+= 1
         activePhoneticEnrichTask?.cancel()
         activePhoneticEnrichTask = nil
         finalizedHoldTask?.cancel()
@@ -312,22 +314,86 @@ public final class TranscriptStageStore {
                 expectedTranslatedText: turn.translatedText
             )
         )
-        if pendingPhoneticEnrichments.count > 2 {
-            pendingPhoneticEnrichments.removeFirst(pendingPhoneticEnrichments.count - 2)
+        if pendingPhoneticEnrichments.count > 4 {
+            pendingPhoneticEnrichments.removeFirst(pendingPhoneticEnrichments.count - 4)
         }
         startNextPhoneticEnrichIfNeeded()
+    }
+
+    /// Cancels stale phonetic work and optionally clears existing EN phonetics so
+    /// the latest Thai-bearing turns refresh immediately after an EN <-> ET switch
+    /// or when Show Phonetics is toggled back on.
+    func refreshPhoneticsForCurrentPartnerLanguage(clearExisting: Bool = true) {
+        phoneticEnrichGeneration &+= 1
+        activePhoneticEnrichTask?.cancel()
+        activePhoneticEnrichTask = nil
+        pendingPhoneticEnrichments.removeAll()
+
+        if clearExisting {
+            var didClear = false
+            for idx in turns.indices {
+                let isThaiBearing = turns[idx].sourceLang == .th || turns[idx].targetLang == .th
+                if isThaiBearing && !turns[idx].phonetic.isEmpty {
+                    turns[idx].phonetic = ""
+                    didClear = true
+                }
+            }
+            if didClear {
+                turnsRevision &+= 1
+                persistence.saveTurns(turns)
+                if sessionConnection.isAutoLiveActive {
+                    syncCarPlaySurfacesHook(activeTurns.isEmpty)
+                } else {
+                    syncCarPlayAppBridgeHook()
+                }
+            }
+        }
+
+        guard settings.showPhonetics, settings.liveModel != .appleOffline else { return }
+        var queued = 0
+        for turn in turns.reversed() {
+            guard queued < 4 else { break }
+            guard turn.phonetic.isEmpty else { continue }
+            let thaiCandidate: String
+            if turn.targetLang == .th {
+                thaiCandidate = turn.translatedText
+            } else if turn.sourceLang == .th {
+                thaiCandidate = turn.originalText
+            } else {
+                continue
+            }
+            guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            pendingPhoneticEnrichments.append(
+                PendingPhoneticEnrichment(
+                    turnId: turn.id,
+                    thaiText: thaiCandidate,
+                    partnerLanguage: settings.partnerLanguage,
+                    expectedOriginalText: turn.originalText,
+                    expectedTranslatedText: turn.translatedText
+                )
+            )
+            queued += 1
+        }
+        if !pendingPhoneticEnrichments.isEmpty {
+            startNextPhoneticEnrichIfNeeded()
+        }
     }
 
     private func startNextPhoneticEnrichIfNeeded() {
         guard activePhoneticEnrichTask == nil, !pendingPhoneticEnrichments.isEmpty else { return }
         let item = pendingPhoneticEnrichments.removeFirst()
+        let generation = phoneticEnrichGeneration
         activePhoneticEnrichTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let phonetic = await self.api.enrichThaiPhonetics(
                 thaiText: item.thaiText,
                 partnerLanguage: item.partnerLanguage
             )
-            if !phonetic.isEmpty,
+            // A language switch or refresh superseded this task: leave the new queue/task intact.
+            guard generation == self.phoneticEnrichGeneration else { return }
+            if !Task.isCancelled,
+               self.settings.partnerLanguage == item.partnerLanguage,
+               !phonetic.isEmpty,
                let idx = self.turns.firstIndex(where: { $0.id == item.turnId }),
                self.turns[idx].originalText == item.expectedOriginalText,
                self.turns[idx].translatedText == item.expectedTranslatedText,
@@ -638,12 +704,13 @@ public final class TranscriptStageStore {
     // MARK: - Replay & TTS Cache
 
     private func ttsCacheKey(
+        sourceLang: LanguageCode,
         targetLang: LanguageCode,
         tone: ToneRegister,
         voiceGender: SpeakerGender,
         text: String
     ) -> String {
-        "\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)"
+        "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)"
     }
 
     public func replayTurn(_ turn: ConversationTurn, slow: Bool) async {
@@ -659,7 +726,13 @@ public final class TranscriptStageStore {
         }
         let voiceGender = diarizedGender
             ?? (turn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender)
-        let cacheKey = ttsCacheKey(targetLang: turn.targetLang, tone: turn.tone, voiceGender: voiceGender, text: text)
+        let cacheKey = ttsCacheKey(
+            sourceLang: turn.sourceLang,
+            targetLang: turn.targetLang,
+            tone: turn.tone,
+            voiceGender: voiceGender,
+            text: text
+        )
         replayGeneration &+= 1
         let expectedReplayGen = replayGeneration
         replayingTurnId = turn.id
@@ -694,7 +767,8 @@ public final class TranscriptStageStore {
                     targetLang: turn.targetLang,
                     tone: turn.tone,
                     voiceGender: voiceGender,
-                    slow: false
+                    slow: false,
+                    sourceLang: turn.sourceLang
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
@@ -733,7 +807,16 @@ public final class TranscriptStageStore {
             return
         }
         let voiceGender = targetLang == .th ? settings.enSpeakerGender : settings.thSpeakerGender
-        let cacheKey = ttsCacheKey(targetLang: targetLang, tone: settings.defaultTone, voiceGender: voiceGender, text: trimmed)
+        let sourceLang: LanguageCode = targetLang == .th
+            ? (settings.partnerLanguage == .et ? .et : .en)
+            : .th
+        let cacheKey = ttsCacheKey(
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            tone: settings.defaultTone,
+            voiceGender: voiceGender,
+            text: trimmed
+        )
         let tokenId = "alt-\(trimmed.hashValue)"
         replayGeneration &+= 1
         let expectedReplayGen = replayGeneration
@@ -768,7 +851,8 @@ public final class TranscriptStageStore {
                     targetLang: targetLang,
                     tone: settings.defaultTone,
                     voiceGender: voiceGender,
-                    slow: false
+                    slow: false,
+                    sourceLang: sourceLang
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
@@ -810,6 +894,7 @@ public final class TranscriptStageStore {
     func playManualFallbackAudio(data: Data, turn: ConversationTurn, translatedText: String) -> Bool {
         let voiceGender = turn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
         let key = ttsCacheKey(
+            sourceLang: turn.sourceLang,
             targetLang: turn.targetLang,
             tone: settings.defaultTone,
             voiceGender: voiceGender,
@@ -832,6 +917,7 @@ public final class TranscriptStageStore {
         let wav = PCMCodec.wrapRawPCM16AsWavData(pcm: pcm, sampleRate: 24_000)
         let voiceGender = sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
         let key = ttsCacheKey(
+            sourceLang: sourceLang,
             targetLang: targetLang,
             tone: settings.defaultTone,
             voiceGender: voiceGender,

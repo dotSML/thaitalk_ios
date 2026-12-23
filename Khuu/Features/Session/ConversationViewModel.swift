@@ -457,6 +457,11 @@ public final class ConversationViewModel {
             stopReplay()
         }
         syncAudioConfig()
+        if previous.partnerLanguage != settings.partnerLanguage {
+            transcriptStage.refreshPhoneticsForCurrentPartnerLanguage(clearExisting: true)
+        } else if !previous.showPhonetics && settings.showPhonetics {
+            transcriptStage.refreshPhoneticsForCurrentPartnerLanguage(clearExisting: false)
+        }
         guard isAutoLiveActive else { return }
         let connectTimeChanged =
             previous.liveModel != settings.liveModel ||

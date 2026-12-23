@@ -13,6 +13,8 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         var ttsHandler: (@Sendable (TTSRequestDTO) async throws -> Data)?
         var voiceTurnCalls: Int = 0
         var ttsRequests: [TTSRequestDTO] = []
+        var phoneticHandler: (@Sendable (String, PartnerLanguage) async -> String)?
+        var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] = []
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -31,6 +33,13 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
 
     var voiceTurnCallCount: Int { lock.withLockUnchecked { $0.voiceTurnCalls } }
     var ttsRequests: [TTSRequestDTO] { lock.withLockUnchecked { $0.ttsRequests } }
+    var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] {
+        lock.withLockUnchecked { $0.phoneticRequests }
+    }
+
+    func setPhoneticHandler(_ h: @escaping @Sendable (String, PartnerLanguage) async -> String) {
+        lock.withLockUnchecked { $0.phoneticHandler = h }
+    }
 
     func currentBaseURLString() -> String { "https://khuu.test" }
     func currentAPIToken() -> String { "test-token" }
@@ -82,7 +91,14 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         try await fetchTTSAudio(request, walkieToken: walkieToken).data
     }
 
-    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage, walkieToken: String?) async -> String { "" }
+    func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage, walkieToken: String?) async -> String {
+        let handler = lock.withLockUnchecked { state -> (@Sendable (String, PartnerLanguage) async -> String)? in
+            state.phoneticRequests.append((thaiText: thaiText, partnerLanguage: partnerLanguage))
+            return state.phoneticHandler
+        }
+        if let handler { return await handler(thaiText, partnerLanguage) }
+        return ""
+    }
 
     func createWalkieRoom(deviceId: String, displayName: String, roomName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender, tone: ToneRegister, partnerLanguage: PartnerLanguage) async throws -> WalkieRoomResponseDTO {
         WalkieRoomResponseDTO(room: WalkieRoom(roomCode: "KH7M4P", name: "Room", creatorUid: deviceId), slot: .creator)
@@ -3478,6 +3494,162 @@ final class ConversationViewModelTests: XCTestCase {
         await vm.startAutoLive()
         XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
         XCTAssertGreaterThan(vm.connectAttemptStartedAtUptimeMsForTesting, 0)
+    }
+
+    // MARK: - Sprint 18: Speaker Accent Replay & Thai Phonetic Refresh
+
+    func testReplayTurnForwardsSourceLangAndSeparatesCacheEntriesBySourceLang() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        // Same targetLang/tone/gender/text but different sourceLang must not share cache entries.
+        let enToTh = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+        let etToTh = ConversationTurn(
+            speaker: .et,
+            sourceLang: .et,
+            targetLang: .th,
+            originalText: "Tere",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+        let thToEn = ConversationTurn(
+            speaker: .th,
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: "สวัสดี",
+            translatedText: "Hello",
+            tone: .couple
+        )
+
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .en)
+        XCTAssertEqual(env.api.ttsRequests.last?.targetLang, .th)
+
+        // Exact repeat hits the cache.
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+
+        // ET -> TH with identical translated text must miss the en cache entry.
+        await vm.replayTurn(etToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 2)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .et)
+
+        // TH -> EN forwards .th as sourceLang.
+        await vm.replayTurn(thToEn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 3)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .th)
+        XCTAssertEqual(env.api.ttsRequests.last?.targetLang, .en)
+    }
+
+    func testSpeakAlternativeTextForwardsPartnerLanguageAsSourceLang() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.settings.partnerLanguage = .en
+        await vm.speakAlternativeText("สวัสดี", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .en)
+        XCTAssertEqual(env.api.ttsRequests.last?.targetLang, .th)
+
+        vm.settings.partnerLanguage = .et
+        await vm.speakAlternativeText("สวัสดีครับ", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .et)
+
+        await vm.speakAlternativeText("Hello", targetLang: .en)
+        XCTAssertEqual(env.api.ttsRequests.last?.sourceLang, .th)
+    }
+
+    func testSetPartnerLanguageEtClearsStalePhoneticsAndReEnrichesNewestFirst() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        let turns = (0..<4).map { idx in
+            ConversationTurn(
+                speaker: .en,
+                sourceLang: .en,
+                targetLang: .th,
+                originalText: "Hello \(idx)",
+                translatedText: "สวัสดี \(idx)",
+                phonetic: "sa-wat-di-\(idx)",
+                tone: .couple
+            )
+        }
+        for turn in turns {
+            XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+        }
+
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            "\(partnerLanguage.rawValue)-phonetic:\(thaiText)"
+        }
+
+        vm.setPartnerLanguage(.et)
+
+        // Stale EN phonetics must be cleared synchronously before any network response.
+        let clearedImmediately = vm.turns.allSatisfy { $0.phonetic.isEmpty }
+        XCTAssertTrue(clearedImmediately)
+
+        // Wait for the background enrichment of the 4 recent turns.
+        for _ in 0..<100 {
+            if env.api.phoneticRequests.count >= 4 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.phoneticRequests.count, 4)
+        XCTAssertTrue(env.api.phoneticRequests.allSatisfy { $0.partnerLanguage == .et })
+        // Newest visible turn enriches first.
+        XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดี 3")
+        XCTAssertEqual(env.api.phoneticRequests.last?.thaiText, "สวัสดี 0")
+
+        for _ in 0..<100 {
+            if vm.turns.allSatisfy({ $0.phonetic.hasPrefix("et-phonetic:") }) { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(vm.turns.allSatisfy { $0.phonetic.hasPrefix("et-phonetic:") })
+    }
+
+    func testEnablingShowPhoneticsBackfillsMissingPhonetics() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        vm.setPartnerLanguage(.et)
+        vm.settings.showPhonetics = false
+        vm.persistSettings()
+
+        let turn = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Thank you",
+            translatedText: "ขอบคุณ",
+            phonetic: "",
+            tone: .couple
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            "\(partnerLanguage.rawValue)-phonetic:\(thaiText)"
+        }
+
+        vm.settings.showPhonetics = true
+        vm.persistSettings()
+
+        for _ in 0..<100 {
+            if vm.turns.first?.phonetic.hasPrefix("et-phonetic:") == true { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.phoneticRequests.count, 1)
+        XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .et)
+        XCTAssertEqual(vm.turns.first?.phonetic, "et-phonetic:ขอบคุณ")
     }
 
 }
