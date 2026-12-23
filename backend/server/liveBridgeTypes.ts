@@ -90,6 +90,7 @@ export interface SonioxLiveSessionParams {
   enableSpeakerDiarization?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
+  voiceAutoMatch?: boolean;
   simultaneousSpeech?: boolean;
   outputIsolated?: boolean;
   enSpeakerGender: SpeakerGender;
@@ -359,6 +360,8 @@ export interface ConnectUnifiedLiveBridgeOptions {
   /** Optional Gathering Mode overrides (defaults to `params.gatheringMode` / `params.gatheringAutoClone`). */
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
+  /** Optional preset voice auto-match override (defaults to `params.voiceAutoMatch`). */
+  voiceAutoMatch?: boolean;
   /** Optional voice-cloning client options or injected manager for deterministic unit tests. */
   voiceCloneClientOptions?: GatheringVoiceCloneClientOptions;
   voiceManager?: SonioxEphemeralVoiceManager;
@@ -446,6 +449,12 @@ export interface LiveTranslatorHost {
   ) => SonioxTtsVoice | undefined;
   /** Ephemeral Face-to-Face cloned voice UUID for the source speaker language, if ready. */
   resolveFaceToFaceClonedVoice?: (
+    sourceLang: LanguageCode
+  ) => string | undefined;
+  /** Whether acoustic Soniox preset voice auto-match is enabled for this session. */
+  readonly voiceAutoMatch?: boolean;
+  /** Acoustic-matched Face-to-Face Soniox preset voice for the source speaker language, if locked. */
+  resolveFaceToFaceMatchedVoice?: (
     sourceLang: LanguageCode
   ) => string | undefined;
   readonly getEffectiveSpeakerMemory: () => SpeakerMemory;

@@ -2914,3 +2914,45 @@ test('liveBridge parses and sanitizes enVoiceId and thVoiceId query params into 
     await closeServer(server);
   }
 });
+
+test('liveBridge parses voiceMatch=1 opt-in and defaults voiceAutoMatch=false when absent', async () => {
+  const server = http.createServer();
+  const captured: Array<boolean | undefined> = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async (opts) => {
+      captured.push(opts.params.voiceAutoMatch);
+      return createMockController(
+        buildLiveSessionModelName(
+          opts.params.liveModel,
+          false,
+          opts.params.liveTts
+        )
+      ).controller;
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    await openForReady(
+      port,
+      'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&turnMode=auto'
+    );
+    await openForReady(
+      port,
+      'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&turnMode=auto&voiceMatch=0'
+    );
+    await openForReady(
+      port,
+      'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&turnMode=auto&voiceMatch=1'
+    );
+    await openForReady(
+      port,
+      'liveModel=soniox-direct&liveTts=soniox-tts-rt-v2&turnMode=auto&voiceMatch=1&autoClone=1'
+    );
+    assert.deepEqual(captured, [false, false, true, true]);
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});

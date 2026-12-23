@@ -1,8 +1,16 @@
 import type {
   GatheringSpeakerProfile,
   GatheringSpeakerVoiceStatus,
+  PartnerLanguage,
   SpeakerGender,
 } from '../types/translator.ts';
+import {
+  DEFAULT_AMERICAN_SONIOX_FEMALE_VOICES,
+  DEFAULT_AMERICAN_SONIOX_MALE_VOICES,
+  DEFAULT_AMERICAN_SONIOX_NEUTRAL_VOICES,
+  extractVoiceAcousticProfile,
+  matchSonioxPresetVoice,
+} from './sonioxVoiceMatcher.ts';
 
 export const GATHERING_GEMINI_MALE_VOICES = [
   'Puck',
@@ -31,16 +39,15 @@ export const GATHERING_GEMINI_NEUTRAL_VOICES = [
   'Orus',
 ] as const;
 
-export const GATHERING_SONIOX_MALE_VOICES = ['Adrian', 'Daniel'] as const;
-export const GATHERING_SONIOX_FEMALE_VOICES = ['Emma', 'Grace'] as const;
-export const GATHERING_SONIOX_NEUTRAL_VOICES = [
-  'Grace',
-  'Adrian',
-  'Emma',
-  'Daniel',
-] as const;
+export const GATHERING_SONIOX_MALE_VOICES =
+  DEFAULT_AMERICAN_SONIOX_MALE_VOICES;
+export const GATHERING_SONIOX_FEMALE_VOICES =
+  DEFAULT_AMERICAN_SONIOX_FEMALE_VOICES;
+export const GATHERING_SONIOX_NEUTRAL_VOICES =
+  DEFAULT_AMERICAN_SONIOX_NEUTRAL_VOICES;
 
 export const GATHERING_CLONE_MIN_SPEECH_MS = 4500;
+export const GATHERING_PRESET_MATCH_MIN_SPEECH_MS = 1800;
 export const GATHERING_CLONE_MAX_AUDIO_MS = 12000;
 export const GATHERING_MAX_CLONED_SPEAKERS = 6;
 export const GATHERING_SPEAKER_COLOR_COUNT = 6;
@@ -627,6 +634,7 @@ interface InternalSpeakerState {
   pitchSamplesHz: number[];
   geminiVoiceName: string;
   sonioxVoiceName: string;
+  presetMatched: boolean;
   clonedVoiceId?: string;
   voiceStatus: GatheringSpeakerVoiceStatus;
   colorIndex: number;
@@ -642,6 +650,8 @@ export interface GatheringSpeakerRegistryOptions {
   maxClonedSpeakers?: number;
   cloneMinSpeechMs?: number;
   maxCloneAttempts?: number;
+  voiceAutoMatch?: boolean;
+  partnerLang?: PartnerLanguage;
   now?: () => number;
 }
 
@@ -673,6 +683,8 @@ export class GatheringSpeakerRegistry {
   private readonly maxClonedSpeakers: number;
   private cloneMinSpeechMs: number;
   private readonly maxCloneAttempts: number;
+  private readonly voiceAutoMatch: boolean;
+  private readonly partnerLang: PartnerLanguage;
   private readonly now: () => number;
   private readonly speakers = new Map<string, InternalSpeakerState>();
   private nextOrdinal = 0;
@@ -699,6 +711,8 @@ export class GatheringSpeakerRegistry {
       options.maxCloneAttempts > 0
         ? Math.max(1, Math.floor(options.maxCloneAttempts))
         : GATHERING_MAX_CLONE_ATTEMPTS;
+    this.voiceAutoMatch = options.voiceAutoMatch === true;
+    this.partnerLang = options.partnerLang === 'et' ? 'et' : 'en';
   }
 
   setCloneMinSpeechMs(ms: number): void {
@@ -769,6 +783,46 @@ export class GatheringSpeakerRegistry {
     return bestVoice;
   }
 
+  private maybeApplyAcousticPresetMatch(
+    entry: InternalSpeakerState,
+    force: boolean
+  ): boolean {
+    if (!this.voiceAutoMatch) return false;
+    if (entry.presetMatched && !force) return false;
+    if (entry.speechDurationMs < GATHERING_PRESET_MATCH_MIN_SPEECH_MS) {
+      return false;
+    }
+    if (
+      entry.enrollmentSampleRate === null ||
+      entry.enrollmentChunks.length === 0
+    ) {
+      return false;
+    }
+    const buffered = Buffer.concat(entry.enrollmentChunks);
+    if (buffered.byteLength <= 0) return false;
+    const profile = extractVoiceAcousticProfile(
+      buffered,
+      entry.enrollmentSampleRate
+    );
+    const excludeVoices: string[] = [];
+    for (const [id, state] of this.speakers.entries()) {
+      if (id === entry.speakerId) continue;
+      if (state.sonioxVoiceName) excludeVoices.push(state.sonioxVoiceName);
+    }
+    const match = matchSonioxPresetVoice({
+      gender: entry.gender,
+      sourceLang: this.partnerLang,
+      acoustics: profile,
+      excludeVoices,
+    });
+    entry.presetMatched = true;
+    if (entry.sonioxVoiceName !== match.voiceId) {
+      entry.sonioxVoiceName = match.voiceId;
+      return true;
+    }
+    return false;
+  }
+
   private countActiveClones(excludeSpeakerId?: string): number {
     let count = 0;
     for (const [id, state] of this.speakers.entries()) {
@@ -819,6 +873,7 @@ export class GatheringSpeakerRegistry {
       pitchSamplesHz: [],
       geminiVoiceName,
       sonioxVoiceName,
+      presetMatched: false,
       voiceStatus: 'preset',
       colorIndex,
       speechDurationMs: 0,
@@ -922,18 +977,25 @@ export class GatheringSpeakerRegistry {
               (s) => s.geminiVoiceName,
               entry.ordinal
             );
-            const nextSoniox = this.pickDistinctVoice(
-              getSonioxPoolForGender(inferred),
-              entry.sonioxVoiceName,
-              entry.speakerId,
-              (s) => s.sonioxVoiceName,
-              entry.ordinal
-            );
+            const nextSoniox =
+              this.voiceAutoMatch && entry.presetMatched
+                ? entry.sonioxVoiceName
+                : this.pickDistinctVoice(
+                    getSonioxPoolForGender(inferred),
+                    entry.sonioxVoiceName,
+                    entry.speakerId,
+                    (s) => s.sonioxVoiceName,
+                    entry.ordinal
+                  );
             entry.geminiVoiceName = nextGemini;
             entry.sonioxVoiceName = nextSoniox;
             changed = true;
           }
         }
+      }
+
+      if (this.maybeApplyAcousticPresetMatch(entry, false)) {
+        changed = true;
       }
     }
 
@@ -1029,6 +1091,8 @@ export class GatheringSpeakerRegistry {
           (s) => s.sonioxVoiceName,
           entry.ordinal
         );
+        entry.presetMatched = false;
+        this.maybeApplyAcousticPresetMatch(entry, true);
       }
     }
 

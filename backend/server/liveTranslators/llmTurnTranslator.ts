@@ -374,14 +374,27 @@ export function createLlmTurnTranslator(
     );
     const useSonioxTtsForTurn = useClonedSonioxVoice || useSonioxPrimary;
     const devGeminiVoice = host.resolveGeminiVoiceOverride(targetLang);
+    const gatheringPresetSonioxVoice =
+      isGatheringRoomTurn && activeSpeakerProfile
+        ? activeSpeakerProfile.sonioxVoiceName
+        : undefined;
+    const faceToFaceMatchedVoice = !isGatheringRoomTurn
+      ? host.resolveFaceToFaceMatchedVoice?.(sourceLang)
+      : undefined;
+    const fallbackSonioxVoice = resolveSonioxTtsVoice(
+      effectiveSpeakerGender,
+      sourceLang,
+      { voiceAutoMatch: Boolean(host.voiceAutoMatch) }
+    );
     const presetSonioxVoice =
       devSonioxVoice ??
-      (isGatheringRoomTurn && activeSpeakerProfile
-        ? activeSpeakerProfile.sonioxVoiceName
-        : resolveSonioxTtsVoice(effectiveSpeakerGender, sourceLang));
+      gatheringPresetSonioxVoice ??
+      faceToFaceMatchedVoice ??
+      fallbackSonioxVoice;
     const ttsVoice =
       clonedVoiceId ??
-      (!devSonioxVoice ? faceToFaceClonedVoice : undefined) ??
+      devSonioxVoice ??
+      (!isGatheringRoomTurn ? faceToFaceClonedVoice : undefined) ??
       presetSonioxVoice;
     const geminiVoiceNameOverride =
       devGeminiVoice ??

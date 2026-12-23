@@ -19,6 +19,10 @@ import {
   isForeignOrNoiseHallucination,
   isInterpreterMetaCommentary,
 } from './translationLogic.ts';
+import {
+  resolveDefaultAmericanSonioxVoice,
+  resolveStarterMatchedSonioxVoice,
+} from './sonioxVoiceMatcher.ts';
 
 export const SONIOX_TTS_MODEL = 'tts-rt-v2';
 export const SONIOX_TTS_EU_WS_URL = 'wss://tts-rt.eu.soniox.com/tts-websocket';
@@ -125,22 +129,28 @@ export function buildSonioxFastStartConfig(
 /**
  * Selects a natural Soniox `tts-rt-v2` universal voice matching the speaker's gender.
  * Every Soniox `tts-rt-v2` voice speaks Thai, English, and Estonian natively.
- * When the source speaker is Thai (`sourceLang === 'th'`) and no cloned voice is
- * active, selects verified Southeast Asian voices so translated English/Estonian
- * keeps an authentic Thai-speaker accent; otherwise keeps the Western defaults.
+ * - `voiceAutoMatch === false`: strictly default American gender-only voices
+ *   (`Adrian` male, `Grace` female/neutral), ignoring source language.
+ * - `voiceAutoMatch === true`: accented starter preset matching gender + source
+ *   language until acoustic matching locks a closer preset voice.
+ * - Options omitted (legacy callers): preserves Thai accent starter presets for
+ *   `sourceLang === 'th'` and default American gender-only voices otherwise.
  */
 export function resolveSonioxTtsVoice(
   speakerGender: SpeakerGender,
-  sourceLang?: LanguageCode
+  sourceLang?: LanguageCode,
+  options?: { voiceAutoMatch?: boolean }
 ): string {
-  if (sourceLang === 'th') {
-    if (speakerGender === 'male') return 'Bayu';
-    if (speakerGender === 'female') return 'Huong';
-    return 'Linh';
+  if (options?.voiceAutoMatch === false) {
+    return resolveDefaultAmericanSonioxVoice(speakerGender);
   }
-  if (speakerGender === 'male') return 'Adrian';
-  if (speakerGender === 'female') return 'Emma';
-  return 'Grace';
+  if (options?.voiceAutoMatch === true) {
+    return resolveStarterMatchedSonioxVoice(speakerGender, sourceLang);
+  }
+  if (sourceLang === 'th') {
+    return resolveStarterMatchedSonioxVoice(speakerGender, 'th');
+  }
+  return resolveDefaultAmericanSonioxVoice(speakerGender);
 }
 
 export function resolveSonioxFastSpeakerGender(params: {

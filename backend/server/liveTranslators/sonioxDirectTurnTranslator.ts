@@ -579,12 +579,18 @@ export function createSonioxDirectTurnTranslator(
     if (profile?.sonioxVoiceName) {
       return profile.sonioxVoiceName;
     }
+    const faceToFaceMatchedVoice = state.sourceLang
+      ? host.resolveFaceToFaceMatchedVoice?.(state.sourceLang)
+      : undefined;
+    if (faceToFaceMatchedVoice) return faceToFaceMatchedVoice;
     const speakerGender = resolveSonioxFastSpeakerGender({
       sourceLang: state.sourceLang ?? 'en',
       enSpeakerGender: host.getEnSpeakerGender(),
       thSpeakerGender: host.getThSpeakerGender(),
     });
-    return resolveSonioxTtsVoice(speakerGender, state.sourceLang);
+    return resolveSonioxTtsVoice(speakerGender, state.sourceLang, {
+      voiceAutoMatch: Boolean(host.voiceAutoMatch),
+    });
   };
 
   const runSonioxSingleShotTts = async (

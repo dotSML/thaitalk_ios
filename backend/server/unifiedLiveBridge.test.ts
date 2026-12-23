@@ -5999,8 +5999,8 @@ test('Face-to-Face Auto Live auto-clones both speakers ephemerally, uses accente
     );
     assert.equal(
       harness.ttsStartConfigs[1]?.voice,
-      'Huong',
-      'Thai female speaker must start with accented Huong preset before cloning'
+      'Grace',
+      'Without voiceMatch=1, Thai female speaker starts with default American Grace preset before cloning'
     );
     assert.deepEqual(postSlots, ['f2f-partner', 'f2f-th']);
     assert.ok(
@@ -6248,7 +6248,7 @@ test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollmen
   }
 });
 
-test('Face-to-Face Auto Live with gatheringAutoClone disabled performs zero clone calls and still uses Thai male / Western female accented presets', async () => {
+test('Face-to-Face Auto Live with gatheringAutoClone disabled performs zero clone calls and uses default American gender-only voice presets', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createFaceToFaceLiveHarness();
   const enrollCalls: string[] = [];
@@ -6325,8 +6325,8 @@ test('Face-to-Face Auto Live with gatheringAutoClone disabled performs zero clon
     );
     assert.equal(
       harness.ttsStartConfigs[0]?.voice,
-      'Emma',
-      'Western female speaker must use accented Emma preset when cloning is disabled'
+      'Grace',
+      'Western female speaker must use default American Grace preset when both toggles are off'
     );
 
     stt.send(
@@ -6352,8 +6352,8 @@ test('Face-to-Face Auto Live with gatheringAutoClone disabled performs zero clon
     );
     assert.equal(
       harness.ttsStartConfigs[1]?.voice,
-      'Bayu',
-      'Thai male speaker must use accented Bayu preset when cloning is disabled'
+      'Adrian',
+      'Thai male speaker must use default American Adrian preset when both toggles are off'
     );
     assert.equal(enrollCalls.length, 0, 'No voice clone calls when disabled');
     assert.equal(controller.getUsageStats?.()?.gatheringClones, 0);
@@ -16012,7 +16012,7 @@ test('Face-to-Face persistent enVoiceId speaks from turn #1 without ephemeral en
       2_000,
       'turn 2 TTS start'
     );
-    assert.equal(harness.ttsStartConfigs[1]?.voice, 'Huong');
+    assert.equal(harness.ttsStartConfigs[1]?.voice, 'Grace');
     assert.deepEqual(postSlots, ['f2f-th']);
 
     await releaseClone('f2f-th', 'voice_ephemeral_th');
@@ -16176,5 +16176,168 @@ test('Unified Live Bridge keeps Estonian Auto Live turns tagged fi/en on Latin t
     controller?.close();
     wss.close();
     await closeServer(server);
+  }
+});
+
+test('Face-to-Face voiceMatch=1 locks acoustic Soniox preset voices per slot, emits zero-PII telemetry, and makes zero clone calls', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const enrollCalls: string[] = [];
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (speakerId: string) => {
+      enrollCalls.push(speakerId);
+      return true;
+    },
+    cleanupAll: async () => {},
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  const prevTelemetryEnv = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
+  const origConsoleInfo = console.info;
+  const telemetryLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const first = args[0];
+    if (typeof first === 'string' && first.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(first);
+      return;
+    }
+    origConsoleInfo(...args);
+  };
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_voice_match',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: false,
+        voiceAutoMatch: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'สวัสดีค่ะ วันนี้อากาศดีมากเลยค่ะ'
+            : 'Tere, täna on väga ilus ilm.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Voice-match F2F STT');
+    // Partner: 90 Hz low/calm male; Thai speaker: 220 Hz female.
+    sendSinePcmAudio(controller, 90, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'voice-match turn 1'
+    );
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 1,
+      2_000,
+      'voice-match turn 1 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[0]?.voice,
+      'Bohdan',
+      'Estonian low/calm male speaker locks closest European preset Bohdan'
+    );
+
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 2,
+      3_000,
+      'voice-match turn 2'
+    );
+    await waitForCondition(
+      () => harness.ttsStartConfigs.length === 2,
+      2_000,
+      'voice-match turn 2 TTS start'
+    );
+    assert.equal(
+      harness.ttsStartConfigs[1]?.voice,
+      'Mai',
+      'Thai 220 Hz female speaker locks deterministic Southeast Asian preset'
+    );
+    assert.equal(enrollCalls.length, 0, 'No clone calls when autoClone is off');
+
+    const presetEvents = telemetryLines
+      .map(
+        (line) =>
+          JSON.parse(line.slice('[KhuuTelemetry] '.length)) as Record<
+            string,
+            unknown
+          >
+      )
+      .filter((entry) => entry.event === 'voice_preset_matched');
+    assert.equal(presetEvents.length, 2);
+    assert.equal(presetEvents[0]?.slot, 'f2f-partner');
+    assert.equal(presetEvents[0]?.voice, 'Bohdan');
+    assert.equal(presetEvents[0]?.src, 'et');
+    assert.equal(presetEvents[1]?.slot, 'f2f-th');
+    assert.equal(presetEvents[1]?.voice, 'Mai');
+    assert.equal(presetEvents[1]?.src, 'th');
+    for (const event of presetEvents) {
+      const serialized = JSON.stringify(event);
+      assert.equal(serialized.includes('Täna on'), false);
+      assert.equal(serialized.includes('วันนี้อากาศ'), false);
+      assert.equal(serialized.includes('Speaker'), false);
+    }
+  } finally {
+    console.info = origConsoleInfo;
+    if (prevTelemetryEnv === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
+    controller?.close();
+    await harness.close();
   }
 });

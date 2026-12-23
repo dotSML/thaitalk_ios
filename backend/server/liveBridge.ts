@@ -220,6 +220,7 @@ interface ParsedLiveParams {
   partnerProfile?: PartnerProfile;
   gatheringMode: boolean;
   gatheringAutoClone: boolean;
+  voiceAutoMatch: boolean;
   textOnly: boolean;
   awaitInit: boolean;
   binaryAudio: boolean;
@@ -618,6 +619,8 @@ function parseLiveSessionParams(req: http.IncomingMessage): ParsedLiveParams {
     gatheringMode: url.searchParams.get('gathering') === '1',
     // Voice cloning requires explicit client opt-in (`autoClone=1`); never default-on.
     gatheringAutoClone: url.searchParams.get('autoClone') === '1',
+    // Preset voice auto-match requires explicit client opt-in (`voiceMatch=1`).
+    voiceAutoMatch: url.searchParams.get('voiceMatch') === '1',
     textOnly: url.searchParams.get('textOnly') === '1',
     awaitInit: url.searchParams.get('awaitInit') === '1',
     binaryAudio:
@@ -1739,6 +1742,7 @@ async function handleClientConnection(
           process.env.SONIOX_ENABLE_SPEAKER_DIARIZATION === '1',
         gatheringMode: params.gatheringMode,
         gatheringAutoClone: params.gatheringAutoClone,
+        voiceAutoMatch: params.voiceAutoMatch,
         enSpeakerGender: params.enSpeakerGender,
         thSpeakerGender: params.thSpeakerGender,
         enSpeakerName: params.enSpeakerName,

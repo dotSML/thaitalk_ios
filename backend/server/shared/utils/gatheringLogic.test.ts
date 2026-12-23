@@ -153,9 +153,25 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   assert.equal(GATHERING_GEMINI_MALE_VOICES.length, 6);
   assert.equal(GATHERING_GEMINI_FEMALE_VOICES.length, 6);
   assert.equal(GATHERING_GEMINI_NEUTRAL_VOICES.length, 6);
-  assert.equal(GATHERING_SONIOX_MALE_VOICES.length, 2);
-  assert.equal(GATHERING_SONIOX_FEMALE_VOICES.length, 2);
-  assert.equal(GATHERING_SONIOX_NEUTRAL_VOICES.length, 4);
+  assert.equal(GATHERING_SONIOX_MALE_VOICES.length, 6);
+  assert.equal(GATHERING_SONIOX_FEMALE_VOICES.length, 6);
+  assert.equal(GATHERING_SONIOX_NEUTRAL_VOICES.length, 6);
+  assert.deepEqual([...GATHERING_SONIOX_MALE_VOICES], [
+    'Adrian',
+    'Logan',
+    'Reid',
+    'Bryce',
+    'Shane',
+    'Nathan',
+  ]);
+  assert.deepEqual([...GATHERING_SONIOX_FEMALE_VOICES], [
+    'Grace',
+    'Brooke',
+    'Hazel',
+    'Iris',
+    'Nora',
+    'Juliet',
+  ]);
   assert.equal(GATHERING_CLONE_MIN_SPEECH_MS, 4500);
   assert.equal(GATHERING_CLONE_MAX_AUDIO_MS, 12000);
   assert.equal(GATHERING_MAX_CLONED_SPEAKERS, 6);
@@ -278,6 +294,83 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   }
   assert.equal(maleVoices.size, 6);
   clock += 100;
+});
+
+test('GatheringSpeakerRegistry voiceAutoMatch locks distinct acoustic preset voices after 1800ms and rematches on gender override', () => {
+  const reg = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'en',
+  });
+  const americanMalePool = [
+    'Nathan',
+    'Reid',
+    'Adrian',
+    'Logan',
+    'Shane',
+    'Trevor',
+    'Bryce',
+  ];
+  const americanFemalePool = [
+    'Juliet',
+    'Colleen',
+    'Grace',
+    'Hazel',
+    'Iris',
+    'Brooke',
+    'Nora',
+    'Piper',
+  ];
+  const maleChunk = synthVoicedPcm16(120, 1000, 16000);
+
+  // First 1000ms: below 1800ms preset match threshold; pitch already infers male
+  const p1 = reg.recordSpeakerSpeech('1', maleChunk, 16000);
+  assert.equal(p1.profile.gender, 'male');
+
+  // Second 1000ms -> 2000ms >= 1800ms -> acoustic match locks an American male preset
+  const p2 = reg.recordSpeakerSpeech('1', maleChunk, 16000);
+  assert.ok(
+    americanMalePool.includes(p2.profile.sonioxVoiceName),
+    `expected American male preset, got ${p2.profile.sonioxVoiceName}`
+  );
+  const locked = p2.profile.sonioxVoiceName;
+
+  // Further speech keeps the locked voice stable instead of flipping on every turn
+  const p3 = reg.recordSpeakerSpeech('1', synthVoicedPcm16(90, 1000, 16000), 16000);
+  assert.equal(p3.profile.sonioxVoiceName, locked);
+
+  // Second speaker with similar acoustics gets a distinct American male preset
+  reg.recordSpeakerSpeech('2', maleChunk, 16000);
+  const s2 = reg.recordSpeakerSpeech('2', maleChunk, 16000);
+  assert.ok(americanMalePool.includes(s2.profile.sonioxVoiceName));
+  assert.notEqual(s2.profile.sonioxVoiceName, locked);
+
+  // Manual gender change recomputes acoustic match from accumulated PCM using female pool
+  const updated = reg.applyUserUpdate('1', { gender: 'female' });
+  assert.equal(updated.gender, 'female');
+  assert.ok(
+    americanFemalePool.includes(updated.sonioxVoiceName),
+    `expected American female preset after gender override, got ${updated.sonioxVoiceName}`
+  );
+
+  // Estonian partnerLang matches the European accent pool
+  const etReg = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'et',
+  });
+  const etMale = [
+    'Bohdan',
+    'Jonas',
+    'Tobias',
+    'Marek',
+    'Stefan',
+    'Bryce',
+  ];
+  etReg.recordSpeakerSpeech('1', maleChunk, 16000);
+  const etProfile = etReg.recordSpeakerSpeech('1', maleChunk, 16000);
+  assert.ok(
+    etMale.includes(etProfile.profile.sonioxVoiceName),
+    `expected European male preset, got ${etProfile.profile.sonioxVoiceName}`
+  );
 });
 
 test('GatheringSpeakerRegistry.getCloneReadySpeakers returns ready preset speakers in order, enforces min speech and slot cap, and skips cloning/cloned/failed', () => {

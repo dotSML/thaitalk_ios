@@ -138,26 +138,85 @@ test('buildSonioxFastStartConfig enables two_way translation for auto live and o
 });
 
 test('Soniox TTS payload builders, voice mapping, and server frame parser follow tts-rt-v2 protocol', () => {
+  // Legacy callers (options omitted) preserve Thai starter accents and default American gender-only voices
   assert.equal(resolveSonioxTtsVoice('male'), 'Adrian');
-  assert.equal(resolveSonioxTtsVoice('female'), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('female'), 'Grace');
   assert.equal(resolveSonioxTtsVoice('neutral'), 'Grace');
-
-  // Thai speaker translated to English/Estonian (or any non-THA source) uses
-  // verified Southeast Asian voices for authentic Thai-accented output.
   assert.equal(resolveSonioxTtsVoice('male', 'th'), 'Bayu');
   assert.equal(resolveSonioxTtsVoice('female', 'th'), 'Huong');
   assert.equal(resolveSonioxTtsVoice('neutral', 'th'), 'Linh');
-
-  // Western speakers and legacy callers without sourceLang keep Western defaults.
   assert.equal(resolveSonioxTtsVoice('male', 'en'), 'Adrian');
-  assert.equal(resolveSonioxTtsVoice('female', 'en'), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('female', 'en'), 'Grace');
   assert.equal(resolveSonioxTtsVoice('neutral', 'en'), 'Grace');
   assert.equal(resolveSonioxTtsVoice('male', 'et'), 'Adrian');
-  assert.equal(resolveSonioxTtsVoice('female', 'et'), 'Emma');
+  assert.equal(resolveSonioxTtsVoice('female', 'et'), 'Grace');
   assert.equal(resolveSonioxTtsVoice('neutral', 'et'), 'Grace');
-  assert.equal(resolveSonioxTtsVoice('male', undefined), 'Adrian');
-  assert.equal(resolveSonioxTtsVoice('female', undefined), 'Emma');
-  assert.equal(resolveSonioxTtsVoice('neutral', undefined), 'Grace');
+
+  // voiceAutoMatch=false: strictly default American gender-only voices, ignoring sourceLang
+  for (const sourceLang of ['th', 'et', 'en', undefined] as const) {
+    assert.equal(
+      resolveSonioxTtsVoice('male', sourceLang, { voiceAutoMatch: false }),
+      'Adrian'
+    );
+    assert.equal(
+      resolveSonioxTtsVoice('female', sourceLang, { voiceAutoMatch: false }),
+      'Grace'
+    );
+    assert.equal(
+      resolveSonioxTtsVoice('neutral', sourceLang, { voiceAutoMatch: false }),
+      'Grace'
+    );
+  }
+
+  // voiceAutoMatch=true: accented starter presets matching gender + sourceLang until acoustic lock
+  assert.equal(
+    resolveSonioxTtsVoice('male', 'th', { voiceAutoMatch: true }),
+    'Bayu'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('female', 'th', { voiceAutoMatch: true }),
+    'Huong'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('neutral', 'th', { voiceAutoMatch: true }),
+    'Linh'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('male', 'et', { voiceAutoMatch: true }),
+    'Tobias'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('female', 'et', { voiceAutoMatch: true }),
+    'Annika'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('neutral', 'et', { voiceAutoMatch: true }),
+    'Annika'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('male', 'en', { voiceAutoMatch: true }),
+    'Adrian'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('female', 'en', { voiceAutoMatch: true }),
+    'Hazel'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('neutral', 'en', { voiceAutoMatch: true }),
+    'Grace'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('male', undefined, { voiceAutoMatch: true }),
+    'Adrian'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('female', undefined, { voiceAutoMatch: true }),
+    'Hazel'
+  );
+  assert.equal(
+    resolveSonioxTtsVoice('neutral', undefined, { voiceAutoMatch: true }),
+    'Grace'
+  );
 
   assert.equal(
     resolveSonioxFastSpeakerGender({

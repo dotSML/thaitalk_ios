@@ -74,7 +74,9 @@ import {
 import {
   SONIOX_TTS_SAMPLE_RATE,
   buildSonioxFastStartConfig,
+  resolveSonioxFastSpeakerGender,
 } from './shared/utils/sonioxFastLiveLogic.ts';
+import { FaceToFacePresetVoiceMatcher } from './shared/utils/sonioxVoiceMatcher.ts';
 import {
   SonioxSessionContextTracker,
   buildSonioxLiveStartConfig,
@@ -548,10 +550,16 @@ export async function connectUnifiedLiveBridge(
   const gatheringAutoClone =
     params.turnMode === 'auto' &&
     (options.gatheringAutoClone ?? params.gatheringAutoClone) === true;
+  const voiceAutoMatch = Boolean(options.voiceAutoMatch ?? params.voiceAutoMatch);
   const faceToFaceAutoClone =
     !gatheringMode &&
     params.turnMode === 'auto' &&
     gatheringAutoClone &&
+    modelSpec.supportsTtsSelection;
+  const faceToFaceVoiceAutoMatch =
+    !gatheringMode &&
+    params.turnMode === 'auto' &&
+    voiceAutoMatch &&
     modelSpec.supportsTtsSelection;
   // Persistent saved voices work independently of ephemeral autoClone and apply
   // from turn #1 in Face-to-Face Auto Live.
@@ -760,7 +768,7 @@ export async function connectUnifiedLiveBridge(
       : options.voiceCloneClientOptions?.maxClones;
 
   const pcmRingBuffer =
-    gatheringMode || faceToFaceAutoClone
+    gatheringMode || faceToFaceAutoClone || faceToFaceVoiceAutoMatch
       ? new SpeakerPcmRingBuffer({
           maxDurationMs: GATHERING_RING_BUFFER_DEFAULT_MS,
           sampleRate: inputSampleRate,
@@ -772,12 +780,17 @@ export async function connectUnifiedLiveBridge(
           ? { maxClonedSpeakers: effectiveMaxClonedSpeakers }
           : {}),
         cloneMinSpeechMs: devConfig.cloneMinSpeechMs,
+        voiceAutoMatch,
+        partnerLang: params.partnerLang,
       })
     : null;
   const faceToFaceVoiceTracker = faceToFaceAutoClone
     ? new FaceToFaceVoiceCloneTracker({
         cloneMinSpeechMs: devConfig.cloneMinSpeechMs,
       })
+    : null;
+  const faceToFacePresetMatcher = faceToFaceVoiceAutoMatch
+    ? new FaceToFacePresetVoiceMatcher()
     : null;
   const gatheringSessionTag = `${Date.now().toString(36)}-${Math.random()
     .toString(36)
@@ -1551,6 +1564,7 @@ export async function connectUnifiedLiveBridge(
   const host: LiveTranslatorHost = {
     params,
     gatheringMode,
+    voiceAutoMatch,
     isClosedOrAborted: () => closed || isAborted(),
     getIsTextOnly: () => isTextOnly,
     getTone: () => currentTone,
@@ -1589,6 +1603,10 @@ export async function connectUnifiedLiveBridge(
         faceToFaceVoiceTracker?.getClonedVoiceId(slot)
       );
     },
+    resolveFaceToFaceMatchedVoice: (sourceLang) =>
+      faceToFacePresetMatcher?.getMatchedVoice(
+        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner'
+      ),
     contextTracker,
     audioSequencer,
     echoTracker,
@@ -2232,6 +2250,52 @@ export async function connectUnifiedLiveBridge(
               speechResult.enrollmentPcm,
               speechResult.sampleRate
             );
+          }
+        }
+      }
+    }
+
+    // 3d. Face-to-Face acoustic preset voice auto-matching (opt-in voiceMatch=1)
+    if (
+      faceToFaceVoiceAutoMatch &&
+      faceToFacePresetMatcher &&
+      pcmRingBuffer &&
+      typeof turn.turnStartMs === 'number' &&
+      typeof turn.turnEndMs === 'number' &&
+      typeof turn.durationMs === 'number' &&
+      turn.durationMs >= 700 &&
+      (turn.avgConfidence ?? 1) >= 0.65
+    ) {
+      const slot: FaceToFaceVoiceSlot =
+        langs.sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      const hasCloneForSlot =
+        Boolean(persistentFaceToFaceVoices[slot]) ||
+        Boolean(faceToFaceVoiceTracker?.getClonedVoiceId(slot));
+      if (!hasCloneForSlot) {
+        const cleanSlice = pcmRingBuffer.extractCleanRange(
+          turn.turnStartMs,
+          turn.turnEndMs
+        );
+        if (cleanSlice.pcm.byteLength > 0) {
+          const speakerGender = resolveSonioxFastSpeakerGender({
+            sourceLang: langs.sourceLang,
+            enSpeakerGender: currentEnGender,
+            thSpeakerGender: currentThGender,
+          });
+          const matchResult = faceToFacePresetMatcher.recordSpeech(
+            slot,
+            cleanSlice.pcm,
+            inputSampleRate,
+            { gender: speakerGender, sourceLang: langs.sourceLang }
+          );
+          if (matchResult.newlyMatched) {
+            emitUsageTelemetry('voice_preset_matched', {
+              sid: telemetrySid,
+              slot,
+              voice: matchResult.voiceId,
+              src: langs.sourceLang,
+              pitchHz: matchResult.profile?.medianPitchHz,
+            });
           }
         }
       }

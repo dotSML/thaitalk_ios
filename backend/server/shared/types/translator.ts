@@ -279,6 +279,7 @@ export interface UserSettings {
   simultaneousSpeech?: boolean;
   gatheringMode?: boolean;
   gatheringAutoClone?: boolean;
+  voiceAutoMatch?: boolean;
   partnerProfile?: PartnerProfile;
 }
 
