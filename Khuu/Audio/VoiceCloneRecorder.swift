@@ -64,11 +64,16 @@ public final class VoiceCloneRecorder {
 
         do {
             let session = AVAudioSession.sharedInstance()
+            // No `.allowBluetoothHFP`: never let AirPods in a pocket hijack the voice sample
+            // to narrowband mono call audio; pin the built-in mic explicitly.
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
+                options: [.defaultToSpeaker]
             )
+            if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                try? session.setPreferredInput(builtInMic)
+            }
             try session.setActive(true, options: [])
             didActivateAudioSession = true
         } catch {
@@ -217,6 +222,9 @@ public final class VoiceCloneRecorder {
     private func deactivateAudioSessionIfNeeded() {
         guard didActivateAudioSession else { return }
         didActivateAudioSession = false
+        // Never tear down the global session if another Khuu audio flow (live capture/playback)
+        // now owns it; let AudioSessionCoordinator decide when the app goes idle.
+        guard !AudioRouteController.hasAnyActiveAudioSession else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 }

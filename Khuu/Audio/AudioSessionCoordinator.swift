@@ -127,6 +127,7 @@ final class AudioSessionCoordinator {
     private let hardwareOpGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var isSessionConfiguredForEffectiveProfile = false
     private var isMicModeProbeActive = false
+    private var micModeProbeActivatedSession = false
     private var micModeProbeGeneration: UInt64 = 0
     private var stopMicModeProbeHandler: (@MainActor () -> Void)?
     private var micModeProbeCleanupTask: Task<Void, Never>?
@@ -211,6 +212,13 @@ final class AudioSessionCoordinator {
     /// Best representation of the user's selected iOS Microphone Mode even while capture is idle.
     var effectiveMicrophoneMode: AVCaptureDevice.MicrophoneMode {
         activeMicrophoneMode != .standard ? activeMicrophoneMode : preferredMicrophoneMode
+    }
+
+    /// Voice Isolation aggressively suppresses far-field voices and can mute the person across
+    /// the table on speakerphone/car routes, so surface a warning for those profiles.
+    var isVoiceIsolationWarningActive: Bool {
+        effectiveMicrophoneMode == .voiceIsolation
+            && (effectiveProfile == .tabletopSpeakerphone || effectiveProfile == .carAudio)
     }
 
     var microphoneModeLabel: String {
@@ -310,7 +318,7 @@ final class AudioSessionCoordinator {
     }
 
     func apply(profile: KhuuAudioProfile, intent: AudioCaptureIntent = .tabletopFarField) {
-        stopMicrophoneModeProbe()
+        stopMicrophoneModeProbe(releaseIfIdle: false)
         if profile != .sharedAirPods {
             cancelSharedAirPodsRechecks()
             isSharedAirPodsSessionConfigured = false
@@ -423,7 +431,7 @@ final class AudioSessionCoordinator {
     /// Robust, idempotent teardown: cancels mic-mode probe and Shared AirPods recheck tasks,
     /// resets desired/configured session state, and deactivates the hardware session if it was active.
     func deactivate() {
-        stopMicrophoneModeProbe()
+        stopMicrophoneModeProbe(releaseIfIdle: false)
         cancelSharedAirPodsRechecks()
         activeActivityTokens.removeAll(keepingCapacity: false)
         let shouldDeactivateHardware = isSessionActive
@@ -474,13 +482,13 @@ final class AudioSessionCoordinator {
         do {
             switch profile {
             case .tabletopSpeakerphone:
-                try configureTabletopSpeakerphone(session: session, intent: intent)
+                let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
                 return HardwareApplyOutcome(
                     effectiveProfile: .tabletopSpeakerphone,
                     isDualRouteActive: false,
                     isSharedAirPodsSessionConfigured: false,
                     isSharedAirPodsStereoReady: nil,
-                    fallbackNotice: nil,
+                    fallbackNotice: tabletopNotice,
                     errorMessage: nil,
                     cancelSharedAirPodsRechecks: false,
                     scheduleSharedAirPodsRecheck: false
@@ -534,7 +542,7 @@ final class AudioSessionCoordinator {
                         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
                         try? configureBuiltInMicPolarPattern(session: session, intent: intent)
                         try session.setActive(true, options: [])
-                        if session.currentRoute.inputs.first?.portType != .builtInMic {
+                        if session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) {
                             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
                         }
                         return HardwareApplyOutcome(
@@ -548,26 +556,28 @@ final class AudioSessionCoordinator {
                             scheduleSharedAirPodsRecheck: false
                         )
                     } catch {
-                        try configureTabletopSpeakerphone(session: session, intent: intent)
+                        let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
                         return HardwareApplyOutcome(
                             effectiveProfile: .tabletopSpeakerphone,
                             isDualRouteActive: false,
                             isSharedAirPodsSessionConfigured: false,
                             isSharedAirPodsStereoReady: nil,
-                            fallbackNotice: "DualRoute unavailable; using Tabletop Speakerphone.",
+                            fallbackNotice: tabletopNotice.map { "DualRoute unavailable; using Tabletop Speakerphone. \($0)" }
+                                ?? "DualRoute unavailable; using Tabletop Speakerphone.",
                             errorMessage: nil,
                             cancelSharedAirPodsRechecks: false,
                             scheduleSharedAirPodsRecheck: false
                         )
                     }
                 } else {
-                    try configureTabletopSpeakerphone(session: session, intent: intent)
+                    let tabletopNotice = try configureTabletopSpeakerphone(session: session, intent: intent)
                     return HardwareApplyOutcome(
                         effectiveProfile: .tabletopSpeakerphone,
                         isDualRouteActive: false,
                         isSharedAirPodsSessionConfigured: false,
                         isSharedAirPodsStereoReady: nil,
-                        fallbackNotice: "Connect earbuds for DualRoute Whisper; using Speakerphone.",
+                        fallbackNotice: tabletopNotice.map { "Connect earbuds for DualRoute Whisper; using Speakerphone. \($0)" }
+                            ?? "Connect earbuds for DualRoute Whisper; using Speakerphone.",
                         errorMessage: nil,
                         cancelSharedAirPodsRechecks: false,
                         scheduleSharedAirPodsRecheck: false
@@ -670,7 +680,7 @@ final class AudioSessionCoordinator {
         isPreparingMicrophoneMode = true
         defer { isPreparingMicrophoneMode = false }
 
-        stopMicrophoneModeProbe()
+        stopMicrophoneModeProbe(releaseIfIdle: false)
         micModeProbeGeneration &+= 1
         let expectedGen = micModeProbeGeneration
 
@@ -693,11 +703,18 @@ final class AudioSessionCoordinator {
 
         do {
             guard micModeProbeGeneration == expectedGen else { return }
+            let hadActiveSession = isSessionActive || isSessionDesiredActive || !activeActivityTokens.isEmpty
             ensureActive(profile: activeProfile, intent: activeCaptureIntent)
+            micModeProbeActivatedSession = !hadActiveSession && isSessionActive
             if let startProbe {
                 try await startProbe()
                 guard micModeProbeGeneration == expectedGen else {
                     stopProbe?()
+                    if micModeProbeActivatedSession {
+                        micModeProbeActivatedSession = false
+                        isPreparingMicrophoneMode = false
+                        releaseActivityIfIdle()
+                    }
                     return
                 }
                 isMicModeProbeActive = true
@@ -712,24 +729,39 @@ final class AudioSessionCoordinator {
                 }
                 // Give mediaserverd a brief beat to register the active VPIO input client before presenting.
                 try? await Task.sleep(for: .milliseconds(150))
-                guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else { return }
+                guard isMicModeProbeActive, micModeProbeGeneration == expectedGen else {
+                    if micModeProbeActivatedSession {
+                        micModeProbeActivatedSession = false
+                        isPreparingMicrophoneMode = false
+                        releaseActivityIfIdle()
+                    }
+                    return
+                }
             }
             AVCaptureDevice.showSystemUserInterface(.microphoneModes)
         } catch {
             if micModeProbeGeneration == expectedGen {
-                stopMicrophoneModeProbe()
+                let activatedForProbe = micModeProbeActivatedSession
+                stopMicrophoneModeProbe(releaseIfIdle: false)
                 lastError = "Unable to open iOS Mic Mode picker: \(error.localizedDescription)"
+                if activatedForProbe {
+                    // Release the temporary activation instead of leaking an active AVAudioSession.
+                    isPreparingMicrophoneMode = false
+                    releaseActivityIfIdle()
+                }
             }
         }
     }
 
-    /// Stops any temporary microphone-mode probe tap started from Settings.
-    func stopMicrophoneModeProbe() {
+    /// Stops any temporary microphone-mode probe tap started from Settings and releases a
+    /// session that was activated solely for the probe when no other audio activity is running.
+    func stopMicrophoneModeProbe(releaseIfIdle: Bool = true) {
         micModeProbeGeneration &+= 1
         micModeProbeCleanupTask?.cancel()
         micModeProbeCleanupTask = nil
         didResignActiveDuringMicModeProbe = false
-        if isMicModeProbeActive {
+        let wasProbeActive = isMicModeProbeActive
+        if wasProbeActive {
             isMicModeProbeActive = false
             let handler = stopMicModeProbeHandler
             stopMicModeProbeHandler = nil
@@ -737,23 +769,43 @@ final class AudioSessionCoordinator {
         } else {
             stopMicModeProbeHandler = nil
         }
+        let activatedSession = micModeProbeActivatedSession
+        if releaseIfIdle, activatedSession, activeActivityTokens.isEmpty {
+            if isPreparingMicrophoneMode {
+                // Preparation is still in flight; keep the flag so the generation-mismatch /
+                // catch cleanup path releases the temporary activation for us.
+            } else {
+                micModeProbeActivatedSession = false
+                releaseActivityIfIdle()
+            }
+        } else {
+            micModeProbeActivatedSession = false
+        }
     }
 
     /// Category options for the tabletop speakerphone profile.
     /// `.farFieldInput` disables the near-field telephony beamformer so the far/softer speaker
     /// across the table is not suppressed; `.handheldDirectional` intentionally omits it.
+    /// `.allowBluetoothHFP` is intentionally NOT set so connected AirPods in a pocket cannot
+    /// silently hijack tabletop speakerphone into mono HFP call audio.
     nonisolated static func tabletopSpeakerphoneOptions(
         for intent: AudioCaptureIntent,
         includeFarField: Bool = true
     ) -> AVAudioSession.CategoryOptions {
-        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
         if intent == .tabletopFarField && includeFarField {
             options.insert(.farFieldInput)
         }
         return options
     }
 
-    private nonisolated static func configureTabletopSpeakerphone(session: AVAudioSession, intent: AudioCaptureIntent) throws {
+    /// Returns a non-fatal notice when `.farFieldInput` had to fall back, so callers can surface it.
+    @discardableResult
+    private nonisolated static func configureTabletopSpeakerphone(
+        session: AVAudioSession,
+        intent: AudioCaptureIntent
+    ) throws -> String? {
+        var fallbackNotice: String?
         do {
             try session.setCategory(
                 .playAndRecord,
@@ -761,15 +813,25 @@ final class AudioSessionCoordinator {
                 options: tabletopSpeakerphoneOptions(for: intent)
             )
         } catch {
-            // Never let a hardware/toolchain rejection of `.farFieldInput` block session activation.
+            // Never let a hardware/toolchain rejection of `.farFieldInput` block session activation,
+            // but never fall back silently: log + propagate a clear non-fatal notice.
             guard intent == .tabletopFarField else { throw error }
+            Self.logger.warning(
+                "Tabletop .farFieldInput rejected (\(error.localizedDescription, privacy: .public)); falling back to standard tabletop category options"
+            )
+            fallbackNotice = "Far-field microphone mode unavailable; using standard tabletop speakerphone."
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
                 options: tabletopSpeakerphoneOptions(for: intent, includeFarField: false)
             )
         }
-        try? session.setPreferredInput(nil)
+        // Explicitly pin the built-in mic so a connected Bluetooth HFP device cannot hijack capture.
+        if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            try? session.setPreferredInput(builtInMic)
+        } else {
+            try? session.setPreferredInput(nil)
+        }
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
@@ -777,9 +839,11 @@ final class AudioSessionCoordinator {
             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
         }
         try session.setActive(true, options: [])
-        if session.currentRoute.inputs.first?.portType != .builtInMic {
+        // Post-activation re-verify: VPIO can reset the polar pattern when the route settles.
+        if session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) {
             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
         }
+        return fallbackNotice
     }
 
     /// Configures A2DP stereo headphone output while capturing from the built-in mic.
@@ -811,7 +875,7 @@ final class AudioSessionCoordinator {
             try? session.setPreferredInput(builtInMic)
         }
         try session.setActive(true, options: [])
-        if session.currentRoute.inputs.first?.portType != .builtInMic {
+        if session.currentRoute.inputs.contains(where: { $0.portType == .builtInMic }) {
             try? configureBuiltInMicPolarPattern(session: session, intent: intent)
         }
 
@@ -924,7 +988,7 @@ final class AudioSessionCoordinator {
                         self.isSharedAirPodsSessionConfigured = false
                         if self.sessionActivationOverrideForTesting != nil {
                             // Preserve the deterministic synchronous test path when activation is overridden.
-                            try? Self.configureTabletopSpeakerphone(
+                            _ = try? Self.configureTabletopSpeakerphone(
                                 session: AVAudioSession.sharedInstance(),
                                 intent: self.activeCaptureIntent
                             )
@@ -934,7 +998,7 @@ final class AudioSessionCoordinator {
                             let generationLock = self.hardwareOpGeneration
                             Self.sessionIOQueue.async {
                                 guard generationLock.withLock({ $0 }) == expectedGen else { return }
-                                try? Self.configureTabletopSpeakerphone(
+                                _ = try? Self.configureTabletopSpeakerphone(
                                     session: AVAudioSession.sharedInstance(),
                                     intent: intent
                                 )
@@ -959,23 +1023,35 @@ final class AudioSessionCoordinator {
 
     /// Configures cabin-tuned CarPlay / Car Audio routing.
     /// Avoids `.mixWithOthers` so Khuu pauses other car media during live sessions, and prefers the
-    /// vehicle's `.carAudio` cabin microphone (hardware AEC) before activation.
+    /// vehicle's `.carAudio` cabin microphone (hardware AEC) before activation. Output-only car
+    /// audio (no `.carAudio` input) cleanly falls back to a far-field built-in mic capture.
     private nonisolated static func configureCarAudio(session: AVAudioSession) throws {
+        let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio })
+        var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
+        if carInput != nil {
+            options.insert(.allowBluetoothHFP)
+        } else {
+            options.insert(.farFieldInput)
+        }
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.allowBluetoothHFP, .defaultToSpeaker]
+            options: options
         )
         try session.setPreferredSampleRate(48_000)
         try session.setPreferredIOBufferDuration(0.010)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        if let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
+        if let carInput {
             try? session.setPreferredInput(carInput)
+        } else if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+            // Output-only CarPlay: pin the phone's built-in mic (far-field) instead of letting
+            // activation drift onto a narrowband Bluetooth HFP input.
+            try? session.setPreferredInput(builtInMic)
         } else {
             try? session.setPreferredInput(nil)
         }
         try session.setActive(true, options: [])
-        // Re-apply only if activation failed to select the cabin mic (avoids churning an already-settled route).
+        // Re-apply the cabin mic only if activation failed to select it (avoids churning a settled route).
         if session.currentRoute.inputs.first?.portType != .carAudio,
            let carInput = session.availableInputs?.first(where: { $0.portType == .carAudio }) {
             try? session.setPreferredInput(carInput)
@@ -990,7 +1066,9 @@ final class AudioSessionCoordinator {
         let orderedSources: [AVAudioSessionDataSourceDescription]
         switch intent {
         case .tabletopFarField:
-            desiredPatterns = [.omnidirectional]
+            // Prefer omnidirectional; fall back through speech-safe patterns if a mic source
+            // rejects the preferred pattern or data-source switch.
+            desiredPatterns = [.omnidirectional, .subcardioid, .cardioid]
             orderedSources = prioritizedFarFieldDataSources(dataSources)
         case .handheldDirectional:
             desiredPatterns = [.cardioid, .subcardioid, .omnidirectional]
@@ -999,11 +1077,20 @@ final class AudioSessionCoordinator {
 
         for pattern in desiredPatterns {
             for source in orderedSources {
-                if let supported = source.supportedPolarPatterns, supported.contains(pattern) {
+                guard let supported = source.supportedPolarPatterns, supported.contains(pattern) else {
+                    continue
+                }
+                do {
                     try source.setPreferredPolarPattern(pattern)
                     try builtInMic.setPreferredDataSource(source)
                     try session.setPreferredInput(builtInMic)
                     return
+                } catch {
+                    // One failing candidate must not abort trying the remaining sources/patterns.
+                    Self.logger.debug(
+                        "Polar pattern fallback for source \(source.dataSourceName, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    )
+                    continue
                 }
             }
         }
@@ -1043,11 +1130,10 @@ final class AudioSessionCoordinator {
     }
 
     private nonisolated static func hasEligibleSecondaryDeviceOnSessionIOQueue(session: AVAudioSession) -> Bool {
-        let inputPorts: Set<AVAudioSession.Port> = [.headsetMic, .bluetoothHFP, .bluetoothLE, .usbAudio]
+        // Require a real secondary output (headset/earbuds/A2DP/LE/USB) so DualRoute can
+        // actually split speaker vs earbud channels; an input-only device is not enough.
         let outputPorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio]
-        let hasInput = session.availableInputs?.contains(where: { inputPorts.contains($0.portType) }) ?? false
-        let hasOutput = session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
-        return hasInput || hasOutput
+        return session.currentRoute.outputs.contains(where: { outputPorts.contains($0.portType) })
     }
 
     private func currentRouteSignature() -> RouteSignature {

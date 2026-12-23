@@ -565,7 +565,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
         let tabletop = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .tabletopFarField)
         XCTAssertTrue(tabletop.contains(.farFieldInput))
         XCTAssertTrue(tabletop.contains(.defaultToSpeaker))
-        XCTAssertTrue(tabletop.contains(.allowBluetoothHFP))
+        // Never enable HFP on tabletop speakerphone: pocketed AirPods must not hijack to mono HFP.
+        XCTAssertFalse(tabletop.contains(.allowBluetoothHFP))
 
         let fallback = AudioSessionCoordinator.tabletopSpeakerphoneOptions(
             for: .tabletopFarField,
@@ -573,22 +574,40 @@ final class AudioPipelineHardeningTests: XCTestCase {
         )
         XCTAssertFalse(fallback.contains(.farFieldInput))
         XCTAssertTrue(fallback.contains(.defaultToSpeaker))
-        XCTAssertTrue(fallback.contains(.allowBluetoothHFP))
+        XCTAssertFalse(fallback.contains(.allowBluetoothHFP))
 
         let handheld = AudioSessionCoordinator.tabletopSpeakerphoneOptions(for: .handheldDirectional)
         XCTAssertFalse(handheld.contains(.farFieldInput))
         XCTAssertTrue(handheld.contains(.defaultToSpeaker))
-        XCTAssertTrue(handheld.contains(.allowBluetoothHFP))
+        XCTAssertFalse(handheld.contains(.allowBluetoothHFP))
     }
 
     func testAmbientSoundTrackerDoesNotTreatChatterAsRejectedNoise() {
         XCTAssertFalse(AmbientSoundTracker.nonSpeechNoiseLabels.contains("chatter"))
+
+        // Dining-table and speech-adjacent labels must never be treated as rejected noise.
+        for label in ["crowd", "laughter", "singing", "crying_sobbing", "dishes_pots_and_pans", "cutlery_silverware", "dog", "bark"] {
+            XCTAssertFalse(
+                AmbientSoundTracker.nonSpeechNoiseLabels.contains(label),
+                "\(label) must not veto conversation as noise"
+            )
+        }
+        // Apple's speech sub-labels are recognized as speech evidence.
+        for label in ["male_speech_man_speaking", "female_speech_woman_speaking", "child_speech_kid_speaking", "babbling"] {
+            XCTAssertTrue(AmbientSoundTracker.speechLabels.contains(label))
+        }
 
         let chatter = AmbientSoundTracker.classificationConfidences([
             (identifier: "chatter", confidence: 0.95),
         ])
         XCTAssertEqual(chatter.speech, 0, accuracy: 1e-6)
         XCTAssertEqual(chatter.noise, 0, accuracy: 1e-6)
+
+        let maleSpeech = AmbientSoundTracker.classificationConfidences([
+            (identifier: "male_speech_man_speaking", confidence: 0.9),
+        ])
+        XCTAssertEqual(maleSpeech.speech, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(maleSpeech.noise, 0, accuracy: 1e-6)
 
         var tracker = AmbientSoundTracker()
         var snap = AmbientSoundSnapshot.neutral
@@ -1043,6 +1062,190 @@ final class AudioPipelineHardeningTests: XCTestCase {
         engine.attemptCaptureStartForTesting(expectedGeneration: staleGeneration)
         XCTAssertFalse(engine.isCapturingForTesting)
         audioQueue.sync {}
+    }
+
+    // MARK: - Sprint 25 audio hardening
+
+    @MainActor
+    func testVoiceIsolationWarningFlagsOnlySpeakerphoneAndCarProfiles() {
+        let coordinator = AudioSessionCoordinator()
+        coordinator.activeMicrophoneMode = .voiceIsolation
+        coordinator.activeProfile = .tabletopSpeakerphone
+        coordinator.effectiveProfile = .tabletopSpeakerphone
+        XCTAssertTrue(coordinator.isVoiceIsolationWarningActive)
+
+        coordinator.effectiveProfile = .carAudio
+        XCTAssertTrue(coordinator.isVoiceIsolationWarningActive)
+
+        coordinator.effectiveProfile = .headsetEarbuds
+        XCTAssertFalse(coordinator.isVoiceIsolationWarningActive)
+
+        coordinator.effectiveProfile = .tabletopSpeakerphone
+        coordinator.activeMicrophoneMode = .standard
+        coordinator.preferredMicrophoneMode = .standard
+        XCTAssertFalse(coordinator.isVoiceIsolationWarningActive)
+
+        coordinator.preferredMicrophoneMode = .voiceIsolation
+        XCTAssertTrue(coordinator.isVoiceIsolationWarningActive)
+    }
+
+    func testAudioCaptureRingBufferTracksDroppedSamplesOnOverflow() {
+        var ring = AudioCaptureRingBuffer()
+        ring.append((1...8).map { Float($0) }, maxBuffered: 10)
+        XCTAssertEqual(ring.captureFifoDroppedSamples, 0)
+
+        ring.append((9...12).map { Float($0) }, maxBuffered: 10)
+        XCTAssertEqual(ring.count, 10)
+        XCTAssertEqual(ring.captureFifoDroppedSamples, 2)
+
+        // Single oversized append: 15 incoming dropped + 10 stored dropped = 25 more.
+        ring.append((1...25).map { Float($0) }, maxBuffered: 10)
+        XCTAssertEqual(ring.count, 10)
+        XCTAssertEqual(ring.captureFifoDroppedSamples, 27)
+    }
+
+    func testAudioTelemetryPublisherTracksCaptureHealthCountersAndResets() {
+        let telemetry = AudioTelemetryPublisher()
+        telemetry.recordCaptureFrame(sent: true, gateClosed: false, shielded: false, rejectedNoise: false, idlePaused: false)
+        telemetry.recordCaptureFrame(sent: false, gateClosed: true, shielded: true, rejectedNoise: true, idlePaused: true)
+        telemetry.recordCaptureFifoDrops(160)
+
+        let snapshot = telemetry.captureHealthSnapshot()
+        XCTAssertEqual(snapshot.capFramesIn, 2)
+        XCTAssertEqual(snapshot.capFramesSent, 1)
+        XCTAssertEqual(snapshot.capGateClosed, 1)
+        XCTAssertEqual(snapshot.capShielded, 1)
+        XCTAssertEqual(snapshot.capRejectedNoise, 1)
+        XCTAssertEqual(snapshot.capIdlePaused, 1)
+        XCTAssertEqual(snapshot.capFifoDrops, 160)
+
+        let reset = telemetry.captureHealthSnapshot(reset: true)
+        XCTAssertEqual(reset.capFramesIn, 2)
+        let cleared = telemetry.captureHealthSnapshot()
+        XCTAssertEqual(cleared, AudioCaptureHealthSnapshot())
+    }
+
+    func testAudioCapturePipelineIdleSilencePauseFrameDurationAndTwoPhaseReconciliation() {
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.pause.sprint25")
+        let pipeline = AudioCapturePipeline(
+            stateStore: AudioEngineStateStore(),
+            dspQueue: dspQueue,
+            telemetry: AudioTelemetryPublisher()
+        )
+        var config = AudioCaptureConfig()
+        config.turnMode = "auto"
+        config.isSonixIdlePauseEligible = true
+        config.idleSilencePauseMs = 40
+
+        // Actual frame duration drives elapsed time (25ms x 2 = 50ms >= 40ms).
+        XCTAssertFalse(
+            pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 25
+            )
+        )
+        XCTAssertTrue(
+            pipeline.updateIdleSilencePauseOnDspQueue(
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 25
+            )
+        )
+        pipeline.resetIdleSilencePauseOnDspQueue()
+
+        // Two-phase: pre-gate state matches emitted suppression; post-gate open resets cleanly.
+        XCTAssertFalse(
+            pipeline.beginIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20
+            )
+        )
+        XCTAssertFalse(
+            pipeline.beginIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20
+            )
+        )
+        XCTAssertTrue(
+            pipeline.finishIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                gateOpen: false,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20
+            )
+        )
+        _ = pipeline.beginIdleSilencePauseForFrameOnDspQueue(
+            previousGateOpen: false,
+            modelOrPlaybackActive: false,
+            config: config,
+            frameDurationMs: 20
+        )
+        XCTAssertFalse(
+            pipeline.finishIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: false,
+                gateOpen: true,
+                modelOrPlaybackActive: false,
+                config: config,
+                frameDurationMs: 20
+            )
+        )
+        XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
+    }
+
+    func testLiveAudioEngineDefaultTTSRampAndIdlePauseAreTuned() {
+        let config = AudioCaptureConfig()
+        XCTAssertEqual(config.ttsOnsetRampMs, 20.0, accuracy: 0.0001)
+        XCTAssertEqual(config.idleSilencePauseMs, 8_000.0, accuracy: 0.0001)
+    }
+
+    func testAudioTelemetryPublisherFreezesUpwardAdaptationBelowHighSnrThreshold() {
+        let telemetry = AudioTelemetryPublisher()
+        let baseline = telemetry.noiseFloor
+        // 1.04x floor is below the 1.25x auto-freeze threshold, so only freezeUpwardAdaptation holds it.
+        let after = telemetry.updateMeter(
+            frameRms: baseline * 1.04,
+            sampleCount: 100,
+            clippedSamples: 0,
+            freezeNoiseFloor: false,
+            freezeUpwardAdaptation: true
+        )
+        XCTAssertEqual(after.noiseFloor, baseline, accuracy: 1e-9)
+    }
+
+    func testLiveAudioEngineExposesCaptureHealthSnapshotAndReset() {
+        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.health")
+        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.health.dsp")
+        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        engine.resetCaptureHealthCounters()
+        XCTAssertEqual(engine.captureHealthSnapshot(), AudioCaptureHealthSnapshot())
+        XCTAssertEqual(engine.captureHealthSnapshot(reset: true), AudioCaptureHealthSnapshot())
+    }
+
+    func testCarAudioRouteDetectionTracksCarInputAvailability() {
+        let inputOnly = CarAudioRouteDetection.detect(
+            inputs: [],
+            outputs: [],
+            availableInputs: [(.carAudio, "CarPlay Mic")]
+        )
+        XCTAssertTrue(inputOnly.isCarAudioAvailable)
+        XCTAssertTrue(inputOnly.hasCarInput)
+
+        let outputOnly = CarAudioRouteDetection.detect(
+            inputs: [(.builtInMic, "iPhone Mic")],
+            outputs: [(.carAudio, "CarPlay Speakers")],
+            availableInputs: [(.builtInMic, "iPhone Mic")]
+        )
+        XCTAssertTrue(outputOnly.isCarRouteActive)
+        XCTAssertTrue(outputOnly.isCarAudioAvailable)
+        XCTAssertFalse(outputOnly.hasCarInput)
     }
 
 }

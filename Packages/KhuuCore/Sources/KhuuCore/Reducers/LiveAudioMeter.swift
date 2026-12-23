@@ -25,16 +25,17 @@ public struct LiveAudioMeterState: Sendable, Equatable {
         // High-SNR un-gated frames (e.g. speech during the pre-open onset window) must
         // also not ratchet the floor upward; quiet-room downward decay still tracks.
         if !freezeNoiseFloor && !isSpeech {
-            let isHighSnrUnGated = frameRms > noiseFloor * 1.85
+            let isHighSnrUnGated = frameRms > noiseFloor * 1.25
             let shouldFreezeUpward = freezeUpwardAdaptation || isHighSnrUnGated
             if frameRms < noiseFloor {
+                // Quiet-room downward decay stays brisk so the floor tracks real silence.
                 noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
             } else if shouldFreezeUpward {
-                // Hold the floor steady rather than dragging it up toward loud speech.
-            } else if frameRms < noiseFloor * 1.8 {
-                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.96 + frameRms * 0.04))
+                // Hold the floor steady rather than dragging it up toward soft far-field speech
+                // or louder foreground audio (anything > 1.25x floor is treated as speech signal).
             } else {
-                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.996 + frameRms * 0.004))
+                // Only tiny near-floor fluctuations (< 1.25x) adapt upward, and very slowly.
+                noiseFloor = max(0.0004, min(0.06, noiseFloor * 0.992 + frameRms * 0.008))
             }
         }
         totalSamplesWindow = max(1, (totalSamplesWindow * 95) / 100 + sampleCount)

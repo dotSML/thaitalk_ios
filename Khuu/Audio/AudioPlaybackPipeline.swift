@@ -389,39 +389,64 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
         echoShield.disarmPostPlaybackGate(playbackEndedAtMs: playbackEndedAtMs)
         guard let host = self.host else { return }
-        do {
-            _ = try host.ensureEnginePreparedOnQueue()
-        } catch {
-            host.emitEngineError("Playback engine error: \(error.localizedDescription)")
-            return
-        }
-
-        let (splitReady, targetKind): (Bool, PlaybackLaneKind) = stateStore.withLockUnchecked { state in
+        let targetKind: PlaybackLaneKind = stateStore.withLockUnchecked { state in
             let ready = state.config.stereoEarbudSplitActive
                 || (state.config.dualRouteSplitActive
                     && state.config.dualRouteTopology.supportsIndependentSplit
                     && state.dualRouteChannelMapApplied)
-            guard ready else {
-                return (false, .speaker)
-            }
+            guard ready else { return .speaker }
             switch bus {
-            case .speakerOnly: return (true, .speaker)
-            case .earbudsOnly: return (true, .earbud)
-            case .defaultBus: return (true, .both)
+            case .speakerOnly: return .speaker
+            case .earbudsOnly: return .earbud
+            case .defaultBus: return .both
             }
         }
-        _ = splitReady
+        do {
+            _ = try host.ensureEnginePreparedOnQueue()
+        } catch {
+            // Preserve the TTS chunk in the pending lane and schedule a bounded retry rather than
+            // silently dropping audio on a transient engine-preparation error.
+            host.emitEngineError("Playback engine error: \(error.localizedDescription)")
+            _ = appendLiveChunkOnQueue(rawPCM16, turnId: turnId, kind: targetKind)
+            schedulePendingFlushRetryOnQueue(kind: targetKind)
+            return
+        }
 
+        let (shouldFlushNow, remainingDelayMs) = appendLiveChunkOnQueue(
+            rawPCM16,
+            turnId: turnId,
+            kind: targetKind
+        )
+
+        if shouldFlushNow {
+            flushWorkItem(for: targetKind)?.cancel()
+            setFlushWorkItem(nil, for: targetKind)
+            schedulePendingLaneBuffersOnQueue(kind: targetKind)
+        } else if flushWorkItem(for: targetKind) == nil {
+            schedulePendingFlushOnQueue(
+                kind: targetKind,
+                delayMs: remainingDelayMs
+            )
+        }
+    }
+
+    /// Appends one live TTS chunk into the target lane and decides whether to flush immediately.
+    /// Must run on `audioQueue`.
+    private func appendLiveChunkOnQueue(
+        _ rawPCM16: Data,
+        turnId: Int,
+        kind: PlaybackLaneKind
+    ) -> (Bool, Int) {
         let samplesAdded = rawPCM16.count / 2
-        let (shouldFlushNow, remainingDelayMs) = stateStore.withLockUnchecked { state -> (Bool, Int) in
-            if turnId >= 0 {
-                // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
-                self.recordCapturedTurnPCM(turnId: turnId, data: rawPCM16)
-            }
-            var lane = self.laneState(in: &state, for: targetKind)
+        if turnId >= 0 {
+            // Record 24 kHz PCM in-place (avoiding O(N^2) COW copies) for instant local replay / slow mode.
+            recordCapturedTurnPCM(turnId: turnId, data: rawPCM16)
+        }
+        return stateStore.withLockUnchecked { state -> (Bool, Int) in
+            var lane = self.laneState(in: &state, for: kind)
             lane.pendingChunks.append(rawPCM16)
             lane.pendingSamples += samplesAdded
-            self.setLaneState(lane, in: &state, for: targetKind)
+            self.setLaneState(lane, in: &state, for: kind)
 
             let cushion = state.config.playbackFirstBurstCushionMs
             if lane.turnActive {
@@ -434,17 +459,6 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             return (
                 false,
                 Self.firstBurstFlushDelayMs(pendingSamples: lane.pendingSamples, cushionMs: cushion)
-            )
-        }
-
-        if shouldFlushNow {
-            flushWorkItem(for: targetKind)?.cancel()
-            setFlushWorkItem(nil, for: targetKind)
-            schedulePendingLaneBuffersOnQueue(kind: targetKind)
-        } else if flushWorkItem(for: targetKind) == nil {
-            schedulePendingFlushOnQueue(
-                kind: targetKind,
-                delayMs: remainingDelayMs
             )
         }
     }
@@ -467,9 +481,21 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         }
     }
 
+    private static let maxFlushRetryAttempts = 8
+
     private func schedulePendingFlushRetryOnQueue(kind: PlaybackLaneKind, delayMs: Int = 60) {
         guard hasPendingLiveAudioOnQueue(kind: kind) else { return }
-        schedulePendingFlushOnQueue(kind: kind, delayMs: delayMs)
+        let attempt = stateStore.withLockUnchecked { state -> Int in
+            var lane = self.laneState(in: &state, for: kind)
+            guard !lane.pendingChunks.isEmpty || lane.oddByteRemainder != nil else { return -1 }
+            lane.flushRetryAttempts += 1
+            let next = lane.flushRetryAttempts
+            self.setLaneState(lane, in: &state, for: kind)
+            return next
+        }
+        guard attempt >= 1, attempt <= Self.maxFlushRetryAttempts else { return }
+        let boundedDelay = min(400, max(20, delayMs * attempt))
+        schedulePendingFlushOnQueue(kind: kind, delayMs: boundedDelay)
     }
 
     /// Puts an already-extracted burst back at the head of its lane without reordering the
@@ -505,6 +531,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             }
         } catch {
             host.emitEngineError("Playback engine error: \(error.localizedDescription)")
+            schedulePendingFlushRetryOnQueue(kind: kind)
             return
         }
         guard let player = playerNode(for: kind),
@@ -629,9 +656,16 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             guard lane.generation == burst.expectedGeneration else { return (false, false) }
             lane.rampSamplesApplied = rampApplied
             lane.activeBuffers += 1
+            lane.flushRetryAttempts = 0
             self.setLaneState(lane, in: &state, for: kind)
-            // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output).
-            return (true, kind != .earbud && !state.config.stereoEarbudSplitActive)
+            // Shared AirPods routes both pan-split lanes to earbuds (no built-in speaker output);
+            // isolated headset/earbud routes are likewise never speaker-audible.
+            return (
+                true,
+                kind != .earbud
+                    && !state.config.stereoEarbudSplitActive
+                    && !state.config.headsetOutputIsolated
+            )
         }
         guard committed else { return }
 
@@ -686,7 +720,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                         lane.turnActive = false
                         lane.rampSamplesApplied = 0
                         lane.oddByteRemainder = nil
-                        if kind != .earbud && !state.config.stereoEarbudSplitActive {
+                        if kind != .earbud,
+                           !state.config.stereoEarbudSplitActive,
+                           !state.config.headsetOutputIsolated {
                             // Let AdaptiveEchoShield's playbackEndedAt decay handle post-playback
                             // protection; arming a second postPlaybackGate on top double-stacked
                             // hardwareTailMs + gate + decayMax.
@@ -697,12 +733,11 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                 self.setLaneState(lane, in: &state, for: kind)
 
                 let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                    && !state.config.headsetOutputIsolated
                     && (state.speakerLane.activeBuffers > 0
                         || !state.speakerLane.pendingChunks.isEmpty
-                        || state.speakerLane.turnActive
                         || state.bothLane.activeBuffers > 0
-                        || !state.bothLane.pendingChunks.isEmpty
-                        || state.bothLane.turnActive)
+                        || !state.bothLane.pendingChunks.isEmpty)
                 let earbudActive = state.earbudLane.activeBuffers > 0
                     || !state.earbudLane.pendingChunks.isEmpty
                     || state.earbudLane.turnActive
@@ -789,16 +824,17 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
             lane.rampSamplesApplied = 0
             lane.oddByteRemainder = nil
             self.setLaneState(lane, in: &state, for: kind)
-            if kind != .earbud && !state.config.stereoEarbudSplitActive {
+            if kind != .earbud,
+               !state.config.stereoEarbudSplitActive,
+               !state.config.headsetOutputIsolated {
                 state.playbackEndedAtMs = nowMs + Double(state.config.hardwareTailMs)
             }
             let speakerAudibleActive = !state.config.stereoEarbudSplitActive
+                && !state.config.headsetOutputIsolated
                 && (state.speakerLane.activeBuffers > 0
                     || !state.speakerLane.pendingChunks.isEmpty
-                    || state.speakerLane.turnActive
                     || state.bothLane.activeBuffers > 0
-                    || !state.bothLane.pendingChunks.isEmpty
-                    || state.bothLane.turnActive)
+                    || !state.bothLane.pendingChunks.isEmpty)
             let earbudActive = state.earbudLane.activeBuffers > 0
                 || !state.earbudLane.pendingChunks.isEmpty
                 || state.earbudLane.turnActive
@@ -941,8 +977,12 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
 
         let nowMs = Self.monotonicNowMs()
         let (wasPlaying, tailMs, underruns) = stateStore.withLockUnchecked { state -> (Bool, Int, Int) in
-            let speakerWasActive = state.speakerLane.isActive || state.bothLane.isActive
-            let earbudWasActive = state.earbudLane.isActive
+            let anyLaneWasActive = state.speakerLane.isActive
+                || state.earbudLane.isActive
+                || state.bothLane.isActive
+            let speakerWasActive = !state.config.stereoEarbudSplitActive
+                && !state.config.headsetOutputIsolated
+                && (state.speakerLane.isActive || state.bothLane.isActive)
             state.speakerLane.resetForFlush()
             state.earbudLane.resetForFlush()
             state.bothLane.resetForFlush()
@@ -957,7 +997,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                     }
                 }
             }
-            return (speakerWasActive || earbudWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
+            return (anyLaneWasActive, state.config.hardwareTailMs, state.playbackUnderrunCount)
         }
         if wasPlaying {
             host?.emitPlaybackState(

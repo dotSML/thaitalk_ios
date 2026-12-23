@@ -23,6 +23,8 @@ struct AudioCaptureRingBuffer: Sendable {
     private var storage: [Float] = []
     private var readIndex: Int = 0
     private var storedCount: Int = 0
+    /// Cumulative samples dropped because appends overflowed `maxBuffered`.
+    private(set) var captureFifoDroppedSamples: Int = 0
 
     var count: Int { storedCount }
     var isEmpty: Bool { storedCount == 0 }
@@ -38,12 +40,16 @@ struct AudioCaptureRingBuffer: Sendable {
         ensureCapacity(limit)
 
         let keptCount = min(samples.count, limit)
+        if samples.count > keptCount {
+            captureFifoDroppedSamples += samples.count - keptCount
+        }
         let source = sourceBase.advanced(by: samples.count - keptCount)
         let combined = storedCount + keptCount
         if combined > limit {
             let drop = combined - limit
             readIndex = (readIndex + drop) % capacity
             storedCount -= drop
+            captureFifoDroppedSamples += drop
         }
         let writeIndex = (readIndex + storedCount) % capacity
         let firstChunk = min(keptCount, capacity - writeIndex)
@@ -406,8 +412,10 @@ final class AudioCapturePipeline: @unchecked Sendable {
     func updateIdleSilencePauseOnDspQueue(
         gateOpen: Bool,
         modelOrPlaybackActive: Bool,
-        config: AudioCaptureConfig
+        config: AudioCaptureConfig,
+        frameDurationMs: Double = 20
     ) -> Bool {
+        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0) ? frameDurationMs : 20
         if gateOpen || modelOrPlaybackActive {
             continuousClosedGateSilenceMs = 0
             isIdleSilencePaused = false
@@ -417,7 +425,57 @@ final class AudioCapturePipeline: @unchecked Sendable {
             && config.idleSilencePauseMs > 0
         if !gateOpen && !modelOrPlaybackActive {
             if idlePauseEligible {
-                continuousClosedGateSilenceMs += 20
+                continuousClosedGateSilenceMs += safeFrameMs
+                if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
+                    isIdleSilencePaused = true
+                }
+            } else {
+                continuousClosedGateSilenceMs = 0
+                isIdleSilencePaused = false
+            }
+        }
+        return isIdleSilencePaused
+    }
+
+    /// Pre-gate phase of the per-frame idle-silence pause update. Uses the gate phase from before
+    /// this frame so the returned suppression flag can be passed into `LiveSpeechGate` with zero
+    /// read-before-update drift (pre-roll entries always match what upstream actually sent).
+    func beginIdleSilencePauseForFrameOnDspQueue(
+        previousGateOpen: Bool,
+        modelOrPlaybackActive: Bool,
+        config: AudioCaptureConfig,
+        frameDurationMs: Double = 20
+    ) -> Bool {
+        updateIdleSilencePauseOnDspQueue(
+            gateOpen: previousGateOpen,
+            modelOrPlaybackActive: modelOrPlaybackActive,
+            config: config,
+            frameDurationMs: frameDurationMs
+        )
+    }
+
+    /// Post-gate reconciliation for the per-frame idle-silence pause update. If the gate actually
+    /// opened on this frame the pause state resets; if it just closed (`previousGateOpen == true`)
+    /// this frame is accounted once as closed-gate silence.
+    func finishIdleSilencePauseForFrameOnDspQueue(
+        previousGateOpen: Bool,
+        gateOpen: Bool,
+        modelOrPlaybackActive: Bool,
+        config: AudioCaptureConfig,
+        frameDurationMs: Double = 20
+    ) -> Bool {
+        let safeFrameMs = (frameDurationMs.isFinite && frameDurationMs > 0) ? frameDurationMs : 20
+        if gateOpen || modelOrPlaybackActive {
+            continuousClosedGateSilenceMs = 0
+            isIdleSilencePaused = false
+            return isIdleSilencePaused
+        }
+        if previousGateOpen {
+            let idlePauseEligible = config.turnMode == "auto"
+                && config.isSonixIdlePauseEligible
+                && config.idleSilencePauseMs > 0
+            if idlePauseEligible {
+                continuousClosedGateSilenceMs += safeFrameMs
                 if continuousClosedGateSilenceMs >= config.idleSilencePauseMs {
                     isIdleSilencePaused = true
                 }
@@ -492,17 +550,22 @@ final class AudioCapturePipeline: @unchecked Sendable {
         captureScratchSamples.append(contentsOf: UnsafeBufferPointer(start: channelPtr, count: count))
         // High-pass filtering runs on dspQueue outside stateLock; only the small append is locked.
         captureHighPassFilter.processInPlace(&captureScratchSamples)
-        let (shouldProceed, soundAnalysisOn) = stateStore.withLockUnchecked { state -> (Bool, Bool) in
+        let (shouldProceed, soundAnalysisOn, fifoDroppedSamples) = stateStore.withLockUnchecked { state -> (Bool, Bool, Int) in
             guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
-                return (false, false)
+                return (false, false, 0)
             }
             // Cap the FIFO at 1 second of samples so a transient DSP stall can never
             // introduce permanent capture latency; drop the oldest excess frames.
             let sampleRate = state.captureSampleRate > 0 ? state.captureSampleRate : 16_000
+            let droppedBefore = state.pendingCaptureSamples.captureFifoDroppedSamples
             state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
-            return (true, state.config.ambientSoundAnalysisEnabled)
+            let droppedDelta = state.pendingCaptureSamples.captureFifoDroppedSamples - droppedBefore
+            return (true, state.config.ambientSoundAnalysisEnabled, droppedDelta)
         }
         guard shouldProceed else { return }
+        if fifoDroppedSamples > 0 {
+            telemetry.recordCaptureFifoDrops(fifoDroppedSamples)
+        }
 
         if soundAnalysisOn {
             telemetry.submitAmbientBuffer(outputBuffer)

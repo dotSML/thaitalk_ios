@@ -49,6 +49,9 @@ public struct SpeechGateFrameInput: Sendable {
     public let coalescePreRoll: Bool
     public let applyBoundaryFade: Bool
     public let config: LiveSpeechGateConfig?
+    /// Full-duplex live sessions with confirmed hardware AEC: speaker playback is acoustically
+    /// cancelled, so it must never close an open gate or raise barge-in thresholds.
+    public let fullDuplexAec: Bool
 
     public init(
         pcmBase64: String,
@@ -67,7 +70,8 @@ public struct SpeechGateFrameInput: Sendable {
         aecConfirmedOn: Bool = true,
         coalescePreRoll: Bool = true,
         applyBoundaryFade: Bool = true,
-        config: LiveSpeechGateConfig? = nil
+        config: LiveSpeechGateConfig? = nil,
+        fullDuplexAec: Bool = false
     ) {
         self.pcmBase64 = pcmBase64
         self.silenceBase64 = silenceBase64
@@ -86,6 +90,7 @@ public struct SpeechGateFrameInput: Sendable {
         self.coalescePreRoll = coalescePreRoll
         self.applyBoundaryFade = applyBoundaryFade
         self.config = config
+        self.fullDuplexAec = fullDuplexAec
     }
 }
 
@@ -111,6 +116,9 @@ public struct SpeechGateRawFrameInput: Sendable {
     /// True when idle-silence pause is suppressing these frames upstream, so buffered
     /// pre-roll frames were never sent as silence and must not create clock debt on onset.
     public let upstreamSilenceSuppressed: Bool
+    /// Full-duplex live sessions with confirmed AEC: treat playback as acoustically cancelled
+    /// so an open gate is never slammed shut when speaker playback starts mid-sentence.
+    public let fullDuplexAec: Bool
 
     public init(
         pcm16: Data,
@@ -130,7 +138,8 @@ public struct SpeechGateRawFrameInput: Sendable {
         coalescePreRoll: Bool = true,
         applyBoundaryFade: Bool = true,
         config: LiveSpeechGateConfig? = nil,
-        upstreamSilenceSuppressed: Bool = false
+        upstreamSilenceSuppressed: Bool = false,
+        fullDuplexAec: Bool = false
     ) {
         self.pcm16 = pcm16
         self.silencePCM16 = silencePCM16
@@ -150,6 +159,7 @@ public struct SpeechGateRawFrameInput: Sendable {
         self.applyBoundaryFade = applyBoundaryFade
         self.config = config
         self.upstreamSilenceSuppressed = upstreamSilenceSuppressed
+        self.fullDuplexAec = fullDuplexAec
     }
 }
 
@@ -428,7 +438,8 @@ public final class LiveSpeechGate: Sendable {
             aecConfirmedOn: input.aecConfirmedOn,
             coalescePreRoll: input.coalescePreRoll,
             applyBoundaryFade: input.applyBoundaryFade,
-            config: input.config
+            config: input.config,
+            fullDuplexAec: input.fullDuplexAec
         )
         let outcome = evaluatePayloads(
             rawInput,
@@ -507,7 +518,10 @@ public final class LiveSpeechGate: Sendable {
             let idleRmsMin = overrideIdleRmsMin ?? (input.whisperSafe ? 0.0010 : 0.0055)
             let idleFloorMult = overrideIdleFloorMult ?? (input.whisperSafe ? 1.35 : 1.65)
 
-            let activeThreshold = input.playbackActive
+            // Full-duplex live sessions with confirmed hardware AEC acoustically cancel speaker
+            // playback, so gating uses the gentle idle threshold and never clamps/closes an open gate.
+            let effectivePlaybackActive = input.playbackActive && !input.fullDuplexAec
+            let effectiveActiveThreshold = effectivePlaybackActive
                 ? max(playbackRmsMin, safeFloor * playbackFloorMult)
                 : max(idleRmsMin, safeFloor * idleFloorMult)
 
@@ -520,7 +534,7 @@ public final class LiveSpeechGate: Sendable {
 
             let wasOpenAtStart = state.phase.isOpen
 
-            if input.playbackActive && !state.wasPlaybackActive {
+            if effectivePlaybackActive && !state.wasPlaybackActive {
                 state.consecutiveSoftMs = 0
                 while !state.preRoll.isEmpty && state.preRollSamples > maxPlaybackPreRollSamples {
                     let removed = state.preRoll.removeFirst()
@@ -534,7 +548,7 @@ public final class LiveSpeechGate: Sendable {
                             hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
                         )
                     } else {
-                        let isLoudBargeIn = !input.isRejectedNoise && frameRms >= activeThreshold
+                        let isLoudBargeIn = frameRms >= effectiveActiveThreshold
                         if isLoudBargeIn {
                             state.phase = .open(
                                 hangoverRemainingMs: min(hangoverRemainingMs, effectivePlaybackHangoverMs)
@@ -547,36 +561,32 @@ public final class LiveSpeechGate: Sendable {
             }
             state.wasPlaybackActive = input.playbackActive
 
-            // In a noisy car cabin the upstream noise classifier frequently flags
-            // foreground speech as noise. Only let clearly strong foreground frames
-            // accumulate onset so initial syllables aren't clipped behind a 400-900 ms
-            // onset delay, while steady road/engine hum near threshold stays blocked.
-            let strongForegroundRms = frameRms >= activeThreshold * 1.45
-            if input.isRejectedNoise && !strongForegroundRms {
-                state.consecutiveSoftMs = 0
-            } else if frameRms >= activeThreshold {
+            // isRejectedNoise is advisory only: never hard-reset soft onset or veto speech between
+            // 1.0x and 1.45x threshold. It only adds a small 20 ms onset cushion so real Thai speech
+            // in a café/restaurant can never be permanently blocked.
+            let rejectedNoiseOnsetPenaltyMs: Double = input.isRejectedNoise ? 20.0 : 0.0
+            if frameRms >= effectiveActiveThreshold {
                 state.consecutiveSoftMs = min(500.0, state.consecutiveSoftMs + onsetStepMs)
             } else {
                 state.consecutiveSoftMs = 0
             }
 
             let activeSpeechDetected: Bool
-            if input.playbackActive {
+            if effectivePlaybackActive {
+                let playbackOnsetMs = Self.playbackOnsetMs + rejectedNoiseOnsetPenaltyMs
                 activeSpeechDetected = state.phase.isOpen
-                    ? ((!input.isRejectedNoise || strongForegroundRms) && frameRms >= activeThreshold)
-                    : (state.consecutiveSoftMs >= Self.playbackOnsetMs)
+                    ? (frameRms >= effectiveActiveThreshold)
+                    : (state.consecutiveSoftMs >= playbackOnsetMs)
             } else {
-                let effectiveOnsetMs = input.isRejectedNoise
-                    ? max(effectiveMinOnsetMs, 80.0)
-                    : effectiveMinOnsetMs
-                activeSpeechDetected = (!input.isRejectedNoise && input.isProcessorSpeech)
+                let effectiveOnsetMs = effectiveMinOnsetMs + rejectedNoiseOnsetPenaltyMs
+                activeSpeechDetected = input.isProcessorSpeech
                     || state.consecutiveSoftMs >= effectiveOnsetMs
             }
 
             if activeSpeechDetected {
                 let wasClosed = !state.phase.isOpen
                 state.phase = .open(
-                    hangoverRemainingMs: input.playbackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
+                    hangoverRemainingMs: effectivePlaybackActive ? effectivePlaybackHangoverMs : effectiveHangoverMs
                 )
                 state.lastGateOpenAtMs = safeNowMs
 
@@ -629,7 +639,7 @@ public final class LiveSpeechGate: Sendable {
             // Only clear active-frame speech after hangover frames have been emitted:
             // a turnComplete arriving during hangover must preserve hasSpeechInTurn
             // instead of treating emitted hangover audio as silence.
-            let preRollLimitSamples = input.playbackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
+            let preRollLimitSamples = effectivePlaybackActive ? maxPlaybackPreRollSamples : maxIdlePreRollSamples
             state.phase = state.phase.hasSpeechInTurn ? .closedAfterSpeech : .idle
             let willApplyBoundaryFade = wasOpenAtStart && input.applyBoundaryFade
 

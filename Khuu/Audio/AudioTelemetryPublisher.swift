@@ -3,6 +3,36 @@ import Foundation
 import KhuuCore
 import os
 
+/// Cumulative, zero-PII capture pipeline health counters. Incremented regardless of whether the
+/// diagnostics HUD is visible so field logs can always tell whether audio is flowing.
+public struct AudioCaptureHealthSnapshot: Sendable, Equatable {
+    public let capFramesIn: Int
+    public let capFramesSent: Int
+    public let capGateClosed: Int
+    public let capShielded: Int
+    public let capRejectedNoise: Int
+    public let capIdlePaused: Int
+    public let capFifoDrops: Int
+
+    public init(
+        capFramesIn: Int = 0,
+        capFramesSent: Int = 0,
+        capGateClosed: Int = 0,
+        capShielded: Int = 0,
+        capRejectedNoise: Int = 0,
+        capIdlePaused: Int = 0,
+        capFifoDrops: Int = 0
+    ) {
+        self.capFramesIn = capFramesIn
+        self.capFramesSent = capFramesSent
+        self.capGateClosed = capGateClosed
+        self.capShielded = capShielded
+        self.capRejectedNoise = capRejectedNoise
+        self.capIdlePaused = capIdlePaused
+        self.capFifoDrops = capFifoDrops
+    }
+}
+
 /// Owns capture/UI telemetry: noise-floor + clipping meter state, 20 Hz UI update throttling,
 /// and the ambient SoundAnalysis classifier (`AmbientSoundAnalyzer`). Decoupled from session,
 /// graph, and playback control state so telemetry policy can evolve independently.
@@ -13,6 +43,13 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         var meter = LiveAudioMeterState(noiseFloor: 0.0025)
         var throttle: LiveAudioMeterThrottle
         var ambientCallback: (@Sendable (Bool) -> Void)? = nil
+        var capFramesIn: Int = 0
+        var capFramesSent: Int = 0
+        var capGateClosed: Int = 0
+        var capShielded: Int = 0
+        var capRejectedNoise: Int = 0
+        var capIdlePaused: Int = 0
+        var capFifoDrops: Int = 0
     }
 
     private let lock: OSAllocatedUnfairLock<State>
@@ -67,7 +104,8 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
         sampleCount: Int,
         clippedSamples: Int,
         freezeNoiseFloor: Bool,
-        isSpeech: Bool = false
+        isSpeech: Bool = false,
+        freezeUpwardAdaptation: Bool = false
     ) -> (noiseFloor: Double, clippingRatio: Double) {
         lock.withLockUnchecked { state in
             state.meter.update(
@@ -75,9 +113,64 @@ final class AudioTelemetryPublisher: @unchecked Sendable {
                 sampleCount: sampleCount,
                 clippedSamples: clippedSamples,
                 freezeNoiseFloor: freezeNoiseFloor,
-                isSpeech: isSpeech
+                isSpeech: isSpeech,
+                freezeUpwardAdaptation: freezeUpwardAdaptation
             )
         }
+    }
+
+    // MARK: - Zero-PII Capture Health Counters
+
+    func recordCaptureFrame(
+        sent: Bool,
+        gateClosed: Bool,
+        shielded: Bool,
+        rejectedNoise: Bool,
+        idlePaused: Bool
+    ) {
+        lock.withLockUnchecked { state in
+            state.capFramesIn += 1
+            if sent { state.capFramesSent += 1 }
+            if gateClosed { state.capGateClosed += 1 }
+            if shielded { state.capShielded += 1 }
+            if rejectedNoise { state.capRejectedNoise += 1 }
+            if idlePaused { state.capIdlePaused += 1 }
+        }
+    }
+
+    func recordCaptureFifoDrops(_ droppedSamples: Int) {
+        guard droppedSamples > 0 else { return }
+        lock.withLockUnchecked { state in
+            state.capFifoDrops += droppedSamples
+        }
+    }
+
+    func captureHealthSnapshot(reset: Bool = false) -> AudioCaptureHealthSnapshot {
+        lock.withLockUnchecked { state in
+            let snapshot = AudioCaptureHealthSnapshot(
+                capFramesIn: state.capFramesIn,
+                capFramesSent: state.capFramesSent,
+                capGateClosed: state.capGateClosed,
+                capShielded: state.capShielded,
+                capRejectedNoise: state.capRejectedNoise,
+                capIdlePaused: state.capIdlePaused,
+                capFifoDrops: state.capFifoDrops
+            )
+            if reset {
+                state.capFramesIn = 0
+                state.capFramesSent = 0
+                state.capGateClosed = 0
+                state.capShielded = 0
+                state.capRejectedNoise = 0
+                state.capIdlePaused = 0
+                state.capFifoDrops = 0
+            }
+            return snapshot
+        }
+    }
+
+    func resetCaptureHealthCounters() {
+        _ = captureHealthSnapshot(reset: true)
     }
 
     func shouldEmitUIUpdate(

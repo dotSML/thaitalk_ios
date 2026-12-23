@@ -142,11 +142,19 @@ public struct CarAudioRouteDetection: Sendable, Equatable {
     public let isCarRouteActive: Bool
     public let isCarAudioAvailable: Bool
     public let carPortName: String?
+    /// True when a CarPlay/vehicle microphone input itself is available (not output-only).
+    public let hasCarInput: Bool
 
-    public init(isCarRouteActive: Bool = false, isCarAudioAvailable: Bool = false, carPortName: String? = nil) {
+    public init(
+        isCarRouteActive: Bool = false,
+        isCarAudioAvailable: Bool = false,
+        carPortName: String? = nil,
+        hasCarInput: Bool = false
+    ) {
         self.isCarRouteActive = isCarRouteActive
         self.isCarAudioAvailable = isCarAudioAvailable
         self.carPortName = carPortName
+        self.hasCarInput = hasCarInput
     }
 
     public static func detect(
@@ -163,7 +171,8 @@ public struct CarAudioRouteDetection: Sendable, Equatable {
         return CarAudioRouteDetection(
             isCarRouteActive: isActive,
             isCarAudioAvailable: isAvailable,
-            carPortName: portName
+            carPortName: portName,
+            hasCarInput: activeCarInput != nil || availableCarInput != nil
         )
     }
 }
@@ -273,7 +282,29 @@ public final class AudioRouteController {
         coordinator.effectiveMicrophoneMode
     }
 
+    /// True when Voice Isolation is active on a speakerphone/car route where it can mute
+    /// the far-field person across the table (drives Settings warning UI).
+    public var isVoiceIsolationWarningActive: Bool {
+        coordinator.isVoiceIsolationWarningActive
+    }
+
     public var microphoneModeLabel: String { coordinator.microphoneModeLabel }
+
+    private struct WeakRouteControllerBox {
+        weak var controller: AudioRouteController?
+    }
+
+    @MainActor private static var registeredControllers: [WeakRouteControllerBox] = []
+
+    /// True when any live Khuu route controller currently has an active/desired audio session.
+    /// Used by standalone recorders before deactivating the shared global `AVAudioSession`.
+    @MainActor public static var hasAnyActiveAudioSession: Bool {
+        registeredControllers.removeAll { $0.controller == nil }
+        return registeredControllers.contains { box in
+            guard let route = box.controller else { return false }
+            return route.isSessionActive || route.isSessionDesiredActive || route.hasActiveAudioActivity
+        }
+    }
 
     public var onRouteDidChange: (@MainActor () -> Void)? {
         get { coordinator.onRouteDidChange }
@@ -313,6 +344,7 @@ public final class AudioRouteController {
 
     public init() {
         self.coordinator = AudioSessionCoordinator()
+        Self.registeredControllers.append(WeakRouteControllerBox(controller: self))
     }
 
     /// True only for genuine 8 kHz narrowband HFP CVSD / car hands-free links.

@@ -57,9 +57,9 @@ public struct MicModePickerButton: View {
     private var subtitleText: String {
         if let subtitleOverride { return subtitleOverride }
         if isVoiceIsolation {
-            return "Current: \(modeLabel) · Tap to change"
+            return "Voice Isolation on — may mute the person across the table · Tap to change"
         }
-        return "Current: \(modeLabel) · Tap to enable Voice Isolation"
+        return "Current: \(modeLabel) · Standard recommended for tabletop"
     }
 
     public var body: some View {
@@ -67,7 +67,7 @@ public struct MicModePickerButton: View {
             HStack(spacing: 8) {
                 Image(systemName: isVoiceIsolation ? "waveform.badge.mic" : "mic.circle")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isVoiceIsolation ? KhuuTheme.emerald : KhuuTheme.deepTeal)
+                    .foregroundStyle(isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.deepTeal)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -75,7 +75,7 @@ public struct MicModePickerButton: View {
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     Text(subtitleText)
                         .font(.caption2)
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                        .foregroundStyle(isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
                 }
                 Spacer()
                 if isPreparing {

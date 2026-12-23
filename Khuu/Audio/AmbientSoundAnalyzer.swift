@@ -27,26 +27,25 @@ public struct AmbientSoundTracker: Sendable {
         "conversation",
         "whispering",
         "narration_monologue",
+        "male_speech_man_speaking",
+        "female_speech_woman_speaking",
+        "child_speech_kid_speaking",
+        "babbling",
     ]
 
+    /// Only unmistakable non-human steady mechanical/ambient noise. Speech-adjacent labels
+    /// (crowd, laughter, singing, crying, dishes, cutlery, dog) are intentionally excluded so
+    /// real tabletop conversation and dining rooms are never classified as rejected noise.
     public static let nonSpeechNoiseLabels: Set<String> = [
         "music",
-        "singing",
         "applause",
         "cheering",
         "clapping",
-        "dishes_pots_and_pans",
-        "cutlery_silverware",
         "traffic_noise_roadway",
         "vehicle",
         "engine",
         "wind",
         "siren",
-        "crowd",
-        "laughter",
-        "crying_sobbing",
-        "dog",
-        "bark",
     ]
 
     private var smoothedSpeech: Double = 0
@@ -223,18 +222,45 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     }
 
     public func currentSnapshot(nowMs: Double = ProcessInfo.processInfo.systemUptime * 1000) -> AmbientSoundSnapshot {
-        lock.withLockUnchecked { state in
-            guard state.enabled else { return .neutral }
+        typealias SnapshotResult = (
+            snapshot: AmbientSoundSnapshot,
+            notifyClear: Bool,
+            callback: (@Sendable (Bool) -> Void)?
+        )
+        let result: SnapshotResult = lock.withLockUnchecked { state -> SnapshotResult in
+            guard state.enabled else { return (snapshot: .neutral, notifyClear: false, callback: nil) }
             if let lastAt = state.lastResultAtMs, (nowMs - lastAt) > 1_500 {
-                return AmbientSoundSnapshot(
-                    speechConfidence: 0,
-                    rejectedNoiseConfidence: 0,
-                    isProcessorSpeech: false,
-                    isRejectedNoise: false,
-                    isAmbientNoisy: state.latest.isAmbientNoisy
-                )
+                // Stale neural classifier results must never pin ambientNoisy=true forever.
+                let wasNoisy = state.latest.isAmbientNoisy
+                state.tracker.reset()
+                state.latest = .neutral
+                state.lastResultAtMs = nil
+                return (snapshot: .neutral, notifyClear: wasNoisy, callback: state.onAmbientNoisyChanged)
             }
-            return state.latest
+            return (snapshot: state.latest, notifyClear: false, callback: nil)
+        }
+        if result.notifyClear {
+            result.callback?(false)
+        }
+        return result.snapshot
+    }
+
+    /// Clears ambient noise classification after a transient classifier failure or format mismatch
+    /// so `isAmbientNoisy` never sticks at `true` when SoundAnalysis stops delivering results.
+    private func resetClassificationStateAndNotifyIfNoisy(generation: UInt64? = nil) {
+        typealias ClearResult = (wasNoisy: Bool, callback: (@Sendable (Bool) -> Void)?)
+        let clear: ClearResult = lock.withLockUnchecked { state -> ClearResult in
+            if let generation, state.generation != generation {
+                return (wasNoisy: false, callback: nil)
+            }
+            let wasNoisy = state.latest.isAmbientNoisy
+            state.tracker.reset()
+            state.latest = .neutral
+            state.lastResultAtMs = nil
+            return (wasNoisy: wasNoisy, callback: state.onAmbientNoisyChanged)
+        }
+        if clear.wasNoisy {
+            clear.callback?(false)
         }
     }
 
@@ -349,13 +375,17 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
             }
             if let cfg = self.configuredFormat,
                cfg.sampleRate != box.buffer.format.sampleRate || cfg.channelCount != box.buffer.format.channelCount {
+                self.resetClassificationStateAndNotifyIfNoisy()
                 return
             }
             if let cfg = self.configuredFormat,
                self.analysisFramePosition >= Int64(cfg.sampleRate * 300.0) {
                 self.refreshStreamAnalyzerOnQueue(format: cfg)
             }
-            guard let analyzer = self.streamAnalyzer else { return }
+            guard let analyzer = self.streamAnalyzer else {
+                self.resetClassificationStateAndNotifyIfNoisy()
+                return
+            }
             analyzer.analyze(box.buffer, atAudioFramePosition: self.analysisFramePosition)
             self.analysisFramePosition += AVAudioFramePosition(frameCount)
         }
@@ -393,8 +423,9 @@ public final class AmbientSoundAnalyzer: NSObject, @unchecked Sendable {
     }
 
     fileprivate func handleClassificationFailure(_ error: Error, generation: UInt64) {
-        // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator.
+        // Gracefully degrade to RMS-only gating if SoundAnalysis model fails on Simulator,
+        // and clear ambientNoisy so a failure cannot leave the flag stuck true forever.
         _ = error
-        _ = generation
+        resetClassificationStateAndNotifyIfNoisy(generation: generation)
     }
 }

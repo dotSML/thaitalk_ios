@@ -65,12 +65,16 @@ public struct ButterworthHighPassFilter: Sendable {
     }
 
     public mutating func configure(cutoffHz: Double, sampleRate: Double) {
-        self.cutoffHz = cutoffHz.isFinite ? cutoffHz : 0
         self.sampleRate = sampleRate.isFinite ? max(1_000.0, sampleRate) : 16_000.0
-        if self.cutoffHz <= 0 {
-            b0 = 1; b1 = 0; b2 = 0; a1 = 0; a2 = 0
-            return
+        // Keep the high-pass inside a speech-safe band: below 40 Hz it fails to remove rumble,
+        // and above 250 Hz a bad dev setting can strip Thai/English fundamental frequencies.
+        let clampedCutoff: Double
+        if cutoffHz.isFinite && cutoffHz > 0 {
+            clampedCutoff = min(250.0, max(40.0, cutoffHz))
+        } else {
+            clampedCutoff = 40.0
         }
+        self.cutoffHz = clampedCutoff
         let nyquist = self.sampleRate * 0.48
         let freq = max(1.0, min(nyquist, self.cutoffHz))
         let w0 = (2.0 * Double.pi * freq) / self.sampleRate

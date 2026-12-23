@@ -164,9 +164,10 @@ final class LiveSpeechGateTests: XCTestCase {
         )
         XCTAssertTrue(vadOpen.gateOpen)
 
-        // Rejected noise suppresses even when isProcessorSpeech is true
+        // Rejected noise is advisory only: it must never veto real speech (including processor
+        // speech hints) but low-level rejected noise below threshold still stays closed.
         gate.reset()
-        let rejected = gate.evaluateFrame(
+        let rejectedSpeech = gate.evaluateFrame(
             SpeechGateFrameInput(
                 pcmBase64: frame,
                 silenceBase64: silence,
@@ -178,7 +179,22 @@ final class LiveSpeechGateTests: XCTestCase {
                 nowMs: 20
             )
         )
-        XCTAssertFalse(rejected.gateOpen)
+        XCTAssertTrue(rejectedSpeech.gateOpen)
+
+        gate.onShielded()
+        let rejectedLowLevel = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.001,
+                noiseFloor: 0.002,
+                isProcessorSpeech: false,
+                isRejectedNoise: true,
+                nowMs: 40
+            )
+        )
+        XCTAssertFalse(rejectedLowLevel.gateOpen)
     }
 
     func testHangoverClosesWithCosineFadeOutAndDoesNotDuplicateOnQuickResume() {
@@ -300,8 +316,8 @@ final class LiveSpeechGateTests: XCTestCase {
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = makeToneBase64(amplitude: 0.2)
 
-        // High-SNR rejected noise (e.g. loud foreground speech misclassified in cabin noise)
-        // now requires the 80ms strong-foreground onset instead of blocking for the whole utterance.
+        // Rejected noise is advisory only: minOnsetMs 20 + a 20 ms cushion = 40 ms (2 frames),
+        // never a hard veto.
         var strongRejectedOpen = false
         for i in 0..<4 {
             let res = gate.evaluateFrame(
@@ -316,15 +332,17 @@ final class LiveSpeechGateTests: XCTestCase {
                     nowMs: Double(i * 20)
                 )
             )
-            if i < 3 {
+            if i < 1 {
                 XCTAssertFalse(res.gateOpen)
             }
             strongRejectedOpen = res.gateOpen
         }
         XCTAssertTrue(strongRejectedOpen)
 
-        // Moderate rejected noise near the active threshold (below the 1.45x foreground margin) stays blocked.
+        // Moderate rejected noise above the active threshold (even below the old 1.45x foreground
+        // margin) now opens after the gentle +20ms cushion instead of being vetoed.
         gate.onShielded()
+        var moderateOpened = false
         for i in 0..<5 {
             let res = gate.evaluateFrame(
                 SpeechGateFrameInput(
@@ -336,6 +354,28 @@ final class LiveSpeechGateTests: XCTestCase {
                     isProcessorSpeech: false,
                     isRejectedNoise: true,
                     nowMs: 100 + Double(i * 20)
+                )
+            )
+            if i < 1 {
+                XCTAssertFalse(res.gateOpen)
+            }
+            moderateOpened = res.gateOpen
+        }
+        XCTAssertTrue(moderateOpened)
+
+        // Rejected noise below the active threshold stays blocked.
+        gate.onShielded()
+        for i in 0..<5 {
+            let res = gate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: frame,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.004,
+                    noiseFloor: 0.003,
+                    isProcessorSpeech: false,
+                    isRejectedNoise: true,
+                    nowMs: 300 + Double(i * 20)
                 )
             )
             XCTAssertFalse(res.gateOpen)
@@ -540,5 +580,70 @@ final class LiveSpeechGateTests: XCTestCase {
             legacy.afterPlaybackStart,
             "default mode must preserve immediate close on quiet playback start"
         )
+    }
+
+    func testFullDuplexAecKeepsOpenGateAcrossPlaybackStartAndUsesGentleThresholds() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let speech = makeToneBase64(amplitude: 0.2)
+        let quiet = makeToneBase64(amplitude: 0.0004)
+        let config = LiveSpeechGateConfig(hangoverMs: 1_900, playbackHangoverMs: 700, preRollMs: 400, minOnsetMs: 20)
+
+        let gate = LiveSpeechGate(initialConfig: config)
+        let opened = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: speech,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        XCTAssertTrue(opened.gateOpen)
+        let afterPlaybackStart = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: quiet,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0005,
+                noiseFloor: 0.001,
+                playbackActive: true,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        XCTAssertTrue(
+            afterPlaybackStart.gateOpen,
+            "fullDuplexAec must not slam the open gate shut when playback starts mid-utterance"
+        )
+
+        // Soft far-field speech opens on the gentle idle threshold when AEC is confirmed.
+        let softGate = LiveSpeechGate(initialConfig: config)
+        let soft = softGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: speech,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0012,
+                noiseFloor: 0.0006,
+                playbackActive: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        XCTAssertTrue(soft.gateOpen)
     }
 }

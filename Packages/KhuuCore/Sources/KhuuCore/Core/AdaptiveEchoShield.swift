@@ -30,6 +30,12 @@ public struct EchoShieldInput: Sendable {
     public let frameDurationMs: Double
     public let fullDuplex: Bool
     public let externalPlaybackEndedAtMs: Double
+    /// True when the current output route is acoustically isolated in earbuds/headphones so
+    /// speaker playback can never leak into the microphone (never shield the user's own voice).
+    public let outputIsolated: Bool
+    /// Real hardware AEC confirmation for full-duplex sessions. Full-duplex suppression of
+    /// forced holds / external playback requires AEC to actually be active.
+    public let aecConfirmedOn: Bool
 
     public init(
         nowMs: Double,
@@ -45,7 +51,9 @@ public struct EchoShieldInput: Sendable {
         noiseFloor: Double,
         frameDurationMs: Double = 20,
         fullDuplex: Bool = false,
-        externalPlaybackEndedAtMs: Double = 0
+        externalPlaybackEndedAtMs: Double = 0,
+        outputIsolated: Bool = false,
+        aecConfirmedOn: Bool = false
     ) {
         self.nowMs = nowMs
         self.turnMode = turnMode
@@ -61,6 +69,8 @@ public struct EchoShieldInput: Sendable {
         self.frameDurationMs = frameDurationMs
         self.fullDuplex = fullDuplex
         self.externalPlaybackEndedAtMs = externalPlaybackEndedAtMs
+        self.outputIsolated = outputIsolated
+        self.aecConfirmedOn = aecConfirmedOn
     }
 }
 
@@ -245,6 +255,22 @@ public final class AdaptiveEchoShield: Sendable {
 
             let currentPhase = state.phase
             let wasShielded = currentPhase.wasShielded
+
+            // Isolated headphones/earbuds can never acoustically leak speaker audio into the
+            // microphone, so never shield the wearer's own speech.
+            if input.outputIsolated {
+                let clearedPlaybackEndedAtMs = max(
+                    currentPhase.clearedPlaybackEndedAtMs,
+                    currentPhase.lastPlaybackEndedAtMs
+                )
+                state.phase = .open(
+                    lastPlaybackEndedAtMs: currentPhase.lastPlaybackEndedAtMs,
+                    clearedPlaybackEndedAtMs: clearedPlaybackEndedAtMs,
+                    quietMsAfterPlayback: 0
+                )
+                return EchoShieldDecision(shielded: false, reason: .open, justReopened: false)
+            }
+
             var lastPlaybackEndedAtMs = currentPhase.lastPlaybackEndedAtMs
             var clearedPlaybackEndedAtMs = currentPhase.clearedPlaybackEndedAtMs
             var quietMsAfterPlayback = currentPhase.quietMsAfterPlayback
@@ -268,10 +294,17 @@ public final class AdaptiveEchoShield: Sendable {
                 input.modelResponding &&
                 (nowMs - modelRespondingAtMs) < 4000.0
 
+            // Full-duplex with confirmed hardware AEC acoustically cancels playback echo, so
+            // external playback and forced holds are ignored (half-duplex / unconfirmed AEC
+            // paths keep guarding them so no interrupting speech is lost).
+            let fullDuplexAecActive = input.fullDuplex && input.aecConfirmedOn
+
+            // voiceOutputMuted silences the TTS output entirely, so active live sources must
+            // not keep the shield engaged either.
             let hasActivePlayback =
-                modelRespondingStillActive ||
-                (!input.fullDuplex && input.activeLiveSourcesCount > 0) ||
-                input.isExternalPlaybackActive
+                modelRespondingStillActive
+                || (!input.voiceOutputMuted && !input.fullDuplex && input.activeLiveSourcesCount > 0)
+                || ((!input.fullDuplex || !fullDuplexAecActive) && input.isExternalPlaybackActive)
 
             if hasActivePlayback {
                 state.phase = .shielded(
@@ -282,7 +315,9 @@ public final class AdaptiveEchoShield: Sendable {
                 return EchoShieldDecision(shielded: true, reason: .activePlayback, justReopened: false)
             }
 
-            if nowMs < forcedHoldUntilMs {
+            // Full-duplex with confirmed hardware AEC ignores forced holds so barge-in speech
+            // is never dropped mid-turn; half-duplex / unconfirmed AEC still honors them.
+            if nowMs < forcedHoldUntilMs && !fullDuplexAecActive {
                 state.phase = .shielded(
                     cause: .forcedHold,
                     lastPlaybackEndedAtMs: lastPlaybackEndedAtMs,

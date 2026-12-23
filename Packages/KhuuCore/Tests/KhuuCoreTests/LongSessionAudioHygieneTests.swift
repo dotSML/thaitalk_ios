@@ -162,4 +162,132 @@ struct LongSessionAudioHygieneTests {
         }
         #expect(secondSkipped == 10)
     }
+
+    @Test("noise floor freezes above 1.25x and only drifts upward very slowly below it")
+    func noiseFloorDoesNotRatchetOnSoftSpeech() {
+        var meter = LiveAudioMeterState(noiseFloor: 0.004)
+        // 0.006 is 1.5x floor: old 1.85x threshold ratcheted the floor up toward soft speech.
+        for _ in 0..<200 {
+            _ = meter.update(
+                frameRms: 0.006,
+                sampleCount: 320,
+                clippedSamples: 0,
+                freezeNoiseFloor: false
+            )
+        }
+        #expect(abs(meter.noiseFloor - 0.004) < 1e-12)
+
+        var gentle = LiveAudioMeterState(noiseFloor: 0.01)
+        _ = gentle.update(
+            frameRms: 0.0105,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(abs(gentle.noiseFloor - (0.01 * 0.992 + 0.0105 * 0.008)) < 1e-9)
+
+        var downward = LiveAudioMeterState(noiseFloor: 0.01)
+        _ = downward.update(
+            frameRms: 0.005,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false
+        )
+        #expect(abs(downward.noiseFloor - (0.01 * 0.96 + 0.005 * 0.04)) < 1e-9)
+
+        var frozen = LiveAudioMeterState(noiseFloor: 0.01)
+        _ = frozen.update(
+            frameRms: 0.0105,
+            sampleCount: 320,
+            clippedSamples: 0,
+            freezeNoiseFloor: false,
+            freezeUpwardAdaptation: true
+        )
+        #expect(frozen.noiseFloor == 0.01)
+    }
+
+    @Test("echo shield opens for isolated output, muted active sources, and confirmed full-duplex AEC")
+    func echoShieldIsolationAndAecBehavior() {
+        let isolated = AdaptiveEchoShield().evaluate(
+            EchoShieldInput(
+                nowMs: 1_000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: true,
+                modelRespondingAtMs: 900,
+                activeLiveSourcesCount: 3,
+                isExternalPlaybackActive: true,
+                playbackEndedAtMs: 950,
+                forcedHoldUntilMs: 1_500,
+                frameRms: 0.05,
+                noiseFloor: 0.005,
+                outputIsolated: true
+            )
+        )
+        #expect(!isolated.shielded)
+        #expect(isolated.reason == .open)
+
+        let muted = AdaptiveEchoShield().evaluate(
+            EchoShieldInput(
+                nowMs: 1_000,
+                turnMode: "auto",
+                voiceOutputMuted: true,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 3,
+                isExternalPlaybackActive: false,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.05,
+                noiseFloor: 0.005
+            )
+        )
+        #expect(!muted.shielded, "voiceOutputMuted must ignore activeLiveSourcesCount too")
+
+        let fullDuplexAec = AdaptiveEchoShield().evaluate(
+            EchoShieldInput(
+                nowMs: 1_000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: true,
+                modelRespondingAtMs: 900,
+                activeLiveSourcesCount: 2,
+                isExternalPlaybackActive: true,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 1_500,
+                frameRms: 0.05,
+                noiseFloor: 0.005,
+                fullDuplex: true,
+                aecConfirmedOn: true
+            )
+        )
+        #expect(!fullDuplexAec.shielded, "Confirmed full-duplex AEC ignores forced hold and external playback")
+
+        let unconfirmed = AdaptiveEchoShield().evaluate(
+            EchoShieldInput(
+                nowMs: 1_000,
+                turnMode: "auto",
+                voiceOutputMuted: false,
+                modelResponding: false,
+                modelRespondingAtMs: 0,
+                activeLiveSourcesCount: 0,
+                isExternalPlaybackActive: true,
+                playbackEndedAtMs: 0,
+                forcedHoldUntilMs: 0,
+                frameRms: 0.05,
+                noiseFloor: 0.005,
+                fullDuplex: true,
+                aecConfirmedOn: false
+            )
+        )
+        #expect(unconfirmed.shielded, "Unconfirmed AEC keeps half-duplex style external playback guard")
+    }
+
+    @Test("high-pass cutoff clamps into speech-safe 40...250 Hz range")
+    func highPassCutoffClamp() {
+        #expect(ButterworthHighPassFilter(cutoffHz: 5, sampleRate: 16_000).cutoffHz == 40)
+        #expect(ButterworthHighPassFilter(cutoffHz: 5_000, sampleRate: 16_000).cutoffHz == 250)
+        #expect(ButterworthHighPassFilter(cutoffHz: .nan, sampleRate: 16_000).cutoffHz == 40)
+        #expect(ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000).cutoffHz == 65)
+    }
 }

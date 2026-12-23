@@ -114,7 +114,7 @@ public struct AudioCaptureConfig: Sendable {
     public var ambientSoundAnalysisEnabled: Bool = true
     public var highPassCutoffHz: Double = 65.0
     public var outputBusGain: Double = 1.1
-    public var ttsOnsetRampMs: Double = 200.0
+    public var ttsOnsetRampMs: Double = 20.0
     public var playbackFirstBurstCushionMs: Double = 110.0
     public var speechGateConfig: LiveSpeechGateConfig = LiveSpeechGateConfig()
     public var echoShieldConfig: AdaptiveEchoShieldConfig = AdaptiveEchoShieldConfig()
@@ -134,7 +134,7 @@ public struct AudioCaptureConfig: Sendable {
     public var simultaneousSpeakerDuckGain: Double = 0.62
     /// Stop streaming redundant zero-PCM frames after this much closed-gate silence.
     /// `0` disables idle pausing. Local VAD/speech gate keeps running at full 50 Hz.
-    public var idleSilencePauseMs: Double = 15_000
+    public var idleSilencePauseMs: Double = 8_000
     /// True in Auto mode when the active engine is Soniox STT-backed and keeps the
     /// socket alive via JSON ping/pong rather than requiring continuous audio frames.
     public var isSonioxIdlePauseEligible: Bool = false
@@ -302,6 +302,7 @@ struct PlaybackLaneState {
     var rampSamplesApplied: Int = 0
     var activeBuffers: Int = 0
     var drainToken: UInt64 = 0
+    var flushRetryAttempts: Int = 0
 
     mutating func resetForFlush() {
         generation &+= 1
@@ -312,6 +313,7 @@ struct PlaybackLaneState {
         rampSamplesApplied = 0
         activeBuffers = 0
         drainToken &+= 1
+        flushRetryAttempts = 0
     }
 
     var isActive: Bool {
@@ -333,6 +335,7 @@ struct EngineState {
     var modelRespondingAtMs: Double = 0
     var modelRespondingDeadlineMs: Double = 0
     var modelRespondingDeadlineGeneration: UInt64 = 0
+    var modelRespondingDeadlineScheduledAtMs: Double = 0
     var modelRespondingDeadlineWorkItem: DispatchWorkItem? = nil
     var modelRespondingTimeoutCount: Int = 0
     var ownershipHandoffCount: Int = 0
@@ -390,6 +393,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "LiveAudioEngine")
     private static let defaultModelRespondingTimeoutMs: Double = 2_500.0
     private static let modelRespondingRecheckMs: Double = 200.0
+    private static let modelRespondingDeadlineThrottleMs: Double = 400.0
     private static let routeNotReadyErrorCode = 3
 
     private let stateStore: AudioEngineStateStore
@@ -511,6 +515,16 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     /// Number of tap callbacks that could not use a preallocated buffer and allocated off-pool.
     public var tapBufferPoolFallbackAllocationCount: Int {
         stateStore.withLockUnchecked { $0.tapBufferPoolFallbackAllocationCount }
+    }
+
+    /// Cumulative zero-PII capture-pipeline counters, available regardless of HUD visibility.
+    public func captureHealthSnapshot(reset: Bool = false) -> AudioCaptureHealthSnapshot {
+        telemetry.captureHealthSnapshot(reset: reset)
+    }
+
+    /// Resets cumulative capture-pipeline health counters.
+    public func resetCaptureHealthCounters() {
+        telemetry.resetCaptureHealthCounters()
     }
 
     internal var vpioEnableHookForTesting: (@Sendable () throws -> Void)? {
@@ -929,8 +943,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.modelResponding = true
                 state.modelRespondingAtMs = nowMs
                 state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
-                state.modelRespondingDeadlineGeneration &+= 1
-                schedule = (state.modelRespondingDeadlineGeneration, self.modelRespondingTimeoutMs)
+                schedule = self.armModelRespondingDeadlineIfNeededLocked(&state, nowMs: nowMs)
             } else {
                 _ = self.clearModelRespondingLocked(&state)
             }
@@ -949,12 +962,29 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             guard state.modelResponding else { return }
             state.modelRespondingAtMs = nowMs
             state.modelRespondingDeadlineMs = nowMs + self.modelRespondingTimeoutMs
-            state.modelRespondingDeadlineGeneration &+= 1
-            schedule = (state.modelRespondingDeadlineGeneration, self.modelRespondingTimeoutMs)
+            schedule = self.armModelRespondingDeadlineIfNeededLocked(&state, nowMs: nowMs)
         }
         if let schedule {
             scheduleModelRespondingDeadlineCheck(generation: schedule.generation, delayMs: schedule.delayMs)
         }
+    }
+
+    /// Re-arms the deadline WorkItem at most once per 400 ms per active generation so 10–25 Hz
+    /// streaming TTS chunks never churn `DispatchWorkItem` allocations; the existing armed item
+    /// observes the extended deadline when it fires and reschedules itself if needed.
+    private func armModelRespondingDeadlineIfNeededLocked(
+        _ state: inout EngineState,
+        nowMs: Double
+    ) -> (generation: UInt64, delayMs: Double)? {
+        if state.modelRespondingDeadlineWorkItem != nil {
+            let sinceLastArm = nowMs - state.modelRespondingDeadlineScheduledAtMs
+            if sinceLastArm >= 0, sinceLastArm < Self.modelRespondingDeadlineThrottleMs {
+                return nil
+            }
+        }
+        state.modelRespondingDeadlineGeneration &+= 1
+        state.modelRespondingDeadlineScheduledAtMs = nowMs
+        return (state.modelRespondingDeadlineGeneration, self.modelRespondingTimeoutMs)
     }
 
     public func setForcedHold(ms: Double) {
@@ -980,6 +1010,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         state.modelResponding = false
         state.modelRespondingAtMs = 0
         state.modelRespondingDeadlineMs = 0
+        state.modelRespondingDeadlineScheduledAtMs = 0
         state.modelRespondingDeadlineWorkItem?.cancel()
         state.modelRespondingDeadlineWorkItem = nil
         state.modelRespondingDeadlineGeneration &+= 1
@@ -1029,6 +1060,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let item = DispatchWorkItem { [weak self] in
             self?.modelRespondingDeadlineFired(generation: generation)
         }
+        let armedAtMs = currentMonotonicNowMs()
         let shouldSchedule = stateStore.withLockUnchecked { state -> Bool in
             guard state.modelResponding,
                   state.modelRespondingDeadlineGeneration == generation else {
@@ -1036,6 +1068,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
             state.modelRespondingDeadlineWorkItem?.cancel()
             state.modelRespondingDeadlineWorkItem = item
+            state.modelRespondingDeadlineScheduledAtMs = armedAtMs
             return true
         }
         guard shouldSchedule else { return }
@@ -1228,6 +1261,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         capture.scheduleIdlePauseResetOnDspQueue()
         playback.clearCapturedTurnPCM()
         let wasResponding = stateStore.withLockUnchecked { state -> Bool in
+            state.playbackEndedAtMs = 0
+            state.externalPlaybackEndedAtMs = 0
+            state.forcedHoldUntilMs = 0
+            state.postPlaybackGateUntilMs = 0
             let wasResponding = self.clearModelRespondingLocked(&state)
             return wasResponding
         }
@@ -1892,6 +1929,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 state.captureSampleRate = Int(targetRate)
                 state.pendingCaptureSamples.removeAll(keepingCapacity: true)
                 state.playbackUnderrunCount = 0
+                state.playbackEndedAtMs = 0
+                state.externalPlaybackEndedAtMs = 0
+                state.forcedHoldUntilMs = 0
+                state.postPlaybackGateUntilMs = 0
                 if clearManualBuffer {
                     state.manualCapturePCM.removeAll(keepingCapacity: false)
                 }
@@ -2108,6 +2149,10 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
         let nextGen = stateStore.withLockUnchecked { state -> UInt64 in
             state.isCapturing = false
             state.isMicModeProbeActive = false
+            state.playbackEndedAtMs = 0
+            state.externalPlaybackEndedAtMs = 0
+            state.forcedHoldUntilMs = 0
+            state.postPlaybackGateUntilMs = 0
             _ = self.clearModelRespondingLocked(&state)
             state.captureGeneration &+= 1
             state.pendingCaptureSamples.removeAll(keepingCapacity: false)
@@ -2166,21 +2211,25 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 guard state.pendingCaptureSamples.popFirst(frameSize, into: &self.captureFrameScratch) else {
                     return nil
                 }
-                // Treat a lane that is holding a turn (including the short drain grace while TTS
-                // chunks are still streaming) as audible, so jittery delivery does not flap the
-                // echo shield / speech gate between chunks.
+                // Real audible playback buffers / pending chunks only. Do NOT treat `turnActive`
+                // drain grace as audible here: echo shield and speech gate must release as soon
+                // as playback physically drains (not be held up to 2.5 s by modelResponding grace).
+                let speakerHasPendingChunks = !state.speakerLane.pendingChunks.isEmpty
+                    || !state.bothLane.pendingChunks.isEmpty
                 let speakerAudibleBuffers = max(
                     state.speakerLane.activeBuffers + state.bothLane.activeBuffers,
-                    (state.speakerLane.isActive || state.bothLane.isActive) ? 1 : 0
+                    speakerHasPendingChunks ? 1 : 0
                 )
+                let earbudHasPendingChunks = !state.earbudLane.pendingChunks.isEmpty
                 let earbudAudibleBuffers = max(
                     state.earbudLane.activeBuffers,
-                    state.earbudLane.isActive ? 1 : 0
+                    earbudHasPendingChunks ? 1 : 0
                 )
                 let resolvedSpeakerBuffers: Int
                 let resolvedEarbudBuffers: Int
-                if state.config.stereoEarbudSplitActive {
-                    // Both pan-split lanes play into earbuds, never the built-in speaker.
+                if state.config.stereoEarbudSplitActive || state.config.headsetOutputIsolated {
+                    // Shared AirPods pan-split lanes and isolated headset/earbud routes never
+                    // feed the built-in speaker; treat their output as earbud-only buffers.
                     resolvedSpeakerBuffers = 0
                     resolvedEarbudBuffers = max(speakerAudibleBuffers, earbudAudibleBuffers)
                 } else {
@@ -2233,8 +2282,21 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let frameRms = Double(encoded.rms)
             let silence = cachedSilencePCM16OnDspQueue(sampleCount: frameCount)
             let levelNorm = LiveAudioLevel.normalizedLevel(rms: frameRms)
-            let speakerAudioPlaying = activeSpeakerAudibleBuffers > 0
-            let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
+            let frameDurationMs = sampleRate > 0
+                ? (Double(frameCount) / Double(sampleRate)) * 1000.0
+                : 20.0
+            // Compute earbud-only isolation BEFORE flow-control flags: isolated earbuds/headphones
+            // (Shared AirPods, Headset/AirPods, DualRoute earbuds) can never acoustically leak
+            // speaker audio into the mic, so playback must not clamp the gate or engage the shield.
+            let earbudOnlyMode = Self.isEarbudOnlyPlaybackMode(
+                config: config,
+                activeSpeakerAudibleBuffers: activeSpeakerAudibleBuffers,
+                activeEarbudBuffers: activeEarbudBuffers
+            )
+            let outputIsolated = earbudOnlyMode || config.headsetOutputIsolated
+            let effectiveSpeakerBuffers = outputIsolated ? 0 : activeSpeakerAudibleBuffers
+            let speakerAudioPlaying = effectiveSpeakerBuffers > 0
+            let playbackActiveNow = outputIsolated ? false : (speakerAudioPlaying || isExternalPlaying)
 
             if config.turnMode == "manual" {
                 playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
@@ -2242,7 +2304,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     frameRms: frameRms,
                     sampleCount: frameCount,
                     clippedSamples: encoded.clippedSamples,
-                    freezeNoiseFloor: playbackActiveNow
+                    freezeNoiseFloor: playbackActiveNow,
+                    isSpeech: true
                 )
                 stateStore.withLockUnchecked { state in
                     let maxBytes = sampleRate * 2 * 60
@@ -2264,6 +2327,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     isAmbientNoisy: ambientSnap.isAmbientNoisy
                 )
 
+                telemetry.recordCaptureFrame(
+                    sent: true,
+                    gateClosed: false,
+                    shielded: false,
+                    rejectedNoise: config.neuralVadEnabled ? ambientSnap.isRejectedNoise : false,
+                    idlePaused: false
+                )
                 emitCaptureFrame(
                     CaptureFrameEvent(
                         framesBase64: [],
@@ -2291,27 +2361,24 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             // Evaluate Echo Shield BEFORE adapting noiseFloor so speaker playback cannot poison noiseFloor upward.
             // Isolated earbud routes (Shared AirPods, Headset / AirPods, DualRoute earbuds-only) never leak
             // into the built-in mic even when simultaneous `outputTranscript` flips modelResponding first.
-            let earbudOnlyMode = Self.isEarbudOnlyPlaybackMode(
-                config: config,
-                activeSpeakerAudibleBuffers: activeSpeakerAudibleBuffers,
-                activeEarbudBuffers: activeEarbudBuffers
-            )
             let shieldDecision = echoShield.evaluate(
                 EchoShieldInput(
                     nowMs: nowMs,
                     turnMode: config.turnMode,
-                    voiceOutputMuted: config.voiceOutputMuted || earbudOnlyMode,
-                    modelResponding: earbudOnlyMode ? false : modelResponding,
+                    voiceOutputMuted: config.voiceOutputMuted || outputIsolated,
+                    modelResponding: outputIsolated ? false : modelResponding,
                     modelRespondingAtMs: modelRespondingAtMs,
-                    activeLiveSourcesCount: activeSpeakerAudibleBuffers,
-                    isExternalPlaybackActive: isExternalPlaying,
+                    activeLiveSourcesCount: effectiveSpeakerBuffers,
+                    isExternalPlaybackActive: outputIsolated ? false : isExternalPlaying,
                     playbackEndedAtMs: playbackEndedAtMs,
                     forcedHoldUntilMs: effectiveForcedHoldUntilMs,
                     frameRms: frameRms,
                     noiseFloor: currentFloor,
-                    frameDurationMs: 20,
+                    frameDurationMs: frameDurationMs,
                     fullDuplex: config.fullDuplex,
-                    externalPlaybackEndedAtMs: externalPlaybackEndedAtMs
+                    externalPlaybackEndedAtMs: externalPlaybackEndedAtMs,
+                    outputIsolated: outputIsolated,
+                    aecConfirmedOn: config.aecConfirmedOn
                 )
             )
 
@@ -2327,7 +2394,8 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 sampleCount: frameCount,
                 clippedSamples: encoded.clippedSamples,
                 freezeNoiseFloor: freezeNoiseFloor,
-                isSpeech: isLikelySpeech
+                isSpeech: isLikelySpeech,
+                freezeUpwardAdaptation: isLikelySpeech
             )
 
             telemetry.updateAmbientNoiseFloor(updatedFloor)
@@ -2336,6 +2404,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 let skipShieldedSilence = speechGate.consumeShieldedFrame(samples: frameCount)
                 playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 capture.resetIdleSilencePauseOnDspQueue()
+                telemetry.recordCaptureFrame(
+                    sent: !skipShieldedSilence,
+                    gateClosed: true,
+                    shielded: true,
+                    rejectedNoise: config.neuralVadEnabled ? ambientSnap.isRejectedNoise : false,
+                    idlePaused: false
+                )
                 let updateUI = telemetry.shouldEmitUIUpdate(
                     nowMs: nowMs,
                     gateOpen: false,
@@ -2367,6 +2442,17 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 continue
             }
 
+            // Align upstream idle-silence suppression with the frames actually emitted: derive
+            // pre-roll sentAsSilence tagging from the pre-gate pause state, then reconcile with
+            // the post-gate state so zero phantom pendingSilenceSkipSamples debt is ever created.
+            let modelOrPlaybackActive = modelResponding || playbackActiveNow
+            let previousGateOpen = speechGate.isGateOpen
+            let upstreamSilenceSuppressed = capture.beginIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: previousGateOpen,
+                modelOrPlaybackActive: modelOrPlaybackActive,
+                config: config,
+                frameDurationMs: frameDurationMs
+            )
             let gateResult = speechGate.evaluateRawFrame(
                 SpeechGateRawFrameInput(
                     pcm16: encoded.pcm16,
@@ -2379,32 +2465,42 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     playbackActive: playbackActiveNow,
                     simultaneousMode: config.simultaneousSpeech,
                     nowMs: nowMs,
-                    frameDurationMs: 20,
+                    frameDurationMs: frameDurationMs,
                     sampleRate: Double(sampleRate),
                     whisperSafe: config.whisperSafe,
                     aecConfirmedOn: config.aecConfirmedOn,
                     coalescePreRoll: true,
                     applyBoundaryFade: true,
                     config: config.speechGateConfig,
-                    upstreamSilenceSuppressed: capture.isIdleSilencePausedOnDspQueue
+                    upstreamSilenceSuppressed: upstreamSilenceSuppressed,
+                    fullDuplexAec: config.fullDuplex && config.aecConfirmedOn
                 )
             )
             let shouldDuckSimultaneous = config.simultaneousSpeech
                 && speakerAudioPlaying
                 && gateResult.gateOpen
-                && !earbudOnlyMode
+                && !outputIsolated
             playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: shouldDuckSimultaneous)
 
-            let modelOrPlaybackActive = modelResponding || playbackActiveNow
-            let isIdlePaused = capture.updateIdleSilencePauseOnDspQueue(
+            let isIdlePaused = capture.finishIdleSilencePauseForFrameOnDspQueue(
+                previousGateOpen: previousGateOpen,
                 gateOpen: gateResult.gateOpen,
                 modelOrPlaybackActive: modelOrPlaybackActive,
-                config: config
+                config: config,
+                frameDurationMs: frameDurationMs
             )
             var framesToSendPCM16 = gateResult.framesPCM16
             if isIdlePaused {
                 framesToSendPCM16 = []
             }
+
+            telemetry.recordCaptureFrame(
+                sent: !framesToSendPCM16.isEmpty,
+                gateClosed: !gateResult.gateOpen,
+                shielded: false,
+                rejectedNoise: config.neuralVadEnabled ? ambientSnap.isRejectedNoise : false,
+                idlePaused: isIdlePaused
+            )
 
             let updateUI = telemetry.shouldEmitUIUpdate(
                 nowMs: nowMs,

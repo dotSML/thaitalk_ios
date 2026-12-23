@@ -414,6 +414,16 @@ public struct ServerConnectionSheet: View {
                         }
                     }
 
+                    if vm.audioRoute.isVoiceIsolationWarningActive {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .accessibilityHidden(true)
+                            Text("Voice Isolation can mute the person across the table. Standard is recommended for tabletop and car conversations.")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                    }
+
                     LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
                     LabeledContent("Output", value: "\(vm.audioRoute.currentOutputPortSummary) · \(vm.audioRoute.outputChannelCount) ch")
                     LabeledContent("Sample Rate", value: Self.formatSampleRate(vm.audioRoute.actualInputSampleRateHz))

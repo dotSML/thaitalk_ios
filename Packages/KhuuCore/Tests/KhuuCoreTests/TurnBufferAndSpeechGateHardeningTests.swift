@@ -359,15 +359,14 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(LiveSpeechGate.playbackOnsetMs == 60)
     }
 
-    @Test("Speech gate opens for high-SNR speech despite rejected-noise flag and blocks low-SNR road noise")
+    @Test("Speech gate opens for rejected-noise speech above threshold with only a +20ms onset cushion")
     func speechGateRejectedNoiseStrongForegroundOnset() {
         let gate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 400, minOnsetMs: 40)
         )
         let silence = PCMCodec.silenceBase64(sampleCount: 320)
         let frame = "UklGRg=="
-        // noiseFloor 0.002 -> idle activeThreshold = max(0.0015, 0.002 * 1.35) = 0.0027;
-        // strong foreground margin = 0.0027 * 1.45 = 0.003915.
+        // Rejected noise is advisory only: minOnsetMs 40 + 20ms rejected-noise cushion = 60ms onset.
         var opened = false
         for index in 0..<4 {
             let result = gate.evaluateFrame(
@@ -377,7 +376,7 @@ struct TurnBufferAndSpeechGateHardeningTests {
                     samplesLength: 320,
                     frameRms: 0.02,
                     noiseFloor: 0.002,
-                    isProcessorSpeech: true,
+                    isProcessorSpeech: false,
                     isRejectedNoise: true,
                     nowMs: Double(index * 20),
                     frameDurationMs: 20,
@@ -386,13 +385,13 @@ struct TurnBufferAndSpeechGateHardeningTests {
                 )
             )
             opened = result.gateOpen
-            if index < 3 {
-                #expect(!opened, "Rejected-noise onset must require 80ms even for strong foreground")
+            if index < 2 {
+                #expect(!opened, "Rejected-noise onset requires 40ms + 20ms cushion (60ms)")
             }
         }
-        #expect(opened)
+        #expect(opened, "Rejected noise must never veto speech above threshold")
 
-        // Low-SNR frames above activeThreshold but below the 1.45x strong foreground margin stay blocked.
+        // Frames below the active threshold stay blocked even with rejected-noise soft onset.
         let noisyGate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 400, minOnsetMs: 40)
         )
@@ -517,5 +516,88 @@ struct TurnBufferAndSpeechGateHardeningTests {
             )
         )
         #expect(skipped.framesToSend.isEmpty)
+    }
+
+    @Test("Full-duplex AEC gate keeps an open gate across playback start and uses gentle idle thresholds")
+    func speechGateFullDuplexAecPlaybackTransparency() {
+        let config = LiveSpeechGateConfig(hangoverMs: 1_900, playbackHangoverMs: 700, preRollMs: 400, minOnsetMs: 20)
+        let gate = LiveSpeechGate(initialConfig: config)
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let frame = "UklGRg=="
+        let opened = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.08,
+                noiseFloor: 0.001,
+                isProcessorSpeech: true,
+                playbackActive: false,
+                nowMs: 0,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        #expect(opened.gateOpen)
+        let duringPlayback = gate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0005,
+                noiseFloor: 0.001,
+                playbackActive: true,
+                nowMs: 20,
+                frameDurationMs: 20,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        #expect(duringPlayback.gateOpen, "Full-duplex AEC must not close an open gate on playback start")
+
+        // Soft far-field speech during playback opens on the gentle idle threshold when AEC is active.
+        let fresh = LiveSpeechGate(initialConfig: config)
+        let soft = fresh.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0012,
+                noiseFloor: 0.0006,
+                playbackActive: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        #expect(soft.gateOpen)
+
+        // Control without full-duplex AEC uses the stricter playback barge-in threshold (0.003).
+        let control = LiveSpeechGate(initialConfig: config)
+        let blocked = control.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: frame,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0012,
+                noiseFloor: 0.0006,
+                playbackActive: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: false
+            )
+        )
+        #expect(!blocked.gateOpen)
     }
 }
