@@ -353,7 +353,7 @@ struct EngineState {
     /// Monotonic deadline guarded by the state store (same lock as playback lanes).
     var postPlaybackGateUntilMs: Double = 0
     var captureSampleRate: Int = 16_000
-    var pendingCaptureSamples: [Float] = []
+    var pendingCaptureSamples = AudioCaptureRingBuffer()
     var manualCapturePCM = Data()
     var ownershipLease: AudioEngineOwnershipLease? = nil
     var ownershipCallbackGeneration: UInt64 = 0
@@ -426,6 +426,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
 
     // Owned exclusively by dspQueue
     private var cachedSilencePCM16Data: [Int: Data] = [:]
+    private var captureFrameScratch: [Float] = []
 
     public var onCaptureFrame: (@Sendable (CaptureFrameEvent) -> Void)? {
         get { stateStore.withLockUnchecked { $0.onCaptureFrame } }
@@ -2139,13 +2140,13 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
     func processQueuedCaptureFramesOnDspQueue(generation: UInt64) {
         while true {
             let extracted: (
-                [Float], Int, AudioCaptureConfig, Bool, Double, Int, Int, Bool, Double, Double, Double, Double
+                Int, Int, AudioCaptureConfig, Bool, Double, Int, Int, Bool, Double, Double, Double, Double
             )? = stateStore.withLockUnchecked { state in
                 guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else { return nil }
                 let frameSize = max(160, (state.captureSampleRate * 20) / 1000)
-                guard state.pendingCaptureSamples.count >= frameSize else { return nil }
-                let slice = Array(state.pendingCaptureSamples.prefix(frameSize))
-                state.pendingCaptureSamples.removeFirst(frameSize)
+                guard state.pendingCaptureSamples.popFirst(frameSize, into: &self.captureFrameScratch) else {
+                    return nil
+                }
                 // Treat a lane that is holding a turn (including the short drain grace while TTS
                 // chunks are still streaming) as audible, so jittery delivery does not flap the
                 // echo shield / speech gate between chunks.
@@ -2168,7 +2169,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                     resolvedEarbudBuffers = earbudAudibleBuffers
                 }
                 return (
-                    slice,
+                    frameSize,
                     state.captureSampleRate,
                     state.config,
                     state.modelResponding,
@@ -2184,7 +2185,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             }
 
             guard let (
-                frame,
+                frameCount,
                 sampleRate,
                 config,
                 modelResponding,
@@ -2209,9 +2210,9 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 forcedHoldUntilMs,
                 postPlaybackHoldRemainingMs > 0 ? nowMs + postPlaybackHoldRemainingMs : 0
             )
-            let encoded = PCMCodec.encodeFloat32ToInt16DataWithMetrics(frame)
+            let encoded = PCMCodec.encodeFloat32ToInt16DataWithMetrics(captureFrameScratch)
             let frameRms = Double(encoded.rms)
-            let silence = cachedSilencePCM16OnDspQueue(sampleCount: frame.count)
+            let silence = cachedSilencePCM16OnDspQueue(sampleCount: frameCount)
             let levelNorm = LiveAudioLevel.normalizedLevel(rms: frameRms)
             let speakerAudioPlaying = activeSpeakerAudibleBuffers > 0
             let playbackActiveNow = speakerAudioPlaying || isExternalPlaying
@@ -2220,7 +2221,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 let (updatedFloor, clippingRatio) = telemetry.updateMeter(
                     frameRms: frameRms,
-                    sampleCount: frame.count,
+                    sampleCount: frameCount,
                     clippedSamples: encoded.clippedSamples,
                     freezeNoiseFloor: playbackActiveNow
                 )
@@ -2304,7 +2305,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             let freezeNoiseFloor = shieldDecision.shielded || playbackActiveNow
             let (updatedFloor, clippingRatio) = telemetry.updateMeter(
                 frameRms: frameRms,
-                sampleCount: frame.count,
+                sampleCount: frameCount,
                 clippedSamples: encoded.clippedSamples,
                 freezeNoiseFloor: freezeNoiseFloor,
                 isSpeech: isLikelySpeech
@@ -2313,7 +2314,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
             telemetry.updateAmbientNoiseFloor(updatedFloor)
 
             if shieldDecision.shielded {
-                let skipShieldedSilence = speechGate.consumeShieldedFrame(samples: frame.count)
+                let skipShieldedSilence = speechGate.consumeShieldedFrame(samples: frameCount)
                 playback.stepSimultaneousDuckingOnDspQueue(config: config, shouldDuck: false)
                 capture.resetIdleSilencePauseOnDspQueue()
                 let updateUI = telemetry.shouldEmitUIUpdate(
@@ -2351,7 +2352,7 @@ public final class LiveAudioEngine: LiveAudioEngineProviding, @unchecked Sendabl
                 SpeechGateRawFrameInput(
                     pcm16: encoded.pcm16,
                     silencePCM16: silence,
-                    samplesLength: frame.count,
+                    samplesLength: frameCount,
                     frameRms: frameRms,
                     noiseFloor: updatedFloor,
                     isProcessorSpeech: config.neuralVadEnabled ? ambientSnap.isProcessorSpeech : false,

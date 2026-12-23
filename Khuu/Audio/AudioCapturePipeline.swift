@@ -17,6 +17,101 @@ private struct SendableCaptureBox<T>: @unchecked Sendable {
     let value: T
 }
 
+/// Fixed-capacity capture sample FIFO with O(1) append/pop and no steady-state heap
+/// allocations. Oldest samples are dropped to enforce `maxBuffered` without O(N) shifts.
+struct AudioCaptureRingBuffer: Sendable {
+    private var storage: [Float] = []
+    private var readIndex: Int = 0
+    private var storedCount: Int = 0
+
+    var count: Int { storedCount }
+    var isEmpty: Bool { storedCount == 0 }
+    private var capacity: Int { storage.count }
+
+    mutating func append(_ samples: [Float], maxBuffered: Int) {
+        samples.withUnsafeBufferPointer { append($0, maxBuffered: maxBuffered) }
+    }
+
+    mutating func append(_ samples: UnsafeBufferPointer<Float>, maxBuffered: Int) {
+        let limit = max(1, maxBuffered)
+        guard let sourceBase = samples.baseAddress, !samples.isEmpty else { return }
+        ensureCapacity(limit)
+
+        let keptCount = min(samples.count, limit)
+        let source = sourceBase.advanced(by: samples.count - keptCount)
+        let combined = storedCount + keptCount
+        if combined > limit {
+            let drop = combined - limit
+            readIndex = (readIndex + drop) % capacity
+            storedCount -= drop
+        }
+        let writeIndex = (readIndex + storedCount) % capacity
+        let firstChunk = min(keptCount, capacity - writeIndex)
+        storage.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            dstBase.advanced(by: writeIndex).update(from: source, count: firstChunk)
+            let secondChunk = keptCount - firstChunk
+            if secondChunk > 0 {
+                dstBase.update(from: source.advanced(by: firstChunk), count: secondChunk)
+            }
+        }
+        storedCount += keptCount
+    }
+
+    mutating func popFirst(_ requestedCount: Int, into destination: inout [Float]) -> Bool {
+        guard requestedCount > 0, storedCount >= requestedCount, capacity > 0 else { return false }
+        destination.removeAll(keepingCapacity: true)
+        if destination.capacity < requestedCount {
+            destination.reserveCapacity(requestedCount)
+        }
+        let firstChunk = min(requestedCount, capacity - readIndex)
+        let secondChunk = requestedCount - firstChunk
+        storage.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return }
+            destination.append(contentsOf: UnsafeBufferPointer(
+                start: srcBase.advanced(by: readIndex),
+                count: firstChunk
+            ))
+            if secondChunk > 0 {
+                destination.append(contentsOf: UnsafeBufferPointer(start: srcBase, count: secondChunk))
+            }
+        }
+        readIndex = (readIndex + requestedCount) % capacity
+        storedCount -= requestedCount
+        if storedCount == 0 { readIndex = 0 }
+        return true
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = true) {
+        readIndex = 0
+        storedCount = 0
+        if !keepingCapacity {
+            storage.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private mutating func ensureCapacity(_ limit: Int) {
+        guard capacity < limit else { return }
+        var newStorage = [Float](repeating: 0, count: limit)
+        if storedCount > 0 {
+            let firstChunk = min(storedCount, capacity - readIndex)
+            let secondChunk = storedCount - firstChunk
+            newStorage.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                storage.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    dstBase.update(from: srcBase.advanced(by: readIndex), count: firstChunk)
+                    if secondChunk > 0 {
+                        dstBase.advanced(by: firstChunk).update(from: srcBase, count: secondChunk)
+                    }
+                }
+            }
+        }
+        storage = newStorage
+        readIndex = 0
+    }
+}
+
 /// Capture-specific engine work: `AVAudioInputNode` tap installation (ObjC-exception wrapped),
 /// real-time-safe buffer copy + recycling pool, serial DSP resampling/high-pass preparation,
 /// and non-blocking handoff to the DSP queue. Cross-domain capture flags/generation remain in
@@ -56,6 +151,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
     private var captureHighPassFilter = ButterworthHighPassFilter(cutoffHz: 65, sampleRate: 16_000)
     private var activeDspGeneration: UInt64 = 0
     private var silenceBase64Cache: [Int: String] = [:]
+    private var captureScratchSamples: [Float] = []
     private var continuousClosedGateSilenceMs: Double = 0
     private var isIdleSilencePaused: Bool = false
 
@@ -392,22 +488,18 @@ final class AudioCapturePipeline: @unchecked Sendable {
               let channelPtr = outputBuffer.floatChannelData?[0] else { return }
 
         let count = Int(outputBuffer.frameLength)
-        var samples = Array(UnsafeBufferPointer(start: channelPtr, count: count))
+        captureScratchSamples.removeAll(keepingCapacity: true)
+        captureScratchSamples.append(contentsOf: UnsafeBufferPointer(start: channelPtr, count: count))
         // High-pass filtering runs on dspQueue outside stateLock; only the small append is locked.
-        captureHighPassFilter.processInPlace(&samples)
+        captureHighPassFilter.processInPlace(&captureScratchSamples)
         let (shouldProceed, soundAnalysisOn) = stateStore.withLockUnchecked { state -> (Bool, Bool) in
             guard !state.isMuted, state.isCapturing, state.captureGeneration == generation else {
                 return (false, false)
             }
-            state.pendingCaptureSamples.append(contentsOf: samples)
             // Cap the FIFO at 1 second of samples so a transient DSP stall can never
             // introduce permanent capture latency; drop the oldest excess frames.
             let sampleRate = state.captureSampleRate > 0 ? state.captureSampleRate : 16_000
-            let maxBuffered = max(1, sampleRate)
-            if state.pendingCaptureSamples.count > maxBuffered {
-                let overflow = state.pendingCaptureSamples.count - maxBuffered
-                state.pendingCaptureSamples.removeFirst(overflow)
-            }
+            state.pendingCaptureSamples.append(captureScratchSamples, maxBuffered: max(1, sampleRate))
             return (true, state.config.ambientSoundAnalysisEnabled)
         }
         guard shouldProceed else { return }

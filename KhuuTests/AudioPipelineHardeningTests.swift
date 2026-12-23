@@ -692,6 +692,167 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
 
+    // MARK: - Sprint 19 AudioCaptureRingBuffer
+
+    func testAudioCaptureRingBufferMatchesReferenceFIFOAcrossWraparound() {
+        var ring = AudioCaptureRingBuffer()
+        var reference: [Float] = []
+        var destination: [Float] = []
+        var next: Float = 0
+        let limit = 640
+
+        func appendChunk(_ count: Int) {
+            let chunk = (0..<count).map { _ -> Float in
+                next += 1
+                return next
+            }
+            ring.append(chunk, maxBuffered: limit)
+            reference.append(contentsOf: chunk)
+            if reference.count > limit {
+                reference.removeFirst(reference.count - limit)
+            }
+            XCTAssertEqual(ring.count, reference.count)
+        }
+
+        func popChunk(_ count: Int) {
+            if reference.count >= count {
+                XCTAssertTrue(ring.popFirst(count, into: &destination))
+                let expected = Array(reference.prefix(count))
+                reference.removeFirst(count)
+                XCTAssertEqual(destination, expected)
+            } else {
+                XCTAssertFalse(ring.popFirst(count, into: &destination))
+            }
+            XCTAssertEqual(ring.count, reference.count)
+            XCTAssertEqual(ring.isEmpty, reference.isEmpty)
+        }
+
+        appendChunk(300)
+        popChunk(320)
+        appendChunk(20)
+        popChunk(320)
+        popChunk(1)
+        appendChunk(500)
+        popChunk(160)
+        appendChunk(400)
+        popChunk(680)
+        appendChunk(100)
+        popChunk(100)
+        appendChunk(7)
+    }
+
+    func testAudioCaptureRingBufferOverflowDropsOldestSamples() {
+        var ring = AudioCaptureRingBuffer()
+        var destination: [Float] = []
+
+        ring.append((1...8).map { Float($0) }, maxBuffered: 10)
+        ring.append((9...12).map { Float($0) }, maxBuffered: 10)
+        XCTAssertEqual(ring.count, 10)
+        XCTAssertTrue(ring.popFirst(10, into: &destination))
+        XCTAssertEqual(destination, (3...12).map { Float($0) })
+        XCTAssertTrue(ring.isEmpty)
+
+        // A single append larger than maxBuffered keeps only the newest maxBuffered samples.
+        ring.append((1...25).map { Float($0) }, maxBuffered: 10)
+        XCTAssertEqual(ring.count, 10)
+        XCTAssertTrue(ring.popFirst(10, into: &destination))
+        XCTAssertEqual(destination, (16...25).map { Float($0) })
+
+        // Shrinking maxBuffered while samples are buffered drops the oldest to the new cap.
+        ring.append((1...100).map { Float($0) }, maxBuffered: 100)
+        ring.append([101, 102, 103, 104, 105], maxBuffered: 10)
+        XCTAssertEqual(ring.count, 10)
+        XCTAssertTrue(ring.popFirst(10, into: &destination))
+        XCTAssertEqual(destination, (96...105).map { Float($0) })
+    }
+
+    func testAudioCaptureRingBufferPopFirstRejectsUnderfullAndInvalidCounts() {
+        var ring = AudioCaptureRingBuffer()
+        ring.append((1...4).map { Float($0) }, maxBuffered: 8)
+        var destination: [Float] = [42, 43]
+
+        XCTAssertFalse(ring.popFirst(0, into: &destination))
+        XCTAssertEqual(destination, [42, 43])
+        XCTAssertFalse(ring.popFirst(-3, into: &destination))
+        XCTAssertEqual(destination, [42, 43])
+        XCTAssertFalse(ring.popFirst(5, into: &destination))
+        XCTAssertEqual(destination, [42, 43])
+        XCTAssertEqual(ring.count, 4)
+
+        XCTAssertTrue(ring.popFirst(2, into: &destination))
+        XCTAssertEqual(destination, [1, 2])
+        XCTAssertEqual(ring.count, 2)
+        XCTAssertFalse(ring.popFirst(3, into: &destination))
+        XCTAssertEqual(destination, [1, 2])
+        XCTAssertEqual(ring.count, 2)
+    }
+
+    func testAudioCaptureRingBufferRemoveAllKeepingCapacityVariants() {
+        var ring = AudioCaptureRingBuffer()
+        var destination: [Float] = []
+
+        ring.append((1...300).map { Float($0) }, maxBuffered: 300)
+        ring.removeAll(keepingCapacity: true)
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertEqual(ring.count, 0)
+        ring.append([7, 8, 9], maxBuffered: 300)
+        XCTAssertTrue(ring.popFirst(3, into: &destination))
+        XCTAssertEqual(destination, [7, 8, 9])
+
+        ring.append([10, 11], maxBuffered: 300)
+        ring.removeAll(keepingCapacity: false)
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertEqual(ring.count, 0)
+        ring.append([20, 21], maxBuffered: 300)
+        XCTAssertTrue(ring.popFirst(2, into: &destination))
+        XCTAssertEqual(destination, [20, 21])
+    }
+
+    func testAudioCaptureRingBufferHandlesMaxBufferedGrowthAcrossSampleRates() {
+        var ring = AudioCaptureRingBuffer()
+        var destination: [Float] = []
+
+        // 20ms at 8 kHz.
+        ring.append((0..<160).map { Float($0) }, maxBuffered: 8_000)
+        XCTAssertTrue(ring.popFirst(160, into: &destination))
+        XCTAssertEqual(destination, (0..<160).map { Float($0) })
+
+        // Grow capacity while samples are buffered: existing FIFO order must survive.
+        ring.append((1...100).map { Float($0) }, maxBuffered: 8_000)
+        ring.append((101...200).map { Float($0) }, maxBuffered: 16_000)
+        XCTAssertTrue(ring.popFirst(200, into: &destination))
+        XCTAssertEqual(destination, (1...200).map { Float($0) })
+
+        // 20ms at 16 kHz.
+        ring.append((0..<320).map { Float($0) }, maxBuffered: 16_000)
+        XCTAssertTrue(ring.popFirst(320, into: &destination))
+        XCTAssertEqual(destination, (0..<320).map { Float($0) })
+
+        // 20ms at 48 kHz.
+        ring.append((0..<960).map { Float($0) }, maxBuffered: 48_000)
+        XCTAssertTrue(ring.popFirst(960, into: &destination))
+        XCTAssertEqual(destination, (0..<960).map { Float($0) })
+
+        // Fill the full 48 kHz buffer and drain in 20ms frames across wraparound.
+        var expected: [Float] = []
+        var appended: Float = 0
+        for _ in 0..<50 {
+            let chunk = (0..<960).map { _ -> Float in
+                appended += 1
+                return appended
+            }
+            ring.append(chunk, maxBuffered: 48_000)
+            expected.append(contentsOf: chunk)
+        }
+        XCTAssertEqual(ring.count, 48_000)
+        for frameIndex in 0..<50 {
+            XCTAssertTrue(ring.popFirst(960, into: &destination))
+            let start = frameIndex * 960
+            XCTAssertEqual(destination, Array(expected[start..<(start + 960)]))
+        }
+        XCTAssertTrue(ring.isEmpty)
+    }
+
     // MARK: - Sprint 6 AudioSession async IO queue
 
     func testAudioSessionWaitForPendingSessionWorkOffMainThreadCompletes() {
