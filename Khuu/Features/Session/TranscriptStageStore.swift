@@ -469,9 +469,10 @@ public final class TranscriptStageStore {
                 self.turnsRevision &+= 1
                 self.persistence.saveTurns(self.turns)
                 if self.sessionConnection.isAutoLiveActive {
-                    // Never force an immediate ActivityKit push mid-stream from a late phonetic
-                    // response; only flush immediately when no active turn is streaming.
-                    self.syncCarPlaySurfacesHook(self.activeTurns.isEmpty)
+                    // Late phonetic enrichment must never force an immediate ActivityKit /
+                    // WidgetKit bypass; let the update gate coalesce it after the turn-complete
+                    // flush (in-app UI still refreshes instantly via turnsRevision).
+                    self.syncCarPlaySurfacesHook(false)
                 } else {
                     self.syncCarPlayAppBridgeHook()
                 }

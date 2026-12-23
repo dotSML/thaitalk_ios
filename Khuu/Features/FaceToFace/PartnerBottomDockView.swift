@@ -198,14 +198,22 @@ public struct PartnerBottomDockView: View {
             }
         }
         .onChange(of: liveState) { oldVal, newVal in
-            if oldVal == .speaking && newVal == .listening && isAutoLiveActive && !reduceMotion {
+            guard oldVal == .speaking,
+                  newVal == .listening,
+                  isAutoLiveActive,
+                  !reduceMotion,
+                  !showReadyFlash,
+                  readyFlashTask == nil else { return }
+            readyFlashTask = Task { @MainActor in
+                // Defer the @State flash mutations out of the SwiftUI update pass so rapid
+                // liveState transitions can never mutate state multiple times per frame.
+                await Task.yield()
+                guard !Task.isCancelled else { return }
                 showReadyFlash = true
-                readyFlashTask?.cancel()
-                readyFlashTask = Task {
-                    try? await Task.sleep(for: .milliseconds(750))
-                    guard !Task.isCancelled else { return }
-                    showReadyFlash = false
-                }
+                try? await Task.sleep(for: .milliseconds(750))
+                guard !Task.isCancelled else { return }
+                showReadyFlash = false
+                readyFlashTask = nil
             }
         }
         .onChange(of: isPressingMic) { wasPressing, nowPressing in
@@ -227,6 +235,7 @@ public struct PartnerBottomDockView: View {
             resetHoldGesture()
             readyFlashTask?.cancel()
             readyFlashTask = nil
+            showReadyFlash = false
         }
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }

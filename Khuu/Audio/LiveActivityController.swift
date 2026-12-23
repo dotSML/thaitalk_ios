@@ -64,12 +64,14 @@ public struct LiveActivityUpdateGate: Sendable {
         if normalizedPrev == normalizedState {
             return .skipDuplicate
         }
+        // Phonetic enrichment arrives asynchronously *after* the finalized turn has already
+        // been pushed, so a phonetic-only change is deliberately NOT structural: it is
+        // throttled/coalesced instead of burning a second immediate ActivityKit update.
         let isFinalCommitOrTextChange =
             (prev.isStreamingPartial && !state.isStreamingPartial) ||
             (!state.isStreamingPartial && (
                 prev.translatedText != state.translatedText ||
-                prev.originalText != state.originalText ||
-                prev.phoneticText != state.phoneticText
+                prev.originalText != state.originalText
             ))
         let isStructuralChange =
             Self.structuralStatusBucket(prev.status) != Self.structuralStatusBucket(state.status) ||
@@ -85,6 +87,20 @@ public struct LiveActivityUpdateGate: Sendable {
             lastSentState = state
             lastSentAtMs = nowMs
             return .sendNow
+        }
+        let isPhoneticOnlyChange =
+            prev.phoneticText != state.phoneticText &&
+            prev.originalText == state.originalText &&
+            prev.translatedText == state.translatedText &&
+            prev.isStreamingPartial == state.isStreamingPartial
+        if isPhoneticOnlyChange {
+            let elapsed = nowMs - lastSentAtMs
+            if elapsed >= minPartialIntervalMs {
+                lastSentState = state
+                lastSentAtMs = nowMs
+                return .sendNow
+            }
+            return .deferTrailing(delayMs: max(120, minPartialIntervalMs - elapsed))
         }
         let elapsed = nowMs - lastSentAtMs
         let firstTranslatedAppearance = prev.translatedText.isEmpty && !state.translatedText.isEmpty

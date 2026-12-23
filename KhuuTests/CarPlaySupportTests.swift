@@ -1985,4 +1985,119 @@ final class CarPlaySupportTests: XCTestCase {
         XCTAssertEqual(reloads.withLock { $0 }, 2)
     }
 
+    func testLiveActivityUpdateGateDefersLatePhoneticOnlyUpdateAfterFinalizedTurn() {
+        var gate = LiveActivityUpdateGate(minPartialIntervalMs: 1_200)
+        var base = KhuuLiveActivityAttributes.ContentState(
+            status: .listening,
+            sourceLangRaw: "en",
+            targetLangRaw: "th",
+            partnerLangRaw: "en",
+            speakerName: "Sten",
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            phoneticText: "",
+            toneLabel: "Couple",
+            toneRaw: "couple",
+            isGathering: false,
+            isCarAudio: true,
+            isVoiceOutputEnabled: true,
+            isPlayingAudio: false,
+            isStreamingPartial: false,
+            turnSequence: 1
+        )
+        XCTAssertEqual(gate.evaluate(state: base, immediate: false, nowMs: 1_000), .sendNow)
+
+        // Phonetic enrichment arriving shortly after the finalized turn is deferred behind
+        // the partial interval instead of forcing an immediate duplicate ActivityKit push.
+        var phoneticOnly = base
+        phoneticOnly.phoneticText = "sà-wàt-dii"
+        if case .deferTrailing(let delayMs) = gate.evaluate(state: phoneticOnly, immediate: false, nowMs: 1_450) {
+            XCTAssertEqual(delayMs, 750, accuracy: 1)
+        } else {
+            XCTFail("Expected late phonetic-only update to defer behind the partial interval")
+        }
+
+        // The trailing flush coalesces a single update once the floor elapses.
+        XCTAssertEqual(
+            gate.evaluate(state: phoneticOnly, immediate: false, allowTrailingFlush: true, nowMs: 2_200),
+            .sendNow
+        )
+
+        // A genuine new turn still delivers immediately even mid-interval.
+        var newTurn = base
+        newTurn.turnSequence = 2
+        newTurn.originalText = "Thank you"
+        newTurn.translatedText = "ขอบคุณ"
+        XCTAssertEqual(gate.evaluate(state: newTurn, immediate: false, nowMs: 2_250), .sendNow)
+
+        // Structural status transitions (mute) still deliver immediately.
+        var muted = newTurn
+        muted.status = .muted
+        XCTAssertEqual(gate.evaluate(state: muted, immediate: false, nowMs: 2_260), .sendNow)
+    }
+
+    @MainActor
+    func testLiveActivityControllerDefersLatePhoneticOnlyUpdateAndCoalescesAfterFinalizedTurn() {
+        let controller = LiveActivityController()
+        controller.activitiesEnabledProviderForTesting = { true }
+        controller.frequentPushesEnabledProviderForTesting = { true }
+        let foreground = OSAllocatedUnfairLock<Bool>(initialState: true)
+        controller.isAppInForegroundProviderForTesting = { foreground.withLock { $0 } }
+        let deliveries = OSAllocatedUnfairLock<[KhuuLiveActivityAttributes.ContentState]>(initialState: [])
+        controller.onUpdateSentForTesting = { state, _ in
+            deliveries.withLock { $0.append(state) }
+        }
+
+        let base = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            phoneticText: "sà-thǎa-nii yùu thîi nǎi",
+            isStreamingPartial: false,
+            isCarAudio: true
+        )
+        controller.seedActiveActivityForTesting(
+            id: "test-phonetic",
+            initialState: LiveActivityController.makeContentState(from: base)
+        )
+
+        // Late phonetic-only enrichment (same turn/texts, non-immediate) arriving right after
+        // the finalized turn must defer instead of firing a duplicate ActivityKit push.
+        let phoneticOnly = makeKhuuCarPlaySnapshot(
+            originalText: "Where is the station?",
+            translatedText: "สถานีอยู่ที่ไหน",
+            phoneticText: "sà-thǎa-nii yùu thîi nǎi khrap",
+            isStreamingPartial: false,
+            isCarAudio: true
+        )
+        controller.update(snapshot: phoneticOnly, immediate: false)
+        XCTAssertTrue(deliveries.withLock { $0 }.isEmpty)
+        XCTAssertTrue(controller.hasPendingTrailingFlushForTesting)
+
+        // A genuine new turn still delivers immediately and cancels the deferred phonetic flush.
+        let newTurn = makeKhuuCarPlaySnapshot(
+            originalText: "Thank you",
+            translatedText: "ขอบคุณ",
+            phoneticText: "",
+            isStreamingPartial: false,
+            isCarAudio: true
+        )
+        controller.update(snapshot: newTurn, immediate: false)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 1)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.translatedText, "ขอบคุณ")
+        XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
+
+        // Structural transitions (mute) still deliver immediately.
+        let muted = makeKhuuCarPlaySnapshot(
+            isMuted: true,
+            originalText: "Thank you",
+            translatedText: "ขอบคุณ",
+            phoneticText: "",
+            isStreamingPartial: false,
+            isCarAudio: true
+        )
+        controller.update(snapshot: muted, immediate: false)
+        XCTAssertEqual(deliveries.withLock { $0 }.count, 2)
+        XCTAssertEqual(deliveries.withLock { $0 }.last?.status, .muted)
+    }
+
 }
