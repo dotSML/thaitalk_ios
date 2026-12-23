@@ -692,6 +692,31 @@ public enum ServerLiveFrame: Sendable, Equatable {
         return nil
     }
 
+    /// Parses the additive zero-PII `sid` session correlation token from a raw
+    /// `ready` frame while leaving the frozen v1 `.ready` associated-value shape
+    /// unchanged for existing decoders and fixtures. Non-hex/oversized values
+    /// are rejected so the token can be logged safely.
+    public static func readySessionId(from data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = object["type"] as? String,
+              type == "ready",
+              let raw = object["sid"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scalars = trimmed.unicodeScalars
+        guard !scalars.isEmpty,
+              scalars.count <= 32,
+              scalars.allSatisfy({ scalar in
+                  (scalar.value >= 0x30 && scalar.value <= 0x39) ||
+                  (scalar.value >= 0x41 && scalar.value <= 0x46) ||
+                  (scalar.value >= 0x61 && scalar.value <= 0x66)
+              }) else {
+            return nil
+        }
+        return trimmed.lowercased()
+    }
+
     public static func decode(from data: Data) throws -> ServerLiveFrame {
         let envelope = try JSONDecoder().decode(TypeEnvelope.self, from: data)
         let decoder = JSONDecoder()

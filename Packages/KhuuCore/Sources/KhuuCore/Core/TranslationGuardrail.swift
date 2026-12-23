@@ -36,7 +36,22 @@ public enum TranslationGuardrail {
         ("here is the translation", try! NSRegularExpression(pattern: #"\bhere(?:'s| is) the translation\b"#, options: [.caseInsensitive])),
         ("this phrase means", try! NSRegularExpression(pattern: #"\bthis phrase (?:means|carries)\b"#, options: [.caseInsensitive])),
         ("would you like me to", try! NSRegularExpression(pattern: #"\bwould you like me to\b"#, options: [.caseInsensitive])),
-        ("note:", try! NSRegularExpression(pattern: #"\bnote\s*:"#, options: [.caseInsensitive])),
+        ("note:", try! NSRegularExpression(pattern: #"^\s*note\s*:"#, options: [.caseInsensitive])),
+    ]
+
+    /// Unambiguous Finnish-only tokens that must never leak into Estonian output.
+    /// Ordinary Estonian uses "mina", "sina", "küll", "see", "hea", "aitäh",
+    /// "vabandust", and "ma ei ole", so these terms are high-precision flags.
+    private static let finnishOnlyMarkers: [(label: String, regex: NSRegularExpression)] = [
+        ("minä", try! NSRegularExpression(pattern: "(?<![\\p{L}])minä(?![\\p{L}])", options: [.caseInsensitive])),
+        ("sinä", try! NSRegularExpression(pattern: "(?<![\\p{L}])sinä(?![\\p{L}])", options: [.caseInsensitive])),
+        ("kyllä", try! NSRegularExpression(pattern: "(?<![\\p{L}])kyllä(?![\\p{L}])", options: [.caseInsensitive])),
+        ("tämä", try! NSRegularExpression(pattern: "(?<![\\p{L}])tämä(?![\\p{L}])", options: [.caseInsensitive])),
+        ("tuo", try! NSRegularExpression(pattern: "(?<![\\p{L}])tuo(?![\\p{L}])", options: [.caseInsensitive])),
+        ("hyvä", try! NSRegularExpression(pattern: "(?<![\\p{L}])hyvä(?![\\p{L}])", options: [.caseInsensitive])),
+        ("kiitos", try! NSRegularExpression(pattern: "(?<![\\p{L}])kiitos(?![\\p{L}])", options: [.caseInsensitive])),
+        ("anteeksi", try! NSRegularExpression(pattern: "(?<![\\p{L}])anteeksi(?![\\p{L}])", options: [.caseInsensitive])),
+        ("en ole", try! NSRegularExpression(pattern: "(?<![\\p{L}])en ole(?![\\p{L}])", options: [.caseInsensitive])),
     ]
 
     private static let thaiMetaPhrases: [String] = [
@@ -61,15 +76,22 @@ public enum TranslationGuardrail {
     public static func evaluate(
         sourceText: String,
         outputText: String,
-        targetLang: LanguageCode
+        targetLang: LanguageCode,
+        sourceLang: LanguageCode? = nil
     ) -> TranslationGuardrailResult {
-        evaluate(sourceText: sourceText, outputText: outputText, targetLang: targetLang.rawValue)
+        evaluate(
+            sourceText: sourceText,
+            outputText: outputText,
+            targetLang: targetLang.rawValue,
+            sourceLang: sourceLang
+        )
     }
 
     public static func evaluate(
         sourceText: String,
         outputText: String,
-        targetLang: String
+        targetLang: String,
+        sourceLang: LanguageCode? = nil
     ) -> TranslationGuardrailResult {
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let output = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,14 +102,15 @@ public enum TranslationGuardrail {
         let srcLen = source.unicodeScalars.count
         let outLen = output.unicodeScalars.count
         let target = String(targetLang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(2))
+        let isThaiToEstonian = target == "et" && (sourceLang == nil || sourceLang == .th)
 
         // 1. Piecewise length-ratio ceiling (EN->TH / TH->EN calibrated,
         // with extra Estonian headroom for agglutinative TH->ET expansion).
         if srcLen > 0 {
             if srcLen <= 12 {
                 let limit: Double
-                if target == "et" {
-                    limit = max(4.0 * Double(srcLen), Double(srcLen + 32))
+                if isThaiToEstonian {
+                    limit = max(4.0 * Double(srcLen), Double(srcLen + 34))
                 } else {
                     limit = max(3.5 * Double(srcLen), Double(srcLen + 30))
                 }
@@ -99,7 +122,7 @@ public enum TranslationGuardrail {
                 let maxRatio: Double
                 if target == "th" {
                     maxRatio = 2.2
-                } else if target == "et" {
+                } else if isThaiToEstonian {
                     maxRatio = 3.0
                 } else {
                     maxRatio = 2.5
@@ -112,7 +135,7 @@ public enum TranslationGuardrail {
                 let maxRatio: Double
                 if target == "th" {
                     maxRatio = 1.8
-                } else if target == "et" {
+                } else if isThaiToEstonian {
                     maxRatio = 2.4
                 } else {
                     maxRatio = 2.0
@@ -143,18 +166,35 @@ public enum TranslationGuardrail {
             }
         }
 
+        // 2b. Target-language leakage: Finnish-only markers absent from source.
+        if target == "et",
+           let finnishLeak = firstFinnishLeakage(output: output, source: source) {
+            return TranslationGuardrailResult(
+                ok: false,
+                reason: .scriptPurity,
+                detail: "finnish leakage: \(finnishLeak)"
+            )
+        }
+
         // 3. Bilingual meta-commentary blacklist (absent from source).
         let outputLower = output.lowercased()
         let sourceLower = source.lowercased()
-        for (label, regex) in englishMetaPatterns {
-            let nsOutput = output as NSString
-            guard let match = regex.firstMatch(
-                in: output,
-                range: NSRange(location: 0, length: nsOutput.length)
-            ) else { continue }
-            let matched = nsOutput.substring(with: match.range).lowercased()
-            guard !sourceLower.contains(matched) else { continue }
-            return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(label)")
+        if target == "en" {
+            let isQuestionLike = output.range(of: #"\?\s*$"#, options: [.regularExpression]) != nil
+            let shortEnough = outLen <= max(Int(Double(srcLen) * 2.5), 80)
+            let allowedLiteralQuestion = sourceAsksAboutLanguage(sourceLower) && shortEnough && isQuestionLike
+            if !allowedLiteralQuestion {
+                let nsOutput = output as NSString
+                for (label, regex) in englishMetaPatterns {
+                    guard let match = regex.firstMatch(
+                        in: output,
+                        range: NSRange(location: 0, length: nsOutput.length)
+                    ) else { continue }
+                    let matched = nsOutput.substring(with: match.range).lowercased()
+                    guard !sourceLower.contains(matched) else { continue }
+                    return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(label)")
+                }
+            }
         }
         let matchedEstonianMeta = matchedEstonianMetaLabels(
             output: output,
@@ -351,6 +391,19 @@ public enum TranslationGuardrail {
             || (0xA720...0xA7FF).contains(v)
             || (0xAB30...0xAB6F).contains(v)
             || (0xFB00...0xFB06).contains(v)
+    }
+
+    private static func firstFinnishLeakage(output: String, source: String) -> String? {
+        let outputNS = output as NSString
+        let sourceNS = source as NSString
+        let outputRange = NSRange(location: 0, length: outputNS.length)
+        let sourceRange = NSRange(location: 0, length: sourceNS.length)
+        for (label, regex) in finnishOnlyMarkers {
+            guard regex.firstMatch(in: output, range: outputRange) != nil else { continue }
+            guard regex.firstMatch(in: source, range: sourceRange) == nil else { continue }
+            return label
+        }
+        return nil
     }
 
     private static func matchedEstonianMetaLabels(

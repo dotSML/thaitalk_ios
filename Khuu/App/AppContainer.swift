@@ -340,6 +340,10 @@ public final class AppContainer {
             self.walkieRoom.handleNetworkInterfaceChanged()
             Task { await self.sessionConnection.refreshCapabilities() }
         }
+        networkMonitor.onBecameOffline = { [weak self] in
+            guard let self else { return }
+            self.conversationVM.handleNetworkBecameOffline()
+        }
         networkMonitor.onInterfaceChanged = { [weak self] _ in
             guard let self else { return }
             self.sessionConnection.handleNetworkInterfaceChanged()

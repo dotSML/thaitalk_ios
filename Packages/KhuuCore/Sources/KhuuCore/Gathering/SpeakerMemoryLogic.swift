@@ -71,12 +71,279 @@ public enum SpeakerMemoryLogic {
         return "corr-\(String(hash, radix: 16))"
     }
 
+    private static let thaiCombiningScalars: Set<UInt32> = {
+        var values = Set<UInt32>()
+        values.insert(UInt32(0x0E31))
+        for v in UInt32(0x0E34)...UInt32(0x0E3A) { values.insert(v) }
+        for v in UInt32(0x0E47)...UInt32(0x0E4E) { values.insert(v) }
+        return values
+    }()
+
+    private static func containsThaiScalar(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+    }
+
+    private static func thaiScalarCount(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { count, scalar in
+            count + ((scalar.value >= 0x0E00 && scalar.value <= 0x0E7F) ? 1 : 0)
+        }
+    }
+
+    private static func hasWhitespace(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.properties.isWhitespace }
+    }
+
+    /// Common Thai sentence particles/function words used as deterministic word-boundary
+    /// evidence (cross-platform parity without relying on OS dictionary segmentation).
+    private static let thaiSentenceMarkers: [String] = [
+        "ครับ", "ค่ะ", "คะ", "นะ", "ไหม", "มั้ย", "หรือยัง", "หรือ", "อะไร", "ไหน",
+        "ยังไง", "อย่างไร", "เท่าไหร่", "เท่าไร", "ป่าว", "เลย", "มาก", "ด้วย",
+        "กัน", "กับ", "แถว", "ที่", "อยู่", "ไป", "มา", "กิน", "ข้าว", "น้ำ", "รอ",
+        "ไม่", "ได้", "จะ", "ให้", "เอา", "อยาก", "ต้อง", "ซื้อ", "ดู", "สั่ง", "ส่ง",
+        "ชอบ", "จอง", "เจอ", "ใช้", "กำลัง", "เพิ่ง", "วันนี้", "ตอน", "เช้า", "เย็น",
+        "บ่าย", "เรา", "ฉัน", "คุณ", "เขา", "เธอ", "กับ", "ร้าน", "บ้าน", "เพื่อน",
+    ]
+
+    /// Rejects unspaced multi-word Thai sentences from being promoted into vocabulary
+    /// or Soniox `context.terms`. A long unspaced run (>16 Thai scalars) or a short run
+    /// combining a common particle/verb with extra content is a sentence/phrase rather
+    /// than a reusable name/term (e.g. "ส้มตำ" and "พลอย" remain valid).
+    private static func isUnsafeUnspacedThaiSentence(_ text: String) -> Bool {
+        guard containsThaiScalar(text) else { return false }
+        guard !hasWhitespace(text) else { return false }
+        let scalarCount = thaiScalarCount(text)
+        if scalarCount > 16 { return true }
+        for marker in thaiSentenceMarkers where text.contains(marker) {
+            if scalarCount > marker.unicodeScalars.count + 1 {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func isUsefulVocabTerm(_ term: String) -> Bool {
         let cleaned = cleanShortTerm(term, maxLen: maxVocabTermLen)
         if cleaned.utf16.count < 2 { return false }
         if matches(digitsOnly, cleaned) { return false }
         if genericSkipWords.contains(cleaned.lowercased()) { return false }
+        if isUnsafeUnspacedThaiSentence(cleaned) { return false }
         return true
+    }
+
+    private static func isThaiConsonantScalar(_ value: UInt32) -> Bool {
+        value >= 0x0E01 && value <= 0x0E2E
+    }
+
+    private static func isThaiLeadingVowelScalar(_ value: UInt32) -> Bool {
+        value >= 0x0E40 && value <= 0x0E44
+    }
+
+    private static func isThaiBoundary(_ scalars: [UnicodeScalar], at index: Int) -> Bool {
+        guard index > 0, index < scalars.count else { return false }
+        let current = scalars[index].value
+        let previous = scalars[index - 1].value
+        if isThaiLeadingVowelScalar(current) { return true }
+        // A consonant immediately following a leading-vowel syllable begins a new word
+        // (e.g. "ไป|ทอง").
+        if index >= 2 {
+            let twoBack = scalars[index - 2].value
+            if isThaiLeadingVowelScalar(twoBack),
+               isThaiConsonantScalar(previous),
+               isThaiConsonantScalar(current) {
+                return true
+            }
+        }
+        // A consonant followed by a combining vowel/tone mark starts the next syllable/word
+        // (e.g. "ย|หิว", "อ|กัน").
+        if isThaiConsonantScalar(current),
+           index + 1 < scalars.count,
+           thaiCombiningScalars.contains(scalars[index + 1].value) {
+            return true
+        }
+        return false
+    }
+
+    private static func stripEdgePunctuation(_ word: String) -> String {
+        func isEdgePunctuation(_ scalar: UnicodeScalar) -> Bool {
+            switch scalar {
+            case ".", ",", "!", "?", ";", ":", "\"", "'", "“", "”", "‘", "’", "(", ")":
+                return true
+            default:
+                return false
+            }
+        }
+        let scalars = Array(word.unicodeScalars)
+        var start = 0
+        var end = scalars.count
+        while start < end, isEdgePunctuation(scalars[start]) { start += 1 }
+        while end > start, isEdgePunctuation(scalars[end - 1]) { end -= 1 }
+        return String(String.UnicodeScalarView(scalars[start..<end]))
+    }
+
+    private static func hasWordCharacter(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+        }
+    }
+
+    private static func validateCorrectionPair(
+        heard: String,
+        meant: String
+    ) -> (heard: String, meant: String)? {
+        let heardClean = stripEdgePunctuation(heard.trimmingCharacters(in: .whitespacesAndNewlines))
+        let meantClean = stripEdgePunctuation(meant.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !heardClean.isEmpty,
+              !meantClean.isEmpty,
+              hasWordCharacter(heardClean),
+              hasWordCharacter(meantClean),
+              heardClean.utf16.count <= 40,
+              meantClean.utf16.count <= 40,
+              heardClean.lowercased() != meantClean.lowercased() else {
+            return nil
+        }
+        return (heardClean, meantClean)
+    }
+
+    /// Extracts the narrowest changed word/phrase pair between an original transcript
+    /// and a user's corrected turn so whole sentences are never learned as vocabulary.
+    /// Mirrors `extractCorrectionPair` in `backend/server/shared/utils/speakerMemoryLogic.ts`.
+    public static func extractCorrectionPair(
+        originalText: String,
+        correctedText: String
+    ) -> (heard: String, meant: String)? {
+        let orig = cleanShortTerm(originalText, maxLen: 160)
+        let next = cleanShortTerm(correctedText, maxLen: 160)
+        guard !orig.isEmpty, !next.isEmpty, orig.lowercased() != next.lowercased() else {
+            return nil
+        }
+
+        let origWords = orig.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let nextWords = next.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+
+        if origWords.count > 1 && nextWords.count > 1 {
+            var prefix = 0
+            while prefix < origWords.count && prefix < nextWords.count {
+                let a = stripEdgePunctuation(origWords[prefix]).lowercased()
+                let b = stripEdgePunctuation(nextWords[prefix]).lowercased()
+                if a != b { break }
+                prefix += 1
+            }
+            var suffix = 0
+            while suffix < origWords.count - prefix && suffix < nextWords.count - prefix {
+                let a = stripEdgePunctuation(origWords[origWords.count - 1 - suffix]).lowercased()
+                let b = stripEdgePunctuation(nextWords[nextWords.count - 1 - suffix]).lowercased()
+                if a != b { break }
+                suffix += 1
+            }
+            let heardDiff = origWords[prefix..<(origWords.count - suffix)]
+                .map(stripEdgePunctuation)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let meantDiff = nextWords[prefix..<(nextWords.count - suffix)]
+                .map(stripEdgePunctuation)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if let valid = validateCorrectionPair(heard: heardDiff, meant: meantDiff) {
+                return valid
+            }
+        }
+
+        if containsThaiScalar(orig) || containsThaiScalar(next) {
+            if let pair = extractThaiCorrectionPair(orig: orig, next: next) {
+                return pair
+            }
+        }
+
+        if orig.utf16.count <= 40 && next.utf16.count <= 40 {
+            if let valid = validateCorrectionPair(heard: orig, meant: next) {
+                return valid
+            }
+        }
+        return nil
+    }
+
+    private static func extractThaiCorrectionPair(
+        orig: String,
+        next: String
+    ) -> (heard: String, meant: String)? {
+        let origScalars = Array(orig.unicodeScalars)
+        let nextScalars = Array(next.unicodeScalars)
+        let origCount = origScalars.count
+        let nextCount = nextScalars.count
+        guard origCount > 0, nextCount > 0 else { return nil }
+
+        var prefix = 0
+        let minCount = min(origCount, nextCount)
+        while prefix < minCount, origScalars[prefix] == nextScalars[prefix] {
+            prefix += 1
+        }
+        while prefix > 0, prefix < origCount, thaiCombiningScalars.contains(origScalars[prefix].value) {
+            prefix -= 1
+        }
+        var suffix = 0
+        while suffix < origCount - prefix,
+              suffix < nextCount - prefix,
+              origScalars[origCount - 1 - suffix] == nextScalars[nextCount - 1 - suffix] {
+            suffix += 1
+        }
+        while suffix > 0, thaiCombiningScalars.contains(origScalars[origCount - suffix].value) {
+            suffix -= 1
+        }
+
+        var start = prefix
+        var origEnd = origCount - suffix
+        var nextEnd = nextCount - suffix
+        while start > 0, !isThaiBoundary(origScalars, at: start) {
+            start -= 1
+        }
+        while origEnd < origCount,
+              nextEnd < nextCount,
+              !(isThaiBoundary(origScalars, at: origEnd) && isThaiBoundary(nextScalars, at: nextEnd)) {
+            origEnd += 1
+            nextEnd += 1
+        }
+
+        let heardSlice = String(String.UnicodeScalarView(origScalars[start..<max(start, origEnd)]))
+        let meantSlice = String(String.UnicodeScalarView(nextScalars[start..<max(start, nextEnd)]))
+        let heard = stripEdgePunctuation(heardSlice.trimmingCharacters(in: .whitespacesAndNewlines))
+        let meant = stripEdgePunctuation(meantSlice.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Strip a shared Thai word prefix/suffix (e.g. common "กับ") when present so the
+        // learned pair stays narrow enough for vocabulary/context-term use.
+        let (narrowedHeard, narrowedMeant) = narrowSharedThaiAffixes(heard: heard, meant: meant)
+        if let valid = validateCorrectionPair(heard: narrowedHeard, meant: narrowedMeant) {
+            return valid
+        }
+        return validateCorrectionPair(heard: heard, meant: meant)
+    }
+
+    private static func narrowSharedThaiAffixes(
+        heard: String,
+        meant: String
+    ) -> (String, String) {
+        var h = Array(heard.unicodeScalars)
+        var m = Array(meant.unicodeScalars)
+        let sharedPrefixWords: [String] = [
+            "กับ", "และ", "แล้ว", "แต่", "เพราะ", "เมื่อ", "ตอน", "ที่", "ใน", "ของ", "ให้", "ไป", "มา", "ไม่", "ได้", "จะ",
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for word in sharedPrefixWords {
+                let w = Array(word.unicodeScalars)
+                if h.count > w.count, m.count > w.count,
+                   Array(h.prefix(w.count)) == w,
+                   Array(m.prefix(w.count)) == w {
+                    h.removeFirst(w.count)
+                    m.removeFirst(w.count)
+                    changed = true
+                    break
+                }
+            }
+        }
+        return (
+            String(String.UnicodeScalarView(h)),
+            String(String.UnicodeScalarView(m))
+        )
     }
 
     public static func createEmptySpeakerMemory() -> SpeakerMemory {
@@ -149,7 +416,7 @@ public enum SpeakerMemoryLogic {
         var updated = memory
         updated.corrections = Array(([nextCorrection] + deduped).prefix(maxCorrections))
         let wordCount = meant.split(whereSeparator: { $0.isWhitespace }).count
-        if meant.utf16.count <= 28 && wordCount <= 3 {
+        if meant.utf16.count <= 28 && wordCount <= 3 && !isUnsafeUnspacedThaiSentence(meant) {
             updated = addVocabularyTerm(updated, meant)
         }
         return updated

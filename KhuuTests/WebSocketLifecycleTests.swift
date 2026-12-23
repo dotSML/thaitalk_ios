@@ -948,4 +948,56 @@ final class WebSocketLifecycleTests: XCTestCase {
         XCTAssertFalse(LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: Data()))
     }
 
+
+    func testNetworkHandoffAudioPrunerKeepsOnlyNewest300msAndControlFrames() {
+        var frames: [BufferedOutboundFrame] = [
+            BufferedOutboundFrame(
+                payload: #"{"type":"activityStart"}"#,
+                isAudio: false,
+                byteCount: 24,
+                durationMs: 0,
+                sequence: 1
+            ),
+        ]
+        for index in 0..<20 {
+            frames.append(
+                BufferedOutboundFrame(
+                    payload: "",
+                    isAudio: true,
+                    byteCount: 3200,
+                    durationMs: 100,
+                    sequence: UInt64(index + 2),
+                    binaryPayload: Data([0x01, 0x02])
+                )
+            )
+        }
+        frames.append(
+            BufferedOutboundFrame(
+                payload: #"{"type":"audioStreamEnd"}"#,
+                isAudio: false,
+                isTurnBoundary: true,
+                byteCount: 26,
+                durationMs: 0,
+                sequence: 22
+            )
+        )
+
+        let pruned = LiveWebSocketClient.pruneStaleAudioFrames(frames, keepMs: 300)
+        let keptAudio = pruned.filter(\.isAudio)
+        let keptControl = pruned.filter { !$0.isAudio }
+        XCTAssertEqual(keptAudio.count, 3)
+        XCTAssertEqual(keptAudio.reduce(0) { $0 + $1.durationMs }, 300, accuracy: 0.001)
+        XCTAssertEqual(keptAudio.map(\.sequence), [19, 20, 21])
+        XCTAssertEqual(keptControl.map(\.sequence), [1, 22])
+
+        let short = Array(frames.prefix(4))
+        XCTAssertEqual(LiveWebSocketClient.pruneStaleAudioFrames(short, keepMs: 300), short)
+    }
+
+    func testReadySessionIdParsesAdditiveSidToken() {
+        let valid = Data(#"{"type":"ready","model":"soniox","sid":"A1B2C3D4"}"#.utf8)
+        XCTAssertEqual(LiveWebSocketClient.readySessionId(from: valid), "a1b2c3d4")
+        XCTAssertNil(LiveWebSocketClient.readySessionId(from: Data(#"{"type":"pong","sid":"a1b2c3d4"}"#.utf8)))
+        XCTAssertNil(LiveWebSocketClient.readySessionId(from: Data(#"{"type":"ready","sid":"not hex!"}"#.utf8)))
+    }
 }

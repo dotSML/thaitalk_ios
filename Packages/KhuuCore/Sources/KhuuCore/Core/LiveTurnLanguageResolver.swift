@@ -4,8 +4,8 @@ import Foundation
 ///
 /// Mirrors `resolveLiveTurnLanguages` / `detectPrimaryLanguage` in `src/utils/liveTranscriptLogic.ts`.
 public enum LiveTurnLanguageResolver {
-    /// Order of precedence: manual speaker → server hint (full or single-sided) → script detection of
-    /// input → script detection of output → partner speaks to Thai.
+    /// Order of precedence: manual speaker → complete distinct server hint pair →
+    /// script detection of input → script detection of output → partner speaks to Thai.
     public static func resolve(
         _ snapshot: LiveTurnSnapshot,
         partnerLang: LanguageCode,
@@ -42,22 +42,37 @@ public enum LiveTurnLanguageResolver {
             }
             return (speaker, .th)
         }
-        if let s = hintSource, let t = hintTarget, (s == .th) != (t == .th) {
-            return (s == .th ? .th : safePartner, t == .th ? .th : safePartner)
+        // Only trust complete metadata hint pairs: both source and target must
+        // be present and distinct. Non-Thai sides normalize to the partner language
+        // unless both sides are non-Thai (e.g. et↔en), in which case the explicit
+        // server pair is preserved as-is.
+        if let s = hintSource, let t = hintTarget, s != t {
+            let normSrc: LanguageCode = s == .th ? .th : safePartner
+            let normTgt: LanguageCode = t == .th ? .th : safePartner
+            if normSrc != normTgt {
+                return (normSrc, normTgt)
+            }
+            return (s, t)
         }
-        if let s = hintSource, hintTarget == nil {
-            let normSrc: LanguageCode = (s == .th) ? .th : safePartner
-            return (normSrc, normSrc == .th ? safePartner : .th)
+        let inputHasLetters = hasLetters(input)
+        let outputHasLetters = hasLetters(output)
+        // Single-sided hints are never trusted over real script evidence; retain
+        // them only as a deterministic last resort when both texts have no letters.
+        if !inputHasLetters && !outputHasLetters {
+            if let s = hintSource, hintTarget == nil {
+                let normSrc: LanguageCode = (s == .th) ? .th : safePartner
+                return (normSrc, normSrc == .th ? safePartner : .th)
+            }
+            if let t = hintTarget, hintSource == nil {
+                let normTgt: LanguageCode = (t == .th) ? .th : safePartner
+                return (normTgt == .th ? safePartner : .th, normTgt)
+            }
         }
-        if let t = hintTarget, hintSource == nil {
-            let normTgt: LanguageCode = (t == .th) ? .th : safePartner
-            return (normTgt == .th ? safePartner : .th, normTgt)
-        }
-        if hasLetters(input) {
+        if inputHasLetters {
             let source = detectPrimaryLanguage(input, partner: safePartner)
             return (source, source == .th ? safePartner : .th)
         }
-        if hasLetters(output) {
+        if outputHasLetters {
             let target = detectPrimaryLanguage(output, partner: safePartner)
             return (target == .th ? safePartner : .th, target)
         }
@@ -122,19 +137,14 @@ public enum LiveTurnLanguageResolver {
         return (v >= 0x0E01 && v <= 0x0E3A) || (v >= 0x0E40 && v <= 0x0E4E)
     }
 
+    /// Exact Latin scalar set used by `LATIN_CHAR_REGEX` in TS `liveTranscriptLogic.ts`.
+    private static let latinLetterScalars: Set<UInt32> = Set(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜÕäöüõŠŽšž"
+            .unicodeScalars.map { $0.value }
+    )
+
     private static func isLatinOrEstonianLetterScalar(_ scalar: UnicodeScalar) -> Bool {
-        guard scalar.properties.isAlphabetic else { return false }
-        let v = scalar.value
-        if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
-            return true
-        }
-        return (0x00C0...0x024F).contains(v)
-            || (0x1D00...0x1D7F).contains(v)
-            || (0x1E00...0x1EFF).contains(v)
-            || (0x2C60...0x2C7F).contains(v)
-            || (0xA720...0xA7FF).contains(v)
-            || (0xAB30...0xAB6F).contains(v)
-            || (0xFB00...0xFB06).contains(v)
+        latinLetterScalars.contains(scalar.value)
     }
 
     /// True when `text` contains at least one Thai or Latin/Estonian letter scalar

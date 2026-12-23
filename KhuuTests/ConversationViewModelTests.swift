@@ -208,6 +208,7 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
         var forceReconnectReasons: [LiveReconnectReason] = []
         var probeLivenessCount: Int = 0
         var emitLifecycleRecoverySnapshots: Bool = false
+        var currentSessionId: String? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -250,6 +251,10 @@ private final class FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Sendab
     var emitLifecycleRecoverySnapshots: Bool {
         get { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots } }
         set { lock.withLockUnchecked { $0.emitLifecycleRecoverySnapshots = newValue } }
+    }
+    var currentSessionId: String? {
+        get { lock.withLockUnchecked { $0.currentSessionId } }
+        set { lock.withLockUnchecked { $0.currentSessionId = newValue } }
     }
 
     func setRecoverySnapshot(_ snapshot: WebSocketRecoverySnapshot) {
@@ -334,6 +339,8 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         var modelRespondingTrueCount: Int = 0
         var noteModelProgressCount: Int = 0
         var flushPlaybackCount: Int = 0
+        var clearCapturedTurnAudioCount: Int = 0
+        var hasPendingLivePlayback: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -374,6 +381,8 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
     var modelRespondingTrueCount: Int { lock.withLockUnchecked { $0.modelRespondingTrueCount } }
     var noteModelProgressCount: Int { lock.withLockUnchecked { $0.noteModelProgressCount } }
     var flushPlaybackCount: Int { lock.withLockUnchecked { $0.flushPlaybackCount } }
+    var clearCapturedTurnAudioCount: Int { lock.withLockUnchecked { $0.clearCapturedTurnAudioCount } }
+    var hasPendingLivePlayback: Bool { lock.withLockUnchecked { $0.hasPendingLivePlayback } }
 
     func setManualWavBase64(_ value: String?) {
         lock.withLockUnchecked { $0.manualWavBase64 = value }
@@ -381,6 +390,10 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
 
     func setVoiceProcessingActive(_ value: Bool) {
         lock.withLockUnchecked { $0.voiceProcessingActive = value }
+    }
+
+    func setHasPendingLivePlayback(_ value: Bool) {
+        lock.withLockUnchecked { $0.hasPendingLivePlayback = value }
     }
 
     func setCapturing(_ value: Bool) {
@@ -431,6 +444,7 @@ private final class FakeLiveAudioEngine: LiveAudioEngineProviding, @unchecked Se
         }
     }
     func flushLivePlayback() { lock.withLockUnchecked { $0.flushPlaybackCount += 1 } }
+    func clearCapturedTurnAudio() { lock.withLockUnchecked { $0.clearCapturedTurnAudioCount += 1 } }
     func playWavData(_ wavData: Data, playbackRate: Float, bus: AudioOutputBus, onComplete: (@Sendable () -> Void)?) {
         lock.withLockUnchecked { $0.playedWavCount += 1 }
         onComplete?()
@@ -1506,8 +1520,46 @@ final class ConversationViewModelTests: XCTestCase {
         )
 
         vm.applyCapabilities(olderServerCaps)
-        XCTAssertEqual(vm.settings.liveModel, .sonioxDirect)
+        // Capability fallback is session-scoped: the user's persisted choice is preserved
+        // across transient provider outages instead of being permanently overwritten.
+        XCTAssertEqual(vm.settings.liveModel, .sonioxStsV6)
         XCTAssertEqual(vm.settings.liveTts, .sonioxTtsRtV2)
+        let options = vm.sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
+        XCTAssertEqual(options.liveModel, .sonioxDirect)
+        XCTAssertEqual(options.liveTts, .sonioxTtsRtV2)
+    }
+
+    func testEffectiveModelDrivesSimultaneousSpeechWhenRequestedModelMissing() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.liveModel = .sonioxStsV6
+        vm.settings.simultaneousSpeech = true
+        vm.settings.autoPlayAudio = true
+        let caps = LiveCapabilities(
+            providers: LiveCapabilitiesProviders(soniox: true, gemini: true, anthropic: false),
+            defaultModel: .gemini4Helium,
+            models: [
+                LiveCapabilitiesModel(
+                    id: .gemini4Helium,
+                    provider: .gemini,
+                    pipeline: .llmTts,
+                    available: true,
+                    supportsGathering: true,
+                    supportsTtsSelection: true
+                ),
+            ],
+            defaultTts: .gemini38Tts,
+            ttsBackends: [
+                LiveCapabilitiesTtsBackend(id: .gemini38Tts, provider: "gemini", available: true),
+            ]
+        )
+        vm.applyCapabilities(caps)
+        vm.syncAudioConfig()
+        XCTAssertEqual(env.engine.lastConfig?.simultaneousSpeech, false)
+        let options = vm.sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto")
+        XCTAssertEqual(options.liveModel, .gemini4Helium)
+        XCTAssertEqual(options.simultaneousSpeech, false)
     }
 
     func testFinishManualTurnWithMissingWavStopsSessionAndSurfacesError() async {
@@ -4280,4 +4332,313 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, true)
     }
 
+
+    // MARK: - Sprint 25 core/net stability fixes
+
+    func testCommitLiveTurnSendsAudioStreamEndInsteadOfActivityEnd() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        vm.commitLiveTurn()
+        let streamEnded = env.ws.sentFrames.contains { frame in
+            if case .audioStreamEnd = frame { return true }
+            return false
+        }
+        let legacyActivityEnd = env.ws.sentFrames.contains { frame in
+            if case .activityEnd = frame { return true }
+            return false
+        }
+        XCTAssertTrue(streamEnded)
+        XCTAssertFalse(legacyActivityEnd)
+    }
+
+    func testManualTurnStartFlushesPendingLivePlaybackBeforeRawCapture() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        env.engine.setHasPendingLivePlayback(true)
+
+        await vm.startManualTurn(for: .en)
+        XCTAssertEqual(vm.liveMode, "manual")
+        XCTAssertEqual(env.engine.flushPlaybackCount, 1)
+    }
+
+    func testReconnectFlushesPlaybackAndClearsCapturedTurnAudio() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        try? await Task.sleep(for: .milliseconds(20))
+
+        env.ws.onReconnecting?(1)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertGreaterThanOrEqual(env.engine.flushPlaybackCount, 1)
+        XCTAssertEqual(env.engine.clearCapturedTurnAudioCount, 1)
+    }
+
+    func testStopSessionFlushesTerminalPlaybackProgressForPendingTurns() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        vm.stopLiveSession()
+        let terminal = env.ws.sentFrames.contains { frame in
+            if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
+                return turnId == 1 && audioEnded
+            }
+            return false
+        }
+        XCTAssertTrue(terminal, "stopLiveSession must close pending playback turns before disconnect")
+    }
+
+    func testTurnCompleteForceFinalizesPlaybackWhenPlaybackNeverStarted() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
+            liveModel: .sonioxStsV6,
+            liveTts: .sonioxTtsRtV2,
+            sttRegion: "eu",
+            engine: "soniox_sts_v6",
+            engineSubMode: "simultaneous",
+            appliedDevConfig: nil
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        env.ws.onFrame?(.outputTranscript(
+            text: "สวัสดี",
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        let pcm = Data(repeating: 0x33, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(30))
+        env.ws.onFrame?(.turnComplete(
+            empty: false,
+            turnId: 1,
+            sourceLang: .en,
+            targetLang: .th,
+            echoFiltered: false,
+            avgConfidence: nil,
+            uncertainSpans: nil,
+            speakingRateWpm: nil,
+            speakerId: nil,
+            speakerLabel: nil,
+            speakerColorIndex: nil,
+            speakerVoiceStatus: nil,
+            telemetry: nil,
+            turnSeq: 1,
+            segmentId: "s1"
+        ))
+        try? await Task.sleep(for: .milliseconds(40))
+
+        let terminalUpdates = env.ws.sentFrames.compactMap { frame -> (turnId: Int?, text: String?, ended: Bool)? in
+            if case .playbackProgress(let turnId, _, _, let text, _, let audioEnded) = frame {
+                return (turnId, text, audioEnded)
+            }
+            return nil
+        }
+        XCTAssertTrue(
+            terminalUpdates.contains { $0.turnId == 1 && $0.ended && $0.text == "สวัสดี" },
+            "Expected terminal audioEnded update with completed output text, got \(terminalUpdates)"
+        )
+    }
+
+    func testAudioFastPathDoesNotDuplicateSetModelResponding() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.autoPlayAudio = true
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(
+            model: "soniox-helium",
+            liveModel: .gemini4Helium,
+            liveTts: .gemini38Tts,
+            sttRegion: "eu"
+        ))
+        try? await Task.sleep(for: .milliseconds(20))
+        let pcm = Data(repeating: 0x44, count: 640).base64EncodedString()
+        env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 3, targetLang: .th))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(env.engine.modelRespondingTrueCount, 1)
+    }
+
+    func testTypedTextEnqueuesPhoneticEnrichmentWhenServerPhoneticEmpty() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.showPhonetics = true
+        env.api.setTranslateHandler { _ in
+            TranslateResponseDTO(translation: "สวัสดีครับ", phonetic: "", alternatives: [])
+        }
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            "ph:\(partnerLanguage.rawValue):\(thaiText)"
+        }
+        let ok = await vm.sendTextTurn(text: "Hello", speaker: .en)
+        XCTAssertTrue(ok)
+        for _ in 0..<100 {
+            if !env.api.phoneticRequests.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดีครับ")
+        XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .en)
+    }
+
+    func testManualRestFallbackEnqueuesPhoneticEnrichmentWhenEmpty() async {
+        let env = makeEnv(manualFallbackDelayMs: 10)
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.showPhonetics = true
+        env.api.setVoiceTurnHandler { _ in
+            VoiceTurnResponseDTO(
+                transcript: "Hello",
+                translation: "สวัสดี",
+                phonetic: "",
+                alternatives: [],
+                detectedSourceLang: .en,
+                targetLang: .th
+            )
+        }
+        env.api.setPhoneticHandler { thaiText, partnerLanguage in
+            "ph:\(partnerLanguage.rawValue):\(thaiText)"
+        }
+        await vm.startManualTurn(for: .en)
+        vm.finishManualTurn()
+        for _ in 0..<150 {
+            if env.api.voiceTurnCallCount >= 1 && !env.api.phoneticRequests.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดี")
+    }
+
+    func testLearnedCorrectionUsesNarrowPairInsteadOfWholeThaiSentence() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        let turn = ConversationTurn(
+            id: "turn-corr-th",
+            speaker: .th,
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ",
+            translatedText: "Are we going to dinner near Thonglor with Poy tonight?",
+            tone: .couple
+        )
+        XCTAssertTrue(vm.transcriptStage.appendTurn(turn))
+        env.api.setTranslateHandler { _ in
+            TranslateResponseDTO(translation: "Dinner near Thonglor with Ploy?", phonetic: "", alternatives: [])
+        }
+        let ok = await vm.correctTurn(
+            turnId: turn.id,
+            correctedOriginal: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ"
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(vm.speakerMemory.corrections.first?.heard, "พอย")
+        XCTAssertEqual(vm.speakerMemory.corrections.first?.meant, "พลอย")
+        XCTAssertTrue(vm.speakerMemory.vocabulary.contains("พลอย"))
+        XCTAssertFalse(vm.speakerMemory.vocabulary.contains { $0.unicodeScalars.count > 16 })
+    }
+
+    func testTelemetrySidUsesServerReadySidAndCaptureCountersWorkWhenHudHidden() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        XCTAssertEqual(vm.sessionTelemetrySidForTesting.count, 8)
+        XCTAssertNotNil(vm.sessionTelemetrySidForTesting.range(of: #"^[0-9a-f]{8}$"#, options: .regularExpression))
+
+        env.ws.currentSessionId = "deadbeef"
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.sessionTelemetrySidForTesting, "deadbeef")
+
+        // Capture counters accumulate even with the Dev HUD disabled.
+        vm.devSettings.enabled = false
+        let event = CaptureFrameEvent(
+            framesBase64: [],
+            sampleRate: 16_000,
+            frameRms: 0.001,
+            noiseFloor: 0.005,
+            gateOpen: false,
+            shielded: true,
+            shieldReason: .activePlayback,
+            peak: 0.01,
+            clippedSamples: 0,
+            clippingRatio: 0,
+            levelNormalized: 0,
+            speechConfidence: 0,
+            rejectedNoiseConfidence: 0.8,
+            isAmbientNoisy: true,
+            shouldUpdateUI: true,
+            framesPCM16: [Data([0x01, 0x02])]
+        )
+        vm.sessionConnection.syncFrameDiagnostics(event)
+        let counters = vm.sessionConnection.captureTelemetrySnapshot()
+        XCTAssertEqual(counters.gateClosedMs, 20)
+        XCTAssertEqual(counters.shieldedMs, 20)
+        XCTAssertEqual(counters.rejectedNoiseFrames, 1)
+        XCTAssertEqual(counters.captureFramesIn, 1)
+        XCTAssertEqual(counters.captureFramesSent, 1)
+    }
+
+    func testNetworkOfflineEventPausesAutoLiveCleanly() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        await vm.startAutoLive()
+        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(vm.liveState, .listening)
+
+        vm.handleNetworkBecameOffline()
+        XCTAssertEqual(vm.liveState, .reconnecting)
+        XCTAssertGreaterThanOrEqual(env.engine.stopCaptureCount, 1)
+    }
+
+    func testDevAudioConfigClampsCutoffUsesEightSecondIdlePauseAndKeepsTabletopWhisperSafe() {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.devSettings.enabled = true
+        vm.devSettings.client.highPassCutoffHz = 999
+        vm.devSettings.client.whisperSafeMode = "auto"
+        vm.diagnostics.isAmbientNoisy = true
+        vm.syncAudioConfig()
+
+        XCTAssertEqual(env.engine.lastConfig?.highPassCutoffHz, 250)
+        XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
+
+        vm.devSettings.client.highPassCutoffHz = 10
+        vm.syncAudioConfig()
+        XCTAssertEqual(env.engine.lastConfig?.highPassCutoffHz, 40)
+
+        vm.devSettings.enabled = false
+        vm.syncAudioConfig()
+        XCTAssertEqual(env.engine.lastConfig?.idleSilencePauseMs ?? 0, 8_000, accuracy: 0.001)
+        XCTAssertEqual(env.engine.lastConfig?.whisperSafe, true)
+    }
 }

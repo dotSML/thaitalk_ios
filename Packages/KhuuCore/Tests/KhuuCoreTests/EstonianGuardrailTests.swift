@@ -110,4 +110,115 @@ struct EstonianGuardrailTests {
         )
         #expect(long.ok, "\(long)")
     }
+
+    @Test("TH to ET short-source ceiling uses srcLen + 34 and gates on sourceLang")
+    func thaiToEstonianShortSourceCeiling() {
+        let source = "ไปไหนมา" // 7 Thai scalars -> new ceiling max(28, 7+34=41)
+        let output = "Tere hommikust, kallis sõber, kuidas elad" // 41 Latin scalars
+        #expect(source.unicodeScalars.count == 7)
+        #expect(output.unicodeScalars.count == 41)
+
+        let thaiSource = TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: output,
+            targetLang: .et,
+            sourceLang: .th
+        )
+        #expect(thaiSource.ok, "\(thaiSource)")
+
+        let unknownSource = TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: output,
+            targetLang: "et"
+        )
+        #expect(unknownSource.ok, "\(unknownSource)")
+
+        // Explicit non-Thai source keeps the generic 3.5x / +30 short-source ceiling.
+        let englishSource = TranslationGuardrail.evaluate(
+            sourceText: source,
+            outputText: output,
+            targetLang: .et,
+            sourceLang: .en
+        )
+        #expect(!englishSource.ok, "\(englishSource)")
+        #expect(englishSource.reason == .lengthRatio)
+    }
+
+    @Test("English meta patterns are target-gated, note is anchored, and literal language questions pass")
+    func englishMetaGatingAndLiteralQuestions() {
+        let literalInThai = TranslationGuardrail.evaluate(
+            sourceText: "คุณพูดภาษาไทยได้ไหม",
+            outputText: "Do you speak in Thai?",
+            targetLang: .en,
+            sourceLang: .th
+        )
+        #expect(literalInThai.ok, "\(literalInThai)")
+
+        let literalNuance = TranslationGuardrail.evaluate(
+            sourceText: "ความหมายแฝงของเกรงใจคืออะไร",
+            outputText: "What is the nuance of kreng jai?",
+            targetLang: .en,
+            sourceLang: .th
+        )
+        #expect(literalNuance.ok, "\(literalNuance)")
+
+        // English meta phrases must not reject Thai-target outputs.
+        let thaiTargetWithNote = TranslationGuardrail.evaluate(
+            sourceText: "Okay",
+            outputText: "โอเคนะ note: ครับ",
+            targetLang: .th
+        )
+        #expect(thaiTargetWithNote.ok, "\(thaiTargetWithNote)")
+
+        // `note:` only rejects at the start of an English output, not mid-sentence.
+        let midSentenceNote = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Hello there note: see you",
+            targetLang: .en
+        )
+        #expect(midSentenceNote.ok, "\(midSentenceNote)")
+
+        let leadingNote = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Note: see you soon",
+            targetLang: .en
+        )
+        #expect(!leadingNote.ok)
+        #expect(leadingNote.reason == .metaCommentary)
+    }
+
+    @Test("Estonian target rejects Finnish-only leakage absent from source")
+    func rejectsFinnishLeakageInEstonian() {
+        let leaked = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Minä olen kyllä täällä.",
+            targetLang: .et
+        )
+        #expect(!leaked.ok, "\(leaked)")
+        #expect(leaked.reason == .scriptPurity)
+
+        let multiWord = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Ma ütlesin, et en ole valmis.",
+            targetLang: .et
+        )
+        #expect(!multiWord.ok, "\(multiWord)")
+        #expect(multiWord.reason == .scriptPurity)
+
+        // Ordinary Estonian "ma ei ole" is not a Finnish-only marker.
+        let naturalEstonian = TranslationGuardrail.evaluate(
+            sourceText: "Hello",
+            outputText: "Ma ei ole täna valmis.",
+            targetLang: .et
+        )
+        #expect(naturalEstonian.ok, "\(naturalEstonian)")
+
+        // Markers present in the source are legitimate source material.
+        let echoed = TranslationGuardrail.evaluate(
+            sourceText: "Mis tähendab minä?",
+            outputText: "See on minä.",
+            targetLang: .et
+        )
+        #expect(echoed.ok, "\(echoed)")
+    }
 }

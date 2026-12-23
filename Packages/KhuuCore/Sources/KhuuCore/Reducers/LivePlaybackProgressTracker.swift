@@ -29,6 +29,11 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         }
     }
 
+    /// Bounded grace after `turnComplete` while gates/chunks were recorded but the audio
+    /// engine never flipped `isPlaying`; after this the headless tracker finalizes with
+    /// `audioEnded: true` instead of wedging the 250 ms loop forever.
+    public static let streamCompletedPlaybackGraceMs: Double = 1_500.0
+
     private struct Entry: Sendable, Equatable {
         let turnId: Int
         var durationMs: Int
@@ -37,11 +42,13 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         var finished: Bool
         var text: String
         var emittedStart: Bool = false
+        var completedAtMs: Double?
     }
 
     private var entries: [Entry] = []
     private var isPlaying: Bool = false
     private var lastTickAtMs: Double?
+    private var lastKnownNowMs: Double = 0
 
     public init() {}
 
@@ -66,6 +73,7 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         text: String? = nil
     ) {
         guard turnId > 0 else { return }
+        if nowMs.isFinite { lastKnownNowMs = nowMs }
         guard !entries.contains(where: { $0.turnId == turnId && $0.finished }) else { return }
         let hadPendingBeforeAppend = hasPendingTurns
         let ms = max(0, chunkMs)
@@ -115,10 +123,13 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     /// `turnComplete`. Before playback ever starts (or while chunks still remain to play)
     /// this only records `streamCompleted` and returns `nil`.
     @discardableResult
-    public mutating func markStreamCompleted(turnId: Int) -> Update? {
+    public mutating func markStreamCompleted(turnId: Int, nowMs: Double? = nil) -> Update? {
         guard turnId > 0 else { return nil }
         guard let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else { return nil }
+        let resolvedNow = nowMs ?? lastKnownNowMs
+        if resolvedNow.isFinite { lastKnownNowMs = resolvedNow }
         entries[idx].streamCompleted = true
+        entries[idx].completedAtMs = resolvedNow.isFinite ? resolvedNow : lastKnownNowMs
         let entry = entries[idx]
         let drained = entry.playedMs >= entry.durationMs
         if isPlaying {
@@ -126,13 +137,62 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
             guard drained && isHead else { return nil }
         } else {
             // Never finalize a turn that was marked complete before any playback began;
-            // it must still play once the engine activates.
+            // it must still play once the engine activates (or after the bounded grace).
             guard drained && entry.emittedStart else { return nil }
         }
         entries[idx].finished = true
         let update = Update(
             turnId: entry.turnId,
             playedMs: entry.durationMs,
+            durationMs: entry.durationMs,
+            audioEnded: true,
+            text: entry.text.isEmpty ? nil : entry.text
+        )
+        while let first = entries.first, first.finished {
+            entries.removeFirst()
+        }
+        return update
+    }
+
+    /// Force-finalizes one pending turn with terminal `audioEnded: true` (e.g. when
+    /// `turnComplete` arrives and no playback is active or queued in the engine).
+    @discardableResult
+    public mutating func forceFinalize(turnId: Int) -> Update? {
+        guard turnId > 0,
+              let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }) else {
+            return nil
+        }
+        return finalizeEntry(at: idx)
+    }
+
+    /// Finalizes every still-pending turn in FIFO order with terminal `audioEnded: true`
+    /// so stopping a session never leaves backend `agent_text` segments open.
+    public mutating func drainAllAsEnded() -> [Update] {
+        var updates: [Update] = []
+        for idx in entries.indices where !entries[idx].finished {
+            let entry = entries[idx]
+            updates.append(
+                Update(
+                    turnId: entry.turnId,
+                    playedMs: min(max(0, entry.playedMs), entry.durationMs),
+                    durationMs: entry.durationMs,
+                    audioEnded: true,
+                    text: entry.text.isEmpty ? nil : entry.text
+                )
+            )
+            entries[idx].finished = true
+        }
+        entries.removeAll(keepingCapacity: false)
+        return updates
+    }
+
+    private mutating func finalizeEntry(at idx: Int) -> Update? {
+        guard idx >= 0, idx < entries.count, !entries[idx].finished else { return nil }
+        let entry = entries[idx]
+        entries[idx].finished = true
+        let update = Update(
+            turnId: entry.turnId,
+            playedMs: min(max(0, entry.playedMs), entry.durationMs),
             durationMs: entry.durationMs,
             audioEnded: true,
             text: entry.text.isEmpty ? nil : entry.text
@@ -185,6 +245,7 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     ///   clause chunks before `turnComplete`, so they are marked fully played
     ///   (`playedMs = durationMs`) but retained with `audioEnded: false`.
     public mutating func setPlaybackActive(_ active: Bool, nowMs: Double) -> [Update] {
+        if nowMs.isFinite { lastKnownNowMs = nowMs }
         if active {
             if !isPlaying {
                 // Anchor at the audible-playback start instead of the chunk-arrival timestamp.
@@ -243,8 +304,17 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
     }
 
     /// Advances the FIFO playback clock and returns per-turn updates in FIFO order.
+    /// While playback has not started yet, completed streams older than
+    /// `streamCompletedPlaybackGraceMs` are finalized so a headless 250 ms loop cannot
+    /// wedge forever on recorded chunks the engine never played.
     public mutating func tick(nowMs: Double) -> [Update] {
-        guard isPlaying else { return [] }
+        if nowMs.isFinite {
+            lastKnownNowMs = nowMs
+        }
+        guard isPlaying else {
+            guard nowMs.isFinite else { return [] }
+            return finalizeStalledCompletedStreams(nowMs: nowMs)
+        }
         let delta: Int
         if let last = lastTickAtMs, nowMs.isFinite, last.isFinite {
             delta = max(0, Int((nowMs - last).rounded()))
@@ -340,9 +410,32 @@ public struct LivePlaybackProgressTracker: Sendable, Equatable {
         return updates
     }
 
+    private mutating func finalizeStalledCompletedStreams(nowMs: Double) -> [Update] {
+        guard nowMs.isFinite, !entries.isEmpty else { return [] }
+        let stalledTurnIds = entries.compactMap { entry -> Int? in
+            guard !entry.finished,
+                  entry.streamCompleted,
+                  let completedAt = entry.completedAtMs,
+                  completedAt.isFinite,
+                  nowMs - completedAt >= Self.streamCompletedPlaybackGraceMs else {
+                return nil
+            }
+            return entry.turnId
+        }
+        var updates: [Update] = []
+        for turnId in stalledTurnIds {
+            if let idx = entries.firstIndex(where: { $0.turnId == turnId && !$0.finished }),
+               let update = finalizeEntry(at: idx) {
+                updates.append(update)
+            }
+        }
+        return updates
+    }
+
     public mutating func reset() {
         entries.removeAll(keepingCapacity: false)
         isPlaying = false
         lastTickAtMs = nil
+        lastKnownNowMs = 0
     }
 }

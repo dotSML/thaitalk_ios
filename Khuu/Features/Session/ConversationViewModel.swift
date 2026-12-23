@@ -1,5 +1,6 @@
 import KhuuCore
 import AVFAudio
+import AVFoundation
 import Foundation
 import Observation
 import UIKit
@@ -84,6 +85,7 @@ public final class ConversationViewModel {
     @ObservationIgnored private var sessionFallbackCount: Int = 0
     @ObservationIgnored private var sessionVpioFlipCount: Int = 0
     @ObservationIgnored private var lastObservedVpioState: Bool?
+    @ObservationIgnored private var sessionTelemetrySid: String = ConversationViewModel.makeLocalTelemetrySid()
     /// Last `aecActive` value actually transmitted to the server in this session so a
     /// slow VPIO spin-up after `.ready` always triggers a corrective `.ambientUpdate`.
     @ObservationIgnored private var lastSentAecActiveToServer: Bool?
@@ -98,6 +100,14 @@ public final class ConversationViewModel {
 
     internal var connectAttemptStartedAtUptimeMsForTesting: Double {
         connectAttemptStartedAtUptimeMs
+    }
+
+    internal var sessionTelemetrySidForTesting: String {
+        sessionTelemetrySid
+    }
+
+    private static func makeLocalTelemetrySid() -> String {
+        String(format: "%08x", UInt32.random(in: UInt32.min...UInt32.max))
     }
 
     // MARK: - Facade State Forwarding
@@ -748,7 +758,8 @@ public final class ConversationViewModel {
         persistSettings()
         KhuuUsageTelemetry.logVoiceOutputToggle(
             gathering: settings.gatheringMode,
-            voiceOn: settings.autoPlayAudio
+            voiceOn: settings.autoPlayAudio,
+            sid: sessionTelemetrySid
         )
     }
 
@@ -807,6 +818,10 @@ public final class ConversationViewModel {
 
     public func dismissHealthBanner() {
         sessionConnection.dismissHealthBanner()
+    }
+
+    public func dismissVoiceIsolationWarning() {
+        sessionConnection.dismissVoiceIsolationWarning()
     }
 
     public func updateGatheringSpeaker(speakerId: String, customName: String?, gender: SpeakerGender?) {
@@ -868,6 +883,13 @@ public final class ConversationViewModel {
 
     public func handleNetworkBecameOnline() {
         sessionConnection.handleNetworkBecameOnline()
+    }
+
+    /// NWPathMonitor offline transition: pause Auto Live capture immediately instead of
+    /// waiting for the socket watchdog/stale timeout to notice the dead network path.
+    public func handleNetworkBecameOffline() {
+        guard liveMode == "auto", !isAutoLivePausedForOffline else { return }
+        pauseAutoLiveForOffline(reason: "You're offline. Waiting for network.")
     }
 
     public func handleNetworkInterfaceChanged() {
@@ -1059,6 +1081,10 @@ public final class ConversationViewModel {
         if liveMode != nil || liveState != .idle {
             stopLiveSession(flushPlayback: false, deactivateAudioSession: false, endReason: "restart")
         }
+        if isPlayingLiveAudio || audioEngine.hasPendingLivePlayback {
+            audioEngine.flushLivePlayback()
+            isPlayingLiveAudio = false
+        }
         wsCallbackEpoch.withLock { $0 &+= 1 }
         sessionGeneration &+= 1
         resetTransientDiagnostics()
@@ -1240,7 +1266,7 @@ public final class ConversationViewModel {
 
     public func commitLiveTurn() {
         guard isAutoLiveActive else { return }
-        ws.send(.activityEnd)
+        ws.send(.audioStreamEnd)
     }
 
     public func stopLiveSession(flushPlayback: Bool = true) {
@@ -1262,9 +1288,15 @@ public final class ConversationViewModel {
         let telemetryVpioFlips = sessionVpioFlipCount
         let telemetryGathering = sessionTelemetryGathering
         let telemetrySpeakers = gatheringSpeakers.count
+        let telemetryCapture = sessionConnection.captureTelemetrySnapshot()
+        let hadPendingPlaybackTurns = playbackProgressTracker.hasPendingTurns
+        let pendingPlaybackEnded = playbackProgressTracker.drainAllAsEnded()
+        if !pendingPlaybackEnded.isEmpty {
+            sendPlaybackProgressUpdates(pendingPlaybackEnded)
+        }
         invalidatePendingManualStart()
         let hasPendingOrActiveLivePlayback = isPlayingLiveAudio
-            || playbackProgressTracker.hasPendingTurns
+            || hadPendingPlaybackTurns
             || audioEngine.hasPendingLivePlayback
             || replayingTurnId != nil
         sessionGeneration &+= 1
@@ -1362,7 +1394,13 @@ public final class ConversationViewModel {
                 vpioFlips: telemetryVpioFlips,
                 reason: endReason,
                 gathering: telemetryGathering,
-                speakers: telemetrySpeakers
+                speakers: telemetrySpeakers,
+                sid: sessionTelemetrySid,
+                gateClosedMs: telemetryCapture.gateClosedMs,
+                shieldedMs: telemetryCapture.shieldedMs,
+                rejectedNoiseFrames: telemetryCapture.rejectedNoiseFrames,
+                captureFramesIn: telemetryCapture.captureFramesIn,
+                captureFramesSent: telemetryCapture.captureFramesSent
             )
             resetSessionTelemetry()
         }
@@ -1575,7 +1613,8 @@ public final class ConversationViewModel {
                         KhuuUsageTelemetry.logAecState(
                             vpio: self.audioEngine.isVoiceProcessingActive,
                             aecActive: currentAec,
-                            resent: didSend
+                            resent: didSend,
+                            sid: self.sessionTelemetrySid
                         )
                     }
                 }
@@ -1695,6 +1734,7 @@ public final class ConversationViewModel {
                 self.playbackProgressTask = nil
                 self.playbackProgressTracker.reset()
                 self.activePlaybackTargetLang = nil
+                self.audioEngine.flushLivePlayback()
                 self.audioEngine.clearCapturedTurnAudio()
                 self.sessionConnection.resetRuntimeEchoLeakState()
                 let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
@@ -1919,13 +1959,17 @@ public final class ConversationViewModel {
                     ? Int(max(0, telemetryNowMs() - handshakeBaselineMs).rounded())
                     : -1
                 lastSessionReadyHandshakeMsForTesting = handshakeMs
+                if let serverSid = ws.currentSessionId, !serverSid.isEmpty {
+                    sessionTelemetrySid = serverSid
+                }
                 KhuuUsageTelemetry.logSessionReady(
                     mode: liveMode ?? "unknown",
                     handshakeMs: handshakeMs,
                     sttRegion: sttRegion ?? "unknown",
                     engine: diagnostics.activeEngine ?? "unknown",
                     vpio: audioEngine.isVoiceProcessingActive,
-                    aecSent: true
+                    aecSent: true,
+                    sid: sessionTelemetrySid
                 )
             }
 
@@ -2068,7 +2112,9 @@ public final class ConversationViewModel {
             if settings.autoPlayAudio && !base64Pcm24k.isEmpty && !isInterrupted {
                 let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
                 if !blocked {
-                    audioEngine.setModelResponding(true)
+                    if !audioFastEnqueued {
+                        audioEngine.setModelResponding(true)
+                    }
                     let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
                     noteLivePlaybackChunk(turnId: turnId, base64Pcm24k: base64Pcm24k, targetLang: resolvedTarget)
                     if !audioFastEnqueued {
@@ -2089,8 +2135,20 @@ public final class ConversationViewModel {
         ):
             beginTurnTelemetryIfNeeded(turnId: turnId)
             lastTurnCommitMonotonicMs = nil
+            let completed = turnBuffer.completeTurnOrDrain(
+                turnId: turnId,
+                drainWhenMissing: liveMode == "manual"
+            )
+            // Populate final playback-progress text BEFORE completing the stream so the
+            // terminal `audioEnded: true` update carries the full output caption.
+            playbackProgressTracker.updateText(turnId: turnId, text: completed.output)
             if let terminalUpdate = playbackProgressTracker.markStreamCompleted(turnId: turnId) {
                 sendPlaybackProgressUpdates([terminalUpdate])
+            } else if !isPlayingLiveAudio && !audioEngine.hasPendingLivePlayback,
+                      let forcedUpdate = playbackProgressTracker.forceFinalize(turnId: turnId) {
+                // No active/queued playback can ever drain this turn: always close the
+                // backend agent_text segment with a terminal audioEnded update.
+                sendPlaybackProgressUpdates([forcedUpdate])
             }
             audioEngine.notifyTurnCompleted()
             transcriptStage.cancelVolatileCaptionFlush()
@@ -2101,12 +2159,6 @@ public final class ConversationViewModel {
                     diagnostics.guardrailRejectCount = max(diagnostics.guardrailRejectCount, count)
                 }
             }
-
-            let completed = turnBuffer.completeTurnOrDrain(
-                turnId: turnId,
-                drainWhenMissing: liveMode == "manual"
-            )
-            playbackProgressTracker.updateText(turnId: turnId, text: completed.output)
             activeTurns = turnBuffer.getActiveTurns()
 
             let cleanIn = completed.input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2234,7 +2286,8 @@ public final class ConversationViewModel {
         case .health(let event):
             KhuuUsageTelemetry.logHealthEvent(
                 code: event.code.rawValue,
-                severity: event.severity
+                severity: event.severity,
+                sid: sessionTelemetrySid
             )
             sessionConnection.handleHealthEvent(event)
 
@@ -2289,7 +2342,9 @@ public final class ConversationViewModel {
         guard settings.autoPlayAudio, !isInterrupted else { return }
         let blocked = inboundAudioGate.withLock { $0.blockedTurnIds.contains(turnId) }
         guard !blocked else { return }
-        audioEngine.setModelResponding(true)
+        if !audioFastEnqueued {
+            audioEngine.setModelResponding(true)
+        }
         let resolvedTarget = targetLang ?? turnBuffer.getTurn(turnId)?.targetLang
         noteLivePlaybackByteCount(
             turnId: turnId,
@@ -2480,7 +2535,8 @@ public final class ConversationViewModel {
                 reason: "no_wav",
                 wavBytes: 0,
                 ok: false,
-                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
+                sid: sessionTelemetrySid
             )
             errorMessage = "No audio was captured. Hold the button a little longer and try again."
             stopLiveSession(flushPlayback: true, deactivateAudioSession: true, endReason: "no_audio")
@@ -2522,7 +2578,8 @@ public final class ConversationViewModel {
                     reason: "superseded",
                     wavBytes: wavBytes,
                     ok: false,
-                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
+                    sid: sessionTelemetrySid
                 )
                 return
             }
@@ -2533,7 +2590,8 @@ public final class ConversationViewModel {
                     reason: "guardrail",
                     wavBytes: wavBytes,
                     ok: false,
-                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                    ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
+                    sid: sessionTelemetrySid
                 )
                 errorMessage = guardrailErrorMessage
                 return
@@ -2549,6 +2607,9 @@ public final class ConversationViewModel {
                 tone: settings.defaultTone
             )
             appendTurn(turn)
+            if res.phonetic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enqueueBackgroundPhoneticEnrich(for: turn)
+            }
             sessionTurnCount += 1
             let nowMs = telemetryNowMs()
             let elapsedMs = Int(max(0, nowMs - startedMs).rounded())
@@ -2559,7 +2620,8 @@ public final class ConversationViewModel {
                 reason: "rest",
                 wavBytes: wavBytes,
                 ok: true,
-                ms: elapsedMs
+                ms: elapsedMs,
+                sid: sessionTelemetrySid
             )
             emitTurnTelemetry(
                 mode: liveMode ?? "manual",
@@ -2593,7 +2655,8 @@ public final class ConversationViewModel {
                 reason: "canceled",
                 wavBytes: wavBytes,
                 ok: false,
-                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
+                sid: sessionTelemetrySid
             )
             didTakeFallbackOwnership = false
             return
@@ -2602,7 +2665,8 @@ public final class ConversationViewModel {
                 reason: "error",
                 wavBytes: wavBytes,
                 ok: false,
-                ms: Int(max(0, telemetryNowMs() - startedMs).rounded())
+                ms: Int(max(0, telemetryNowMs() - startedMs).rounded()),
+                sid: sessionTelemetrySid
             )
             noteUnauthorizedIfNeeded(error)
             if sessionGeneration == expectedGen {
@@ -2624,11 +2688,18 @@ public final class ConversationViewModel {
         let h = heard.trimmingCharacters(in: .whitespacesAndNewlines)
         let m = meant.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !h.isEmpty, !m.isEmpty, h != m else { return }
-        speakerMemory.corrections.removeAll { $0.heard == h && $0.lang == lang }
-        speakerMemory.corrections.insert(LearnedCorrection(heard: h, meant: m, lang: lang), at: 0)
-        if speakerMemory.corrections.count > 60 {
-            speakerMemory.corrections = Array(speakerMemory.corrections.prefix(60))
-        }
+        // Learn only the narrowest changed word/phrase so whole Thai sentences are
+        // never inserted into speaker memory vocabulary or Soniox context.terms.
+        guard let pair = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: h,
+            correctedText: m
+        ) else { return }
+        speakerMemory = SpeakerMemoryLogic.recordCorrection(
+            speakerMemory,
+            heard: pair.heard,
+            meant: pair.meant,
+            lang: lang
+        )
         persistSpeakerMemory()
     }
 
@@ -2803,7 +2874,8 @@ public final class ConversationViewModel {
             totalMs: totalMs,
             underruns: underruns,
             vpio: audioEngine.isVoiceProcessingActive,
-            dropReason: dropReason
+            dropReason: dropReason,
+            sid: sessionTelemetrySid
         )
         loggedTurnTelemetryForTesting.append(
             TurnTelemetryLogRecord(
@@ -2829,6 +2901,7 @@ public final class ConversationViewModel {
 
     private func resetSessionTelemetry() {
         sessionTelemetryActive = false
+        sessionTelemetrySid = Self.makeLocalTelemetrySid()
         sessionTelemetryGathering = false
         sessionStartedAtUptimeMs = 0
         connectAttemptStartedAtUptimeMs = 0
@@ -2854,16 +2927,26 @@ public final class ConversationViewModel {
         connectAttemptStartedAtUptimeMs = nowMs
         diagnostics.wsReconnectCount = 0
         lastObservedVpioState = vpio
+        sessionTelemetrySid = Self.makeLocalTelemetrySid()
+        let micMode: String
+        switch audioRoute.effectiveMicrophoneMode {
+        case .voiceIsolation: micMode = "voice_isolation"
+        case .wideSpectrum: micMode = "wide_spectrum"
+        case .standard: micMode = "standard"
+        @unknown default: micMode = "unknown"
+        }
         KhuuUsageTelemetry.logSessionStart(
             mode: mode,
-            model: settings.liveModel.rawValue,
-            tts: settings.liveTts.rawValue,
+            model: sessionConnection.resolveEffectiveModel().rawValue,
+            tts: sessionConnection.resolveEffectiveTts().rawValue,
             profile: audioRoute.effectiveProfile.rawValue,
             isCar: audioRoute.isCarAudioRoute,
             isBluetooth: audioRoute.isBluetoothRoute,
             vpio: vpio,
             gathering: gathering,
-            voiceOn: settings.autoPlayAudio
+            voiceOn: settings.autoPlayAudio,
+            sid: sessionTelemetrySid,
+            micMode: micMode
         )
     }
 

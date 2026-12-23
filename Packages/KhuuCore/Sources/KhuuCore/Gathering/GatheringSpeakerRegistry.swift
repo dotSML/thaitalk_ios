@@ -4,9 +4,10 @@ public enum GatheringVoices {
     public static let geminiMale = ["Puck", "Charon", "Fenrir", "Orus", "Enceladus", "Iapetus"]
     public static let geminiFemale = ["Kore", "Aoede", "Zephyr", "Leda", "Callirrhoe", "Despina"]
     public static let geminiNeutral = ["Zephyr", "Puck", "Aoede", "Charon", "Kore", "Orus"]
-    public static let sonioxMale = ["Adrian", "Daniel"]
-    public static let sonioxFemale = ["Emma", "Grace"]
-    public static let sonioxNeutral = ["Grace", "Adrian", "Emma", "Daniel"]
+    /// Verified DEFAULT_AMERICAN_SONIOX_* pools mirrored from `sonioxVoiceMatcher.ts`.
+    public static let sonioxMale = ["Adrian", "Logan", "Reid", "Bryce", "Shane", "Nathan"]
+    public static let sonioxFemale = ["Grace", "Brooke", "Hazel", "Iris", "Nora", "Juliet"]
+    public static let sonioxNeutral = ["Grace", "Adrian", "Brooke", "Logan", "Hazel", "Reid"]
     public static let cloneMinSpeechMs = 4500.0
     public static let cloneMaxAudioMs = 12000.0
     public static let maxClonedSpeakers = 6

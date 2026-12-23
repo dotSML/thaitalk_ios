@@ -463,9 +463,9 @@ public struct DevSettingsSheet: View {
 
 public enum DevSettingCatalog {
     public static let floatEpsilon: Double = 1e-6
-    /// Ranges are aligned so the contract defaults (0.0015 RMS, 920 ms) lie exactly on the step grid.
-    public static let speechGateIdleRmsRange: ClosedRange<Double> = 0.0003...0.0099
-    public static let speechGateIdleRmsStep: Double = 0.0003
+    /// Ranges are aligned so the Sprint 24 contract defaults (0.0010 RMS, 920 ms) lie exactly on the step grid.
+    public static let speechGateIdleRmsRange: ClosedRange<Double> = 0.0002...0.0100
+    public static let speechGateIdleRmsStep: Double = 0.0002
     public static let echoDecayMaxRange: ClosedRange<Double> = 400...1400
     public static let echoDecayMaxStep: Double = 40
 

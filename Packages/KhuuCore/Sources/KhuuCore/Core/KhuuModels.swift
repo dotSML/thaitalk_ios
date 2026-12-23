@@ -591,6 +591,10 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     public var sttBackend: String?
     public var sttRegion: String?
     public var sttLagMs: Double?
+    /// Optional additive STT processing/finalization lag fields from advanced server
+    /// telemetry; both remain nil for frozen v1 fixtures.
+    public var sttProcLagMs: Double?
+    public var sttFinalLagMs: Double?
     public var turnDurationMs: Double?
     public var rawAvgConfidence: Double?
     public var calibratedConfidence: Double?
@@ -617,6 +621,8 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         sttBackend: String? = nil,
         sttRegion: String? = nil,
         sttLagMs: Double? = nil,
+        sttProcLagMs: Double? = nil,
+        sttFinalLagMs: Double? = nil,
         turnDurationMs: Double? = nil,
         rawAvgConfidence: Double? = nil,
         calibratedConfidence: Double? = nil,
@@ -642,6 +648,8 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         self.sttBackend = sttBackend
         self.sttRegion = sttRegion
         self.sttLagMs = sttLagMs
+        self.sttProcLagMs = sttProcLagMs
+        self.sttFinalLagMs = sttFinalLagMs
         self.turnDurationMs = turnDurationMs
         self.rawAvgConfidence = rawAvgConfidence
         self.calibratedConfidence = calibratedConfidence
@@ -665,7 +673,7 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case turnId, sttBackend, sttRegion, sttLagMs, turnDurationMs
+        case turnId, sttBackend, sttRegion, sttLagMs, sttProcLagMs, sttFinalLagMs, turnDurationMs
         case rawAvgConfidence, calibratedConfidence, mtModel, mtUsedFallback
         case mtTtftMs, mtDurationMs, ttsFirstAudioMs, e2eMs, rtf, rollingMedianRtf
         case shedLoad, queueDepth, dropReason, guardrailRejectCount
@@ -687,6 +695,8 @@ public struct LiveTurnTelemetry: Codable, Sendable, Equatable {
         sttBackend = Self.lossy(c, .sttBackend)
         sttRegion = Self.lossy(c, .sttRegion)
         sttLagMs = Self.lossy(c, .sttLagMs)
+        sttProcLagMs = Self.lossy(c, .sttProcLagMs)
+        sttFinalLagMs = Self.lossy(c, .sttFinalLagMs)
         turnDurationMs = Self.lossy(c, .turnDurationMs)
         rawAvgConfidence = Self.lossy(c, .rawAvgConfidence)
         calibratedConfidence = Self.lossy(c, .calibratedConfidence)
@@ -1146,21 +1156,21 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
     public var ambientSoundAnalysisEnabled: Bool = true
     public var highPassCutoffHz: Double = 65
     public var whisperSafeMode: String = "auto"
-    public var speechGateIdleRmsMin: Double = 0.0015
+    public var speechGateIdleRmsMin: Double = 0.0010
     public var speechGateIdleFloorMult: Double = 1.35
-    public var speechGatePlaybackRmsMin: Double = 0.004
+    public var speechGatePlaybackRmsMin: Double = 0.0030
     public var speechGateHangoverMs: Double = 1900
     public var speechGatePlaybackHangoverMs: Double = 700
     public var speechGatePreRollMs: Double = 400
     public var speechGateMinOnsetMs: Double = 40
-    public var idleSilencePauseMs: Double = 15_000
+    public var idleSilencePauseMs: Double = 8_000
     public var duplexMode: String = "auto"
     public var echoDecayMinMs: Double = 360
     public var echoDecayMaxMs: Double = 920
     public var echoPostPlaybackGateMs: Double = 360
     public var uncertainConfidenceThreshold: Double = 0.75
     public var outputBusGain: Double = 1.1
-    public var ttsOnsetRampMs: Double = 200
+    public var ttsOnsetRampMs: Double = 20
     public var bargeInFadeOutMs: Double = 25
     public var playbackFirstBurstCushionMs: Double = 110
     public var simultaneousSpeakerDuckGain: Double = 0.62
@@ -1204,21 +1214,21 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
         ambientSoundAnalysisEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientSoundAnalysisEnabled) ?? true
         highPassCutoffHz = try c.decodeIfPresent(Double.self, forKey: .highPassCutoffHz) ?? 65
         whisperSafeMode = try c.decodeIfPresent(String.self, forKey: .whisperSafeMode) ?? "auto"
-        speechGateIdleRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleRmsMin) ?? 0.0015
+        speechGateIdleRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleRmsMin) ?? 0.0010
         speechGateIdleFloorMult = try c.decodeIfPresent(Double.self, forKey: .speechGateIdleFloorMult) ?? 1.35
-        speechGatePlaybackRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackRmsMin) ?? 0.004
+        speechGatePlaybackRmsMin = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackRmsMin) ?? 0.0030
         speechGateHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGateHangoverMs) ?? 1900
         speechGatePlaybackHangoverMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePlaybackHangoverMs) ?? 700
         speechGatePreRollMs = try c.decodeIfPresent(Double.self, forKey: .speechGatePreRollMs) ?? 400
         speechGateMinOnsetMs = try c.decodeIfPresent(Double.self, forKey: .speechGateMinOnsetMs) ?? 40
-        idleSilencePauseMs = try c.decodeIfPresent(Double.self, forKey: .idleSilencePauseMs) ?? 15_000
+        idleSilencePauseMs = try c.decodeIfPresent(Double.self, forKey: .idleSilencePauseMs) ?? 8_000
         duplexMode = try c.decodeIfPresent(String.self, forKey: .duplexMode) ?? "auto"
         echoDecayMinMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMinMs) ?? 360
         echoDecayMaxMs = try c.decodeIfPresent(Double.self, forKey: .echoDecayMaxMs) ?? 920
         echoPostPlaybackGateMs = try c.decodeIfPresent(Double.self, forKey: .echoPostPlaybackGateMs) ?? 360
         uncertainConfidenceThreshold = try c.decodeIfPresent(Double.self, forKey: .uncertainConfidenceThreshold) ?? 0.75
         outputBusGain = try c.decodeIfPresent(Double.self, forKey: .outputBusGain) ?? 1.1
-        ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 200
+        ttsOnsetRampMs = try c.decodeIfPresent(Double.self, forKey: .ttsOnsetRampMs) ?? 20
         bargeInFadeOutMs = try c.decodeIfPresent(Double.self, forKey: .bargeInFadeOutMs) ?? 25
         playbackFirstBurstCushionMs = try c.decodeIfPresent(Double.self, forKey: .playbackFirstBurstCushionMs) ?? 110
         let rawSimultaneousSpeakerDuckGain =
@@ -1231,7 +1241,7 @@ public struct ClientDevConfig: Codable, Sendable, Equatable {
 }
 
 public struct ServerDevConfig: Codable, Sendable, Equatable {
-    public static let defaultMaxEndpointDelayMs = 1700
+    public static let defaultMaxEndpointDelayMs = 1500
     public static let defaultEmitTurnTelemetry = false
     public static let defaultSimultaneousMinStartChars = 22
     public static let supportedSonioxRegions: Set<String> = ["auto", "eu", "global"]

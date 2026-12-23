@@ -1,4 +1,5 @@
 import KhuuCore
+import AVFoundation
 import Foundation
 import Observation
 
@@ -21,6 +22,19 @@ public final class SessionConnectionStore {
     public internal(set) var lastRecoveryPhase: WebSocketRecoveryPhase = .idle
     public internal(set) var lastRecoveryMessage: String? = nil
     public internal(set) var preferredAudioProfile: KhuuAudioProfile
+    public internal(set) var voiceIsolationWarningActive: Bool = false
+    public internal(set) var voiceIsolationWarningDismissed: Bool = false
+
+    public static let tabletopVoiceIsolationWarningMessage =
+        "Voice Isolation is on — open Control Center → Mic Mode → Standard so the other person across the table is heard."
+
+    struct CaptureTelemetryCounters: Sendable, Equatable {
+        var gateClosedMs: Int = 0
+        var shieldedMs: Int = 0
+        var rejectedNoiseFrames: Int = 0
+        var captureFramesIn: Int = 0
+        var captureFramesSent: Int = 0
+    }
 
     @ObservationIgnored var onUnauthorized: (() -> Void)?
     @ObservationIgnored var onServerSettingsChanged: (() -> Void)?
@@ -53,6 +67,8 @@ public final class SessionConnectionStore {
     @ObservationIgnored private var echoLeakRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var simultaneousEchoRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var pendingDeactivateSafetyTask: Task<Void, Never>?
+    /// Always-on zero-PII capture counters accumulated even when the Dev HUD is hidden.
+    @ObservationIgnored private(set) var captureTelemetry = CaptureTelemetryCounters()
     @ObservationIgnored let sessionOptionsSnapshot = KhuuStateLock<LiveSessionStartOptions?>(initialState: nil)
 
     @ObservationIgnored private var settingsProvider: @MainActor () -> UserSettings = { UserSettings() }
@@ -157,29 +173,36 @@ public final class SessionConnectionStore {
 
     // MARK: - Capabilities, Auth & Errors
 
+    /// Stores server-advertised capabilities without permanently overwriting the user's
+    /// chosen `liveModel` / `liveTts` during a transient provider outage. Fallbacks are
+    /// resolved session-scoped in `resolveEffectiveModel()` / `resolveEffectiveTts()`.
     func applyCapabilities(_ caps: LiveCapabilities) {
         capabilities = caps
-        var newSettings = settings
-        var settingsChanged = false
-        if !caps.models.isEmpty {
-            let current = caps.models.first(where: { $0.id == newSettings.liveModel })
-            let appleOfflineUnsupported = newSettings.liveModel == .appleOffline && newSettings.partnerLanguage == .et
-            if appleOfflineUnsupported || (newSettings.liveModel != .appleOffline && (current == nil || current?.available == false)) {
-                newSettings.liveModel = caps.defaultModel
-                settingsChanged = true
-            }
+    }
+
+    /// Effective model for the next session/start snapshot. Falls back to the server's
+    /// default only for the current option snapshot when the user's choice is unavailable.
+    func resolveEffectiveModel() -> LiveModelId {
+        let requested = settings.liveModel
+        guard let caps = capabilities, !caps.models.isEmpty else { return requested }
+        if requested == .appleOffline {
+            return settings.partnerLanguage == .et ? caps.defaultModel : requested
         }
-        if !caps.ttsBackends.isEmpty {
-            let currentTts = caps.ttsBackends.first(where: { $0.id == newSettings.liveTts })
-            if currentTts == nil || currentTts?.available == false {
-                newSettings.liveTts = caps.defaultTts
-                settingsChanged = true
-            }
+        if let current = caps.models.first(where: { $0.id == requested }), current.available {
+            return requested
         }
-        if settingsChanged {
-            updateSettingsHook(newSettings)
-            persistSettingsHook()
+        return caps.defaultModel
+    }
+
+    /// Effective TTS backend for the next session/start snapshot, preserving the user's
+    /// saved selection when the provider is transiently unavailable.
+    func resolveEffectiveTts() -> LiveTtsBackend {
+        let requested = settings.liveTts
+        guard let caps = capabilities, !caps.ttsBackends.isEmpty else { return requested }
+        if let current = caps.ttsBackends.first(where: { $0.id == requested }), current.available {
+            return requested
         }
+        return caps.defaultTts
     }
 
     func refreshCapabilities() async {
@@ -222,12 +245,14 @@ public final class SessionConnectionStore {
     func passesGuardrail(
         sourceText: String,
         translation: String,
-        targetLang: LanguageCode
+        targetLang: LanguageCode,
+        sourceLang: LanguageCode? = nil
     ) -> Bool {
         let verdict = TranslationGuardrail.evaluate(
             sourceText: sourceText,
             outputText: translation,
-            targetLang: targetLang
+            targetLang: targetLang,
+            sourceLang: sourceLang
         )
         guard verdict.ok else {
             diagnostics.guardrailRejectCount += 1
@@ -243,6 +268,7 @@ public final class SessionConnectionStore {
         if liveState != newState {
             liveState = newState
         }
+        refreshVoiceIsolationWarning()
     }
 
     func resetTransientDiagnostics() {
@@ -286,9 +312,29 @@ public final class SessionConnectionStore {
         diagnostics.isStreamStalled = false
         diagnostics.lastGuardrailReason = nil
         activeHealthBanner = nil
+        captureTelemetry = CaptureTelemetryCounters()
+        refreshVoiceIsolationWarning()
+    }
+
+    func captureTelemetrySnapshot() -> CaptureTelemetryCounters {
+        captureTelemetry
     }
 
     func syncFrameDiagnostics(_ event: CaptureFrameEvent) {
+        // Always-on zero-PII capture counters: accumulate even when the Dev HUD is off so
+        // session_end telemetry remains informative in production.
+        let eventFrames = event.framesPCM16.count + event.framesBase64.count
+        captureTelemetry.captureFramesIn += max(1, eventFrames)
+        captureTelemetry.captureFramesSent += eventFrames
+        if !event.gateOpen {
+            captureTelemetry.gateClosedMs += 20
+        }
+        if event.shielded {
+            captureTelemetry.shieldedMs += 20
+        }
+        if event.rejectedNoiseConfidence >= 0.62 {
+            captureTelemetry.rejectedNoiseFrames += 1
+        }
         let hudVisible = devSettings.enabled && devSettings.showHud
         guard hudVisible else {
             // Dev HUD is hidden in normal use. Only propagate the two fields that affect
@@ -367,15 +413,17 @@ public final class SessionConnectionStore {
         let effectiveModel: LiveModelId
         let effectiveTts: LiveTtsBackend
         let requestedModel: LiveModelId = currentSettings.liveModel
-        if isGatheringSession && !requestedModel.supportsGathering {
+        let resolvedModel = resolveEffectiveModel()
+        let resolvedTts = resolveEffectiveTts()
+        if isGatheringSession && !resolvedModel.supportsGathering {
             effectiveModel = capabilities?.defaultProModel ?? .sonioxGeminiPolish
             effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
         } else if requestedModel == .geminiLiveDuplex1 && turnMode == "manual" {
             effectiveModel = capabilities?.defaultModel ?? .sonioxGeminiPolish
             effectiveTts = capabilities?.defaultTts ?? .sonioxTtsRtV2
         } else {
-            effectiveModel = requestedModel
-            effectiveTts = currentSettings.liveTts
+            effectiveModel = resolvedModel
+            effectiveTts = resolvedTts
         }
         let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
         let savedEnVoiceId: String? = {
@@ -418,7 +466,7 @@ public final class SessionConnectionStore {
             textOnly: !currentSettings.autoPlayAudio,
             devConfig: effectiveServerDevConfig(),
             partnerProfile: currentSettings.partnerProfile,
-            simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech,
+            simultaneousSpeech: currentSettings.simultaneousSpeech && effectiveModel.supportsSimultaneousSpeech,
             binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true,
             enVoiceId: savedEnVoiceId,
             thVoiceId: savedThVoiceId,
@@ -677,6 +725,7 @@ public final class SessionConnectionStore {
             && audioRoute.dualRouteTopology.supportsIndependentSplit
         cfg.stereoEarbudSplitActive = audioRoute.effectiveProfile == .sharedAirPods
         cfg.headsetOutputIsolated = isIsolatedEarbudRoute
+        let effectiveModel = resolveEffectiveModel()
         let activeEngineId = diagnostics.activeEngine ?? ""
         let sessionModel = diagnostics.sessionModel ?? ""
         let isSonioxActiveEngine =
@@ -685,15 +734,15 @@ public final class SessionConnectionStore {
             activeEngineId == "soniox-direct" ||
             sessionModel.hasPrefix("soniox-stt-rt-v6")
         let isSonioxRequestedModel =
-            currentSettings.liveModel == .sonioxStsV6 ||
-            currentSettings.liveModel == .sonioxGeminiPolish ||
-            currentSettings.liveModel == .sonioxDirect
+            effectiveModel == .sonioxStsV6 ||
+            effectiveModel == .sonioxGeminiPolish ||
+            effectiveModel == .sonioxDirect
         let sonioxEligible = isSonioxActiveEngine
             || (activeEngineId.isEmpty && sessionModel.isEmpty && isSonioxRequestedModel)
         cfg.isSonioxIdlePauseEligible = liveMode == "auto" && sonioxEligible
         cfg.idleSilencePauseMs = devSettings.enabled
             ? max(0, devSettings.client.idleSilencePauseMs)
-            : 15_000
+            : 8_000
 
         if devSettings.enabled {
             let c = devSettings.client
@@ -701,11 +750,18 @@ public final class SessionConnectionStore {
             cfg.voiceProcessingAGC = c.voiceProcessingAGC
             cfg.neuralVadEnabled = c.neuralVadEnabled
             cfg.ambientSoundAnalysisEnabled = c.ambientSoundAnalysisEnabled
-            cfg.highPassCutoffHz = c.highPassCutoffHz
+            let cutoff = c.highPassCutoffHz.isFinite ? c.highPassCutoffHz : 65
+            cfg.highPassCutoffHz = max(40, min(250, cutoff))
             switch c.whisperSafeMode {
             case "off": cfg.whisperSafe = false
             case "on": cfg.whisperSafe = true
-            default: cfg.whisperSafe = !diagnostics.isAmbientNoisy
+            default:
+                // Keep far-field tabletop speakerphone capture on the soft-voice
+                // whisper-safe thresholds; restaurant noise must not flip auto off
+                // and jump thresholds 5.5×.
+                cfg.whisperSafe = audioRoute.effectiveProfile == .tabletopSpeakerphone
+                    ? true
+                    : !diagnostics.isAmbientNoisy
             }
             cfg.outputBusGain = c.outputBusGain
             cfg.ttsOnsetRampMs = c.ttsOnsetRampMs
@@ -765,7 +821,7 @@ public final class SessionConnectionStore {
         let effectiveSimultaneous = currentSettings.simultaneousSpeech
             && currentSettings.autoPlayAudio
             && (liveMode ?? "auto") == "auto"
-            && currentSettings.liveModel.supportsSimultaneousSpeech
+            && effectiveModel.supportsSimultaneousSpeech
             && !isSimultaneousEchoHoldActive
             && (effectiveAec || isIsolatedEarbudRoute)
         if effectiveSimultaneous {
@@ -785,6 +841,51 @@ public final class SessionConnectionStore {
         diagnostics.dualRouteSplitActive = cfg.dualRouteSplitActive || cfg.stereoEarbudSplitActive
         diagnostics.simultaneousActive = effectiveSimultaneous
         audioEngine.updateConfig(cfg)
+        refreshVoiceIsolationWarning()
+    }
+
+    // MARK: - Tabletop Voice Isolation Warning
+
+    /// Pure predicate for the tabletop/car Auto Live Voice Isolation warning banner.
+    public static func shouldShowVoiceIsolationWarning(
+        liveMode: String?,
+        profile: KhuuAudioProfile,
+        microphoneMode: AVCaptureDevice.MicrophoneMode,
+        dismissed: Bool = false
+    ) -> Bool {
+        guard !dismissed, liveMode == "auto", microphoneMode == .voiceIsolation else {
+            return false
+        }
+        return profile == .tabletopSpeakerphone || profile == .carAudio
+    }
+
+    public var shouldShowVoiceIsolationWarning: Bool {
+        // Touch the observable mirror so SwiftUI re-evaluates when refresh runs.
+        _ = voiceIsolationWarningActive
+        return Self.shouldShowVoiceIsolationWarning(
+            liveMode: liveMode,
+            profile: audioRoute.effectiveProfile,
+            microphoneMode: audioRoute.effectiveMicrophoneMode,
+            dismissed: voiceIsolationWarningDismissed
+        )
+    }
+
+    func dismissVoiceIsolationWarning() {
+        voiceIsolationWarningDismissed = true
+    }
+
+    func refreshVoiceIsolationWarning() {
+        let applicable = Self.shouldShowVoiceIsolationWarning(
+            liveMode: liveMode,
+            profile: audioRoute.effectiveProfile,
+            microphoneMode: audioRoute.effectiveMicrophoneMode
+        )
+        if voiceIsolationWarningActive != applicable {
+            voiceIsolationWarningActive = applicable
+        }
+        if !applicable, voiceIsolationWarningDismissed {
+            voiceIsolationWarningDismissed = false
+        }
     }
 
     func handleAudioRouteDidChange() {

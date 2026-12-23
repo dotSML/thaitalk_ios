@@ -171,9 +171,148 @@ struct LanguageResolverAndLifecycleTests {
             partner: .et,
             speaker: nil
         )
-        // Non-Thai mismatched hint pairs normalize through script detection instead of
-        // passing through arbitrary et->en directions.
+        // Complete distinct metadata hint pairs are trusted as-is when both sides are
+        // non-Thai (et->en pair preserved instead of falling through to script detection).
         #expect(nonThaiPair.source == .et)
-        #expect(nonThaiPair.target == .th)
+        #expect(nonThaiPair.target == .en)
+    }
+
+    @Test("Single-sided hints are ignored when script evidence exists; both hints must be distinct")
+    func completeHintPairRequirement() {
+        let ignoredSingle = LiveTurnLanguageResolver.resolveLanguages(
+            input: "Hello",
+            output: "สวัสดี",
+            hintSource: .th,
+            hintTarget: nil,
+            partner: .en,
+            speaker: nil
+        )
+        #expect(ignoredSingle.source == .en)
+        #expect(ignoredSingle.target == .th)
+
+        let ignoredTargetSingle = LiveTurnLanguageResolver.resolveLanguages(
+            input: "Hello",
+            output: "สวัสดี",
+            hintSource: nil,
+            hintTarget: .th,
+            partner: .en,
+            speaker: nil
+        )
+        #expect(ignoredTargetSingle.source == .en)
+        #expect(ignoredTargetSingle.target == .th)
+
+        let distinctThaiPair = LiveTurnLanguageResolver.resolveLanguages(
+            input: "ignored",
+            output: "ignored",
+            hintSource: .en,
+            hintTarget: .th,
+            partner: .et,
+            speaker: nil
+        )
+        #expect(distinctThaiPair.source == .et)
+        #expect(distinctThaiPair.target == .th)
+    }
+
+    @Test("Latin scalar classification matches the narrow TS liveTranscriptLogic set")
+    func narrowLatinScalarClassification() {
+        // Non-Estonian Latin diacritics (é/ñ) are ignored like TS LATIN_CHAR_REGEX.
+        #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("กé", partner: .en) == .th)
+        #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("Töö öö õõ üü ก", partner: .et) == .et)
+        #expect(LiveTurnLanguageResolver.hasLetters("กé"))
+        #expect(!LiveTurnLanguageResolver.hasLetters("éñ ฿๕๐"))
+    }
+}
+
+@Suite("Speaker memory correction pair extraction and Thai vocabulary safety")
+struct SpeakerMemoryCorrectionPairTests {
+    @Test("extractCorrectionPair isolates the narrowest changed word or phrase")
+    func correctionPairIsolation() {
+        let english = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "Hey Laura, are you ready?",
+            correctedText: "Hey Laur, are you ready?"
+        )
+        #expect(english?.heard == "Laura")
+        #expect(english?.meant == "Laur")
+
+        let englishPhrase = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "Let us eat at Tonkatsu",
+            correctedText: "Let us eat at Thonglor"
+        )
+        #expect(englishPhrase?.heard == "Tonkatsu")
+        #expect(englishPhrase?.meant == "Thonglor")
+
+        let thai = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "พอยหิวไหม",
+            correctedText: "พลอยหิวไหม"
+        )
+        #expect(thai?.heard == "พอย")
+        #expect(thai?.meant == "พลอย")
+
+        let longThai = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ",
+            correctedText: "วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ"
+        )
+        #expect(longThai?.heard == "พอย")
+        #expect(longThai?.meant == "พลอย")
+
+        let compoundThai = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "ไปทองรอกันไหม",
+            correctedText: "ไปทองหล่อกันไหม"
+        )
+        #expect(compoundThai?.heard == "ทองรอ")
+        #expect(compoundThai?.meant == "ทองหล่อ")
+
+        #expect(SpeakerMemoryLogic.extractCorrectionPair(originalText: "Same sentence", correctedText: "same sentence") == nil)
+        #expect(SpeakerMemoryLogic.extractCorrectionPair(originalText: "...", correctedText: "?") == nil)
+        #expect(SpeakerMemoryLogic.extractCorrectionPair(originalText: "Hello!", correctedText: "Hello?") == nil)
+    }
+
+    @Test("unspaced Thai sentences are never promoted into vocabulary or ASR context terms")
+    func thaiSentencesRejectedFromVocabulary() {
+        let sentence = "เราไปกินข้าวกันที่ร้านนะครับ"
+        #expect(sentence.unicodeScalars.count > 16)
+        let shortSentence = "กินข้าวหรือยัง"
+        #expect(shortSentence.unicodeScalars.count <= 16)
+
+        let record = SpeakerMemoryLogic.recordCorrection(
+            SpeakerMemoryLogic.createEmptySpeakerMemory(),
+            heard: "wrong",
+            meant: sentence,
+            lang: .th
+        )
+        #expect(record.vocabulary.isEmpty)
+        #expect(record.corrections.first?.meant == sentence)
+
+        let added = SpeakerMemoryLogic.addVocabularyTerm(
+            SpeakerMemoryLogic.createEmptySpeakerMemory(),
+            sentence
+        )
+        #expect(added.vocabulary.isEmpty)
+
+        let shortContext = SpeakerMemoryLogic.recordCorrection(
+            SpeakerMemoryLogic.createEmptySpeakerMemory(),
+            heard: "wrong",
+            meant: shortSentence,
+            lang: .th
+        )
+        #expect(shortContext.vocabulary.isEmpty)
+        #expect(SpeakerMemoryLogic.addVocabularyTerm(SpeakerMemoryLogic.createEmptySpeakerMemory(), shortSentence).vocabulary.isEmpty)
+
+        let legacy = SpeakerMemory(
+            vocabulary: [sentence, "Khao Soi"],
+            corrections: [LearnedCorrection(id: "c1", heard: "wrong", meant: sentence, lang: .th)]
+        )
+        let extracted = SpeakerMemoryLogic.extractLearnedVocabForAsr(legacy)
+        #expect(!extracted.contains(sentence))
+        #expect(extracted.contains("Khao Soi"))
+
+        // Short single Thai terms remain valid vocabulary.
+        let short = SpeakerMemoryLogic.recordCorrection(
+            SpeakerMemoryLogic.createEmptySpeakerMemory(),
+            heard: "Sawasdee",
+            meant: "ส้มตำ",
+            lang: .th
+        )
+        #expect(short.vocabulary == ["ส้มตำ"])
     }
 }

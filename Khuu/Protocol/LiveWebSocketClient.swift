@@ -113,6 +113,8 @@ public protocol LiveWebSocketProviding: AnyObject, Sendable {
     var onReconnecting: (@Sendable (Int) -> Void)? { get set }
     var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)? { get set }
     var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? { get set }
+    /// Latest server-assigned zero-PII session correlation token (`ready.sid`), if any.
+    var currentSessionId: String? { get }
 
     func connect(options: LiveSessionStartOptions)
     func disconnect()
@@ -154,6 +156,8 @@ public extension LiveWebSocketProviding {
         .empty
     }
 
+    var currentSessionId: String? { nil }
+
     /// Default raw-PCM send: falls back to the JSON v1 audio frame for test/fake providers.
     func sendAudioPCM16(_ pcm16LE: Data) {
         guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
@@ -173,6 +177,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     private static let maxBufferedAudioDurationMs = ManualTurnResilience.reconnectAudioMaxDurationMs
     private static let livenessProbeRecentFrameWindowSeconds: Double = 5.0
     private static let livenessProbeTimeoutSeconds: Double = 3.5
+    internal static let networkHandoffAudioKeepMs: Double = 300.0
 
     private struct State: Sendable {
         var task: URLSessionWebSocketTask?
@@ -190,6 +195,8 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
         var reconnectAttempt: Int = 0
         var reconnectSleepTask: Task<Void, Never>?
+        var deferredReconnectTask: Task<Void, Never>?
+        var currentSessionId: String?
         var connectedAtUptime: TimeInterval = 0
         var socketOpenedAtUptime: TimeInterval = 0
         var awaitingReady: Bool = false
@@ -259,6 +266,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
     public var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)? {
         get { lock.withLock { $0.optionsProvider } }
         set { lock.withLock { $0.optionsProvider = newValue } }
+    }
+
+    public var currentSessionId: String? {
+        lock.withLock { $0.currentSessionId }
     }
 
     public func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
@@ -377,6 +388,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingReady = false
             state.lastForceReconnectUptime = 0
             state.lastServerErrorMessage = nil
+            state.deferredReconnectTask?.cancel()
+            state.deferredReconnectTask = nil
+            state.currentSessionId = nil
             state.awaitingPongSinceUptime = nil
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
@@ -454,6 +468,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.lastPingSentUptime = 0
             state.inFlightSends = 0
             state.handshakePending = false
+            state.deferredReconnectTask?.cancel()
+            state.deferredReconnectTask = nil
+            state.currentSessionId = nil
             state.outboundBuffer.reset()
             state.inFlightFrames.removeAll(keepingCapacity: false)
             state.binaryAudioNegotiated = false
@@ -512,6 +529,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingReady = false
             state.lastServerErrorMessage = nil
             state.lastFrameReceivedUptime = 0
+            state.deferredReconnectTask?.cancel()
+            state.deferredReconnectTask = nil
+            state.currentSessionId = nil
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
             state.recoveryPhase = .reconnecting
@@ -536,21 +556,35 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         forceReconnect(reason: .userRequested)
     }
 
+    private struct ForceReconnectPlan {
+        let deferredSeconds: Double?
+        let options: LiveSessionStartOptions?
+        let generation: UInt64
+        let oldTask: URLSessionWebSocketTask?
+        let oldRecv: Task<Void, Never>?
+        let oldPing: Task<Void, Never>?
+        let oldWatchdog: Task<Void, Never>?
+        let oldSleep: Task<Void, Never>?
+        let oldLiveness: Task<Void, Never>?
+        let onReconnecting: (@Sendable (Int) -> Void)?
+    }
+
     public func forceReconnect(reason: LiveReconnectReason) {
-        let info: (
-            LiveSessionStartOptions,
-            UInt64,
-            URLSessionWebSocketTask?,
-            Task<Void, Never>?,
-            Task<Void, Never>?,
-            Task<Void, Never>?,
-            Task<Void, Never>?,
-            Task<Void, Never>?,
-            (@Sendable (Int) -> Void)?
-        )? = lock.withLock { state in
+        let plan: ForceReconnectPlan = lock.withLock { state in
             guard !state.isExplicitlyClosed,
                   let fallback = state.lastOptions else {
-                return nil
+                return ForceReconnectPlan(
+                    deferredSeconds: nil,
+                    options: nil,
+                    generation: state.activeGeneration,
+                    oldTask: nil,
+                    oldRecv: nil,
+                    oldPing: nil,
+                    oldWatchdog: nil,
+                    oldSleep: nil,
+                    oldLiveness: nil,
+                    onReconnecting: nil
+                )
             }
             let opts = state.optionsProvider?() ?? fallback
             let sampleRateChanged = state.lastSocketInputSampleRate != 0
@@ -572,12 +606,49 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             case .userRequested, .watchdog:
                 cooldownSeconds = WebSocketReconnectPolicy.forceReconnectCooldownSeconds
             }
-            guard bypassCooldown || WebSocketReconnectPolicy.shouldAllowForceReconnect(
+            let allowed = bypassCooldown || WebSocketReconnectPolicy.shouldAllowForceReconnect(
                 lastForceReconnectUptime: state.lastForceReconnectUptime,
                 nowUptime: nowUptime,
                 cooldownSeconds: cooldownSeconds
-            ) else { return nil }
+            )
+            guard allowed else {
+                // A path transition landing inside the cooldown window must not be
+                // silently dropped: schedule a deferred reconnect for when it expires.
+                if reason == .networkChanged {
+                    let elapsed = max(0, nowUptime - state.lastForceReconnectUptime)
+                    let remaining = max(0, cooldownSeconds - elapsed)
+                    if remaining > 0 {
+                        return ForceReconnectPlan(
+                            deferredSeconds: remaining,
+                            options: nil,
+                            generation: state.activeGeneration,
+                            oldTask: nil,
+                            oldRecv: nil,
+                            oldPing: nil,
+                            oldWatchdog: nil,
+                            oldSleep: nil,
+                            oldLiveness: nil,
+                            onReconnecting: nil
+                        )
+                    }
+                }
+                return ForceReconnectPlan(
+                    deferredSeconds: nil,
+                    options: nil,
+                    generation: state.activeGeneration,
+                    oldTask: nil,
+                    oldRecv: nil,
+                    oldPing: nil,
+                    oldWatchdog: nil,
+                    oldSleep: nil,
+                    oldLiveness: nil,
+                    onReconnecting: nil
+                )
+            }
             state.lastForceReconnectUptime = nowUptime
+            state.deferredReconnectTask?.cancel()
+            state.deferredReconnectTask = nil
+            state.currentSessionId = nil
             state.lastOptions = opts
             state.connectedAtUptime = 0
             state.socketOpenedAtUptime = 0
@@ -607,6 +678,11 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 state.turnReplayGuard.reset()
             } else {
                 Self.requeueInFlightFramesLocked(&state)
+                if reason == .networkChanged {
+                    // Wi-Fi ↔ 5G handoff starts a brand-new server session: never replay
+                    // stale pre-handoff PCM, keep only the newest 300 ms of buffered audio.
+                    Self.pruneStaleBufferedAudioLocked(&state, keepMs: Self.networkHandoffAudioKeepMs)
+                }
             }
             state.inFlightSends = 0
             state.handshakePending = false
@@ -614,36 +690,93 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.recoveryPhase = .reconnecting
             state.recoveryMessage = nil
             state.activeGeneration &+= 1
-            return (
-                opts,
-                state.activeGeneration,
-                oldTask,
-                oldRecv,
-                oldPing,
-                oldWatchdog,
-                oldSleep,
-                oldLiveness,
-                state.onReconnecting
+            return ForceReconnectPlan(
+                deferredSeconds: nil,
+                options: opts,
+                generation: state.activeGeneration,
+                oldTask: oldTask,
+                oldRecv: oldRecv,
+                oldPing: oldPing,
+                oldWatchdog: oldWatchdog,
+                oldSleep: oldSleep,
+                oldLiveness: oldLiveness,
+                onReconnecting: state.onReconnecting
             )
         }
-        guard let (opts, gen, oldTask, oldRecv, oldPing, oldWatchdog, oldSleep, oldLiveness, onReconnecting) = info else {
+        if let deferredSeconds = plan.deferredSeconds {
+            scheduleDeferredNetworkReconnect(after: deferredSeconds)
             return
         }
-        oldSleep?.cancel()
-        oldRecv?.cancel()
-        oldPing?.cancel()
-        oldWatchdog?.cancel()
-        oldLiveness?.cancel()
-        oldTask?.cancel(with: .goingAway, reason: nil)
+        guard let opts = plan.options else { return }
+        let gen = plan.generation
+        plan.oldSleep?.cancel()
+        plan.oldRecv?.cancel()
+        plan.oldPing?.cancel()
+        plan.oldWatchdog?.cancel()
+        plan.oldLiveness?.cancel()
+        plan.oldTask?.cancel(with: .goingAway, reason: nil)
         emitRecoverySnapshot(
             Self.recoverySnapshot(phase: .reconnecting, attempt: 1),
             generation: gen
         )
         if isGenerationCurrent(gen, requireOpen: true) {
-            onReconnecting?(1)
+            plan.onReconnecting?(1)
         }
         logger.notice("Live WS force reconnect (reason=\(reason.rawValue, privacy: .public))")
         openSocket(options: opts, generation: gen)
+    }
+
+    private func scheduleDeferredNetworkReconnect(after seconds: Double) {
+        let task = Task<Void, Never> { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.01, seconds) + 0.02))
+            guard !Task.isCancelled, let self else { return }
+            self.lock.withLock { state in
+                state.deferredReconnectTask = nil
+            }
+            self.forceReconnect(reason: .networkChanged)
+        }
+        let stored = lock.withLock { state -> Bool in
+            guard !state.isExplicitlyClosed else { return false }
+            guard state.deferredReconnectTask == nil else { return false }
+            state.deferredReconnectTask = task
+            return true
+        }
+        if !stored {
+            task.cancel()
+        }
+    }
+
+    /// Drops stale buffered audio older than `keepMs` (FIFO oldest-first) while preserving
+    /// control/turn-boundary frames and the newest replayable tail.
+    internal static func pruneStaleAudioFrames(
+        _ frames: [BufferedOutboundFrame],
+        keepMs: Double = LiveWebSocketClient.networkHandoffAudioKeepMs
+    ) -> [BufferedOutboundFrame] {
+        let totalAudioMs = frames.reduce(0.0) { total, frame in
+            total + (frame.isAudio ? frame.durationMs : 0)
+        }
+        guard totalAudioMs > keepMs else { return frames }
+        var remainingAudioMs = totalAudioMs
+        var kept: [BufferedOutboundFrame] = []
+        kept.reserveCapacity(frames.count)
+        for frame in frames {
+            if frame.isAudio, remainingAudioMs > keepMs {
+                remainingAudioMs -= frame.durationMs
+                continue
+            }
+            kept.append(frame)
+        }
+        return kept
+    }
+
+    private static func pruneStaleBufferedAudioLocked(
+        _ state: inout State,
+        keepMs: Double
+    ) {
+        let frames = state.outboundBuffer.drain()
+        guard !frames.isEmpty else { return }
+        let kept = pruneStaleAudioFrames(frames, keepMs: keepMs)
+        state.outboundBuffer.prepend(contentsOf: kept)
     }
 
     /// Foreground/network-resume liveness probe: skips healthy sockets that recently received
@@ -842,12 +975,12 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                let template = Self.binaryAudioTemplate(
                    pcm16LE: pcm,
                    sampleRate: snapshot.sampleRate
+               ),
+               enqueueNegotiatedAudioTemplate(
+                   template,
+                   pcmByteCount: pcm.count,
+                   expectedSampleRate: snapshot.sampleRate
                ) {
-                enqueueNegotiatedAudioTemplate(
-                    template,
-                    pcmByteCount: pcm.count,
-                    expectedSampleRate: snapshot.sampleRate
-                )
                 return
             }
             guard let text = try? frame.encodeJSON(), !text.isEmpty else { return }
@@ -877,28 +1010,41 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         let snapshot = sendPathSnapshot()
         guard !snapshot.isClosed, snapshot.canBuffer else { return }
         if snapshot.binaryNegotiated,
-           let template = Self.binaryAudioTemplate(pcm16LE: pcm16LE, sampleRate: snapshot.sampleRate) {
-            enqueueNegotiatedAudioTemplate(
-                template,
-                pcmByteCount: pcm16LE.count,
-                expectedSampleRate: snapshot.sampleRate
-            )
+           let template = Self.binaryAudioTemplate(pcm16LE: pcm16LE, sampleRate: snapshot.sampleRate),
+           enqueueNegotiatedAudioTemplate(
+               template,
+               pcmByteCount: pcm16LE.count,
+               expectedSampleRate: snapshot.sampleRate
+           ) {
             return
         }
+        // Binary negotiation or sample rate changed concurrently with framing: fall back
+        // to the JSON v1 audio frame instead of silently dropping this PCM chunk.
         guard let base64 = PCMCodec.base64PCM16(fromPCM16Data: pcm16LE) else { return }
         send(.audio(base64Pcm: base64))
     }
 
+    /// Returns `true` when the KPA1 template was accepted into the outbound buffer;
+    /// `false` when binary negotiation/sample-rate changed concurrently so callers can
+    /// fall back to the JSON v1 base64 audio frame instead of dropping audio.
+    @discardableResult
     private func enqueueNegotiatedAudioTemplate(
         _ template: Data,
         pcmByteCount: Int,
         expectedSampleRate: Int
-    ) {
+    ) -> Bool {
         let durationMs = Self.pcm16DurationMs(byteCount: pcmByteCount, sampleRate: expectedSampleRate)
-        let target: (TaskBox, UInt64, BufferedOutboundFrame, Bool)? = lock.withLock { state in
-            guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else { return nil }
+        let outcome: (
+            accepted: Bool,
+            transmit: (TaskBox, UInt64, BufferedOutboundFrame, Bool)?
+        ) = lock.withLock { state in
+            guard !state.isExplicitlyClosed, Self.canBufferLocked(state) else {
+                return (false, nil)
+            }
             guard state.binaryAudioNegotiated,
-                  Self.currentSampleRateLocked(state) == expectedSampleRate else { return nil }
+                  Self.currentSampleRateLocked(state) == expectedSampleRate else {
+                return (false, nil)
+            }
             let nextSequence = state.nextBinaryAudioSequence &+ 1
             state.nextBinaryAudioSequence = nextSequence
             var frameData = template
@@ -913,11 +1059,17 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                 binaryPayload: frameData
             )
             state.outboundBuffer.append(buffered)
-            guard let task = state.task, !state.handshakePending else { return nil }
-            return Self.dequeueFrameLocked(&state, task: task, generation: state.activeGeneration)
+            guard let task = state.task, !state.handshakePending else {
+                return (true, nil)
+            }
+            let next = Self.dequeueFrameLocked(&state, task: task, generation: state.activeGeneration)
+            return (true, next)
         }
-        guard let (box, gen, buffered, useBinary) = target else { return }
-        transmit(buffered, box: box, generation: gen, useBinary: useBinary)
+        guard outcome.accepted else { return false }
+        if let (box, gen, buffered, useBinary) = outcome.transmit {
+            transmit(buffered, box: box, generation: gen, useBinary: useBinary)
+        }
+        return true
     }
 
     private func enqueueJSONAudioFrame(_ text: String, durationMs: Double) {
@@ -1124,6 +1276,10 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         LiveBinaryAudioFrame.readyNegotiatesBinaryAudio(from: data)
     }
 
+    internal static func readySessionId(from data: Data) -> String? {
+        ServerLiveFrame.readySessionId(from: data)
+    }
+
     internal static func readyNegotiatesBinaryTts(from data: Data) -> Bool {
         LiveBinaryTtsFrame.readyNegotiatesBinaryTts(from: data)
     }
@@ -1190,6 +1346,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.handshakePending = true
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false
+            state.currentSessionId = nil
             // A new socket is a new server bridge/turn-id session; stale replay signatures
             // from the previous connection must not suppress its first legitimate turn.
             state.turnReplayGuard.reset()
@@ -1360,12 +1517,15 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
 
                 let readyBinaryAudioNegotiated: Bool
                 let readyBinaryTtsNegotiated: Bool
+                let readySessionId: String?
                 if case .ready = frame {
                     readyBinaryAudioNegotiated = Self.readyNegotiatesBinaryAudio(from: data)
                     readyBinaryTtsNegotiated = Self.readyNegotiatesBinaryTts(from: data)
+                    readySessionId = Self.readySessionId(from: data)
                 } else {
                     readyBinaryAudioNegotiated = false
                     readyBinaryTtsNegotiated = false
+                    readySessionId = nil
                 }
 
                 struct InboundDecision {
@@ -1397,6 +1557,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
                         state.lastServerErrorMessage = nil
                         state.recoveryPhase = .connected
                         state.recoveryMessage = nil
+                        state.currentSessionId = readySessionId
                         state.binaryAudioNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
                             && readyBinaryAudioNegotiated
                         state.binaryTtsNegotiated = (state.lastOptions?.binaryAudioEnabled == true)
@@ -1644,6 +1805,9 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
             state.awaitingPongSinceUptime = nil
             state.awaitingReady = false
             state.socketOpenedAtUptime = 0
+            state.deferredReconnectTask?.cancel()
+            state.deferredReconnectTask = nil
+            state.currentSessionId = nil
             state.inFlightSends = 0
             state.binaryAudioNegotiated = false
             state.binaryTtsNegotiated = false

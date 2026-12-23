@@ -23,6 +23,7 @@ public final class NetworkMonitor {
 
     public var isOnline: Bool { isConnected }
     public var onBecameOnline: (() -> Void)?
+    public var onBecameOffline: (() -> Void)?
     public var onInterfaceChanged: ((NetworkInterfaceKind) -> Void)?
     public var onForegroundResume: (() -> Void)?
 
@@ -116,6 +117,13 @@ public final class NetworkMonitor {
         pathSequence &+= 1
         let seq = pathSequence
         debounceTask?.cancel()
+        debounceTask = nil
+        // Cold-start path snapshot applies immediately so the first socket/UI decision
+        // never waits out the 350 ms handoff debounce.
+        if !hasReceivedInitialPath {
+            applyPath(snapshot)
+            return
+        }
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled, let self, self.pathSequence == seq else { return }
@@ -135,7 +143,9 @@ public final class NetworkMonitor {
 
         guard !isFirstPath else { return }
 
-        if !wasConnected && snapshot.satisfied {
+        if wasConnected && !snapshot.satisfied {
+            onBecameOffline?()
+        } else if !wasConnected && snapshot.satisfied {
             onBecameOnline?()
         } else if wasConnected && snapshot.satisfied &&
                     (prevKind != snapshot.kind ||
@@ -151,6 +161,19 @@ public final class NetworkMonitor {
         primaryInterfaceName: String
     ) {
         applyPath(PathSnapshot(
+            satisfied: satisfied,
+            kind: kind,
+            primaryInterfaceName: primaryInterfaceName
+        ))
+    }
+
+    /// Test seam: routes through the real initial-path immediate / subsequent-path debounce scheduler.
+    internal func ingestPathSnapshotForTesting(
+        satisfied: Bool,
+        kind: NetworkInterfaceKind,
+        primaryInterfaceName: String
+    ) {
+        enqueuePathUpdate(PathSnapshot(
             satisfied: satisfied,
             kind: kind,
             primaryInterfaceName: primaryInterfaceName

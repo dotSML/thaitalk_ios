@@ -98,6 +98,38 @@ public struct FaceToFaceScreen: View {
                 .frame(width: paneWidth)
                 .id(bottomLang)
             }
+            .overlay(alignment: .top) {
+                if vm.sessionConnection.shouldShowVoiceIsolationWarning {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.footnote.weight(.bold))
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Voice Isolation is on")
+                                .font(.footnote.weight(.bold))
+                            Text(SessionConnectionStore.tabletopVoiceIsolationWarningMessage)
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            vm.dismissVoiceIsolationWarning()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.title3)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss Voice Isolation warning")
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(KhuuTheme.warningFill(colorScheme), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .accessibilityElement(children: .combine)
+                }
+            }
             .overlay(alignment: .center) {
                 if Self.shouldShowReconnectingBanner(liveState: vm.sessionConnection.liveState, isStreamStalled: vm.sessionConnection.isStreamStalled) {
                     let reconnectText = PaneCopy.make(pane: bottomLang, partner: vm.settings.partnerLanguage).reconnecting

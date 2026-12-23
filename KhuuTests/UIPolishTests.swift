@@ -1,3 +1,5 @@
+import AVFoundation
+import Foundation
 import KhuuCore
 import UIKit
 import XCTest
@@ -389,7 +391,7 @@ final class UIPolishTests: XCTestCase {
         let maxSteps = (d.echoDecayMaxMs - DevSettingCatalog.echoDecayMaxRange.lowerBound) / DevSettingCatalog.echoDecayMaxStep
         XCTAssertEqual(maxSteps.rounded(), maxSteps, accuracy: 1e-6)
 
-        XCTAssertEqual(ServerDevConfig.defaultMaxEndpointDelayMs, 1700)
+        XCTAssertEqual(ServerDevConfig.defaultMaxEndpointDelayMs, 1500)
         XCTAssertFalse(ServerDevConfig.defaultEmitTurnTelemetry)
         XCTAssertTrue(ServerDevConfig.supportedSonioxRegions.contains("eu"))
         XCTAssertTrue(ServerDevConfig.supportedSonioxRegions.contains("global"))
@@ -675,5 +677,91 @@ final class UIPolishTests: XCTestCase {
         XCTAssertEqual(current?.current ?? -1, 3)
         XCTAssertEqual(current?.total ?? -1, 5)
         XCTAssertEqual(PartnerStatusActionsView.positionLabel(turnCount: 5, selectedIndexFromEnd: 2), "3/5")
+    }
+
+    func testSprint25DevDefaultsAreNotShadowedByLegacyValues() throws {
+        let client = ClientDevConfig()
+        XCTAssertEqual(client.speechGateIdleRmsMin, 0.0010, accuracy: 1e-9)
+        XCTAssertEqual(client.speechGatePlaybackRmsMin, 0.0030, accuracy: 1e-9)
+        XCTAssertEqual(client.idleSilencePauseMs, 8_000, accuracy: 0.001)
+        XCTAssertEqual(client.ttsOnsetRampMs, 20, accuracy: 0.001)
+        XCTAssertEqual(ServerDevConfig.defaultMaxEndpointDelayMs, 1500)
+
+        let decoded = try JSONDecoder().decode(ClientDevConfig.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.speechGateIdleRmsMin, 0.0010, accuracy: 1e-9)
+        XCTAssertEqual(decoded.speechGatePlaybackRmsMin, 0.0030, accuracy: 1e-9)
+        XCTAssertEqual(decoded.idleSilencePauseMs, 8_000, accuracy: 0.001)
+        XCTAssertEqual(decoded.ttsOnsetRampMs, 20, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testNetworkMonitorOfflineTransitionFiresOnBecameOffline() {
+        let monitor = NetworkMonitor()
+        var onlineCount = 0
+        var offlineCount = 0
+        monitor.onBecameOnline = { onlineCount += 1 }
+        monitor.onBecameOffline = { offlineCount += 1 }
+
+        monitor.applyPathSnapshotForTesting(satisfied: true, kind: .wifi, primaryInterfaceName: "en0")
+        monitor.applyPathSnapshotForTesting(satisfied: false, kind: .offline, primaryInterfaceName: "")
+        monitor.applyPathSnapshotForTesting(satisfied: false, kind: .offline, primaryInterfaceName: "")
+
+        XCTAssertEqual(offlineCount, 1)
+        XCTAssertEqual(onlineCount, 0)
+
+        monitor.applyPathSnapshotForTesting(satisfied: true, kind: .cellular, primaryInterfaceName: "pdp_ip0")
+        XCTAssertEqual(onlineCount, 1)
+    }
+
+    @MainActor
+    func testNetworkMonitorInitialPathAppliesImmediatelyWithoutDebounce() {
+        let monitor = NetworkMonitor()
+        XCTAssertFalse(monitor.hasReceivedInitialPath)
+        monitor.ingestPathSnapshotForTesting(satisfied: true, kind: .wifi, primaryInterfaceName: "en0")
+        XCTAssertTrue(monitor.hasReceivedInitialPath)
+        XCTAssertTrue(monitor.isConnected)
+        XCTAssertEqual(monitor.interfaceKind, .wifi)
+        XCTAssertEqual(monitor.primaryInterfaceName, "en0")
+    }
+
+    func testTabletopVoiceIsolationWarningPredicateAndDismissalCopy() {
+        XCTAssertTrue(
+            SessionConnectionStore.shouldShowVoiceIsolationWarning(
+                liveMode: "auto",
+                profile: .tabletopSpeakerphone,
+                microphoneMode: .voiceIsolation
+            )
+        )
+        XCTAssertTrue(
+            SessionConnectionStore.shouldShowVoiceIsolationWarning(
+                liveMode: "auto",
+                profile: .carAudio,
+                microphoneMode: .voiceIsolation
+            )
+        )
+        XCTAssertFalse(
+            SessionConnectionStore.shouldShowVoiceIsolationWarning(
+                liveMode: "manual",
+                profile: .tabletopSpeakerphone,
+                microphoneMode: .voiceIsolation
+            )
+        )
+        XCTAssertFalse(
+            SessionConnectionStore.shouldShowVoiceIsolationWarning(
+                liveMode: "auto",
+                profile: .tabletopSpeakerphone,
+                microphoneMode: .standard
+            )
+        )
+        XCTAssertFalse(
+            SessionConnectionStore.shouldShowVoiceIsolationWarning(
+                liveMode: "auto",
+                profile: .tabletopSpeakerphone,
+                microphoneMode: .voiceIsolation,
+                dismissed: true
+            )
+        )
+        XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Control Center"))
+        XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Standard"))
     }
 }

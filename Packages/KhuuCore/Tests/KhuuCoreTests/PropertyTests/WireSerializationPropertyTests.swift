@@ -1824,4 +1824,91 @@ struct WireSerializationPropertyTests {
         #expect(tolerantTurn.originalText == "สวัสดี")
         #expect(tolerantTurn.translatedText == "")
     }
+
+    @Test("Additive ready sid parsing stays backward compatible with frozen fixtures")
+    func additiveReadySidParsing() throws {
+        let withSid = Data(#"{"type":"ready","model":"soniox","sid":"ABCD1234"}"#.utf8)
+        #expect(ServerLiveFrame.readySessionId(from: withSid) == "abcd1234")
+        #expect(
+            try ServerLiveFrame.decode(from: withSid)
+                == .ready(model: "soniox", liveModel: nil, liveTts: nil, sttRegion: nil)
+        )
+
+        let alphaSid = Data(#"{"type":"ready","model":"soniox","sid":"abc-123_x"}"#.utf8)
+        #expect(ServerLiveFrame.readySessionId(from: alphaSid) == nil)
+        let tooLong = Data(#"{"type":"ready","model":"soniox","sid":"0123456789abcdef0123456789abcdef0"}"#.utf8)
+        #expect(ServerLiveFrame.readySessionId(from: tooLong) == nil)
+        let nonReady = Data(#"{"type":"pong","sid":"abcd1234"}"#.utf8)
+        #expect(ServerLiveFrame.readySessionId(from: nonReady) == nil)
+        let absent = Data(#"{"type":"ready","model":"soniox"}"#.utf8)
+        #expect(ServerLiveFrame.readySessionId(from: absent) == nil)
+    }
+
+    @Test("Optional STT processing/finalization lag telemetry fields decode losslessly")
+    func additiveSttLagTelemetryFields() throws {
+        let telemetry = try JSONDecoder().decode(
+            LiveTurnTelemetry.self,
+            from: Data(#"{"turnId":9,"sttLagMs":12,"sttProcLagMs":33.5,"sttFinalLagMs":48.25,"dropReason":null}"#.utf8)
+        )
+        #expect(telemetry.sttLagMs == 12)
+        #expect(telemetry.sttProcLagMs == 33.5)
+        #expect(telemetry.sttFinalLagMs == 48.25)
+
+        let encoded = try JSONEncoder().encode(telemetry)
+        let decoded = try JSONDecoder().decode(LiveTurnTelemetry.self, from: encoded)
+        #expect(decoded == telemetry)
+
+        // Malformed field degrades lossily to nil instead of rejecting the turn frame.
+        let malformed = try JSONDecoder().decode(
+            LiveTurnTelemetry.self,
+            from: Data(#"{"turnId":9,"sttProcLagMs":"lag","sttFinalLagMs":48.25}"#.utf8)
+        )
+        #expect(malformed.sttProcLagMs == nil)
+        #expect(malformed.sttFinalLagMs == 48.25)
+    }
+}
+
+@Suite("Playback progress tracker Sprint 25 terminal safety")
+struct LivePlaybackProgressTrackerTerminalTests {
+    @Test("forceFinalize emits terminal audioEnded and removes a pending turn")
+    func forceFinalizePendingTurn() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 4, chunkMs: 300, nowMs: 0, text: "hello")
+        let forced = tracker.forceFinalize(turnId: 4)
+        #expect(forced?.turnId == 4)
+        #expect(forced?.audioEnded == true)
+        #expect(forced?.durationMs == 300)
+        #expect(forced?.text == "hello")
+        #expect(!tracker.hasPendingTurns)
+        #expect(tracker.forceFinalize(turnId: 4) == nil)
+    }
+
+    @Test("drainAllAsEnded finalizes every pending turn in FIFO order")
+    func drainAllAsEndedFIFO() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 1, chunkMs: 200, nowMs: 0, text: "one")
+        tracker.recordChunk(turnId: 2, chunkMs: 400, nowMs: 0, text: "two")
+        tracker.markStreamCompleted(turnId: 1)
+        let ended = tracker.drainAllAsEnded()
+        #expect(ended.map(\.turnId) == [1, 2])
+        #expect(ended.allSatisfy { $0.audioEnded })
+        #expect(ended[0].text == "one")
+        #expect(ended[1].durationMs == 400)
+        #expect(!tracker.hasPendingTurns)
+    }
+
+    @Test("stalled completed chunks finalize after bounded grace when playback never starts")
+    func stalledCompletedChunksFinalizeAfterGrace() {
+        var tracker = LivePlaybackProgressTracker()
+        tracker.recordChunk(turnId: 8, chunkMs: 500, nowMs: 1_000, text: "hello")
+        #expect(tracker.markStreamCompleted(turnId: 8, nowMs: 1_000) == nil)
+        #expect(tracker.tick(nowMs: 1_500).isEmpty)
+        #expect(tracker.hasPendingTurns)
+        let final = tracker.tick(nowMs: 1_000 + LivePlaybackProgressTracker.streamCompletedPlaybackGraceMs)
+        #expect(final.count == 1)
+        #expect(final[0].turnId == 8)
+        #expect(final[0].audioEnded == true)
+        #expect(final[0].text == "hello")
+        #expect(!tracker.hasPendingTurns)
+    }
 }

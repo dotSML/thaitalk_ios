@@ -597,6 +597,9 @@ public final class TranscriptStageStore {
                 tone: settings.defaultTone
             )
             appendTurn(turn)
+            if res.phonetic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enqueueBackgroundPhoneticEnrich(for: turn)
+            }
 
             if sessionConnection.isAutoLiveActive {
                 ws.send(.contextSeed(recentContextMessages(limit: 6)))
