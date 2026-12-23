@@ -745,9 +745,14 @@ export function createWalkieHub(
     roomCleanupIntervalMs > 0
       ? setInterval(() => {
           try {
+            const policy = store.getPolicy();
+            const idleTtlMs = options?.roomMaxIdleMs ?? policy.roomIdleTtlMs;
+            const maxLifetimeMs =
+              options?.roomMaxLifetimeMs ?? policy.roomMaxLifetimeMs;
             const report = store.cleanupExpiredRooms({
-              roomIdleTtlMs: options?.roomMaxIdleMs,
-              roomMaxLifetimeMs: options?.roomMaxLifetimeMs,
+              // Explicit 0 disables room deletion while still expiring stale presence.
+              roomIdleTtlMs: idleTtlMs > 0 ? idleTtlMs : 0,
+              roomMaxLifetimeMs: maxLifetimeMs > 0 ? maxLifetimeMs : 0,
             });
             for (const expired of report.expiredPresence) {
               broadcastToRoom(expired.roomCode, {

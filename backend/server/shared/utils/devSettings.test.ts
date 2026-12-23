@@ -259,10 +259,35 @@ test('sanitizeServerDevConfig validates allowlists, clamps hard caps, supports n
   );
   assert.deepEqual(
     sanitizeServerDevConfig(
-      { geminiTemperature: null, maxEndpointDelayMs: 1700, sonioxRegion: 'global' },
+      { geminiTemperature: null, maxEndpointDelayMs: 1500, sonioxRegion: 'global' },
       { stripDefaults: true }
     ),
     { sonioxRegion: 'global' }
+  );
+});
+
+test('default dev config values match tuned runtime defaults and updated setting descriptions', () => {
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGateIdleRmsMin, 0.001);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.speechGatePlaybackRmsMin, 0.003);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.idleSilencePauseMs, 8_000);
+  assert.equal(DEFAULT_CLIENT_DEV_CONFIG.ttsOnsetRampMs, 20);
+  assert.equal(DEFAULT_SERVER_DEV_CONFIG.maxEndpointDelayMs, 1500);
+
+  const strictSpec = DEV_SETTING_SPECS.find(
+    (spec) => spec.key === 'languageHintsStrict'
+  );
+  assert.ok(strictSpec);
+  assert.equal(
+    strictSpec.description,
+    'auto = strict bilingual hints for all modes (recommended); on = force strict; off = allow all languages'
+  );
+  const regionSpec = DEV_SETTING_SPECS.find(
+    (spec) => spec.key === 'sonioxRegion'
+  );
+  assert.ok(regionSpec && regionSpec.control === 'select');
+  assert.equal(
+    regionSpec.options?.find((opt) => opt.value === 'auto')?.label,
+    'Auto (uses server SONIOX_REGION)'
   );
 });
 

@@ -10,9 +10,10 @@ import { WalkieStore } from './walkieStore.ts';
 
 async function withWalkieServer(
   run: (ctx: { baseUrl: string; wsUrl: string; store: WalkieStore }) => Promise<void>,
-  hubOptions?: Parameters<typeof createWalkieHub>[1]
+  hubOptions?: Parameters<typeof createWalkieHub>[1],
+  storeOptions?: ConstructorParameters<typeof WalkieStore>[1]
 ): Promise<void> {
-  const store = new WalkieStore(':memory:');
+  const store = new WalkieStore(':memory:', storeOptions);
   const hub = createWalkieHub(store, hubOptions);
   const app = express();
   app.use(express.json({ limit: '512kb' }));
@@ -301,7 +302,7 @@ test('Walkie bridge ignores legacy push updates, requires current token for part
       });
       assert.equal(rejoinNoToken.status, 409);
 
-      // Rejoin with valid current partner token rotates the token.
+      // Rejoin with valid current partner token resumes idempotently (same token).
       const rejoinWithToken = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}/join`, {
         method: 'POST',
         headers: {
@@ -315,17 +316,17 @@ test('Walkie bridge ignores legacy push updates, requires current token for part
         }),
       });
       assert.equal(rejoinWithToken.status, 200);
-      const rotated = (await rejoinWithToken.json()) as { memberToken: string };
-      assert.notEqual(rotated.memberToken, joined.memberToken);
+      const resumed = (await rejoinWithToken.json()) as { memberToken: string };
+      assert.equal(resumed.memberToken, joined.memberToken);
 
-      const oldTokenGet = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
+      const partnerGet = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
         headers: { 'X-Walkie-Token': joined.memberToken },
       });
-      assert.equal(oldTokenGet.status, 401);
+      assert.equal(partnerGet.status, 200);
 
       const partnerDelete = await fetch(`${baseUrl}/api/walkie/rooms/${roomCode}`, {
         method: 'DELETE',
-        headers: { 'X-Walkie-Token': rotated.memberToken },
+        headers: { 'X-Walkie-Token': resumed.memberToken },
       });
       assert.equal(partnerDelete.status, 403);
 
@@ -797,7 +798,7 @@ test('Walkie bridge token rotation/revocation invalidates old tokens and enforce
       );
       assert.equal(revokedPartnerGet.status, 401);
 
-      // Revoked partner cannot rejoin an already paired room.
+      // Revoked partner is unpaired and can rejoin cleanly instead of hitting a permanent 409.
       const rejoin = await fetch(
         `${baseUrl}/api/walkie/rooms/${roomCode}/join`,
         {
@@ -813,7 +814,26 @@ test('Walkie bridge token rotation/revocation invalidates old tokens and enforce
           }),
         }
       );
-      assert.equal(rejoin.status, 409);
+      assert.equal(rejoin.status, 200);
+      const rejoined = (await rejoin.json()) as {
+        memberToken: string;
+        room: { memberCount: number; partnerDeviceId: string };
+      };
+      assert.notEqual(rejoined.memberToken, partnerToken);
+      assert.equal(rejoined.room.memberCount, 2);
+      assert.equal(rejoined.room.partnerDeviceId, 'dev_tokroute02');
+
+      const oldRevokedPartnerGet = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': partnerToken } }
+      );
+      assert.equal(oldRevokedPartnerGet.status, 401);
+
+      const newPartnerGet = await fetch(
+        `${baseUrl}/api/walkie/rooms/${roomCode}`,
+        { headers: { 'X-Walkie-Token': rejoined.memberToken } }
+      );
+      assert.equal(newPartnerGet.status, 200);
 
       const creatorStillValid = await fetch(
         `${baseUrl}/api/walkie/rooms/${roomCode}`,
@@ -1032,4 +1052,29 @@ test('Walkie bridge replays same-sender duplicate IDs with 200 and no duplicate 
     if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
     else process.env.KHUU_API_TOKEN = prevToken;
   }
+});
+
+test('Walkie bridge periodic cleanup skips room deletion when TTLs are 0/disabled', async () => {
+  await withWalkieServer(
+    async ({ store }) => {
+      const created = store.createRoom({
+        deviceId: 'dev_keepalive01',
+        displayName: 'Owner',
+        lang: 'en',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.ok(
+        store.getRoomSnapshot(created.room.roomCode),
+        'Room must survive periodic cleanup when both TTLs are disabled'
+      );
+    },
+    { roomCleanupIntervalMs: 15, roomMaxIdleMs: 0, roomMaxLifetimeMs: 0 },
+    {
+      policy: {
+        roomIdleTtlMs: 1,
+        roomMaxLifetimeMs: 1,
+        participantHeartbeatTimeoutMs: 100_000,
+      },
+    }
+  );
 });

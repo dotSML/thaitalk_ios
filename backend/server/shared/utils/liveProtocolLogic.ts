@@ -942,14 +942,14 @@ export class LiveSessionProtocolGuard {
       return { inputs: [] };
     }
 
-    if ('type' in frame && frame.type === 'activityEnd') {
-      if (this.turnMode !== 'manual') {
-        return { inputs: [] };
-      }
-      return this.closeManualActivity();
-    }
-
-    if ('type' in frame && frame.type === 'audioStreamEnd') {
+    // `audioStreamEnd` is the canonical auto-mode flush marker. Older iOS
+    // clients (and manual taps forwarded by newer clients) send `activityEnd`
+    // in Auto Live; treat it as an alias for `audioStreamEnd` so tapping
+    // "Translate Now" always flushes the in-progress turn immediately.
+    if (
+      'type' in frame &&
+      (frame.type === 'activityEnd' || frame.type === 'audioStreamEnd')
+    ) {
       if (this.turnMode === 'manual') {
         return this.closeManualActivity();
       }

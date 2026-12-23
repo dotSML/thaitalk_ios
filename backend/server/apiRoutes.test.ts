@@ -55,8 +55,8 @@ async function withTestServer(
   const app = express();
   app.disable('x-powered-by');
   app.use(securityHeadersMiddleware);
-  app.use('/api/voice-turn', express.json({ limit: '15mb' }));
-  app.use('/api/voices/enroll', express.json({ limit: '10mb' }));
+  app.use('/api/voice-turn', express.json({ limit: '18mb' }));
+  app.use('/api/voices/enroll', express.json({ limit: '16mb' }));
   app.use(express.json({ limit: '512kb' }));
 
   registerApiRoutes(app, {
@@ -360,14 +360,14 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         openrouter: false,
         apple: true,
       });
-      assert.equal(body1.defaultModel, 'soniox_gemini_polish');
+      assert.equal(body1.defaultModel, 'gemini_live_translate');
       assert.deepEqual(body1.models, expectedModels(body1.providers));
-      assert.equal(body1.defaultTts, 'soniox-tts-rt-v2');
+      assert.equal(body1.defaultTts, 'gemini-3.8-tts');
       assert.deepEqual(body1.ttsBackends, [
         { id: 'gemini-3.8-tts', provider: 'gemini', available: true },
         { id: 'soniox-tts-rt-v2', provider: 'soniox', available: false },
       ]);
-      assert.equal(body1.defaultStt, 'soniox-stt-rt-v6');
+      assert.equal(body1.defaultStt, 'gemini-transcribe-live-1');
       assert.deepEqual(body1.sttBackends, [
         {
           id: 'soniox-stt-rt-v6',
@@ -384,7 +384,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
           supportsConfidence: false,
         },
       ]);
-      assert.equal(body1.defaultProModel, 'soniox_gemini_polish');
+      assert.equal(body1.defaultProModel, 'gemini_live_translate');
       assert.deepEqual(body1.proModels, [
         { id: 'gemini-4-helium', provider: 'gemini', available: true },
         { id: 'gemini-4-neon', provider: 'gemini', available: true },
@@ -422,6 +422,7 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
         { id: 'gemini-3.8-tts', provider: 'gemini', available: false },
         { id: 'soniox-tts-rt-v2', provider: 'soniox', available: true },
       ]);
+      assert.equal(body2.defaultStt, 'soniox-stt-rt-v6');
       assert.equal(body2.defaultProModel, 'soniox_gemini_polish');
       assert.deepEqual(body2.proModels, [
         { id: 'gemini-4-helium', provider: 'gemini', available: false },
@@ -475,30 +476,60 @@ test('KHUU_API_TOKEN protects AI routes with Bearer auth while keeping /api/heal
   }
 });
 
-test('POST /api/tts aborts guardrail-violating commentary before synthesis and returns 422', async () => {
-  await withTestServer(async (baseUrl) => {
-    const metaRes = await fetch(`${baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: 'ความหมายแฝงของคำนี้คือความสุภาพและใช้กับผู้ชายในภาษาไทย',
-        targetLang: 'th',
-      }),
-    });
-    assert.equal(metaRes.status, 422);
-    const metaBody = (await metaRes.json()) as { error?: string };
-    assert.match(metaBody.error ?? '', /safety validation/i);
+test('POST /api/tts validates lightweight speakability without 422 false positives on meta phrases', async () => {
+  const synthesizedTexts: string[] = [];
+  await withEnv(
+    { GEMINI_API_KEY: undefined, SONIOX_API_KEY: undefined },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const postTts = (text: string) =>
+            fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text, targetLang: 'th' }),
+            });
+          const phrases = [
+            'Do you speak in Thai?',
+            'Note: remember to buy water before we leave.',
+            'ความหมายแฝงของคำนี้คือความสุภาพและใช้กับผู้ชายในภาษาไทย',
+            'สวัสดีครับ',
+          ];
+          for (const phrase of phrases) {
+            const res = await postTts(phrase);
+            assert.equal(res.status, 200, `Legitimate phrase was rejected: ${phrase}`);
+            const body = (await res.json()) as { audioBase64?: string };
+            assert.equal(body.audioBase64, Buffer.from('OK').toString('base64'));
+          }
 
-    const declinedRes = await fetch(`${baseUrl}/api/tts`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: 'สวัสดีครับ — This phrase carries a warm Thai nuance that softens the greeting.',
-        targetLang: 'th',
-      }),
-    });
-    assert.equal(declinedRes.status, 422);
-  });
+          const controlRes = await postTts('Hello\u0000world');
+          assert.equal(controlRes.status, 400);
+          const controlBody = (await controlRes.json()) as { error?: string };
+          assert.match(controlBody.error ?? '', /control characters/i);
+
+          const longRes = await postTts('a'.repeat(2001));
+          assert.equal(longRes.status, 400);
+
+          const phantomRes = await postTts('amara.org');
+          assert.equal(phantomRes.status, 422);
+          const phantomBody = (await phantomRes.json()) as { error?: string };
+          assert.match(phantomBody.error ?? '', /validation/i);
+        },
+        {
+          synthesizeNativeSpeech: async (params) => {
+            synthesizedTexts.push(params.text);
+            return Buffer.from('OK').toString('base64');
+          },
+        }
+      );
+    }
+  );
+  assert.deepEqual(synthesizedTexts, [
+    'Do you speak in Thai?',
+    'Note: remember to buy water before we leave.',
+    'ความหมายแฝงของคำนี้คือความสุภาพและใช้กับผู้ชายในภาษาไทย',
+    'สวัสดีครับ',
+  ]);
 });
 
 test('production server without KHUU_API_TOKEN fails closed: health 200, ready 503 with reason, protected routes 503', async () => {
@@ -808,6 +839,8 @@ test('API routes record guardrail interventions and translation turn durations',
       const registry = createMetricsRegistry();
       await withTestServer(
         async (baseUrl) => {
+          // Legitimate meta-looking TTS text is no longer 422 guardrail-rejected;
+          // it reaches provider setup and fails fast with 503 because no key is set.
           const ttsRes = await fetch(`${baseUrl}/api/tts`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -816,12 +849,9 @@ test('API routes record guardrail interventions and translation turn durations',
               targetLang: 'th',
             }),
           });
-          assert.equal(ttsRes.status, 422);
+          assert.equal(ttsRes.status, 503);
           let body = registry.render();
-          assert.match(
-            body,
-            /^khuu_guardrail_intervention_total\{action="rejected",provider="gemini",reason="meta_commentary"\} 1$/m
-          );
+          assert.doesNotMatch(body, /^khuu_guardrail_intervention_total\{/m);
 
           // Missing provider configuration fails fast, but the attempted
           // /api/translate and /api/voice-turn turns are still observed.
@@ -1003,6 +1033,171 @@ test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text
     globalThis.fetch = origFetch;
     console.info = origConsoleInfo;
   }
+});
+
+test('POST /api/voice-turn emits zero-PII telemetry on guardrail rejection', async () => {
+  const origFetch = globalThis.fetch;
+  const origConsoleInfo = console.info;
+  const telemetryLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    if (url.includes('/api/')) {
+      return origFetch(input, init);
+    }
+    if (/transcribe/i.test(url)) {
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Hello there' }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    status: 'translated',
+                    source_lang: 'en',
+                    target_lang: 'th',
+                    translation:
+                      'สวัสดีครับ — This phrase carries a warm Thai nuance that softens the greeting.',
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: 'test_guardrail_turn_key',
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voice-turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: 'A'.repeat(64),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(res.status, 422);
+        });
+      }
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    console.info = origConsoleInfo;
+  }
+
+  const lines = telemetryLines.filter((line) => line.includes('"rest_voice_turn"'));
+  assert.ok(lines.length >= 1, 'Expected rest_voice_turn telemetry on guardrail rejection');
+  const event = JSON.parse(lines[lines.length - 1]!.slice('[KhuuTelemetry] '.length)) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(event.event, 'rest_voice_turn');
+  assert.equal(event.src, 'en');
+  assert.equal(event.tgt, 'th');
+  assert.equal(event.status, 'guardrail_rejected');
+  assert.equal(typeof event.reason, 'string');
+  assert.match(String(event.reason), /^[a-z_]+$/);
+  assert.equal(typeof event.transcribeMs, 'number');
+  assert.equal(typeof event.translateMs, 'number');
+  assert.equal(typeof event.ttsMs, 'number');
+  assert.equal(typeof event.totalMs, 'number');
+  assert.equal(event.hasAudio, false);
+  assert.equal('transcript' in event, false);
+  assert.equal('translation' in event, false);
+  assert.equal('audioBase64' in event, false);
+  assert.equal(lines[lines.length - 1]!.includes('Hello there'), false);
+});
+
+test('POST /api/voice-turn emits zero-PII error telemetry on provider failure', async () => {
+  const origConsoleInfo = console.info;
+  const telemetryLines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
+  };
+  try {
+    await withEnv(
+      {
+        NODE_ENV: 'development',
+        npm_lifecycle_event: undefined,
+        GEMINI_API_KEY: undefined,
+        KHUU_TELEMETRY_LOGS: '1',
+      },
+      async () => {
+        await withTestServer(async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/voice-turn`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64: 'A'.repeat(64),
+              mimeType: 'audio/wav',
+              sourceLang: 'en',
+              targetLang: 'th',
+            }),
+          });
+          assert.equal(res.status, 503);
+        });
+      }
+    );
+  } finally {
+    console.info = origConsoleInfo;
+  }
+
+  const lines = telemetryLines.filter((line) => line.includes('"rest_voice_turn"'));
+  assert.ok(lines.length >= 1, 'Expected rest_voice_turn telemetry on provider failure');
+  const event = JSON.parse(lines[lines.length - 1]!.slice('[KhuuTelemetry] '.length)) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(event.event, 'rest_voice_turn');
+  assert.equal(event.src, 'en');
+  assert.equal(event.tgt, 'th');
+  assert.equal(event.status, 'error');
+  assert.equal(event.reason, 'service_unavailable');
+  assert.equal(typeof event.transcribeMs, 'number');
+  assert.equal(typeof event.translateMs, 'number');
+  assert.equal(typeof event.ttsMs, 'number');
+  assert.equal(typeof event.totalMs, 'number');
+  assert.equal(event.hasAudio, false);
+  assert.equal('transcript' in event, false);
+  assert.equal('translation' in event, false);
+  assert.equal('audioBase64' in event, false);
 });
 
 function makeEnrollmentWavBase64(

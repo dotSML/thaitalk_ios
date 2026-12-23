@@ -352,10 +352,16 @@ test('Live 1 Full bridge rejects meta-commentary, echo, and guardrail-violating 
   controller.close();
 });
 
-test('Live 1 Full bridge returns config restart acks and closes proactively on goAway', async () => {
-  const session = makeFakeSession();
+test('Live 1 Full bridge returns config restart acks and rotates session in place on goAway without closing the client', async () => {
+  const firstSession = makeFakeSession();
+  const secondSession = makeFakeSession();
+  const sessions = [firstSession, secondSession];
   const opened: OpenGeminiLiveNativeSessionParams[] = [];
-  const { options, captured } = makeOptions(session, opened);
+  const { options, captured } = makeOptions(firstSession, opened);
+  options.openGeminiLiveNativeSession = async (params) => {
+    opened.push(params);
+    return sessions[opened.length - 1] ?? secondSession;
+  };
   const controller = await connectGeminiLiveNativeBridge(options);
 
   const toneAck = controller.onToneUpdate('polite');
@@ -377,11 +383,52 @@ test('Live 1 Full bridge returns config restart acks and closes proactively on g
   assert.ok(memoryAck && 'pendingRestartKeys' in memoryAck);
   assert.ok(memoryAck.pendingRestartKeys.includes('memory'));
 
+  // Start a turn on the first upstream session, then receive goAway mid-turn.
+  emit(opened[0]!.callbacks, {
+    inputTranscription: { text: 'Hello' },
+  });
+  emit(opened[0]!.callbacks, {
+    outputTranscription: { text: 'สวัสดีครับ' },
+  });
   opened[0]!.callbacks.onmessage({
     goAway: { timeLeft: '10s' },
   } as unknown as import('@google/genai').LiveServerMessage);
-  assert.equal(session.closed, true);
-  assert.equal(captured.closes.length, 1);
+
+  await waitForCondition(
+    () => opened.length === 2 && firstSession.closed,
+    2_000,
+    'goAway session rotation'
+  );
+  assert.equal(captured.closes.length, 0, 'goAway must not close the client session');
+  assert.equal(secondSession.closed, false);
+  assert.ok(
+    captured.completes.some((item) => item.turnId === 1),
+    'goAway rotation must settle the active turn so the client never hangs'
+  );
+
+  // Subsequent audio and transcripts flow through the fresh upstream session.
+  const pcm = Buffer.alloc(320, 7).toString('base64');
+  controller.sendAudioBase64(pcm);
+  assert.deepEqual(secondSession.sent[0], {
+    audio: { data: pcm, mimeType: 'audio/pcm;rate=16000' },
+  });
+  emit(opened[1]!.callbacks, {
+    inputTranscription: { text: 'Good morning' },
+  });
+  emit(opened[1]!.callbacks, {
+    outputTranscription: { text: 'อรุณสวัสดิ์ครับ' },
+  });
+  emit(opened[1]!.callbacks, {
+    turnComplete: true,
+  });
+  assert.ok(
+    captured.output.some((item) => item.text === 'อรุณสวัสดิ์ครับ'),
+    'new session output must reach the still-connected client'
+  );
+  assert.equal(captured.closes.length, 0);
+
+  controller.close();
+  assert.equal(secondSession.closed, true);
 });
 
 test('Live 1 Full bridge manual mode sends activityStart/activityEnd around each turn', async () => {

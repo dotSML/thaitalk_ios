@@ -40,6 +40,7 @@ import {
   sanitizeGatheringSpeakerUpdateFrame,
   sanitizeSessionInitFrame,
   type ClientLiveFrame,
+  type LiveTurnMode,
   type SanitizedGatheringSpeakerUpdate,
 } from './shared/utils/liveProtocolLogic.ts';
 import { safeWsSend } from './shared/utils/requestResilience.ts';
@@ -82,13 +83,38 @@ const MAX_CONCURRENT_LIVE_SESSIONS_PER_IP = 8;
 export const MAX_CLIENT_WS_AUDIO_BUFFERED_BYTES = 288_000;
 const CLIENT_AUDIO_DROP_HEALTH_THROTTLE_MS = 5_000;
 const AUTO_LIVE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-const AUTO_LIVE_MAX_SESSION_AGE_MS = 90 * 60 * 1000;
+// Hard session-age kills are disabled by default (0): upstream STT/session
+// rotation handles freshness transparently without interrupting the owner's
+// conversation. Env overrides (ms) remain available if ever needed.
+const AUTO_LIVE_MAX_SESSION_AGE_MS = 0;
 const MANUAL_LIVE_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
-const MANUAL_LIVE_MAX_SESSION_AGE_MS = 30 * 60 * 1000;
+const MANUAL_LIVE_MAX_SESSION_AGE_MS = 0;
 const SESSION_INIT_WAIT_MS = 1_500;
 const CLIENT_PING_INTERVAL_MS = 25_000;
 const BINARY_AUDIO_REJECT_LOG_THROTTLE_MS = 5_000;
 const MAX_TRACKED_TURN_METRICS = 256;
+
+function parsePositiveMsEnv(raw: string | undefined): number {
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.floor(parsed);
+}
+
+function resolveLiveMaxSessionAgeMs(turnMode: LiveTurnMode): number {
+  const fallback =
+    turnMode === 'auto'
+      ? AUTO_LIVE_MAX_SESSION_AGE_MS
+      : MANUAL_LIVE_MAX_SESSION_AGE_MS;
+  const envOverride = parsePositiveMsEnv(
+    turnMode === 'auto'
+      ? process.env.AUTO_LIVE_MAX_SESSION_AGE_MS
+      : process.env.MANUAL_LIVE_MAX_SESSION_AGE_MS
+  );
+  return envOverride > 0 ? envOverride : fallback;
+}
 
 // Shared gauge source across any attached live WebSocket gateways in the process.
 let activeLiveSessions = 0;
@@ -945,7 +971,9 @@ async function handleClientConnection(
   let usageSessionEnded = false;
   let sessionCloseCode: number | undefined;
   let lastBridgeUsageStats: UsageSessionStats | null = null;
-  const localUsageStats: UsageSessionStats = {
+  const localUsageStats: UsageSessionStats & {
+    clientAudioDropChunks: number;
+  } = {
     turns: 0,
     emptyTurns: 0,
     droppedTurns: 0,
@@ -962,6 +990,7 @@ async function handleClientConnection(
     gatheringClones: 0,
     gatheringCloneFails: 0,
     voiceOutputToggles: 0,
+    clientAudioDropChunks: 0,
   };
 
   let clientClosed = false;
@@ -1099,6 +1128,7 @@ async function handleClientConnection(
 
   const dropDownstreamAudioForBackpressure = (): false => {
     droppedClientAudioChunks += 1;
+    localUsageStats.clientAudioDropChunks = droppedClientAudioChunks;
     const now = Date.now();
     if (
       lastClientAudioDropHealthAt === 0 ||
@@ -1171,6 +1201,15 @@ async function handleClientConnection(
     usageSessionEnded = true;
     captureBridgeUsageStats();
     const stats = lastBridgeUsageStats ?? localUsageStats;
+    const bridgeDropChunks = (
+      stats as UsageSessionStats & { clientAudioDropChunks?: number }
+    ).clientAudioDropChunks;
+    const clientAudioDropChunks =
+      typeof bridgeDropChunks === 'number' &&
+      Number.isFinite(bridgeDropChunks) &&
+      bridgeDropChunks > 0
+        ? Math.max(droppedClientAudioChunks, Math.floor(bridgeDropChunks))
+        : droppedClientAudioChunks;
     emitUsageTelemetry('session_end', {
       sid: usageSid,
       mode: turnMode,
@@ -1189,6 +1228,7 @@ async function handleClientConnection(
       clauseSeals: stats.clauseSeals,
       gathering: Boolean(params.gatheringMode),
       voiceToggles: stats.voiceOutputToggles,
+      clientAudioDropChunks,
       ...(params.gatheringMode
         ? {
             gatheringSpeakers: stats.gatheringSpeakers,
@@ -1274,10 +1314,7 @@ async function handleClientConnection(
       turnMode === 'auto'
         ? AUTO_LIVE_IDLE_TIMEOUT_MS
         : MANUAL_LIVE_IDLE_TIMEOUT_MS;
-    const maxAgeLimitMs =
-      turnMode === 'auto'
-        ? AUTO_LIVE_MAX_SESSION_AGE_MS
-        : MANUAL_LIVE_MAX_SESSION_AGE_MS;
+    const maxAgeLimitMs = resolveLiveMaxSessionAgeMs(turnMode);
 
     if (now - lastActivityAt >= idleLimitMs) {
       clientClosed = true;
@@ -1299,7 +1336,7 @@ async function handleClientConnection(
       return;
     }
 
-    if (now - sessionStartedAt >= maxAgeLimitMs) {
+    if (maxAgeLimitMs > 0 && now - sessionStartedAt >= maxAgeLimitMs) {
       clientClosed = true;
       clearInterval(keepaliveInterval);
       sendJson({
@@ -1622,6 +1659,8 @@ async function handleClientConnection(
       }
       for (const payload of result.inputs) {
         if ('audio' in payload && payload.audio.data) {
+          // Valid JSON audio keeps the session alive just like binary KPA1 frames.
+          markActivity();
           activeBridge.sendAudioBase64(payload.audio.data);
         } else if ('activityEnd' in payload) {
           activeBridge.onActivityEnd();
@@ -1997,6 +2036,7 @@ async function handleClientConnection(
           : 'legacy';
       sendJson({
         type: 'ready',
+        sid: usageSid,
         direction,
         turnMode,
         tone,

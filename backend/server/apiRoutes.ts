@@ -62,7 +62,10 @@ import {
   synthesizeNativeSpeech,
   transcribeVoiceAudio,
 } from './translationService.ts';
-import { evaluateTranslationGuardrail } from './shared/utils/translationGuardrail.ts';
+import {
+  cleanLiveTranscript,
+  HARD_NON_SPEECH_PHANTOM_RE,
+} from './shared/utils/liveTranscriptLogic.ts';
 import { emitUsageTelemetry } from './shared/utils/usageTelemetry.ts';
 import {
   SavedVoicesStore,
@@ -143,6 +146,76 @@ export function sanitizeAudioMimeType(raw: unknown): string {
   if (typeof raw !== 'string') return 'audio/wav';
   const base = (raw.split(';')[0] ?? '').trim().toLowerCase();
   return ALLOWED_AUDIO_MIME_TYPES.has(base) ? base : 'audio/wav';
+}
+
+const TTS_MAX_TEXT_CHARS = 2000;
+
+function hasTtsControlCharCorruption(text: string): boolean {
+  for (const char of text) {
+    const cp = char.codePointAt(0) ?? 0;
+    if (
+      (cp <= 0x1f && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) ||
+      (cp >= 0x7f && cp <= 0x9f) ||
+      cp === 0xfffd
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type TtsTextValidationResult =
+  | { ok: true; text: string }
+  | { ok: false; status: 400 | 422; reason: string; error: string };
+
+function validateTtsText(raw: unknown): TtsTextValidationResult {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      reason: 'empty_text',
+      error: 'Text is required for speech playback.',
+    };
+  }
+  if (raw.length > TTS_MAX_TEXT_CHARS) {
+    return {
+      ok: false,
+      status: 400,
+      reason: 'text_too_long',
+      error:
+        'Text is too long for speech playback (maximum 2,000 characters).',
+    };
+  }
+  if (hasTtsControlCharCorruption(raw)) {
+    return {
+      ok: false,
+      status: 400,
+      reason: 'control_chars',
+      error: 'Text contains invalid control characters.',
+    };
+  }
+  const text = raw.trim();
+  const cleaned = cleanLiveTranscript(text);
+  if (!cleaned || HARD_NON_SPEECH_PHANTOM_RE.test(cleaned)) {
+    return {
+      ok: false,
+      status: 422,
+      reason: 'non_speech_phantom',
+      error:
+        'Speech synthesis aborted: the requested text failed deterministic speech safety validation.',
+    };
+  }
+  return { ok: true, text };
+}
+
+function voiceTurnErrorReason(status: number): string {
+  if (status === 400) return 'bad_request';
+  if (status === 401 || status === 403) return 'auth_error';
+  if (status === 404) return 'not_found';
+  if (status === 429) return 'rate_limited';
+  if (status === 503) return 'service_unavailable';
+  if (status === 504) return 'timeout';
+  return status >= 500 ? 'upstream_error' : 'request_error';
 }
 
 const aiRouteRateLimiter = new SlidingWindowRateLimiter({
@@ -389,29 +462,39 @@ export function registerApiRoutes(
       if (spec.supportsTtsSelection && !hasUsableTts) return false;
       return true;
     };
+    const models = LIVE_MODELS.map((spec) => ({
+      id: spec.id,
+      provider: spec.provider,
+      pipeline: spec.pipeline,
+      available: isModelAvailable(spec),
+      supportsGathering: spec.supportsGathering,
+      supportsTtsSelection: spec.supportsTtsSelection,
+      supportsSttSelection: spec.supportsSttSelection,
+      ...(spec.experimental ? { experimental: true } : {}),
+    }));
+    const proModels = LIVE_LLM_MODELS.map((spec) => ({
+      id: spec.id,
+      provider: spec.provider,
+      available: isModelAvailable(spec),
+    }));
+    const pickAvailableId = <T extends { id: string; available: boolean }>(
+      preferredId: string,
+      entries: readonly T[]
+    ): string => {
+      const preferred = entries.find((entry) => entry.id === preferredId);
+      if (preferred?.available) return preferred.id;
+      return entries.find((entry) => entry.available)?.id ?? preferredId;
+    };
     res.json({
       providers,
-      defaultModel: DEFAULT_LIVE_MODEL,
-      models: LIVE_MODELS.map((spec) => ({
-        id: spec.id,
-        provider: spec.provider,
-        pipeline: spec.pipeline,
-        available: isModelAvailable(spec),
-        supportsGathering: spec.supportsGathering,
-        supportsTtsSelection: spec.supportsTtsSelection,
-        supportsSttSelection: spec.supportsSttSelection,
-        ...(spec.experimental ? { experimental: true } : {}),
-      })),
-      defaultTts: DEFAULT_LIVE_TTS,
+      defaultModel: pickAvailableId(DEFAULT_LIVE_MODEL, models),
+      models,
+      defaultTts: pickAvailableId(DEFAULT_LIVE_TTS, ttsBackends),
       ttsBackends,
-      defaultStt: DEFAULT_LIVE_STT,
+      defaultStt: pickAvailableId(DEFAULT_LIVE_STT, sttBackends),
       sttBackends,
-      defaultProModel: DEFAULT_LIVE_MODEL,
-      proModels: LIVE_LLM_MODELS.map((spec) => ({
-        id: spec.id,
-        provider: spec.provider,
-        available: isModelAvailable(spec),
-      })),
+      defaultProModel: pickAvailableId(DEFAULT_LIVE_MODEL, models),
+      proModels,
       devConfigEnabled: process.env.DISABLE_CLIENT_DEV_CONFIG !== '1',
     });
   });
@@ -683,6 +766,8 @@ export function registerApiRoutes(
     let ttsMs = 0;
     let metricsSourceLang: unknown;
     let metricsTargetLang: unknown;
+    let telemetrySource = 'en';
+    let telemetryTarget = 'th';
     let pipelineStartedAt: number | null = null;
     const recordPipelineDuration = (): void => {
       if (pipelineStartedAt === null) return;
@@ -719,12 +804,27 @@ export function registerApiRoutes(
       const voiceAutoMatch: boolean | undefined = hasVoiceAutoMatch
         ? Boolean(req.body.voiceAutoMatch)
         : undefined;
+      telemetrySource =
+        sourceLang === 'th' ? 'th' : sourceLang === 'et' ? 'et' : 'en';
+      telemetryTarget =
+        targetLang === 'th' ? 'th' : targetLang === 'et' ? 'et' : 'en';
 
       if (
         typeof audioBase64 !== 'string' ||
         audioBase64.length < 32 ||
         audioBase64.length > MAX_VOICE_AUDIO_BASE64_LENGTH
       ) {
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'error',
+          reason: 'invalid_audio',
+          transcribeMs: 0,
+          translateMs: 0,
+          ttsMs: 0,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
         return res.status(400).json({
           error:
             typeof audioBase64 === 'string' &&
@@ -764,6 +864,9 @@ export function registerApiRoutes(
           : 'en'
         : cleanSource;
       metricsTargetLang = cleanTarget;
+      telemetrySource =
+        isAutoSource ? partnerLangForTurn : cleanSource;
+      telemetryTarget = cleanTarget;
 
       // Step 1: Accurate speech transcription with automatic hallucination self-healing
       pipelineStartedAt = Date.now();
@@ -790,6 +893,7 @@ export function registerApiRoutes(
           src: isAutoSource ? partnerLangForTurn : cleanSource,
           tgt: cleanTarget,
           status: 'empty_transcript',
+          reason: 'empty_transcript',
           transcribeMs,
           translateMs: 0,
           ttsMs: 0,
@@ -814,6 +918,8 @@ export function registerApiRoutes(
           : cleanTarget;
       metricsSourceLang = effectiveSource;
       metricsTargetLang = effectiveTarget;
+      telemetrySource = effectiveSource;
+      telemetryTarget = effectiveTarget;
 
       // Step 2: Native translation with full couple/cultural tone
       const translateStartedAt = Date.now();
@@ -971,16 +1077,51 @@ export function registerApiRoutes(
         ...(matchedVoiceId ? { matchedVoiceId } : {}),
       });
     } catch (err) {
-      if (signal.aborted || res.writableEnded) return;
+      if (signal.aborted || res.writableEnded) {
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'aborted',
+          reason: 'client_aborted',
+          transcribeMs,
+          translateMs,
+          ttsMs,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
+        return;
+      }
       recordPipelineDuration();
       if (err instanceof TranslationGuardrailError) {
         recordGuardrailIntervention('gemini', err.reason);
+        emitUsageTelemetry('rest_voice_turn', {
+          src: telemetrySource,
+          tgt: telemetryTarget,
+          status: 'guardrail_rejected',
+          reason: err.reason,
+          transcribeMs,
+          translateMs,
+          ttsMs,
+          totalMs: Math.max(0, Date.now() - startedAt),
+          hasAudio: false,
+        });
         return res.status(422).json({
           error:
             'Translation was withheld because it failed deterministic safety validation.',
         });
       }
       const mapped = mapGeminiError(err);
+      emitUsageTelemetry('rest_voice_turn', {
+        src: telemetrySource,
+        tgt: telemetryTarget,
+        status: 'error',
+        reason: voiceTurnErrorReason(mapped.status),
+        transcribeMs,
+        translateMs,
+        ttsMs,
+        totalMs: Math.max(0, Date.now() - startedAt),
+        hasAudio: false,
+      });
       return res.status(mapped.status).json({ error: mapped.message });
     } finally {
       cleanup();
@@ -1001,34 +1142,14 @@ export function registerApiRoutes(
         slow = false,
       } = req.body ?? {};
 
-      if (typeof text !== 'string' || text.trim().length === 0) {
-        return res
-          .status(400)
-          .json({ error: 'Text is required for speech playback.' });
-      }
-      if (text.length > 2000) {
-        return res
-          .status(400)
-          .json({ error: 'Text is too long for speech playback (maximum 2,000 characters).' });
-      }
-
-      const targetForGuard:
-        | 'th'
-        | 'en'
-        | 'et' =
-        targetLang === 'en' ? 'en' : targetLang === 'et' ? 'et' : 'th';
-      const guardVerdict = evaluateTranslationGuardrail({
-        sourceText: '',
-        outputText: text.trim(),
-        targetLang: targetForGuard,
-      });
-      if (!guardVerdict.ok) {
-        recordGuardrailIntervention('gemini', guardVerdict.reason);
-        return res.status(422).json({
-          error:
-            'Speech synthesis aborted: the requested text failed deterministic translation safety validation.',
+      const validatedText = validateTtsText(text);
+      if (!validatedText.ok) {
+        return res.status(validatedText.status).json({
+          error: validatedText.error,
+          reason: validatedText.reason,
         });
       }
+      const ttsText = validatedText.text;
 
       const parsedSourceLang = parseLanguageCode(req.body?.sourceLang);
       const targetForTts: LanguageCode =
@@ -1058,7 +1179,7 @@ export function registerApiRoutes(
             apiKey: sonioxKey,
             voice: voiceId,
             targetLang: targetForTts,
-            text: text.trim(),
+            text: ttsText,
             region: matchedRegion ?? resolveDefaultSonioxRegion(),
             timeoutMs: REST_SONIOX_TTS_TIMEOUT_MS,
             signal,
@@ -1088,7 +1209,7 @@ export function registerApiRoutes(
             apiKey: sonioxKey,
             voice: presetVoice,
             targetLang: targetForTts,
-            text: text.trim(),
+            text: ttsText,
             region: resolveDefaultSonioxRegion(),
             timeoutMs: REST_SONIOX_TTS_TIMEOUT_MS,
             signal,
@@ -1103,7 +1224,7 @@ export function registerApiRoutes(
       }
       if (!audioBase64) {
         audioBase64 = await synthesizeSpeech({
-          text: text.trim(),
+          text: ttsText,
           targetLang: targetForTts,
           ...(voiceAutoMatch === false
             ? {}

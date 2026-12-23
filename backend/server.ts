@@ -43,10 +43,12 @@ async function startServer() {
   app.use(securityHeadersMiddleware);
 
   // Large JSON limit is scoped specifically to /api/voice-turn and /api/voices/enroll
-  // (base64 audio uploads); all other routes stay tightly bounded at 512 KB to
-  // prevent memory/prompt DoS.
-  app.use('/api/voice-turn', express.json({ limit: '15mb' }));
-  app.use('/api/voices/enroll', express.json({ limit: '10mb' }));
+  // (base64 audio uploads) with headroom above the route validation ceilings
+  // (18 MB > 16 MB base64 ceiling; 16 MB > 14 MB enrollment ceiling) so oversized
+  // payloads return clear route-level 400 errors instead of a generic Express 413.
+  // All other routes stay tightly bounded at 512 KB to prevent memory/prompt DoS.
+  app.use('/api/voice-turn', express.json({ limit: '18mb' }));
+  app.use('/api/voices/enroll', express.json({ limit: '16mb' }));
   app.use(express.json({ limit: '512kb' }));
 
   const dataDir = process.env.KHUU_DATA_DIR?.trim()
@@ -181,6 +183,9 @@ async function startServer() {
 
   server.on('error', (err) => {
     console.error('[Khuu Server] HTTP server error:', err);
+    // Fatal listen errors (EADDRINUSE, EACCES, etc.) must fail the process
+    // non-zero so Kubernetes restarts/reports the pod instead of hanging.
+    process.exit(1);
   });
 
   server.listen(PORT, '0.0.0.0', () => {
@@ -188,17 +193,43 @@ async function startServer() {
   });
 
   let shuttingDown = false;
+  let storeClosed = false;
+  const closeWalkieStoreOnce = () => {
+    if (storeClosed) return;
+    storeClosed = true;
+    try {
+      walkieStore.close();
+    } catch {
+      // Ignore close race
+    }
+  };
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Khuu Server] Received ${signal}, shutting down gracefully...`);
-    closeLiveWebSockets();
-    walkieHub.close();
-    walkieStore.close();
+    // Stop accepting new connections/WebSockets first, but keep the SQLite
+    // store open until server.close() drains in-flight HTTP requests so they
+    // never fail with "database is not open" errors during rollout.
+    try {
+      closeLiveWebSockets();
+    } catch {
+      // Ignore close race
+    }
+    try {
+      walkieHub.close();
+    } catch {
+      // Ignore close race
+    }
     server.close(() => {
+      closeWalkieStoreOnce();
       process.exit(0);
     });
-    const forceTimer = setTimeout(() => process.exit(0), 5000);
+    server.closeIdleConnections?.();
+    // Stay inside the Kubernetes 30s termination grace period.
+    const forceTimer = setTimeout(() => {
+      closeWalkieStoreOnce();
+      process.exit(0);
+    }, 20_000);
     forceTimer.unref();
   };
 

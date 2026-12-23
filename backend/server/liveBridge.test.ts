@@ -1133,9 +1133,19 @@ test('liveBridge drops downstream audio under backpressure and emits throttled q
   const server = http.createServer();
   let triggerBackpressureBurst: (() => void) | null = null;
   const warnings: string[] = [];
+  const telemetryLines: string[] = [];
   const origWarn = console.warn;
+  const origInfo = console.info;
+  const prevTelemetry = process.env.KHUU_TELEMETRY_LOGS;
+  process.env.KHUU_TELEMETRY_LOGS = '1';
   console.warn = (...args: unknown[]) => {
     warnings.push(args.map(String).join(' '));
+  };
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      telemetryLines.push(line);
+    }
   };
 
   const cleanup = attachLiveTranslateWebSocket(server, {
@@ -1201,8 +1211,29 @@ test('liveBridge drops downstream audio under backpressure and emits throttled q
       warnings.some((w) => /Dropping downstream audio chunk/i.test(w)),
       'Expected backpressure warning log'
     );
+    const readyFrame = frames.find((f) => f.type === 'ready');
+    assert.equal(typeof readyFrame?.sid, 'string');
+    assert.match(readyFrame?.sid as string, /^[0-9a-f]{8}$/);
+    await waitForCondition(
+      () => telemetryLines.some((line) => line.includes('"session_end"')),
+      1_500,
+      'session_end telemetry'
+    );
+    const sessionEndLine = telemetryLines.find((line) =>
+      line.includes('"session_end"')
+    );
+    const sessionEnd = JSON.parse(
+      sessionEndLine!.slice('[KhuuTelemetry] '.length)
+    ) as Record<string, unknown>;
+    assert.equal(sessionEnd.event, 'session_end');
+    assert.equal(sessionEnd.sid, readyFrame?.sid);
+    assert.equal(typeof sessionEnd.clientAudioDropChunks, 'number');
+    assert.ok((sessionEnd.clientAudioDropChunks as number) > 0);
   } finally {
     console.warn = origWarn;
+    console.info = origInfo;
+    if (prevTelemetry === undefined) delete process.env.KHUU_TELEMETRY_LOGS;
+    else process.env.KHUU_TELEMETRY_LOGS = prevTelemetry;
     cleanup();
     await closeServer(server);
   }
@@ -2909,6 +2940,97 @@ test('liveBridge parses and sanitizes enVoiceId and thVoiceId query params into 
       thVoiceId: 'voice_th_456',
     });
     assert.deepEqual(captured[1], {});
+  } finally {
+    cleanup();
+    await closeServer(server);
+  }
+});
+
+test('liveBridge emits 8-hex ready.sid and treats Auto mode JSON activityEnd as audioStreamEnd', async () => {
+  const server = http.createServer();
+  const events: string[] = [];
+  const cleanup = attachLiveTranslateWebSocket(server, {
+    getSonioxApiKey: () => 'sk_test_valid',
+    getGeminiApiKey: () => 'gm_test_valid',
+    connectUnified: async () => {
+      const mock = createMockController(
+        'soniox-stt-rt-v6+soniox_gemini_polish+soniox-tts-rt-v2'
+      );
+      events.push(...mock.events);
+      const controller = mock.controller;
+      return {
+        ...controller,
+        sendAudioBase64: (b64) => {
+          events.push(`audio:${b64.length}`);
+        },
+        onAudioStreamEnd: () => {
+          events.push('audioStreamEnd');
+        },
+        onActivityEnd: () => {
+          events.push('activityEnd');
+        },
+      };
+    },
+  });
+  const port = await listenEphemeral(server);
+  try {
+    const { ready, completed } = await new Promise<{
+      ready: Record<string, unknown>;
+      completed: Promise<void>;
+    }>((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ws/live-translate?turnMode=auto&liveModel=soniox_gemini_polish`
+      );
+      let readyFrame: Record<string, unknown> | null = null;
+      ws.on('message', (raw) => {
+        const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+        if (parsed.type === 'ready' && !readyFrame) {
+          readyFrame = parsed;
+          resolve({
+            ready: parsed,
+            completed: new Promise<void>((resolveClose) => {
+              ws.on('close', () => resolveClose());
+              ws.close(1000);
+            }),
+          });
+        }
+      });
+      ws.on('error', reject);
+    });
+    assert.equal(typeof ready.sid, 'string');
+    assert.match(ready.sid as string, /^[0-9a-f]{8}$/);
+
+    // Re-open a WS that stays open to forward audio + activityEnd in Auto mode.
+    const forwarded = await new Promise<{ ready: Record<string, unknown>; events: string[] }>(
+      (resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/ws/live-translate?turnMode=auto&liveModel=soniox_gemini_polish`
+        );
+        ws.on('message', (raw) => {
+          const parsed = JSON.parse(wsRawDataToUtf8(raw)) as Record<string, unknown>;
+          if (parsed.type !== 'ready') return;
+          ws.send(JSON.stringify({ audio: Buffer.alloc(1600).toString('base64') }));
+          ws.send(JSON.stringify({ type: 'activityEnd' }));
+          setTimeout(() => {
+            ws.close(1000);
+            resolve({ ready: parsed, events: [...events] });
+          }, 80);
+        });
+        ws.on('error', reject);
+      }
+    );
+    assert.equal(typeof forwarded.ready.sid, 'string');
+    assert.match(forwarded.ready.sid as string, /^[0-9a-f]{8}$/);
+    await completed;
+    assert.ok(
+      forwarded.events.some((event) => /^audio:\d+$/.test(event)),
+      `Expected JSON audio forwarded, got ${JSON.stringify(forwarded.events)}`
+    );
+    assert.ok(
+      forwarded.events.includes('audioStreamEnd'),
+      `Expected activityEnd alias to emit audioStreamEnd, got ${JSON.stringify(forwarded.events)}`
+    );
+    assert.equal(forwarded.events.includes('activityEnd'), false);
   } finally {
     cleanup();
     await closeServer(server);

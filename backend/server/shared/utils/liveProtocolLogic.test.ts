@@ -110,7 +110,7 @@ test('ignores all frames before setupComplete except ping/pong', () => {
   assert.equal(guard.handleClientFrame({ type: 'ping' }).emitPong, true);
 });
 
-test('auto mode never emits manual activityStart/activityEnd and only flushes audioStreamEnd after real audio', () => {
+test('auto mode never emits manual activityStart/activityEnd and flushes audioStreamEnd after real audio', () => {
   const guard = new LiveSessionProtocolGuard('auto');
   guard.markSetupComplete();
 
@@ -127,6 +127,29 @@ test('auto mode never emits manual activityStart/activityEnd and only flushes au
 
   const endRes = guard.handleClientFrame({ type: 'audioStreamEnd' });
   assert.deepEqual(endRes.inputs, [{ audioStreamEnd: true }]);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+});
+
+test('auto mode treats activityEnd as an alias for audioStreamEnd to flush Translate Now turns', () => {
+  const guard = new LiveSessionProtocolGuard('auto');
+  guard.markSetupComplete();
+
+  guard.handleClientFrame({ audio: createSilencePcmBase64(4096) });
+  const endRes = guard.handleClientFrame({ type: 'activityEnd' });
+  assert.deepEqual(endRes.inputs, [{ audioStreamEnd: true }]);
+  assert.equal(endRes.emitEmptyTurnComplete, undefined);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
+
+  // A second activityEnd with no fresh audio stays silent (never emits empty manual turns).
+  const duplicate = guard.handleClientFrame({ type: 'activityEnd' });
+  assert.deepEqual(duplicate.inputs, []);
+  assert.equal(duplicate.emitEmptyTurnComplete, undefined);
+
+  // Binary KPA1 audio followed by activityEnd flushes the same way.
+  assert.equal(guard.recordBinaryAudioBytes(3200), true);
+  const binaryEnd = guard.handleClientFrame({ type: 'activityEnd' });
+  assert.deepEqual(binaryEnd.inputs, [{ audioStreamEnd: true }]);
+  assert.equal(guard.getAudioBytesInTurn(), 0);
 });
 
 test('auto mode preserves audioBytesInTurn across concurrent turn completions so audioStreamEnd still flushes an in-progress partner turn', () => {

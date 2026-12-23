@@ -33,9 +33,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * clamped by `resolveWalkiePolicyConfig`; policy cleanup never prompts and never
  * requires operator interaction.
  */
-export const DEFAULT_WALKIE_ROOM_IDLE_TTL_MS = DAY_MS;
-export const DEFAULT_WALKIE_ROOM_MAX_LIFETIME_MS = 7 * DAY_MS;
-export const DEFAULT_WALKIE_MAX_MESSAGES_PER_ROOM = 200;
+export const DEFAULT_WALKIE_ROOM_IDLE_TTL_MS = 0;
+export const DEFAULT_WALKIE_ROOM_MAX_LIFETIME_MS = 0;
+export const DEFAULT_WALKIE_MAX_MESSAGES_PER_ROOM = 2_000;
 export const DEFAULT_WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS = 150_000;
 
 export interface WalkiePolicyConfig {
@@ -60,9 +60,9 @@ export const DEFAULT_WALKIE_POLICY_CONFIG: Readonly<WalkiePolicyConfig> = {
 type PolicyEnv = Record<string, string | undefined>;
 
 const POLICY_ENV_BOUNDS = {
-  roomIdleTtlMs: { min: 60_000, max: 30 * DAY_MS },
-  roomMaxLifetimeMs: { min: 60_000, max: 90 * DAY_MS },
-  maxMessagesPerRoom: { min: 1, max: 2_000 },
+  roomIdleTtlMs: { min: 0, max: 30 * DAY_MS },
+  roomMaxLifetimeMs: { min: 0, max: 90 * DAY_MS },
+  maxMessagesPerRoom: { min: 1, max: 10_000 },
   participantHeartbeatTimeoutMs: { min: 60_000, max: DAY_MS },
 } as const;
 
@@ -93,9 +93,9 @@ function sanitizePolicyOverride(
  * Resolves typed Walkie session policy from environment variables. Invalid
  * values fall back to safe defaults; numeric out-of-range values are clamped.
  *
- * - WALKIE_ROOM_IDLE_TTL_MS (default 24h, clamp 1m..30d; alias WALKIE_ROOM_TTL_MS)
- * - WALKIE_ROOM_MAX_LIFETIME_MS (default 7d, clamp 1m..90d)
- * - WALKIE_MAX_MESSAGES_PER_ROOM (default 200, clamp 1..2000)
+ * - WALKIE_ROOM_IDLE_TTL_MS (default 0 = disabled, clamp 0..30d; alias WALKIE_ROOM_TTL_MS)
+ * - WALKIE_ROOM_MAX_LIFETIME_MS (default 0 = disabled, clamp 0..90d)
+ * - WALKIE_MAX_MESSAGES_PER_ROOM (default 2000, clamp 1..10000)
  * - WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS (default 150s, clamp 1m..24h)
  */
 export function resolveWalkiePolicyConfig(
@@ -576,20 +576,20 @@ export class WalkieStore {
         roomIdleTtlMs: sanitizePolicyOverride(
           overrides.roomIdleTtlMs,
           defaults.roomIdleTtlMs,
-          1,
+          0,
           365 * DAY_MS
         ),
         roomMaxLifetimeMs: sanitizePolicyOverride(
           overrides.roomMaxLifetimeMs,
           defaults.roomMaxLifetimeMs,
-          1,
+          0,
           365 * DAY_MS
         ),
         maxMessagesPerRoom: sanitizePolicyOverride(
           overrides.maxMessagesPerRoom,
           defaults.maxMessagesPerRoom,
           1,
-          5_000
+          10_000
         ),
         participantHeartbeatTimeoutMs: sanitizePolicyOverride(
           overrides.participantHeartbeatTimeoutMs,
@@ -790,29 +790,18 @@ export class WalkieStore {
     const gender = sanitizeGender(input.gender, 'neutral');
 
     // If caller presents a valid existing member token for this room, resume seamlessly.
-    // Rotating an existing partner token is only allowed when the caller proves
-    // possession of the current valid partner token; deviceId alone is never proof.
+    // Never rotate an already-valid token: a dropped HTTP response or concurrent join
+    // must be able to replay the same token idempotently instead of locking out the
+    // partner behind an already-paired 409. deviceId alone is never proof of ownership.
     if (input.memberToken?.trim()) {
       const verified = this.verifyMemberToken(input.memberToken);
       if (verified && verified.roomCode === cleanCode) {
-        let memberToken = input.memberToken.trim();
-        if (verified.slot === 'partner') {
-          memberToken = createOpaqueMemberToken();
-          const tokenHash = hashToken(memberToken);
-          this.db
-            .prepare(
-              `UPDATE walkie_members
-               SET token_hash = ?, status = 'online', last_seen_at_ms = ?, updated_at_ms = ?
-               WHERE room_code = ? AND slot = 'partner'`
-            )
-            .run(tokenHash, now, now, cleanCode);
-        } else {
-          this.upsertMember({
-            roomCode: cleanCode,
-            slot: verified.slot,
-            status: 'online',
-          });
-        }
+        const memberToken = input.memberToken.trim();
+        this.upsertMember({
+          roomCode: cleanCode,
+          slot: verified.slot,
+          status: 'online',
+        });
         const snap = this.getRoomSnapshot(cleanCode);
         if (snap) {
           return {
@@ -869,7 +858,19 @@ export class WalkieStore {
              room_code, slot, device_id, token_hash, display_name,
              lang, ui_locale, gender, status, voice_auto_play,
              last_seen_at_ms, updated_at_ms
-           ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, ?, ?)`
+           ) VALUES (?, 'partner', ?, ?, ?, ?, ?, ?, 'online', 1, ?, ?)
+           ON CONFLICT(room_code, slot) DO UPDATE SET
+             device_id = excluded.device_id,
+             token_hash = excluded.token_hash,
+             display_name = excluded.display_name,
+             lang = excluded.lang,
+             ui_locale = excluded.ui_locale,
+             gender = excluded.gender,
+             status = 'online',
+             voice_auto_play = 1,
+             last_seen_at_ms = excluded.last_seen_at_ms,
+             updated_at_ms = excluded.updated_at_ms,
+             token_revoked_at_ms = 0`
         )
         .run(
           cleanCode,
@@ -928,10 +929,8 @@ export class WalkieStore {
     const roomRow = this.getRoomRow(roomCode);
     if (!roomRow) return null;
 
-    // Enforce stale-presence expiry on reads so status never lingers online
-    // without a heartbeat even between periodic bridge cleanups.
-    this.expireStalePresence(this.now());
-
+    // Presence expiry is handled by periodic cleanup / explicit expireStalePresence()
+    // calls rather than writing to SQLite on every read.
     const memberRows = this.db
       .prepare('SELECT * FROM walkie_members WHERE room_code = ?')
       .all(roomRow.room_code) as unknown as MemberRow[];
@@ -1439,8 +1438,9 @@ export class WalkieStore {
 
   /**
    * Revokes the member token for a slot. The old token no longer verifies and
-   * the member is marked offline. Re-joining an already paired room still
-   * requires the creator's rules (409 unless a valid token is presented).
+   * the member is marked offline. Revoking the partner also unpairs the room
+   * (clearing partner_device_id and decrementing member_count) so the partner
+   * can cleanly re-pair instead of hitting a permanent 409.
    */
   revokeMemberToken(
     roomCode: string,
@@ -1461,14 +1461,30 @@ export class WalkieStore {
     }
     const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : this.now();
     const revokedSentinel = `revoked:${crypto.randomBytes(16).toString('hex')}`;
-    this.db
-      .prepare(
-        `UPDATE walkie_members
-         SET token_hash = ?, token_revoked_at_ms = ?, status = 'offline',
-             updated_at_ms = ?
-         WHERE room_code = ? AND slot = ?`
-      )
-      .run(revokedSentinel, now, now, room.room_code, slot);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `UPDATE walkie_members
+           SET token_hash = ?, token_revoked_at_ms = ?, status = 'offline',
+               updated_at_ms = ?
+           WHERE room_code = ? AND slot = ?`
+        )
+        .run(revokedSentinel, now, now, room.room_code, slot);
+      if (slot === 'partner') {
+        this.db
+          .prepare(
+            `UPDATE walkie_rooms
+             SET partner_device_id = '', member_count = 1, updated_at_ms = ?
+             WHERE room_code = ?`
+          )
+          .run(now, room.room_code);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
     const updatedRow = this.db
       .prepare(
         'SELECT * FROM walkie_members WHERE room_code = ? AND slot = ?'
@@ -1496,13 +1512,13 @@ export class WalkieStore {
     const idleTtlMs =
       typeof options.roomIdleTtlMs === 'number' &&
       Number.isFinite(options.roomIdleTtlMs) &&
-      options.roomIdleTtlMs > 0
+      options.roomIdleTtlMs >= 0
         ? Math.floor(options.roomIdleTtlMs)
         : this.policy.roomIdleTtlMs;
     const maxLifetimeMs =
       typeof options.roomMaxLifetimeMs === 'number' &&
       Number.isFinite(options.roomMaxLifetimeMs) &&
-      options.roomMaxLifetimeMs > 0
+      options.roomMaxLifetimeMs >= 0
         ? Math.floor(options.roomMaxLifetimeMs)
         : this.policy.roomMaxLifetimeMs;
     const heartbeatTimeoutMs =

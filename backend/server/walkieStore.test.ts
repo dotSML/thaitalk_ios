@@ -114,7 +114,7 @@ test('WalkieStore creates room, pairs partner, blocks 3rd device, and manages me
   }
 });
 
-test('joinRoom only rotates an existing partner token when the current token is presented', () => {
+test('joinRoom resumes an existing paired partner idempotently without rotating the token', () => {
   const store = new WalkieStore(':memory:');
   try {
     const created = store.createRoom({
@@ -152,15 +152,15 @@ test('joinRoom only rotates an existing partner token when the current token is 
       (err: unknown) => err instanceof WalkieStoreError && err.status === 409
     );
 
-    // Valid current partner token rotates the token.
-    const rotated = store.joinRoom({
+    // Valid current partner token resumes idempotently: same token is returned
+    // and stays valid across replays (dropped response / concurrent join safe).
+    const resumedPartner = store.joinRoom({
       roomCode: created.room.roomCode,
       memberToken: joined.memberToken,
     });
-    assert.equal(rotated.slot, 'partner');
-    assert.notEqual(rotated.memberToken, joined.memberToken);
-    assert.equal(store.verifyMemberToken(joined.memberToken), null);
-    assert.deepEqual(store.verifyMemberToken(rotated.memberToken), {
+    assert.equal(resumedPartner.slot, 'partner');
+    assert.equal(resumedPartner.memberToken, joined.memberToken);
+    assert.deepEqual(store.verifyMemberToken(joined.memberToken), {
       roomCode: created.room.roomCode,
       slot: 'partner',
       deviceId: 'dev_partrot001',
@@ -209,7 +209,9 @@ test('room/member snapshots keep compatibility pushEnabled=false and ignore lega
 });
 
 test('message ordering/pruning uses server time, same-sender duplicate IDs replay idempotently, cross-room collisions return 409, and history stays bounded', () => {
-  const store = new WalkieStore(':memory:');
+  const store = new WalkieStore(':memory:', {
+    policy: { maxMessagesPerRoom: 200 },
+  });
   try {
     const created = store.createRoom({
       deviceId: 'dev_creator_time01',
@@ -489,9 +491,9 @@ test('deleteRoom requires creator auth and deleteAbandonedRooms cleans idle room
 test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignores invalid env values', () => {
   const dayMs = 24 * 60 * 60 * 1000;
   assert.deepEqual(resolveWalkiePolicyConfig({}), {
-    roomIdleTtlMs: dayMs,
-    roomMaxLifetimeMs: 7 * dayMs,
-    maxMessagesPerRoom: 200,
+    roomIdleTtlMs: 0,
+    roomMaxLifetimeMs: 0,
+    maxMessagesPerRoom: 2_000,
     participantHeartbeatTimeoutMs: 150_000,
   });
 
@@ -503,13 +505,33 @@ test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignore
       WALKIE_PARTICIPANT_HEARTBEAT_TIMEOUT_MS: 'not-a-number',
     }),
     {
-      roomIdleTtlMs: 60_000,
+      roomIdleTtlMs: 1,
       roomMaxLifetimeMs: 90 * dayMs,
-      maxMessagesPerRoom: 2_000,
+      maxMessagesPerRoom: 10_000,
       participantHeartbeatTimeoutMs: 150_000,
     }
   );
 
+  // Explicit positive overrides still opt into eviction; 0 disables retention caps.
+  assert.equal(
+    resolveWalkiePolicyConfig({ WALKIE_ROOM_IDLE_TTL_MS: '60000' })
+      .roomIdleTtlMs,
+    60_000
+  );
+  assert.equal(
+    resolveWalkiePolicyConfig({ WALKIE_ROOM_MAX_LIFETIME_MS: '60000' })
+      .roomMaxLifetimeMs,
+    60_000
+  );
+  assert.equal(
+    resolveWalkiePolicyConfig({ WALKIE_ROOM_IDLE_TTL_MS: '0' }).roomIdleTtlMs,
+    0
+  );
+  assert.equal(
+    resolveWalkiePolicyConfig({ WALKIE_ROOM_MAX_LIFETIME_MS: '0' })
+      .roomMaxLifetimeMs,
+    0
+  );
   assert.equal(
     resolveWalkiePolicyConfig({ WALKIE_MAX_MESSAGES_PER_ROOM: '0' })
       .maxMessagesPerRoom,
@@ -521,6 +543,27 @@ test('resolveWalkiePolicyConfig applies safe defaults, clamps bounds, and ignore
     }).participantHeartbeatTimeoutMs,
     60_000
   );
+});
+
+test('default policy never deletes rooms while explicit positive TTLs still evict', () => {
+  let clock = 50_000_000;
+  const store = new WalkieStore(':memory:', {
+    env: {},
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_defaultkeep1',
+      displayName: 'Owner',
+      lang: 'en',
+    });
+    clock += 365 * 24 * 60 * 60 * 1000;
+    const report = store.cleanupExpiredRooms();
+    assert.deepEqual(report.deletedRoomCodes, []);
+    assert.ok(store.getRoomSnapshot(created.room.roomCode));
+  } finally {
+    store.close();
+  }
 });
 
 test('cleanupExpiredRooms enforces idle TTL, honors fresh heartbeat, and applies hard max lifetime', () => {
@@ -605,6 +648,51 @@ test('idle cleanup preserves rooms with a fresh heartbeat even past idle TTL', (
     const afterHeartbeat = store.cleanupExpiredRooms();
     assert.ok(afterHeartbeat.deletedRoomCodes.includes(roomCode));
     assert.equal(store.getRoomSnapshot(roomCode), null);
+  } finally {
+    store.close();
+  }
+});
+
+test('getRoomSnapshot is read-only and does not expire stale presence until periodic cleanup runs', () => {
+  let clock = 60_000_000;
+  const store = new WalkieStore(':memory:', {
+    policy: {
+      roomIdleTtlMs: 0,
+      roomMaxLifetimeMs: 0,
+      participantHeartbeatTimeoutMs: 1_000,
+    },
+    now: () => clock,
+  });
+  try {
+    const created = store.createRoom({
+      deviceId: 'dev_readonly01',
+      displayName: 'Owner',
+      lang: 'en',
+    });
+    const roomCode = created.room.roomCode;
+    clock += 5_000;
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'online',
+      'read must not mutate stale presence synchronously'
+    );
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'online'
+    );
+    const report = store.cleanupExpiredRooms();
+    assert.ok(
+      report.expiredPresence.some(
+        (entry) =>
+          entry.roomCode === roomCode &&
+          entry.member.slot === 'creator' &&
+          entry.member.status === 'offline'
+      )
+    );
+    assert.equal(
+      store.getRoomSnapshot(roomCode)?.members.creator?.status,
+      'offline'
+    );
   } finally {
     store.close();
   }
@@ -801,18 +889,27 @@ test('member token rotation and revocation invalidate old tokens while preservin
       store.verifyMemberToken(rotatedCreator.memberToken)?.slot,
       'creator'
     );
+    // Revoking the partner unpairs the room so they can cleanly re-pair instead
+    // of hitting a permanent 409.
+    const unpairSnapshot = store.getRoomSnapshot(roomCode);
+    assert.equal(unpairSnapshot?.room.memberCount, 1);
+    assert.equal(unpairSnapshot?.room.partnerDeviceId, '');
 
-    // Revoked partner cannot rejoin a paired room without a valid token.
-    assert.throws(
-      () =>
-        store.joinRoom({
-          roomCode,
-          deviceId: 'dev_tokens0002',
-          displayName: 'May',
-          lang: 'th',
-        }),
-      (err: unknown) => err instanceof WalkieStoreError && err.status === 409
-    );
+    const rejoined = store.joinRoom({
+      roomCode,
+      deviceId: 'dev_tokens0002',
+      displayName: 'May',
+      lang: 'th',
+    });
+    assert.equal(rejoined.slot, 'partner');
+    assert.equal(rejoined.room.memberCount, 2);
+    assert.equal(rejoined.room.partnerDeviceId, 'dev_tokens0002');
+    assert.notEqual(rejoined.memberToken, rotatedPartner.memberToken);
+    assert.deepEqual(store.verifyMemberToken(rejoined.memberToken), {
+      roomCode,
+      slot: 'partner',
+      deviceId: 'dev_tokens0002',
+    });
 
     assert.throws(
       () => store.revokeMemberToken('ZZZZZZ', 'partner'),

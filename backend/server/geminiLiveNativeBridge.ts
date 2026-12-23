@@ -718,22 +718,10 @@ export async function connectGeminiLiveNativeBridge(
       goAway?: unknown;
     };
     if (goAwayMessage.goAway) {
-      // Server requested graceful restart; close proactively so the client reconnects.
-      if (closed) return;
-      closed = true;
-      if (currentTurn) {
-        clearTurnTimers(currentTurn);
-        clearPendingAudio(currentTurn);
-        currentTurn = null;
-      }
-      const active = session;
-      session = null;
-      try {
-        active?.close();
-      } catch {
-        // ignore
-      }
-      options.onRuntimeClose(1000, 'Gemini Live 1 Full received GoAway.');
+      // Server requested graceful restart: rotate the upstream native session
+      // in place so the client WebSocket and conversation continue seamlessly
+      // instead of terminating the user's live session.
+      void rotateNativeSession('go_away');
       return;
     }
     const content = message.serverContent;
@@ -838,6 +826,65 @@ export async function connectGeminiLiveNativeBridge(
     idleRotationTimer.unref?.();
   };
 
+  const rotateNativeSession = async (
+    reason: 'idle' | 'go_away'
+  ): Promise<void> => {
+    if (closed || isAborted() || sessionRotationInFlight) return;
+    if (!session) return;
+    if (reason === 'idle' && (currentTurn !== null || isPlaybackActive)) return;
+    sessionRotationInFlight = true;
+    const previousSession = session;
+    const previousGeneration = activeSessionGeneration;
+    try {
+      if (reason === 'go_away' && currentTurn && !currentTurn.completed) {
+        // Settle any active turn before swapping upstream sockets so the
+        // client never hangs waiting for a turnComplete from the old socket.
+        finalizeTurn(
+          currentTurn,
+          !currentTurn.hasModelActivity && !currentTurn.outputText
+        );
+      }
+      const nextSession = await openNativeSession();
+      if (closed || isAborted()) {
+        try {
+          nextSession.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      session = nextSession;
+      sessionOpenedAt = Date.now();
+      completedTurnsSinceRotate = 0;
+      manualActivityOpen = false;
+      suppressOutputUntilTurnComplete = false;
+      if (previousSession && previousSession !== nextSession) {
+        try {
+          previousSession.close();
+        } catch {
+          // ignore
+        }
+      }
+      scheduleIdleRotationCheck();
+    } catch (err) {
+      activeSessionGeneration = previousGeneration;
+      if (!closed && !isAborted()) {
+        options.onHealthEvent?.({
+          code: 'model_fallback',
+          severity: 'warn',
+          message:
+            reason === 'go_away'
+              ? 'Live session rotation after GoAway failed — keeping current session.'
+              : 'Live session rotation failed — keeping current session.',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        scheduleIdleRotationCheck();
+      }
+    } finally {
+      sessionRotationInFlight = false;
+    }
+  };
+
   const maybeRotateNativeSessionOnIdle = () => {
     if (closed || isAborted() || sessionRotationInFlight) return;
     if (currentTurn !== null || isPlaybackActive) return;
@@ -845,48 +892,7 @@ export async function connectGeminiLiveNativeBridge(
       completedTurnsSinceRotate >= 10 ||
       Date.now() - sessionOpenedAt >= 8 * 60 * 1000;
     if (!shouldRotate) return;
-    sessionRotationInFlight = true;
-    const previousSession = session;
-    const previousGeneration = activeSessionGeneration;
-    void (async () => {
-      try {
-        const nextSession = await openNativeSession();
-        if (closed || isAborted()) {
-          try {
-            nextSession.close();
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        session = nextSession;
-        sessionOpenedAt = Date.now();
-        completedTurnsSinceRotate = 0;
-        manualActivityOpen = false;
-        suppressOutputUntilTurnComplete = false;
-        if (previousSession && previousSession !== nextSession) {
-          try {
-            previousSession.close();
-          } catch {
-            // ignore
-          }
-        }
-        scheduleIdleRotationCheck();
-      } catch (err) {
-        activeSessionGeneration = previousGeneration;
-        if (!closed && !isAborted()) {
-          options.onHealthEvent?.({
-            code: 'model_fallback',
-            severity: 'warn',
-            message: 'Live session rotation failed — keeping current session.',
-            detail: err instanceof Error ? err.message : String(err),
-          });
-          scheduleIdleRotationCheck();
-        }
-      } finally {
-        sessionRotationInFlight = false;
-      }
-    })();
+    void rotateNativeSession('idle');
   };
 
   const initialSession = await openNativeSession();

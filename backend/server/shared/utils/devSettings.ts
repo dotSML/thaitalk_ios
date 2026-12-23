@@ -94,20 +94,20 @@ export const DEFAULT_CLIENT_DEV_CONFIG: Readonly<ClientDevConfig> = {
   captureSampleRate: 'auto',
   captureNodeMode: 'auto',
   whisperSafeMode: 'auto',
-  speechGateIdleRmsMin: 0.0015,
+  speechGateIdleRmsMin: 0.001,
   speechGateIdleFloorMult: 1.35,
-  speechGatePlaybackRmsMin: 0.004,
+  speechGatePlaybackRmsMin: 0.003,
   speechGateHangoverMs: 1900,
   speechGatePlaybackHangoverMs: 700,
   speechGatePreRollMs: 400,
-  idleSilencePauseMs: 15000,
+  idleSilencePauseMs: 8000,
   manualReleaseDrainMs: 300,
 
   duplexMode: 'auto',
   echoDecayMinMs: 360,
   echoDecayMaxMs: 920,
   outputBusGain: 1.1,
-  ttsOnsetRampMs: 200,
+  ttsOnsetRampMs: 20,
   bargeInFadeOutMs: 25,
   playbackFirstBurstCushionMs: 110,
   playbackUnderrunCushionMs: 55,
@@ -173,7 +173,7 @@ export interface ServerDevConfig {
 }
 
 export const DEFAULT_SERVER_DEV_CONFIG: Readonly<ServerDevConfig> = {
-  maxEndpointDelayMs: 1700,
+  maxEndpointDelayMs: 1500,
   sonioxRegion: 'auto',
   languageHintsStrict: 'auto',
   coalesceMaxMerges: 2,
@@ -818,7 +818,7 @@ const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
     control: 'select',
     defaultValue: DEFAULT_SERVER_DEV_CONFIG.sonioxRegion,
     options: [
-      { value: 'auto', label: 'Auto (EU w/ hedge)' },
+      { value: 'auto', label: 'Auto (uses server SONIOX_REGION)' },
       { value: 'eu', label: 'EU' },
       { value: 'global', label: 'Global' },
     ],
@@ -831,7 +831,7 @@ const SERVER_DEV_SPECS: readonly ServerDevSettingSpec[] = [
     label: 'Strict Language Hints',
     constantName: 'useStrictLanguageHint',
     description:
-      'Overrides Soniox language_hints_strict (auto enables for directional modes, disables for auto-detect).',
+      'auto = strict bilingual hints for all modes (recommended); on = force strict; off = allow all languages',
     control: 'select',
     defaultValue: DEFAULT_SERVER_DEV_CONFIG.languageHintsStrict,
     options: AUTO_ON_OFF_OPTIONS,
