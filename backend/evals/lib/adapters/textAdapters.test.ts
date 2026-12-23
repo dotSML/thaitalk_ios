@@ -179,7 +179,7 @@ test('runTextVariant polish reports the explicit model and translation', async (
   assert.equal(attempt.status, 'translated');
 });
 
-test('runTextVariant llm-tts streams production prompts with context/memory/glossary and returns telemetry fields', async () => {
+test('runTextVariant llm-tts streams production prompts with partnerProfile, context/memory/glossary, and returns telemetry fields', async () => {
   const { deps, streamCalls } = makeMockClient({ streamDeltas: ['สวัสดี', 'ครับ'] });
   const variant = parseTextVariant('llm-tts:gemini-4-helium').variant!;
   const evalCase = makeResolvedCase({
@@ -189,6 +189,12 @@ test('runTextVariant llm-tts streams production prompts with context/memory/glos
       corrections: [{ id: 'c1', heard: 'ตัง', meant: 'ตังค์', lang: 'th' }],
     },
     sessionGlossary: 'Suvarnabhumi',
+    partnerProfile: {
+      politeParticle: 'kha',
+      register: 'polite',
+      customGlossary: { mom: 'แม่' },
+    },
+    scenePreset: 'dining',
     context: [
       { speaker: 'en', originalText: 'Are you free?', translatedText: 'ว่างไหม' },
     ],
@@ -208,9 +214,87 @@ test('runTextVariant llm-tts streams production prompts with context/memory/glos
   assert.match(systemInstruction, /Ploy/);
   assert.match(systemInstruction, /Suvarnabhumi/);
   assert.match(systemInstruction, /ตังค์/);
+  assert.match(systemInstruction, /Register: polite\./);
+  assert.match(systemInstruction, /Polite particle: ค่ะ\./);
+  assert.match(systemInstruction, /Preferred glossary: "mom" -> "แม่"\./);
+  assert.match(systemInstruction, /Restaurant dining/);
   const contents = String(req.contents);
   assert.match(contents, /Send it on LINE/);
   assert.match(contents, /Are you free\?/);
+});
+
+test('runTextVariant passes sessionGlossary consistently to native, polish, and llm-tts prompts without mutating the case', async () => {
+  const partnerProfile = {
+    politeParticle: 'khrap' as const,
+    register: 'polite' as const,
+    customGlossary: { mom: 'แม่' },
+  };
+  const evalCase = makeResolvedCase({
+    sourceLang: 'en',
+    sourceText: 'We are landing at Suvarnabhumi at 9.',
+    references: ['เราจะลงที่สุวรรณภูมิตอน 9 โมง'],
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'neutral',
+    speakerMemory: { vocabulary: ['Ploy'], corrections: [] },
+    partnerProfile,
+    sessionGlossary: 'Suvarnabhumi, สุวรรณภูมิ',
+  });
+  const profileSnapshot = JSON.stringify(evalCase.partnerProfile);
+
+  const nativeMock = makeMockClient({ translation: 'เราจะลงที่สุวรรณภูมิตอน 9 โมง' });
+  const nativeAttempt = await runTextVariant({
+    variant: parseTextVariant('native:gemini-3.5-flash-lite').variant!,
+    evalCase,
+    deps: nativeMock.deps,
+  });
+  assert.equal(nativeAttempt.error, undefined);
+  const nativeSystem = String(
+    (nativeMock.generateContentCalls[0]!.config as Record<string, unknown>)
+      .systemInstruction
+  );
+  for (const term of ['Ploy', 'Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'statements end with ครับ', 'Preferred glossary: "mom" -> "แม่".']) {
+    assert.ok(nativeSystem.includes(term), `native prompt missing ${term}`);
+  }
+
+  const polishMock = makeMockClient({ translation: 'เราจะลงที่สุวรรณภูมิตอน 9 โมง' });
+  const polishAttempt = await runTextVariant({
+    variant: parseTextVariant('polish:gemini-3.5-flash-lite').variant!,
+    evalCase,
+    deps: polishMock.deps,
+  });
+  assert.equal(polishAttempt.error, undefined);
+  const polishSystem = String(
+    (polishMock.generateContentCalls[0]!.config as Record<string, unknown>)
+      .systemInstruction
+  );
+  for (const term of ['Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'statements end with ครับ', 'Preferred glossary:']) {
+    assert.ok(polishSystem.includes(term), `polish prompt missing ${term}`);
+  }
+  assert.match(polishSystem, /"mom" -> "แม่"/);
+  assert.match(polishSystem, /"Suvarnabhumi" -> "Suvarnabhumi"/);
+
+  const llmMock = makeMockClient({ streamDeltas: ['เราจะลงที่สุวรรณภูมิ', 'ตอน 9 โมง'] });
+  const llmAttempt = await runTextVariant({
+    variant: parseTextVariant('llm-tts:gemini-4-helium').variant!,
+    evalCase,
+    deps: llmMock.deps,
+  });
+  assert.equal(llmAttempt.error, undefined);
+  const llmSystem = String(
+    (llmMock.streamCalls[0]!.config as Record<string, unknown>).systemInstruction
+  );
+  for (const term of ['Ploy', 'Suvarnabhumi', 'สุวรรณภูมิ', 'Register: polite.', 'Polite particle: ครับ.', 'Preferred glossary: "mom" -> "แม่".']) {
+    assert.ok(llmSystem.includes(term), `llm-tts prompt missing ${term}`);
+  }
+
+  assert.equal(
+    JSON.stringify(evalCase.partnerProfile),
+    profileSnapshot,
+    'adapter must not mutate evalCase.partnerProfile'
+  );
 });
 
 test('runTextVariant llm-tts converts guardrail-violating streamed output into guardrail error', async () => {

@@ -180,6 +180,44 @@ function mergeGlossaryIntoSpeakerMemory(
   return { vocabulary: mergedVocab, corrections: base.corrections };
 }
 
+/**
+ * Polish runs through `polishRegisterTranslation`, which does not accept a
+ * separate `speakerMemory`; merge session glossary terms into the partner
+ * profile's copy-through glossary so `native`, `polish`, and `llm-tts` all see
+ * the same session terminology without mutating the eval case.
+ */
+function mergeGlossaryIntoPartnerProfile(
+  profile: ResolvedEvalCase['partnerProfile'],
+  sessionGlossary: string | undefined
+): ResolvedEvalCase['partnerProfile'] {
+  const glossaryTerms = parseGlossaryTerms(sessionGlossary);
+  if (glossaryTerms.length === 0) return profile;
+  const base = profile ?? {
+    politeParticle: 'none' as const,
+    register: 'casual' as const,
+    customGlossary: {},
+  };
+  const seen = new Set(
+    [
+      ...Object.keys(base.customGlossary),
+      ...Object.values(base.customGlossary),
+    ].map((term) => term.toLowerCase())
+  );
+  const customGlossary: Record<string, string> = { ...base.customGlossary };
+  let changed = false;
+  for (const rawTerm of glossaryTerms) {
+    const term = rawTerm.trim();
+    if (!term) continue;
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    customGlossary[term] = term;
+    changed = true;
+  }
+  if (!changed) return profile;
+  return { ...base, customGlossary };
+}
+
 function classifyError(err: unknown): {
   category: NonNullable<TranslationAttemptResult['error']>['category'];
   message: string;
@@ -201,6 +239,10 @@ export async function runTextVariant(params: {
 }): Promise<TranslationAttemptResult> {
   const { variant, evalCase, deps } = params;
   const startedAt = Date.now();
+  const effectiveSpeakerMemory = mergeGlossaryIntoSpeakerMemory(
+    evalCase.speakerMemory,
+    evalCase.sessionGlossary
+  );
   try {
     if (variant.kind === 'native') {
       const result = await generateNativeTranslation({
@@ -211,7 +253,7 @@ export async function runTextVariant(params: {
         tone: evalCase.tone,
         speakerGender: evalCase.speakerGender,
         contextHistory: evalCase.context,
-        speakerMemory: evalCase.speakerMemory,
+        speakerMemory: effectiveSpeakerMemory,
         partnerProfile: evalCase.partnerProfile,
         primaryModel: variant.apiModelId,
         fallbackModel: variant.apiModelId,
@@ -233,7 +275,10 @@ export async function runTextVariant(params: {
         tone: evalCase.tone,
         speakerGender: evalCase.speakerGender,
         partnerLanguage: evalCase.partnerLanguage,
-        partnerProfile: evalCase.partnerProfile,
+        partnerProfile: mergeGlossaryIntoPartnerProfile(
+          evalCase.partnerProfile,
+          evalCase.sessionGlossary
+        ),
         verifiedContext: evalCase.context,
         primaryModel: variant.apiModelId,
         fallbackModel: variant.apiModelId,
@@ -260,10 +305,6 @@ export async function runTextVariant(params: {
       };
     }
     const spec = getLiveModelSpec(liveModelId);
-    const effectiveSpeakerMemory = mergeGlossaryIntoSpeakerMemory(
-      evalCase.speakerMemory,
-      evalCase.sessionGlossary
-    );
     const speakerGender = resolveSonioxFastSpeakerGender({
       sourceLang: evalCase.sourceLang,
       enSpeakerGender: evalCase.enSpeakerGender,
@@ -273,6 +314,7 @@ export async function runTextVariant(params: {
       evalCase.targetLang === 'th' ? 'to-th' : 'to-partner';
     const { systemInstruction, turnPrompt } = buildLiveLlmTurnPrompts({
       partnerLang: evalCase.partnerLanguage,
+      partnerProfile: evalCase.partnerProfile,
       tone: evalCase.tone,
       enSpeakerGender: evalCase.enSpeakerGender,
       thSpeakerGender: evalCase.thSpeakerGender,

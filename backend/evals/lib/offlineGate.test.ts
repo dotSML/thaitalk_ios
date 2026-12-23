@@ -217,3 +217,67 @@ test('offline gate detects guardrail false-positive and missed-rejection regress
   );
   assert.equal(rejectionCheck?.summary, 'checked=8');
 });
+
+test('offline gate rejects SEA third-language script references injected into a dataset copy', () => {
+  const seaDir = copyDatasetToTemp();
+  try {
+    rewriteFirstCase(path.join(seaDir, 'cases', 'en-th.jsonl'), (record) => {
+      record.references = ['ສະບາຍດີ'];
+    });
+    const result = runOfflineEvalGate(seaDir);
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.errors.some(
+        (error) =>
+          error.startsWith('[scorer-references]') &&
+          /scriptOk=false|passed=false/.test(error)
+      ),
+      result.errors.join('\n')
+    );
+  } finally {
+    fs.rmSync(seaDir, { recursive: true, force: true });
+  }
+});
+
+test('offline gate catches permissive scorer overrides for wrong-script, Thai gender, and Finnish leakage invariants', () => {
+  const permissive = runOfflineEvalGate(EVALS_DIR, {
+    scoreDeterministic: (params) => {
+      const real = scoreDeterministic(params);
+      if (params.outputText === 'Send me the location on LINE please.') {
+        return { ...real, scriptOk: true, passed: true };
+      }
+      if (params.outputText === 'ส่งโลเคชั่นมาใน LINE หน่อยได้ไหมค่ะ') {
+        return {
+          ...real,
+          genderParticle: { ...real.genderParticle, ok: true, found: [] },
+          passed: true,
+        };
+      }
+      if (params.outputText === 'Minä en ole täällä.') {
+        return {
+          ...real,
+          finnishLeakage: { ok: true, hits: [] },
+          passed: true,
+        };
+      }
+      return real;
+    },
+  });
+  assert.equal(permissive.ok, false);
+  for (const expected of [
+    'wrong target script must fail scoring',
+    'wrong target script did not set scriptOk=false',
+    'male speaker with ค่ะ ending must fail genderParticle',
+    'gender particle mismatch must fail scoring',
+    'Finnish leakage was not detected in Estonian output',
+    'Finnish leakage output must fail scoring',
+  ]) {
+    assert.ok(
+      permissive.errors.some(
+        (error) => error.startsWith('[scorer-invariants]') && error.includes(expected)
+      ),
+      `expected [scorer-invariants] error containing "${expected}" in:\n${permissive.errors.join('\n')}`
+    );
+  }
+});
+

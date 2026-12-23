@@ -646,4 +646,108 @@ final class LiveSpeechGateTests: XCTestCase {
         )
         XCTAssertTrue(soft.gateOpen)
     }
+
+    func testRestaurantTableFarFieldSoftVoiceWithWhisperSafeAndAecConfirmedStaysOpen() {
+        let silence = PCMCodec.silenceBase64(sampleCount: 320)
+        let softVoice = makeToneBase64(amplitude: 0.006, samples: 320)
+        let config = LiveSpeechGateConfig(
+            hangoverMs: 120,
+            playbackHangoverMs: 700,
+            preRollMs: 400,
+            minOnsetMs: 20
+        )
+
+        // Dining-table noise floor 0.004: whisperSafe idle threshold = max(0.0010, 0.004 * 1.35) = 0.0054;
+        // legacy non-whisperSafe idle threshold = max(0.0055, 0.004 * 1.65) = 0.0066.
+        let whisperGate = LiveSpeechGate(initialConfig: config)
+        let opened = whisperGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: softVoice,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0060,
+                noiseFloor: 0.004,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertTrue(
+            opened.gateOpen,
+            "Far-field soft voice (0.0060 RMS) at a 0.004 restaurant noise floor must open with whisperSafe"
+        )
+
+        let legacyGate = LiveSpeechGate(initialConfig: config)
+        let blocked = legacyGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: softVoice,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0060,
+                noiseFloor: 0.004,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: false,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false
+            )
+        )
+        XCTAssertFalse(
+            blocked.gateOpen,
+            "Control without whisperSafe must stay below the stricter legacy dining-room threshold"
+        )
+
+        // Confirmed hardware AEC + full duplex keeps the open tabletop gate open across playback
+        // and sustained soft speech over the same restaurant noise floor.
+        var last = opened
+        for i in 1...12 {
+            last = whisperGate.evaluateFrame(
+                SpeechGateFrameInput(
+                    pcmBase64: softVoice,
+                    silenceBase64: silence,
+                    samplesLength: 320,
+                    frameRms: 0.0060,
+                    noiseFloor: 0.004,
+                    playbackActive: true,
+                    nowMs: Double(i * 20),
+                    frameDurationMs: 20,
+                    whisperSafe: true,
+                    aecConfirmedOn: true,
+                    coalescePreRoll: false,
+                    applyBoundaryFade: false,
+                    fullDuplexAec: true
+                )
+            )
+            XCTAssertTrue(last.gateOpen, "Soft far-field speech closed during playback at frame \(i)")
+        }
+
+        // A fresh gate receiving soft speech at playback start with AEC confirmed also opens promptly.
+        let freshGate = LiveSpeechGate(initialConfig: config)
+        let freshOpen = freshGate.evaluateFrame(
+            SpeechGateFrameInput(
+                pcmBase64: softVoice,
+                silenceBase64: silence,
+                samplesLength: 320,
+                frameRms: 0.0060,
+                noiseFloor: 0.004,
+                playbackActive: true,
+                nowMs: 0,
+                frameDurationMs: 20,
+                whisperSafe: true,
+                aecConfirmedOn: true,
+                coalescePreRoll: false,
+                applyBoundaryFade: false,
+                fullDuplexAec: true
+            )
+        )
+        XCTAssertTrue(
+            freshOpen.gateOpen,
+            "Full-duplex AEC + whisperSafe must open on soft far-field speech over restaurant noise during playback"
+        )
+    }
+
 }

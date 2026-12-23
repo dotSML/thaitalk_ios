@@ -9,6 +9,7 @@ import {
   buildSonioxLiveStartConfig,
 } from './shared/utils/sonioxLiveLogic.ts';
 import { SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
+import { SonioxLanguageLaneRouter } from './shared/utils/sonioxDuplexLogic.ts';
 import {
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
   SonioxSttSession,
@@ -3409,3 +3410,167 @@ test('SonioxSttSession connect does not try backup STT region or warn when clien
     `unexpected backup warning: ${warnings.join(' | ')}`
   );
 });
+
+test('proactive STT rotation defers while a real SonioxLanguageLaneRouter holds a Thai clause, then flushes with zero dropped transcript', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+          return;
+        }
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  const dispatched: Array<{ turnId: number; text: string; lane?: string }> = [];
+  const transcripts: Array<{ turnId: number; text: string }> = [];
+  const emptyCompleted: number[] = [];
+  const router = new SonioxLanguageLaneRouter({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    callbacks: {
+      onInputTranscript: (text, turnId) => transcripts.push({ turnId, text }),
+      onDispatchTurn: (turn, turnId, lane) =>
+        dispatched.push({ turnId, text: turn.text, lane }),
+      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+    },
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_router_rotation',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'auto',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      hedgeDelayMs: 10,
+      pingIntervalMs: 15,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+      refreshIdleDelayMs: 1,
+      maxSessionMs: 60,
+      maxBufferedBytes: 512_000,
+    });
+
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () =>
+        !router.hasPendingHold() && !router.hasPendingText(),
+      isPlaybackOrAgentTextActive: () => false,
+      onBeforeAsrStallSwap: () => {
+        router.flushBeforeSocketSwap();
+      },
+      onBeforeSocketCommit: (reason) => {
+        if (reason === 'periodic-session-refresh' || reason === 'asr_stall') {
+          router.flushBeforeSocketSwap();
+        }
+      },
+      onSessionRotated: () => {},
+    });
+
+    await waitForCondition(
+      () => startPayloads.length >= 1,
+      1_000,
+      'first router rotation socket connected'
+    );
+
+    // A real Thai clause ending in a dangling connector enters the lane coalescer hold.
+    router.pushMessage({
+      tokens: [
+        { text: 'ไปกินข้าวก็เลย', is_final: true, language: 'th' },
+        { text: '<end>', is_final: true },
+      ],
+    });
+    assert.equal(router.hasPendingHold(), true);
+    assert.equal(dispatched.length, 0);
+    assert.deepEqual(transcripts, [{ turnId: 1, text: 'ไปกินข้าวก็เลย' }]);
+
+    // Past maxSessionMs while the router holds the Thai clause: rotation must defer
+    // across several keepalive ticks instead of swapping the socket underneath it.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      sockets.length,
+      1,
+      'proactive rotation must defer while hasPendingHold() is true'
+    );
+    assert.equal(dispatched.length, 0);
+
+    // Flushing the hold dispatches the intact Thai transcript exactly once.
+    router.flushPendingNow();
+    assert.equal(router.hasPendingHold(), false);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]?.turnId, 1);
+    assert.equal(dispatched[0]?.text, 'ไปกินข้าวก็เลย');
+    assert.equal(dispatched[0]?.lane, 'th');
+    assert.deepEqual(emptyCompleted, []);
+
+    // Now idle: notifyTurnIdle rotates cleanly; the commit hook flushes nothing extra
+    // and the held Thai transcript is never dropped or duplicated by the swap.
+    session.notifyTurnIdle();
+    await waitForCondition(
+      () => sockets.length >= 2 && startPayloads.length >= 2,
+      2_000,
+      'fresh stream rotation after router flush'
+    );
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0]?.text, 'ไปกินข้าวก็เลย');
+    assert.deepEqual(transcripts, [{ turnId: 1, text: 'ไปกินข้าวก็เลย' }]);
+    assert.deepEqual(emptyCompleted, []);
+    const rotated = startPayloads[1]!;
+    assert.equal(rotated.reconnect_token, undefined);
+    assert.equal(rotated.last_request, undefined);
+    assert.equal(rotated.model, 'stt-rt-v6');
+  } finally {
+    session?.close();
+    router.dispose();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

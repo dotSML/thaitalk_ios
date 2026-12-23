@@ -392,6 +392,8 @@ struct TurnBufferAndSpeechGateHardeningTests {
         #expect(opened, "Rejected noise must never veto speech above threshold")
 
         // Frames below the active threshold stay blocked even with rejected-noise soft onset.
+        // With whisperSafe=false, noiseFloor 0.002 uses the standard idle threshold
+        // max(0.0055, 0.002 * 1.65 = 0.0033) = 0.0055.
         let noisyGate = LiveSpeechGate(
             initialConfig: LiveSpeechGateConfig(hangoverMs: 0, preRollMs: 400, minOnsetMs: 40)
         )

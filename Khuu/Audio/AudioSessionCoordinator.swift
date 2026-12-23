@@ -1099,7 +1099,7 @@ final class AudioSessionCoordinator {
     /// Prefers built-in mic data sources pointing forward/upward (Front/Top/Upper) over the
     /// Bottom mic, which can muffle against a table or point only at the phone holder.
     /// Preserves the system ordering as the stable tie-breaker.
-    private nonisolated static func prioritizedFarFieldDataSources(
+    nonisolated static func prioritizedFarFieldDataSources(
         _ dataSources: [AVAudioSessionDataSourceDescription]
     ) -> [AVAudioSessionDataSourceDescription] {
         dataSources.enumerated().sorted { lhs, rhs in

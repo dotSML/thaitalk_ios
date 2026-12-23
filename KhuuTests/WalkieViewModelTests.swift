@@ -428,6 +428,22 @@ final class WalkieViewModelTests: XCTestCase {
         return Env(vm: vm, api: api, ws: ws, engine: engine, persistence: persistence, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
+    /// Bounded main-actor polling helper with an explicit deadline so async
+    /// transitions never hang or flake on tight wall-clock spin budgets.
+    @discardableResult
+    private func waitUntil(
+        timeoutMs: Int = 2_000,
+        pollMs: Int = 10,
+        _ condition: () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while !condition() {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(pollMs))
+        }
+        return true
+    }
+
     func testRecoverySnapshotClearsTransientRoomAndVoiceStateOnTerminalFailure() async {
         let env = makeEnv()
         defer { env.cleanup() }
@@ -436,7 +452,8 @@ final class WalkieViewModelTests: XCTestCase {
         let roomCode = env.vm.room?.roomCode
         XCTAssertNotNil(roomCode)
         env.ws.onStateChange?(.connected)
-        try? await Task.sleep(for: .milliseconds(25))
+        let connected = await waitUntil { env.vm.connectionState == .connected }
+        XCTAssertTrue(connected, "connected state callback must apply")
         XCTAssertEqual(env.vm.connectionState, .connected)
 
         let sendToken = env.vm.voiceStore.beginSend()
@@ -450,7 +467,8 @@ final class WalkieViewModelTests: XCTestCase {
                 message: "Unable to reconnect."
             )
         )
-        try? await Task.sleep(for: .milliseconds(30))
+        let disconnected = await waitUntil { env.vm.connectionState == .disconnected && !env.vm.isSending }
+        XCTAssertTrue(disconnected, "degraded snapshot must clear room voice/send state")
         XCTAssertEqual(env.vm.connectionState, .disconnected)
         XCTAssertFalse(env.vm.isSending)
         XCTAssertEqual(env.vm.room?.roomCode, roomCode)
@@ -471,12 +489,13 @@ final class WalkieViewModelTests: XCTestCase {
         let createTask = Task { @MainActor in
             await env.vm.createRoom(roomName: "Room", partnerLanguage: .en)
         }
-        try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertTrue(env.vm.isCreatingRoom)
+        let creating = await waitUntil { env.vm.isCreatingRoom }
+        XCTAssertTrue(creating, "createRoom must mark isCreatingRoom")
         env.ws.emitRecoverySnapshot(
             WebSocketRecoverySnapshot(phase: .degraded, attempt: 8, maxAttempts: 8)
         )
-        try? await Task.sleep(for: .milliseconds(30))
+        let createCleared = await waitUntil { !env.vm.isCreatingRoom }
+        XCTAssertTrue(createCleared, "degraded snapshot must clear wedged create spinner")
         XCTAssertFalse(env.vm.isCreatingRoom)
         await createTask.value
         XCTAssertNotNil(env.vm.room)
@@ -485,12 +504,13 @@ final class WalkieViewModelTests: XCTestCase {
         let joinTask = Task { @MainActor in
             await env.vm.joinRoom(code: "KH7M4P")
         }
-        try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertTrue(env.vm.isJoiningRoom)
+        let joining = await waitUntil { env.vm.isJoiningRoom }
+        XCTAssertTrue(joining, "joinRoom must mark isJoiningRoom")
         env.ws.emitRecoverySnapshot(
             WebSocketRecoverySnapshot(phase: .idle)
         )
-        try? await Task.sleep(for: .milliseconds(30))
+        let joinCleared = await waitUntil { !env.vm.isJoiningRoom }
+        XCTAssertTrue(joinCleared, "terminal snapshot must clear wedged join spinner")
         XCTAssertFalse(env.vm.isJoiningRoom)
         await joinTask.value
     }
@@ -507,7 +527,8 @@ final class WalkieViewModelTests: XCTestCase {
         let sendTask = Task { @MainActor in
             await vm.sendTextMessage("Don't leak me", speakerMemory: SpeakerMemory())
         }
-        try? await Task.sleep(for: .milliseconds(15))
+        let sending = await waitUntil { vm.isSending }
+        XCTAssertTrue(sending, "sendTextMessage must enter sending state")
         vm.leaveRoom()
         XCTAssertNil(vm.room)
 
@@ -573,8 +594,8 @@ final class WalkieViewModelTests: XCTestCase {
         env.ws.onEvent?(.messageCreated(message: late, room: nil))
         env.ws.onEvent?(.messageCreated(message: early, room: nil))
         env.ws.onEvent?(.messageCreated(message: late, room: nil))
-        try? await Task.sleep(for: .milliseconds(40))
-
+        let ordered = await waitUntil { vm.messages.count == 2 }
+        XCTAssertTrue(ordered, "messageCreated events must be merged and ordered")
         XCTAssertEqual(vm.messages.map(\.id), ["m1", "m2"])
     }
 
@@ -624,7 +645,8 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertEqual(env.api.createdPartnerLanguage, .et)
 
         vm.setMyLang(.en)
-        try? await Task.sleep(for: .milliseconds(60))
+        let synced = await waitUntil { env.api.updatedRoomPartnerLanguage == .en }
+        XCTAssertTrue(synced, "language change must sync partner language to backend")
         XCTAssertEqual(env.api.updatedRoomPartnerLanguage, .en)
     }
 
@@ -746,16 +768,18 @@ final class WalkieViewModelTests: XCTestCase {
         let startTask = Task { @MainActor in
             await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         }
-        while gate.withLock({ $0 == nil }) {
-            try? await Task.sleep(for: .milliseconds(5))
+        let permissionPending = await waitUntil(timeoutMs: 2_000) {
+            gate.withLock { $0 != nil }
         }
+        XCTAssertTrue(permissionPending, "startVoiceRecording must await mic permission")
         vm.cancelVoiceRecording()
         gate.withLock { continuation in
             continuation?.resume(returning: true)
             continuation = nil
         }
         await startTask.value
-        try? await Task.sleep(for: .milliseconds(20))
+        let settled = await waitUntil { !vm.isRecordingVoice && !vm.isSending }
+        XCTAssertTrue(settled, "cancelled permission start must settle without capture")
 
         XCTAssertFalse(vm.isRecordingVoice)
         XCTAssertFalse(vm.isSending)
@@ -837,11 +861,8 @@ final class WalkieViewModelTests: XCTestCase {
         let oldTask = Task { @MainActor in
             await vm.sendTextMessage("old", speakerMemory: SpeakerMemory())
         }
-        var spins = 0
-        while !vm.isSending && spins < 100 {
-            try? await Task.sleep(for: .milliseconds(2))
-            spins += 1
-        }
+        let oldSendStarted = await waitUntil { vm.isSending }
+        XCTAssertTrue(oldSendStarted, "old room send must enter sending state")
         XCTAssertTrue(vm.isSending)
 
         // Deep-link/join switch while the old room has an in-flight send.
@@ -855,11 +876,8 @@ final class WalkieViewModelTests: XCTestCase {
         let newTask = Task { @MainActor in
             await vm.sendTextMessage("fresh", speakerMemory: SpeakerMemory())
         }
-        spins = 0
-        while !vm.isSending && spins < 100 {
-            try? await Task.sleep(for: .milliseconds(2))
-            spins += 1
-        }
+        let newSendStarted = await waitUntil { vm.isSending }
+        XCTAssertTrue(newSendStarted, "new room send must enter sending state")
         XCTAssertTrue(vm.isSending)
 
         let oldSent = await oldTask.value
@@ -1002,11 +1020,8 @@ final class WalkieViewModelTests: XCTestCase {
         )
 
         await vm.replayMessage(msg, slow: false)
-        var spins = 0
-        while vm.audioRouteDeactivationCount == 0 && spins < 100 {
-            try? await Task.sleep(for: .milliseconds(5))
-            spins += 1
-        }
+        let routeDeactivated = await waitUntil { vm.audioRouteDeactivationCount > 0 }
+        XCTAssertTrue(routeDeactivated, "replay completion must deactivate audio route")
         XCTAssertEqual(env.engine.playWavCallCount, 1)
         XCTAssertEqual(env.engine.lastPlaybackBus, AudioOutputBus.defaultBus)
         XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
@@ -1307,11 +1322,8 @@ final class WalkieViewModelTests: XCTestCase {
         await vm.startVoiceRecording(speakerMemoryForCap: SpeakerMemory())
         XCTAssertTrue(vm.isRecordingVoice)
 
-        var spins = 0
-        while vm.messages.isEmpty && spins < 200 {
-            try? await Task.sleep(for: .milliseconds(10))
-            spins += 1
-        }
+        let uploaded = await waitUntil(timeoutMs: 3_000) { !vm.messages.isEmpty }
+        XCTAssertTrue(uploaded, "recording cap must finish and upload a message")
 
         XCTAssertEqual(vm.messages.count, 1)
         XCTAssertEqual(env.api.voiceSubmitStartedCount, 1)
@@ -1360,7 +1372,8 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertNotNil(errorHandler)
 
         errorHandler?("Microphone failure")
-        try? await Task.sleep(for: .milliseconds(30))
+        let cancelled = await waitUntil { !vm.isRecordingVoice }
+        XCTAssertTrue(cancelled, "microphone failure must end recording")
 
         XCTAssertFalse(vm.isRecordingVoice)
         XCTAssertNil(vm.recordingStartedAt)
@@ -1483,7 +1496,10 @@ final class WalkieViewModelTests: XCTestCase {
 
         // Fresh callbacks bound to the active recording epoch still update the meter.
         env.engine.onCaptureFrame?(makeCaptureFrameEvent(levelNormalized: 0.7))
-        try? await Task.sleep(for: .milliseconds(30))
+        let meterUpdated = await waitUntil {
+            abs(vm.audioLevel - 0.7) < 0.001 && vm.isVoiceDetected
+        }
+        XCTAssertTrue(meterUpdated, "fresh capture frame must update the audio meter")
         XCTAssertEqual(vm.audioLevel, 0.7, accuracy: 0.001)
         XCTAssertTrue(vm.isVoiceDetected)
 
@@ -1560,7 +1576,8 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertEqual(vm.audioRouteDeactivationCount, 0)
 
         activeCompletion?()
-        try? await Task.sleep(for: .milliseconds(30))
+        let cleared = await waitUntil { vm.replayingMessageId == nil }
+        XCTAssertTrue(cleared, "active replay completion must clear replay state")
         XCTAssertNil(vm.replayingMessageId)
         XCTAssertEqual(vm.audioRouteDeactivationCount, 1)
     }
@@ -1613,7 +1630,8 @@ final class WalkieViewModelTests: XCTestCase {
         XCTAssertTrue(vm.replayingSlow)
 
         activeCompletion?()
-        try? await Task.sleep(for: .milliseconds(30))
+        let cleared = await waitUntil { vm.replayingMessageId == nil }
+        XCTAssertTrue(cleared, "active replay completion must clear replay state")
         XCTAssertNil(vm.replayingMessageId)
         XCTAssertFalse(vm.replayingSlow)
     }

@@ -54,6 +54,8 @@ npm run eval -- --tier live --variants soniox_gemini_polish,gemini_live_translat
 
 The gate exits non-zero and lists all check failures in a deterministic format. Use it in CI as a fast, API-key-free prerequisite to any live provider eval run.
 
+> **Scope of `eval:gate`:** it validates dataset schema/coverage, guardrail false-positive/rejection behavior, and deterministic scorer invariants (including SEA third-language/wrong-script rejection, Finnish-leakage rejection, and Thai gender-particle mismatches). It does **not** measure live translation quality or provider prompt/model regressions. Live translation quality requires the provider-backed eval with judging, e.g. `npm run eval -- --judge` (plus `--baseline` for regression gating).
+
 ## Tiers
 
 | Tier | What it evaluates | Input | API keys |
@@ -106,7 +108,7 @@ Fields:
 - **Prompt context**: `tone` (`couple` default, `casual`, `polite`), `speakerGender` plus optional `enSpeakerGender`/`thSpeakerGender` (default: source speaker gender applies to their language, other side `neutral`), `enSpeakerName`/`thSpeakerName`, `context` (recent turns), `speakerMemory` (`vocabulary`, `corrections`; missing correction `id` gets `corr-N`), `partnerProfile` (defaults `politeParticle: none`, `register: casual`, empty `customGlossary`), `sessionGlossary`, `scenePreset`.
 - **Live audio**: `audio` relative path inside the dataset directory (no `..`), `.wav`; must be 16 kHz mono 16-bit PCM WAV.
 
-The seed dataset (`cases/en-th.jsonl`, `cases/et-th.jsonl`, `cases/personal.jsonl`, 72 draft cases) is intentionally marked as editable drafts. Replace `references` with your preferred wording and add real phrases from your conversations; real cases are the most valuable.
+The seed dataset is intentionally marked as editable drafts and currently contains **171 cases / 175 references**: `cases/en-th.jsonl` (63 cases), `cases/et-th.jsonl` (67 cases), and `cases/personal.jsonl` (41 cases). It includes EN/ET↔TH dialogue, colloquial Thai particles (`อ่ะ`, `เหรอ`, `จริงดิ`, `ป่ะ`, `หรอก`, `เนอะ`, `นะคะ`/`นะครับ`), short conversational Thai replies (`ได้`, `ไม่เอา`, `เดี๋ยวมา`, `อิ่มแล้ว`, `ไม่เป็นไร`, `รอแป๊บ`, `ครับ`), and Thai+English code-switching (`location`, `Starbucks`, `เช็กบิล`) for both TH→EN and TH→ET. Replace `references` with your preferred wording and add real phrases from your conversations; real cases are the most valuable.
 
 ### Personal datasets and privacy
 

@@ -1,9 +1,40 @@
 import AVFAudio
 import Foundation
 import KhuuCore
+import ObjectiveC.runtime
 import os
 import XCTest
 @testable import Khuu
+
+private enum FakeFarFieldDataSourceFactory {
+    static func make(
+        name: String,
+        orientation: AVAudioSession.Orientation?,
+        location: AVAudioSession.Location?
+    ) -> AVAudioSessionDataSourceDescription {
+        let className = "KhuuFakeDataSource_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        guard let cls = objc_allocateClassPair(AVAudioSessionDataSourceDescription.self, className, 0) else {
+            fatalError("Unable to allocate fake AVAudioSessionDataSourceDescription subclass")
+        }
+        let nameBlock: @convention(block) (AnyObject) -> NSString = { _ in name as NSString }
+        let orientationBlock: @convention(block) (AnyObject) -> AnyObject? = { _ in
+            guard let orientation else { return nil }
+            return orientation.rawValue as NSString
+        }
+        let locationBlock: @convention(block) (AnyObject) -> AnyObject? = { _ in
+            guard let location else { return nil }
+            return location.rawValue as NSString
+        }
+        _ = class_addMethod(cls, NSSelectorFromString("dataSourceName"), imp_implementationWithBlock(nameBlock), "@@:")
+        _ = class_addMethod(cls, NSSelectorFromString("orientation"), imp_implementationWithBlock(orientationBlock), "@@:")
+        _ = class_addMethod(cls, NSSelectorFromString("location"), imp_implementationWithBlock(locationBlock), "@@:")
+        objc_registerClassPair(cls)
+        guard let instance = class_createInstance(cls, 0) else {
+            fatalError("Unable to create fake AVAudioSessionDataSourceDescription instance")
+        }
+        return unsafeDowncast(instance, to: AVAudioSessionDataSourceDescription.self)
+    }
+}
 
 private final class AudioHardeningCounter: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(uncheckedState: 0)
@@ -1246,6 +1277,80 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(outputOnly.isCarRouteActive)
         XCTAssertTrue(outputOnly.isCarAudioAvailable)
         XCTAssertFalse(outputOnly.hasCarInput)
+    }
+
+
+    // MARK: - Sprint 26 audio regression hardening
+
+    @MainActor
+    func testPrioritizedFarFieldDataSourcesPrefersFrontTopUpperOverBottom() {
+        let bottom = FakeFarFieldDataSourceFactory.make(name: "Bottom", orientation: .bottom, location: .lower)
+        let back = FakeFarFieldDataSourceFactory.make(name: "Back", orientation: .back, location: .lower)
+        let upper = FakeFarFieldDataSourceFactory.make(name: "Upper", orientation: nil, location: .upper)
+        let front = FakeFarFieldDataSourceFactory.make(name: "Front", orientation: .front, location: .upper)
+        let top = FakeFarFieldDataSourceFactory.make(name: "Top", orientation: .top, location: .upper)
+
+        let ordered = AudioSessionCoordinator.prioritizedFarFieldDataSources([
+            bottom, back, upper, front, top,
+        ])
+        XCTAssertEqual(
+            ordered.map(\.dataSourceName),
+            ["Front", "Top", "Upper", "Bottom", "Back"],
+            "Far-field tabletop capture must prioritize Front/Top, then Upper, over Bottom/Back"
+        )
+
+        // System order remains the stable tie-breaker within each priority tier.
+        XCTAssertEqual(
+            AudioSessionCoordinator.prioritizedFarFieldDataSources([bottom, back]).map(\.dataSourceName),
+            ["Bottom", "Back"]
+        )
+        XCTAssertEqual(
+            AudioSessionCoordinator.prioritizedFarFieldDataSources([front, top]).map(\.dataSourceName),
+            ["Front", "Top"]
+        )
+    }
+
+    func testRestaurantTableNoiseLabelsDoNotRejectConversationOrTripAmbientNoisy() {
+        let restaurantLabels: [(identifier: String, confidence: Double)] = [
+            (identifier: "dishes_pots_and_pans", confidence: 0.92),
+            (identifier: "cutlery_silverware", confidence: 0.88),
+            (identifier: "crowd", confidence: 0.84),
+            (identifier: "laughter", confidence: 0.81),
+        ]
+        let clatter = AmbientSoundTracker.classificationConfidences(restaurantLabels)
+        XCTAssertEqual(clatter.speech, 0, accuracy: 1e-6)
+        XCTAssertEqual(clatter.noise, 0, accuracy: 1e-6)
+
+        var tracker = AmbientSoundTracker()
+        var snap = AmbientSoundSnapshot.neutral
+        for i in 0..<20 {
+            snap = tracker.ingest(
+                speechConfidence: clatter.speech,
+                noiseConfidence: clatter.noise,
+                noiseFloor: 0.012,
+                nowMs: Double(i * 200)
+            )
+        }
+        XCTAssertFalse(snap.isRejectedNoise, "Dining-table dishes/cutlery/crowd/laughter must never be rejected as noise")
+        XCTAssertFalse(snap.isAmbientNoisy, "0.012 dining-room noise floor must not stick ambientNoisy")
+
+        // A soft far-field speaker over the same dining-table clatter is still speech evidence.
+        let softSpeechWithClatter = AmbientSoundTracker.classificationConfidences(
+            restaurantLabels + [(identifier: "female_speech_woman_speaking", confidence: 0.68)]
+        )
+        XCTAssertEqual(softSpeechWithClatter.speech, 0.68, accuracy: 1e-6)
+        XCTAssertEqual(softSpeechWithClatter.noise, 0, accuracy: 1e-6)
+        for i in 0..<8 {
+            snap = tracker.ingest(
+                speechConfidence: softSpeechWithClatter.speech,
+                noiseConfidence: softSpeechWithClatter.noise,
+                noiseFloor: 0.012,
+                nowMs: 5_000 + Double(i * 200)
+            )
+        }
+        XCTAssertTrue(snap.isProcessorSpeech, "Soft tabletop speech must survive restaurant clatter")
+        XCTAssertFalse(snap.isRejectedNoise)
+        XCTAssertFalse(snap.isAmbientNoisy)
     }
 
 }

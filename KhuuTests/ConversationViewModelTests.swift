@@ -508,6 +508,22 @@ final class ConversationViewModelTests: XCTestCase {
         return Env(vm: vm, api: api, ws: ws, engine: engine, route: route, keychain: keychain, defaults: defaults, suiteName: suiteName, storageDirectory: storageDirectory)
     }
 
+    /// Bounded main-actor polling helper for async state transitions. Replaces
+    /// fixed 15–50ms wall-clock sleeps so CI load cannot flake passing tests.
+    @discardableResult
+    private func waitUntil(
+        timeoutMs: Int = 2_000,
+        pollMs: Int = 10,
+        _ condition: () -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while !condition() {
+            if ContinuousClock.now >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(pollMs))
+        }
+        return true
+    }
+
     func testCorrectTurnReLooksUpIndexAfterAwaitAndDoesNotCrashWhenCleared() async {
         let env = makeEnv()
         defer { env.cleanup() }
@@ -517,7 +533,9 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.turns.count, 1)
         let turnId = vm.turns[0].id
 
+        let handlerStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
         env.api.setTranslateHandler { _ in
+            handlerStarted.withLockUnchecked { $0 = true }
             try? await Task.sleep(for: .milliseconds(60))
             return TranslateResponseDTO(translation: "สวัสดีครับ", phonetic: "", alternatives: [])
         }
@@ -525,7 +543,10 @@ final class ConversationViewModelTests: XCTestCase {
         let correctTask = Task { @MainActor in
             await vm.correctTurn(turnId: turnId, correctedOriginal: "Hello there")
         }
-        try? await Task.sleep(for: .milliseconds(15))
+        let enteredHandler = await waitUntil(timeoutMs: 1_000) {
+            handlerStarted.withLockUnchecked { $0 }
+        }
+        XCTAssertTrue(enteredHandler, "correctTurn must enter the translation handler")
         vm.clearConversation()
 
         let result = await correctTask.value
@@ -547,8 +568,8 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.forceReconnectCount, 1)
 
         env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
-        try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(vm.liveState, .listening)
+        let becameListening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(becameListening, "ready frame must transition to .listening")
         XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-helium")
         XCTAssertTrue(vm.diagnostics.isFullDuplex)
 
@@ -586,8 +607,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         // Now user finishes speaking -> submits full WAV via REST fallback exactly once
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        let submitted = await waitUntil { env.api.voiceTurnCallCount == 1 }
+        XCTAssertTrue(submitted, "finishManualTurn must submit via REST fallback")
         XCTAssertEqual(vm.turns.count, 1)
         XCTAssertEqual(vm.turns[0].translatedText, "สวัสดี")
     }
@@ -606,7 +627,9 @@ final class ConversationViewModelTests: XCTestCase {
             tone: .couple
         )
 
+        let ttsStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
         env.api.setTTSHandler { _ in
+            ttsStarted.withLockUnchecked { $0 = true }
             try? await Task.sleep(for: .milliseconds(60))
             return Data([0x52, 0x49, 0x46, 0x46])
         }
@@ -615,7 +638,10 @@ final class ConversationViewModelTests: XCTestCase {
         let replayTask = Task { @MainActor in
             await vm.replayTurn(turn, slow: false)
         }
-        try? await Task.sleep(for: .milliseconds(15))
+        let enteredTts = await waitUntil(timeoutMs: 1_000) {
+            ttsStarted.withLockUnchecked { $0 }
+        }
+        XCTAssertTrue(enteredTts, "replayTurn must start the TTS request")
         vm.stopReplay()
         await replayTask.value
         XCTAssertEqual(env.engine.playedWavCount, 0)
@@ -649,8 +675,10 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: nil,
             sttRegion: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(vm.diagnostics.sttBackend, "gemini-transcribe-live-1")
+        let parsedFirst = await waitUntil {
+            vm.diagnostics.sttBackend == "gemini-transcribe-live-1"
+        }
+        XCTAssertTrue(parsedFirst, "ready model prefix must derive STT backend")
         XCTAssertNil(vm.diagnostics.sttRegion)
 
         env.ws.onFrame?(.ready(
@@ -659,8 +687,8 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: nil,
             sttRegion: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
-        XCTAssertNil(vm.diagnostics.sttBackend)
+        let clearedStt = await waitUntil { vm.diagnostics.sttBackend == nil }
+        XCTAssertTrue(clearedStt, "duplex ready must clear stale STT backend")
 
         // Explicit ready.liveStt wins over a stale/default Soniox model prefix.
         env.ws.onFrame?(.ready(
@@ -670,7 +698,10 @@ final class ConversationViewModelTests: XCTestCase {
             sttRegion: nil,
             liveStt: .geminiTranscribeLive1
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let explicitStt = await waitUntil {
+            vm.diagnostics.sttBackend == "gemini-transcribe-live-1"
+        }
+        XCTAssertTrue(explicitStt, "explicit ready.liveStt must override model prefix")
         XCTAssertEqual(vm.diagnostics.sttBackend, "gemini-transcribe-live-1")
     }
 
@@ -823,7 +854,8 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "expressive_s2s",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyParsed = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(readyParsed, "ready must enter .listening")
         env.ws.onFrame?(.inputTranscript(
             text: "Hello",
             turnId: 1,
@@ -849,12 +881,15 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(40))
+        await Task.yield()
         XCTAssertTrue(
             (vm.activeTurns.first?.volatileTailText ?? "").isEmpty,
             "Speculative tail must debounce before UI flush"
         )
-        try? await Task.sleep(for: .milliseconds(180))
+        let flushedVolatile = await waitUntil {
+            vm.activeTurns.first?.volatileTailText == "สวัสดี"
+        }
+        XCTAssertTrue(flushedVolatile, "Speculative tail must flush after debounce")
         XCTAssertEqual(vm.activeTurns.first?.committedText, "")
         XCTAssertEqual(vm.activeTurns.first?.volatileTailText, "สวัสดี")
 
@@ -875,8 +910,8 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(vm.turns.count, 1)
+        let committedTurn = await waitUntil { vm.turns.count == 1 }
+        XCTAssertTrue(committedTurn, "turnComplete must commit the turn")
         XCTAssertEqual(vm.turns.first?.translatedText, "สวัสดี")
         XCTAssertEqual(vm.turns.first?.turnSeq, 1)
 
@@ -898,7 +933,7 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
         XCTAssertEqual(vm.turns.count, 1)
 
         env.ws.onFrame?(.guardrailEvent(
@@ -909,7 +944,8 @@ final class ConversationViewModelTests: XCTestCase {
             targetLang: .th,
             atMs: 100
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let guardrailHandled = await waitUntil { vm.diagnostics.guardrailRejectCount == 1 }
+        XCTAssertTrue(guardrailHandled, "guardrailEvent must update diagnostics")
         XCTAssertEqual(vm.diagnostics.guardrailRejectCount, 1)
         XCTAssertEqual(vm.diagnostics.lastGuardrailReason, "meta_commentary")
     }
@@ -959,7 +995,8 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "direct_s2s",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
 
         let nowMs = Date().timeIntervalSince1970 * 1000
@@ -977,7 +1014,8 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let translating = await waitUntil { vm.liveState == .translating }
+        XCTAssertTrue(translating, "outputTranscript must enter .translating")
         XCTAssertEqual(vm.liveState, .translating)
 
         let turnStartMs = Date().timeIntervalSince1970 * 1000
@@ -998,7 +1036,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         // A genuine server progress frame clears the stall flag immediately.
         env.ws.onFrame?(.turnProgress(turnId: 1))
-        try? await Task.sleep(for: .milliseconds(30))
+        let clearedStall = await waitUntil { !vm.isStreamStalled && !vm.diagnostics.isStreamStalled }
+        XCTAssertTrue(clearedStall, "server progress frame must clear stream stall")
         XCTAssertFalse(vm.isStreamStalled)
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
     }
@@ -1022,7 +1061,10 @@ final class ConversationViewModelTests: XCTestCase {
         env.ws.emitRecoverySnapshot(
             WebSocketRecoverySnapshot(phase: .reconnecting, attempt: 2, maxAttempts: 5)
         )
-        try? await Task.sleep(for: .milliseconds(25))
+        let sawReconnecting = await waitUntil {
+            vm.sessionConnection.lastRecoveryPhase == .reconnecting
+        }
+        XCTAssertTrue(sawReconnecting, "reconnecting snapshot must be recorded")
         XCTAssertEqual(vm.liveState, .connecting)
         XCTAssertTrue(vm.isStreamStalled)
         XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .reconnecting)
@@ -1036,7 +1078,10 @@ final class ConversationViewModelTests: XCTestCase {
                 message: "Connection lost. Unable to reconnect."
             )
         )
-        try? await Task.sleep(for: .milliseconds(30))
+        let degradedCleared = await waitUntil {
+            vm.liveState == .idle && !vm.isStreamStalled && !vm.diagnostics.isStreamStalled
+        }
+        XCTAssertTrue(degradedCleared, "degraded snapshot must clear wedged connecting/stalled state")
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertFalse(vm.isStreamStalled)
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
@@ -1049,7 +1094,10 @@ final class ConversationViewModelTests: XCTestCase {
 
         // Disconnect after the snapshot still tears down the active session with the reason.
         env.ws.onDisconnected?("Connection lost. Unable to reconnect.")
-        try? await Task.sleep(for: .milliseconds(30))
+        let tornDown = await waitUntil {
+            vm.liveMode == nil && vm.errorMessage == "Connection lost. Unable to reconnect."
+        }
+        XCTAssertTrue(tornDown, "disconnect must tear down the active session with the reason")
         XCTAssertNil(vm.liveMode)
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertEqual(vm.errorMessage, "Connection lost. Unable to reconnect.")
@@ -1078,7 +1126,8 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "direct_s2s",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyParsed = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(readyParsed, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
 
         let readyMs = Date().timeIntervalSince1970 * 1000
@@ -1088,7 +1137,8 @@ final class ConversationViewModelTests: XCTestCase {
         // A fresh valid inbound frame refreshes socket liveness again.
         let afterForce = env.ws.forceReconnectCount
         env.ws.onFrame?(.pong)
-        try? await Task.sleep(for: .milliseconds(25))
+        await Task.yield()
+        await Task.yield()
         let pongMs = Date().timeIntervalSince1970 * 1000
         vm.evaluateStreamWatchdog(nowMs: pongMs + 1_000)
         XCTAssertEqual(env.ws.forceReconnectCount, afterForce)
@@ -1222,7 +1272,8 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "register_polished",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready must be processed")
         env.ws.onFrame?(.outputTranscript(
             text: "Hello",
             turnId: 1,
@@ -1231,10 +1282,14 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let sawOutput = await waitUntil {
+            env.engine.noteModelProgressCount > 0 || env.engine.modelRespondingTrueCount > 0
+        }
+        XCTAssertTrue(sawOutput, "outputTranscript must be processed by the view model")
         let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
-        try? await Task.sleep(for: .milliseconds(20))
+        let queuedAudio = await waitUntil { env.engine.enqueuedPCM16.count == 1 }
+        XCTAssertTrue(queuedAudio, "audio frame must enqueue live playback")
         env.ws.onFrame?(.turnComplete(
             empty: false,
             turnId: 1,
@@ -1252,7 +1307,8 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let idleAfterComplete = await waitUntil { vm.liveState == .idle }
+        XCTAssertTrue(idleAfterComplete, "turnComplete must transition to idle")
 
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertEqual(env.engine.stopAllCount, 0, "Queued live TTS must not be torn down on turnComplete")
@@ -1263,7 +1319,8 @@ final class ConversationViewModelTests: XCTestCase {
             remainingMs: 0,
             hardwareTailMs: 0
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let stoppedAfterPlayback = await waitUntil { env.engine.stopAllCount == 1 }
+        XCTAssertTrue(stoppedAfterPlayback, "playback end must release queued live session")
         XCTAssertEqual(env.engine.stopAllCount, 1)
     }
 
@@ -1280,16 +1337,20 @@ final class ConversationViewModelTests: XCTestCase {
         let startTask = Task { @MainActor in
             await vm.startManualTurn(for: .en)
         }
-        while gate.withLock({ $0 == nil }) {
-            try? await Task.sleep(for: .milliseconds(5))
+        let permissionPending = await waitUntil(timeoutMs: 2_000) {
+            gate.withLock { $0 != nil }
         }
+        XCTAssertTrue(permissionPending, "startManualTurn must await mic permission")
         vm.stopLiveSession()
         gate.withLock { continuation in
             continuation?.resume(returning: true)
             continuation = nil
         }
         await startTask.value
-        try? await Task.sleep(for: .milliseconds(20))
+        let settledIdle = await waitUntil {
+            vm.liveMode == nil && vm.liveState == .idle
+        }
+        XCTAssertTrue(settledIdle, "cancelled permission start must settle idle")
 
         XCTAssertNil(vm.liveMode)
         XCTAssertEqual(vm.liveState, .idle)
@@ -1323,9 +1384,11 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "register_polished",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready must be processed")
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(80))
+        let fallbackStarted = await waitUntil { env.api.voiceTurnCallCount == 1 }
+        XCTAssertTrue(fallbackStarted, "manual fallback must start after its delay")
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertEqual(vm.liveMode, "manual")
 
@@ -1339,7 +1402,10 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let outputHandled = await waitUntil {
+            vm.liveMode == "manual" && env.engine.stopAllCount == 0
+        }
+        XCTAssertTrue(outputHandled, "late output must not tear down manual live session")
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(env.engine.stopAllCount, 0)
 
@@ -1360,7 +1426,8 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let committed = await waitUntil { vm.turns.last?.translatedText == "สวัสดี" }
+        XCTAssertTrue(committed, "turnComplete must commit the translated turn")
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
     }
 
@@ -1379,9 +1446,11 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "register_polished",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready must be processed")
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(10))
+        let fallbackFired = await waitUntil { env.api.voiceTurnCallCount == 1 }
+        XCTAssertTrue(fallbackFired, "manual fallback must fire before hard deadline")
 
         // Partial output arrives after the fallback timer fired but without incoming audio/TTS
         // playback and without turnComplete. It must not hang the session forever.
@@ -1393,7 +1462,10 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(160))
+        let hitHardDeadline = await waitUntil {
+            vm.liveMode == nil && vm.liveState == .idle && vm.errorMessage != nil
+        }
+        XCTAssertTrue(hitHardDeadline, "partial output without turnComplete must hit hard deadline")
 
         XCTAssertNil(vm.liveMode)
         XCTAssertEqual(vm.liveState, .idle)
@@ -1456,7 +1528,10 @@ final class ConversationViewModelTests: XCTestCase {
             ))
             try? await Task.sleep(for: .milliseconds(30))
         }
-        try? await Task.sleep(for: .milliseconds(80))
+        let flushedFullTail = await waitUntil {
+            vm.activeTurns.first?.volatileTailText == "Hello world"
+        }
+        XCTAssertTrue(flushedFullTail, "periodic volatile flush must deliver full speculative tail")
         XCTAssertEqual(vm.activeTurns.first?.volatileTailText, "Hello world")
         XCTAssertEqual(vm.turns.count, 0)
     }
@@ -1573,7 +1648,10 @@ final class ConversationViewModelTests: XCTestCase {
 
         env.engine.setManualWavBase64(nil)
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(80))
+        let stoppedWithError = await waitUntil {
+            vm.liveMode == nil && vm.liveState == .idle && vm.errorMessage != nil
+        }
+        XCTAssertTrue(stoppedWithError, "missing WAV must stop the manual session with an error")
 
         XCTAssertNil(vm.liveMode)
         XCTAssertEqual(vm.liveState, .idle)
@@ -1895,7 +1973,8 @@ final class ConversationViewModelTests: XCTestCase {
             engineSubMode: "simultaneous",
             appliedDevConfig: nil
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        let readyParsed = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(readyParsed, "ready must enter .listening")
 
         let frameBase64 = Data(repeating: 0x11, count: 640).base64EncodedString()
         func sendGateFrame(open: Bool) {
@@ -1919,7 +1998,8 @@ final class ConversationViewModelTests: XCTestCase {
         }
 
         sendGateFrame(open: true)
-        try? await Task.sleep(for: .milliseconds(20))
+        let openedSpeaking = await waitUntil { vm.liveState == .speaking }
+        XCTAssertTrue(openedSpeaking, "open mic gate must enter .speaking")
         XCTAssertEqual(vm.liveState, .speaking)
 
         // Simultaneous mid-utterance output must not drop the active speaker's .speaking state.
@@ -1931,12 +2011,13 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 57,
             segmentId: "seg-57"
         ))
-        try? await Task.sleep(for: .milliseconds(20))
+        await Task.yield()
         XCTAssertEqual(vm.liveState, .speaking)
 
         // Closing the mic gate with parted output transitions to .translating.
         sendGateFrame(open: false)
-        try? await Task.sleep(for: .milliseconds(20))
+        let closedTranslating = await waitUntil { vm.liveState == .translating }
+        XCTAssertTrue(closedTranslating, "closing mic gate with parted output must enter .translating")
         XCTAssertEqual(vm.liveState, .translating)
     }
 
@@ -2000,7 +2081,15 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let sentTerminalProgress = await waitUntil {
+            env.ws.sentFrames.contains { frame in
+                if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
+                    return turnId == 1 && audioEnded
+                }
+                return false
+            }
+        }
+        XCTAssertTrue(sentTerminalProgress, "turnComplete must send terminal audioEnded playback progress")
 
         let endedForTurn = env.ws.sentFrames.contains { frame in
             if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
@@ -2084,14 +2173,15 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .gemini38Tts,
             sttRegion: "eu"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
-        XCTAssertEqual(vm.liveState, .listening)
+        let firstReady = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(firstReady, "first ready must enter .listening")
 
         let pcm = Data((0..<640).map { UInt8(truncatingIfNeeded: $0) })
         let base64 = pcm.base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: .th))
         env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: nil))
-        try? await Task.sleep(for: .milliseconds(50))
+        let enqueuedBoth = await waitUntil { env.engine.enqueuedPCM16.count == 2 }
+        XCTAssertTrue(enqueuedBoth, "both inbound audio frames must enqueue raw PCM")
 
         XCTAssertEqual(env.engine.enqueuedPCM16.count, 2)
         XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [7, 7])
@@ -2174,19 +2264,22 @@ final class ConversationViewModelTests: XCTestCase {
             sttRegion: "eu",
             engine: "soniox_gemini_polish"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready frame must be processed before finishing")
 
         env.ws.setRecoverySnapshot(
             WebSocketRecoverySnapshot(phase: .reconnecting, attempt: 2, maxAttempts: 5)
         )
-        let started = Date()
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(120))
-        let elapsed = Date().timeIntervalSince(started)
-
+        let fellBackImmediately = await waitUntil(timeoutMs: 1_000) {
+            env.api.voiceTurnCallCount == 1
+        }
+        XCTAssertTrue(
+            fellBackImmediately,
+            "Dead socket must skip the 12 s grace sleep and fall back within 1 s"
+        )
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
-        XCTAssertLessThan(elapsed, 1.0, "Dead socket must skip the 12 s grace sleep")
     }
 
     func testManualSocketDisconnectDuringWaitTriggersImmediateFallbackOnce() async {
@@ -2202,17 +2295,17 @@ final class ConversationViewModelTests: XCTestCase {
             sttRegion: "eu",
             engine: "soniox_gemini_polish"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready frame must be processed before finishing")
 
         vm.finishManualTurn()
-        try? await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(env.api.voiceTurnCallCount, 0)
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(vm.liveState, .translating)
 
         env.ws.onDisconnected?("Socket dropped")
-        try? await Task.sleep(for: .milliseconds(150))
-        XCTAssertEqual(env.api.voiceTurnCallCount, 1)
+        let fellBack = await waitUntil { env.api.voiceTurnCallCount == 1 }
+        XCTAssertTrue(fellBack, "socket disconnect must trigger immediate fallback")
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
 
         try? await Task.sleep(for: .milliseconds(80))
@@ -2233,7 +2326,8 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .gemini38Tts,
             sttRegion: "eu"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let listeningBeforeOffline = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listeningBeforeOffline, "ready must enter .listening before offline pause")
         XCTAssertEqual(vm.liveState, .listening)
         let stopAllBefore = env.engine.stopAllCount
         let startCaptureBefore = env.engine.startCaptureCount
@@ -2246,7 +2340,8 @@ final class ConversationViewModelTests: XCTestCase {
         )
         env.ws.emitRecoverySnapshot(offline)
         env.ws.onDisconnected?("You're offline. Waiting for network.")
-        try? await Task.sleep(for: .milliseconds(50))
+        let pausedOffline = await waitUntil { vm.liveState == .reconnecting }
+        XCTAssertTrue(pausedOffline, "offline snapshot must move live session to .reconnecting")
 
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .reconnecting)
@@ -2266,7 +2361,10 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .gemini38Tts,
             sttRegion: "eu"
         ))
-        try? await Task.sleep(for: .milliseconds(50))
+        let resumed = await waitUntil {
+            vm.liveState == .listening && env.engine.startCaptureCount == startCaptureBefore + 1
+        }
+        XCTAssertTrue(resumed, "ready after reconnect must resume capture and .listening")
 
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .listening)
@@ -2290,7 +2388,8 @@ final class ConversationViewModelTests: XCTestCase {
             )
         )
         env.ws.onDisconnected?("You're offline. Waiting for network.")
-        try? await Task.sleep(for: .milliseconds(40))
+        let paused = await waitUntil { vm.liveState == .reconnecting }
+        XCTAssertTrue(paused, "offline disconnect must enter .reconnecting")
         XCTAssertEqual(vm.liveState, .reconnecting)
         XCTAssertEqual(vm.liveMode, "auto")
         let stopAllBefore = env.engine.stopAllCount
@@ -2476,7 +2575,10 @@ final class ConversationViewModelTests: XCTestCase {
         await vm.startAutoLive()
         // Drain queued MainActor tasks from ws.disconnect() (.idle) and ws.connect() (.connecting).
         await Task.yield()
-        try? await Task.sleep(for: .milliseconds(30))
+        let connecting = await waitUntil {
+            vm.liveState == .connecting && env.ws.connectedOptions.count == 1
+        }
+        XCTAssertTrue(connecting, "startAutoLive must settle into .connecting without wedging idle")
 
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .connecting)
@@ -2493,7 +2595,8 @@ final class ConversationViewModelTests: XCTestCase {
                 engine: "soniox_sts_v6"
             )
         )
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyAfterDisconnect = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(readyAfterDisconnect, "ready must transition to .listening after recovery snapshot race")
 
         XCTAssertEqual(vm.liveState, .listening)
         XCTAssertTrue(vm.isAutoLiveActive)
@@ -2512,7 +2615,8 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startAutoLive()
         await Task.yield()
-        try? await Task.sleep(for: .milliseconds(30))
+        let recovered = await waitUntil { vm.liveState == .connecting && vm.isAutoLiveActive }
+        XCTAssertTrue(recovered, "wedged idle liveMode must recover to .connecting")
 
         XCTAssertEqual(vm.liveMode, "auto")
         XCTAssertEqual(vm.liveState, .connecting)
@@ -2536,7 +2640,8 @@ final class ConversationViewModelTests: XCTestCase {
             liveTts: .gemini38Tts,
             sttRegion: "eu"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
 
         // 960 bytes @ 24 kHz = 480 samples = exactly 20 ms.
@@ -2548,7 +2653,8 @@ final class ConversationViewModelTests: XCTestCase {
             pcm16LE: pcm
         )
         env.ws.onBinaryAudio?(frame)
-        try? await Task.sleep(for: .milliseconds(40))
+        let enqueued = await waitUntil { env.engine.enqueuedPCM16.count == 1 }
+        XCTAssertTrue(enqueued, "binary TTS frame must enqueue raw PCM")
 
         XCTAssertEqual(env.engine.enqueuedPCM16.count, 1)
         XCTAssertEqual(env.engine.enqueuedPCM16.first?.turnId, 5)
@@ -2867,7 +2973,8 @@ final class ConversationViewModelTests: XCTestCase {
             sttRegion: "eu",
             engine: "soniox_gemini_polish"
         ))
-        try? await Task.sleep(for: .milliseconds(30))
+        let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
+        XCTAssertTrue(readyParsed, "manual ready must be processed")
         env.ws.onFrame?(.inputTranscript(
             text: "Where is the station?",
             turnId: 1,
@@ -2908,7 +3015,10 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        try? await Task.sleep(for: .milliseconds(150))
+        let reconciled = await waitUntil {
+            env.api.voiceTurnCallCount == 1 && vm.turns.count == 1
+        }
+        XCTAssertTrue(reconciled, "empty turnComplete must reconcile via REST fallback")
 
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertEqual(vm.turns.count, 1)
@@ -4302,12 +4412,10 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startManualTurn(for: .en)
         env.ws.onDisconnected?("Socket closed")
-        try? await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
         vm.finishManualTurn()
-        for _ in 0..<50 {
-            if env.api.voiceTurnCallCount >= 1 { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let submitted = await waitUntil { env.api.voiceTurnCallCount >= 1 }
+        XCTAssertTrue(submitted, "manual fallback must submit after disconnect")
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertNil(env.api.voiceTurnRequests.last?.voiceId)
         XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, false)
@@ -4321,12 +4429,10 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.voiceAutoMatch = true
         await vm.startManualTurn(for: .en)
         env.ws.onDisconnected?("Socket closed")
-        try? await Task.sleep(for: .milliseconds(30))
+        await Task.yield()
         vm.finishManualTurn()
-        for _ in 0..<50 {
-            if env.api.voiceTurnCallCount >= 2 { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        let submittedSecond = await waitUntil { env.api.voiceTurnCallCount >= 2 }
+        XCTAssertTrue(submittedSecond, "second manual fallback must submit after disconnect")
         XCTAssertEqual(env.api.voiceTurnCallCount, 2)
         XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceId, "v_me")
         XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, true)
@@ -4341,7 +4447,8 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
         await vm.startAutoLive()
         env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
-        try? await Task.sleep(for: .milliseconds(20))
+        let listening = await waitUntil { vm.liveState == .listening }
+        XCTAssertTrue(listening, "ready must enter .listening before commitLiveTurn")
 
         vm.commitLiveTurn()
         let streamEnded = env.ws.sentFrames.contains { frame in

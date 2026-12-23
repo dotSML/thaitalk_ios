@@ -787,7 +787,8 @@ final class CarPlaySupportTests: XCTestCase {
         var delivered: [KhuuCarPlayAppState] = []
         let token = bridge.addObserver { delivered.append($0) }
         defer { bridge.removeObserver(token) }
-        try? await Task.sleep(for: .milliseconds(200))
+        let deliveredUnexpectedly = await waitUntil(timeoutMs: 120) { !delivered.isEmpty }
+        XCTAssertFalse(deliveredUnexpectedly, "Zero-observer updates must not leave queued deliveries")
         XCTAssertTrue(delivered.isEmpty, "Zero-observer updates must not leave queued deliveries")
 
         let partial = makeKhuuCarPlaySnapshot(translatedText: "หนึ่ง", isStreamingPartial: true)
@@ -854,7 +855,10 @@ final class CarPlaySupportTests: XCTestCase {
         unavailableWidgetSync.markSessionEnded(lastSnapshot: snapshot, previousTurn: nil)
         unavailableWidgetSync.markSessionEndedForAppTermination()
         unavailableWidgetSync.markSessionEndedIfIdle()
-        try? await Task.sleep(for: .milliseconds(60))
+        let wroteUnexpectedly = await waitUntil(timeoutMs: 100) {
+            writes.withLock { $0 } > 0 || reloads.withLock { $0 } > 0
+        }
+        XCTAssertFalse(wroteUnexpectedly, "Unavailable widget store must never write or reload")
         XCTAssertEqual(writes.withLock { $0 }, 0)
         XCTAssertEqual(reloads.withLock { $0 }, 0)
         XCTAssertFalse(unavailableWidgetSync.hasPendingTrailingFlushForTesting)
@@ -935,8 +939,10 @@ final class CarPlaySupportTests: XCTestCase {
             isCarAudio: false
         )
         controller.sync(snapshot: finalized, previousTurn: nil, isSessionActive: true, immediate: false)
-        await waitUntil { written.withLock { $0 }.count == 2 }
-        try? await Task.sleep(for: .milliseconds(30))
+        let wroteFinalized = await waitUntil { written.withLock { $0 }.count == 2 }
+        XCTAssertTrue(wroteFinalized, "Finalized non-CarPlay turn must still write JSON")
+        let reloadedUnexpectedly = await waitUntil(timeoutMs: 80) { reloads.withLock { $0 } > 1 }
+        XCTAssertFalse(reloadedUnexpectedly, "Non-CarPlay finalized turn inside throttle must not reload WidgetKit")
         XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับ")
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
@@ -1149,7 +1155,10 @@ final class CarPlaySupportTests: XCTestCase {
         bridge.update(snapshot: second, recentTurns: [], isSessionActive: true)
         XCTAssertEqual(delivered.count, 1)
 
-        try? await Task.sleep(for: .milliseconds(900))
+        let deliveredTrailing = await waitUntil(timeoutMs: 2_000) {
+            delivered.count == 2
+        }
+        XCTAssertTrue(deliveredTrailing, "Trailing streaming partial must flush after the throttle interval")
         XCTAssertEqual(delivered.count, 2)
         XCTAssertEqual(delivered.last?.snapshot?.translatedText, "หนึ่งสอง")
     }
@@ -1389,7 +1398,10 @@ final class CarPlaySupportTests: XCTestCase {
 
         // Identical content (ignoring updatedAt) is deduplicated with zero writes/reloads.
         controller.sync(snapshot: baseSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
-        try? await Task.sleep(for: .milliseconds(150))
+        let duplicateWrote = await waitUntil(timeoutMs: 120) {
+            written.withLock { $0 }.count > 1 || reloads.withLock { $0 } > 1
+        }
+        XCTAssertFalse(duplicateWrote, "Identical content must be deduplicated")
         XCTAssertEqual(written.withLock { $0 }.count, 1)
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
@@ -1402,7 +1414,10 @@ final class CarPlaySupportTests: XCTestCase {
         )
         controller.sync(snapshot: partialSnapshot, previousTurn: nil, isSessionActive: true, immediate: false)
         XCTAssertFalse(controller.hasPendingTrailingFlushForTesting)
-        try? await Task.sleep(for: .milliseconds(150))
+        let partialWrote = await waitUntil(timeoutMs: 120) {
+            written.withLock { $0 }.count > 1 || reloads.withLock { $0 } > 1
+        }
+        XCTAssertFalse(partialWrote, "Streaming partial must not write or reload WidgetKit")
         XCTAssertEqual(written.withLock { $0 }.count, 1)
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
@@ -1457,20 +1472,27 @@ final class CarPlaySupportTests: XCTestCase {
 
         // Already-idle installs are left untouched.
         cleanupController.markSessionEndedIfIdle()
-        try? await Task.sleep(for: .milliseconds(150))
+        let idleInstallWrote = await waitUntil(timeoutMs: 120) {
+            staleWrites.withLock { $0 }.count > 1 || staleReloads.withLock { $0 } > 1
+        }
+        XCTAssertFalse(idleInstallWrote, "Already-idle install must be left untouched")
         XCTAssertEqual(staleWrites.withLock { $0 }.count, 1)
         XCTAssertEqual(staleReloads.withLock { $0 }, 1)
     }
 
     @MainActor
+    @discardableResult
     private func waitUntil(
         timeoutMs: Int = 5_000,
+        pollMs: Int = 10,
         _ condition: () -> Bool
-    ) async {
+    ) async -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1_000.0
-        while !condition() && ProcessInfo.processInfo.systemUptime < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
+        while !condition() {
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(pollMs))
         }
+        return true
     }
 
     private func makeWidgetContentState(
@@ -1975,12 +1997,18 @@ final class CarPlaySupportTests: XCTestCase {
         controller.sync(snapshot: base, previousTurn: nil, isSessionActive: true, immediate: true)
         await waitUntil { written.withLock { $0 }.count == 1 && reloads.withLock { $0 } == 1 }
         controller.sync(snapshot: finalized1, previousTurn: nil, isSessionActive: true, immediate: false)
-        await waitUntil { written.withLock { $0 }.count == 2 }
+        let wroteFinalized1 = await waitUntil { written.withLock { $0 }.count == 2 }
+        XCTAssertTrue(wroteFinalized1, "First finalized turn must write JSON")
         XCTAssertEqual(reloads.withLock { $0 }, 1)
 
-        try? await Task.sleep(for: .milliseconds(800))
+        let floorStart = ProcessInfo.processInfo.systemUptime
+        let floorElapsed = await waitUntil(timeoutMs: 2_000) {
+            ProcessInfo.processInfo.systemUptime - floorStart >= 0.85
+        }
+        XCTAssertTrue(floorElapsed, "carFinalizedMinIntervalMs floor must elapse")
         controller.sync(snapshot: finalized2, previousTurn: nil, isSessionActive: true, immediate: false)
-        await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 2 }
+        let reloadedAfterFloor = await waitUntil { written.withLock { $0 }.count == 3 && reloads.withLock { $0 } == 2 }
+        XCTAssertTrue(reloadedAfterFloor, "Finalized turn after interval floor must reload")
         XCTAssertEqual(written.withLock { $0 }.last?.state.translatedText, "สถานีอยู่ที่ไหนครับผม")
         XCTAssertEqual(reloads.withLock { $0 }, 2)
     }

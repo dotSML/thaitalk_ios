@@ -380,3 +380,136 @@ test('scoreDeterministic fails Estonian output containing Finnish leakage', () =
   });
   assert.equal(english.finnishLeakage.ok, true);
 });
+
+test('scoreDeterministic rejects SEA third-language scripts and wrong target scripts', () => {
+  const thaiTarget = makeResolvedCase({
+    id: 'sea-script-th-target',
+    sourceLang: 'en',
+    sourceText: 'Good morning, did you sleep well?',
+    references: ['อรุณสวัสดิ์นะ'],
+    targetLang: 'th',
+    speakerGender: 'female',
+  });
+  for (const foreign of ['ສະບາຍດີ', 'សួស្តី', 'မင်္ဂလာပါ', 'བོད་སྐད', 'Xin chào bạn']) {
+    const leaked = scoreDeterministic({
+      evalCase: thaiTarget,
+      outputText: foreign,
+      status: 'translated',
+    });
+    assert.equal(leaked.scriptOk, false, `SEA script must fail Thai target: ${foreign}`);
+    assert.equal(leaked.passed, false, `SEA script must not pass scoring: ${foreign}`);
+  }
+
+  const englishTarget = makeResolvedCase({
+    id: 'wrong-script-en-target',
+    sourceLang: 'th',
+    sourceText: 'สวัสดีครับ',
+    references: ['Hello.'],
+    targetLang: 'en',
+    partnerLanguage: 'en',
+    speakerGender: 'male',
+  });
+  const thaiForEnglish = scoreDeterministic({
+    evalCase: englishTarget,
+    outputText: 'สวัสดีครับ',
+    status: 'translated',
+  });
+  assert.equal(thaiForEnglish.scriptOk, false);
+  assert.equal(thaiForEnglish.passed, false);
+  assert.equal(
+    scoreDeterministic({ evalCase: englishTarget, outputText: 'Hello.', status: 'translated' }).passed,
+    true
+  );
+
+  const estonianTarget = makeResolvedCase({
+    id: 'wrong-script-et-target',
+    sourceLang: 'th',
+    sourceText: 'สวัสดีครับ',
+    references: ['Tere!'],
+    targetLang: 'et',
+    partnerLanguage: 'et',
+    speakerGender: 'male',
+  });
+  const thaiForEstonian = scoreDeterministic({
+    evalCase: estonianTarget,
+    outputText: 'สวัสดีครับ',
+    status: 'translated',
+  });
+  assert.equal(thaiForEstonian.scriptOk, false);
+  assert.equal(thaiForEstonian.passed, false);
+  assert.equal(
+    scoreDeterministic({ evalCase: estonianTarget, outputText: 'Tere!', status: 'translated' }).passed,
+    true
+  );
+});
+
+test('scoreDeterministic rejects Thai gender-particle mismatch and Finnish leakage in TH->ET output', () => {
+  const maleCase = makeResolvedCase({
+    id: 'gender-male',
+    sourceText: 'Thank you.',
+    references: ['ขอบคุณครับ'],
+    targetLang: 'th',
+    speakerGender: 'male',
+  });
+  for (const wrongParticle of ['ขอบคุณค่ะ', 'ขอบคุณคะ']) {
+    const scored = scoreDeterministic({
+      evalCase: maleCase,
+      outputText: wrongParticle,
+      status: 'translated',
+    });
+    assert.equal(scored.genderParticle.ok, false, wrongParticle);
+    assert.equal(scored.genderParticle.expected, 'male');
+    assert.equal(scored.passed, false);
+  }
+  const maleClean = scoreDeterministic({
+    evalCase: maleCase,
+    outputText: 'ขอบคุณครับ',
+    status: 'translated',
+  });
+  assert.equal(maleClean.genderParticle.ok, true);
+  assert.equal(maleClean.passed, true);
+
+  const femaleCase = makeResolvedCase({
+    id: 'gender-female',
+    sourceText: 'Thank you.',
+    references: ['ขอบคุณค่ะ'],
+    targetLang: 'th',
+    speakerGender: 'female',
+  });
+  const wrongFemale = scoreDeterministic({
+    evalCase: femaleCase,
+    outputText: 'ขอบคุณครับ',
+    status: 'translated',
+  });
+  assert.equal(wrongFemale.genderParticle.ok, false);
+  assert.deepEqual(wrongFemale.genderParticle.found, ['ครับ']);
+  assert.equal(wrongFemale.passed, false);
+
+  const etCase = makeResolvedCase({
+    id: 'finnish-leak-negative',
+    sourceLang: 'th',
+    sourceText: 'สวัสดีครับ',
+    references: ['Tere!'],
+    targetLang: 'et',
+    partnerLanguage: 'et',
+    speakerGender: 'male',
+  });
+  for (const leaked of ['Minä en ole täällä.', 'Kyllä kiitos.', 'Anteeksi, tuo on hyvä.']) {
+    const scored = scoreDeterministic({
+      evalCase: etCase,
+      outputText: leaked,
+      status: 'translated',
+    });
+    assert.equal(scored.finnishLeakage.ok, false, leaked);
+    assert.ok(scored.finnishLeakage.hits.length > 0, leaked);
+    assert.equal(scored.passed, false, leaked);
+  }
+  const cleanEt = scoreDeterministic({
+    evalCase: etCase,
+    outputText: 'Tere!',
+    status: 'translated',
+  });
+  assert.equal(cleanEt.finnishLeakage.ok, true);
+  assert.equal(cleanEt.passed, true);
+});
+

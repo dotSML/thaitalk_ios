@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 
 final class LiveWireFramesTests: XCTestCase {
-    func testAll16ClientLiveFramesEncodeExpectedPayloads() throws {
+    func testAll18ClientLiveFramesEncodeExpectedPayloads() throws {
         func decodeObj(_ frame: ClientLiveFrame) throws -> [String: Any] {
             let json = try frame.encodeJSON()
             return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
@@ -97,7 +97,7 @@ final class LiveWireFramesTests: XCTestCase {
         XCTAssertEqual((profile["partnerProfile"] as? [String: Any])?["politeParticle"] as? String, "khrap")
     }
 
-    func testAll14ServerLiveFrameVariantsDecode() throws {
+    func testAll15ServerLiveFrameVariantsDecode() throws {
         // 1. ready
         let ready = try ServerLiveFrame.decode(from: Data("""
         {"type":"ready","model":"soniox-helium","liveModel":"gemini-4-helium","liveTts":"gemini-3.8-tts","sttRegion":"eu"}
@@ -210,7 +210,7 @@ final class LiveWireFramesTests: XCTestCase {
         XCTAssertEqual(try ServerLiveFrame.decode(from: Data(#"{"type":"futureFrameV9"}"#.utf8)), .unknown("futureFrameV9"))
     }
 
-    func testAll8WalkieServerEventsAndErrorMessageFallback() throws {
+    func testWalkieServerEventsAndErrorMessageFallback() throws {
         XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"messagesCleared"}"#.utf8)), .messagesCleared)
         XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"pong"}"#.utf8)), .pong)
         XCTAssertEqual(try WalkieServerEvent.decode(from: Data(#"{"type":"error","error":"Room closed"}"#.utf8)), .error("Room closed"))
