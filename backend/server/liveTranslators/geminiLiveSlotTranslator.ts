@@ -101,6 +101,7 @@ export async function openGeminiLiveTranslator(
       ...(params.slotConfig.directionLock
         ? { directionLock: params.slotConfig.directionLock }
         : {}),
+      tone: params.tone,
     }
   );
 
@@ -1018,6 +1019,7 @@ export function createGeminiLiveSlotTranslator(
             : host.getThSpeakerGender(),
         targetLang,
         directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
+        tone: host.getTone(),
       }
     );
     let emittedAnyOutput = false;

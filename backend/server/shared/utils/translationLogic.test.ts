@@ -17,6 +17,7 @@ import {
   pcmBase64ToFloat32,
   prepareLiveTurnCommit,
   resampleFloat32,
+  resolveEffectiveRegister,
   resolveEffectiveThaiPoliteParticle,
   resolveLiveTurnLanguages,
   resolveVoiceNameForGender,
@@ -1022,4 +1023,184 @@ test('buildNativeTranslationPrompt never lets Thai partner profile override acti
     partnerProfile: { politeParticle: 'none', register: 'casual', customGlossary: {} },
   });
   assert.match(maleWithNone, /The active speaker is male\./);
+});
+
+test('resolveEffectiveRegister honors explicit profiles but never lets an untouched iOS default downgrade the user tone', () => {
+  const untouchedDefault = {
+    register: 'casual' as const,
+    politeParticle: 'none' as const,
+    customGlossary: {},
+  };
+  assert.equal(
+    resolveEffectiveRegister({ tone: 'polite', partnerProfile: untouchedDefault }),
+    'polite'
+  );
+  assert.equal(
+    resolveEffectiveRegister({ tone: 'couple', partnerProfile: untouchedDefault }),
+    'couple'
+  );
+  assert.equal(
+    resolveEffectiveRegister({ tone: 'casual', partnerProfile: untouchedDefault }),
+    'casual'
+  );
+  assert.equal(resolveEffectiveRegister({ tone: 'polite' }), 'polite');
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'casual',
+      partnerProfile: {
+        register: 'formal',
+        politeParticle: 'none',
+      },
+    }),
+    'formal'
+  );
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'polite',
+      partnerProfile: {
+        register: 'polite',
+        politeParticle: 'none',
+      },
+    }),
+    'polite'
+  );
+  // A saved relationship preset marks the profile as intentional.
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'polite',
+      partnerProfile: {
+        ...untouchedDefault,
+        relationshipPreset: 'partner',
+      },
+    }),
+    'casual'
+  );
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'casual',
+      partnerProfile: {
+        register: 'polite',
+        politeParticle: 'kha',
+        relationshipPreset: 'service',
+      },
+    }),
+    'polite'
+  );
+});
+
+test('buildNativeTranslationPrompt ignores untouched default partner profile when tone is polite and scopes register rules to the target language', () => {
+  const untouchedDefault = {
+    register: 'casual' as const,
+    politeParticle: 'none' as const,
+    customGlossary: {},
+  };
+  const politeMale = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: untouchedDefault,
+  });
+  assert.match(politeMale, /Register: polite\./);
+  assert.match(politeMale, /Use polite\/formal Thai for this male speaker/);
+  assert.match(politeMale, /statements end with ครับ/);
+  assert.doesNotMatch(politeMale, /Register: casual\./);
+  assert.doesNotMatch(politeMale, /Use relaxed casual everyday Thai/);
+  assert.doesNotMatch(politeMale, /Use warm, natural conversational phrasing/);
+
+  const politeFemale = buildNativeTranslationPrompt({
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'female',
+    partnerProfile: untouchedDefault,
+  });
+  assert.match(politeFemale, /Use polite\/formal Thai for this female speaker/);
+  assert.match(politeFemale, /statements end with ค่ะ/);
+
+  const couple = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+    partnerProfile: untouchedDefault,
+  });
+  assert.match(couple, /Register: couple\./);
+  assert.match(couple, /Use warm, natural conversational phrasing/);
+  assert.doesNotMatch(couple, /Register: casual\./);
+  assert.doesNotMatch(couple, /Use relaxed casual everyday Thai/);
+});
+
+test('buildNativeTranslationPrompt emits Estonian register rules and full TH->ET guidance instead of Thai particle rules for targetLang et', () => {
+  const thToEtPolite = buildNativeTranslationPrompt({
+    sourceLang: 'th',
+    targetLang: 'et',
+    tone: 'polite',
+    speakerGender: 'male',
+  });
+  assert.match(thToEtPolite, /Register: polite\./);
+  assert.match(thToEtPolite, /Use respectful polite Estonian/);
+  assert.match(thToEtPolite, /"teie" where appropriate/);
+  assert.match(thToEtPolite, /courteous phrasing/);
+  assert.doesNotMatch(thToEtPolite, /Use polite\/formal Thai/);
+  assert.doesNotMatch(thToEtPolite, /statements end with ครับ/);
+  assert.doesNotMatch(thToEtPolite, /Use relaxed casual everyday Thai/);
+  // Full Thai -> Estonian spoken guidance.
+  assert.match(thToEtPolite, /Thai → Estonian spoken guidance/);
+  assert.match(thToEtPolite, /idiomatic, natural spoken Estonian/);
+  assert.match(thToEtPolite, /ä, ö, ü, õ, š, ž/);
+  assert.match(thToEtPolite, /NEVER output Finnish/);
+  assert.match(thToEtPolite, /minä, sinä, kyllä, tämä/);
+  assert.match(thToEtPolite, /en ole/);
+  assert.match(thToEtPolite, /lennujaama, trammipeatus, poodi/);
+  assert.match(thToEtPolite, /ma, sa, ei tea, pole, noh, kuule, vä, ei viitsi/);
+  assert.match(thToEtPolite, /ครับ\/ค่ะ\/นะ/);
+  assert.match(thToEtPolite, /พี่\/น้อง\/คุณ/);
+  assert.match(thToEtPolite, /สามทุ่ม/);
+  assert.match(thToEtPolite, /kell üheksa õhtul/);
+  assert.match(thToEtPolite, /kell 21/);
+  assert.match(thToEtPolite, /ตีห้า/);
+  assert.match(thToEtPolite, /kell viis hommikul/);
+  assert.match(thToEtPolite, /2567 → 2024/);
+  assert.match(thToEtPolite, /English brands and loanwords/);
+
+  const thToEtCasual = buildNativeTranslationPrompt({
+    sourceLang: 'th',
+    targetLang: 'et',
+    tone: 'casual',
+    speakerGender: 'female',
+  });
+  assert.match(thToEtCasual, /Use warm, natural spoken Estonian/);
+  assert.match(thToEtCasual, /"sina"/);
+  assert.match(thToEtCasual, /never stiff textbook Estonian/);
+  assert.doesNotMatch(thToEtCasual, /Thai → Thai/);
+  assert.match(thToEtCasual, /Thai → Estonian spoken guidance/);
+
+  const thToEtCouple = buildNativeTranslationPrompt({
+    sourceLang: 'th',
+    targetLang: 'et',
+    tone: 'couple',
+    speakerGender: 'male',
+  });
+  assert.match(thToEtCouple, /Use warm, natural spoken Estonian for a couple/);
+  assert.match(thToEtCouple, /address the listener as "sina"/);
+
+  const etToTh = buildNativeTranslationPrompt({
+    sourceLang: 'et',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+  });
+  assert.match(etToTh, /Estonian → Thai spoken guidance/);
+  assert.doesNotMatch(etToTh, /Thai → Estonian spoken guidance/);
+
+  const thToEn = buildNativeTranslationPrompt({
+    sourceLang: 'th',
+    targetLang: 'en',
+    tone: 'polite',
+    speakerGender: 'male',
+  });
+  assert.doesNotMatch(thToEn, /Use polite\/formal Thai/);
+  assert.doesNotMatch(thToEn, /Use respectful polite Estonian/);
+  assert.doesNotMatch(thToEn, /Thai → Estonian spoken guidance/);
 });

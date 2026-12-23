@@ -17,7 +17,10 @@ import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
 } from '../shared/utils/sonioxLiveLogic.ts';
-import { resolveEffectiveThaiPoliteParticle } from '../shared/utils/translationPrompts.ts';
+import {
+  resolveEffectiveRegister,
+  resolveEffectiveThaiPoliteParticle,
+} from '../shared/utils/translationPrompts.ts';
 
 export function toGeminiThinkingLevel(level: LiveThinkingLevel): ThinkingLevel {
   switch (level) {
@@ -60,6 +63,8 @@ export interface LivePartnerProfilePromptContext {
   targetLang?: LanguageCode;
   directionLock?: 'to-th' | 'to-partner';
   direction?: LiveDirection;
+  /** Active user-selected tone so untouched default profiles never downgrade it. */
+  tone?: ToneRegister;
 }
 
 export type LivePartnerProfileInput = Omit<PartnerProfile, 'politeParticle'> & {
@@ -96,17 +101,42 @@ export function formatLivePartnerProfilePromptBlock(
 ): string {
   if (!profile) return '';
   const lines: string[] = [];
+  const effectiveRegister = resolveEffectiveRegister({
+    tone: context?.tone,
+    partnerProfile: profile,
+  });
   if (profile.register) {
-    lines.push(`Register: ${profile.register}.`);
+    lines.push(`Register: ${effectiveRegister}.`);
   }
   if (
     isThaiTargetForPromptContext(context) &&
     profile.politeParticle !== undefined
   ) {
-    const resolvedParticle = resolveEffectiveThaiPoliteParticle({
+    const isUntouchedDefaultProfile =
+      !profile.relationshipPreset &&
+      profile.register === 'casual' &&
+      profile.politeParticle === 'none';
+    let resolvedParticle = resolveEffectiveThaiPoliteParticle({
       speakerGender: context?.speakerGender,
       profile,
     });
+    if (isUntouchedDefaultProfile && resolvedParticle === 'none') {
+      if (effectiveRegister === 'polite' || effectiveRegister === 'formal') {
+        // Untouched default profile paired with an explicit polite tone: derive
+        // the polite particle from the active speaker's gender instead of
+        // emitting "Polite particle: none.".
+        resolvedParticle =
+          context?.speakerGender === 'male'
+            ? 'khrap'
+            : context?.speakerGender === 'female'
+            ? 'kha'
+            : undefined;
+      } else if (context?.tone && context.tone !== 'casual') {
+        // Couple tone from an untouched default profile: omit the profile's
+        // default "none" so it does not contradict affectionate couple Thai.
+        resolvedParticle = undefined;
+      }
+    }
     if (resolvedParticle !== undefined) {
       const rawParticle = resolvedParticle as string;
       const particleLabel =
@@ -175,6 +205,7 @@ export function buildLiveLlmTurnPrompts(params: LiveLlmTurnPromptParams): {
       speakerGender: params.speakerGenderOverride ?? params.speakerGender,
       targetLang: params.targetLang,
       directionLock: params.directionLock,
+      tone: params.tone,
     }
   );
   const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({

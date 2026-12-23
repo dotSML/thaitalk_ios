@@ -590,8 +590,11 @@ async function generateNonGeminiFallbackTranslation(params: {
 
 /**
  * Schema-locked, guardrail-verified translation pass for HTTP translate,
- * voice-turn and live register polishing. Uses `gemini-3.5-flash-lite` with
- * `thinkingLevel: "minimal"` only; never freeform chat responses.
+ * voice-turn and live register polishing. Defaults to `gemini-3.5-flash-lite`
+ * with `thinkingLevel: "minimal"`; Estonian language pairs and Pro mode
+ * upgrade the flash-lite default to `gemini-4-helium` with `thinkingLevel:
+ * "low"` while retaining flash-lite as the timeout/rate-limit fallback.
+ * Never returns freeform chat responses.
  */
 export async function generateNativeTranslation(params: {
   text: string;
@@ -667,8 +670,25 @@ export async function generateNativeTranslation(params: {
   };
 
   const envPrimaryModel = process.env.KHUU_TRANSLATION_MODEL?.trim();
-  const primaryModel =
+  const configuredPrimaryModel =
     params.primaryModel?.trim() || envPrimaryModel || 'gemini-3.5-flash-lite';
+  const isEstonianPair =
+    params.sourceLang === 'et' ||
+    params.targetLang === 'et' ||
+    detected === 'et' ||
+    target === 'et';
+  const shouldUpgradeToHelium =
+    (params.proMode === true || isEstonianPair) &&
+    configuredPrimaryModel === 'gemini-3.5-flash-lite';
+  const primaryModel = shouldUpgradeToHelium
+    ? 'gemini-4-helium'
+    : configuredPrimaryModel;
+  const primaryThinkingLevel =
+    shouldUpgradeToHelium ||
+    ((params.proMode === true || isEstonianPair) &&
+      primaryModel === 'gemini-4-helium')
+      ? ThinkingLevel.LOW
+      : ThinkingLevel.MINIMAL;
   const configuredFallbackModel =
     params.fallbackModel?.trim() ||
     process.env.KHUU_TRANSLATION_FALLBACK_MODEL?.trim();
@@ -685,7 +705,8 @@ export async function generateNativeTranslation(params: {
     model: string,
     contextHistory: ContextMessage[] | undefined,
     timeoutMs: number,
-    timeoutMsg: string
+    timeoutMsg: string,
+    thinkingLevel: ThinkingLevel = ThinkingLevel.MINIMAL
   ) => {
     const ai = ensureAi();
     const response = await withAbortableTimeout(
@@ -702,7 +723,7 @@ export async function generateNativeTranslation(params: {
             ...baseTranslationConfig,
             abortSignal,
             thinkingConfig: {
-              thinkingLevel: ThinkingLevel.MINIMAL,
+              thinkingLevel,
             },
           },
         }),
@@ -734,14 +755,16 @@ export async function generateNativeTranslation(params: {
     model: string,
     contextHistory: ContextMessage[] | undefined,
     timeoutMs: number,
-    timeoutMsg: string
+    timeoutMsg: string,
+    thinkingLevel: ThinkingLevel = ThinkingLevel.MINIMAL
   ): Promise<SchemaLockedTranslationParseResult> => {
     try {
       const parsed = await runTranslation(
         model,
         contextHistory,
         timeoutMs,
-        timeoutMsg
+        timeoutMsg,
+        thinkingLevel
       );
       if (trackGeminiCircuit) {
         noteGeminiTextSuccess();
@@ -772,7 +795,8 @@ export async function generateNativeTranslation(params: {
         primaryModel,
         params.contextHistory,
         primaryTimeoutMs,
-        'Primary translation request timed out.'
+        'Primary translation request timed out.',
+        primaryThinkingLevel
       );
     } catch (primaryErr) {
       if (params.signal?.aborted) throw primaryErr;
@@ -790,7 +814,8 @@ export async function generateNativeTranslation(params: {
           primaryModel,
           undefined,
           8500,
-          'Translation timed out — please try again.'
+          'Translation timed out — please try again.',
+          primaryThinkingLevel
         );
       } else if (shouldFallbackTranslationError(primaryErr)) {
         try {
@@ -798,7 +823,8 @@ export async function generateNativeTranslation(params: {
             fallbackModel,
             params.contextHistory,
             8500,
-            'Translation timed out — please try again.'
+            'Translation timed out — please try again.',
+            ThinkingLevel.MINIMAL
           );
         } catch (fallbackErr) {
           if (
@@ -813,7 +839,8 @@ export async function generateNativeTranslation(params: {
               fallbackModel,
               undefined,
               7500,
-              'Translation timed out — please try again.'
+              'Translation timed out — please try again.',
+              ThinkingLevel.MINIMAL
             );
           } else {
             throw fallbackErr;
@@ -918,7 +945,7 @@ export async function generateNativeTranslation(params: {
                 systemInstruction: repairInstruction,
                 abortSignal,
                 thinkingConfig: {
-                  thinkingLevel: ThinkingLevel.MINIMAL,
+                  thinkingLevel: primaryThinkingLevel,
                 },
               },
             }),
@@ -1041,9 +1068,22 @@ export async function polishRegisterTranslation(params: {
     if (trackGeminiCircuit) {
       noteGeminiTextSuccess();
     }
+    const configuredPolishPrimary =
+      params.primaryModel?.trim() ||
+      process.env.KHUU_TRANSLATION_MODEL?.trim() ||
+      'gemini-3.5-flash-lite';
+    const isEstonianPolishPair =
+      params.sourceLang === 'et' ||
+      params.targetLang === 'et' ||
+      params.partnerLanguage === 'et';
+    const effectivePolishModel =
+      isEstonianPolishPair &&
+      configuredPolishPrimary === 'gemini-3.5-flash-lite'
+        ? 'gemini-4-helium'
+        : configuredPolishPrimary;
     return {
       translation: result.translation.trim(),
-      model: params.primaryModel?.trim() || 'gemini-3.5-flash-lite',
+      model: effectivePolishModel,
       usedGuardrailFallback: false,
     };
   }
@@ -2668,28 +2708,30 @@ export async function transcribeVoiceAudio(params: {
       ? params.mimeType.split(';')[0]
       : 'audio/wav';
 
-  const transcribeParts = [
-    {
-      inlineData: {
-        mimeType: cleanMimeType,
-        data: params.audioBase64,
-      },
-    },
-    {
-      text: isAuto
-        ? `Listen carefully and transcribe ONLY the foreground spoken ${partnerName} or Thai speech verbatim in its original script (Thai script for Thai; standard ${partnerName} orthography for ${partnerName}). Preserve short single-word replies faithfully (e.g., "Yes", "Yeah", "No", "OK", "ใช่", "ครับ", "ค่ะ", "Jah", "Ei")—never discard short valid words. The speaker is strictly speaking ${partnerName} or Thai (NEVER ${forbiddenLangs}). Output ONLY the spoken transcript with no commentary. If only silence, breathing, table taps, or background noise is heard, return an empty string.${contextHintSuffix}`
-        : params.sourceLang === 'et'
-        ? `Listen carefully and transcribe ONLY the foreground spoken Estonian speech verbatim in standard Estonian orthography (using ä, ö, ü, õ, š, ž where spoken). Preserve short single-word replies faithfully (e.g., "Jah", "Jaa", "Ei", "Okei")—never discard short valid words. The speaker is strictly speaking Estonian (NEVER Finnish, Hungarian, Spanish, English, Urdu, Arabic, or any other language). Output ONLY the Estonian transcript text with no commentary. If only silence, breathing, or background noise is heard, return an empty string.${contextHintSuffix}`
-        : `Transcribe ONLY the foreground spoken ${expectedLanguageName} speech verbatim in its original script. Preserve short single-word replies faithfully (e.g., "Yes", "Yeah", "No", "OK", "ใช่", "ครับ", "ค่ะ")—never discard short valid words. The speaker is strictly speaking ${expectedLanguageName} (NEVER ${forbiddenLangs}). Output only the spoken transcript with no commentary. If only silence, breathing, table taps, or background noise is heard, return an empty string.${contextHintSuffix}`,
-    },
-  ];
+  const transcriptionInstruction = isAuto
+    ? `Listen carefully and transcribe ONLY the foreground spoken ${partnerName} or Thai speech verbatim in its original script (Thai script for Thai; standard ${partnerName} orthography for ${partnerName}). Preserve short single-word replies faithfully (e.g., "Yes", "Yeah", "No", "OK", "ใช่", "ครับ", "ค่ะ", "Jah", "Ei")—never discard short valid words. The speaker is strictly speaking ${partnerName} or Thai (NEVER ${forbiddenLangs}). Output ONLY the spoken transcript with no commentary. If only silence, breathing, table taps, or background noise is heard, return an empty string.${contextHintSuffix}`
+    : params.sourceLang === 'et'
+    ? `Listen carefully and transcribe ONLY the foreground spoken Estonian speech verbatim in standard Estonian orthography (using ä, ö, ü, õ, š, ž where spoken). Preserve natural spoken/colloquial Estonian exactly as spoken ("ma", "sa", "ei tea", "pole", "noh", "vä", "kuule", "ei viitsi") rather than normalizing or translating it. Explicitly ALLOW and preserve everyday English loanwords and brand names spoken inside Estonian sentences (e.g., "location", "Wi-Fi", "check-in", "Bolt", "Starbucks") instead of forbidding English. Preserve short single-word replies faithfully (e.g., "Jah", "Jaa", "Ei", "Okei")—never discard short valid words. The speaker is strictly speaking Estonian: NEVER rewrite Estonian speech as Finnish (never minä, sinä, kyllä, tämä) or English, and never use Hungarian, Spanish, Urdu, Arabic, or any other third language. Output ONLY the Estonian transcript text with no commentary. If only silence, breathing, or background noise is heard, return an empty string.${contextHintSuffix}`
+    : `Transcribe ONLY the foreground spoken ${expectedLanguageName} speech verbatim in its original script. Preserve short single-word replies faithfully (e.g., "Yes", "Yeah", "No", "OK", "ใช่", "ครับ", "ค่ะ")—never discard short valid words. The speaker is strictly speaking ${expectedLanguageName} (NEVER ${forbiddenLangs}). Output only the spoken transcript with no commentary. If only silence, breathing, table taps, or background noise is heard, return an empty string.${contextHintSuffix}`;
 
-  const transcribeWithFlashLite = () =>
+  const audioPart = {
+    inlineData: {
+      mimeType: cleanMimeType,
+      data: params.audioBase64,
+    },
+  };
+  const buildTranscribeParts = (instruction: string) => [
+    audioPart,
+    { text: instruction },
+  ];
+  const transcribeParts = buildTranscribeParts(transcriptionInstruction);
+
+  const transcribeWithFlashLite = (parts = transcribeParts) =>
     withAbortableTimeout(
       (abortSignal) =>
         standardAi.models.generateContent({
           model: 'gemini-3.5-flash-lite',
-          contents: { parts: transcribeParts },
+          contents: { parts },
           config: {
             abortSignal,
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -2700,19 +2742,19 @@ export async function transcribeVoiceAudio(params: {
       params.signal
     );
 
-  const transcribeWithHelium = async () => {
+  const transcribeWithHelium = async (parts = transcribeParts) => {
     if (
       process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL?.trim() ===
       'gemini-3.5-flash-lite'
     ) {
-      return transcribeWithFlashLite();
+      return transcribeWithFlashLite(parts);
     }
     try {
       return await withAbortableTimeout(
         (abortSignal) =>
           standardAi.models.generateContent({
             model: 'gemini-4-helium',
-            contents: { parts: transcribeParts },
+            contents: { parts },
             config: {
               abortSignal,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -2726,7 +2768,7 @@ export async function transcribeVoiceAudio(params: {
       if (params.signal?.aborted) {
         throw heliumErr;
       }
-      return transcribeWithFlashLite();
+      return transcribeWithFlashLite(parts);
     }
   };
 
@@ -2780,14 +2822,44 @@ export async function transcribeVoiceAudio(params: {
     transcript = cleanLiveTranscript(retryRes.text ?? '');
   }
 
+  // Estonian sanity check: explicitly requested Estonian audio occasionally
+  // drifts into Finnish. Retry ONCE with a strict corrective hint before
+  // returning so Finnish-only tokens never reach translation.
+  if (
+    params.sourceLang === 'et' &&
+    !params.signal?.aborted &&
+    containsFinnishOnlyMarkers(transcript)
+  ) {
+    const correctiveInstruction = `${transcriptionInstruction} CORRECTION: The previous attempt drifted into Finnish (minä/sinä/kyllä/tämä). Re-transcribe strictly as Estonian, not Finnish, preserving any English loanwords or brand names spoken.`;
+    try {
+      const retryRes = await transcribeWithHelium(
+        buildTranscribeParts(correctiveInstruction)
+      );
+      transcript = cleanLiveTranscript(retryRes.text ?? '');
+    } catch (retryErr) {
+      if (params.signal?.aborted) throw retryErr;
+      console.warn(
+        'Estonian corrective transcription retry failed:',
+        retryErr instanceof Error ? retryErr.message : retryErr
+      );
+    }
+  }
+
   return transcript;
+}
+
+const FINNISH_ONLY_MARKERS_RE =
+  /(?<![\p{L}])(minä|sinä|kyllä|tämä|tuo|hyvä|kiitos|anteeksi|en ole)(?![\p{L}])/iu;
+
+function containsFinnishOnlyMarkers(text: string): boolean {
+  return FINNISH_ONLY_MARKERS_RE.test(text);
 }
 
 export function buildThaiPhoneticSystemInstruction(
   partnerLanguage: PartnerLanguage
 ): string {
   if (partnerLanguage === 'et') {
-    return 'You provide an easy-to-read phonetic reading of the Thai phrase for an Estonian reader using Estonian-friendly Latin spelling: use Estonian letters (including õ, ä, ö, ü), hyphenated syllables, and mark the stressed syllable clearly with an apostrophe before it (e.g., "khop-\'khun mak"). NEVER use tone diacritics or tone-marked vowel letters (acute or caron accents do not exist in Estonian orthography); use only Estonian orthography letters. Return strictly JSON.';
+    return 'You provide an easy-to-read phonetic reading of the Thai phrase for an Estonian reader using Estonian-friendly Latin spelling: use Estonian letters (including õ, ä, ö, ü, š, ž), write syllables separated by hyphens, double long consonants as in Estonian, and mark word stress clearly in Estonian spelling (e.g., "khop-khun mak"). NEVER use English-only phonetic digraphs, apostrophes, tone diacritics, or tone-marked vowel letters (acute or caron accents do not exist in Estonian orthography); use only Estonian orthography letters. Return strictly JSON.';
   }
   return 'You provide an easy-to-read English phonetic reading with syllable dashes and tone marks (e.g., "kít-těung jang loei ná") for the Thai phrase. Return strictly JSON.';
 }

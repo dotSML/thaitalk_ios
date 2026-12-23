@@ -131,7 +131,11 @@ test('live system instructions resolve Thai polite particles from the active spe
       customGlossary: {},
     },
   });
-  assert.match(maleWithNone.systemInstruction, /Polite particle: none\./);
+  // Untouched iOS default profile with tone polite must not emit casual/none.
+  assert.match(maleWithNone.systemInstruction, /Register: polite\./);
+  assert.match(maleWithNone.systemInstruction, /Polite particle: ครับ\./);
+  assert.doesNotMatch(maleWithNone.systemInstruction, /Polite particle: none\./);
+  assert.doesNotMatch(maleWithNone.systemInstruction, /Register: casual\./);
 
   const neutralWithKha = buildLiveLlmTurnPrompts({
     ...baseParams,
@@ -173,4 +177,73 @@ test('live system instructions resolve Thai polite particles from the active spe
   );
   assert.match(directMale, /Polite particle: ครับ\./);
   assert.doesNotMatch(directMale, /Polite particle: ค่ะ\./);
+});
+
+test('untouched default PartnerProfile does not downgrade polite/couple tone in live prompts and derives polite particles from speaker gender', () => {
+  const untouchedDefault = {
+    politeParticle: 'none' as const,
+    register: 'casual' as const,
+    customGlossary: {},
+  };
+  const base = {
+    partnerLang: 'et' as const,
+    enSpeakerGender: 'male' as const,
+    thSpeakerGender: 'female' as const,
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    directionLock: 'to-th' as const,
+    text: 'Kas sa saad mulle locationi saata?',
+    sourceLang: 'et' as const,
+    targetLang: 'th' as const,
+    partnerProfile: untouchedDefault,
+  };
+
+  const politeMale = buildLiveLlmTurnPrompts({
+    ...base,
+    tone: 'polite',
+    speakerGender: 'male',
+  });
+  assert.match(politeMale.systemInstruction, /Register: polite\./);
+  assert.match(politeMale.systemInstruction, /Polite particle: ครับ\./);
+  assert.doesNotMatch(politeMale.systemInstruction, /Register: casual\./);
+  assert.doesNotMatch(politeMale.systemInstruction, /Polite particle: none\./);
+
+  const politeFemale = buildLiveLlmTurnPrompts({
+    ...base,
+    tone: 'polite',
+    speakerGender: 'female',
+  });
+  assert.match(politeFemale.systemInstruction, /Register: polite\./);
+  assert.match(politeFemale.systemInstruction, /Polite particle: ค่ะ\./);
+  assert.doesNotMatch(politeFemale.systemInstruction, /Polite particle: none\./);
+
+  const coupleMale = buildLiveLlmTurnPrompts({
+    ...base,
+    tone: 'couple',
+    speakerGender: 'male',
+  });
+  assert.match(coupleMale.systemInstruction, /Register: couple\./);
+  assert.doesNotMatch(coupleMale.systemInstruction, /Register: casual\./);
+  assert.doesNotMatch(coupleMale.systemInstruction, /Polite particle: none\./);
+
+  const casualExplicit = buildLiveLlmTurnPrompts({
+    ...base,
+    tone: 'casual',
+    speakerGender: 'male',
+  });
+  assert.match(casualExplicit.systemInstruction, /Register: casual\./);
+  assert.match(casualExplicit.systemInstruction, /Polite particle: none\./);
+
+  const toPartnerPolite = buildLiveLlmTurnPrompts({
+    ...base,
+    tone: 'polite',
+    directionLock: 'to-partner',
+    text: 'คืนนี้เจอกันสามทุ่มนะ',
+    sourceLang: 'th',
+    targetLang: 'et',
+    speakerGender: 'female',
+  });
+  assert.match(toPartnerPolite.systemInstruction, /Register: polite\./);
+  assert.doesNotMatch(toPartnerPolite.systemInstruction, /Polite particle:/);
+  assert.doesNotMatch(toPartnerPolite.systemInstruction, /Register: casual\./);
 });

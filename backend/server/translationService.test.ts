@@ -26,6 +26,7 @@ import {
   streamLiveTextTranslation,
   streamNativeSpeech,
   synthesizeNativeSpeech,
+  transcribeVoiceAudio,
   type StreamLiveTextTranslationParams,
   type StreamNativeSpeechParams,
   type SynthesizeNativeSpeechParams,
@@ -1899,7 +1900,7 @@ test('generateNativeTranslation uses schema-locked gemini-3.5-flash-lite minimal
       tone: 'polite',
       speakerGender: 'male',
       contextHistory: [{ speaker: 'en', originalText: 'Hi', translatedText: 'หวัดดี' }],
-      proMode: true,
+      proMode: false,
       aiClient: mockClient,
     });
     assert.equal(res.translation, 'สวัสดีครับ');
@@ -1937,7 +1938,7 @@ test('generateNativeTranslation uses schema-locked gemini-3.5-flash-lite minimal
       targetLang: 'th',
       tone: 'couple',
       speakerGender: 'male',
-      proMode: true,
+      proMode: false,
       aiClient: {
         models: {
           generateContent: async (req: unknown) => {
@@ -1962,6 +1963,314 @@ test('generateNativeTranslation uses schema-locked gemini-3.5-flash-lite minimal
       delete process.env.KHUU_TRANSLATION_MODEL;
     } else {
       process.env.KHUU_TRANSLATION_MODEL = prevEnv;
+    }
+  }
+});
+
+test('generateNativeTranslation upgrades default flash-lite to gemini-4-helium LOW for Estonian pairs and Pro mode while retaining flash-lite fallback', async () => {
+  const prevEnv = process.env.KHUU_TRANSLATION_MODEL;
+  const prevFallbackEnv = process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+  delete process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+  try {
+    delete process.env.KHUU_TRANSLATION_MODEL;
+    const etCalls: Array<{
+      model: string;
+      config?: Record<string, unknown>;
+    }> = [];
+    await generateNativeTranslation({
+      text: 'Tere, kuidas läheb?',
+      sourceLang: 'et',
+      targetLang: 'th',
+      tone: 'polite',
+      speakerGender: 'male',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              model: string;
+              config?: Record<string, unknown>;
+            };
+            etCalls.push(payload);
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'et',
+                target_lang: 'th',
+                translation: 'สวัสดีครับ สบายดีไหมครับ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(etCalls.length, 1);
+    assert.equal(etCalls[0]?.model, 'gemini-4-helium');
+    assert.equal(
+      (etCalls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+        ?.thinkingLevel,
+      ThinkingLevel.LOW
+    );
+
+    // K8s ConfigMap sets KHUU_TRANSLATION_MODEL=gemini-3.5-flash-lite:
+    // proMode and TH->ET must still upgrade to helium LOW.
+    process.env.KHUU_TRANSLATION_MODEL = 'gemini-3.5-flash-lite';
+    const thEtCalls: Array<{
+      model: string;
+      config?: Record<string, unknown>;
+    }> = [];
+    await generateNativeTranslation({
+      text: 'คืนนี้เจอกันสามทุ่มนะ',
+      sourceLang: 'th',
+      targetLang: 'et',
+      tone: 'polite',
+      speakerGender: 'female',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              model: string;
+              config?: Record<string, unknown>;
+            };
+            thEtCalls.push(payload);
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'th',
+                target_lang: 'et',
+                translation: 'Kohtume täna kell üheksa õhtul.',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(thEtCalls[0]?.model, 'gemini-4-helium');
+    assert.equal(
+      (thEtCalls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+        ?.thinkingLevel,
+      ThinkingLevel.LOW
+    );
+
+    const proCalls: Array<{
+      model: string;
+      config?: Record<string, unknown>;
+    }> = [];
+    await generateNativeTranslation({
+      text: 'Hello',
+      sourceLang: 'en',
+      targetLang: 'th',
+      tone: 'polite',
+      speakerGender: 'male',
+      proMode: true,
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              model: string;
+              config?: Record<string, unknown>;
+            };
+            proCalls.push(payload);
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'en',
+                target_lang: 'th',
+                translation: 'สวัสดีครับ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(proCalls[0]?.model, 'gemini-4-helium');
+    assert.equal(
+      (proCalls[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+        ?.thinkingLevel,
+      ThinkingLevel.LOW
+    );
+
+    // Primary helium failure falls back to gemini-3.5-flash-lite MINIMAL.
+    const fallbackModels: Array<{
+      model: string;
+      config?: Record<string, unknown>;
+    }> = [];
+    const fallbackRes = await generateNativeTranslation({
+      text: 'Ma lähen poodi',
+      sourceLang: 'et',
+      targetLang: 'th',
+      tone: 'casual',
+      speakerGender: 'male',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              model: string;
+              config?: Record<string, unknown>;
+            };
+            fallbackModels.push(payload);
+            if (fallbackModels.length === 1) {
+              throw new Error('HTTP 503 UNAVAILABLE');
+            }
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'et',
+                target_lang: 'th',
+                translation: 'ผมจะไปร้านนะ',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.equal(fallbackRes.translation, 'ผมจะไปร้านนะ');
+    assert.deepEqual(
+      fallbackModels.map((call) => call.model),
+      ['gemini-4-helium', 'gemini-3.5-flash-lite']
+    );
+    assert.equal(
+      (fallbackModels[0]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+        ?.thinkingLevel,
+      ThinkingLevel.LOW
+    );
+    assert.equal(
+      (fallbackModels[1]?.config?.thinkingConfig as { thinkingLevel?: unknown })
+        ?.thinkingLevel,
+      ThinkingLevel.MINIMAL
+    );
+
+    // Explicit stronger model override is preserved for Estonian pairs.
+    process.env.KHUU_TRANSLATION_MODEL = 'gemini-4-neon';
+    const overrideModels: string[] = [];
+    await generateNativeTranslation({
+      text: 'Tere',
+      sourceLang: 'et',
+      targetLang: 'th',
+      tone: 'casual',
+      speakerGender: 'male',
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            overrideModels.push((req as { model: string }).model);
+            return {
+              text: JSON.stringify({
+                status: 'translated',
+                source_lang: 'et',
+                target_lang: 'th',
+                translation: 'สวัสดี',
+              }),
+            };
+          },
+        },
+      },
+    });
+    assert.deepEqual(overrideModels, ['gemini-4-neon']);
+  } finally {
+    if (prevEnv === undefined) delete process.env.KHUU_TRANSLATION_MODEL;
+    else process.env.KHUU_TRANSLATION_MODEL = prevEnv;
+    if (prevFallbackEnv === undefined) {
+      delete process.env.KHUU_TRANSLATION_FALLBACK_MODEL;
+    } else {
+      process.env.KHUU_TRANSLATION_FALLBACK_MODEL = prevFallbackEnv;
+    }
+  }
+});
+
+test('transcribeVoiceAudio allows English loanwords in Estonian prompts and retries once with a corrective hint when Finnish tokens leak', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevFallbackModel = process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+  const origFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY = 'test_estonian_transcribe_key';
+  delete process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+  try {
+    const requests: Array<{ url: string; body: string }> = [];
+    let transcripts = ['Ma lähen Bolti ja ostan Starbucksi kohvi'];
+    globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      let body = '';
+      if (typeof init?.body === 'string') {
+        body = init.body;
+      } else if (init?.body) {
+        body = JSON.stringify(init.body);
+      }
+      requests.push({ url, body });
+      const text = transcripts[Math.min(requests.length - 1, transcripts.length - 1)];
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text }],
+                role: 'model',
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const clean = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'et',
+      partnerLang: 'et',
+    });
+    assert.equal(clean, 'Ma lähen Bolti ja ostan Starbucksi kohvi');
+    assert.equal(requests.length, 1);
+    assert.match(requests[0]?.url ?? '', /gemini-4-helium/);
+    assert.match(requests[0]?.body ?? '', /standard Estonian orthography/);
+    assert.match(requests[0]?.body ?? '', /ALLOW and preserve everyday English loanwords and brand names/);
+    assert.match(requests[0]?.body ?? '', /location/);
+    assert.match(requests[0]?.body ?? '', /Wi-Fi/);
+    assert.match(requests[0]?.body ?? '', /check-in/);
+    assert.match(requests[0]?.body ?? '', /Bolt/);
+    assert.match(requests[0]?.body ?? '', /Starbucks/);
+    assert.match(requests[0]?.body ?? '', /spoken\/colloquial Estonian/);
+    assert.match(requests[0]?.body ?? '', /ei viitsi/);
+    assert.match(requests[0]?.body ?? '', /never minä, sinä, kyllä, tämä/);
+    assert.match(requests[0]?.body ?? '', /NEVER rewrite Estonian speech as Finnish/);
+
+    // Finnish-only marker leaks -> exactly one corrective retry.
+    requests.length = 0;
+    transcripts = ['Minä olen täällä', 'Ma olen siin'];
+    const corrected = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'et',
+      partnerLang: 'et',
+    });
+    assert.equal(corrected, 'Ma olen siin');
+    assert.equal(requests.length, 2);
+    assert.doesNotMatch(requests[0]?.body ?? '', /Re-transcribe strictly as Estonian, not Finnish/);
+    assert.match(requests[1]?.body ?? '', /Re-transcribe strictly as Estonian, not Finnish/);
+    assert.match(requests[1]?.body ?? '', /CORRECTION/);
+
+    // Clean Estonian with English loanwords never triggers the corrective retry.
+    requests.length = 0;
+    transcripts = ['Wi-Fi on katki, check-in algab kell kolm'];
+    const noRetry = await transcribeVoiceAudio({
+      audioBase64: 'AAAA',
+      mimeType: 'audio/wav',
+      sourceLang: 'et',
+      partnerLang: 'et',
+    });
+    assert.equal(noRetry, 'Wi-Fi on katki, check-in algab kell kolm');
+    assert.equal(requests.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevFallbackModel === undefined) {
+      delete process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL;
+    } else {
+      process.env.KHUU_TRANSCRIBE_FALLBACK_MODEL = prevFallbackModel;
     }
   }
 });
@@ -2366,9 +2675,10 @@ test('enrichThaiPhonetics uses Estonian orthography guidance for et and English 
   const etInstruction = buildThaiPhoneticSystemInstruction('et');
   assert.match(etInstruction, /Estonian/);
   assert.match(etInstruction, /õ, ä, ö, ü/);
-  assert.match(etInstruction, /hyphenated syllables/);
+  assert.match(etInstruction, /syllables separated by hyphens/);
   assert.match(etInstruction, /stress/i);
-  assert.match(etInstruction, /"khop-'khun mak"/);
+  assert.match(etInstruction, /"khop-khun mak"/);
+  assert.doesNotMatch(etInstruction, /'khun/);
   assert.doesNotMatch(etInstruction, /[íěá]/u);
 
   const enInstruction = buildThaiPhoneticSystemInstruction('en');
