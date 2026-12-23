@@ -20,8 +20,14 @@ const GEMINI_TRANSCRIBE_CONNECT_TIMEOUT_MS = 7000;
 const GEMINI_TRANSCRIBE_DEFAULT_ROTATION_LEAD_MS = 60_000;
 const GEMINI_TRANSCRIBE_ROTATION_POLL_MS = 250;
 const GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS = [250, 750] as const;
+const GEMINI_TRANSCRIBE_AUTO_FINAL_FALLBACK_MS = 80;
 const MAX_AUDIO_BASE64_LENGTH = 262_144;
 export const GEMINI_TRANSCRIBE_MAX_SESSION_MS = 10 * 60 * 1000;
+
+interface DeferredGeminiAudioFrame {
+  base64Pcm: string;
+  onPcmSent?: (pcm: Buffer, now: number) => void;
+}
 
 export interface GeminiTranscribeSessionLike {
   sendRealtimeInput(params: {
@@ -185,6 +191,9 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
   private manualActivityOpen = false;
   private manualFinalizeRequested = false;
   private pendingManualFinalText: { text: string; language?: string } | null = null;
+  private autoPendingFinalText = '';
+  private autoPendingFinalLanguage: string | undefined;
+  private autoFinalFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
   private rotationTimer: ReturnType<typeof setTimeout> | null = null;
   private rotationPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -194,7 +203,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
 
   private audioSentBytes = 0;
   private lastFinalAudioProcMs = 0;
-  private deferredAudioBase64: string[] = [];
+  private deferredAudioQueue: DeferredGeminiAudioFrame[] = [];
   private deferredAudioBytes = 0;
   private rotatingQueuedMessages: LiveServerMessage[] = [];
 
@@ -232,6 +241,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     if (this.closed) return;
     this.closed = true;
     this.rotatingQueuedMessages.length = 0;
+    this.clearAutoFinalState();
     this.clearTimers();
     this.closeCurrentSession();
   }
@@ -281,22 +291,26 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     }
 
     if (this.rotating || this.reconnecting || !this.session) {
-      // Buffer recent live audio across the brief session swap/reconnect window so the
-      // new Gemini Transcribe session does not start with missing speech.
-      this.deferredAudioBase64.push(base64Pcm);
+      // Buffer recent live audio (including its onPcmSent callback) across the brief
+      // session swap/reconnect window so the new Gemini Transcribe session does not
+      // start with missing speech or lose the downstream PCM ring-buffer feed.
+      this.deferredAudioQueue.push({
+        base64Pcm,
+        ...(onPcmSent ? { onPcmSent } : {}),
+      });
       this.deferredAudioBytes += decodedBase64ByteLength(base64Pcm);
       while (
-        this.deferredAudioBase64.length > 250 ||
+        this.deferredAudioQueue.length > 250 ||
         this.deferredAudioBytes > MAX_PENDING_BASE64_AUDIO_BYTES
       ) {
-        const removed = this.deferredAudioBase64.shift();
+        const removed = this.deferredAudioQueue.shift();
         if (removed === undefined) {
           this.deferredAudioBytes = 0;
           break;
         }
         this.deferredAudioBytes = Math.max(
           0,
-          this.deferredAudioBytes - decodedBase64ByteLength(removed)
+          this.deferredAudioBytes - decodedBase64ByteLength(removed.base64Pcm)
         );
       }
       return;
@@ -336,13 +350,11 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       this.rotating ||
       this.reconnecting ||
       !this.session ||
-      this.deferredAudioBase64.length === 0
+      this.deferredAudioQueue.length === 0
     ) {
       return;
     }
-    const queued = this.deferredAudioBase64.splice(0);
-    this.deferredAudioBytes = 0;
-    for (const frame of queued) {
+    while (this.deferredAudioQueue.length > 0) {
       if (
         this.closed ||
         this.options.isAborted() ||
@@ -350,11 +362,14 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
         this.reconnecting ||
         !this.session
       ) {
-        this.deferredAudioBase64.unshift(frame);
-        this.deferredAudioBytes += decodedBase64ByteLength(frame);
         return;
       }
-      this.sendAudioBase64(frame);
+      const frame = this.deferredAudioQueue.shift()!;
+      this.deferredAudioBytes = Math.max(
+        0,
+        this.deferredAudioBytes - decodedBase64ByteLength(frame.base64Pcm)
+      );
+      this.sendAudioBase64(frame.base64Pcm, frame.onPcmSent);
     }
   }
 
@@ -416,8 +431,9 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     if (this.closed) return;
     this.closed = true;
     this.rotatingQueuedMessages.length = 0;
+    this.clearAutoFinalState();
     this.clearTimers();
-    this.deferredAudioBase64.length = 0;
+    this.deferredAudioQueue.length = 0;
     this.deferredAudioBytes = 0;
     this.closeCurrentSession();
   }
@@ -514,6 +530,7 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     this.interimText = '';
     this.pendingManualFinalText = null;
     this.manualFinalizeRequested = false;
+    this.clearAutoFinalState();
 
     if (earlyMessages.length > 0) {
       const queued = earlyMessages;
@@ -521,13 +538,14 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       for (const msg of queued) this.handleServerMessage(msg);
     }
     return session;
+
   }
 
   private handleServerMessage(message: LiveServerMessage): void {
     if (this.closed || this.options.isAborted()) return;
-    if (this.rotating) {
-      // Queue messages delivered by the fresh session while rotation is still
-      // unwinding; they are replayed after rotation completes instead of dropped.
+    if (this.rotating || this.reconnecting) {
+      // Queue messages delivered by the fresh session while rotation/reconnect is
+      // still unwinding; they are replayed AFTER deferred audio is restored.
       if (this.rotatingQueuedMessages.length < 128) {
         this.rotatingQueuedMessages.push(message);
       }
@@ -538,7 +556,10 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
 
     if (content.interimInputTranscription) {
       const text = content.interimInputTranscription.text;
-      if (typeof text === 'string') this.handleInterimTranscript(text);
+      const lang = mapLanguageCodeToHint(
+        content.interimInputTranscription.languageCode
+      );
+      if (typeof text === 'string') this.handleInterimTranscript(text, lang);
     }
     if (content.inputTranscription) {
       const text = content.inputTranscription.text;
@@ -547,16 +568,26 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
         this.handleFinalTranscript(text, lang);
       }
     }
+    if (
+      this.options.turnMode !== 'manual' &&
+      content.turnComplete === true
+    ) {
+      this.flushPendingAutoFinalTranscript();
+    }
   }
 
-  private handleInterimTranscript(text: string): void {
+  private handleInterimTranscript(text: string, language?: string): void {
     if (text === this.interimText) return;
     this.interimText = text;
     if (!text.trim()) {
       this.emitMessage({ tokens: [] });
       return;
     }
-    const token: SonioxStreamToken = { text, is_final: false };
+    const token: SonioxStreamToken = {
+      text,
+      is_final: false,
+      ...(language ? { language } : {}),
+    };
     this.emitMessage({ tokens: [token] });
   }
 
@@ -579,7 +610,47 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       this.manualActivityOpen = false;
       return;
     }
+    // Auto mode: Gemini can deliver a multi-chunk final transcription followed by
+    // a separate `turnComplete` signal. Buffer chunks and emit one final transcript
+    // + one `<end>` boundary so chunks never prematurely split into multiple turns.
+    this.autoPendingFinalText += text;
+    if (language) {
+      this.autoPendingFinalLanguage = language;
+    }
+    this.armAutoFinalFallbackTimer();
+  }
+
+  private armAutoFinalFallbackTimer(): void {
+    if (this.autoFinalFallbackTimer) {
+      clearTimeout(this.autoFinalFallbackTimer);
+    }
+    this.autoFinalFallbackTimer = setTimeout(() => {
+      this.autoFinalFallbackTimer = null;
+      this.flushPendingAutoFinalTranscript();
+    }, GEMINI_TRANSCRIBE_AUTO_FINAL_FALLBACK_MS);
+    this.autoFinalFallbackTimer.unref?.();
+  }
+
+  private flushPendingAutoFinalTranscript(): void {
+    if (this.autoFinalFallbackTimer) {
+      clearTimeout(this.autoFinalFallbackTimer);
+      this.autoFinalFallbackTimer = null;
+    }
+    const text = this.autoPendingFinalText;
+    if (!text) return;
+    const language = this.autoPendingFinalLanguage;
+    this.autoPendingFinalText = '';
+    this.autoPendingFinalLanguage = undefined;
     this.emitFinalTranscript(text, language, false);
+  }
+
+  private clearAutoFinalState(): void {
+    if (this.autoFinalFallbackTimer) {
+      clearTimeout(this.autoFinalFallbackTimer);
+      this.autoFinalFallbackTimer = null;
+    }
+    this.autoPendingFinalText = '';
+    this.autoPendingFinalLanguage = undefined;
   }
 
   private emitFinalTranscript(
@@ -701,8 +772,10 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
       this.rotating = false;
     }
     if (rotated) {
-      this.flushRotatingQueuedMessages();
+      // Replay buffered microphone audio (with its callbacks) BEFORE queued fresh-session
+      // messages so transcripts and the client PCM ring buffer stay in chronological order.
       this.flushDeferredAudio();
+      this.flushRotatingQueuedMessages();
     }
   }
 
@@ -775,7 +848,10 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
           if (this.session) this.reconnecting = false;
         }
         this.reconnecting = false;
+        // Restore buffered microphone audio (with callbacks) before replaying queued
+        // fresh-session transcripts so ordering stays chronological.
         this.flushDeferredAudio();
+        this.flushRotatingQueuedMessages();
         if (this.memoryRefreshRequested) {
           this.scheduleMemoryRefreshPoll();
         }

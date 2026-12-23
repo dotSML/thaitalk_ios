@@ -49,25 +49,26 @@ export const ECHO_LOW_CONF_MAX_CONFIDENCE = 0.62;
 const LATIN_LETTER_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/;
 const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 const BRIDGE_BLOCKED_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|sorry|hello|hi|hey|bye|really|wait|what|fine|good|great|nice|ja|jah|jaa|ei|okei|aitäh|tänan|tere|tsau|hea)$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|sure|thanks|sorry|hello|hi|hey|bye|really|wait|what|fine|good|great|nice|ja|jah|jaa|ei|okei|aitäh|tänan|tere|tsau|hea)$/i;
 const BRIDGE_BLOCKED_FUNCTION_WORD_RE =
   /^(?:i|you|we|they|he|she|it|the|a|an|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|want|to|for|with|from|this|that|what|where|when|why|how|and|but|or|if|so|not|my|your|our|ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)$/i;
 const CROSS_LANE_ECHO_DROP_MIN_SCORE = 0.85;
 const SHORT_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|แป๊บ|แป๊บนึง|เดี๋ยว|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank\s+you|sorry|hello|hi|hey|bye|fine|good|great|nice|right|true|wait|really|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|โอเคเลย|ขอบคุณ|ขอบคุณนะ|ขอบคุณครับ|ขอบคุณค่ะ|ขอบคุณนะครับ|ขอบคุณนะคะ|ขอโทษ|อร่อย|อร่อยมาก|จริงเหรอ|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|ไม่เป็นไรครับ|ไม่เป็นไรค่ะ|แป๊บ|แป๊บนึง|เดี๋ยว|เดี๋ยวนะ|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|สวัสดี|สวัสดีครับ|สวัสดีค่ะ|ได้ครับ|ได้ค่ะ|เดี๋ยวนะ|ป่ะ|ปะ|ได้ไหม|ถูกต้อง|ja|jah|jaa|ei|okei|aitäh|tänan|hea|väga\s+hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?？]*$/i;
 
 const BRIDGE_BLOCKED_THAI_REPLY_OR_CLAUSE_RE =
   /^(?:ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|สวัสดี|ขอบคุณ|ขอบคุณนะ|ขอโทษ|จริงเหรอ|เดี๋ยว|แล้ว|แต่|เพราะ|ถ้า|คือ|ไป|มา|กิน|ข้าว|กัน|ดู|ทำ|เอา|อยู่|มี|เป็น|จะ|ให้|อยาก|ต้อง|ว่า|ที่|ของ|กับ|และ|หรือ|ยัง|กำลัง|ผม|ฉัน|เค้า|เธอ|เรา|เขา|พี่|หนู|คุณ|มัน|นี่|นั่น|อันนี้|วันนี้|พรุ่งนี้|เมื่อวาน)$|(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง|เลย|จัง|สิ|เถอะ)$/;
 
-const STRAY_THIRD_LANG_CONF_CUTOFF = 0.65;
 const ECHO_OSCILLATION_WINDOW_MS = 8_000;
 const ECHO_OSCILLATION_MIN_CONTAINMENT = 0.65;
 const ECHO_OSCILLATION_MIN_REVERSE_CONTAINMENT = 0.7;
 
 /**
  * Returns true when a Soniox token carries an explicit third-language tag outside
- * `{ 'th', partnerLang }` AND low calibrated confidence (< 0.65), indicating ambient
- * noise or accent mis-LID that should be filtered before entering the partner lane.
+ * the strict two-language allowlist `{ 'th', partnerLang }`. Enforced regardless
+ * of token confidence (even when confidence is missing or >= 0.65) so ambient
+ * third-language speech can never enter a Thai + EN/ET session. Preserves the
+ * documented Estonian `fi`/`en` Latin exemption and never drops Thai Unicode script.
  */
 export function isStrayThirdLanguageNoiseToken(
   tok: SonioxStreamToken,
@@ -99,11 +100,7 @@ export function isStrayThirdLanguageNoiseToken(
     if (lang === 'en') return false;
     if (lang === 'fi' && LATIN_LETTER_RE.test(text)) return false;
   }
-  if (typeof tok.confidence !== 'number' || !Number.isFinite(tok.confidence)) {
-    return false;
-  }
-  const calibrated = calibrateTokenConfidence(tok.confidence, partnerLang);
-  return calibrated < STRAY_THIRD_LANG_CONF_CUTOFF;
+  return true;
 }
 
 /**
@@ -177,10 +174,16 @@ export function classifySonioxTokenLane(
     .slice(0, 2);
   const hasThai = THAI_CHAR_RE.test(text);
   const hasLatin = LATIN_LETTER_RE.test(text);
+  const hasExplicitLang = lang.length >= 2;
+  const partnerLatinExempt =
+    partnerLang === 'et' &&
+    (lang === 'en' || lang === 'fi') &&
+    hasLatin &&
+    !hasThai;
   const tagLane: SpeechLaneId | null =
     lang === 'th'
       ? 'th'
-      : lang === 'en' || lang === 'et' || lang === partnerLang
+      : lang === partnerLang || partnerLatinExempt
       ? 'partner'
       : null;
 
@@ -191,6 +194,9 @@ export function classifySonioxTokenLane(
   if (hasThai && !hasLatin) return 'th';
   if (tagLane) return tagLane;
   if (hasThai) return 'th';
+  // Explicit third-language tags (vi/id/ms/tl/lo/km/my/etc.) are never coerced into
+  // the partner lane; only untagged Latin tokens fall back to `partner`.
+  if (hasExplicitLang) return null;
   return 'partner';
 }
 
@@ -1159,6 +1165,8 @@ export interface SonioxLaneRouterCallbacks {
   onEchoDropped?: (turn: CompletedSonioxTurn, turnId: number, lane: SonioxLaneId) => void;
   /** Optional notification whenever non-control speech tokens arrive for a lane. */
   onTurnActivity?: (lane: SonioxLaneId) => void;
+  /** Optional zero-PII counter for explicitly-tagged third-language noise tokens filtered out. */
+  onStrayNoiseTokens?: (count: number) => void;
 }
 
 export interface SonioxLaneRouterOptions {
@@ -1584,6 +1592,7 @@ export class SonioxLanguageLaneRouter {
     if (!LATIN_LETTER_RE.test(trimmed) || THAI_CHAR_RE.test(trimmed)) return false;
     const bare = trimmed.replace(/^[.,;:"'“”‘’()]+|[.,;:"'“”‘’()]+$/g, '');
     if (bare.length < 2) return false;
+    if (/^(?:ok|okay)$/i.test(bare)) return true;
     if (
       BRIDGE_BLOCKED_QUICK_REPLY_RE.test(bare) ||
       BRIDGE_BLOCKED_FUNCTION_WORD_RE.test(bare)
@@ -1638,10 +1647,14 @@ export class SonioxLanguageLaneRouter {
     if (partnerIdleAtStart) this.clearActiveSpeakersForLane('partner');
     if (thIdleAtStart) this.clearActiveSpeakersForLane('th');
 
-    // Gate stray low-confidence third-language LID tokens before routing
+    // Gate explicit third-language LID tokens before routing (confidence-independent)
     const filteredTokens = tokens.filter(
       (tok) => !isStrayThirdLanguageNoiseToken(tok, this.partnerLang)
     );
+    const strayNoiseCount = tokens.length - filteredTokens.length;
+    if (strayNoiseCount > 0) {
+      this.callbacks.onStrayNoiseTokens?.(strayNoiseCount);
+    }
 
     // Pre-classify each token so isolated embedded loanwords/nouns flanked by the matrix
     // language stay in the speaker's lane when the opposite lane is completely idle.
@@ -1915,7 +1928,15 @@ export class SonioxLanguageLaneRouter {
       if (!lane) return result;
       const now = this.now();
       const rawTokens = Array.isArray(msg.tokens) ? msg.tokens : [];
-      const speechTokens = rawTokens.filter(
+      // Manual & directional streams share the strict third-language allowlist too.
+      const filteredTokens = rawTokens.filter(
+        (tok) => !isStrayThirdLanguageNoiseToken(tok, this.partnerLang)
+      );
+      const strayNoiseCount = rawTokens.length - filteredTokens.length;
+      if (strayNoiseCount > 0) {
+        this.callbacks.onStrayNoiseTokens?.(strayNoiseCount);
+      }
+      const speechTokens = filteredTokens.filter(
         (t) =>
           (t.text ?? '').trim() &&
           t.text !== '<end>' &&
@@ -1931,7 +1952,10 @@ export class SonioxLanguageLaneRouter {
         }
         this.callbacks.onTurnActivity?.(lane.id);
       }
-      const assembled = lane.assembler.pushMessage(msg);
+      const assembled = lane.assembler.pushMessage({
+        ...msg,
+        tokens: filteredTokens,
+      });
       result.hadInputDelta = Boolean(assembled.inputDelta);
       result.completedTurn = Boolean(assembled.completedTurn);
       result.receivedFinalizeAck = assembled.receivedFinalizeAck;
@@ -2064,6 +2088,26 @@ export class SonioxLanguageLaneRouter {
 
   flushPendingNow(): void {
     for (const lane of this.lanes) lane.coalescer.flushPendingNow();
+  }
+
+  /**
+   * Flushes any pending turn/coalescer hold immediately before an STT socket
+   * swap or rotation. `forceFlush` can re-enter a coalescer hold for ambiguous
+   * completed turns and arm a new timer; immediately flushing again guarantees
+   * no stale coalescer timer outlives the socket swap and later bursts turns.
+   */
+  flushBeforeSocketSwap(emitEmptyIfMissing = false): void {
+    if (this.hasPendingText() || this.hasPendingHold()) {
+      this.forceFlush(emitEmptyIfMissing);
+    } else if (emitEmptyIfMissing) {
+      this.handleMissingTurn(true);
+    }
+    this.flushPendingNow();
+    for (const lane of this.lanes) {
+      if (lane.coalescer.hasPendingHold()) {
+        lane.coalescer.flushPendingNow();
+      }
+    }
   }
 
   /**

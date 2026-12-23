@@ -189,6 +189,15 @@ function resolveSonioxCandidateUrls(
   if (regionPreference === 'global') {
     return [SONIOX_GLOBAL_WS_URL];
   }
+  const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+  // An explicit SONIOX_REGION deployment key is region-scoped: never hedge/probe
+  // the mismatched region (avoids wasted 401 probes on Global-scoped pods).
+  if (envRegion === 'global') {
+    return [SONIOX_GLOBAL_WS_URL];
+  }
+  if (envRegion === 'eu') {
+    return [SONIOX_EU_WS_URL];
+  }
   return resolveAutoSonioxRegion() === 'global'
     ? [SONIOX_GLOBAL_WS_URL, SONIOX_EU_WS_URL]
     : [SONIOX_EU_WS_URL, SONIOX_GLOBAL_WS_URL];
@@ -1326,7 +1335,7 @@ export class SonioxSttSession implements LiveSttSession {
       this.audioSentBytes += evenByteLength;
       const now = Date.now();
       onPcmSent?.(payload, now);
-      const rmsThreshold = this.currentAmbientNoisy ? 0.012 : 0.005;
+      const rmsThreshold = this.currentAmbientNoisy ? 0.0025 : 0.0012;
       if (isNonSilentPcm16Buffer(payload, rmsThreshold)) {
         this.lastNonSilentAudioSentAt = now;
         this.nonSilentAudioFrameSeq += 1;
@@ -1388,25 +1397,43 @@ export class SonioxSttSession implements LiveSttSession {
 
   /**
    * Feeds the exact translated text that is playing through the iPhone speaker
-   * into Soniox's closed-loop `agent_text` echo-suppression channel.
+   * into Soniox's closed-loop `agent_text` echo-suppression channel. Long text
+   * is split into <=2000-char frames (closing the segment only on the final
+   * frame) instead of silently truncating.
    */
   sendAgentText(text: string, endOfSegment: boolean): boolean {
     if (this.closed || this.isAborted()) return false;
-    const payload = JSON.stringify({
-      type: 'agent_text',
-      text: typeof text === 'string' ? text.slice(0, 2000) : '',
-      end_of_segment: Boolean(endOfSegment),
-    });
+    const raw = typeof text === 'string' ? text : '';
+    const chunks: string[] = [];
+    if (raw.length === 0) {
+      chunks.push('');
+    } else {
+      for (let offset = 0; offset < raw.length; offset += 2000) {
+        chunks.push(raw.slice(offset, offset + 2000));
+      }
+    }
+    const payloads = chunks.map((chunk, index) =>
+      JSON.stringify({
+        type: 'agent_text',
+        text: chunk,
+        end_of_segment:
+          Boolean(endOfSegment) && index === chunks.length - 1,
+      })
+    );
     if (this.activeWs.readyState !== WebSocket.OPEN) {
       if (this.canQueueDuringReconnect()) {
-        this.appendQueuedOutboundFrame(payload);
+        for (const payload of payloads) {
+          this.appendQueuedOutboundFrame(payload);
+        }
         return true;
       }
       return false;
     }
     try {
-      this.activeWs.send(payload);
-      this.appendOutboundRecoveryFrame(payload);
+      for (const payload of payloads) {
+        this.activeWs.send(payload);
+        this.appendOutboundRecoveryFrame(payload);
+      }
       return true;
     } catch {
       return false;

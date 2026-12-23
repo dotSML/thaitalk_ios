@@ -12,6 +12,7 @@ import {
   buildGeminiLiveTranslateInstruction,
   geminiLiveTranslateBackoffMs,
   resolveGeminiLiveTranslateModel,
+  resolveGeminiLiveTranslateVoiceName,
 } from './geminiLiveTranslateLogic.ts';
 
 test('Gemini Live Translate defaults to 3.5 preview, opt-in 4-live-translate, and enforces safe lifecycle limits', () => {
@@ -197,4 +198,69 @@ test('Gemini Live Translate omits Thai polite particle line for non-Thai target 
   assert.match(instruction, /Input audio is strictly Estonian or Thai/);
   assert.match(instruction, /Estonian address form: use teie\/teid\/teile/);
   assert.doesNotMatch(instruction, /Polite particle:/);
+});
+
+test('Gemini Live Translate locks input transcription and instruction to Thai + partner language for both EN and ET', () => {
+  const enConfig = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'th',
+    partnerLang: 'en',
+  });
+  assert.deepEqual(
+    (enConfig.inputAudioTranscription as { languageCodes?: string[] }).languageCodes,
+    ['en-US', 'th-TH']
+  );
+  const etConfig = buildGeminiLiveTranslateConfig({
+    targetLanguageCode: 'et',
+    partnerLang: 'et',
+  });
+  assert.deepEqual(
+    (etConfig.inputAudioTranscription as { languageCodes?: string[] }).languageCodes,
+    ['et-EE', 'th-TH']
+  );
+
+  const enInstruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    sourceLang: 'en',
+    tone: 'casual',
+  });
+  assert.match(
+    enInstruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and English\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+  const etInstruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    sourceLang: 'et',
+    tone: 'casual',
+  });
+  assert.match(
+    etInstruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and Estonian\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+});
+
+test('Gemini Live Translate treats untouched default casual/none profile properly even when relationshipPreset is set', () => {
+  const instruction = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    sourceLang: 'en',
+    tone: 'polite',
+    register: 'casual',
+    politeParticle: 'none',
+    relationshipPreset: 'elder',
+    speakerGender: 'male',
+  });
+  assert.match(instruction, /Register: polite/);
+  assert.match(instruction, /Polite particle: ครับ\./);
+  assert.doesNotMatch(instruction, /Polite particle: none\./);
+  assert.match(instruction, /Relationship preset \(elder, male speaker\)/);
+});
+
+test('resolveGeminiLiveTranslateVoiceName uses speaker gender while preserving legacy defaults', () => {
+  assert.equal(resolveGeminiLiveTranslateVoiceName('th'), 'Kore');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('en'), 'Puck');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('et'), 'Puck');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('th', 'male'), 'Puck');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('th', 'female'), 'Kore');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('th', 'neutral'), 'Zephyr');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('en', 'male'), 'Puck');
+  assert.equal(resolveGeminiLiveTranslateVoiceName('en', 'female'), 'Kore');
 });

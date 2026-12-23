@@ -6,6 +6,7 @@ import {
   FAST_MANUAL_FINALIZE_MAX_SETTLE_MS,
   FAST_MANUAL_FINALIZE_SETTLE_MS,
   FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS,
+  FAST_RECENTLY_FLUSHED_TURN_MS,
   FAST_TRANSLATION_MAX_SETTLE_MS,
   FAST_TRANSLATION_TRAILING_SETTLE_MS,
   FAST_TRANSLATION_WAIT_AFTER_END_MS,
@@ -366,8 +367,8 @@ test('FastLiveTranslationCoordinator starts TTS immediately at <end> and pipes t
     'tts-start:1:th:อยากกิน',
   ]);
 
-  // Trailing translation word arrives 90ms after <end>
-  h.advance(90);
+  // Trailing translation word arrives 50ms after <end> (inside the 80ms idle-reset settle window)
+  h.advance(50);
   h.coordinator.pushTranslationDelta('partner', 'กาแฟไหม');
   assert.deepEqual(h.events, [
     'out:1:อยากกิน',
@@ -544,8 +545,8 @@ test('segmentSonioxFastFrameTokens preserves <fin> with provisional tokens, sepa
 });
 
 test('FastLiveTranslationCoordinator uses bounded settle/wait windows on immediateFinalize instead of 0ms drop', () => {
-  assert.equal(FAST_TRANSLATION_TRAILING_SETTLE_MS, 260);
-  assert.equal(FAST_TRANSLATION_MAX_SETTLE_MS, 900);
+  assert.equal(FAST_TRANSLATION_TRAILING_SETTLE_MS, 80);
+  assert.equal(FAST_TRANSLATION_MAX_SETTLE_MS, 260);
   assert.equal(FAST_MANUAL_FINALIZE_SETTLE_MS, 220);
   assert.equal(FAST_MANUAL_FINALIZE_MAX_SETTLE_MS, 600);
   assert.equal(FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS, 900);
@@ -926,4 +927,119 @@ test('hasTargetScriptForFastRelease and Fast Live validators pass loanwords and 
     }),
     true
   );
+});
+
+test('segmentSonioxFastFrameTokens drops translation tokens with explicit third-language source_language while keeping ET fi/en Latin exemption', () => {
+  const filtered = segmentSonioxFastFrameTokens(
+    [
+      { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+      {
+        text: 'Xin chào',
+        is_final: true,
+        language: 'vi',
+        source_language: 'vi',
+        translation_status: 'translation',
+      },
+      {
+        text: 'Gracias',
+        is_final: true,
+        language: 'es',
+        source_language: 'es',
+        translation_status: 'translation',
+      },
+      {
+        text: 'สวัสดี',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      { text: '<end>', is_final: true },
+    ],
+    'en',
+    true
+  );
+  assert.equal(filtered.segments.length, 1);
+  assert.equal(
+    filtered.segments[0]?.finalizedTranslationsByLane.get('partner'),
+    'สวัสดี'
+  );
+
+  const etExempt = segmentSonioxFastFrameTokens(
+    [
+      {
+        text: 'สวัสดี',
+        is_final: true,
+        language: 'th',
+        source_language: 'fi',
+        translation_status: 'translation',
+      },
+      {
+        text: 'Hello',
+        is_final: true,
+        language: 'et',
+        source_language: 'th',
+        translation_status: 'translation',
+      },
+      {
+        text: 'Привет',
+        is_final: true,
+        language: 'th',
+        source_language: 'ru',
+        translation_status: 'translation',
+      },
+    ],
+    'et',
+    true
+  );
+  assert.equal(
+    etExempt.segments[0]?.finalizedTranslationsByLane.get('partner'),
+    'สวัสดี'
+  );
+  assert.equal(
+    etExempt.segments[0]?.finalizedTranslationsByLane.get('th'),
+    'Hello'
+  );
+});
+
+test('extractSimultaneousStartChunk never splits before Thai spacing vowels or maiyamok (ะ/า/ๆ)', () => {
+  const clause = extractSimultaneousStartChunk('สวัสดีครับ,าๆ', 'th');
+  assert.equal(clause.emit, 'สวัสดีครับ,าๆ');
+  assert.equal(clause.remainder, '');
+});
+
+test('FastLiveTranslationCoordinator keeps a brief recently-flushed turn slot across reset/rotation and reports idle state', () => {
+  const h = createCoordinatorHarness();
+  assert.equal(h.coordinator.isIdle(), true);
+  h.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.equal(h.coordinator.isIdle(), false);
+  h.coordinator.pushTranslationDelta('partner', 'สวัสดี');
+  h.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.equal(h.coordinator.isIdle(), false);
+
+  // Simulate onSttStreamReset: flushAll() finalizes turn 1, reset() preserves its brief slot.
+  h.coordinator.flushAll();
+  h.coordinator.reset();
+  assert.equal(h.coordinator.isIdle(), true);
+  h.events.length = 0;
+  h.coordinator.pushTranslationDelta('partner', 'ครับ', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(h.events, ['out:1:ครับ']);
+  // After the brief window expires, stale orphans are still discarded.
+  h.advance(FAST_RECENTLY_FLUSHED_TURN_MS + 10);
+  h.coordinator.pushTranslationDelta('partner', 'late', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(h.events, ['out:1:ครับ']);
 });

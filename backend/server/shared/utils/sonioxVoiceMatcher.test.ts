@@ -70,7 +70,10 @@ function profile(overrides: Partial<VoiceAcousticProfile>): VoiceAcousticProfile
 }
 
 test('verified Soniox preset catalog, American default pools, and default gender voices', () => {
-  assert.equal(SONIOX_PRESET_VOICE_CATALOG.length, 39);
+  assert.equal(SONIOX_PRESET_VOICE_CATALOG.length, 38);
+  const ids = SONIOX_PRESET_VOICE_CATALOG.map((entry) => entry.id);
+  assert.equal(new Set(ids).size, ids.length, 'catalog voice IDs must be unique');
+  assert.equal(ids.includes('Budi'), false, 'creepy elderly Budi voice must be removed');
   for (const entry of SONIOX_PRESET_VOICE_CATALOG) {
     assert.ok(entry.id.length > 0);
     assert.ok(entry.gender === 'male' || entry.gender === 'female');
@@ -94,6 +97,19 @@ test('verified Soniox preset catalog, American default pools, and default gender
         entry.age === 'middle_aged' ||
         entry.age === 'old'
     );
+  }
+  // Shared accent voice IDs live only in their real Soniox accent pool.
+  for (const sharedId of ['Bryce', 'Hazel', 'Nora']) {
+    const entries = SONIOX_PRESET_VOICE_CATALOG.filter((e) => e.id === sharedId);
+    assert.equal(entries.length, 1, `${sharedId} must appear once`);
+    assert.equal(entries[0]?.accent, 'american');
+  }
+  // Replaced European slots use real live-verified European Soniox voices.
+  for (const replacementId of ['Florian', 'Elodie', 'Carmen']) {
+    const entry = SONIOX_PRESET_VOICE_CATALOG.find((e) => e.id === replacementId);
+    assert.ok(entry, `Expected replacement voice ${replacementId}`);
+    assert.equal(entry?.accent, 'european');
+    assert.ok(entry?.description && entry.description.length > 20);
   }
 
   assert.deepEqual(
@@ -153,7 +169,7 @@ test('matchSonioxPresetVoice without acoustics returns starter presets and respe
 });
 
 test('matchSonioxPresetVoice scores pitch band, energy, neutral inference, age preference, and exclusions', () => {
-  // Thai male, low pitch + calm energy -> Bayu (middle-aged) beats Budi (old) unless <100 Hz
+  // Thai male, low pitch + calm energy -> Bayu (middle-aged, never an elderly voice)
   const thMaleLowCalm = matchSonioxPresetVoice({
     gender: 'male',
     sourceLang: 'th',
@@ -167,7 +183,7 @@ test('matchSonioxPresetVoice scores pitch band, energy, neutral inference, age p
   assert.equal(thMaleLowCalm.pitchBand, 'low');
   assert.equal(thMaleLowCalm.energy, 'calm');
 
-  // < 100 Hz low/calm prefers age='old' Budi
+  // < 100 Hz low/calm still selects the calm mid-aged Bayu, never an age='old' voice
   const thMaleVeryLow = matchSonioxPresetVoice({
     gender: 'male',
     sourceLang: 'th',
@@ -177,7 +193,11 @@ test('matchSonioxPresetVoice scores pitch band, energy, neutral inference, age p
       spectralBrightness: 500,
     }),
   });
-  assert.equal(thMaleVeryLow.voiceId, 'Budi');
+  assert.equal(thMaleVeryLow.voiceId, 'Bayu');
+  assert.notEqual(
+    SONIOX_PRESET_VOICE_CATALOG.find((e) => e.id === thMaleVeryLow.voiceId)?.age,
+    'old'
+  );
 
   // Thai male high pitch + bright energy -> Rizky (catalog first); excluding Rizky -> Aiman
   const thMaleHighBright = matchSonioxPresetVoice({
@@ -389,6 +409,44 @@ test('extractVoiceAcousticProfileFromWav parses mono and stereo PCM16 and reject
   assert.ok(fromList);
   assert.ok(Math.abs(fromList.medianPitchHz - 130) < 1);
 
+  // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with PCM subformat GUID parses successfully.
+  const extPcm = synthVoicedPcm16(140, 400, 16000);
+  const extDataBytes = extPcm.byteLength;
+  const extHeader = Buffer.alloc(12 + 8 + 40 + 8);
+  extHeader.write('RIFF', 0, 'ascii');
+  extHeader.writeUInt32LE(extHeader.length - 8 + extDataBytes, 4);
+  extHeader.write('WAVE', 8, 'ascii');
+  extHeader.write('fmt ', 12, 'ascii');
+  extHeader.writeUInt32LE(40, 16);
+  const fmtStart = 20;
+  extHeader.writeUInt16LE(0xfffe, fmtStart); // WAVE_FORMAT_EXTENSIBLE
+  extHeader.writeUInt16LE(1, fmtStart + 2); // mono
+  extHeader.writeUInt32LE(16000, fmtStart + 4);
+  extHeader.writeUInt32LE(16000 * 2, fmtStart + 8);
+  extHeader.writeUInt16LE(2, fmtStart + 12);
+  extHeader.writeUInt16LE(16, fmtStart + 14);
+  extHeader.writeUInt16LE(22, fmtStart + 16); // cbSize
+  extHeader.writeUInt16LE(16, fmtStart + 18); // valid bits
+  extHeader.writeUInt32LE(0x4, fmtStart + 20); // channel mask
+  Buffer.from('0100000000001000800000aa00389b71', 'hex').copy(
+    extHeader,
+    fmtStart + 24
+  );
+  extHeader.write('data', fmtStart + 40, 'ascii');
+  extHeader.writeUInt32LE(extDataBytes, fmtStart + 44);
+  const extensibleWav = Buffer.concat([extHeader, extPcm]);
+  const fromExtensible = extractVoiceAcousticProfileFromWav(extensibleWav);
+  assert.ok(fromExtensible);
+  assert.ok(Math.abs(fromExtensible.medianPitchHz - 140) < 5);
+
+  // Non-PCM extensible subformat GUID (IEEE float) is rejected.
+  const floatWav = Buffer.from(extensibleWav);
+  Buffer.from('0300000000001000800000aa00389b71', 'hex').copy(
+    floatWav,
+    fmtStart + 24
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(floatWav), null);
+
   assert.equal(extractVoiceAcousticProfileFromWav(Buffer.alloc(0)), null);
   assert.equal(extractVoiceAcousticProfileFromWav(Buffer.from('NOTWAV')), null);
   assert.equal(
@@ -484,6 +542,44 @@ test('FaceToFacePresetVoiceMatcher locks distinct preset voices once enough spee
         entry.accent === 'southeast_asian'
     )
   );
+
+  // Unvoiced/noisy speech that passes RMS speech-bearing gate but produces no acoustic
+  // profile (or <400ms voiced) must NEVER permanently lock a voice; once buffer caps,
+  // the oldest half is trimmed so later real voiced speech can still match.
+  const noiseMatcher = new FaceToFacePresetVoiceMatcher({
+    matchMinSpeechMs: 500,
+    maxBufferedAudioMs: 2000,
+  });
+  const noise = Buffer.alloc(16000 * 2);
+  let seed = 0x12345678;
+  for (let i = 0; i < 16000; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const sample = (((seed >>> 8) & 0xffffff) / 0x7fffff - 1) * 0.05;
+    noise.writeInt16LE(Math.round(sample * 32767), i * 2);
+  }
+  const noiseChunk = noise; // 1000ms of broadband noise
+  const noisyFirst = noiseMatcher.recordSpeech('f2f-partner', noiseChunk, 16000, {
+    gender: 'male',
+    sourceLang: 'en',
+  });
+  assert.equal(noisyFirst.newlyMatched, false);
+  assert.equal(noiseMatcher.getMatchedVoice('f2f-partner'), undefined);
+  const noisySecond = noiseMatcher.recordSpeech('f2f-partner', noiseChunk, 16000, {
+    gender: 'male',
+    sourceLang: 'en',
+  });
+  assert.equal(noisySecond.newlyMatched, false);
+  assert.equal(noiseMatcher.getMatchedVoice('f2f-partner'), undefined);
+  // After noise fills the cap, real voiced speech retries and locks a matching voice.
+  const voicedAfterNoise = noiseMatcher.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 1000, 16000),
+    16000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(voicedAfterNoise.newlyMatched, true);
+  assert.ok(voicedAfterNoise.voiceId);
+  assert.equal(noiseMatcher.getMatchedVoice('f2f-partner'), voicedAfterNoise.voiceId);
 
   // Long single chunk > 6000ms still matches from the capped buffer
   const capMatcher = new FaceToFacePresetVoiceMatcher();

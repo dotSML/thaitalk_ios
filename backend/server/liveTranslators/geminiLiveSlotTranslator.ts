@@ -89,6 +89,12 @@ export async function openGeminiLiveTranslator(
       recentContext: params.recentContext,
       scenePreset: params.scenePreset ?? params.sessionParams.scenePreset,
       directionLock: params.slotConfig.directionLock,
+      ...(params.sessionParams.partnerProfile?.relationshipPreset
+        ? {
+            relationshipPreset:
+              params.sessionParams.partnerProfile.relationshipPreset,
+          }
+        : {}),
     }),
     params.sessionParams.partnerProfile,
     {
@@ -1010,6 +1016,12 @@ export function createGeminiLiveSlotTranslator(
         scenePreset: host.getScenePreset(),
         outputMode: 'text',
         directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
+        ...(host.getPartnerProfile()?.relationshipPreset
+          ? {
+              relationshipPreset:
+                host.getPartnerProfile()?.relationshipPreset,
+            }
+          : {}),
       }),
       host.getPartnerProfile(),
       {

@@ -123,23 +123,31 @@ test('Gemini Transcribe Live 1 auto mode config, audio forwarding, interim/final
     { text: 'Hello world', is_final: false },
   ]);
 
-  // Final VERBATIM turn emits a final token plus <end> for auto endpoint completion.
+  // Final VERBATIM turn buffers until Gemini's separate turnComplete, then emits one final token + one <end>.
   emitServerContent(params.callbacks, {
     inputTranscription: { text: 'Hello world.', languageCode: 'en-US' },
   });
+  assert.equal(messages.length, 2, 'final transcript buffers until turnComplete');
+  emitServerContent(params.callbacks, { turnComplete: true });
   assert.equal(messages.length, 3);
   assert.deepEqual(messages[2]?.tokens, [
     { text: 'Hello world.', is_final: true, language: 'en' },
     { text: '<end>', is_final: true },
   ]);
 
-  // A fresh interim then empty text retracts provisional text.
+  // Interim hypotheses without languageCodes keep their two-field token shape.
+  assert.deepEqual(messages[0]?.tokens, [{ text: 'Hello', is_final: false }]);
+
+  // A fresh interim then empty text retracts provisional text; languageCode is attached when present.
   emitServerContent(params.callbacks, {
-    interimInputTranscription: { text: 'Again' },
+    interimInputTranscription: { text: 'Again', languageCode: 'en-US' },
   });
   emitServerContent(params.callbacks, {
     interimInputTranscription: { text: '' },
   });
+  assert.deepEqual(messages[3]?.tokens, [
+    { text: 'Again', is_final: false, language: 'en' },
+  ]);
   assert.deepEqual(messages[4]?.tokens, []);
 
   assert.equal(adapter.sendFinalize(), true);
@@ -319,5 +327,85 @@ test('Gemini Transcribe Live 1 bounds deferred audio by decoded bytes across rot
     forwardBytes <= 384_000,
     `Expected deferred audio bytes bounded, got ${forwardBytes}`
   );
+  adapter.close();
+});
+
+test('Gemini Transcribe Live 1 preserves onPcmSent callbacks through deferred audio replay and replays deferred audio before queued messages', async () => {
+  const sessions: FakeRealtimeSession[] = [];
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US'], customVocabulary: [] }),
+    openSession: async (params) => {
+      const session = makeFakeSession();
+      sessions.push(session);
+      if (sessions.length === 2) {
+        // Queue a fresh-session server message while rotation is still unwinding.
+        emitServerContent(params.callbacks, {
+          inputTranscription: { text: 'rotated', languageCode: 'en-US' },
+          turnComplete: true,
+        });
+      }
+      return session;
+    },
+  });
+  const { handlers, messages } = makeHandlers();
+  adapter.start(handlers);
+  adapter.scheduleMemoryRefresh();
+  // Rotation starts on the 250ms poll; send audio while rotating/reconnecting.
+  await new Promise((resolve) => setTimeout(resolve, 270));
+  const pcm = Buffer.alloc(320, 2);
+  const callbacks: Array<{ length: number; at: number }> = [];
+  adapter.sendAudioBase64(pcm.toString('base64'), (buf, now) =>
+    callbacks.push({ length: buf.length, at: now })
+  );
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(sessions.length, 2);
+  assert.equal(callbacks.length, 1, 'deferred audio replay must preserve onPcmSent');
+  assert.equal(callbacks[0]?.length, pcm.length);
+  assert.equal(callbacks.every((entry) => entry.at > 0), true);
+  // The audio frame must be replayed before queued fresh-session messages.
+  const freshSent = sessions[1]!.sent;
+  const audioIndex = freshSent.findIndex((entry) => Boolean(entry.audio));
+  assert.ok(audioIndex >= 0, 'Expected deferred audio forwarded to fresh session');
+  assert.ok(
+    messages.some((msg) =>
+      (msg.tokens ?? []).some(
+        (token) => token.text === 'rotated' && token.is_final === true
+      )
+    ),
+    'Expected queued fresh-session transcript to replay after deferred audio'
+  );
+  adapter.close();
+});
+
+test('Gemini Transcribe Live 1 buffers multi-chunk final transcription and emits one combined final token at turnComplete', async () => {
+  let callbacks: OpenGeminiTranscribeSessionParams['callbacks'] | null = null;
+  const adapter = await GeminiTranscribeSttSession.connect({
+    inputSampleRate: 16000,
+    turnMode: 'auto',
+    isAborted: () => false,
+    buildSessionHints: () => ({ languageCodes: ['en-US', 'th-TH'], customVocabulary: [] }),
+    openSession: async (params) => {
+      callbacks = params.callbacks;
+      return makeFakeSession();
+    },
+  });
+  const { handlers, messages } = makeHandlers();
+  adapter.start(handlers);
+  emitServerContent(callbacks!, {
+    inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+  });
+  emitServerContent(callbacks!, {
+    inputTranscription: { text: ' world', languageCode: 'en-US' },
+  });
+  assert.equal(messages.length, 0, 'no final transcript or premature <end> per chunk');
+  emitServerContent(callbacks!, { turnComplete: true });
+  assert.equal(messages.length, 1);
+  assert.deepEqual(messages[0]?.tokens, [
+    { text: 'Hello world', is_final: true, language: 'en' },
+    { text: '<end>', is_final: true },
+  ]);
   adapter.close();
 });

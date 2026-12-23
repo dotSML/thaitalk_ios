@@ -2,10 +2,13 @@ import type {
   LiveDirection,
   PartnerLanguage,
   PartnerProfile,
+  RelationshipPreset,
+  SpeakerGender,
   SpeakerMemory,
   ToneRegister,
 } from '../types/translator.ts';
 import { parseGlossaryTerms } from './liveProtocolLogic.ts';
+import { buildRelationshipPresetPromptRule } from './translationPrompts.ts';
 
 export const GEMINI_LIVE_NATIVE_FULL_MODEL_ID = 'gemini-live-1-full';
 export const GEMINI_LIVE_NATIVE_S2S_API_MODEL = 'gemini-live-1';
@@ -21,6 +24,11 @@ export interface GeminiLiveNativeS2SInstructionParams {
   sessionGlossary?: string;
   speakerMemory?: SpeakerMemory;
   partnerProfile?: PartnerProfile;
+  /** Optional speaker genders for Thai polite-particle and register guidance. */
+  enSpeakerGender?: SpeakerGender;
+  thSpeakerGender?: SpeakerGender;
+  /** Optional relationship preset; defaults to `partnerProfile.relationshipPreset`. */
+  relationshipPreset?: RelationshipPreset;
 }
 
 function partnerName(partnerLang: PartnerLanguage): string {
@@ -57,6 +65,7 @@ export function buildGeminiLiveNativeS2SInstruction(
     'Do not repeat or translate your own voice or speaker echo. Ignore background noise and chatter that is not directed at the conversation.',
     'Preserve names, numbers, dates, prices, medical details, and intent exactly. Do not invent details.',
     `Tone/register: ${params.tone}. Scene: ${params.scenePreset || 'everyday'}.`,
+    `ONLY TWO LANGUAGES EXIST: Thai and ${partner}. If input audio is any other language (including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc.), output NOTHING.`,
     ...(params.partnerLang === 'et'
       ? [
           'Input audio is strictly Estonian or Thai. Never interpret Estonian as Finnish, English, Swedish, or any other language.',
@@ -64,6 +73,37 @@ export function buildGeminiLiveNativeS2SInstruction(
         ]
       : []),
   ];
+
+  if (params.enSpeakerGender || params.thSpeakerGender) {
+    const enGender = params.enSpeakerGender ?? 'neutral';
+    const thGender = params.thSpeakerGender ?? 'neutral';
+    const thaiParticleRule =
+      enGender === 'male'
+        ? 'use ครับ/นะครับ'
+        : enGender === 'female'
+        ? 'use ค่ะ/คะ/นะคะ'
+        : 'use natural gender-neutral polite Thai or one consistent particle family';
+    const thaiRole =
+      thGender === 'male'
+        ? 'male Thai speaker'
+        : thGender === 'female'
+        ? 'female Thai speaker'
+        : 'Thai speaker';
+    rules.push(
+      `Speaker genders: ${partner} speaker is ${enGender} (${thaiParticleRule} when translating their speech into Thai); Thai speaker is ${thaiRole}. Never mix ครับ with ค่ะ/คะ in one output.`
+    );
+  }
+
+  const relationshipRule = buildRelationshipPresetPromptRule({
+    relationshipPreset:
+      params.relationshipPreset ?? params.partnerProfile?.relationshipPreset,
+    speakerGender: params.enSpeakerGender ?? params.thSpeakerGender ?? 'neutral',
+    includeThai: true,
+    includeEstonian: params.partnerLang === 'et',
+  });
+  if (relationshipRule) {
+    rules.push(relationshipRule);
+  }
 
   const memory = params.speakerMemory;
   if (memory) {
@@ -118,8 +158,8 @@ export function resolveGeminiLiveNativeLanguageCodes(
   direction: LiveDirection,
   partnerLang: PartnerLanguage
 ): string[] {
-  if (direction === 'auto') return [];
   const partnerCode = partnerLang === 'et' ? 'et-EE' : 'en-US';
+  if (direction === 'auto') return [partnerCode, 'th-TH'];
   if (direction === 'en-to-th' || direction === 'et-to-th') {
     return [partnerCode];
   }

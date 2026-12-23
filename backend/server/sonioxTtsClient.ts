@@ -33,7 +33,7 @@ const SONIOX_TTS_PCM_COALESCE_MAX_WAIT_MS = 60;
 const SONIOX_TTS_FIRST_EMIT_PCM_BYTES = 1_920;
 const SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS = 20;
 const SONIOX_TTS_RETRY_MAX_ELAPSED_MS = 3_000;
-export const SONIOX_TTS_WARM_POOL_IDLE_TTL_MS = 90_000;
+export const SONIOX_TTS_WARM_POOL_IDLE_TTL_MS = 25_000;
 const MAX_WARM_SONIOX_TTS_SOCKETS = 1;
 
 interface WarmSonioxTtsSocketEntry {
@@ -121,8 +121,14 @@ function parkWarmSonioxTtsSocket(params: {
     }
   };
   params.ws.removeAllListeners();
+  // Parked sockets have no active ping timer; keep close/error/end listeners attached
+  // so half-open/dropped sockets are evicted immediately instead of stalling a turn.
   params.ws.on('close', () => {
     evict();
+  });
+  params.ws.on('end', () => {
+    evict();
+    terminateSocketQuietly(params.ws);
   });
   params.ws.on('error', () => {
     evict();
@@ -283,8 +289,10 @@ export interface SonioxTtsWebSocketClientOptions {
   pcmCoalesceMaxWaitMs?: number;
   /** Enables bounded single-slot standby socket reuse (defaults on only for the production factory without candidateUrls). */
   warmPool?: boolean;
-  /** Warm socket idle TTL override for deterministic tests (defaults to 90 s). */
+  /** Warm socket idle TTL override for deterministic tests (defaults to 25 s). */
   warmPoolIdleTtlMs?: number;
+  /** Optional zero-PII counter hook fired when a replacement TTS socket is opened. */
+  onReconnect?: () => void;
   streamIdPrefix?: string;
   logPrefix?: string;
 }
@@ -316,6 +324,8 @@ export class SonioxTtsWebSocketClient {
   private readonly apiKeyHash: string;
   private readonly warmPoolEnabled: boolean;
   private readonly warmPoolIdleTtlMs: number;
+  private readonly onReconnect?: () => void;
+  private hasOpenedSocket = false;
 
   private ws: WebSocket | null = null;
   private currentWsUrl: string | null = null;
@@ -353,6 +363,7 @@ export class SonioxTtsWebSocketClient {
       options.warmPoolIdleTtlMs > 0
         ? Math.round(options.warmPoolIdleTtlMs)
         : SONIOX_TTS_WARM_POOL_IDLE_TTL_MS;
+    this.onReconnect = options.onReconnect;
     const regionEnvGlobal =
       options.initialRegion === undefined &&
       process.env.SONIOX_REGION?.trim().toLowerCase() === 'global';
@@ -496,17 +507,18 @@ export class SonioxTtsWebSocketClient {
   }
 
   private resolveCandidateUrls(): string[] {
-    const defaultCandidates =
-      this.regionPreference === 'eu'
-        ? [SONIOX_TTS_EU_WS_URL]
-        : this.regionPreference === 'global'
-        ? [SONIOX_TTS_GLOBAL_WS_URL]
-        : this.preferredEndpointIdx === 1
-        ? [SONIOX_TTS_GLOBAL_WS_URL, SONIOX_TTS_EU_WS_URL]
-        : [SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL];
-    return this.overrideCandidateUrls && this.overrideCandidateUrls.length > 0
-      ? this.overrideCandidateUrls.filter(Boolean)
-      : defaultCandidates;
+    if (this.overrideCandidateUrls && this.overrideCandidateUrls.length > 0) {
+      return this.overrideCandidateUrls.filter(Boolean);
+    }
+    if (this.regionPreference === 'eu') return [SONIOX_TTS_EU_WS_URL];
+    if (this.regionPreference === 'global') return [SONIOX_TTS_GLOBAL_WS_URL];
+    const envRegion = process.env.SONIOX_REGION?.trim().toLowerCase();
+    // Respect explicit SONIOX_REGION without hedging to the mismatched region.
+    if (envRegion === 'global') return [SONIOX_TTS_GLOBAL_WS_URL];
+    if (envRegion === 'eu') return [SONIOX_TTS_EU_WS_URL];
+    return this.preferredEndpointIdx === 1
+      ? [SONIOX_TTS_GLOBAL_WS_URL, SONIOX_TTS_EU_WS_URL]
+      : [SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL];
   }
 
   private openHedgedSocket(): Promise<OpenedTtsSocket | null> {
@@ -628,6 +640,10 @@ export class SonioxTtsWebSocketClient {
           terminateSocketQuietly(opened.ws);
           return null;
         }
+        if (this.hasOpenedSocket) {
+          this.onReconnect?.();
+        }
+        this.hasOpenedSocket = true;
         this.attachSocket(opened);
         return opened.ws;
       })
@@ -654,6 +670,7 @@ export class SonioxTtsWebSocketClient {
       return null;
     }
     this.streamSeq = Math.max(this.streamSeq, claimed.nextStreamSeq);
+    this.hasOpenedSocket = true;
     this.attachSocket({
       ws: claimed.ws,
       wsUrl: claimed.wsUrl,

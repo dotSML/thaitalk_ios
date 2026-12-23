@@ -22,6 +22,10 @@ import type {
   SanitizedGatheringSpeakerUpdate,
   SanitizedMemoryUpdate,
 } from './shared/utils/liveProtocolLogic.ts';
+import {
+  cleanLiveTranscript,
+  isForeignOrNoiseHallucination,
+} from './shared/utils/liveTranscriptLogic.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
   LivePlaybackProgressEvent,
@@ -76,6 +80,15 @@ const DUPLEX_INPUT_ONLY_SETTLE_MS = 1500;
 const MAX_DUPLEX_HELD_AUDIO_CHUNKS = 32;
 const DUPLEX_IDLE_SESSION_ROTATION_MS = 10 * 60 * 1000;
 const DUPLEX_IDLE_ROTATION_QUIET_MS = 3_000;
+
+// Obvious non-EN/ET/TH phrases that Gemini duplex may transcribe from ambient
+// third-language speech; never caption or translate these as conversation turns.
+const OBVIOUS_FOREIGN_NOISE_PHRASE_RE =
+  /\b(?:xin\s+ch[àa]o|c[ảa]m\s+[ơo]n|gracias|muchas\s+gracias|hola\b|buenos\s+d[ií]as|buenas\s+(?:tardes|noches)|por\s+favor|bonjour|bonsoir|merci(?:\s+beaucoup)?|bonne\s+journ[ée]e|ciao\b|buongiorno|grazie|p[řr]ijetel|dzi[eę]kuj[eę]|привет|здравствуйте|спасибо|пожалуйста|こんにちは|こんばんは|ありがとう|你好|谢谢|안녕하세요|감사합니다|selamat\s+(?:pagi|siang|malam)|terima\s+kasih)\b/iu;
+
+function isObviousForeignNoiseInput(text: string): boolean {
+  return OBVIOUS_FOREIGN_NOISE_PHRASE_RE.test(text);
+}
 
 function hasNonSilentPcm16Base64(base64: string): boolean {
   const pcm = Buffer.from(base64, 'base64');
@@ -193,6 +206,8 @@ export async function connectGeminiLiveDuplexBridge(
     sessionGlossary: params.sessionGlossary,
     speakerMemory: params.speakerMemory,
     partnerProfile: params.partnerProfile,
+    enSpeakerGender: params.enSpeakerGender,
+    thSpeakerGender: params.thSpeakerGender,
   });
 
   let closed = false;
@@ -611,9 +626,10 @@ export async function connectGeminiLiveDuplexBridge(
       turn.finalInputText = state.finalText;
     } else {
       state.interimText += text;
-      turn.provisionalInputText = state.interimText;
+      const cleanProvisional = cleanLiveTranscript(state.interimText);
+      turn.provisionalInputText = cleanProvisional;
       const langs = updateTurnLangs(turn);
-      options.onInputTranscript(state.interimText, turn.id, {
+      options.onInputTranscript(cleanProvisional, turn.id, {
         ...langs,
         provisional: true,
       });
@@ -626,7 +642,12 @@ export async function connectGeminiLiveDuplexBridge(
     userTranscripts.delete(transcriptId);
     const turn = turns.get(state.turnId);
     if (!turn || turn.completed) return;
-    const finalText = state.finalText || state.interimText;
+    const rawFinalText = state.finalText || state.interimText;
+    const finalText = cleanLiveTranscript(rawFinalText);
+    const isForeignOrNoise =
+      Boolean(finalText) &&
+      (isForeignOrNoiseHallucination(finalText, params.partnerLang) ||
+        isObviousForeignNoiseInput(finalText));
     const langs = updateTurnLangs(turn);
     if (state.interimText) {
       options.onInputTranscript('', turn.id, {
@@ -635,12 +656,20 @@ export async function connectGeminiLiveDuplexBridge(
       });
     }
     turn.provisionalInputText = '';
-    turn.inputText = finalText;
-    if (finalText) {
-      options.onInputTranscript(finalText, turn.id, {
-        ...langs,
-        echoFiltered: true,
-      });
+    if (isForeignOrNoise) {
+      // Reject obvious third-language/foreign noise: never caption it and suppress
+      // any model output it may have triggered until the next genuine user input.
+      turn.inputText = '';
+      suppressOutputUntilUserInput = true;
+    } else {
+      turn.inputText = finalText;
+      if (finalText) {
+        // No server-side echo tracker runs on the Duplex bridge: do not misreport echoFiltered.
+        options.onInputTranscript(finalText, turn.id, {
+          ...langs,
+          echoFiltered: false,
+        });
+      }
     }
     if (!turn.hasModelActivity) armInputOnlySettle(turn);
   };

@@ -5,9 +5,15 @@ import {
   resolveGeminiLiveNativeLanguageCodes,
 } from './geminiLiveNativeLogic.ts';
 
-test('resolveGeminiLiveNativeLanguageCodes locks directional sessions to their source language', () => {
-  assert.deepEqual(resolveGeminiLiveNativeLanguageCodes('auto', 'et'), []);
-  assert.deepEqual(resolveGeminiLiveNativeLanguageCodes('auto', 'en'), []);
+test('resolveGeminiLiveNativeLanguageCodes locks auto and directional sessions to the two-language pair', () => {
+  assert.deepEqual(resolveGeminiLiveNativeLanguageCodes('auto', 'et'), [
+    'et-EE',
+    'th-TH',
+  ]);
+  assert.deepEqual(resolveGeminiLiveNativeLanguageCodes('auto', 'en'), [
+    'en-US',
+    'th-TH',
+  ]);
   assert.deepEqual(resolveGeminiLiveNativeLanguageCodes('et-to-th', 'et'), [
     'et-EE',
   ]);
@@ -32,6 +38,10 @@ test('buildGeminiLiveNativeS2SInstruction adds Estonian source lock and anti-Fin
   });
   assert.match(
     etInstruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and Estonian\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+  assert.match(
+    etInstruction,
     /Input audio is strictly Estonian or Thai\. Never interpret Estonian as Finnish, English, Swedish, or any other language\./
   );
   assert.match(etInstruction, /idiomatic spoken Estonian/);
@@ -50,4 +60,25 @@ test('buildGeminiLiveNativeS2SInstruction adds Estonian source lock and anti-Fin
     thSpeakerName: 'Mali',
   });
   assert.doesNotMatch(enInstruction, /Never interpret Estonian as Finnish/);
+  assert.match(
+    enInstruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and English\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+});
+
+test('buildGeminiLiveNativeS2SInstruction supports optional speaker gender and relationship preset guidance backward-compatibly', () => {
+  const instruction = buildGeminiLiveNativeS2SInstruction({
+    direction: 'auto',
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerName: 'Mart',
+    thSpeakerName: 'Ploy',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: 'elder',
+  });
+  assert.match(instruction, /Speaker genders: Estonian speaker is male/);
+  assert.match(instruction, /Thai speaker is female/);
+  assert.match(instruction, /Relationship preset \(elder, male speaker\)/);
+  assert.match(instruction, /Estonian address form: use teie\/teid\/teile/);
 });

@@ -34,6 +34,35 @@ test('Duplex instruction covers direction, names, tone, glossary and memory', ()
   assert.match(instruction, /allergy/);
   assert.match(instruction, /Somchai/);
   assert.match(instruction, /Som chai/);
+  assert.match(
+    instruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and English\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+});
+
+test('Duplex instruction adds Estonian source lock, ET accuracy guidance, and optional speaker gender/relationship guidance', () => {
+  const etInstruction = buildGeminiLiveDuplexInterpretationInstruction({
+    direction: 'auto',
+    partnerLang: 'et',
+    tone: 'polite',
+    enSpeakerName: 'Mart',
+    thSpeakerName: 'Ploy',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    relationshipPreset: 'elder',
+  });
+  assert.match(
+    etInstruction,
+    /ONLY TWO LANGUAGES EXIST: Thai and Estonian\. If input audio is any other language \(including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc\.\), output NOTHING\./
+  );
+  assert.match(etInstruction, /Input audio is strictly Estonian or Thai/);
+  assert.match(etInstruction, /idiomatic spoken Estonian/);
+  assert.match(etInstruction, /never use Finnish forms \(minä, sinä, kyllä\)/);
+  assert.match(etInstruction, /24-hour Estonian time/);
+  assert.match(etInstruction, /subtracting 543/);
+  assert.match(etInstruction, /Preserve English brands and loanwords/);
+  assert.match(etInstruction, /Speaker genders: Estonian speaker is male, Thai speaker is female/);
+  assert.match(etInstruction, /Relationship preset \(elder, male speaker\)/);
 });
 
 test('Duplex interaction config uses store=false, low thinking, preset voice and 16k PCM', () => {

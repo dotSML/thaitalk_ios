@@ -18,6 +18,8 @@ export interface SonioxPresetVoiceSpec {
   pitchBand: SonioxVoicePitchBand;
   energy: SonioxVoiceEnergy;
   age: SonioxVoiceAge;
+  /** Optional warm, conversational catalog description (zero secrets). */
+  description?: string;
 }
 
 export interface VoiceAcousticProfile {
@@ -62,12 +64,11 @@ export type FaceToFacePresetSlot = 'f2f-partner' | 'f2f-th';
  */
 export const SONIOX_PRESET_VOICE_CATALOG: readonly SonioxPresetVoiceSpec[] = [
   // Southeast Asian (Thai speaker source) — male
-  { id: 'Bayu', gender: 'male', accent: 'southeast_asian', pitchBand: 'low', energy: 'calm', age: 'middle_aged' },
-  { id: 'Wahyu', gender: 'male', accent: 'southeast_asian', pitchBand: 'mid', energy: 'calm', age: 'middle_aged' },
-  { id: 'Gilang', gender: 'male', accent: 'southeast_asian', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged' },
-  { id: 'Rizky', gender: 'male', accent: 'southeast_asian', pitchBand: 'high', energy: 'bright', age: 'young' },
-  { id: 'Aiman', gender: 'male', accent: 'southeast_asian', pitchBand: 'high', energy: 'bright', age: 'young' },
-  { id: 'Budi', gender: 'male', accent: 'southeast_asian', pitchBand: 'low', energy: 'calm', age: 'old' },
+  { id: 'Bayu', gender: 'male', accent: 'southeast_asian', pitchBand: 'low', energy: 'calm', age: 'middle_aged', description: 'A smooth, softly weighted Indonesian male voice that speaks slowly and puts listeners at ease.' },
+  { id: 'Wahyu', gender: 'male', accent: 'southeast_asian', pitchBand: 'mid', energy: 'calm', age: 'middle_aged', description: 'A soft Indonesian male voice with a patient, even manner that explains things without hurrying.' },
+  { id: 'Gilang', gender: 'male', accent: 'southeast_asian', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged', description: 'A soft, self-assured Indonesian male voice with a playful, warm conversational touch.' },
+  { id: 'Rizky', gender: 'male', accent: 'southeast_asian', pitchBand: 'high', energy: 'bright', age: 'young', description: 'A crisp young Indonesian male voice with a laid-back, friendly brightness for everyday chat.' },
+  { id: 'Aiman', gender: 'male', accent: 'southeast_asian', pitchBand: 'high', energy: 'bright', age: 'young', description: 'An animated young Malay male voice with quick, friendly delivery that feels natural in conversation.' },
   // Southeast Asian (Thai speaker source) — female
   { id: 'Mai', gender: 'female', accent: 'southeast_asian', pitchBand: 'mid', energy: 'calm', age: 'young' },
   { id: 'Linh', gender: 'female', accent: 'southeast_asian', pitchBand: 'mid', energy: 'calm', age: 'young' },
@@ -82,14 +83,14 @@ export const SONIOX_PRESET_VOICE_CATALOG: readonly SonioxPresetVoiceSpec[] = [
   { id: 'Tobias', gender: 'male', accent: 'european', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged' },
   { id: 'Marek', gender: 'male', accent: 'european', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged' },
   { id: 'Stefan', gender: 'male', accent: 'european', pitchBand: 'high', energy: 'bright', age: 'middle_aged' },
-  { id: 'Bryce', gender: 'male', accent: 'european', pitchBand: 'high', energy: 'bright', age: 'young' },
+  { id: 'Florian', gender: 'male', accent: 'european', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged', description: 'A courteous German male voice with a measured, warm conversational manner and no trace of hurry.' },
   // European (Estonian partner source) — female
   { id: 'Marlene', gender: 'female', accent: 'european', pitchBand: 'low', energy: 'calm', age: 'middle_aged' },
   { id: 'Annika', gender: 'female', accent: 'european', pitchBand: 'mid', energy: 'calm', age: 'middle_aged' },
   { id: 'Yana', gender: 'female', accent: 'european', pitchBand: 'mid', energy: 'balanced', age: 'middle_aged' },
-  { id: 'Hazel', gender: 'female', accent: 'european', pitchBand: 'low', energy: 'balanced', age: 'young' },
+  { id: 'Elodie', gender: 'female', accent: 'european', pitchBand: 'low', energy: 'balanced', age: 'young', description: 'A bright young French female voice with forward, friendly diction that stays alert and natural.' },
   { id: 'Lena', gender: 'female', accent: 'european', pitchBand: 'high', energy: 'bright', age: 'young' },
-  { id: 'Nora', gender: 'female', accent: 'european', pitchBand: 'high', energy: 'bright', age: 'young' },
+  { id: 'Carmen', gender: 'female', accent: 'european', pitchBand: 'high', energy: 'bright', age: 'middle_aged', description: 'A softly spoken Spanish female voice, warm, articulate, and lightly playful in conversation.' },
 
   // American (English partner source / fallback) — male
   { id: 'Nathan', gender: 'male', accent: 'american', pitchBand: 'low', energy: 'calm', age: 'middle_aged' },
@@ -392,6 +393,11 @@ export function extractVoiceAcousticProfileFromWav(
     let audioFormat = 0;
     let dataOffset = -1;
     let dataSize = 0;
+    // KSDATAFORMAT_SUBTYPE_PCM: {00000001-0000-0010-8000-00AA00389B71}
+    const PCM_SUBFORMAT_GUID = Buffer.from(
+      '0100000000001000800000aa00389b71',
+      'hex'
+    );
 
     let offset = 12;
     while (offset + 8 <= wavBuffer.byteLength) {
@@ -407,6 +413,16 @@ export function extractVoiceAcousticProfileFromWav(
         channels = wavBuffer.readUInt16LE(chunkDataStart + 2);
         sampleRate = wavBuffer.readUInt32LE(chunkDataStart + 4);
         bitsPerSample = wavBuffer.readUInt16LE(chunkDataStart + 14);
+        if (audioFormat === 0xfffe) {
+          // WAVE_FORMAT_EXTENSIBLE: verify the 16-byte subformat GUID is PCM.
+          if (safeSize < 40) return null;
+          const subformatGuid = wavBuffer.subarray(
+            chunkDataStart + 24,
+            chunkDataStart + 40
+          );
+          if (!subformatGuid.equals(PCM_SUBFORMAT_GUID)) return null;
+          audioFormat = 1;
+        }
       } else if (chunkId === 'data') {
         dataOffset = chunkDataStart;
         dataSize = safeSize;
@@ -497,17 +513,15 @@ function resolveAccentForSourceLang(sourceLang?: LanguageCode): SonioxVoiceAccen
 
 function getCatalogEntryByVoiceId(
   voiceId: string,
-  gender?: 'male' | 'female',
-  accent?: SonioxVoiceAccent
+  gender: 'male' | 'female',
+  accent: SonioxVoiceAccent
 ): SonioxPresetVoiceSpec | undefined {
-  const exact = SONIOX_PRESET_VOICE_CATALOG.find(
+  return SONIOX_PRESET_VOICE_CATALOG.find(
     (entry) =>
       entry.id === voiceId &&
-      (gender === undefined || entry.gender === gender) &&
-      (accent === undefined || entry.accent === accent)
+      entry.gender === gender &&
+      entry.accent === accent
   );
-  if (exact) return exact;
-  return SONIOX_PRESET_VOICE_CATALOG.find((entry) => entry.id === voiceId);
 }
 
 function toExcludedSet(
@@ -580,12 +594,24 @@ function buildNoAcousticsMatch(params: {
     params.gender,
     params.sourceLang
   );
+  const preferredGender: 'male' | 'female' =
+    params.gender === 'male'
+      ? 'male'
+      : params.gender === 'female'
+      ? 'female'
+      : 'female';
   const starterEntry =
-    getCatalogEntryByVoiceId(starterVoiceId) ??
-    getCatalogEntryByVoiceId(starterVoiceId, undefined, accent);
+    getCatalogEntryByVoiceId(starterVoiceId, preferredGender, accent) ??
+    getCatalogEntryByVoiceId(
+      starterVoiceId,
+      preferredGender === 'male' ? 'female' : 'male',
+      accent
+    );
   const inferredGender: 'male' | 'female' =
     params.gender === 'male'
       ? 'male'
+      : params.gender === 'female'
+      ? 'female'
       : starterEntry?.gender ?? 'female';
 
   if (!params.excluded.has(starterVoiceId) && starterEntry) {
@@ -652,12 +678,11 @@ export function matchSonioxPresetVoice(params: {
   const accent = resolveAccentForSourceLang(params.sourceLang);
   const targetPitchBand = resolvePitchBand(inferredGender, medianPitchHz);
   const targetEnergy = resolveEnergyTarget(acoustics);
-  const candidates = getCandidates(inferredGender, accent);
-
-  const allowOldFavorite =
-    targetPitchBand === 'low' &&
-    targetEnergy === 'calm' &&
-    medianPitchHz < 100;
+  const allCandidates = getCandidates(inferredGender, accent);
+  // Never auto-select elderly/`old` catalog voices for generic low pitch.
+  const nonOldCandidates = allCandidates.filter((c) => c.age !== 'old');
+  const candidates =
+    nonOldCandidates.length > 0 ? nonOldCandidates : allCandidates;
 
   let best = candidates[0]!;
   let bestScore = -Infinity;
@@ -668,9 +693,6 @@ export function matchSonioxPresetVoice(params: {
       4;
     score -=
       Math.abs(ENERGY_RANK[candidate.energy] - ENERGY_RANK[targetEnergy]) * 2;
-    if (candidate.age === 'old') {
-      score += allowOldFavorite ? 1 : -8;
-    }
     if (excluded.has(candidate.id)) {
       score -= 100000;
     }
@@ -788,6 +810,33 @@ export class FaceToFacePresetVoiceMatcher {
       buffered.byteLength > 0
         ? extractVoiceAcousticProfile(buffered, state.sampleRate)
         : null;
+
+    if (
+      !profile ||
+      !Number.isFinite(profile.voicedDurationMs) ||
+      profile.voicedDurationMs < 400
+    ) {
+      // Never permanently lock a voice from noisy/unvoiced speech or a short voiced
+      // blip. If the recording buffer is at capacity, trim the oldest half so the
+      // next speech chunk can replace stale noise and retry the acoustic match.
+      if (remainingBytes <= 0 || state.bufferedBytes >= maxTotalBytes) {
+        const dropBytes = Math.max(
+          2,
+          Math.floor(maxTotalBytes / 2) & ~1
+        );
+        const keptBytes = Math.max(0, state.bufferedBytes - dropBytes);
+        const alignedKept = keptBytes - (keptBytes % 2);
+        const all = Buffer.concat(state.pcmChunks, state.bufferedBytes);
+        state.pcmChunks =
+          alignedKept > 0
+            ? [Buffer.from(all.subarray(all.byteLength - alignedKept))]
+            : [];
+        state.bufferedBytes = alignedKept;
+        state.accumulatedMs =
+          (state.bufferedBytes / 2 / state.sampleRate) * 1000;
+      }
+      return { newlyMatched: false, profile };
+    }
 
     const otherSlot: FaceToFacePresetSlot =
       slot === 'f2f-partner' ? 'f2f-th' : 'f2f-partner';

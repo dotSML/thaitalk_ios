@@ -599,3 +599,71 @@ test('Duplex bridge sends silence keepalive while connected and idle', async () 
   assert.ok(silence.every((byte) => byte === 0));
   controller.close();
 });
+
+test('Duplex bridge cleans input transcripts, rejects foreign noise, and reports echoFiltered: false', async () => {
+  const second = new FakeDuplexSession('int_hygiene');
+  const opened2: OpenGeminiLiveDuplexSessionParams[] = [];
+  const { options: hygieneOptions, captured } = makeOptions([second], opened2);
+  const metas: Array<{ text: string; echoFiltered?: boolean; turnId: number }> =
+    [];
+  const baseOnInput = hygieneOptions.onInputTranscript;
+  hygieneOptions.onInputTranscript = (text, turnId, meta) => {
+    metas.push({ text, turnId, echoFiltered: meta?.echoFiltered });
+    baseOnInput(text, turnId, meta);
+  };
+  const bridge = await connectGeminiLiveDuplexBridge(hygieneOptions);
+  second.push({
+    event_type: 'output.transcript.start',
+    transcript_id: 'u1',
+    source: 'user',
+  });
+  second.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u1',
+    text: '  Hello   there  ',
+    transcription_type: 'final',
+  });
+  second.push({ event_type: 'output.transcript.stop', transcript_id: 'u1' });
+  await flush();
+  const finalHello = metas.find((entry) => entry.text === 'Hello there');
+  assert.ok(finalHello, 'Expected cleaned final transcript');
+  assert.equal(finalHello?.echoFiltered, false);
+
+  // Third-language foreign noise (Cyrillic) is rejected and suppresses model output.
+  second.push({
+    event_type: 'output.transcript.start',
+    transcript_id: 'u2',
+    source: 'user',
+  });
+  second.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'u2',
+    text: 'Привет',
+    transcription_type: 'final',
+  });
+  second.push({ event_type: 'output.transcript.stop', transcript_id: 'u2' });
+  second.push({
+    event_type: 'output.transcript.start',
+    transcript_id: 'm2',
+    source: 'model',
+  });
+  second.push({
+    event_type: 'output.transcript.delta',
+    transcript_id: 'm2',
+    text: 'สวัสดี',
+    transcription_type: 'final',
+  });
+  second.push({ event_type: 'output.transcript.stop', transcript_id: 'm2' });
+  await flush();
+  assert.equal(
+    metas.some((entry) => entry.text.includes('Привет')),
+    false,
+    'foreign noise must not be emitted as an input caption'
+  );
+  assert.equal(
+    captured.outputTranscripts.some((entry) => entry.text === 'สวัสดี'),
+    false,
+    'model output for foreign noise turn must stay suppressed'
+  );
+  bridge.close();
+});

@@ -1,5 +1,9 @@
 import { GoogleGenAI, Modality, type LiveConnectConfig } from '@google/genai';
-import type { LanguageCode, ToneRegister } from './shared/types/translator.ts';
+import type {
+  LanguageCode,
+  PartnerLanguage,
+  ToneRegister,
+} from './shared/types/translator.ts';
 import {
   DEFAULT_GEMINI_LIVE_TRANSLATE_MODEL,
   GEMINI_LIVE_TRANSLATE_CONNECT_TIMEOUT_SEC,
@@ -10,6 +14,7 @@ import {
   buildGeminiLiveTranslateInstruction,
   geminiLiveTranslateBackoffMs,
   resolveGeminiLiveTranslateModel,
+  resolveGeminiLiveTranslateVoiceName,
 } from './shared/utils/geminiLiveTranslateLogic.ts';
 import { resamplePcm16Base64ForDuplex } from './shared/utils/geminiLiveDuplexLogic.ts';
 import { detectPrimaryLanguage } from './shared/utils/liveTranscriptLogic.ts';
@@ -80,6 +85,7 @@ interface TranslateSlot {
   outputValidated: boolean;
   emittedAudio: boolean;
   guardrailRejected: boolean;
+  foreignLanguageRejected: boolean;
   suppressedOutputUntilInput: boolean;
   heldAudioBase64: string[];
   heldAudioBytes: number;
@@ -109,6 +115,27 @@ function hasNonSilentPcm16Base64(base64: string): boolean {
     counted += 1;
   }
   return counted > 0 && Math.sqrt(sumSq / counted) >= 0.005;
+}
+
+function primaryLanguageTag(languageCode: string | undefined): string {
+  if (typeof languageCode !== 'string') return '';
+  return languageCode.trim().toLowerCase().split(/[-_]/)[0] ?? '';
+}
+
+/**
+ * Gemini Live Translate only accepts Thai + the configured partner language.
+ * Estonian partner sessions additionally tolerate Soniox/Gemini `fi`/`en`
+ * mis-tags on Latin-script Estonian/English loanwords.
+ */
+function isAllowedTranslateInputLanguage(
+  languageCode: string | undefined,
+  partnerLang: PartnerLanguage
+): boolean {
+  const primary = primaryLanguageTag(languageCode);
+  if (!primary) return true;
+  if (primary === 'th' || primary === partnerLang) return true;
+  if (partnerLang === 'et' && (primary === 'en' || primary === 'fi')) return true;
+  return false;
 }
 
 async function defaultOpenLiveTranslateSession(
@@ -286,6 +313,7 @@ export async function connectGeminiLiveTranslateBridge(
     outputValidated: false,
     emittedAudio: false,
     guardrailRejected: false,
+    foreignLanguageRejected: false,
     suppressedOutputUntilInput: false,
     heldAudioBase64: [],
     heldAudioBytes: 0,
@@ -300,6 +328,11 @@ export async function connectGeminiLiveTranslateBridge(
   let isIdleAudioPaused = false;
   let pendingPeriodicRotate = false;
   let periodicRotateDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastInputCaption: {
+    slot: TranslateSlot;
+    text: string;
+    at: number;
+  } | null = null;
 
   const clearPeriodicRotateDeadline = () => {
     if (periodicRotateDeadlineTimer) {
@@ -349,6 +382,7 @@ export async function connectGeminiLiveTranslateBridge(
     slot.outputValidated = false;
     slot.emittedAudio = false;
     slot.guardrailRejected = false;
+    slot.foreignLanguageRejected = false;
     slot.suppressedOutputUntilInput = false;
     if (session) {
       try {
@@ -408,6 +442,7 @@ export async function connectGeminiLiveTranslateBridge(
       sourceText: slot.currentInputText,
       guardrailSourceText: slot.currentInputText || '',
       targetLang: slot.targetLang,
+      sourceLang: slotLangs(slot).sourceLang,
       partnerLang: params.partnerLang,
       isFinal,
       knownTerms: slotKnownTerms(),
@@ -554,6 +589,7 @@ export async function connectGeminiLiveTranslateBridge(
     slot.outputValidated = false;
     slot.emittedAudio = false;
     slot.guardrailRejected = false;
+    slot.foreignLanguageRejected = false;
   };
 
   const handleSessionMessage = (
@@ -565,7 +601,7 @@ export async function connectGeminiLiveTranslateBridge(
       setupComplete?: unknown;
       goAway?: unknown;
       serverContent?: {
-        inputTranscription?: { text?: string };
+        inputTranscription?: { text?: string; languageCode?: string };
         outputTranscription?: { text?: string };
         modelTurn?: {
           parts?: Array<{ inlineData?: { data?: string } }>;
@@ -585,17 +621,82 @@ export async function connectGeminiLiveTranslateBridge(
 
     if (content.inputTranscription?.text) {
       const text = content.inputTranscription.text;
-      slot.suppressedOutputUntilInput = false;
-      slot.currentInputText = (slot.currentInputText + text).slice(0, 8000);
-      if (slot === primarySlot) {
-        const sourceLang = detectPrimaryLanguage(text, params.partnerLang);
-        const targetLang: LanguageCode =
-          sourceLang === 'th' ? params.partnerLang : 'th';
-        const turnId = ensureTurnId(slot);
-        options.onInputTranscript(text, turnId, {
-          sourceLang,
-          targetLang,
-        });
+      const rawLanguageCode = content.inputTranscription.languageCode;
+      const allowedLanguage = isAllowedTranslateInputLanguage(
+        rawLanguageCode,
+        params.partnerLang
+      );
+      if (!allowedLanguage) {
+        // Reject/suppress foreign speech instead of translating a third language.
+        const detail = primaryLanguageTag(rawLanguageCode) || rawLanguageCode || 'unknown';
+        if (!slot.foreignLanguageRejected) {
+          const rejectedTurnId = slot.currentTurnId;
+          if (rejectedTurnId !== null) {
+            rejectSlotTurn(slot, rejectedTurnId, {
+              reason: 'foreign_language',
+              detail,
+            });
+          } else {
+            options.onGuardrailEvent?.({
+              targetLang: slot.targetLang,
+              reason: 'foreign_language',
+              detail,
+              action: 'rejected',
+              atMs: Date.now(),
+            });
+          }
+        }
+        slot.suppressedOutputUntilInput = true;
+        slot.outputValidated = false;
+        slot.bufferedTranscriptChunks = [];
+        clearHeldAudio(slot);
+        slot.guardrailRejected = true;
+        slot.foreignLanguageRejected = true;
+      } else {
+        // Only a fresh genuine input transcript clears post-cancel suppression;
+        // raw 20ms audio frames must never clear it.
+        slot.suppressedOutputUntilInput = false;
+        if (slot.foreignLanguageRejected) {
+          slot.guardrailRejected = false;
+          slot.foreignLanguageRejected = false;
+        }
+        slot.currentInputText = (slot.currentInputText + text).slice(0, 8000);
+        const taggedPrimary = primaryLanguageTag(rawLanguageCode);
+        const detectedSourceLang = detectPrimaryLanguage(
+          text,
+          params.partnerLang
+        );
+        const sourceLang: LanguageCode =
+          detectedSourceLang === 'th' || taggedPrimary === 'th'
+            ? 'th'
+            : params.partnerLang;
+        // In Auto mode both direction-locked slots receive the same mic audio.
+        // Emit each input caption once, from the slot that owns the detected source language.
+        const ownerSlot =
+          slots.find(
+            (candidate) =>
+              candidate.active &&
+              slotLangs(candidate).sourceLang === sourceLang
+          ) ??
+          (slot === primarySlot ? slot : undefined);
+        if (ownerSlot === slot) {
+          const targetLang: LanguageCode =
+            sourceLang === 'th' ? params.partnerLang : 'th';
+          const turnId = ensureTurnId(slot);
+          const now = Date.now();
+          const duplicateFromOtherSlot =
+            lastInputCaption !== null &&
+            lastInputCaption.slot !== slot &&
+            lastInputCaption.text === text &&
+            now - lastInputCaption.at < 500;
+          if (!duplicateFromOtherSlot) {
+            lastInputCaption = { slot, text, at: now };
+            options.onInputTranscript(text, turnId, {
+              sourceLang,
+              targetLang,
+            });
+          }
+        }
       }
     }
 
@@ -804,9 +905,15 @@ export async function connectGeminiLiveTranslateBridge(
       });
       const config = buildGeminiLiveTranslateConfig({
         targetLanguageCode: slot.targetLang,
+        partnerLang: params.partnerLang,
         systemInstruction: instruction,
         model,
-        voiceName: slot.targetLang === 'th' ? 'Kore' : 'Puck',
+        voiceName: resolveGeminiLiveTranslateVoiceName(
+          slot.targetLang,
+          slot.targetLang === 'th'
+            ? params.enSpeakerGender
+            : params.thSpeakerGender
+        ),
       });
       const session = await openSession({
         apiKey,
@@ -992,7 +1099,6 @@ export async function connectGeminiLiveTranslateBridge(
       if (!data) return;
       for (const slot of slots) {
         if (!slot.active) continue;
-        slot.suppressedOutputUntilInput = false;
         if (!slot.session || slot.openPending) {
           slot.pendingAudioBase64.push(data);
           slot.pendingAudioBytes += decodedBase64ByteLength(data);
@@ -1092,32 +1198,41 @@ export async function connectGeminiLiveTranslateBridge(
           typeof event.turnId === 'number' && event.turnId > 0
             ? event.turnId
             : undefined;
-        for (const slot of slots) {
-          if (
-            slot.currentTurnId !== null &&
-            (targetTurnId === undefined || slot.currentTurnId === targetTurnId)
-          ) {
-            const turnId = slot.currentTurnId;
-            const output = slot.currentOutputText;
-            let rejected = slot.guardrailRejected;
-            if (!rejected && !slot.suppressedOutputUntilInput && output.trim()) {
-              const verdict = validateSlotTurn(slot, true);
-              if (!verdict.ok) {
-                rejected = true;
-                rejectSlotTurn(slot, turnId, verdict);
-              }
+        const activeSlotsWithTurns = slots.filter(
+          (slot) => slot.active && slot.currentTurnId !== null
+        );
+        // Without an explicit turnId, only settle when exactly one turn is in flight.
+        // With multiple concurrent slot turns, never blindly complete unrelated turns.
+        const targetSlots =
+          targetTurnId !== undefined
+            ? activeSlotsWithTurns.filter(
+                (slot) => slot.currentTurnId === targetTurnId
+              )
+            : activeSlotsWithTurns.length === 1
+            ? activeSlotsWithTurns
+            : [];
+        for (const slot of targetSlots) {
+          if (slot.currentTurnId === null) continue;
+          const turnId = slot.currentTurnId;
+          const output = slot.currentOutputText;
+          let rejected = slot.guardrailRejected;
+          if (!rejected && !slot.suppressedOutputUntilInput && output.trim()) {
+            const verdict = validateSlotTurn(slot, true);
+            if (!verdict.ok) {
+              rejected = true;
+              rejectSlotTurn(slot, turnId, verdict);
             }
-            if (!rejected && slot.openingBufferOpen) {
-              flushBufferedTranscripts(slot);
-            }
-            if (!rejected) flushHeldAudio(slot);
-            const hadAudio = slot.emittedAudio;
-            resetSlotTurnState(slot);
-            options.onTurnComplete(rejected || (!output && !hadAudio), turnId, {
-              sourceLang: slot.targetLang === 'th' ? slot.sourceLang : 'th',
-              targetLang: slot.targetLang,
-            });
           }
+          if (!rejected && slot.openingBufferOpen) {
+            flushBufferedTranscripts(slot);
+          }
+          if (!rejected) flushHeldAudio(slot);
+          const hadAudio = slot.emittedAudio;
+          resetSlotTurnState(slot);
+          options.onTurnComplete(rejected || (!output && !hadAudio), turnId, {
+            sourceLang: slot.targetLang === 'th' ? slot.sourceLang : 'th',
+            targetLang: slot.targetLang,
+          });
         }
         maybeRunDeferredPeriodicRotate();
       }

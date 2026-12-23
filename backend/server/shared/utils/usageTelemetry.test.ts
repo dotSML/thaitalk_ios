@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   emitUsageTelemetry,
+  formatUsageCountersForTelemetry,
   isUsageTelemetryEnabled,
+  recordUsageSessionCounters,
+  type UsageSessionStats,
 } from './usageTelemetry.ts';
 
 test('usage telemetry formats single-line JSON, strips undefined, rounds numbers, and never requires raw-text fields', () => {
@@ -50,6 +53,60 @@ test('usage telemetry formats single-line JSON, strips undefined, rounds numbers
   assert.equal('translatedText' in parsed, false);
   assert.equal('speakerName' in parsed, false);
   assert.equal('glossary' in parsed, false);
+});
+
+test('usage telemetry formats per-session zero-PII counters compactly', () => {
+  const stats: UsageSessionStats = {
+    turns: 4,
+    emptyTurns: 1,
+    droppedTurns: 1,
+    rescuedTurns: 0,
+    polishedTurns: 1,
+    trivialSkips: 1,
+    sttRotations: 1,
+    sttReconnects: 0,
+    echoDrops: 1,
+    ttsFallbacks: 0,
+    aecFlips: 0,
+    clauseSeals: 2,
+    gatheringSpeakers: 0,
+    gatheringClones: 0,
+    gatheringCloneFails: 0,
+    voiceOutputToggles: 0,
+    sttLangHist: { th: 3, en: 1 },
+    dropBreakdown: { echo: 1, phantom: 2 },
+    sttProcLagMsMax: 420.6,
+    ttsReconnects: 2,
+    agentTextSafetyFires: 1,
+    strayNoiseTokens: 5,
+  };
+  const fields = formatUsageCountersForTelemetry(stats);
+  assert.equal(fields.sttLangHist, 'en=1,th=3');
+  assert.equal(fields.dropBreakdown, 'echo=1,phantom=2');
+  assert.equal(fields.sttProcLagMsMax, 421);
+  assert.equal(fields.ttsReconnects, 2);
+  assert.equal(fields.agentTextSafetyFires, 1);
+  assert.equal(fields.strayNoiseTokens, 5);
+
+  // Registered session counters are automatically merged into session_end telemetry.
+  const lines: string[] = [];
+  recordUsageSessionCounters('sid_abc', stats);
+  const endLine = emitUsageTelemetry(
+    'session_end',
+    { sid: 'sid_abc', turns: 4, closeCode: 1000 },
+    (entry) => lines.push(entry)
+  );
+  assert.ok(endLine);
+  const parsed = JSON.parse(endLine.slice('[KhuuTelemetry] '.length)) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(parsed.event, 'session_end');
+  assert.equal(parsed.turns, 4);
+  assert.equal(parsed.dropBreakdown, 'echo=1,phantom=2');
+  assert.equal(parsed.sttProcLagMsMax, 421);
+  assert.equal(parsed.ttsReconnects, 2);
+  assert.equal(parsed.strayNoiseTokens, 5);
 });
 
 test('usage telemetry respects env overrides and stays silent by default in tests', () => {

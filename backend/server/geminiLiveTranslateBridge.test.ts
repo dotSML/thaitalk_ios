@@ -499,3 +499,216 @@ test('Gemini Live Translate idle teardown completes an active turn before closin
   assert.ok(closedSessions >= 1, 'slot session closed during idle teardown');
   controller.close();
 });
+
+test('Gemini Live Translate rejects third-language input captions/output, keeps ET fi/en exemption, and clears cancel suppression only on genuine input', async () => {
+  let callbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const { options, events } = createBaseOptions(makeParams({ direction: 'en-to-th' }), {
+    openLiveTranslateSession: async (params) => {
+      callbacks = params.callbacks;
+      return {
+        sendRealtimeInput: () => {},
+        close: () => {},
+      } satisfies GeminiLiveTranslateSessionLike;
+    },
+  });
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const cb = callbacks!;
+
+  // Foreign speech (Vietnamese) must be suppressed: no caption, output, or audio.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Xin chào', languageCode: 'vi-VN' },
+      outputTranscription: { text: 'สวัสดีค่ะ' },
+      modelTurn: { parts: [{ inlineData: { data: 'Rk9SRUlHTg==' } }] },
+    },
+  });
+  assert.equal(events.inputs.length, 0);
+  assert.equal(events.outputs.length, 0);
+  assert.equal(events.audio.length, 0);
+
+  // Even after a turnComplete, no output leaks.
+  cb.onmessage({ serverContent: { turnComplete: true } });
+  assert.equal(events.outputs.length, 0);
+  assert.equal(events.audio.length, 0);
+
+  // Genuine English input for the next utterance clears suppression and translates.
+  cb.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'R09PRA==' } }] },
+    },
+  });
+  assert.equal(events.inputs.at(-1)?.text, 'Hello');
+  assert.equal(events.outputs.at(-1)?.text, 'สวัสดีครับ');
+  assert.equal(events.audio.at(-1)?.data, 'R09PRA==');
+  const activeTurnId = events.audio.at(-1)!.turnId;
+
+  // Cancel suppression must NOT be cleared by raw 20ms audio frames.
+  controller.onCancelPlayback(activeTurnId);
+  controller.sendAudioBase64('AAAA');
+  cb.onmessage({
+    serverContent: {
+      outputTranscription: { text: 'ขอบคุณครับ' },
+      modelTurn: { parts: [{ inlineData: { data: 'U1RBTEU=' } }] },
+      turnComplete: true,
+    },
+  });
+  assert.equal(events.outputs.length, 1);
+  assert.equal(events.audio.length, 1);
+
+  controller.close();
+
+  // Estonian partner accepts Soniox/Gemini `fi`/`en` Latin mis-tags on genuine input.
+  let etCallbacks: OpenGeminiLiveTranslateSessionParams['callbacks'] | null = null;
+  const et = createBaseOptions(
+    makeParams({ direction: 'et-to-th', partnerLang: 'et' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        etCallbacks = params.callbacks;
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const etController = await connectGeminiLiveTranslateBridge(et.options);
+  etCallbacks!.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Tere', languageCode: 'fi-FI' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+      turnComplete: true,
+    },
+  });
+  assert.equal(et.events.inputs.length, 1);
+  assert.equal(et.events.outputs.length, 1);
+  etController.close();
+});
+
+test('Gemini Live Translate auto mode emits each input caption only from the slot owning the input language', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const { options, events } = createBaseOptions(
+    makeParams({ direction: 'auto', partnerLang: 'en' }),
+    {
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  assert.equal(opens.length, 2);
+  const toTh = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'th'
+  )!;
+  const toEn = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'en'
+  )!;
+
+  // Thai input arrives on both direction-locked sessions: only the Thai-source (to-en) slot owns it.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'สวัสดีครับ', languageCode: 'th-TH' },
+    },
+  });
+  assert.equal(events.inputs.length, 0);
+  toEn.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'สวัสดีครับ', languageCode: 'th-TH' },
+    },
+  });
+  assert.equal(events.inputs.length, 1);
+  assert.deepEqual(events.inputs[0]?.meta, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+
+  // English input arrives on both sessions: only the English-source (to-th) slot owns it.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+    },
+  });
+  assert.equal(events.inputs.length, 2);
+  assert.deepEqual(events.inputs[1]?.meta, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  toEn.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+    },
+  });
+  assert.equal(events.inputs.length, 2, 'opposite slot must not duplicate the English caption');
+  controller.close();
+});
+
+test('Gemini Live Translate resolves voice by speaker gender and safely handles playback ended without turnId when multiple slots are in flight', async () => {
+  const opens: OpenGeminiLiveTranslateSessionParams[] = [];
+  const { options, events } = createBaseOptions(
+    makeParams({
+      direction: 'auto',
+      partnerLang: 'en',
+      enSpeakerGender: 'male',
+      thSpeakerGender: 'female',
+    }),
+    {
+      openLiveTranslateSession: async (params) => {
+        opens.push(params);
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        } satisfies GeminiLiveTranslateSessionLike;
+      },
+    }
+  );
+  const controller = await connectGeminiLiveTranslateBridge(options);
+  const toTh = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'th'
+  )!;
+  const toEn = opens.find(
+    (open) =>
+      (open.config as { translationConfig?: { targetLanguageCode?: string } })
+        .translationConfig?.targetLanguageCode === 'en'
+  )!;
+  assert.equal(
+    (toTh.config as { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: string } } } }).speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+    'Puck'
+  );
+  assert.equal(
+    (toEn.config as { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: string } } } }).speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+    'Kore'
+  );
+
+  // Open one turn in each slot.
+  toTh.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'Hello', languageCode: 'en-US' },
+      outputTranscription: { text: 'สวัสดีครับ' },
+    },
+  });
+  toEn.callbacks.onmessage({
+    serverContent: {
+      inputTranscription: { text: 'สวัสดีครับ', languageCode: 'th-TH' },
+      outputTranscription: { text: 'Hello' },
+    },
+  });
+  // ended without turnId while two turns are in flight must not complete unrelated slots.
+  controller.onPlaybackState?.({ state: 'ended' });
+  assert.equal(events.completes.length, 0);
+  // Explicit turnId completes only that slot's turn.
+  controller.onPlaybackState?.({ state: 'ended', turnId: 1 });
+  assert.equal(events.completes.length, 1);
+  assert.equal(events.completes[0]?.turnId, 1);
+  controller.close();
+});

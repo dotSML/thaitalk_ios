@@ -8,7 +8,7 @@ import {
   SONIOX_GLOBAL_WS_URL,
   buildSonioxLiveStartConfig,
 } from './shared/utils/sonioxLiveLogic.ts';
-import { SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
+import { SONIOX_TTS_EU_WS_URL, SONIOX_TTS_GLOBAL_WS_URL } from './shared/utils/sonioxFastLiveLogic.ts';
 import {
   SONIOX_STT_MAX_PROCESSING_LAG_MS,
   SonioxSttSession,
@@ -283,6 +283,31 @@ test('SonioxSttSession sends agent_text and resets stale reconnect metadata on a
     assert.deepEqual(agentTextFrames[1], {
       type: 'agent_text',
       text: '',
+      end_of_segment: true,
+    });
+
+    // Long agent_text (>2000 chars) is chunked cleanly without truncation; the final
+    // chunk carries end_of_segment=true.
+    const longAgentText = 'ก'.repeat(4500);
+    assert.equal(session.sendAgentText(longAgentText, true), true);
+    await waitForCondition(
+      () => agentTextFrames.length === 5,
+      1_000,
+      'chunked agent_text frames'
+    );
+    assert.deepEqual(agentTextFrames[2], {
+      type: 'agent_text',
+      text: 'ก'.repeat(2000),
+      end_of_segment: false,
+    });
+    assert.deepEqual(agentTextFrames[3], {
+      type: 'agent_text',
+      text: 'ก'.repeat(2000),
+      end_of_segment: false,
+    });
+    assert.deepEqual(agentTextFrames[4], {
+      type: 'agent_text',
+      text: 'ก'.repeat(500),
       end_of_segment: true,
     });
 
@@ -2408,9 +2433,288 @@ test('Soniox TTS auto region starts Global when SONIOX_REGION=global and no expl
   }
 });
 
+test('SonioxSttSession treats soft far-field PCM (rms ~0.002) as active non-silent speech', async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model || msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  let session: SonioxSttSession | null = null;
+  try {
+    session = await SonioxSttSession.connect({
+      apiKey: 'sk_test_soft_speech',
+      inputSampleRate: 16000,
+      ambientNoisy: false,
+      isAborted: () => false,
+      buildStartConfig: () =>
+        buildSonioxLiveStartConfig({
+          direction: 'auto',
+          partnerLang: 'en',
+          turnMode: 'auto',
+          tone: 'couple',
+          enSpeakerName: 'Sten',
+          thSpeakerName: 'Ploy',
+          recentContext: [],
+          speakerMemory: { vocabulary: [], corrections: [] },
+        }),
+      candidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      connectTimeoutMs: 500,
+      verifyTimeoutMs: 20,
+      pingIntervalMs: 10_000,
+      staleTimeoutMs: 10_000,
+      asrStallTimeoutMs: 10_000,
+    });
+    session.start({
+      onMessage: () => {},
+      onHealthEvent: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      onKeepaliveTick: () => {},
+      isRouterIdle: () => true,
+      onBeforeAsrStallSwap: () => {},
+      onBeforeSocketCommit: () => {},
+    });
+    const softPcm = Buffer.alloc(320);
+    for (let i = 0; i < 160; i++) {
+      softPcm.writeInt16LE(i % 2 === 0 ? 90 : -90, i * 2);
+    }
+    session.sendAudioBase64(softPcm.toString('base64'));
+    const internal = session as unknown as {
+      lastNonSilentAudioSentAt: number;
+      nonSilentAudioFrameSeq: number;
+    };
+    assert.ok(internal.lastNonSilentAudioSentAt > 0, 'soft rms~0.0027 audio must count as active speech');
+    assert.equal(internal.nonSilentAudioFrameSeq, 1);
+  } finally {
+    session?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SonioxSttSession with explicit SONIOX_REGION=global never probes EU on failure', async () => {
+  const prevRegion = process.env.SONIOX_REGION;
+  const prevWsUrl = process.env.SONIOX_WS_URL;
+  delete process.env.SONIOX_WS_URL;
+  process.env.SONIOX_REGION = 'global';
+  resetSonioxSttRegionPreferenceForTests();
+  const attempts: string[] = [];
+  try {
+    await assert.rejects(() =>
+      SonioxSttSession.connect({
+        apiKey: 'sk_test_region_global_no_hedge',
+        inputSampleRate: 16000,
+        ambientNoisy: false,
+        isAborted: () => false,
+        buildStartConfig: () =>
+          buildSonioxLiveStartConfig({
+            direction: 'auto',
+            partnerLang: 'en',
+            turnMode: 'auto',
+            tone: 'couple',
+            enSpeakerName: 'Sten',
+            thSpeakerName: 'Ploy',
+            recentContext: [],
+            speakerMemory: { vocabulary: [], corrections: [] },
+          }),
+        webSocketFactory: (url) => {
+          attempts.push(url);
+          throw new Error('401 API_KEY_INVALID');
+        },
+        connectTimeoutMs: 300,
+        verifyTimeoutMs: 20,
+        hedgeDelayMs: 10,
+        pingIntervalMs: 10_000,
+        staleTimeoutMs: 10_000,
+        asrStallTimeoutMs: 10_000,
+      })
+    );
+    assert.deepEqual(attempts, [SONIOX_GLOBAL_WS_URL]);
+    assert.equal(attempts.includes(SONIOX_EU_WS_URL), false);
+  } finally {
+    if (prevRegion === undefined) delete process.env.SONIOX_REGION;
+    else process.env.SONIOX_REGION = prevRegion;
+    if (prevWsUrl === undefined) delete process.env.SONIOX_WS_URL;
+    else process.env.SONIOX_WS_URL = prevWsUrl;
+    resetSonioxSttRegionPreferenceForTests();
+  }
+});
+
+test('Soniox TTS client with explicit SONIOX_REGION=global/eu never hedges to the mismatched region and reports reconnects', async () => {
+  const prevRegion = process.env.SONIOX_REGION;
+  try {
+    process.env.SONIOX_REGION = 'global';
+    const globalAttempts: string[] = [];
+    const globalClient = new SonioxTtsWebSocketClient({
+      apiKey: 'sk_test_tts_region_global_only',
+      isClosed: () => false,
+      webSocketFactory: (url) => {
+        globalAttempts.push(url);
+        throw new Error('401 API_KEY_INVALID');
+      },
+      connectTimeoutMs: 200,
+      hedgeDelayMs: 5,
+    });
+    let done = false;
+    globalClient.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดี',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: () => {
+        done = true;
+      },
+    });
+    await waitForCondition(() => done, 1_000, 'global-only TTS failure');
+    assert.deepEqual(globalAttempts, [SONIOX_TTS_GLOBAL_WS_URL]);
+    assert.equal(globalAttempts.includes(SONIOX_TTS_EU_WS_URL), false);
+    globalClient.close();
+
+    process.env.SONIOX_REGION = 'eu';
+    const euAttempts: string[] = [];
+    const euClient = new SonioxTtsWebSocketClient({
+      apiKey: 'sk_test_tts_region_eu_only',
+      isClosed: () => false,
+      webSocketFactory: (url) => {
+        euAttempts.push(url);
+        throw new Error('401 API_KEY_INVALID');
+      },
+      connectTimeoutMs: 200,
+      hedgeDelayMs: 5,
+    });
+    let euDone = false;
+    euClient.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดี',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: () => {
+        euDone = true;
+      },
+    });
+    await waitForCondition(() => euDone, 1_000, 'eu-only TTS failure');
+    assert.deepEqual(euAttempts, [SONIOX_TTS_EU_WS_URL]);
+    assert.equal(euAttempts.includes(SONIOX_TTS_GLOBAL_WS_URL), false);
+    euClient.close();
+  } finally {
+    if (prevRegion === undefined) delete process.env.SONIOX_REGION;
+    else process.env.SONIOX_REGION = prevRegion;
+  }
+});
+
+test('Soniox TTS client fires onReconnect when recycling to a fresh replacement socket', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets: WebSocket[] = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          ws.send(
+            JSON.stringify({
+              stream_id: msg.stream_id,
+              audio_end: true,
+              terminated: true,
+            })
+          );
+        }
+      });
+    });
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  let reconnects = 0;
+  const client = new SonioxTtsWebSocketClient({
+    apiKey: 'sk_test_tts_reconnect_counter',
+    isClosed: () => false,
+    candidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+    webSocketFactory: (url, options) => new WebSocket(url, options),
+    warmPool: false,
+    connectTimeoutMs: 500,
+    pingIntervalMs: 5_000,
+    streamIdleTimeoutMs: 5_000,
+    onReconnect: () => {
+      reconnects += 1;
+    },
+  });
+  try {
+    let done = false;
+    client.startStream({
+      turnId: 1,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดี',
+      textEnd: true,
+      onAudio: () => {},
+      onDone: () => {
+        done = true;
+      },
+    });
+    await waitForCondition(() => done, 1_000, 'initial TTS stream done');
+    assert.equal(reconnects, 0);
+    await waitForCondition(() => sockets.length === 1, 500, 'first socket');
+    // Simulate a dirty/aged idle socket reconnect opening a replacement socket.
+    client['socketOpenedAt'] = Date.now() - 10 * 60 * 1000;
+    assert.equal(client.recycleIfIdleAndDirtyOrAged(), true);
+    await waitForCondition(() => sockets.length >= 2, 1_000, 'replacement socket');
+    assert.equal(reconnects, 1);
+  } finally {
+    client.close();
+    clearWarmSonioxTtsPoolForTests();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('Soniox TTS warm pool reuses one parked socket across clients and evicts it on idle TTL', async () => {
   clearWarmSonioxTtsPoolForTests();
-  assert.equal(SONIOX_TTS_WARM_POOL_IDLE_TTL_MS, 90_000);
+  assert.equal(SONIOX_TTS_WARM_POOL_IDLE_TTL_MS, 25_000);
   const server = http.createServer();
   const wss = new WebSocketServer({ noServer: true });
   const sockets: WebSocket[] = [];

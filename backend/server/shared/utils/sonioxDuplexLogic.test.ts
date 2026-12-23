@@ -91,6 +91,7 @@ function createRouterHarness(opts?: {
     echoDropped,
     advance,
     captionsFor,
+    pendingTimerCount: () => timers.size,
   };
 }
 
@@ -106,9 +107,16 @@ test('classifySonioxTokenLane trusts Soniox language tags, falls back to script,
   // Thai speaker's Latin-script loanword stays in the Thai lane
   assert.equal(classifySonioxTokenLane({ text: ' OK', language: 'th' }, 'en'), 'th');
   assert.equal(classifySonioxTokenLane({ text: ' tere', language: 'et' }, 'et'), 'partner');
-  // Mis-tagged third language falls back to script
+  // Mis-tagged third language falls back to script for Thai, stays exempt for ET fi/en Latin,
+  // and returns null for explicit third-language Latin tokens (never coerced to partner).
   assert.equal(classifySonioxTokenLane({ text: 'กิน', language: 'lo' }, 'en'), 'th');
   assert.equal(classifySonioxTokenLane({ text: ' kiitos', language: 'fi' }, 'et'), 'partner');
+  assert.equal(classifySonioxTokenLane({ text: ' xin chào', language: 'vi' }, 'en'), null);
+  assert.equal(classifySonioxTokenLane({ text: ' selamat', language: 'id' }, 'en'), null);
+  assert.equal(classifySonioxTokenLane({ text: ' sawat', language: 'lo' }, 'en'), null);
+  assert.equal(classifySonioxTokenLane({ text: ' hello', language: 'de' }, 'et'), null);
+  // Untagged Latin still falls back to partner.
+  assert.equal(classifySonioxTokenLane({ text: ' hello' }, 'en'), 'partner');
   // Punctuation follows its own Soniox tag when present, otherwise stays neutral
   assert.equal(classifySonioxTokenLane({ text: '?', language: 'en' }, 'en'), 'partner');
   assert.equal(classifySonioxTokenLane({ text: '.' }, 'en'), null);
@@ -320,7 +328,32 @@ test('echo tracker releases held Thai captions at 6 chars once clearly diverging
 });
 
 test('short everyday Thai quick replies right after playback end survive echo drops', () => {
-  for (const phrase of ['หิว', 'ร้อน', 'เอา', 'ครับ', 'ค่ะ', 'เปล่า', 'ไม่รู้', 'อะไร', 'ดีมาก']) {
+  for (const phrase of [
+    'หิว',
+    'ร้อน',
+    'เอา',
+    'ครับ',
+    'ค่ะ',
+    'เปล่า',
+    'ไม่รู้',
+    'อะไร',
+    'ดีมาก',
+    'สวัสดีครับ',
+    'สวัสดีค่ะ',
+    'ได้ครับ',
+    'ได้ค่ะ',
+    'ไม่เป็นไรครับ',
+    'ไม่เป็นไรค่ะ',
+    'ขอบคุณครับ',
+    'ขอบคุณค่ะ',
+    'ขอบคุณนะครับ',
+    'ขอบคุณนะคะ',
+    'โอเคเลย',
+    'เดี๋ยวนะ',
+    'ป่ะ',
+    'ได้ไหม',
+    'ถูกต้อง',
+  ]) {
     const h = createRouterHarness({ withEchoTracker: true });
     const tracker = h.tracker!;
     tracker.noteOutputText(96, 'th', 'คืนนี้อยากกินอะไรไหมครับ');
@@ -731,6 +764,20 @@ test('lane router keeps isolated within-frame English loanword inside Thai sente
   assert.equal(h.dispatched.length, 1);
   assert.equal(h.dispatched[0]?.lane, 'th');
   assert.equal(h.dispatched[0]?.turn.text, 'ไป Starbucks กันมั้ย');
+
+  // OK / Okay are everyday Thai loanwords and must bridge inside a Thai sentence too.
+  const hOk = createRouterHarness();
+  hOk.router.pushMessage({
+    tokens: [
+      { text: 'ได้', is_final: true, language: 'th' },
+      { text: ' OK', is_final: true, language: 'en' },
+      { text: ' ไหม', is_final: true, language: 'th' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(hOk.dispatched.length, 1);
+  assert.equal(hOk.dispatched[0]?.lane, 'th');
+  assert.equal(hOk.dispatched[0]?.turn.text, 'ได้ OK ไหม');
 
   // Standalone English quick reply ("Wait") between Thai tokens is NOT swallowed into Thai
   const hInterject = createRouterHarness();
@@ -1323,7 +1370,7 @@ test('SonioxLanguageLaneRouter bridges embedded Thai nouns inside EN turns, keep
   assert.equal(thTurn?.turn.text, 'เดี๋ยวเราไป I think we should go กันนะ');
   assert.equal(enTurn?.turn.text, 'Sounds good!');
 
-  // 3. Stray low-confidence 3rd-language LID token is gated before entering partner lane
+  // 3. Explicit third-language LID token is gated BEFORE routing regardless of confidence
   assert.equal(
     isStrayThirdLanguageNoiseToken(
       { text: 'kiitos', is_final: true, language: 'fi', confidence: 0.45 },
@@ -1336,16 +1383,38 @@ test('SonioxLanguageLaneRouter bridges embedded Thai nouns inside EN turns, keep
       { text: 'Gracias', is_final: true, language: 'es', confidence: 0.96 },
       'en'
     ),
-    false
+    true
+  );
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Gracias', is_final: true, language: 'es' },
+      'en'
+    ),
+    true
   );
   const hThirdLang = createRouterHarness();
   hThirdLang.router.pushMessage({
     tokens: [
       { text: 'kiitos', is_final: true, language: 'fi', confidence: 0.45 },
+      { text: 'Gracias', is_final: true, language: 'es', confidence: 0.98 },
       { text: '<end>', is_final: true },
     ],
   });
   assert.equal(hThirdLang.dispatched.length, 0);
+
+  // Manual / directional (non-lane) router streams also never ingest explicit third-language tokens.
+  const hManualStray = createRouterHarness({
+    direction: 'en-to-th',
+    turnMode: 'manual',
+  });
+  hManualStray.router.pushMessage({
+    tokens: [
+      { text: 'Xin chào', is_final: true, language: 'vi', confidence: 0.99 },
+      { text: ' Gracias', is_final: true, language: 'es', confidence: 0.98 },
+      { text: '<fin>', is_final: true },
+    ],
+  });
+  assert.equal(hManualStray.dispatched.length, 0);
 });
 
 test('Estonian partner keeps English loanwords and Finnish-mis-tagged Latin tokens while dropping foreign scripts, and short ET replies do not trigger echo oscillation', () => {
@@ -1379,10 +1448,17 @@ test('Estonian partner keeps English loanwords and Finnish-mis-tagged Latin toke
     ),
     true
   );
-  // Non-exempt third-language Latin token still gated on low confidence.
+  // Non-exempt third-language Latin token is gated regardless of confidence.
   assert.equal(
     isStrayThirdLanguageNoiseToken(
       { text: 'Gracias', is_final: true, language: 'es', confidence: 0.4 },
+      'et'
+    ),
+    true
+  );
+  assert.equal(
+    isStrayThirdLanguageNoiseToken(
+      { text: 'Gracias', is_final: true, language: 'es', confidence: 0.97 },
       'et'
     ),
     true
@@ -1531,4 +1607,26 @@ test('SpokenOutputEchoTracker.replaceOutputText swaps echo reference text for po
   assert.equal(tracker.echoScore('th', 'สวัสดีครับ', 1_000), 0);
   assert.ok(tracker.echoScore('th', 'เปิดประตู', 1_000) > 0.9);
   assert.equal(tracker.shouldDropAsEcho('th', 'เปิดประตู', 1_000), true);
+});
+
+test('flushBeforeSocketSwap cancels coalescer hold timers so rotation cannot burst stale Thai turns', () => {
+  const h = createRouterHarness();
+  h.router.pushMessage({
+    tokens: [
+      // Dangling EN connector + Thai connector both normally enter coalescer holds.
+      { text: 'I want to go because', is_final: true, language: 'en' },
+      { text: ' ', is_final: true },
+      { text: 'ก็เลย', is_final: true, language: 'th' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.ok(h.pendingTimerCount() > 0, 'expected coalescer hold timer before flush');
+  assert.equal(h.dispatched.length, 0);
+  h.router.flushBeforeSocketSwap(false);
+  assert.equal(h.dispatched.length, 2, 'both lanes dispatch immediately on swap flush');
+  assert.equal(h.pendingTimerCount(), 0, 'no stale coalescer hold timer may outlive swap flush');
+  // Advancing wall clock later must not fire duplicate/burst turns.
+  h.advance(5_000);
+  assert.equal(h.dispatched.length, 2);
+  assert.equal(h.pendingTimerCount(), 0);
 });

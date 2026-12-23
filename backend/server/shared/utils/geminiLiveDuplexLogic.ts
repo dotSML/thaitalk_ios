@@ -3,11 +3,14 @@ import type {
   LiveDirection,
   PartnerLanguage,
   PartnerProfile,
+  RelationshipPreset,
+  SpeakerGender,
   SpeakerMemory,
   ToneRegister,
 } from '../types/translator.ts';
 import { detectPrimaryLanguage } from './liveTranscriptLogic.ts';
 import { parseGlossaryTerms } from './liveProtocolLogic.ts';
+import { buildRelationshipPresetPromptRule } from './translationPrompts.ts';
 
 export const GEMINI_LIVE_DUPLEX_MODEL = 'gemini-live-duplex-1';
 export const GEMINI_LIVE_DUPLEX_INPUT_SAMPLE_RATE = 16_000;
@@ -26,6 +29,11 @@ export interface GeminiLiveDuplexInstructionParams {
   sessionGlossary?: string;
   speakerMemory?: SpeakerMemory;
   partnerProfile?: PartnerProfile;
+  /** Optional speaker genders for Thai particle and register guidance. */
+  enSpeakerGender?: SpeakerGender;
+  thSpeakerGender?: SpeakerGender;
+  /** Optional relationship preset; defaults to `partnerProfile.relationshipPreset`. */
+  relationshipPreset?: RelationshipPreset;
 }
 
 function partnerLanguageName(partnerLang: PartnerLanguage): string {
@@ -72,7 +80,34 @@ export function buildGeminiLiveDuplexInterpretationInstruction(
     'Do not repeat or translate your own voice or speaker echo. Ignore background chatter that is not directed at the conversation.',
     'Preserve names, numbers, dates, prices, medical details, and intent exactly. Keep the original meaning; do not invent details.',
     `Tone/register: ${params.tone}. Scene: ${params.scenePreset || 'everyday'}.`,
+    `ONLY TWO LANGUAGES EXIST: Thai and ${partner}. If input audio is any other language (including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Chinese, Finnish, etc.), output NOTHING.`,
   ];
+
+  if (params.partnerLang === 'et') {
+    rules.push(
+      'Input audio is strictly Estonian or Thai. Never interpret Estonian as Finnish, English, Swedish, or any other language.',
+      'Estonian <-> Thai accuracy: write idiomatic spoken Estonian with ä/ö/ü/õ/š/ž; never use Finnish forms (minä, sinä, kyllä). Respect sina/sinu vs teie/teid and keep everyday colloquial Estonian (ma, sa, ei viitsi, noh, vä) natural. Convert Thai clock times to 24-hour Estonian time and Thai Buddhist-era years (พ.ศ.) to Gregorian by subtracting 543. Preserve English brands and loanwords (Bolt, Wi-Fi, check-in) exactly.'
+    );
+  }
+
+  if (params.enSpeakerGender || params.thSpeakerGender) {
+    const enGender = params.enSpeakerGender ?? 'neutral';
+    const thGender = params.thSpeakerGender ?? 'neutral';
+    rules.push(
+      `Speaker genders: ${partner} speaker is ${enGender}, Thai speaker is ${thGender}. Match Thai polite particles to the active speaker's gender (male ครับ/นะครับ, female ค่ะ/คะ/นะคะ); never mix ครับ with ค่ะ/คะ in one output.`
+    );
+  }
+
+  const relationshipRule = buildRelationshipPresetPromptRule({
+    relationshipPreset:
+      params.relationshipPreset ?? params.partnerProfile?.relationshipPreset,
+    speakerGender: params.enSpeakerGender ?? params.thSpeakerGender ?? 'neutral',
+    includeThai: true,
+    includeEstonian: params.partnerLang === 'et',
+  });
+  if (relationshipRule) {
+    rules.push(relationshipRule);
+  }
 
   if (params.speakerMemory) {
     if (params.speakerMemory.vocabulary.length > 0) {

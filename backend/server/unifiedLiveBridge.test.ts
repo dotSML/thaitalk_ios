@@ -3980,10 +3980,10 @@ test('Pro Live initializes ambientNoisy RMS threshold from params.ambientNoisy t
   });
 
   const port = await listenEphemeral(server);
-  // Constant PCM16 sample value 262 => RMS = 262 / 32768 ≈ 0.008 (above 0.005 quiet threshold, below 0.012 noisy threshold)
+  // Constant PCM16 sample value 80 => RMS = 80 / 32768 ≈ 0.00244 (above 0.0012 quiet threshold, below 0.0025 noisy threshold)
   const midNoiseBuf = Buffer.alloc(3200);
   for (let i = 0; i + 1 < midNoiseBuf.length; i += 2) {
-    midNoiseBuf.writeInt16LE(262, i);
+    midNoiseBuf.writeInt16LE(80, i);
   }
   const midNoiseBase64 = midNoiseBuf.toString('base64');
 
@@ -4025,7 +4025,7 @@ test('Pro Live initializes ambientNoisy RMS threshold from params.ambientNoisy t
     assert.equal(
       noisyHealth.some((e) => e.code === 'asr_stall'),
       false,
-      'ambientNoisy=true must NOT trip false asr_stall on 0.008 RMS room noise'
+      'ambientNoisy=true must NOT trip false asr_stall on sub-threshold room noise'
     );
     assert.equal(sttSockets.length, 1);
 
@@ -4060,7 +4060,7 @@ test('Pro Live initializes ambientNoisy RMS threshold from params.ambientNoisy t
     await waitForCondition(
       () => quietHealth.some((e) => e.code === 'asr_stall'),
       2_000,
-      'ambientNoisy=false control trips asr_stall on 0.008 RMS audio'
+      'ambientNoisy=false control trips asr_stall on soft 0.0024 RMS audio'
     );
   } finally {
     if (feedTimer) clearInterval(feedTimer);
@@ -9643,7 +9643,17 @@ test('DevConfig: emitTurnTelemetry gates turnComplete.telemetry (MT/TTS/E2E/RTF)
     );
     await waitForCondition(() => completes.length === 1, 2_000, 'Turn 1');
     assert.equal(completes[0]?.empty, false);
-    assert.equal(completes[0]?.meta?.telemetry, undefined);
+    const compactDisabled = completes[0]?.meta?.telemetry as
+      | Record<string, unknown>
+      | undefined;
+    assert.ok(compactDisabled, 'Compact zero-PII telemetry must always be attached');
+    assert.equal(compactDisabled.dropReason, null);
+    assert.equal(compactDisabled.echoDrop, false);
+    assert.equal(compactDisabled.guardrail, null);
+    assert.equal(typeof compactDisabled.sttFinalLagMs, 'number');
+    assert.equal(typeof compactDisabled.sttProcLagMs, 'number');
+    assert.equal(typeof compactDisabled.e2eMs, 'number');
+    assert.equal('mtModel' in compactDisabled, false);
     assert.equal(droppedTelemetries.length, 0);
 
     // Hot-enable emitTurnTelemetry
@@ -10589,7 +10599,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
     );
     assert.deepEqual(agentFrames()[0], {
       type: 'agent_text',
-      text: 'สวัสดีค',
+      text: 'สวั',
       end_of_segment: false,
     });
 
@@ -10608,7 +10618,7 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
     );
     assert.deepEqual(agentFrames()[1], {
       type: 'agent_text',
-      text: 'รับ',
+      text: 'สดีครับ',
       end_of_segment: false,
     });
     assert.deepEqual(agentFrames()[2], {
@@ -11332,24 +11342,40 @@ async function runSimultaneousStreamingScenario(
 
     const agentFrames = () =>
       sttFrames.filter((frame) => frame.type === 'agent_text');
-    await waitForCondition(
-      () => agentFrames().length > 0,
-      1_000,
-      `${modelId} agent_text preseed on first audio chunk`
-    );
-    const firstAgent = agentFrames()[0]!;
-    assert.equal(firstAgent.end_of_segment, false);
-    assert.ok(
-      typeof firstAgent.text === 'string' && firstAgent.text.length > 0,
-      'First emitted audio chunk must pre-seed non-empty agent_text'
+    assert.equal(
+      agentFrames().length,
+      0,
+      `${modelId} must not preseed agent_text before confirmed playback`
     );
     const turnOutputSoFar = outputs
       .filter((o) => o.turnId === turnId)
       .map((o) => o.text)
       .join('');
+    controller.onPlaybackProgress?.({
+      turnId,
+      playedMs: 0,
+      durationMs: 1000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length > 0,
+      1_000,
+      `${modelId} agent_text on confirmed playback progress`
+    );
+    const firstAgent = agentFrames()[0]!;
+    assert.equal(firstAgent.end_of_segment, false);
+    assert.ok(
+      typeof firstAgent.text === 'string' && firstAgent.text.length > 0,
+      'Confirmed playback progress must feed non-empty agent_text'
+    );
+    assert.ok(
+      String(firstAgent.text).length <= 2,
+      'agent_text lookahead must be tiny (<=80ms)'
+    );
     assert.ok(
       turnOutputSoFar.startsWith(String(firstAgent.text)),
-      'agent_text preseed must be a prefix of the streamed translation'
+      'agent_text chunk must be a prefix of the streamed translation'
     );
 
     const ttsFramesForTurn = () =>
@@ -12808,15 +12834,15 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
     }
     const turn2FirstChunk = rawTurn2FirstChunk;
 
-    // Scoped cancel of turn 1 closes only turn 1's open agent_text segment.
+    // Scoped cancel of turn 1 while turn 2 still has open playback must NOT send
+    // end_of_segment (ref-counted shared segment stays open for turn 2).
     controller.onCancelPlayback?.(1);
-    await waitForCondition(
-      () => agentFrames().length === 3,
-      1_000,
-      'turn 1 scoped cancel segment end'
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(
+      agentFrames().length,
+      2,
+      'must not close shared agent_text segment while turn 2 is still open'
     );
-    assert.equal(agentFrames()[2]?.end_of_segment, true);
-    assert.equal(agentFrames()[2]?.text, '');
 
     // Late playback progress for the cancelled turn must be ignored.
     controller.onPlaybackProgress?.({
@@ -12828,7 +12854,7 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
       audioEnded: false,
     });
     await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.equal(agentFrames().length, 3);
+    assert.equal(agentFrames().length, 2);
 
     // Turn 2's sent-character offset survived the scoped cancel: only the
     // remaining suffix is emitted, then its own end_of_segment trailer.
@@ -12841,14 +12867,14 @@ test('Scoped onCancelPlayback(turnId) preserves other turns agent_text offsets a
       audioEnded: true,
     });
     await waitForCondition(
-      () => agentFrames().length === 5,
+      () => agentFrames().length === 4,
       1_000,
       'turn 2 remaining suffix + segment end'
     );
-    assert.equal(agentFrames()[3]?.end_of_segment, false);
-    assert.equal(agentFrames()[3]?.text, turn2Text.slice(turn2FirstChunk.length));
-    assert.equal(agentFrames()[4]?.end_of_segment, true);
-    assert.equal(agentFrames()[4]?.text, '');
+    assert.equal(agentFrames()[2]?.end_of_segment, false);
+    assert.equal(agentFrames()[2]?.text, turn2Text.slice(turn2FirstChunk.length));
+    assert.equal(agentFrames()[3]?.end_of_segment, true);
+    assert.equal(agentFrames()[3]?.text, '');
   } finally {
     controller?.close();
     wss.close();
@@ -14466,7 +14492,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
         ...opts,
         sttCandidateUrls: [`ws://127.0.0.1:${sttPort}/transcribe-websocket`],
         streamTextTranslation: async (p) => {
-          const reply = 'สวัสดีครับ';
+          const reply = 'สวัสดีครับผมอยากซื้อกาแฟหนึ่งแก้ว';
           p.onTextDelta(reply);
           return {
             producedOutput: true,
@@ -14541,7 +14567,7 @@ test('Echo oscillation breaker marks echoDrop on turn telemetry and increments s
       JSON.stringify({
         tokens: [
           {
-            text: 'สวัสดีครับ',
+            text: 'สวัสดีครับผมอยากซื้อกาแฟหนึ่งแก้ว',
             is_final: true,
             language: 'th',
             confidence: 0.88,
@@ -16340,5 +16366,264 @@ test('Face-to-Face voiceMatch=1 locks acoustic Soniox preset voices per slot, em
     else process.env.KHUU_TELEMETRY_LOGS = prevTelemetryEnv;
     controller?.close();
     await harness.close();
+  }
+});
+
+test('playback_progress audioEnded with unknown turnId settles and clears open agent_text maps cleanly', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sttFrames: Array<Record<string, unknown>> = [];
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        sttFrames.push(msg);
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_unknown_end',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttVerifyTimeoutMs: 100,
+      sttPingIntervalMs: 10_000,
+    });
+    const agentFrames = () =>
+      sttFrames.filter((frame) => frame.type === 'agent_text');
+    controller.onPlaybackProgress?.({
+      turnId: 7,
+      text: 'สวัสดีครับ',
+      playedMs: 0,
+      durationMs: 1000,
+      characterIndex: 0,
+      audioEnded: false,
+    });
+    await waitForCondition(
+      () => agentFrames().length === 1,
+      1_000,
+      'agent_text progress chunk'
+    );
+    // Unknown turnId + audioEnded (no speakingTurnId because textOnly) settles all opens.
+    controller.onPlaybackProgress?.({ audioEnded: true });
+    await waitForCondition(
+      () => agentFrames().length === 2,
+      1_000,
+      'agent_text settled end on unknown turnId audioEnded'
+    );
+    assert.deepEqual(agentFrames()[1], {
+      type: 'agent_text',
+      text: '',
+      end_of_segment: true,
+    });
+    // Late progress for already-settled turn must not leak or reopen a segment.
+    controller.onPlaybackProgress?.({
+      turnId: 7,
+      text: 'สวัสดีครับ',
+      playedMs: 1000,
+      durationMs: 1000,
+      characterIndex: 10,
+      audioEnded: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(agentFrames().length, 2);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('parallel TTS prewarm opens the Soniox TTS socket during STT handshake (before onSttConnected)', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let ttsUpgradedAt = 0;
+  let sttUpgradedAt = 0;
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      if (req.url?.includes('tts')) {
+        ttsUpgradedAt = Date.now();
+        return;
+      }
+      sttUpgradedAt = Date.now();
+      // Intentionally do not reply to the handshake ping so STT connect waits
+      // for its verify timeout; TTS prewarm must still complete in parallel.
+      ws.on('message', () => {});
+    });
+  });
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_parallel_tts_prewarm',
+      params: makeBaseParams({
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        textOnly: false,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      ttsCandidateUrls: [`ws://127.0.0.1:${port}/tts-websocket`],
+      sttVerifyTimeoutMs: 250,
+      sttConnectTimeoutMs: 1_000,
+    });
+    assert.ok(sttUpgradedAt > 0, 'STT socket should have connected');
+    assert.ok(
+      ttsUpgradedAt > 0,
+      'TTS socket must prewarm in parallel with the STT handshake'
+    );
+    assert.ok(
+      ttsUpgradedAt <= Date.now(),
+      'TTS connection should be established before connect returns'
+    );
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('soniox_sts_v6 Fast Direct deterministically audits and fixes Thai male elder register particles', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const mockStt = await createMockSonioxSttServer();
+  const outputs: string[] = [];
+  const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_fast_direct_thai_register',
+      params: makeBaseParams({
+        liveModel: 'soniox_sts_v6',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        partnerLang: 'en',
+        turnMode: 'auto',
+        textOnly: true,
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        partnerProfile: {
+          politeParticle: 'kha',
+          register: 'formal',
+          customGlossary: {},
+          relationshipPreset: 'elder',
+        },
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: (text) => outputs.push(text),
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [mockStt.wsUrl],
+      trailingSettleMs: 30,
+      maxSettleMs: 100,
+    });
+    const sttWs = requireWs(mockStt.getClientSocket(), 'STT');
+    // Male English speaker (elder preset) must never be emitted with female ค่ะ.
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+          {
+            text: 'สวัสดีค่ะ',
+            is_final: true,
+            language: 'th',
+            source_language: 'en',
+            translation_status: 'translation',
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 2_000, 'fast direct turn complete');
+    assert.equal(outputs.join(''), 'สวัสดีครับ');
+    assert.equal(completes[0]?.empty, false);
+    const stats = controller.getUsageStats?.();
+    assert.equal(stats?.sttLangHist?.en, 1);
+    assert.equal(typeof stats?.sttProcLagMsMax, 'number');
+  } finally {
+    controller?.close();
+    await mockStt.close();
+  }
+});
+
+test('bridge counts stray explicit third-language noise tokens in usage stats', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const mockStt = await createMockSonioxSttServer();
+  const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_stray_noise_stats',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => true,
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [mockStt.wsUrl],
+    });
+    const sttWs = requireWs(mockStt.getClientSocket(), 'STT');
+    sttWs.send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Xin chào', is_final: true, language: 'vi', confidence: 0.99 },
+          { text: 'Gracias', is_final: true, language: 'es', confidence: 0.98 },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => (controller?.getUsageStats?.()?.strayNoiseTokens ?? 0) >= 2,
+      2_000,
+      'stray noise counter increments'
+    );
+    assert.ok(
+      (controller.getUsageStats?.()?.strayNoiseTokens ?? 0) >= 2,
+      'explicit third-language noise tokens must increment strayNoiseTokens'
+    );
+    assert.equal(
+      completes.length,
+      0,
+      'stray third-language noise must never complete a turn'
+    );
+  } finally {
+    controller?.close();
+    await mockStt.close();
   }
 });

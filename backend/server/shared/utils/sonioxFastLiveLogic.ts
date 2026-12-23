@@ -32,20 +32,22 @@ export const SONIOX_TTS_SAMPLE_RATE = 24000;
 export const SONIOX_FAST_LIVE_MODEL = 'soniox-stt-rt-v6+soniox-tts-rt-v2';
 export const SONIOX_FAST_TEXT_MODEL = 'soniox-stt-rt-v6+soniox-direct-text';
 
-export const FAST_TRANSLATION_TRAILING_SETTLE_MS = 260;
-export const FAST_TRANSLATION_MAX_SETTLE_MS = 900;
+export const FAST_TRANSLATION_TRAILING_SETTLE_MS = 80;
+export const FAST_TRANSLATION_MAX_SETTLE_MS = 260;
 export const FAST_TRANSLATION_WAIT_AFTER_END_MS = 1200;
 export const FAST_MANUAL_FINALIZE_SETTLE_MS = 220;
 export const FAST_MANUAL_FINALIZE_MAX_SETTLE_MS = 600;
 export const FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS = 900;
 export const FAST_ECHO_SUPPRESS_WINDOW_MS = 450;
 export const FAST_IDLE_PENDING_STALE_MS = 2000;
+/** Brief window after a turn is flushed (including across STT rotation) for trailing translation tokens. */
+export const FAST_RECENTLY_FLUSHED_TURN_MS = 1000;
 
 export const DEFAULT_SIMULTANEOUS_MIN_START_CHARS = 22;
 export const SIMULTANEOUS_PUNCT_MIN_COMPACT_CHARS = 8;
 const SIMULTANEOUS_CLAUSE_PUNCT_RE = /[.!?…,;:—–\n]/;
 const SIMULTANEOUS_THAI_COMBINING_MARK_RE =
-  /(?:\u0E33|[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/;
+  /(?:\u0E30|\u0E32|\u0E33|\u0E45|\u0E46|[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/;
 const SIMULTANEOUS_COMPACT_CHAR_RE = /[\p{L}\p{M}\p{N}]/gu;
 
 const THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
@@ -323,6 +325,22 @@ function classifyTranslationTokenSourceLane(
 }
 
 /**
+ * True when a fast translation token carries an explicit third-language
+ * `source_language` outside the allowed `{ th, partnerLang }` pair. Preserves
+ * the documented Estonian `en`/`fi` exemption for Latin loanwords / mis-LID.
+ */
+function isExplicitThirdLanguageTranslationSource(
+  tok: SonioxStreamToken,
+  partnerLang: PartnerLanguage
+): boolean {
+  const src = (tok.source_language ?? '').trim().toLowerCase().slice(0, 2);
+  if (!src) return false;
+  if (src === 'th' || src === partnerLang) return false;
+  if (partnerLang === 'et' && (src === 'en' || src === 'fi')) return false;
+  return true;
+}
+
+/**
  * Separates a Soniox `stt-rt-v6` message's tokens into:
  * 1. Original spoken tokens + `<end>`/`<fin>` markers (fed to `SonioxLanguageLaneRouter`), and
  * 2. Finalized `translation_status: 'translation'` deltas grouped by source speaker lane.
@@ -344,6 +362,7 @@ export function splitSonioxFastFrameTokens(
 
     if (tok.translation_status === 'translation') {
       if (!tok.is_final) continue;
+      if (isExplicitThirdLanguageTranslationSource(tok, partnerLang)) continue;
       const lane =
         classifyTranslationTokenSourceLane(tok, partnerLang, laneMode) ??
         lastLane;
@@ -418,6 +437,7 @@ export function segmentSonioxFastFrameTokens(
 
     if (tok.translation_status === 'translation') {
       if (!tok.is_final) continue;
+      if (isExplicitThirdLanguageTranslationSource(tok, partnerLang)) continue;
       const lane =
         classifyTranslationTokenSourceLane(tok, partnerLang, laneMode) ??
         lastLane;
@@ -719,13 +739,22 @@ export interface FastTranslationCoordinatorOptions {
   simultaneousMinStartChars?: number;
 }
 
+interface RecentlyFlushedFastTurn {
+  laneId: SonioxLaneId;
+  turnId: number;
+  sourceLang: LanguageCode;
+  targetLang: LanguageCode;
+  flushedAt: number;
+}
+
 /**
  * Coordinates Soniox `stt-rt-v6` real-time translation tokens with turn dispatch
  * and streaming `tts-rt-v2` synthesis per language lane:
  * - Streams live translated captions immediately for unheld turns.
  * - Starts TTS with zero wait as soon as `<end>` / `<fin>` dispatches a turn with text,
- *   while keeping the TTS stream open briefly (`260ms` auto / `220ms` manual) so any
- *   trailing post-boundary translation tokens append seamlessly without clipping.
+ *   while keeping the TTS stream open briefly (idle-reset `80ms` trailing settle capped at
+ *   `260ms` auto / `220ms` manual) so any trailing post-boundary translation tokens append
+ *   seamlessly without clipping.
  * - Handles turns whose translation tokens arrive slightly after `<end>` or `<fin>`
  *   cleanly without dropping manual turns at 0ms or leaking tokens into the next turn.
  * - Seals settled turns whenever new speech enters a lane (even while echo-held),
@@ -745,6 +774,10 @@ export class FastLiveTranslationCoordinator {
   private simultaneousEnabled: boolean;
   private simultaneousMinStartChars: number;
   private readonly lanes = new Map<SonioxLaneId, FastLaneTranslationState>();
+  private readonly recentlyFlushedByLane = new Map<
+    SonioxLaneId,
+    RecentlyFlushedFastTurn
+  >();
 
   constructor(options: FastTranslationCoordinatorOptions) {
     this.callbacks = options.callbacks;
@@ -892,6 +925,13 @@ export class FastLiveTranslationCoordinator {
     if (!d) return;
     lane.dispatched = null;
     this.clearDispatchedTimers(d);
+    this.recentlyFlushedByLane.set(laneId, {
+      laneId,
+      turnId: d.turnId,
+      sourceLang: d.sourceLang,
+      targetLang: d.targetLang,
+      flushedAt: this.now(),
+    });
     if (d.ttsFinished) return;
     d.ttsFinished = true;
 
@@ -943,6 +983,7 @@ export class FastLiveTranslationCoordinator {
    * attach to Turn 1, and marks the lane active so echo-held translations accumulate safely.
    */
   noteLaneSpeechActivity(laneId: SonioxLaneId): void {
+    this.recentlyFlushedByLane.delete(laneId);
     const lane = this.getLane(laneId);
     lane.suppressEchoUntilMs = 0;
     if (lane.dispatched) {
@@ -961,6 +1002,7 @@ export class FastLiveTranslationCoordinator {
     turnId: number,
     langs?: { sourceLang: LanguageCode; targetLang: LanguageCode }
   ): void {
+    this.recentlyFlushedByLane.delete(laneId);
     const lane = this.getLane(laneId);
     lane.suppressEchoUntilMs = 0;
     lane.hasActiveSpeech = true;
@@ -998,6 +1040,7 @@ export class FastLiveTranslationCoordinator {
    * dropped echo turn, and arms a short suppression window for trailing echo tokens.
    */
   noteEchoDropped(laneId: SonioxLaneId): void {
+    this.recentlyFlushedByLane.delete(laneId);
     const lane = this.getLane(laneId);
     if (lane.dispatched) {
       this.finalizeDispatchedTurn(laneId);
@@ -1072,7 +1115,23 @@ export class FastLiveTranslationCoordinator {
       return;
     }
 
-    // 3. Discard orphaned trailing translation tokens arriving while the lane is idle
+    // 3. Trailing translation delta for a briefly-recently-flushed turn (including
+    //    across an STT stream rotation reset): keep it attached to that turn's caption
+    //    stream instead of discarding it as an orphan.
+    const recent = this.recentlyFlushedByLane.get(laneId);
+    if (recent) {
+      if (this.now() - recent.flushedAt > FAST_RECENTLY_FLUSHED_TURN_MS) {
+        this.recentlyFlushedByLane.delete(laneId);
+      } else if (!lane.hasActiveSpeech && lane.activeUnheldTurnId === null) {
+        this.callbacks.onOutputTranscript(delta, recent.turnId, {
+          sourceLang: recent.sourceLang,
+          targetLang: recent.targetLang,
+        });
+        return;
+      }
+    }
+
+    // 4. Discard orphaned trailing translation tokens arriving while the lane is idle
     //    (no active speech and no dispatched turn) so they never prepend onto Turn N+1.
     if (!lane.hasActiveSpeech && lane.activeUnheldTurnId === null) {
       return;
@@ -1204,6 +1263,26 @@ export class FastLiveTranslationCoordinator {
     }
   }
 
+  /**
+   * True when no lane has an open utterance, pending translation, or trailing
+   * settle timer. Used by the bridge's `isRouterIdle()` to defer proactive STT
+   * rotation until Fast Direct has fully settled.
+   */
+  isIdle(): boolean {
+    for (const lane of this.lanes.values()) {
+      if (
+        lane.activeUnheldTurnId !== null ||
+        lane.activeTtsOpenedTurnId !== null ||
+        lane.hasActiveSpeech ||
+        lane.pendingTranslation.trim().length > 0 ||
+        (lane.dispatched !== null && lane.dispatched.ttsOpened)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   reset(): void {
     for (const lane of this.lanes.values()) {
       if (lane.dispatched) {
@@ -1211,5 +1290,13 @@ export class FastLiveTranslationCoordinator {
       }
     }
     this.lanes.clear();
+    // Keep only fresh recently-flushed turn slots across resets (e.g. STT rotation)
+    // so trailing translation tokens can still settle onto their original turn.
+    const nowMs = this.now();
+    for (const [laneId, recent] of this.recentlyFlushedByLane.entries()) {
+      if (nowMs - recent.flushedAt > FAST_RECENTLY_FLUSHED_TURN_MS) {
+        this.recentlyFlushedByLane.delete(laneId);
+      }
+    }
   }
 }
