@@ -361,6 +361,9 @@ public struct LiveSettingsSheet: View {
                     }
                 }
 
+                // Saved Voices (persistent Soniox voice cloning)
+                SavedVoicesSectionView(vm: vm, isLiveLocked: isLiveLocked)
+
                 // Context & Glossary (400 char cap, debounced persistence)
                 Section {
                     Picker(copy.scenePresetLabel, selection: $vm.settings.scenePreset) {
