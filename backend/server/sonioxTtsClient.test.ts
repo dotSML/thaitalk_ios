@@ -23,6 +23,76 @@ async function waitForCondition(
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+async function createControllableTtsServer(): Promise<{
+  port: number;
+  sendAudio: (bytes: number, fill?: number) => void;
+  getStreamId: () => string;
+  hasSocket: () => boolean;
+  close: () => Promise<void>;
+}> {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let activeWs: WebSocket | null = null;
+  let activeStreamId = '';
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      activeWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (
+          typeof msg.stream_id === 'string' &&
+          typeof msg.model === 'string'
+        ) {
+          activeStreamId = msg.stream_id;
+        }
+      });
+    });
+  });
+
+  const port = await new Promise<number>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+
+  return {
+    port,
+    sendAudio: (bytes: number, fill = 0x33) => {
+      if (
+        !activeWs ||
+        activeWs.readyState !== WebSocket.OPEN ||
+        !activeStreamId
+      ) {
+        throw new Error('TTS socket/stream not ready');
+      }
+      activeWs.send(
+        JSON.stringify({
+          stream_id: activeStreamId,
+          audio: Buffer.alloc(bytes, fill).toString('base64'),
+        })
+      );
+    },
+    getStreamId: () => activeStreamId,
+    hasSocket: () => activeWs?.readyState === WebSocket.OPEN,
+    close: async () => {
+      for (const ws of wss.clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
 test('SonioxTtsWebSocketClient retries request_timeout once on a fresh stream_id with zero audio and succeeds', async () => {
   clearWarmSonioxTtsPoolForTests();
   const server = http.createServer();
@@ -213,5 +283,125 @@ test('SonioxTtsWebSocketClient settles hadError after a second request_timeout o
     }
     wss.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SonioxTtsWebSocketClient flushes a first PCM packet >= 1920 bytes immediately and keeps 4800-byte coalescing for subsequent packets', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const server = await createControllableTtsServer();
+  const client = new SonioxTtsWebSocketClient({
+    apiKey: 'sk_test_tts_first_emit',
+    isClosed: () => false,
+    candidateUrls: [`ws://127.0.0.1:${server.port}/tts-websocket`],
+    connectTimeoutMs: 500,
+    hedgeDelayMs: 10,
+    pingIntervalMs: 5_000,
+    streamIdleTimeoutMs: 5_000,
+    pcmCoalesceMaxWaitMs: 1_500,
+    logPrefix: '[TestTtsFirstEmit]',
+  });
+
+  try {
+    const audioChunks: Buffer[] = [];
+    client.startStream({
+      turnId: 3,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดีครับ',
+      textEnd: false,
+      onAudio: (chunk) => audioChunks.push(Buffer.from(chunk, 'base64')),
+      onDone: () => {},
+    });
+    await waitForCondition(
+      () => server.getStreamId().length > 0 && server.hasSocket(),
+      2_000,
+      'TTS stream ready'
+    );
+
+    const firstStartedAt = Date.now();
+    server.sendAudio(1_920, 0x11);
+    await waitForCondition(
+      () => audioChunks.length === 1,
+      600,
+      'first 1920-byte packet flush'
+    );
+    assert.equal(audioChunks[0]?.byteLength, 1_920);
+    assert.ok(
+      Date.now() - firstStartedAt < 600,
+      'first 1920-byte packet must flush without waiting for pcmCoalesceMaxWaitMs'
+    );
+
+    // Subsequent 2400-byte packet is below the 4800-byte threshold and must wait
+    server.sendAudio(2_400, 0x22);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(
+      audioChunks.length,
+      1,
+      'subsequent packet below 4800 bytes must not flush early'
+    );
+
+    // Another 2400 bytes reaches 4800 and coalesces both packets immediately
+    server.sendAudio(2_400, 0x33);
+    await waitForCondition(
+      () => audioChunks.length === 2,
+      600,
+      'subsequent 4800-byte coalesced flush'
+    );
+    assert.equal(audioChunks[1]?.byteLength, 4_800);
+  } finally {
+    client.close();
+    clearWarmSonioxTtsPoolForTests();
+    await server.close();
+  }
+});
+
+test('SonioxTtsWebSocketClient flushes a tiny first PCM packet after at most min(pcmCoalesceMaxWaitMs, 20) ms', async () => {
+  clearWarmSonioxTtsPoolForTests();
+  const server = await createControllableTtsServer();
+  const client = new SonioxTtsWebSocketClient({
+    apiKey: 'sk_test_tts_tiny_first',
+    isClosed: () => false,
+    candidateUrls: [`ws://127.0.0.1:${server.port}/tts-websocket`],
+    connectTimeoutMs: 500,
+    hedgeDelayMs: 10,
+    pingIntervalMs: 5_000,
+    streamIdleTimeoutMs: 5_000,
+    pcmCoalesceMaxWaitMs: 1_500,
+    logPrefix: '[TestTtsTinyFirst]',
+  });
+
+  try {
+    const audioChunks: Buffer[] = [];
+    client.startStream({
+      turnId: 4,
+      targetLang: 'th',
+      voice: 'Adrian',
+      initialText: 'สวัสดีครับ',
+      textEnd: false,
+      onAudio: (chunk) => audioChunks.push(Buffer.from(chunk, 'base64')),
+      onDone: () => {},
+    });
+    await waitForCondition(
+      () => server.getStreamId().length > 0 && server.hasSocket(),
+      2_000,
+      'TTS stream ready'
+    );
+
+    const startedAt = Date.now();
+    server.sendAudio(1_000, 0x44);
+    await waitForCondition(
+      () => audioChunks.length === 1,
+      400,
+      'tiny first packet coalesce flush'
+    );
+    assert.equal(audioChunks[0]?.byteLength, 1_000);
+    assert.ok(
+      Date.now() - startedAt < 400,
+      'tiny first packet must flush after at most 20ms rather than pcmCoalesceMaxWaitMs'
+    );
+  } finally {
+    client.close();
+    clearWarmSonioxTtsPoolForTests();
+    await server.close();
   }
 });

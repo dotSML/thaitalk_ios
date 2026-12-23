@@ -1153,3 +1153,43 @@ test('waitForSonioxVoiceReady survives transient poll errors, resets consecutive
     }
   );
 });
+
+test('waitForSonioxVoiceReady ramps the first three pending polls at <= 300ms before using pollIntervalMs', async () => {
+  let calls = 0;
+
+  await withMockServer(
+    (_req, res) => {
+      calls += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'voice_fast_ramp',
+          name: 'fast-ramp',
+          models: [
+            {
+              model: 'tts-rt-v2',
+              status: calls < 2 ? 'processing' : 'ready',
+            },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const startedAt = Date.now();
+      const ready = await waitForSonioxVoiceReady({
+        apiKey: 'sx_key',
+        voiceId: 'voice_fast_ramp',
+        baseUrl,
+        timeoutMs: 3_000,
+        pollIntervalMs: 1_200,
+      });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(ready, true);
+      assert.equal(calls, 2);
+      assert.ok(
+        elapsedMs < 800,
+        `Expected fast-ramp readiness well under 800ms, got ${elapsedMs}ms`
+      );
+    }
+  );
+});

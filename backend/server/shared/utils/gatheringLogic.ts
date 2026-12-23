@@ -52,6 +52,7 @@ const PITCH_MAX_HZ = 340;
 const PITCH_VOICED_RMS_MIN = 0.012;
 const FACE_TO_FACE_CLONE_SPEECH_RMS_MIN = 0.008;
 const FACE_TO_FACE_MAX_CLONE_ATTEMPTS = 2;
+const GATHERING_MAX_CLONE_ATTEMPTS = 2;
 const PITCH_FRAME_SECONDS = 0.03;
 const PITCH_HOP_SECONDS = 0.015;
 const PITCH_MAX_FRAMES = 240;
@@ -634,11 +635,13 @@ interface InternalSpeakerState {
   enrollmentChunks: Buffer[];
   enrollmentBytes: number;
   enrollmentDurationMs: number;
+  attempts: number;
 }
 
 export interface GatheringSpeakerRegistryOptions {
   maxClonedSpeakers?: number;
   cloneMinSpeechMs?: number;
+  maxCloneAttempts?: number;
   now?: () => number;
 }
 
@@ -669,6 +672,7 @@ function getSonioxPoolForGender(gender: SpeakerGender): readonly string[] {
 export class GatheringSpeakerRegistry {
   private readonly maxClonedSpeakers: number;
   private cloneMinSpeechMs: number;
+  private readonly maxCloneAttempts: number;
   private readonly now: () => number;
   private readonly speakers = new Map<string, InternalSpeakerState>();
   private nextOrdinal = 0;
@@ -689,6 +693,12 @@ export class GatheringSpeakerRegistry {
         ? Math.round(options.cloneMinSpeechMs)
         : GATHERING_CLONE_MIN_SPEECH_MS;
     this.now = options.now ?? (() => Date.now());
+    this.maxCloneAttempts =
+      typeof options.maxCloneAttempts === 'number' &&
+      Number.isFinite(options.maxCloneAttempts) &&
+      options.maxCloneAttempts > 0
+        ? Math.max(1, Math.floor(options.maxCloneAttempts))
+        : GATHERING_MAX_CLONE_ATTEMPTS;
   }
 
   setCloneMinSpeechMs(ms: number): void {
@@ -816,6 +826,7 @@ export class GatheringSpeakerRegistry {
       enrollmentChunks: [],
       enrollmentBytes: 0,
       enrollmentDurationMs: 0,
+      attempts: 0,
     };
     this.speakers.set(speakerId, entry);
     return { entry, created: true };
@@ -854,8 +865,10 @@ export class GatheringSpeakerRegistry {
     const validSampleRate =
       Number.isFinite(sampleRate) && sampleRate >= 4000 ? sampleRate : 16000;
     const evenBytes = pcm.byteLength - (pcm.byteLength % 2);
+    const speechBearing =
+      evenBytes > 0 && isSpeechBearingPcm16(pcm, evenBytes);
 
-    if (evenBytes > 0) {
+    if (speechBearing) {
       const chunkDurationMs = (evenBytes / 2 / validSampleRate) * 1000;
       entry.speechDurationMs += chunkDurationMs;
 
@@ -1026,7 +1039,7 @@ export class GatheringSpeakerRegistry {
     const normalized = this.normalizeSpeakerId(speakerId);
     const entry = this.speakers.get(normalized);
     if (!entry) return false;
-    if (entry.voiceStatus === 'cloning' || entry.voiceStatus === 'cloned') {
+    if (entry.voiceStatus !== 'preset') {
       return false;
     }
     if (this.countActiveClones() >= this.maxClonedSpeakers) {
@@ -1057,8 +1070,10 @@ export class GatheringSpeakerRegistry {
     const normalized = this.normalizeSpeakerId(speakerId);
     const entry = this.speakers.get(normalized);
     if (!entry) return false;
+    entry.attempts += 1;
     entry.clonedVoiceId = undefined;
-    entry.voiceStatus = 'failed';
+    entry.voiceStatus =
+      entry.attempts < this.maxCloneAttempts ? 'preset' : 'failed';
     entry.enrollmentChunks = [];
     entry.enrollmentBytes = 0;
     entry.enrollmentDurationMs = 0;

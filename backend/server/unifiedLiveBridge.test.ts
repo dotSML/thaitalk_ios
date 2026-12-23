@@ -5651,7 +5651,7 @@ test('Gathering Mode textOnly defers voice cloning until voice output is enabled
   }
 });
 
-test('Gathering Mode deferred clone failure increments gatheringCloneFails and marks speaker failed', async () => {
+test('Gathering Mode deferred clone failure increments gatheringCloneFails and returns speaker to preset for one retry', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const harness = await createGatheringSttHarness();
   const enrollCalls: string[] = [];
@@ -5729,11 +5729,16 @@ test('Gathering Mode deferred clone failure increments gatheringCloneFails and m
 
     controller.onVoiceOutputUpdate(false);
     assert.deepEqual(enrollCalls, ['1']);
-    assert.ok(
-      speakerEvents.some(
-        (s) => s.speakerId === '1' && s.voiceStatus === 'failed'
-      ),
-      'Expected failed speaker profile after enrollSpeakerVoice returned false'
+    const lastSpeakerEvent = speakerEvents[speakerEvents.length - 1];
+    assert.equal(
+      lastSpeakerEvent?.speakerId,
+      '1',
+      'Expected speaker 1 retry profile after enrollSpeakerVoice returned false'
+    );
+    assert.equal(
+      lastSpeakerEvent?.voiceStatus,
+      'preset',
+      'Expected first clone failure to return speaker to preset for one retry'
     );
     const stats = controller.getUsageStats?.();
     assert.ok(stats);

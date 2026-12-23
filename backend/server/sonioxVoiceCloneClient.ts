@@ -18,6 +18,8 @@ const DEFAULT_DELETE_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_CLONES = 6;
 const CLONE_UPLOAD_SAMPLE_RATE = 16_000;
 const MAX_CONSECUTIVE_POLL_ERRORS = 3;
+const INITIAL_FAST_POLL_INTERVAL_MS = 300;
+const INITIAL_FAST_POLL_ATTEMPTS = 3;
 const MAX_VOICE_NAME_LENGTH = 128;
 const MAX_ERROR_BODY_CHARS = 2_048;
 const FALLBACK_VOICE_NAME = 'ephemeral-voice';
@@ -512,6 +514,7 @@ export async function waitForSonioxVoiceReady(
 
     const deadline = Date.now() + timeoutMs;
     let consecutiveErrors = 0;
+    let pollCount = 0;
 
     while (true) {
       if (params.signal?.aborted) {
@@ -556,7 +559,12 @@ export async function waitForSonioxVoiceReady(
         return false;
       }
 
-      const sleepMs = Math.min(pollIntervalMs, deadline - Date.now());
+      const fastPollActive = pollCount < INITIAL_FAST_POLL_ATTEMPTS;
+      pollCount += 1;
+      const baseSleepMs = fastPollActive
+        ? Math.min(pollIntervalMs, INITIAL_FAST_POLL_INTERVAL_MS)
+        : pollIntervalMs;
+      const sleepMs = Math.min(baseSleepMs, deadline - Date.now());
       if (sleepMs <= 0) {
         return false;
       }

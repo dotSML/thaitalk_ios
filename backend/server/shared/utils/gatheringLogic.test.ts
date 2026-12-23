@@ -252,9 +252,9 @@ test('GatheringSpeakerRegistry assigns distinct voices, refines gender from pitc
   assert.equal(r7.readyForClone, false);
   assert.equal(reg.markCloning('7'), false);
 
-  // If Speaker 6 fails cloning, slot opens up for Speaker 7!
+  // If Speaker 6 fails cloning, slot opens up for Speaker 7 and Speaker 6 returns to preset for one retry!
   assert.equal(reg.markCloneFailed('6'), true);
-  assert.equal(reg.getProfile('6')?.voiceStatus, 'failed');
+  assert.equal(reg.getProfile('6')?.voiceStatus, 'preset');
   assert.equal(reg.getProfile('6')?.clonedVoiceId, undefined);
   assert.equal(reg.markCloning('7'), true);
 
@@ -523,4 +523,77 @@ test('FaceToFaceVoiceCloneTracker retries a failed clone once on fresh speech th
   );
   assert.equal(afterSecondFailure.readyForClone, false);
   assert.equal(tracker.markCloning('f2f-th'), false);
+});
+
+test('GatheringSpeakerRegistry ignores near-silent PCM chunks and only accumulates speech-bearing audio', () => {
+  const reg = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 1000 });
+
+  // Pure silence and faint noise below RMS 0.008 are ignored without diluting enrollment
+  const silent = reg.recordSpeakerSpeech(
+    '1',
+    Buffer.alloc(16000 * 2),
+    16000
+  );
+  assert.equal(silent.readyForClone, false);
+  assert.equal(silent.profile.speechDurationMs, 0);
+
+  const faint = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(180, 1000, 16000, 0.005),
+    16000
+  );
+  assert.equal(faint.readyForClone, false);
+  assert.equal(faint.profile.speechDurationMs, 0);
+  assert.deepEqual(reg.getCloneReadySpeakers(), []);
+
+  // Voiced audio alone reaches the 1s threshold; silence contributed zero bytes
+  const firstHalf = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(180, 500, 16000),
+    16000
+  );
+  assert.equal(firstHalf.readyForClone, false);
+  const secondHalf = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(180, 500, 16000),
+    16000
+  );
+  assert.equal(secondHalf.readyForClone, true);
+  assert.equal(secondHalf.enrollmentPcm?.byteLength, 1000 * 32);
+});
+
+test('GatheringSpeakerRegistry retries a failed clone once on fresh speech then fails permanently', () => {
+  const reg = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 1000 });
+  const voiced = () => synthVoicedPcm16(120, 1000, 16000);
+
+  const first = reg.recordSpeakerSpeech('1', voiced(), 16000);
+  assert.equal(first.readyForClone, true);
+  assert.equal(reg.markCloning('1'), true);
+  assert.equal(reg.markCloneFailed('1'), true);
+  assert.equal(reg.getProfile('1')?.voiceStatus, 'preset');
+  assert.equal(reg.getProfile('1')?.clonedVoiceId, undefined);
+  assert.deepEqual(reg.getCloneReadySpeakers(), []);
+
+  // Fresh speech after the first failure retriggers enrollment
+  const retry = reg.recordSpeakerSpeech('1', voiced(), 16000);
+  assert.equal(retry.readyForClone, true);
+  assert.equal(reg.markCloning('1'), true);
+  assert.equal(reg.markCloneFailed('1'), true);
+  assert.equal(reg.getProfile('1')?.voiceStatus, 'failed');
+
+  // Second failure is permanent and ignores future speech
+  const afterSecondFailure = reg.recordSpeakerSpeech('1', voiced(), 16000);
+  assert.equal(afterSecondFailure.readyForClone, false);
+  assert.equal(reg.markCloning('1'), false);
+
+  // maxCloneAttempts is configurable
+  const singleAttempt = new GatheringSpeakerRegistry({
+    cloneMinSpeechMs: 1000,
+    maxCloneAttempts: 1,
+  });
+  const once = singleAttempt.recordSpeakerSpeech('1', voiced(), 16000);
+  assert.equal(once.readyForClone, true);
+  assert.equal(singleAttempt.markCloning('1'), true);
+  assert.equal(singleAttempt.markCloneFailed('1'), true);
+  assert.equal(singleAttempt.getProfile('1')?.voiceStatus, 'failed');
 });

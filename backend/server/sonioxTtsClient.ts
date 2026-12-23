@@ -29,6 +29,8 @@ const SONIOX_TTS_MAX_CONCURRENT_STREAMS = 5;
  */
 const SONIOX_TTS_MIN_EMIT_PCM_BYTES = 4_800;
 const SONIOX_TTS_PCM_COALESCE_MAX_WAIT_MS = 60;
+const SONIOX_TTS_FIRST_EMIT_PCM_BYTES = 1_920;
+const SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS = 20;
 const SONIOX_TTS_RETRY_MAX_ELAPSED_MS = 3_000;
 export const SONIOX_TTS_WARM_POOL_IDLE_TTL_MS = 90_000;
 const MAX_WARM_SONIOX_TTS_SOCKETS = 1;
@@ -1047,6 +1049,21 @@ export class SonioxTtsWebSocketClient {
       evenLen === combined.length ? combined : combined.subarray(0, evenLen);
     stream.pcmBuffers.push(aligned);
     stream.pcmBufferedBytes += aligned.length;
+
+    if (!stream.receivedAudio) {
+      if (stream.pcmBufferedBytes >= SONIOX_TTS_FIRST_EMIT_PCM_BYTES) {
+        this.flushPcmChunks(stream, true);
+      } else if (!stream.pcmFlushTimer) {
+        stream.pcmFlushTimer = setTimeout(() => {
+          stream.pcmFlushTimer = null;
+          this.flushPcmChunks(stream, true);
+        }, Math.min(
+          this.pcmCoalesceMaxWaitMs,
+          SONIOX_TTS_FIRST_COALESCE_MAX_WAIT_MS
+        ));
+      }
+      return;
+    }
 
     if (stream.pcmBufferedBytes >= SONIOX_TTS_MIN_EMIT_PCM_BYTES) {
       this.flushPcmChunks(stream, false);
