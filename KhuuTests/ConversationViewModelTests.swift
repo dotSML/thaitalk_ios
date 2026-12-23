@@ -4023,11 +4023,12 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.api.ttsRequests.count, 2)
         XCTAssertNil(env.api.ttsRequests.last?.voiceId)
 
-        // Toggling back on must reuse the earlier cloned-voice cache entry.
+        // Toggling back on must reuse the earlier cloned-voice cache entry (no 3rd request).
         vm.settings.useSavedEnVoice = true
         await vm.replayTurn(enToTh, slow: false)
         XCTAssertEqual(env.api.ttsRequests.count, 2)
-        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+        XCTAssertEqual(env.api.ttsRequests.first?.voiceId, "v_me")
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
 
         // TH source respects useSavedThVoice independently.
         vm.settings.useSavedThVoice = false

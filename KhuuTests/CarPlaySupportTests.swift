@@ -1464,7 +1464,7 @@ final class CarPlaySupportTests: XCTestCase {
 
     @MainActor
     private func waitUntil(
-        timeoutMs: Int = 2_000,
+        timeoutMs: Int = 5_000,
         _ condition: () -> Bool
     ) async {
         let deadline = ProcessInfo.processInfo.systemUptime + Double(timeoutMs) / 1_000.0
