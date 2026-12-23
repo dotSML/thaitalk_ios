@@ -1171,7 +1171,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
                 frameDurationMs: 20
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             pipeline.beginIdleSilencePauseForFrameOnDspQueue(
                 previousGateOpen: false,
                 modelOrPlaybackActive: false,

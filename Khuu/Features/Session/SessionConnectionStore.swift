@@ -387,8 +387,8 @@ public final class SessionConnectionStore {
 
     private func resolveEffectiveStt(for model: LiveModelId, gatheringMode: Bool) -> LiveSttBackend {
         let currentSettings = settings
-        guard model.supportsSttSelection else { return currentSettings.liveStt }
         if gatheringMode { return .sonioxSttRtV6 }
+        guard model.supportsSttSelection else { return currentSettings.liveStt }
         guard let caps = capabilities, !caps.sttBackends.isEmpty else { return currentSettings.liveStt }
         if let current = caps.sttBackends.first(where: { $0.id == currentSettings.liveStt }), current.available {
             return currentSettings.liveStt

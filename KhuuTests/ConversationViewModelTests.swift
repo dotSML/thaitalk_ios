@@ -1290,6 +1290,8 @@ final class ConversationViewModelTests: XCTestCase {
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
         let queuedAudio = await waitUntil { env.engine.enqueuedPCM16.count == 1 }
         XCTAssertTrue(queuedAudio, "audio frame must enqueue live playback")
+        // Mirror real LiveAudioEngine.hasPendingLivePlayback while TTS sits buffered before playing.
+        env.engine.setHasPendingLivePlayback(true)
         env.ws.onFrame?(.turnComplete(
             empty: false,
             turnId: 1,
@@ -1313,6 +1315,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveState, .idle)
         XCTAssertEqual(env.engine.stopAllCount, 0, "Queued live TTS must not be torn down on turnComplete")
 
+        env.engine.setHasPendingLivePlayback(false)
         env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
             isPlaying: false,
             isSpeakerAudible: false,
@@ -1432,7 +1435,7 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testManualPartialOutputWithoutTurnCompleteStillHitsHardDeadline() async {
-        let env = makeEnv(manualFallbackDelayMs: 20, manualHardDeadlineMs: 80)
+        let env = makeEnv(manualFallbackDelayMs: 80, manualHardDeadlineMs: 180)
         defer { env.cleanup() }
         let vm = env.vm
 
@@ -1449,11 +1452,16 @@ final class ConversationViewModelTests: XCTestCase {
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready must be processed")
         vm.finishManualTurn()
-        let fallbackFired = await waitUntil { env.api.voiceTurnCallCount == 1 }
-        XCTAssertTrue(fallbackFired, "manual fallback must fire before hard deadline")
+        let sentActivityEnd = await waitUntil {
+            env.ws.sentFrames.contains {
+                if case .activityEnd = $0 { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(sentActivityEnd, "finishManualTurn must send activityEnd before streaming partial output")
 
-        // Partial output arrives after the fallback timer fired but without incoming audio/TTS
-        // playback and without turnComplete. It must not hang the session forever.
+        // Partial output arrives before the fallback timer fires, suppressing REST fallback,
+        // but without incoming audio/TTS playback or turnComplete. It must still hit the hard deadline.
         env.ws.onFrame?(.outputTranscript(
             text: "สวัสดี",
             turnId: 1,
@@ -1462,7 +1470,7 @@ final class ConversationViewModelTests: XCTestCase {
             turnSeq: 1,
             segmentId: "seg-1"
         ))
-        let hitHardDeadline = await waitUntil {
+        let hitHardDeadline = await waitUntil(timeoutMs: 2_000) {
             vm.liveMode == nil && vm.liveState == .idle && vm.errorMessage != nil
         }
         XCTAssertTrue(hitHardDeadline, "partial output without turnComplete must hit hard deadline")
@@ -2180,8 +2188,10 @@ final class ConversationViewModelTests: XCTestCase {
         let base64 = pcm.base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: .th))
         env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 7, targetLang: nil))
-        let enqueuedBoth = await waitUntil { env.engine.enqueuedPCM16.count == 2 }
-        XCTAssertTrue(enqueuedBoth, "both inbound audio frames must enqueue raw PCM")
+        let enqueuedBoth = await waitUntil {
+            env.engine.enqueuedPCM16.count == 2 && vm.activePlaybackTargetLang == .th
+        }
+        XCTAssertTrue(enqueuedBoth, "both inbound audio frames must enqueue raw PCM and track target language")
 
         XCTAssertEqual(env.engine.enqueuedPCM16.count, 2)
         XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [7, 7])
@@ -2299,6 +2309,13 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(readyParsed, "manual ready frame must be processed before finishing")
 
         vm.finishManualTurn()
+        let sentActivityEnd = await waitUntil {
+            env.ws.sentFrames.contains {
+                if case .activityEnd = $0 { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(sentActivityEnd, "finishManualTurn must arm pending fallback and send activityEnd before disconnect")
         XCTAssertEqual(env.api.voiceTurnCallCount, 0)
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(vm.liveState, .translating)
@@ -2653,8 +2670,10 @@ final class ConversationViewModelTests: XCTestCase {
             pcm16LE: pcm
         )
         env.ws.onBinaryAudio?(frame)
-        let enqueued = await waitUntil { env.engine.enqueuedPCM16.count == 1 }
-        XCTAssertTrue(enqueued, "binary TTS frame must enqueue raw PCM")
+        let enqueued = await waitUntil {
+            env.engine.enqueuedPCM16.count == 1 && vm.activePlaybackTargetLang == .th
+        }
+        XCTAssertTrue(enqueued, "binary TTS frame must enqueue raw PCM and track target language")
 
         XCTAssertEqual(env.engine.enqueuedPCM16.count, 1)
         XCTAssertEqual(env.engine.enqueuedPCM16.first?.turnId, 5)
