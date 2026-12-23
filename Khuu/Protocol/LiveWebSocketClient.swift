@@ -556,7 +556,7 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         forceReconnect(reason: .userRequested)
     }
 
-    private struct ForceReconnectPlan {
+    private struct ForceReconnectPlan: Sendable {
         let deferredSeconds: Double?
         let options: LiveSessionStartOptions?
         let generation: UInt64

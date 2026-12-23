@@ -1833,6 +1833,8 @@ export async function connectUnifiedLiveBridge(
       tone: currentTone,
       enSpeakerName: params.enSpeakerName,
       thSpeakerName: params.thSpeakerName,
+      speakerGender: currentEnGender,
+      relationshipPreset: currentPartnerProfile?.relationshipPreset,
       recentContext: params.recentContext,
       speakerMemory: currentSpeakerMemory,
       sampleRate: inputSampleRate,
