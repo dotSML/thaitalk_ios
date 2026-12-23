@@ -1134,7 +1134,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
         )
         var config = AudioCaptureConfig()
         config.turnMode = "auto"
-        config.isSonixIdlePauseEligible = true
+        config.isSonioxIdlePauseEligible = true
         config.idleSilencePauseMs = 40
 
         // Actual frame duration drives elapsed time (25ms x 2 = 50ms >= 40ms).

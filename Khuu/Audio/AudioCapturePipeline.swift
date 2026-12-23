@@ -472,7 +472,7 @@ final class AudioCapturePipeline: @unchecked Sendable {
         }
         if previousGateOpen {
             let idlePauseEligible = config.turnMode == "auto"
-                && config.isSonixIdlePauseEligible
+                && config.isSonioxIdlePauseEligible
                 && config.idleSilencePauseMs > 0
             if idlePauseEligible {
                 continuousClosedGateSilenceMs += safeFrameMs
