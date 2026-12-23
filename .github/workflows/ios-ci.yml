@@ -38,6 +38,16 @@ on:
         required: false
         default: false
         type: boolean
+      macos_runner:
+        description: "GitHub-hosted macOS runner label (switch if arm64 pool is saturated)"
+        required: false
+        default: macos-26-intel
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
@@ -50,13 +60,13 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build & Unsigned IPA (macos-26 / Xcode 26)
+    name: Build & Unsigned IPA (${{ inputs.macos_runner || 'macos-26-intel' }} / Xcode 26)
     # Release commits pushed to main only need verify-linux; the immediate
     # workflow_dispatch publishing run performs the macOS build/test so both
     # never compete for the macOS runner pool. Tag pushes and normal pushes
     # still build here.
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message || '', 'chore(release):')) }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 45
     permissions:
       contents: read
