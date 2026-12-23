@@ -34,6 +34,7 @@ public struct CenterControlSpineView: View {
     public let hasTurns: Bool
     public let hapticsEnabled: Bool
     public let keepScreenAwake: Bool
+    public let supportsToneAndMemory: Bool
     private let copy: SpineCopy
 
     public let onCycleTone: () -> Void
@@ -81,7 +82,8 @@ public struct CenterControlSpineView: View {
         onOpenServerSettings: @escaping () -> Void,
         onClearTurns: @escaping () -> Void,
         keepScreenAwake: Bool = false,
-        onToggleKeepScreenAwake: @escaping () -> Void = {}
+        onToggleKeepScreenAwake: @escaping () -> Void = {},
+        supportsToneAndMemory: Bool = true
     ) {
         self.mainLang = mainLang
         self.partnerLang = partnerLang
@@ -103,6 +105,7 @@ public struct CenterControlSpineView: View {
         self.hasTurns = hasTurns
         self.hapticsEnabled = hapticsEnabled
         self.keepScreenAwake = keepScreenAwake
+        self.supportsToneAndMemory = supportsToneAndMemory
         self.copy = SpineCopy.make(
             mainLang: mainLang,
             tone: tone,
@@ -387,8 +390,15 @@ public struct CenterControlSpineView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: tone) { _, _ in hapticsEnabled }
+        .disabled(!supportsToneAndMemory)
+        .opacity(supportsToneAndMemory ? 1.0 : 0.45)
+        .sensoryFeedback(.selection, trigger: tone) { _, _ in hapticsEnabled && supportsToneAndMemory }
         .accessibilityLabel(copy.toneAria)
+        .accessibilityValue(
+            supportsToneAndMemory
+                ? ""
+                : PaneCopy.make(pane: mainLang, partner: partnerLang).toneAndMemoryUnsupportedNotice
+        )
     }
 
     private func voiceButton(width: CGFloat = 36) -> some View {

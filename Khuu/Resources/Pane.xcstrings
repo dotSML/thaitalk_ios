@@ -1348,19 +1348,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Distinct voice"
+            "value": "Preset voice"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eraldi hääl"
+            "value": "Eelvalitud hääl"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เสียงแยกเฉพาะ"
+            "value": "เสียงพรีเซ็ต"
           }
         }
       }
@@ -2888,19 +2888,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "In CarPlay and on the Lock Screen, Khuu mirrors live translations via Live Activity and the Khuu Live CarPlay Widget (add it in Settings → General → CarPlay → Widgets), and automatically switches to CarPlay audio when connected."
+            "value": "In CarPlay and on the Lock Screen, Khuu mirrors live translations via the Live Activity and the Khuu Live CarPlay Widget (add it in Settings → General → CarPlay → Widgets). This toggle controls both; CarPlay audio switches automatically when connected."
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "CarPlay’s ja lukustuskuval peegeldab Khuu otsetõlkeid Live Activity ja suure Khuu Live vidina kaudu (lisa: Seaded → Üldine → CarPlay → Vidinad) ning lülitub ühendamisel automaatselt CarPlay helile."
+            "value": "CarPlay’s ja lukustuskuval peegeldab Khuu otsetõlkeid Live Activity ja suure Khuu Live vidina kaudu (lisa: Seaded → Üldine → CarPlay → Vidinad). See lüliti juhib mõlemat; CarPlay heli lülitub ühendamisel automaatselt."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "ใน CarPlay และหน้าจอล็อก Khuu จะแสดงคำแปลสดผ่าน Live Activity และวิดเจ็ตใหญ่ Khuu Live (เพิ่มได้ใน การตั้งค่า → ทั่วไป → CarPlay → วิดเจ็ต) และสลับไปใช้ระบบเสียง CarPlay อัตโนมัติเมื่อเชื่อมต่อ"
+            "value": "ใน CarPlay และหน้าจอล็อก Khuu จะแสดงคำแปลสดผ่าน Live Activity และวิดเจ็ตใหญ่ Khuu Live (เพิ่มได้ใน การตั้งค่า → ทั่วไป → CarPlay → วิดเจ็ต) สวิตช์นี้ควบคุมทั้งสองอย่าง และระบบเสียง CarPlay จะสลับอัตโนมัติเมื่อเชื่อมต่อ"
           }
         }
       }
@@ -2932,19 +2932,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keep Screen Awake"
+            "value": "Keep Screen Awake While Idle"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hoia ekraan ärkvel"
+            "value": "Hoia ekraan ärkvel ka ooterežiimis"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เปิดหน้าจอค้างไว้"
+            "value": "เปิดหน้าจอค้างไว้ขณะไม่สนทนา"
           }
         }
       }
@@ -3240,19 +3240,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Fastest direct streaming — prioritizes speed over tone & gender prompts"
+            "value": "Fastest direct streaming — skips register polish, polite particles, tone, and speaker memory"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Kiireim otsevoog — eelistab kiirust tooni ja soo juhiste ees"
+            "value": "Kiireim otsene voog — jätab vahele registrikorrektsiooni, viisakusosakesed, tooni ja kõneleja mälu"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "แปลตรงไวที่สุด — เน้นความเร็วสูงสุด (ไม่ปรับโทนหรือคำลงท้ายเพศ)"
+            "value": "สตรีมตรงไวที่สุด — ข้ามการปรับโทน คำลงท้ายสุภาพ โทนเสียง และความจำผู้พูด"
           }
         }
       }
@@ -3262,19 +3262,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox direct captions + schema-locked Gemini 3.5 Flash-Lite register polish guarded deterministically (default)"
+            "value": "Recommended default: Soniox direct captions + schema-locked Gemini 3.5 Flash-Lite register polish guarded deterministically"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox otsevool + Gemini 3.5 Flash-Lite registrikorrektsioon Guardrailiga (vaikimisi)"
+            "value": "Soovitatud vaikevalik: Soniox otsevool + skeemiga lukustatud Gemini 3.5 Flash-Lite registrikorrektsioon deterministliku kaitsega"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox ตรง + Gemini 3.5 Flash-Lite ปรับโทนแบบตรวจ Guardrail (ค่าเริ่มต้น)"
+            "value": "ค่าเริ่มต้นที่แนะนำ: คำบรรยายตรง Soniox + Gemini 3.5 Flash-Lite ปรับโทนตามบริบทพร้อม Guardrail แบบกำหนดผลได้"
           }
         }
       }
@@ -3284,19 +3284,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox stt-rt-v6 — zero-drift direct streaming with no added commentary"
+            "value": "Fastest direct streaming — skips register polish, polite particles, tone, and speaker memory"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox stt-rt-v6 — otsene reaalaja tõlge ilma lisaselgitusteta"
+            "value": "Kiireim otsene voog — jätab vahele registrikorrektsiooni, viisakusosakesed, tooni ja kõneleja mälu"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "Soniox stt-rt-v6 — แปลตรงแบบเรียลไทม์ ไม่มีการเติมคำอธิบาย"
+            "value": "สตรีมตรงไวที่สุด — ข้ามการปรับโทน คำลงท้ายสุภาพ โทนเสียง และความจำผู้พูด"
           }
         }
       }
@@ -3504,19 +3504,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lowest latency"
+            "value": "Lowest latency — skips register polish, polite particles, tone & speaker memory"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Väikseim viivitus"
+            "value": "Väikseim viive — jätab vahele registrikorrektsiooni, viisakusosakesed, tooni ja kõneleja mälu"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "หน่วงต่ำสุด"
+            "value": "หน่วงต่ำสุด — ข้ามการปรับโทน คำลงท้ายสุภาพ โทนเสียง และความจำผู้พูด"
           }
         }
       }
@@ -3548,19 +3548,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deep nuance"
+            "value": "Recommended default — register polish + guardrails"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sügavam nüanss"
+            "value": "Soovitatud vaikevalik — registrikorrektsioon + piirangud"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เข้าใจลึกซึ้ง"
+            "value": "ค่าเริ่มต้นที่แนะนำ — ปรับโทนตามบริบท + การตรวจ Guardrail"
           }
         }
       }
@@ -3680,19 +3680,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Simultaneous Speech requires a Soniox translator (Fast or Pro)."
+            "value": "Simultaneous Speech requires a Soniox translator (Fast, Pro, or Direct)."
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sünkroonkõne vajab Sonioxi tõlkijat (Kiire või Pro)."
+            "value": "Sünkroonkõne vajab Sonioxi tõlkijat (Kiire, Pro või Direct)."
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "โหมดพูดแปลพร้อมผู้พูดใช้ได้เฉพาะระบบแปล Soniox (ไว หรือ โปร)"
+            "value": "โหมดพูดแปลพร้อมผู้พูดใช้ได้เฉพาะระบบแปล Soniox (ไว, โปร หรือ Direct)"
           }
         }
       }
@@ -6025,6 +6025,1128 @@
           "stringUnit": {
             "state": "translated",
             "value": "ตาเธอแล้ว · แตะเพื่อพูด"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.recommendedBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soovitatav"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "แนะนำ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceBuiltInNoMatchNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in voice model — voice matching and cloning do not apply."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sisseehitatud häälemudel — häälesobitus ja kloonimine ei kehti."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โมเดลเสียงในตัว — การจับคู่เสียงและการโคลนเสียงไม่มีผล"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceAutoMatchGeminiHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox preset matching only applies to Soniox voices"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Soniox eelvalitud häälte sobivus kehtib ainult Soniox häälte puhul"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การจับคู่เสียงพรีเซ็ต Soniox ใช้ได้กับเสียง Soniox เท่านั้น"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceCloningSonioxTtsNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloned voices always speak through Soniox TTS, even when Gemini 3.8 TTS is selected."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kloonitud hääled kõlavad alati Soniox TTS-i kaudu, ka siis, kui Gemini 3.8 TTS on valitud."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่โคลนแล้วจะเล่นผ่าน Soniox TTS เสมอ แม้เลือก Gemini 3.8 TTS ไว้"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.voiceModeCloningAndMatchHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice cloning and preset matching on: Saved Voices or cloned voices speak first; preset matching picks studio voices for any other speaker."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine ja eelseade sobivus sees: salvestatud või kloonitud hääled kõnelevad esimesena; eelseade sobivus valib ülejäänud kõnelejatele stuudiohääled."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โคลนเสียงและการจับคู่พรีเซ็ตเปิดอยู่: เสียงที่บันทึกไว้หรือเสียงที่โคลนแล้วจะพูดก่อน ส่วนการจับคู่พรีเซ็ตจะเลือกเสียงสตูดิโอให้ผู้พูดคนอื่น"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.toneAndMemoryUnsupportedNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This model skips register polish, tone, polite particles, scene/glossary hints, and speaker memory. Choose Pro for full register polish."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See mudel jätab vahele registrikorrektsiooni, tooni, viisakusosakesed, stseeni/sõnastiku vihjed ja kõneleja mälu. Täieliku registrikorrektsiooni jaoks vali Pro."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โมเดลนี้ข้ามการปรับโทนตามบริบท โทนเสียง คำลงท้ายสุภาพ คำใบ้ฉาก/อภิธานศัพท์ และความจำผู้พูด เลือก Pro เพื่อการปรับโทนเต็มรูปแบบ"
+          }
+        }
+      }
+    },
+    "pane.liveSettings.keepScreenAwakeHint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keeps the screen awake even while idle between sessions; active live sessions already stay awake."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hoia ekraan ärkvel ka sessioonidevahelisel ooterežiimil; aktiivsed otsesessioonid jäävad juba ärkvele."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เปิดหน้าจอค้างไว้แม้อยู่ในช่วง idle ระหว่างเซสชัน เซสชันสดที่ทำงานอยู่จะเปิดหน้าจอค้างไว้อยู่แล้ว"
+          }
+        }
+      }
+    },
+    "pane.gathering.voiceFailed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice failed"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääl ebaõnnestus"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงล้มเหลว"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHintNoVoiceMatch.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak English one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Külalised räägivad inglise keeles kordamööda — tõlgitud vastused kasutavad vaikimisi hääli (automaatsobivus ja kloonimine on väljas). Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผู้พูดรับเชิญพูดภาษาอังกฤษทีละคน — คำแปลจะใช้เสียงเริ่มต้น (ปิดการจับคู่เสียงอัตโนมัติและการโคลนเสียง) ผู้พูดไทยพูดได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHintNoVoiceMatch.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak Estonian one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Külalised räägivad eesti keeles kordamööda — tõlgitud vastused kasutavad vaikimisi hääli (automaatsobivus ja kloonimine on väljas). Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผู้พูดรับเชิญพูดภาษาเอสโตเนียทีละคน — คำแปลจะใช้เสียงเริ่มต้น (ปิดการจับคู่เสียงอัตโนมัติและการโคลนเสียง) ผู้พูดไทยพูดได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHintTextOnly.partnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak English one at a time — translations appear as text. The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Külalised räägivad inglise keeles kordamööda — tõlked kuvatakse tekstina. Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผู้พูดรับเชิญพูดภาษาอังกฤษทีละคน — คำแปลจะแสดงเป็นข้อความ ผู้พูดไทยพูดได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.gathering.emptyHintTextOnly.partnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guests speak Estonian one at a time — translations appear as text. The Thai speaker can talk anytime hands-free."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Külalised räägivad eesti keeles kordamööda — tõlked kuvatakse tekstina. Tai rääkija saab rääkida igal ajal käed-vabalt."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ผู้พูดรับเชิญพูดภาษาเอสโตเนียทีละคน — คำแปลจะแสดงเป็นข้อความ ผู้พูดไทยพูดได้ตลอดแบบแฮนด์ฟรี"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Voices"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääled"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.savedBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกแล้ว"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.savedOffBadge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved · Off"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud · Väljas"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกแล้ว · ปิด"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSlotTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (speaks Thai)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (räägib tai keeles)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (พูดภาษาไทย)"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSlotTitleEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (speaks English)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (räägib inglise keeles)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (พูดภาษาอังกฤษ)"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSlotTitleEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (speaks Estonian)"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (räägib eesti keeles)"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (พูดภาษาเอสโตเนีย)"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSubtitleOn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses your voice from turn #1"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kasutab sinu häält esimesest lausest alates"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงของคุณตั้งแต่เทิร์นแรก"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSubtitleOff": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved voice is off — turns use the default or matched voice instead."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääl on väljas — laused kasutavad vaikimisi või sobitatud häält."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้ปิดอยู่ — เทิร์นจะใช้เสียงเริ่มต้นหรือเสียงที่จับคู่แทน"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSubtitleCloningOff": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved voice is off while Voice cloning is turned off."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääl on väljas, kui hääle kloonimine on välja lülitatud."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้ปิดอยู่ขณะปิดฟีเจอร์โคลนเสียง"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSubtitleNotEnrolledAuto": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enrolled — uses auto-match after ~5s"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pole salvestatud — kasutab automaatsobivust umbes 5 s pärast"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยังไม่ได้บันทึก — จะจับคู่เสียงอัตโนมัติหลังประมาณ 5 วินาที"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.partnerSubtitleNotEnrolledDefault": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enrolled — uses default voices"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pole salvestatud — kasutab vaikimisi hääli"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยังไม่ได้บันทึก — ใช้เสียงเริ่มต้น"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSubtitleOn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses this saved voice from turn #1"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kasutab seda salvestatud häält esimesest lausest alates"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงที่บันทึกไว้นี้ตั้งแต่เทิร์นแรก"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSubtitleOff": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved voice is off — turns use the default or matched voice instead."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääl on väljas — laused kasutavad vaikimisi või sobitatud häält."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้ปิดอยู่ — เทิร์นจะใช้เสียงเริ่มต้นหรือเสียงที่จับคู่แทน"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSubtitleCloningOff": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved voice is off while Voice cloning is turned off."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääl on väljas, kui hääle kloonimine on välja lülitatud."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้ปิดอยู่ขณะปิดฟีเจอร์โคลนเสียง"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.thSubtitleNotEnrolled": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enrolled — uses a matched or cloned voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pole salvestatud — kasutab sobitatud või kloonitud häält"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยังไม่ได้บันทึก — ใช้เสียงที่จับคู่หรือโคลนแล้ว"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.previewAction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kuula"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ฟังตัวอย่าง"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.rerecordAction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-record"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta uuesti"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกใหม่"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.deleteAction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kustuta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ลบ"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.recordSampleAction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record 6s Sample"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta 6 s näidis"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกตัวอย่าง 6 วินาที"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.recordSampleAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record 6 second voice sample for %@"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvesta 6-sekundiline häälnäidis: %@"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "บันทึกตัวอย่างเสียง 6 วินาทีสำหรับ %@"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.useSavedVoiceAria": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use saved voice for %@"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kasuta salvestatud häält: %@"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ใช้เสียงที่บันทึกไว้สำหรับ %@"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.footerAutoLiveReplay": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved voices speak from turn #1 in Auto Live and Replay, and survive app reinstalls. Turn a saved voice off when talking to someone else to auto-clone or match their voice instead."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salvestatud hääled kõnelevad esimesest lausest alates automaatses otsetõlkes ja korduses ning jäävad rakenduse uuesti paigaldamisel alles. Kui räägid kellegi teisega, lülita salvestatud hääl välja, et tema hääl automaatselt kloonida või sobitada."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "เสียงที่บันทึกไว้จะพูดตั้งแต่เทิร์นแรกใน Auto Live และการเล่นซ้ำ และยังคงอยู่แม้ติดตั้งแอปใหม่ ปิดเสียงที่บันทึกไว้เมื่อคุยกับคนอื่นเพื่อให้โคลนหรือจับคู่เสียงของคนนั้นแทน"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.footerGatheringIgnored": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gathering mode ignores Saved Voices — guests use separate per-speaker voices."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kogunemisrežiim ei kasuta salvestatud hääli — külalised kasutavad igaüks eraldi häält."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "โหมด Gathering ไม่ใช้เสียงที่บันทึกไว้ — ผู้พูดแต่ละคนจะใช้เสียงแยกกัน"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.cloningOffNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice cloning is off — saved voices are not used until it is turned back on."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine on väljas — salvestatud hääli ei kasutata enne, kui see uuesti sisse lülitada."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การโคลนเสียงปิดอยู่ — เสียงที่บันทึกไว้จะไม่ถูกใช้จนกว่าจะเปิดอีกครั้ง"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.cloningUnavailableNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice cloning is not configured on the server right now."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine pole serveris praegu seadistatud."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ขณะนี้เซิร์ฟเวอร์ยังไม่ได้ตั้งค่าการโคลนเสียง"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.stopLiveToRecordNotice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Live session to record a new voice sample."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata otsesessioon, et uus häälnäidis salvestada."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดเซสชันสดก่อนจึงจะบันทึกตัวอย่างเสียงใหม่ได้"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.readyToSave": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to save"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Valmis salvestama"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พร้อมบันทึก"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.keepSpeaking": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep speaking..."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jätka rääkimist..."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดต่อไป..."
+          }
+        }
+      }
+    },
+    "pane.savedVoices.stopAndSave": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop & Save"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peata ja salvesta"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "หยุดและบันทึก"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.cancelAction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tühista"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยกเลิก"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.cloningVoiceStatus": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloning voice with Soniox..."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hääle kloonimine Sonioxiga..."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "กำลังโคลนเสียงด้วย Soniox..."
+          }
+        }
+      }
+    },
+    "pane.savedVoices.readingPromptPartnerEn": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read aloud naturally for 6–8 seconds: \"Hey! I'm recording my voice for Khuu so my Thai translations sound just like me from the very first word.\""
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loe loomulikult 6–8 sekundit: \"Tere! Salvestan oma hääle Khuu jaoks, et minu tai keele tõlked kõlaksid kohe esimesest sõnast minu moodi.\""
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อ่านออกเสียงตามธรรมชาติ 6–8 วินาที: \"สวัสดี กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลภาษาไทยฟังดูเหมือนเสียงฉันตั้งแต่คำแรก\""
+          }
+        }
+      }
+    },
+    "pane.savedVoices.readingPromptPartnerEt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loe loomulikult 6–8 sekundit: \"Tere! Salvestan oma hääle Khuu jaoks, et minu tai keele tõlked kõlaksid kohe esimesest sõnast minu moodi.\""
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loe loomulikult 6–8 sekundit: \"Tere! Salvestan oma hääle Khuu jaoks, et minu tai keele tõlked kõlaksid kohe esimesest sõnast minu moodi.\""
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "อ่านออกเสียงตามธรรมชาติ 6–8 วินาที: \"Tere! กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลภาษาไทยฟังดูเหมือนเสียงฉันตั้งแต่คำแรก\""
+          }
+        }
+      }
+    },
+    "pane.savedVoices.readingPromptThaiMale": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีครับ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Räägi loomulikult 6–8 sekundit: \"สวัสดีครับ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีครับ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        }
+      }
+    },
+    "pane.savedVoices.readingPromptThaiFemale": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีค่ะ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Räägi loomulikult 6–8 sekundit: \"สวัสดีค่ะ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีค่ะ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+          }
+        }
+      }
+    },
+    "pane.savedVoices.deleteDialogTitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete saved voice?"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kustutan salvestatud hääle?"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ลบเสียงที่บันทึกไว้หรือไม่?"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.deleteDialogMessagePartner": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This removes your cloned voice from the server. You can record a new sample anytime."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See eemaldab sinu kloonitud hääle serverist. Uue näidise saad igal ajal salvestada."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การดำเนินการนี้จะลบเสียงที่โคลนของคุณออกจากเซิร์ฟเวอร์ คุณสามารถบันทึกตัวอย่างใหม่ได้ตลอดเวลา"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.deleteDialogMessageTh": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This removes your partner's cloned voice from the server. You can record a new sample anytime."
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See eemaldab sinu partneri kloonitud hääle serverist. Uue näidise saad igal ajal salvestada."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "การดำเนินการนี้จะลบเสียงที่โคลนของคู่สนทนาออกจากเซิร์ฟเวอร์ คุณสามารถบันทึกตัวอย่างใหม่ได้ตลอดเวลา"
+          }
+        }
+      }
+    },
+    "pane.savedVoices.deleteDialogConfirm": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Saved Voice"
+          }
+        },
+        "et": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kustuta salvestatud hääl"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ลบเสียงที่บันทึกไว้"
           }
         }
       }

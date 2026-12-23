@@ -51,6 +51,14 @@ public struct FaceToFaceScreen: View {
         vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil
     }
 
+    private var effectiveModelSupportsToneAndMemory: Bool {
+        vm.settings.effectiveLiveModel(capabilities: vm.sessionConnection.capabilities).supportsToneAndMemory
+    }
+
+    private var engineSummary: String {
+        vm.settings.engineSummary(capabilities: vm.sessionConnection.capabilities)
+    }
+
     public var body: some View {
         let resolvedActiveTurns = resolveActiveTurnsOnce()
         GeometryReader { geo in
@@ -215,7 +223,7 @@ public struct FaceToFaceScreen: View {
             partnerLang: vm.settings.partnerLanguage,
             tone: vm.settings.defaultTone,
             autoPlayAudio: vm.settings.autoPlayAudio,
-            engineSummary: vm.settings.engineSummary(),
+            engineSummary: engineSummary,
             liveState: vm.sessionConnection.liveState,
             isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
             isManualBusy: isManualBusy,
@@ -240,7 +248,8 @@ public struct FaceToFaceScreen: View {
             onOpenServerSettings: onOpenServerSettings,
             onClearTurns: { showClearConfirm = true },
             keepScreenAwake: vm.settings.keepScreenAwake,
-            onToggleKeepScreenAwake: { vm.toggleKeepScreenAwake() }
+            onToggleKeepScreenAwake: { vm.toggleKeepScreenAwake() },
+            supportsToneAndMemory: effectiveModelSupportsToneAndMemory
         )
     }
 
@@ -248,7 +257,7 @@ public struct FaceToFaceScreen: View {
         SpineCopy.make(
             mainLang: bottomLang,
             tone: vm.settings.defaultTone,
-            engineSummary: vm.settings.engineSummary(),
+            engineSummary: engineSummary,
             isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
             isLiveMuted: vm.sessionConnection.isMicMuted,
             voiceEnabled: vm.settings.autoPlayAudio
@@ -385,7 +394,8 @@ public struct FaceToFaceScreen: View {
             },
             onEnsurePhonetic: { turn in
                 vm.ensurePhonetic(for: turn)
-            }
+            },
+            supportsToneAndMemory: effectiveModelSupportsToneAndMemory
         )
     }
 

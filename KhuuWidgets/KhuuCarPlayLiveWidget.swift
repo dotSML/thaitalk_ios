@@ -173,7 +173,8 @@ private struct KhuuCarPlayBigWidgetView: View {
 
     private var statusText: String {
         if entry.isStale { return "ENDED" }
-        guard let payload = entry.payload, payload.isSessionActive else { return "READY" }
+        guard let payload = entry.payload else { return "READY" }
+        guard payload.isSessionActive else { return "ENDED" }
         return payload.state.isMuted ? "MUTED" : payload.state.statusLabel.uppercased()
     }
 
@@ -442,6 +443,7 @@ private struct KhuuCarPlayBigWidgetView: View {
 
     private var idleHero: some View {
         let fittedPhrase = KhuuLiveActivityAttributes.ContentState.tailFit(lastTranslatedPhrase, maxChars: 72)
+        let isEndedSession = entry.isStale || (entry.payload.map { !$0.isSessionActive } ?? false)
         let titleColor: Color = entry.isStale
             ? KhuuCarPalette.mutedText
             : KhuuCarPalette.tealBright.opacity(0.9)
@@ -468,7 +470,7 @@ private struct KhuuCarPlayBigWidgetView: View {
                 )
             } else {
                 KhuuWidgetText(
-                    "Tap Start Live to translate",
+                    isEndedSession ? "Session ended · Tap to start again" : "Tap Start Live to translate",
                     size: 14,
                     weight: .medium,
                     color: KhuuCarPalette.mutedText,

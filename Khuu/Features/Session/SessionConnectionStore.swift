@@ -180,18 +180,11 @@ public final class SessionConnectionStore {
         capabilities = caps
     }
 
-    /// Effective model for the next session/start snapshot. Falls back to the server's
-    /// default only for the current option snapshot when the user's choice is unavailable.
+    /// Effective model for the next session/start snapshot, resolved through the shared
+    /// `UserSettings.effectiveLiveModel(capabilities:)` helper (availability + Gathering
+    /// forced LLM fallback) without permanently overwriting the user's saved choice.
     func resolveEffectiveModel() -> LiveModelId {
-        let requested = settings.liveModel
-        guard let caps = capabilities, !caps.models.isEmpty else { return requested }
-        if requested == .appleOffline {
-            return settings.partnerLanguage == .et ? caps.defaultModel : requested
-        }
-        if let current = caps.models.first(where: { $0.id == requested }), current.available {
-            return requested
-        }
-        return caps.defaultModel
+        settings.effectiveLiveModel(capabilities: capabilities)
     }
 
     /// Effective TTS backend for the next session/start snapshot, preserving the user's
@@ -413,7 +406,10 @@ public final class SessionConnectionStore {
         let effectiveModel: LiveModelId
         let effectiveTts: LiveTtsBackend
         let requestedModel: LiveModelId = currentSettings.liveModel
-        let resolvedModel = resolveEffectiveModel()
+        let resolvedModel = currentSettings.effectiveLiveModel(
+            capabilities: capabilities,
+            gatheringActive: false
+        )
         let resolvedTts = resolveEffectiveTts()
         if isGatheringSession && !resolvedModel.supportsGathering {
             effectiveModel = capabilities?.defaultProModel ?? .sonioxGeminiPolish

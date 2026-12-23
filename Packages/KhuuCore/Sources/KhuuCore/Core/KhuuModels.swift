@@ -201,6 +201,16 @@ public enum LiveModelId: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    /// Whether the translator honors tone register, polite particles, scene/glossary
+    /// hints, and speaker memory. Matches backend `supportsToneAndMemory`: Fast
+    /// (`soniox_sts_v6`) and Direct (`soniox-direct`) skip polish and memory.
+    public var supportsToneAndMemory: Bool {
+        switch self {
+        case .sonioxStsV6, .sonioxDirect: return false
+        default: return true
+        }
+    }
+
     public var supportsSimultaneousSpeech: Bool {
         switch self {
         case .sonioxStsV6, .sonioxGeminiPolish, .sonioxDirect: return true
@@ -264,12 +274,17 @@ public enum LiveSttBackend: String, CaseIterable, Codable, Sendable, Identifiabl
 }
 
 public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable {
+    case pro
     case fast
     case haiku
     case regular
-    case pro
 
     public var id: String { rawValue }
+
+    /// Pro is the #1 recommended default preset: register polish + deterministic guardrails.
+    public static var recommended: LivePresetId { .pro }
+
+    public var isRecommended: Bool { self == .pro }
 
     public var label: String {
         switch self {
@@ -282,10 +297,10 @@ public enum LivePresetId: String, CaseIterable, Codable, Sendable, Identifiable 
 
     public var subtitle: String {
         switch self {
-        case .fast: return "Zero-drift Soniox direct"
+        case .fast: return "Lowest latency — skips register polish, polite particles, tone & speaker memory"
         case .haiku: return "Ultra-fast AI"
         case .regular: return "Dedicated expressive interpreter"
-        case .pro: return "Schema-locked register polish"
+        case .pro: return "Recommended default — register polish + guardrails"
         }
     }
 
@@ -1128,21 +1143,58 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(useSavedThVoice, forKey: .useSavedThVoice)
     }
 
-    public func engineSummary() -> String {
-        let base: String
-        if !liveModel.supportsTtsSelection {
-            base = liveModel.fullLabel
-        } else if (liveModel == .sonioxDirect || liveModel == .sonioxStsV6),
-                  liveTts == .sonioxTtsRtV2 {
-            base = liveModel.fullLabel
+    /// Resolves the translator model that will actually serve the next session.
+    ///
+    /// Applies server-capability availability fallback and, when Gathering mode is active
+    /// (`gatheringActive` defaults to `gatheringMode`), upgrades unsupported saved models
+    /// to the server's Pro model (`defaultProModel ?? .sonioxGeminiPolish`) without
+    /// overwriting the user's 2-person preference.
+    public func effectiveLiveModel(capabilities: LiveCapabilities? = nil) -> LiveModelId {
+        effectiveLiveModel(capabilities: capabilities, gatheringActive: gatheringMode)
+    }
+
+    public func effectiveLiveModel(
+        capabilities: LiveCapabilities?,
+        gatheringActive: Bool
+    ) -> LiveModelId {
+        let resolved: LiveModelId
+        if let caps = capabilities, !caps.models.isEmpty {
+            if liveModel == .appleOffline {
+                resolved = partnerLanguage == .et ? caps.defaultModel : liveModel
+            } else if let current = caps.models.first(where: { $0.id == liveModel }), current.available {
+                resolved = liveModel
+            } else {
+                resolved = caps.defaultModel
+            }
         } else {
-            base = "\(liveModel.shortLabel) · \(liveTts.label)"
+            resolved = liveModel
+        }
+        if gatheringActive && !resolved.supportsGathering {
+            return capabilities?.defaultProModel ?? .sonioxGeminiPolish
+        }
+        return resolved
+    }
+
+    public func engineSummary() -> String {
+        engineSummary(capabilities: nil)
+    }
+
+    public func engineSummary(capabilities: LiveCapabilities?) -> String {
+        let effectiveModel = effectiveLiveModel(capabilities: capabilities)
+        let base: String
+        if !effectiveModel.supportsTtsSelection {
+            base = effectiveModel.fullLabel
+        } else if (effectiveModel == .sonioxDirect || effectiveModel == .sonioxStsV6),
+                  liveTts == .sonioxTtsRtV2 {
+            base = effectiveModel.fullLabel
+        } else {
+            base = "\(effectiveModel.shortLabel) · \(liveTts.label)"
         }
         var summary = base
-        if liveModel.supportsSttSelection && liveStt != .sonioxSttRtV6 {
+        if effectiveModel.supportsSttSelection && liveStt != .sonioxSttRtV6 {
             summary = "\(summary) · \(liveStt.shortLabel)"
         }
-        if simultaneousSpeech && liveModel.supportsSimultaneousSpeech && autoPlayAudio {
+        if simultaneousSpeech && effectiveModel.supportsSimultaneousSpeech && autoPlayAudio {
             summary = "\(summary) · Live Speak"
         }
         return summary

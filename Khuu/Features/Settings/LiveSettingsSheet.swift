@@ -26,6 +26,20 @@ public struct LiveSettingsSheet: View {
 
     private var isLiveLocked: Bool { vm.sessionConnection.liveState != .idle }
 
+    /// Actual translator model for the next session, including Gathering-mode
+    /// forced LLM translator and server-capability availability fallback.
+    private var effectiveModel: LiveModelId {
+        vm.settings.effectiveLiveModel(capabilities: vm.sessionConnection.capabilities)
+    }
+
+    private var supportsToneAndMemory: Bool {
+        effectiveModel.supportsToneAndMemory
+    }
+
+    private var supportsTtsSelection: Bool {
+        effectiveModel.supportsTtsSelection
+    }
+
     private var matchingPreset: LivePresetId? {
         LivePresetId.allCases.first { preset in
             preset.liveModel == vm.settings.liveModel &&
@@ -33,9 +47,21 @@ public struct LiveSettingsSheet: View {
         }
     }
 
+    private var hasAnySavedVoice: Bool {
+        [vm.settings.savedEnVoiceId, vm.settings.savedThVoiceId].contains { raw in
+            !(raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        }
+    }
+
     private var voiceModeHint: String {
+        guard supportsTtsSelection else { return "" }
+        let autoMatchApplies = vm.settings.voiceAutoMatch && vm.settings.liveTts != .gemini38Tts
+        if vm.settings.voiceCloningEnabled && autoMatchApplies {
+            return ls.voiceModeCloningAndMatchHint
+        }
         if vm.settings.voiceCloningEnabled { return ls.voiceModeCloningHint }
-        if vm.settings.voiceAutoMatch { return ls.voiceModePresetMatchHint }
+        if autoMatchApplies { return ls.voiceModePresetMatchHint }
+        if vm.settings.liveTts == .gemini38Tts { return "" }
         return ls.voiceModeAmericanDefaultHint
     }
 
@@ -106,7 +132,7 @@ public struct LiveSettingsSheet: View {
                     Section {
                         KhuuAlertBanner(
                             tone: .info,
-                            message: ls.gatheringTranslatorNotice(LiveModelId.gemini4Helium.shortLabel)
+                            message: ls.gatheringTranslatorNotice(effectiveModel.shortLabel)
                         )
                     }
                     .listRowInsets(EdgeInsets())
@@ -127,9 +153,22 @@ public struct LiveSettingsSheet: View {
                                 applyPreset(preset)
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
+                                    HStack(spacing: 4) {
                                         Text(ls.presets[preset] ?? preset.label)
                                             .font(.subheadline.weight(.bold))
+                                            .lineLimit(1)
+                                        if preset.isRecommended {
+                                            Text(ls.recommendedBadge)
+                                                .font(.caption2.weight(.bold))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.75)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    (selected ? Color.white.opacity(0.22) : Tw.violet600.opacity(0.14)),
+                                                    in: Capsule()
+                                                )
+                                        }
                                         Spacer()
                                         if selected {
                                             Image(systemName: "checkmark.circle.fill")
@@ -210,6 +249,9 @@ public struct LiveSettingsSheet: View {
                                         .opacity(selected ? 0.85 : 0.72)
 
                                     HStack(spacing: 4) {
+                                        if model == .sonioxGeminiPolish {
+                                            KhuuPill(ls.recommendedBadge, foreground: KhuuTheme.violetText(colorScheme), background: Tw.violet600.opacity(0.14))
+                                        }
                                         if model.isExperimental {
                                             KhuuPill(ls.experimentalBadge, foreground: KhuuTheme.warningText(colorScheme), background: Tw.amber500.opacity(0.15))
                                         }
@@ -316,7 +358,7 @@ public struct LiveSettingsSheet: View {
 
                 // Voice (TTS) with capability availability check
                 Section {
-                    if vm.settings.liveModel.supportsTtsSelection {
+                    if supportsTtsSelection {
                         HStack(spacing: 8) {
                             ForEach(LiveTtsBackend.allCases) { tts in
                                 let selected = vm.settings.liveTts == tts
@@ -348,52 +390,70 @@ public struct LiveSettingsSheet: View {
                             }
                         }
                         .padding(.vertical, 2)
+
+                        Toggle(isOn: $vm.settings.voiceAutoMatch) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(copy.gathering.autoMatchVoices)
+                                let autoMatchHint = vm.settings.liveTts == .gemini38Tts
+                                    ? ls.voiceAutoMatchGeminiHint
+                                    : ls.voiceAutoMatchSubtitle
+                                Text(autoMatchHint)
+                                    .font(.caption)
+                                    .foregroundStyle(vm.settings.liveTts == .gemini38Tts ? KhuuTheme.warningText(colorScheme) : .secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .thaiTextIfNeeded(autoMatchHint, lineSpacing: 3)
+                            }
+                        }
+                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio || vm.settings.liveTts == .gemini38Tts)
+                        .onChange(of: vm.settings.voiceAutoMatch) { _, _ in vm.persistSettings() }
+
+                        Toggle(isOn: $vm.settings.voiceCloningEnabled) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ls.voiceCloningLabel)
+                                Text(ls.voiceCloningSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .thaiTextIfNeeded(ls.voiceCloningSubtitle, lineSpacing: 3)
+                            }
+                        }
+                        .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
+                        .onChange(of: vm.settings.voiceCloningEnabled) { _, _ in vm.persistSettings() }
+
+                        if vm.settings.voiceCloningEnabled && vm.settings.liveTts == .gemini38Tts {
+                            Text(ls.voiceCloningSonioxTtsNotice)
+                                .font(.caption)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(ls.voiceCloningSonioxTtsNotice, lineSpacing: 3)
+                        }
                     } else {
                         LabeledContent(ls.voiceLabel, value: builtInVoiceLabel)
+                        Text(ls.voiceBuiltInNoMatchNotice)
+                            .font(.caption)
+                            .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .thaiTextIfNeeded(ls.voiceBuiltInNoMatchNotice, lineSpacing: 3)
                     }
-
-                    Toggle(isOn: $vm.settings.voiceAutoMatch) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(copy.gathering.autoMatchVoices)
-                            Text(ls.voiceAutoMatchSubtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .thaiTextIfNeeded(ls.voiceAutoMatchSubtitle, lineSpacing: 3)
-                        }
-                    }
-                    .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
-                    .onChange(of: vm.settings.voiceAutoMatch) { _, _ in vm.persistSettings() }
-
-                    Toggle(isOn: $vm.settings.voiceCloningEnabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(ls.voiceCloningLabel)
-                            Text(ls.voiceCloningSubtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .thaiTextIfNeeded(ls.voiceCloningSubtitle, lineSpacing: 3)
-                        }
-                    }
-                    .disabled(isLiveLocked || !vm.settings.autoPlayAudio)
-                    .onChange(of: vm.settings.voiceCloningEnabled) { _, _ in vm.persistSettings() }
                 } header: {
                     Text(ls.voiceLabel)
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
-                        if vm.settings.liveModel.supportsTtsSelection {
+                        if supportsTtsSelection {
                             if let hint = ls.voiceHints[vm.settings.liveTts] {
                                 Text(hint).thaiTextIfNeeded(hint, lineSpacing: 3)
+                            }
+                            if !voiceModeHint.isEmpty {
+                                Text(voiceModeHint).thaiTextIfNeeded(voiceModeHint, lineSpacing: 3)
                             }
                         } else {
                             Text(builtInVoiceHint).thaiTextIfNeeded(builtInVoiceHint, lineSpacing: 3)
                         }
-                        Text(voiceModeHint).thaiTextIfNeeded(voiceModeHint, lineSpacing: 3)
                     }
                 }
 
                 // Saved Voices (persistent Soniox voice cloning)
-                if vm.settings.voiceCloningEnabled {
+                if supportsTtsSelection && (vm.settings.voiceCloningEnabled || hasAnySavedVoice) {
                     SavedVoicesSectionView(vm: vm, isLiveLocked: isLiveLocked)
                 }
 
@@ -404,6 +464,8 @@ public struct LiveSettingsSheet: View {
                             Text(copy.scenePresets[scene] ?? scene.label).tag(scene)
                         }
                     }
+                    .disabled(!supportsToneAndMemory)
+                    .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                     .onChange(of: vm.settings.scenePreset) { _, _ in vm.persistSettings() }
 
                     Picker(copy.pausePacingLabel, selection: $vm.settings.pausePacing) {
@@ -442,13 +504,21 @@ public struct LiveSettingsSheet: View {
                                 scheduleGlossaryPersist()
                             }
                     }
+                    .disabled(!supportsToneAndMemory)
+                    .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                 } header: {
                     Text(ls.contextSectionLabel)
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
+                        if !supportsToneAndMemory {
+                            Text(copy.toneAndMemoryUnsupportedNotice)
+                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(copy.toneAndMemoryUnsupportedNotice, lineSpacing: 3)
+                        }
                         Text(ls.simultaneousSpeechHint)
                             .thaiTextIfNeeded(ls.simultaneousSpeechHint, lineSpacing: 3)
-                        if !vm.settings.liveModel.supportsSimultaneousSpeech {
+                        if !effectiveModel.supportsSimultaneousSpeech {
                             Text(ls.simultaneousSonioxOnlyNotice)
                                 .foregroundStyle(KhuuTheme.warningText(colorScheme))
                                 .thaiTextIfNeeded(ls.simultaneousSonioxOnlyNotice, lineSpacing: 3)
@@ -486,8 +556,17 @@ public struct LiveSettingsSheet: View {
 
                     Toggle(ls.hapticCuesLabel, isOn: $vm.settings.hapticsEnabled)
                         .onChange(of: vm.settings.hapticsEnabled) { _, _ in vm.persistSettings() }
-                    Toggle(ls.keepScreenAwakeLabel, isOn: $vm.settings.keepScreenAwake)
-                        .onChange(of: vm.settings.keepScreenAwake) { _, _ in vm.persistSettings() }
+                    Toggle(isOn: $vm.settings.keepScreenAwake) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ls.keepScreenAwakeLabel)
+                            Text(ls.keepScreenAwakeHint)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .thaiTextIfNeeded(ls.keepScreenAwakeHint, lineSpacing: 3)
+                        }
+                    }
+                    .onChange(of: vm.settings.keepScreenAwake) { _, _ in vm.persistSettings() }
                     Toggle(ls.liveActivityLabel, isOn: $vm.settings.carPlayLiveActivityEnabled)
                         .onChange(of: vm.settings.carPlayLiveActivityEnabled) { _, _ in vm.persistSettings() }
                     Toggle(ls.autoCarProfileLabel, isOn: $vm.settings.autoCarAudioProfile)
@@ -599,13 +678,13 @@ public struct LiveSettingsSheet: View {
     private var isManualTurnMode: Bool { vm.sessionConnection.liveMode == "manual" }
 
     private var canUseSimultaneousSpeech: Bool {
-        vm.settings.liveModel.supportsSimultaneousSpeech && vm.settings.autoPlayAudio
+        effectiveModel.supportsSimultaneousSpeech && vm.settings.autoPlayAudio
     }
 
     private var showsSimultaneousPolishNotice: Bool {
         vm.settings.simultaneousSpeech
             && canUseSimultaneousSpeech
-            && (vm.settings.liveModel == .sonioxGeminiPolish || vm.settings.liveTts == .gemini38Tts)
+            && (effectiveModel == .sonioxGeminiPolish || vm.settings.liveTts == .gemini38Tts)
     }
 
     private var effectiveStt: LiveSttBackend {
@@ -647,7 +726,7 @@ public struct LiveSettingsSheet: View {
     }
 
     private var sonioxRequiredForCurrentSettings: Bool {
-        let model = vm.settings.liveModel
+        let model = effectiveModel
         if model.providerForDisplay == .soniox { return true }
         if model.supportsSttSelection && effectiveStt == .sonioxSttRtV6 { return true }
         if model.supportsTtsSelection && vm.settings.liveTts == .sonioxTtsRtV2 { return true }

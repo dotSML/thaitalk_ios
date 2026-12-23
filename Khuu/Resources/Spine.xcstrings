@@ -424,19 +424,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keep Screen Awake"
+            "value": "Keep Screen Awake While Idle"
           }
         },
         "et": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hoia ekraan ärkvel"
+            "value": "Hoia ekraan ärkvel ka ooterežiimis"
           }
         },
         "th": {
           "stringUnit": {
             "state": "translated",
-            "value": "เปิดหน้าจอค้างไว้"
+            "value": "เปิดหน้าจอค้างไว้ขณะไม่สนทนา"
           }
         }
       }

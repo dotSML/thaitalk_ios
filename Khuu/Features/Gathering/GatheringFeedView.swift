@@ -186,13 +186,20 @@ public struct GatheringFeedView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .thaiTextIfNeeded(copy.gathering.emptyTitle, lineSpacing: 3, relativeTo: .headline)
 
-            Text(copy.gathering.emptyHint)
+            let emptyHintText: String = {
+                if !vm.settings.autoPlayAudio { return copy.gathering.emptyHintTextOnly }
+                if vm.settings.voiceAutoMatch || vm.settings.voiceCloningEnabled {
+                    return copy.gathering.emptyHint
+                }
+                return copy.gathering.emptyHintNoVoiceMatch
+            }()
+            Text(emptyHintText)
                 .font(.caption)
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
-                .thaiTextIfNeeded(copy.gathering.emptyHint, lineSpacing: 3, relativeTo: .caption)
+                .thaiTextIfNeeded(emptyHintText, lineSpacing: 3, relativeTo: .caption)
         }
         .padding(24)
         .frame(maxWidth: 460)
@@ -227,12 +234,34 @@ public struct GatheringFeedView: View {
         let label = liveProfile?.displayName ?? turn.speakerLabel ?? copy.gathering.roomSpeakerFallback
         let voiceStatus = liveProfile?.voiceStatus ?? .preset
         let voiceOutputEnabled = vm.settings.autoPlayAudio
+        let voiceStatusLabel: String
+        let voiceStatusColor: Color
+        switch voiceStatus {
+        case .cloned:
+            voiceStatusLabel = copy.gathering.voiceStatusCloned
+            voiceStatusColor = KhuuTheme.successText(colorScheme)
+        case .cloning:
+            voiceStatusLabel = copy.gathering.matchingVoice
+            voiceStatusColor = KhuuTheme.violetText(colorScheme)
+        case .preset:
+            voiceStatusLabel = copy.gathering.distinctVoice
+            voiceStatusColor = KhuuTheme.secondaryText(colorScheme)
+        case .failed:
+            voiceStatusLabel = copy.gathering.voiceFailed
+            voiceStatusColor = KhuuTheme.dangerText(colorScheme)
+        }
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill((voiceOutputEnabled && voiceStatus == .cloned) ? Tw.emerald500 : speakerColor)
+                        .fill(
+                            voiceOutputEnabled
+                                ? (voiceStatus == .cloned
+                                    ? Tw.emerald500
+                                    : (voiceStatus == .failed ? KhuuTheme.dangerText(colorScheme) : speakerColor))
+                                : speakerColor
+                        )
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                     Text(label)
@@ -245,15 +274,11 @@ public struct GatheringFeedView: View {
                 .overlay(Capsule().stroke(speakerColor.opacity(0.3), lineWidth: 1))
 
                 if voiceOutputEnabled {
-                    if voiceStatus == .cloned {
-                        Text(copy.gathering.voiceMatched)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KhuuTheme.successText(colorScheme))
-                    } else if voiceStatus == .cloning {
-                        Text(copy.gathering.matchingVoice)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KhuuTheme.violetText(colorScheme))
-                    }
+                    Text(voiceStatusLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(voiceStatusColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
 
                 Spacer()

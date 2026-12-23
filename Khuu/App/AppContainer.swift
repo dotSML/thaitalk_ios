@@ -379,32 +379,29 @@ public final class AppContainer {
             self.handleAppIntentAction(action)
         }
         KhuuLiveActivityActionBus.shared.onAction = { [weak self] action in
-            guard let self, self.screenMode != .walkie else { return false }
+            guard let self else { return false }
             switch action {
             case .startLive:
                 guard !self.sessionConnection.isAutoLiveActive else { return false }
+                self.prepareForExternalStartLive()
                 Task { @MainActor [weak self] in
                     await self?.conversationVM.startAutoLive()
                 }
             case .toggleMute:
-                guard self.sessionConnection.isAutoLiveActive else { return false }
+                guard self.screenMode != .walkie, self.sessionConnection.isAutoLiveActive else { return false }
                 self.conversationVM.toggleMute()
             case .replayLast:
-                guard self.sessionConnection.liveMode != nil else { return false }
+                guard self.screenMode != .walkie, self.sessionConnection.liveMode != nil else { return false }
                 self.conversationVM.replayLastIncomingTurn()
             case .stopLive:
-                guard self.sessionConnection.liveMode != nil else { return false }
+                guard self.screenMode != .walkie, self.sessionConnection.liveMode != nil else { return false }
                 self.conversationVM.stopLiveSession()
             }
             return true
         }
         KhuuLiveActivityActionBus.shared.onStartLiveAsync = { [weak self] in
             guard let self else { return false }
-            if self.screenMode == .walkie {
-                self.returnToFaceToFace()
-            }
-            self.audioRoute.refreshRouteSnapshot()
-            self.audioRoute.syncAutoCarAudioProfileIfNeeded()
+            self.prepareForExternalStartLive()
             if !self.sessionConnection.isAutoLiveActive {
                 await self.conversationVM.startAutoLive()
             }
@@ -448,16 +445,25 @@ public final class AppContainer {
         )
     }
 
+    /// Shared preparation for external "Start Live" actions (Siri, Widget, CarPlay):
+    /// exits Walkie and Gathering back to Face-to-Face Live and refreshes the audio route
+    /// before `startAutoLive()` runs.
+    func prepareForExternalStartLive() {
+        if screenMode == .walkie {
+            returnToFaceToFace()
+        }
+        if conversationVM.settings.gatheringMode {
+            conversationVM.setGatheringMode(false)
+        }
+        screenMode = .faceToFace
+        audioRoute.refreshRouteSnapshot()
+        audioRoute.syncAutoCarAudioProfileIfNeeded()
+    }
+
     private func handleAppIntentAction(_ action: AppIntentLaunchCoordinator.PendingAction) {
         switch action {
         case .startLive:
-            if screenMode == .walkie {
-                returnToFaceToFace()
-            }
-            if conversationVM.settings.gatheringMode {
-                conversationVM.setGatheringMode(false)
-            }
-            screenMode = .faceToFace
+            prepareForExternalStartLive()
             if !sessionConnection.isAutoLiveActive {
                 Task { await conversationVM.startAutoLive() }
             }

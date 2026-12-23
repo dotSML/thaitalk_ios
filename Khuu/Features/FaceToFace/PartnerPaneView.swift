@@ -50,6 +50,7 @@ public struct PartnerPaneView: View {
     @Binding public var settings: UserSettings
     @Binding public var speakerMemory: SpeakerMemory
     @Binding public var draftText: String
+    public let supportsToneAndMemory: Bool
     public let onNeedsUprightEditing: () -> Void
 
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
@@ -137,7 +138,8 @@ public struct PartnerPaneView: View {
         uncertainConfidenceThreshold: Double = UncertainTextSegmenter.defaultConfidenceThreshold,
         checkingMeaningTurnId: String? = nil,
         onCheckMeaning: ((ConversationTurn) -> Void)? = nil,
-        onEnsurePhonetic: @escaping (ConversationTurn) -> Void = { _ in }
+        onEnsurePhonetic: @escaping (ConversationTurn) -> Void = { _ in },
+        supportsToneAndMemory: Bool = true
     ) {
         self.lang = lang
         self.partnerLanguage = partnerLanguage
@@ -201,6 +203,7 @@ public struct PartnerPaneView: View {
         self.onDismissHealth = onDismissHealth
         self.onSwitchToPtt = onSwitchToPtt
         self.onRequestClearConversation = onRequestClearConversation
+        self.supportsToneAndMemory = supportsToneAndMemory
     }
 
     private var displayedTurn: ConversationTurn? {
@@ -461,7 +464,8 @@ public struct PartnerPaneView: View {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88)) {
                     paneState.showProfileCard = false
                 }
-            }
+            },
+            supportsToneAndMemory: supportsToneAndMemory
         )
         .padding(16)
         .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))

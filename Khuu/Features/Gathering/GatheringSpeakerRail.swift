@@ -70,9 +70,10 @@ public struct GatheringSpeakerRail: View {
 
         let statusText: String = {
             switch speaker.voiceStatus {
-            case .cloned: return copy.gathering.voiceMatched
+            case .cloned: return copy.gathering.voiceStatusCloned
             case .cloning: return copy.gathering.matchingVoice
-            case .preset, .failed: return copy.gathering.distinctVoice
+            case .preset: return copy.gathering.distinctVoice
+            case .failed: return copy.gathering.voiceFailed
             }
         }()
 
@@ -80,7 +81,17 @@ public struct GatheringSpeakerRail: View {
             switch speaker.voiceStatus {
             case .cloned: return KhuuTheme.successText(colorScheme)
             case .cloning: return KhuuTheme.violetText(colorScheme)
-            case .preset, .failed: return baseColor
+            case .preset: return baseColor
+            case .failed: return KhuuTheme.dangerText(colorScheme)
+            }
+        }()
+
+        let dotColor: Color = {
+            switch speaker.voiceStatus {
+            case .cloned: return Tw.emerald500
+            case .failed: return KhuuTheme.dangerText(colorScheme)
+            case .cloning: return Tw.violet600
+            case .preset: return baseColor
             }
         }()
 
@@ -92,7 +103,7 @@ public struct GatheringSpeakerRail: View {
                     PulsingDot(color: Tw.violet600, size: 7)
                 } else {
                     Circle()
-                        .fill((isVoiceOutputEnabled && speaker.voiceStatus == .cloned) ? Tw.emerald500 : baseColor)
+                        .fill(isVoiceOutputEnabled ? dotColor : baseColor)
                         .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
                 }

@@ -2,6 +2,71 @@ import Foundation
 import KhuuCore
 import SwiftUI
 
+/// Pure Saved Voices presentation/lock rules, kept testable outside SwiftUI layout.
+enum SavedVoicesPresentation {
+    static func isSlotActive(
+        hasSavedVoice: Bool,
+        cloningEnabled: Bool,
+        slotEnabled: Bool
+    ) -> Bool {
+        hasSavedVoice && cloningEnabled && slotEnabled
+    }
+
+    static func badgeText(
+        hasSavedVoice: Bool,
+        cloningEnabled: Bool,
+        slotEnabled: Bool,
+        copy: PaneCopy
+    ) -> String {
+        isSlotActive(hasSavedVoice: hasSavedVoice, cloningEnabled: cloningEnabled, slotEnabled: slotEnabled)
+            ? copy.savedVoices.savedBadge
+            : copy.savedVoices.savedOffBadge
+    }
+
+    static func subtitle(
+        slot: SavedVoiceSlot,
+        hasSavedVoice: Bool,
+        cloningEnabled: Bool,
+        slotEnabled: Bool,
+        voiceAutoMatchEnabled: Bool,
+        copy: PaneCopy
+    ) -> String {
+        if hasSavedVoice {
+            if !cloningEnabled {
+                return slot == .partner
+                    ? copy.savedVoices.partnerSubtitleCloningOff
+                    : copy.savedVoices.thSubtitleCloningOff
+            }
+            if !slotEnabled {
+                return slot == .partner
+                    ? copy.savedVoices.partnerSubtitleOff
+                    : copy.savedVoices.thSubtitleOff
+            }
+            return slot == .partner
+                ? copy.savedVoices.partnerSubtitleOn
+                : copy.savedVoices.thSubtitleOn
+        }
+        if slot == .partner {
+            return voiceAutoMatchEnabled
+                ? copy.savedVoices.partnerSubtitleNotEnrolledAuto
+                : copy.savedVoices.partnerSubtitleNotEnrolledDefault
+        }
+        return copy.savedVoices.thSubtitleNotEnrolled
+    }
+
+    static func isSlotToggleDisabled(isLiveLocked: Bool, cloningEnabled: Bool) -> Bool {
+        isLiveLocked || !cloningEnabled
+    }
+
+    static func isDeleteDisabled(isLiveLocked: Bool, recorderBusy: Bool) -> Bool {
+        isLiveLocked || recorderBusy
+    }
+
+    static func isRerecordDisabled(isLiveLocked: Bool, recorderBusy: Bool) -> Bool {
+        isLiveLocked || recorderBusy
+    }
+}
+
 /// Settings section for persistent Soniox cloned voices ("Saved Voices").
 /// Records a short 16 kHz WAV sample, previews the clone, toggles it on/off for live
 /// translation, or deletes it. Recording is locked while a Live session owns the mic.
@@ -14,6 +79,12 @@ struct SavedVoicesSectionView: View {
     @State private var recorder = VoiceCloneRecorder()
     @State private var activeRecordingSlot: SavedVoiceSlot? = nil
     @State private var pendingDeleteSlot: SavedVoiceSlot? = nil
+
+    private var copy: PaneCopy {
+        PaneCopy.make(pane: vm.partnerLangCode, partner: vm.settings.partnerLanguage)
+    }
+
+    private var sv: PaneCopy.SavedVoicesCopy { copy.savedVoices }
 
     init(vm: ConversationViewModel, isLiveLocked: Bool) {
         self.vm = vm
@@ -39,7 +110,7 @@ struct SavedVoicesSectionView: View {
             }
         } header: {
             HStack(spacing: 6) {
-                Text("Saved Voices")
+                Text(sv.title)
                 if vm.isRefreshingSavedVoices {
                     ProgressView()
                         .controlSize(.mini)
@@ -47,15 +118,23 @@ struct SavedVoicesSectionView: View {
             }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-clone or match their voice instead.")
-                    .thaiTextIfNeeded("Saved voices speak from turn #1 in Live, Manual, and Replay, and survive app reinstalls. Turn Partner's saved voice off when talking to someone else to auto-clone or match their voice instead.", lineSpacing: 3)
-                if !vm.sonioxVoiceCloningAvailable {
-                    Text("Voice cloning is not configured on the server right now.")
+                let footerText = vm.settings.gatheringMode ? sv.footerGatheringIgnored : sv.footerAutoLiveReplay
+                Text(footerText)
+                    .thaiTextIfNeeded(footerText, lineSpacing: 3)
+                if !vm.settings.voiceCloningEnabled && hasAnySavedVoice {
+                    Text(sv.cloningOffNotice)
                         .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        .thaiTextIfNeeded(sv.cloningOffNotice, lineSpacing: 3)
+                }
+                if !vm.sonioxVoiceCloningAvailable {
+                    Text(sv.cloningUnavailableNotice)
+                        .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        .thaiTextIfNeeded(sv.cloningUnavailableNotice, lineSpacing: 3)
                 }
                 if isLiveLocked {
-                    Text("Stop Live session to record a new voice sample.")
+                    Text(sv.stopLiveToRecordNotice)
                         .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        .thaiTextIfNeeded(sv.stopLiveToRecordNotice, lineSpacing: 3)
                 }
             }
         }
@@ -68,22 +147,23 @@ struct SavedVoicesSectionView: View {
             pendingDeleteSlot = nil
         }
         .confirmationDialog(
-            deleteDialogTitle,
+            sv.deleteDialogTitle,
             isPresented: Binding(
                 get: { pendingDeleteSlot != nil },
                 set: { if !$0 { pendingDeleteSlot = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("Delete Saved Voice", role: .destructive) {
-                guard let slot = pendingDeleteSlot else {
+            Button(sv.deleteDialogConfirm, role: .destructive) {
+                guard let slot = pendingDeleteSlot, !isLiveLocked else {
                     pendingDeleteSlot = nil
                     return
                 }
                 pendingDeleteSlot = nil
                 Task { _ = await vm.deleteSavedVoice(slot: slot) }
             }
-            Button("Cancel", role: .cancel) {
+            .disabled(isLiveLocked)
+            Button(sv.cancelAction, role: .cancel) {
                 pendingDeleteSlot = nil
             }
         } message: {
@@ -91,6 +171,10 @@ struct SavedVoicesSectionView: View {
                 Text(deleteDialogMessage(for: slot))
             }
         }
+    }
+
+    private var hasAnySavedVoice: Bool {
+        hasSavedVoice(for: .partner) || hasSavedVoice(for: .th)
     }
 
     // MARK: - Slot rows
@@ -110,16 +194,25 @@ struct SavedVoicesSectionView: View {
                 }
                 Spacer(minLength: 8)
                 if hasSavedVoice(for: slot) {
+                    let isActive = isSlotActive(slot)
                     VStack(alignment: .trailing, spacing: 6) {
                         KhuuPill(
-                            "Saved",
-                            foreground: KhuuTheme.successText(colorScheme),
-                            background: KhuuTheme.successFill(colorScheme)
+                            isActive ? sv.savedBadge : sv.savedOffBadge,
+                            foreground: isActive
+                                ? KhuuTheme.successText(colorScheme)
+                                : KhuuTheme.secondaryText(colorScheme),
+                            background: isActive
+                                ? KhuuTheme.successFill(colorScheme)
+                                : KhuuTheme.elevatedSurface(colorScheme)
                         )
                         Toggle("", isOn: savedVoiceEnabledBinding(for: slot))
                             .labelsHidden()
                             .tint(KhuuTheme.teal)
-                            .accessibilityLabel("Use saved voice for \(title(for: slot))")
+                            .disabled(SavedVoicesPresentation.isSlotToggleDisabled(
+                                isLiveLocked: isLiveLocked,
+                                cloningEnabled: vm.settings.voiceCloningEnabled
+                            ))
+                            .accessibilityLabel(sv.useSavedVoiceAria(title(for: slot)))
                     }
                 }
             }
@@ -142,7 +235,7 @@ struct SavedVoicesSectionView: View {
     private func savedVoiceActions(for slot: SavedVoiceSlot) -> some View {
         HStack(spacing: 8) {
             actionButton(
-                title: "Preview",
+                title: sv.previewAction,
                 icon: "speaker.wave.2.fill",
                 tint: KhuuTheme.deepTeal,
                 showsProgress: vm.previewingVoiceSlot == slot,
@@ -152,21 +245,28 @@ struct SavedVoicesSectionView: View {
             }
 
             actionButton(
-                title: "Re-record",
+                title: sv.rerecordAction,
                 icon: "mic.fill",
                 tint: KhuuTheme.sapphire,
-                disabled: isLiveLocked || isRecorderBusy
+                disabled: SavedVoicesPresentation.isRerecordDisabled(
+                    isLiveLocked: isLiveLocked,
+                    recorderBusy: isRecorderBusy
+                )
             ) {
                 startRecording(for: slot)
             }
 
             actionButton(
-                title: "Delete",
+                title: sv.deleteAction,
                 icon: "trash",
                 tint: KhuuTheme.dangerRed,
                 showsProgress: vm.deletingVoiceSlot == slot,
-                disabled: isRecorderBusy
+                disabled: SavedVoicesPresentation.isDeleteDisabled(
+                    isLiveLocked: isLiveLocked,
+                    recorderBusy: isRecorderBusy
+                )
             ) {
+                guard !isLiveLocked else { return }
                 pendingDeleteSlot = slot
             }
         }
@@ -180,7 +280,7 @@ struct SavedVoicesSectionView: View {
             HStack(spacing: 6) {
                 Image(systemName: "mic.fill")
                     .font(.caption.weight(.semibold))
-                Text("Record 6s Sample")
+                Text(sv.recordSampleAction)
                     .font(.subheadline.weight(.semibold))
             }
             .frame(maxWidth: .infinity)
@@ -198,7 +298,7 @@ struct SavedVoicesSectionView: View {
         }
         .buttonStyle(.plain)
         .disabled(unavailable)
-        .accessibilityLabel("Record 6 second voice sample for \(title(for: slot))")
+        .accessibilityLabel(sv.recordSampleAria(title(for: slot)))
     }
 
     private func actionButton(
@@ -260,7 +360,7 @@ struct SavedVoicesSectionView: View {
                 Text("\(formatTime(elapsed)) / \(formatTime(VoiceCloneRecorder.maximumDurationSeconds))")
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(tint)
-                Text(minMet ? "Ready to save" : "Keep speaking...")
+                Text(minMet ? sv.readyToSave : sv.keepSpeaking)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                 Spacer(minLength: 0)
@@ -273,7 +373,7 @@ struct SavedVoicesSectionView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "stop.fill")
                             .font(.caption.weight(.semibold))
-                        Text("Stop & Save")
+                        Text(sv.stopAndSave)
                             .font(.caption.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
@@ -295,7 +395,7 @@ struct SavedVoicesSectionView: View {
                 Button {
                     cancelRecording()
                 } label: {
-                    Text("Cancel")
+                    Text(sv.cancelAction)
                         .font(.caption.weight(.semibold))
                         .frame(minWidth: 88, minHeight: 44)
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
@@ -346,7 +446,7 @@ struct SavedVoicesSectionView: View {
         HStack(spacing: 8) {
             ProgressView()
                 .controlSize(.small)
-            Text("Cloning voice with Soniox...")
+            Text(sv.cloningVoiceStatus)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
             Spacer(minLength: 0)
@@ -436,39 +536,61 @@ struct SavedVoicesSectionView: View {
         return slot == .partner ? "Your Voice" : "Partner's Voice"
     }
 
+    private func isSlotActive(_ slot: SavedVoiceSlot) -> Bool {
+        let slotEnabled: Bool
+        switch slot {
+        case .partner:
+            slotEnabled = vm.settings.useSavedEnVoice
+        case .th:
+            slotEnabled = vm.settings.useSavedThVoice
+        }
+        return SavedVoicesPresentation.isSlotActive(
+            hasSavedVoice: hasSavedVoice(for: slot),
+            cloningEnabled: vm.settings.voiceCloningEnabled,
+            slotEnabled: slotEnabled
+        )
+    }
+
     private func title(for slot: SavedVoiceSlot) -> String {
         switch slot {
         case .partner:
-            return "\(speakerName(for: slot)) (speaks Thai)"
+            return sv.partnerSlotTitle(speakerName(for: slot))
         case .th:
-            let langLabel = vm.settings.partnerLanguage == .et ? "Estonian" : "English"
-            return "\(speakerName(for: slot)) (speaks \(langLabel))"
+            let name = speakerName(for: slot)
+            return vm.settings.partnerLanguage == .et
+                ? sv.thSlotTitleEt(name)
+                : sv.thSlotTitleEn(name)
         }
     }
 
     private func subtitle(for slot: SavedVoiceSlot) -> String {
+        let slotEnabled: Bool
         switch slot {
         case .partner:
-            return hasSavedVoice(for: slot)
-                ? "Uses your voice from turn #1"
-                : "Not enrolled — uses auto-match after ~5s"
+            slotEnabled = vm.settings.useSavedEnVoice
         case .th:
-            return "Turn off when talking to someone else"
+            slotEnabled = vm.settings.useSavedThVoice
         }
+        return SavedVoicesPresentation.subtitle(
+            slot: slot,
+            hasSavedVoice: hasSavedVoice(for: slot),
+            cloningEnabled: vm.settings.voiceCloningEnabled,
+            slotEnabled: slotEnabled,
+            voiceAutoMatchEnabled: vm.settings.voiceAutoMatch,
+            copy: copy
+        )
     }
 
     private func readingPrompt(for slot: SavedVoiceSlot) -> String {
         switch slot {
         case .partner:
-            if vm.settings.partnerLanguage == .et {
-                return "Loe loomulikult 6–8 sekundit: \"Tere! Salvestan oma hääle Khuu jaoks, et minu tai keele tõlked kõlaksid kohe esimesest sõnast minu moodi.\""
-            }
-            return "Read aloud naturally for 6–8 seconds: \"Hey! I'm recording my voice for Khuu so my Thai translations sound just like me from the very first word.\""
+            return vm.settings.partnerLanguage == .et
+                ? sv.readingPromptPartnerEt
+                : sv.readingPromptPartnerEn
         case .th:
-            if vm.settings.thSpeakerGender == .male {
-                return "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีครับ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
-            }
-            return "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีค่ะ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\""
+            return vm.settings.thSpeakerGender == .male
+                ? sv.readingPromptThaiMale
+                : sv.readingPromptThaiFemale
         }
     }
 
@@ -483,6 +605,7 @@ struct SavedVoicesSectionView: View {
                 }
             },
             set: { newValue in
+                guard !isLiveLocked, vm.settings.voiceCloningEnabled else { return }
                 switch slot {
                 case .partner:
                     vm.settings.useSavedEnVoice = newValue
@@ -499,16 +622,12 @@ struct SavedVoicesSectionView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private var deleteDialogTitle: String {
-        "Delete saved voice?"
-    }
-
     private func deleteDialogMessage(for slot: SavedVoiceSlot) -> String {
         switch slot {
         case .partner:
-            return "This removes your cloned voice from the server. You can record a new sample anytime."
+            return sv.deleteDialogMessagePartner
         case .th:
-            return "This removes your partner's cloned voice from the server. You can record a new sample anytime."
+            return sv.deleteDialogMessageTh
         }
     }
 }

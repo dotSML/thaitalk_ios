@@ -764,4 +764,229 @@ final class UIPolishTests: XCTestCase {
         XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Control Center"))
         XCTAssertTrue(SessionConnectionStore.tabletopVoiceIsolationWarningMessage.contains("Standard"))
     }
+
+    // MARK: - Sprint 26 Track 1: UI honesty, Saved Voices & Start Live unification
+
+    func testSprint26ModelPresetAndVoiceHonestyCopyCoversAllLanguages() {
+        let en = PaneCopy.make(pane: .en, partner: .en)
+        let enFastSubtitle = en.liveSettings.presetSubtitles[.fast] ?? ""
+        XCTAssertTrue(enFastSubtitle.contains("polish"), enFastSubtitle)
+        XCTAssertTrue(enFastSubtitle.contains("particles"), enFastSubtitle)
+        XCTAssertTrue(enFastSubtitle.contains("tone"), enFastSubtitle)
+        XCTAssertTrue(enFastSubtitle.contains("memory"), enFastSubtitle)
+        let enProSubtitle = en.liveSettings.presetSubtitles[.pro] ?? ""
+        XCTAssertTrue(enProSubtitle.localizedCaseInsensitiveContains("recommended"), enProSubtitle)
+        XCTAssertTrue(enProSubtitle.localizedCaseInsensitiveContains("guardrail"), enProSubtitle)
+        let enFastHint = en.liveSettings.modelHints[.sonioxStsV6] ?? ""
+        XCTAssertTrue(enFastHint.contains("polish"), enFastHint)
+        XCTAssertTrue(enFastHint.contains("particles"), enFastHint)
+        XCTAssertTrue(enFastHint.contains("tone"), enFastHint)
+        XCTAssertTrue(enFastHint.contains("memory"), enFastHint)
+        XCTAssertTrue((en.liveSettings.modelHints[.sonioxGeminiPolish] ?? "").localizedCaseInsensitiveContains("recommended"))
+        XCTAssertTrue(en.liveSettings.simultaneousSonioxOnlyNotice.contains("Direct"))
+        XCTAssertEqual(en.liveSettings.voiceBuiltInNoMatchNotice, "Built-in voice model — voice matching and cloning do not apply.")
+        XCTAssertEqual(en.liveSettings.voiceAutoMatchGeminiHint, "Soniox preset matching only applies to Soniox voices")
+        XCTAssertTrue(en.liveSettings.voiceCloningSonioxTtsNotice.contains("Soniox TTS"))
+        XCTAssertTrue(en.liveSettings.voiceModeCloningAndMatchHint.contains("preset matching"))
+        XCTAssertTrue(en.liveSettings.keepScreenAwakeLabel.contains("Idle"))
+        XCTAssertTrue(en.liveSettings.keepScreenAwakeHint.contains("idle"))
+        XCTAssertTrue(en.liveSettings.iosSectionFooter.contains("controls both"))
+        XCTAssertEqual(en.gathering.distinctVoice, "Preset voice")
+        XCTAssertEqual(en.gathering.voiceFailed, "Voice failed")
+        XCTAssertTrue(en.gathering.emptyHintNoVoiceMatch.contains("default voices"))
+        XCTAssertTrue(en.gathering.emptyHintTextOnly.contains("text"))
+
+        for lang in LanguageCode.allCases {
+            for partner in PartnerLanguage.allCases {
+                let copy = PaneCopy.make(pane: lang, partner: partner)
+                XCTAssertFalse(copy.liveSettings.recommendedBadge.isEmpty)
+                XCTAssertFalse(copy.liveSettings.keepScreenAwakeHint.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceBuiltInNoMatchNotice.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceAutoMatchGeminiHint.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceCloningSonioxTtsNotice.isEmpty)
+                XCTAssertFalse(copy.liveSettings.voiceModeCloningAndMatchHint.isEmpty)
+                XCTAssertFalse(copy.toneAndMemoryUnsupportedNotice.isEmpty)
+                XCTAssertFalse(copy.gathering.voiceFailed.isEmpty)
+                XCTAssertFalse(copy.gathering.emptyHintNoVoiceMatch.isEmpty)
+                XCTAssertFalse(copy.gathering.emptyHintTextOnly.isEmpty)
+
+                let sv = copy.savedVoices
+                let svStrings = [
+                    sv.title, sv.savedBadge, sv.savedOffBadge,
+                    sv.partnerSubtitleOn, sv.partnerSubtitleOff,
+                    sv.partnerSubtitleCloningOff, sv.partnerSubtitleNotEnrolledAuto,
+                    sv.partnerSubtitleNotEnrolledDefault, sv.thSubtitleOn,
+                    sv.thSubtitleOff, sv.thSubtitleCloningOff, sv.thSubtitleNotEnrolled,
+                    sv.previewAction, sv.rerecordAction, sv.deleteAction,
+                    sv.recordSampleAction, sv.footerAutoLiveReplay,
+                    sv.footerGatheringIgnored, sv.cloningOffNotice,
+                    sv.cloningUnavailableNotice, sv.stopLiveToRecordNotice,
+                    sv.readyToSave, sv.keepSpeaking, sv.stopAndSave, sv.cancelAction,
+                    sv.cloningVoiceStatus, sv.readingPromptPartnerEn,
+                    sv.readingPromptPartnerEt, sv.readingPromptThaiMale,
+                    sv.readingPromptThaiFemale, sv.deleteDialogTitle,
+                    sv.deleteDialogMessagePartner, sv.deleteDialogMessageTh,
+                    sv.deleteDialogConfirm,
+                ]
+                for value in svStrings {
+                    XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Missing Saved Voices copy for \(lang)/\(partner)")
+                }
+                XCTAssertTrue(sv.partnerSlotTitle("Alex").contains("Alex"))
+                XCTAssertTrue(sv.thSlotTitleEn("Mali").contains("Mali"))
+                XCTAssertTrue(sv.thSlotTitleEt("Mali").contains("Mali"))
+                XCTAssertTrue(sv.recordSampleAria("Alex").contains("Alex"))
+                XCTAssertTrue(sv.useSavedVoiceAria("Alex").contains("Alex"))
+            }
+        }
+    }
+
+    func testSprint26SavedVoicesPresentationHonestyAndLockRules() {
+        let en = PaneCopy.make(pane: .en, partner: .en)
+
+        XCTAssertTrue(
+            SavedVoicesPresentation.isSlotActive(hasSavedVoice: true, cloningEnabled: true, slotEnabled: true)
+        )
+        XCTAssertFalse(
+            SavedVoicesPresentation.isSlotActive(hasSavedVoice: true, cloningEnabled: true, slotEnabled: false)
+        )
+        XCTAssertFalse(
+            SavedVoicesPresentation.isSlotActive(hasSavedVoice: true, cloningEnabled: false, slotEnabled: true)
+        )
+
+        XCTAssertEqual(
+            SavedVoicesPresentation.badgeText(
+                hasSavedVoice: true,
+                cloningEnabled: true,
+                slotEnabled: true,
+                copy: en
+            ),
+            "Saved"
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.badgeText(
+                hasSavedVoice: true,
+                cloningEnabled: true,
+                slotEnabled: false,
+                copy: en
+            ),
+            "Saved · Off"
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.badgeText(
+                hasSavedVoice: true,
+                cloningEnabled: false,
+                slotEnabled: true,
+                copy: en
+            ),
+            "Saved · Off"
+        )
+
+        XCTAssertEqual(
+            SavedVoicesPresentation.subtitle(
+                slot: .partner,
+                hasSavedVoice: true,
+                cloningEnabled: true,
+                slotEnabled: true,
+                voiceAutoMatchEnabled: true,
+                copy: en
+            ),
+            "Uses your voice from turn #1"
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.subtitle(
+                slot: .partner,
+                hasSavedVoice: true,
+                cloningEnabled: true,
+                slotEnabled: false,
+                voiceAutoMatchEnabled: true,
+                copy: en
+            ),
+            "Saved voice is off — turns use the default or matched voice instead."
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.subtitle(
+                slot: .partner,
+                hasSavedVoice: true,
+                cloningEnabled: false,
+                slotEnabled: true,
+                voiceAutoMatchEnabled: true,
+                copy: en
+            ),
+            "Saved voice is off while Voice cloning is turned off."
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.subtitle(
+                slot: .partner,
+                hasSavedVoice: false,
+                cloningEnabled: true,
+                slotEnabled: true,
+                voiceAutoMatchEnabled: false,
+                copy: en
+            ),
+            "Not enrolled — uses default voices"
+        )
+        XCTAssertEqual(
+            SavedVoicesPresentation.subtitle(
+                slot: .partner,
+                hasSavedVoice: false,
+                cloningEnabled: true,
+                slotEnabled: true,
+                voiceAutoMatchEnabled: true,
+                copy: en
+            ),
+            "Not enrolled — uses auto-match after ~5s"
+        )
+        XCTAssertTrue(
+            SavedVoicesPresentation.subtitle(
+                slot: .th,
+                hasSavedVoice: true,
+                cloningEnabled: true,
+                slotEnabled: false,
+                voiceAutoMatchEnabled: false,
+                copy: en
+            ).contains("off")
+        )
+
+        XCTAssertTrue(SavedVoicesPresentation.isSlotToggleDisabled(isLiveLocked: true, cloningEnabled: true))
+        XCTAssertTrue(SavedVoicesPresentation.isSlotToggleDisabled(isLiveLocked: false, cloningEnabled: false))
+        XCTAssertFalse(SavedVoicesPresentation.isSlotToggleDisabled(isLiveLocked: false, cloningEnabled: true))
+        XCTAssertTrue(SavedVoicesPresentation.isDeleteDisabled(isLiveLocked: true, recorderBusy: false))
+        XCTAssertFalse(SavedVoicesPresentation.isDeleteDisabled(isLiveLocked: false, recorderBusy: false))
+        XCTAssertTrue(SavedVoicesPresentation.isRerecordDisabled(isLiveLocked: true, recorderBusy: false))
+        XCTAssertFalse(SavedVoicesPresentation.isRerecordDisabled(isLiveLocked: false, recorderBusy: false))
+    }
+
+    func testSprint26GatheringForcedModelBannerAndSurfaceGatingHelpers() {
+        XCTAssertEqual(LivePresetId.allCases.first, .pro)
+        XCTAssertTrue(LivePresetId.pro.isRecommended)
+        XCTAssertFalse(LiveModelId.sonioxStsV6.supportsToneAndMemory)
+        XCTAssertFalse(LiveModelId.sonioxDirect.supportsToneAndMemory)
+        XCTAssertTrue(LiveModelId.sonioxGeminiPolish.supportsToneAndMemory)
+
+        var settings = UserSettings()
+        settings.liveModel = .geminiLiveTranslate
+        settings.gatheringMode = true
+        let effective = settings.effectiveLiveModel(capabilities: nil)
+        XCTAssertEqual(effective, .sonioxGeminiPolish)
+        let notice = PaneCopy.make(pane: .en, partner: .en).liveSettings.gatheringTranslatorNotice(effective.shortLabel)
+        XCTAssertTrue(notice.contains("Polish"), notice)
+        XCTAssertFalse(notice.contains("Helium"), notice)
+        XCTAssertTrue(settings.engineSummary(capabilities: nil).contains("Polish"))
+
+        XCTAssertFalse(SurfaceSyncCoordinator.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: false))
+        XCTAssertTrue(SurfaceSyncCoordinator.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: true))
+    }
+
+    @MainActor
+    func testSprint26ExternalStartLivePrepExitsWalkieAndGathering() {
+        let container = AppContainer()
+        container.conversationVM.settings.gatheringMode = true
+        container.openWalkieMode()
+        XCTAssertEqual(container.screenMode, .walkie)
+
+        container.prepareForExternalStartLive()
+
+        XCTAssertEqual(container.screenMode, .faceToFace)
+        XCTAssertFalse(container.conversationVM.settings.gatheringMode)
+    }
 }

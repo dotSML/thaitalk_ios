@@ -17,6 +17,7 @@ public struct PartnerProfileCardView: View {
     @Binding public var appearance: AppearancePref
     @Binding public var speakerMemory: SpeakerMemory
     @Binding public var partnerProfile: PartnerProfile
+    public let supportsToneAndMemory: Bool
 
     public let onChangePartnerLanguage: (PartnerLanguage) -> Void
     public let onSwapGenders: () -> Void
@@ -57,7 +58,8 @@ public struct PartnerProfileCardView: View {
         onToggleVoiceOutput: (() -> Void)? = nil,
         onPersistSettings: @escaping () -> Void,
         onPersistMemory: @escaping () -> Void,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        supportsToneAndMemory: Bool = true
     ) {
         self.lang = lang
         self.copy = copy
@@ -78,6 +80,7 @@ public struct PartnerProfileCardView: View {
         self.onPersistSettings = onPersistSettings
         self.onPersistMemory = onPersistMemory
         self.onClose = onClose
+        self.supportsToneAndMemory = supportsToneAndMemory
     }
 
     private var accentText: Color { KhuuTheme.accentText(for: lang, colorScheme) }
@@ -119,6 +122,14 @@ public struct PartnerProfileCardView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(copy.done)
+                }
+
+                if !supportsToneAndMemory {
+                    Text(copy.toneAndMemoryUnsupportedNotice)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                 }
 
                 // Name (debounced persistence so typing never spams UserDefaults/WebSocket)
@@ -171,12 +182,16 @@ public struct PartnerProfileCardView: View {
                             .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
                             .thaiText(for: lang, lineSpacing: 2, relativeTo: .caption2)
                         relationshipPresetSection
+                            .disabled(!supportsToneAndMemory)
+                            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                         Picker(copy.registerLabel, selection: $partnerProfile.register) {
                             Text(copy.registerPolite).tag(ThaiSpeechRegister.polite)
                             Text(copy.registerCasual).tag(ThaiSpeechRegister.casual)
                             Text(copy.registerFormal).tag(ThaiSpeechRegister.formal)
                         }
                         .pickerStyle(.segmented)
+                        .disabled(!supportsToneAndMemory)
+                        .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                         .onChange(of: partnerProfile.register) { _, _ in onPersistSettings() }
 
                         Picker(copy.politeParticleLabel, selection: $partnerProfile.politeParticle) {
@@ -185,6 +200,8 @@ public struct PartnerProfileCardView: View {
                             Text(copy.politeParticleNone).tag(ThaiPoliteParticle.none)
                         }
                         .pickerStyle(.segmented)
+                        .disabled(!supportsToneAndMemory)
+                        .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                         .onChange(of: partnerProfile.politeParticle) { _, _ in onPersistSettings() }
 
                         TextField(copy.customGlossaryPlaceholder, text: $customGlossaryDraft)
@@ -193,6 +210,8 @@ public struct PartnerProfileCardView: View {
                             .focused($isGlossaryFocused)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .disabled(!supportsToneAndMemory)
+                            .opacity(supportsToneAndMemory ? 1.0 : 0.55)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

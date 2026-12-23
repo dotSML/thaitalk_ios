@@ -19,8 +19,16 @@ public final class SurfaceSyncCoordinator {
     private var lastCarPlaySurfaceSyncMs: Double = 0
     private var cachedCarPlayHistorySlice: [ConversationTurn] = []
     private var cachedCarPlayHistoryRevision: UInt64 = .max
+    /// Tracks the last resolved toggle value so turning surfaces off resets the widget once.
+    private var lastKnownSurfaceSyncEnabled: Bool?
     /// Keep CarPlay/Live Activity mirroring within the phone screen's ~150 ms live-text cadence.
     private static let carPlaySurfaceSyncMinIntervalMs: Double = 120
+
+    /// Single source of truth for the "CarPlay & Lock Screen Live Activity" toggle:
+    /// it gates BOTH the Live Activity and the CarPlay widget sync.
+    nonisolated static func shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: Bool) -> Bool {
+        carPlayLiveActivityEnabled
+    }
 
     init(
         liveActivity: LiveActivityController? = nil,
@@ -53,13 +61,23 @@ public final class SurfaceSyncCoordinator {
     }
 
     func configureLiveActivityEnabled(_ enabled: Bool) {
+        lastKnownSurfaceSyncEnabled = enabled
         liveActivity?.isEnabled = enabled
     }
 
     func setLiveActivityEnabled(_ enabled: Bool) {
+        let wasEnabled = lastKnownSurfaceSyncEnabled ?? liveActivity?.isEnabled ?? true
+        lastKnownSurfaceSyncEnabled = enabled
         liveActivity?.isEnabled = enabled
-        if !enabled {
+        guard !enabled else { return }
+        if wasEnabled {
+            carPlaySyncTask?.cancel()
+            carPlaySyncTask = nil
             liveActivity?.end()
+            carPlayWidgetSync?.markSessionEnded(
+                lastSnapshot: nil,
+                previousTurn: transcriptStage.turns.last
+            )
         }
     }
 
@@ -95,14 +113,16 @@ public final class SurfaceSyncCoordinator {
     }
 
     func retryLiveActivityStartIfNeeded() {
-        guard sessionConnection.isAutoLiveActive else { return }
+        guard sessionConnection.isAutoLiveActive,
+              Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else { return }
         liveActivity?.retryStartIfNeeded(snapshot: currentSnapshot())
     }
 
     /// Pushes the exact latest snapshot to the Lock Screen / Dynamic Island when the app
     /// enters background, bypassing the foreground non-CarPlay ActivityKit IPC skip.
     func flushForBackground() {
-        guard sessionConnection.isAutoLiveActive else { return }
+        guard sessionConnection.isAutoLiveActive,
+              Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else { return }
         let snapshot = currentSnapshot()
         liveActivity?.flushForBackground(snapshot: snapshot)
     }
@@ -122,6 +142,10 @@ public final class SurfaceSyncCoordinator {
         carPlaySyncTask = nil
         lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentSnapshot()
+        guard Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else {
+            syncAppBridge(snapshot: snapshot)
+            return
+        }
         let contentState = sharedContentState(for: snapshot)
         liveActivity?.start(snapshot: snapshot, contentState: contentState)
         carPlayWidgetSync?.sync(
@@ -136,6 +160,10 @@ public final class SurfaceSyncCoordinator {
 
     private func performSurfaceSync(immediate: Bool) {
         let snapshot = currentSnapshot()
+        guard Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else {
+            syncAppBridge(snapshot: snapshot)
+            return
+        }
         let contentState = sharedContentState(for: snapshot)
         liveActivity?.update(snapshot: snapshot, immediate: immediate, contentState: contentState)
         carPlayWidgetSync?.sync(
@@ -153,7 +181,8 @@ public final class SurfaceSyncCoordinator {
     private func sharedContentState(
         for snapshot: CarPlaySurfaceSnapshot
     ) -> KhuuLiveActivityAttributes.ContentState? {
-        guard liveActivity != nil || carPlayWidgetSync != nil else { return nil }
+        guard Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled),
+              liveActivity != nil || carPlayWidgetSync != nil else { return nil }
         return LiveActivityController.makeContentState(from: snapshot)
     }
 
@@ -197,9 +226,11 @@ public final class SurfaceSyncCoordinator {
         carPlaySyncTask?.cancel()
         carPlaySyncTask = nil
         liveActivity?.end()
-        carPlayWidgetSync?.markSessionEnded(
-            lastSnapshot: lastSnapshot,
-            previousTurn: previousTurn
-        )
+        if Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) {
+            carPlayWidgetSync?.markSessionEnded(
+                lastSnapshot: lastSnapshot,
+                previousTurn: previousTurn
+            )
+        }
     }
 }

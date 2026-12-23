@@ -7,6 +7,7 @@ public struct PaneCopy: Sendable {
         public let subtitle: String
         public let shortcutLabel: String
         public let quickPresetsLabel: String
+        public let recommendedBadge: String
         public let presets: [LivePresetId: String]
         public let presetSubtitles: [LivePresetId: String]
         public let customBadge: String
@@ -45,6 +46,7 @@ public struct PaneCopy: Sendable {
         public let iosSectionLabel: String
         public let hapticCuesLabel: String
         public let keepScreenAwakeLabel: String
+        public let keepScreenAwakeHint: String
         public let liveActivityLabel: String
         public let autoCarProfileLabel: String
         public let offlineFallbackLabel: String
@@ -54,11 +56,15 @@ public struct PaneCopy: Sendable {
         public let voiceGeminiLiveTranslateLabel: String
         public let voiceGeminiLiveTranslateHint: String
         public let voiceAutoMatchSubtitle: String
+        public let voiceAutoMatchGeminiHint: String
         public let voiceCloningLabel: String
         public let voiceCloningSubtitle: String
+        public let voiceCloningSonioxTtsNotice: String
+        public let voiceBuiltInNoMatchNotice: String
         public let voiceModeAmericanDefaultHint: String
         public let voiceModePresetMatchHint: String
         public let voiceModeCloningHint: String
+        public let voiceModeCloningAndMatchHint: String
     }
 
     public struct GatheringCopy: Sendable {
@@ -69,6 +75,7 @@ public struct PaneCopy: Sendable {
         public let voiceMatched: String
         public let matchingVoice: String
         public let distinctVoice: String
+        public let voiceFailed: String
         public let ephemeralVoicesNotice: String
         public let startGathering: String
         public let stopGathering: String
@@ -80,6 +87,8 @@ public struct PaneCopy: Sendable {
         public let editSpeakerAria: @Sendable (String) -> String
         public let emptyTitle: String
         public let emptyHint: String
+        public let emptyHintNoVoiceMatch: String
+        public let emptyHintTextOnly: String
         public let manualRoomSpeak: String
         public let manualThaiSpeak: String
         public let backendPickerAria: String
@@ -107,6 +116,48 @@ public struct PaneCopy: Sendable {
             case .failed: return voiceStatusFailed
             }
         }
+    }
+
+    public struct SavedVoicesCopy: Sendable {
+        public let title: String
+        public let savedBadge: String
+        public let savedOffBadge: String
+        public let partnerSlotTitle: @Sendable (String) -> String
+        public let thSlotTitleEn: @Sendable (String) -> String
+        public let thSlotTitleEt: @Sendable (String) -> String
+        public let partnerSubtitleOn: String
+        public let partnerSubtitleOff: String
+        public let partnerSubtitleCloningOff: String
+        public let partnerSubtitleNotEnrolledAuto: String
+        public let partnerSubtitleNotEnrolledDefault: String
+        public let thSubtitleOn: String
+        public let thSubtitleOff: String
+        public let thSubtitleCloningOff: String
+        public let thSubtitleNotEnrolled: String
+        public let previewAction: String
+        public let rerecordAction: String
+        public let deleteAction: String
+        public let recordSampleAction: String
+        public let recordSampleAria: @Sendable (String) -> String
+        public let useSavedVoiceAria: @Sendable (String) -> String
+        public let footerAutoLiveReplay: String
+        public let footerGatheringIgnored: String
+        public let cloningOffNotice: String
+        public let cloningUnavailableNotice: String
+        public let stopLiveToRecordNotice: String
+        public let readyToSave: String
+        public let keepSpeaking: String
+        public let stopAndSave: String
+        public let cancelAction: String
+        public let cloningVoiceStatus: String
+        public let readingPromptPartnerEn: String
+        public let readingPromptPartnerEt: String
+        public let readingPromptThaiMale: String
+        public let readingPromptThaiFemale: String
+        public let deleteDialogTitle: String
+        public let deleteDialogMessagePartner: String
+        public let deleteDialogMessageTh: String
+        public let deleteDialogConfirm: String
     }
 
     public let sectionAria: String
@@ -215,6 +266,8 @@ public struct PaneCopy: Sendable {
     public let appearanceLabel: String
     public let appearanceSystem: String
     public let offlineEnThOnlyNotice: String
+    public let toneAndMemoryUnsupportedNotice: String
+    public let savedVoices: SavedVoicesCopy
 
     // Accessibility hints, values, and action labels. English fallbacks keep these
     // usable until their translations are added to Pane.xcstrings.
@@ -456,6 +509,8 @@ public struct PaneCopy: Sendable {
             appearanceLabel: String(localized: "pane.appearanceLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             appearanceSystem: String(localized: "pane.appearanceSystem", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             offlineEnThOnlyNotice: String(localized: "pane.offlineEnThOnlyNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            toneAndMemoryUnsupportedNotice: String(localized: "pane.liveSettings.toneAndMemoryUnsupportedNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            savedVoices: makeSavedVoices(locale: locale),
             a11yReplayHint: fallback("pane.a11y.replayHint", "Plays the translated audio.", locale: locale),
             a11yReplaySlowHint: fallback("pane.a11y.replaySlowHint", "Plays the translated audio slowly.", locale: locale),
             a11ySwapSidesHint: fallback("pane.a11y.swapSidesHint", "Switches which side of the table each speaker is on.", locale: locale),
@@ -496,6 +551,7 @@ public struct PaneCopy: Sendable {
             subtitle: String(localized: "pane.liveSettings.subtitle", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             shortcutLabel: String(localized: "pane.liveSettings.shortcutLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             quickPresetsLabel: String(localized: "pane.liveSettings.quickPresetsLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            recommendedBadge: String(localized: "pane.liveSettings.recommendedBadge", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             presets: [
                 .fast: String(localized: "pane.liveSettings.preset.fast", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
                 .haiku: String(localized: "pane.liveSettings.preset.haiku", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
@@ -576,6 +632,7 @@ public struct PaneCopy: Sendable {
             iosSectionLabel: String(localized: "pane.liveSettings.iosSectionLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             hapticCuesLabel: String(localized: "pane.liveSettings.hapticCuesLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             keepScreenAwakeLabel: String(localized: "pane.liveSettings.keepScreenAwakeLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            keepScreenAwakeHint: String(localized: "pane.liveSettings.keepScreenAwakeHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             liveActivityLabel: String(localized: "pane.liveSettings.liveActivityLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             autoCarProfileLabel: String(localized: "pane.liveSettings.autoCarProfileLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             offlineFallbackLabel: String(localized: "pane.liveSettings.offlineFallbackLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
@@ -585,11 +642,15 @@ public struct PaneCopy: Sendable {
             voiceGeminiLiveTranslateLabel: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateLabel", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             voiceGeminiLiveTranslateHint: String(localized: "pane.liveSettings.voiceGeminiLiveTranslateHint", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             voiceAutoMatchSubtitle: fallback("pane.liveSettings.voiceAutoMatchSubtitle", "Pick the closest Soniox studio voice to match each speaker", locale: locale),
+            voiceAutoMatchGeminiHint: fallback("pane.liveSettings.voiceAutoMatchGeminiHint", "Soniox preset matching only applies to Soniox voices", locale: locale),
             voiceCloningLabel: fallback("pane.liveSettings.voiceCloningLabel", "Voice cloning", locale: locale),
             voiceCloningSubtitle: fallback("pane.liveSettings.voiceCloningSubtitle", "Clone actual voices live or from saved samples", locale: locale),
+            voiceCloningSonioxTtsNotice: fallback("pane.liveSettings.voiceCloningSonioxTtsNotice", "Cloned voices always speak through Soniox TTS, even when Gemini 3.8 TTS is selected.", locale: locale),
+            voiceBuiltInNoMatchNotice: fallback("pane.liveSettings.voiceBuiltInNoMatchNotice", "Built-in voice model — voice matching and cloning do not apply.", locale: locale),
             voiceModeAmericanDefaultHint: fallback("pane.liveSettings.voiceModeAmericanDefaultHint", "Both off: default American voices matching gender only (Adrian / Grace).", locale: locale),
             voiceModePresetMatchHint: fallback("pane.liveSettings.voiceModePresetMatchHint", "Preset matching on: picks a fitting Soniox studio voice for each speaker without cloning.", locale: locale),
             voiceModeCloningHint: fallback("pane.liveSettings.voiceModeCloningHint", "Voice cloning on: uses Saved Voices below or clones new speakers automatically.", locale: locale),
+            voiceModeCloningAndMatchHint: fallback("pane.liveSettings.voiceModeCloningAndMatchHint", "Voice cloning and preset matching on: Saved Voices or cloned voices speak first; preset matching picks studio voices for any other speaker.", locale: locale),
         )
     }
 
@@ -602,6 +663,7 @@ public struct PaneCopy: Sendable {
             voiceMatched: String(localized: "pane.gathering.voiceMatched", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             matchingVoice: String(localized: "pane.gathering.matchingVoice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             distinctVoice: String(localized: "pane.gathering.distinctVoice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            voiceFailed: fallback("pane.gathering.voiceFailed", "Voice failed", locale: locale),
             ephemeralVoicesNotice: String(localized: "pane.gathering.ephemeralVoicesNotice", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             startGathering: String(localized: "pane.gathering.startGathering", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
             stopGathering: String(localized: "pane.gathering.stopGathering", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
@@ -618,6 +680,12 @@ public struct PaneCopy: Sendable {
             emptyHint: partnerLang == .et
                 ? String(localized: "pane.gathering.emptyHint.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
                 : String(localized: "pane.gathering.emptyHint.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
+            emptyHintNoVoiceMatch: partnerLang == .et
+                ? fallback("pane.gathering.emptyHintNoVoiceMatch.partnerEt", "Guests speak Estonian one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free.", locale: locale)
+                : fallback("pane.gathering.emptyHintNoVoiceMatch.partnerEn", "Guests speak English one at a time — translated turns use default voices (auto-match and cloning are off). The Thai speaker can talk anytime hands-free.", locale: locale),
+            emptyHintTextOnly: partnerLang == .et
+                ? fallback("pane.gathering.emptyHintTextOnly.partnerEt", "Guests speak Estonian one at a time — translations appear as text. The Thai speaker can talk anytime hands-free.", locale: locale)
+                : fallback("pane.gathering.emptyHintTextOnly.partnerEn", "Guests speak English one at a time — translations appear as text. The Thai speaker can talk anytime hands-free.", locale: locale),
             manualRoomSpeak: partnerLang == .et
                 ? String(localized: "pane.gathering.manualRoomSpeak.partnerEt", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale)
                 : String(localized: "pane.gathering.manualRoomSpeak.partnerEn", table: "Pane", bundle: PaneCopy.localizedBundle(for: locale), locale: locale),
@@ -640,6 +708,65 @@ public struct PaneCopy: Sendable {
             voiceStatusCloned: fallback("pane.gathering.voiceStatus.cloned", "Cloned", locale: locale),
             voiceStatusFailed: fallback("pane.gathering.voiceStatus.failed", "Failed", locale: locale),
             directionSuffix: fallback("pane.gathering.directionSuffix", "↔ TH", locale: locale),
+        )
+    }
+
+    private static func makeSavedVoices(locale: Locale) -> SavedVoicesCopy {
+        SavedVoicesCopy(
+            title: fallback("pane.savedVoices.title", "Saved Voices", locale: locale),
+            savedBadge: fallback("pane.savedVoices.savedBadge", "Saved", locale: locale),
+            savedOffBadge: fallback("pane.savedVoices.savedOffBadge", "Saved · Off", locale: locale),
+            partnerSlotTitle: { name in
+                let template = fallback("pane.savedVoices.partnerSlotTitle", "%@ (speaks Thai)", locale: locale)
+                return String(format: template, arguments: [name])
+            },
+            thSlotTitleEn: { name in
+                let template = fallback("pane.savedVoices.thSlotTitleEn", "%@ (speaks English)", locale: locale)
+                return String(format: template, arguments: [name])
+            },
+            thSlotTitleEt: { name in
+                let template = fallback("pane.savedVoices.thSlotTitleEt", "%@ (speaks Estonian)", locale: locale)
+                return String(format: template, arguments: [name])
+            },
+            partnerSubtitleOn: fallback("pane.savedVoices.partnerSubtitleOn", "Uses your voice from turn #1", locale: locale),
+            partnerSubtitleOff: fallback("pane.savedVoices.partnerSubtitleOff", "Saved voice is off — turns use the default or matched voice instead.", locale: locale),
+            partnerSubtitleCloningOff: fallback("pane.savedVoices.partnerSubtitleCloningOff", "Saved voice is off while Voice cloning is turned off.", locale: locale),
+            partnerSubtitleNotEnrolledAuto: fallback("pane.savedVoices.partnerSubtitleNotEnrolledAuto", "Not enrolled — uses auto-match after ~5s", locale: locale),
+            partnerSubtitleNotEnrolledDefault: fallback("pane.savedVoices.partnerSubtitleNotEnrolledDefault", "Not enrolled — uses default voices", locale: locale),
+            thSubtitleOn: fallback("pane.savedVoices.thSubtitleOn", "Uses this saved voice from turn #1", locale: locale),
+            thSubtitleOff: fallback("pane.savedVoices.thSubtitleOff", "Saved voice is off — turns use the default or matched voice instead.", locale: locale),
+            thSubtitleCloningOff: fallback("pane.savedVoices.thSubtitleCloningOff", "Saved voice is off while Voice cloning is turned off.", locale: locale),
+            thSubtitleNotEnrolled: fallback("pane.savedVoices.thSubtitleNotEnrolled", "Not enrolled — uses a matched or cloned voice", locale: locale),
+            previewAction: fallback("pane.savedVoices.previewAction", "Preview", locale: locale),
+            rerecordAction: fallback("pane.savedVoices.rerecordAction", "Re-record", locale: locale),
+            deleteAction: fallback("pane.savedVoices.deleteAction", "Delete", locale: locale),
+            recordSampleAction: fallback("pane.savedVoices.recordSampleAction", "Record 6s Sample", locale: locale),
+            recordSampleAria: { name in
+                let template = fallback("pane.savedVoices.recordSampleAria", "Record 6 second voice sample for %@", locale: locale)
+                return String(format: template, arguments: [name])
+            },
+            useSavedVoiceAria: { name in
+                let template = fallback("pane.savedVoices.useSavedVoiceAria", "Use saved voice for %@", locale: locale)
+                return String(format: template, arguments: [name])
+            },
+            footerAutoLiveReplay: fallback("pane.savedVoices.footerAutoLiveReplay", "Saved voices speak from turn #1 in Auto Live and Replay, and survive app reinstalls. Turn a saved voice off when talking to someone else to auto-clone or match their voice instead.", locale: locale),
+            footerGatheringIgnored: fallback("pane.savedVoices.footerGatheringIgnored", "Gathering mode ignores Saved Voices — guests use separate per-speaker voices.", locale: locale),
+            cloningOffNotice: fallback("pane.savedVoices.cloningOffNotice", "Voice cloning is off — saved voices are not used until it is turned back on.", locale: locale),
+            cloningUnavailableNotice: fallback("pane.savedVoices.cloningUnavailableNotice", "Voice cloning is not configured on the server right now.", locale: locale),
+            stopLiveToRecordNotice: fallback("pane.savedVoices.stopLiveToRecordNotice", "Stop Live session to record a new voice sample.", locale: locale),
+            readyToSave: fallback("pane.savedVoices.readyToSave", "Ready to save", locale: locale),
+            keepSpeaking: fallback("pane.savedVoices.keepSpeaking", "Keep speaking...", locale: locale),
+            stopAndSave: fallback("pane.savedVoices.stopAndSave", "Stop & Save", locale: locale),
+            cancelAction: fallback("pane.savedVoices.cancelAction", "Cancel", locale: locale),
+            cloningVoiceStatus: fallback("pane.savedVoices.cloningVoiceStatus", "Cloning voice with Soniox...", locale: locale),
+            readingPromptPartnerEn: fallback("pane.savedVoices.readingPromptPartnerEn", "Read aloud naturally for 6–8 seconds: \"Hey! I'm recording my voice for Khuu so my Thai translations sound just like me from the very first word.\"", locale: locale),
+            readingPromptPartnerEt: fallback("pane.savedVoices.readingPromptPartnerEt", "Loe loomulikult 6–8 sekundit: \"Tere! Salvestan oma hääle Khuu jaoks, et minu tai keele tõlked kõlaksid kohe esimesest sõnast minu moodi.\"", locale: locale),
+            readingPromptThaiMale: fallback("pane.savedVoices.readingPromptThaiMale", "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีครับ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\"", locale: locale),
+            readingPromptThaiFemale: fallback("pane.savedVoices.readingPromptThaiFemale", "พูดตามธรรมชาติ 6–8 วินาที: \"สวัสดีค่ะ กำลังบันทึกเสียงไว้ใน Khuu เพื่อให้คำแปลฟังดูเป็นธรรมชาติเหมือนเสียงตัวเองตั้งแต่คำแรกเลย\"", locale: locale),
+            deleteDialogTitle: fallback("pane.savedVoices.deleteDialogTitle", "Delete saved voice?", locale: locale),
+            deleteDialogMessagePartner: fallback("pane.savedVoices.deleteDialogMessagePartner", "This removes your cloned voice from the server. You can record a new sample anytime.", locale: locale),
+            deleteDialogMessageTh: fallback("pane.savedVoices.deleteDialogMessageTh", "This removes your partner's cloned voice from the server. You can record a new sample anytime.", locale: locale),
+            deleteDialogConfirm: fallback("pane.savedVoices.deleteDialogConfirm", "Delete Saved Voice", locale: locale)
         )
     }
 }

@@ -84,7 +84,7 @@ public struct SpineCopy: Sendable {
                 : String(localized: "spine.voiceAria.disabled", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
             layoutSideBySideLabel: String(localized: "spine.layoutSideBySideLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
             layoutAcrossTableLabel: String(localized: "spine.layoutAcrossTableLabel", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),
-            keepScreenAwakeLabel: fallback("spine.keepScreenAwakeLabel", "Keep Screen Awake", locale: targetLocale),
+            keepScreenAwakeLabel: fallback("spine.keepScreenAwakeLabel", "Keep Screen Awake While Idle", locale: targetLocale),
             swapSidesAria: isHorizontalSplit
                 ? String(localized: "spine.swapSidesAria.horizontal", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale)
                 : String(localized: "spine.swapSidesAria.vertical", table: "Spine", bundle: SpineCopy.localizedBundle(for: targetLocale), locale: targetLocale),

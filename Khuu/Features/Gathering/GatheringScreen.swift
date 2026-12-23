@@ -45,11 +45,15 @@ public struct GatheringScreen: View {
         PaneCopy.make(pane: uiLang, partner: vm.settings.partnerLanguage)
     }
 
+    private var engineSummary: String {
+        vm.settings.engineSummary(capabilities: vm.sessionConnection.capabilities)
+    }
+
     private var spineCopy: SpineCopy {
         SpineCopy.make(
             mainLang: uiLang,
             tone: vm.settings.defaultTone,
-            engineSummary: vm.settings.engineSummary(),
+            engineSummary: engineSummary,
             isAutoLiveActive: vm.sessionConnection.isAutoLiveActive,
             isLiveMuted: vm.sessionConnection.isMicMuted,
             voiceEnabled: vm.settings.autoPlayAudio
@@ -198,7 +202,7 @@ public struct GatheringScreen: View {
             Button(action: onOpenLiveSettings) {
                 Group {
                     if showEngineText {
-                        Text(vm.settings.engineSummary())
+                        Text(engineSummary)
                             .font(.caption2.weight(.semibold))
                             .atomicLabel()
                             .padding(.horizontal, 9)
@@ -215,7 +219,7 @@ public struct GatheringScreen: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(copy.gathering.backendPickerAria)
-            .accessibilityValue(vm.settings.engineSummary())
+            .accessibilityValue(engineSummary)
             .accessibilityHint(copy.a11yOpenSettingsHint)
 
             Menu {
