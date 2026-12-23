@@ -43,14 +43,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-ci-${{ github.ref }}
-  # Always keep only the newest run for a ref. Rapid pushes cancel superseded
-  # queued builds instead of stacking macOS jobs that later fail on runner capacity.
-  cancel-in-progress: true
+  # Keep workflow_dispatch release runs isolated from push runs so a release
+  # dispatch is never cancelled by (or cancels) a push to main.
+  group: ios-ci-${{ github.event_name == 'workflow_dispatch' && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build-and-test:
     name: Build & Unsigned IPA (macos-26 / Xcode 26)
+    # Release commits pushed to main only need verify-linux; the immediate
+    # workflow_dispatch publishing run performs the macOS build/test so both
+    # never compete for the macOS runner pool. Tag pushes and normal pushes
+    # still build here.
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message || '', 'chore(release):')) }}
     runs-on: macos-26
     timeout-minutes: 45
     permissions:
@@ -64,7 +69,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve build profile
         id: profile
@@ -92,20 +97,44 @@ jobs:
       - name: Select newest Xcode 26.2+
         run: |
           set -euo pipefail
-          SELECTED_XCODE="$(python3 -c '
-          import glob, os, re
-          def key(p):
-              m = re.search(r"Xcode_(\d+(?:\.\d+)*)\.app$", p)
-              return tuple(int(x) for x in m.group(1).split(".")) if m else (0,)
-          candidates = sorted(glob.glob("/Applications/Xcode_26*.app"), key=key, reverse=True)
-          candidates.append("/Applications/Xcode.app")
-          for c in candidates:
-              if os.path.isdir(c):
-                  print(c)
-                  break
-          ')"
+          SELECTED_XCODE="$(python3 - <<'PY'
+          import glob
+          import os
+          import plistlib
+          import sys
+
+          def parse_version(raw):
+              try:
+                  parts = tuple(int(part) for part in str(raw).strip().split("."))
+              except (TypeError, ValueError):
+                  return None
+              if not parts:
+                  return None
+              return (parts + (0, 0, 0))[:3]
+
+          candidates = []
+          for app in sorted(set(glob.glob("/Applications/Xcode*.app"))):
+              plist_path = os.path.join(app, "Contents", "Info.plist")
+              if not os.path.isfile(plist_path):
+                  continue
+              try:
+                  with open(plist_path, "rb") as fh:
+                      info = plistlib.load(fh)
+              except Exception:
+                  continue
+              version = parse_version(info.get("CFBundleShortVersionString", ""))
+              if version is None or version < (26, 2, 0):
+                  continue
+              candidates.append((version, app))
+          if not candidates:
+              print("ERROR: No Xcode >= 26.2 installation found in /Applications (checked Info.plist CFBundleShortVersionString).", file=sys.stderr)
+              sys.exit(1)
+          candidates.sort(key=lambda item: item[0], reverse=True)
+          print(candidates[0][1])
+          PY
+          )"
           if [[ -z "${SELECTED_XCODE}" ]]; then
-            echo "ERROR: No Xcode installation found in /Applications." >&2
+            echo "ERROR: No Xcode >= 26.2 installation found in /Applications." >&2
             exit 1
           fi
           echo "Selecting ${SELECTED_XCODE}"
@@ -221,7 +250,7 @@ jobs:
 
       - name: Upload KhuuTests xcresult on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: KhuuTests-xcresult
           path: ${{ runner.temp }}/KhuuTests.xcresult
@@ -304,11 +333,22 @@ jobs:
           fi
 
           (cd "${RUNNER_TEMP}" && zip -qry "${GITHUB_WORKSPACE}/dist/Khuu.ipa" Payload)
+          IPA_PATH="${GITHUB_WORKSPACE}/dist/Khuu.ipa"
+          IPA_ENTRIES="$(unzip -Z1 "${IPA_PATH}")"
+          for manifest in \
+            "Payload/Khuu.app/PrivacyInfo.xcprivacy" \
+            "Payload/Khuu.app/PlugIns/KhuuWidgets.appex/PrivacyInfo.xcprivacy"; do
+            if ! grep -Fxq "${manifest}" <<< "${IPA_ENTRIES}"; then
+              echo "ERROR: Packaged Khuu.ipa is missing ${manifest}" >&2
+              exit 1
+            fi
+          done
+          echo "Verified PrivacyInfo.xcprivacy in Khuu.app and KhuuWidgets.appex inside Khuu.ipa"
           ls -lh dist/Khuu.ipa
           shasum -a 256 dist/Khuu.ipa
 
       - name: Upload unsigned Khuu.ipa artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Khuu-ipa
           path: dist/Khuu.ipa
@@ -320,12 +360,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Setup Python 3
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -339,8 +379,8 @@ jobs:
           python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
           python3 backend/scripts/ci/check_contracts.py
           python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v
-          bash -n scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
-          shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh
+          bash -n scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh backend/scripts/ci/smoke_container.sh
+          shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh backend/scripts/ci/smoke_container.sh
           python3 -c '
           import glob, yaml
           files = ["project.yml"] + sorted(glob.glob(".github/workflows/*.yml")) + sorted(glob.glob("backend/infra/k8s/*.yaml"))
@@ -351,7 +391,7 @@ jobs:
           '
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: "npm"
@@ -381,15 +421,16 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      pages: read
     outputs:
       pages_enabled: ${{ steps.check_pages.outputs.enabled }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download Khuu.ipa artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Khuu-ipa
           path: dist
@@ -459,6 +500,7 @@ jobs:
           else
             gh release create "${META_TAG}" dist/Khuu.ipa pages/source.json \
               --title "Khuu ${META_TAG}" \
+              --target "${GITHUB_SHA}" \
               --notes "Automated unsigned iOS 26.2+ build for SideStore sideloading."
           fi
 
@@ -475,7 +517,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup GitHub Pages
         id: pages

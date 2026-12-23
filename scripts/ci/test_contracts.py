@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import shutil
 import tempfile
 import unittest
@@ -20,8 +21,21 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _copy_minimal_repo(tmp: str) -> Path:
     copy_root = Path(tmp) / "repo"
-    for rel in ("contracts", "Khuu", "KhuuWidgets"):
-        shutil.copytree(REPO_ROOT / rel, copy_root / rel)
+    for rel in (
+        "contracts",
+        "Khuu",
+        "KhuuWidgets",
+        "project.yml",
+        "backend/package.json",
+        "backend/package-lock.json",
+    ):
+        source = REPO_ROOT / rel
+        target = copy_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, target)
+        else:
+            shutil.copy2(source, target)
     package_root = REPO_ROOT / "Packages" / "KhuuCore"
     target_root = copy_root / "Packages" / "KhuuCore"
     target_root.mkdir(parents=True, exist_ok=True)
@@ -438,6 +452,112 @@ class CheckContractsTests(unittest.TestCase):
                 any(
                     "Khuu/Protocol/DefaultArgLeakProbe.swift:4" in err
                     and "ProbeConfig.timeout" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_detects_project_and_backend_version_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            project_path = copy_root / "project.yml"
+            text = project_path.read_text(encoding="utf-8")
+            updated, count = re.subn(
+                r'(MARKETING_VERSION:\s*)"[^"]+"',
+                r'\g<1>"9.9.999"',
+                text,
+                count=1,
+            )
+            self.assertEqual(count, 1)
+            project_path.write_text(updated, encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "Version drift" in err
+                    and "project.yml settings.base.MARKETING_VERSION=9.9.999" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_detects_backend_package_lock_version_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            lock_path = copy_root / "backend" / "package-lock.json"
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            lock["version"] = "0.0.0-top"
+            lock["packages"][""]["version"] = "0.0.0-root"
+            lock_path.write_text(json.dumps(lock), encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "Version drift" in err
+                    and "backend/package-lock.json version=0.0.0-top" in err
+                    and 'backend/package-lock.json packages[""].version=0.0.0-root' in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_detects_missing_project_yml_privacy_resource_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            project_path = copy_root / "project.yml"
+            original = project_path.read_text(encoding="utf-8")
+            broken = original.replace(
+                "      - path: Khuu/App/PrivacyInfo.xcprivacy\n        buildPhase: resources",
+                "      - path: Khuu/App/PrivacyInfo.xcprivacy",
+                1,
+            )
+            self.assertNotEqual(original, broken)
+            project_path.write_text(broken, encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "Khuu/App/PrivacyInfo.xcprivacy" in err
+                    and "resources source entry" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            project_path = copy_root / "project.yml"
+            original = project_path.read_text(encoding="utf-8")
+            broken = original.replace(
+                "      - path: KhuuWidgets/PrivacyInfo.xcprivacy\n        buildPhase: resources",
+                "      - path: KhuuWidgets/PrivacyInfo.xcprivacy",
+                1,
+            )
+            self.assertNotEqual(original, broken)
+            project_path.write_text(broken, encoding="utf-8")
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "KhuuWidgets/PrivacyInfo.xcprivacy" in err
+                    and "resources source entry" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_repo_scan_detects_widget_swift_default_arg_visibility_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = _copy_minimal_repo(tmp)
+            probe = copy_root / "KhuuWidgets" / "WidgetDefaultArgLeakProbe.swift"
+            probe.write_text(
+                "internal enum WidgetProbeConfig {\n"
+                "    static let timeout = 5\n"
+                "}\n"
+                "public func widgetProbe(x: Int = WidgetProbeConfig.timeout) {}\n",
+                encoding="utf-8",
+            )
+            errors = validate_repo(copy_root)
+            self.assertTrue(
+                any(
+                    "KhuuWidgets/WidgetDefaultArgLeakProbe.swift:4" in err
+                    and "WidgetProbeConfig.timeout" in err
                     for err in errors
                 ),
                 errors,

@@ -40,10 +40,90 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Detect version-only backend bump
+        id: version_only
+        run: |
+          set -euo pipefail
+          VERSION_ONLY="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            if git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+              VERSION_ONLY="$(python3 - <<'PY'
+          import json
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True)
+
+          changed = [
+              path
+              for path in git("diff", "--name-only", "HEAD~1", "HEAD", "--", "backend").splitlines()
+              if path
+          ]
+          image_exact_paths = {
+              "backend/Dockerfile",
+              "backend/.dockerignore",
+              "backend/package.json",
+              "backend/package-lock.json",
+              "backend/server.ts",
+              "backend/tsconfig.json",
+          }
+          image_prefixes = ("backend/server/",)
+
+          def affects_image(path):
+              return path in image_exact_paths or path.startswith(image_prefixes)
+
+          changed = [path for path in changed if affects_image(path)]
+          if not changed:
+              print("false")
+              raise SystemExit(0)
+          version_only_paths = {"backend/package.json", "backend/package-lock.json"}
+          if any(path not in version_only_paths for path in changed):
+              print("false")
+              raise SystemExit(0)
+
+          def load(ref, path):
+              try:
+                  return json.loads(git("show", f"{ref}:{path}"))
+              except Exception:
+                  return None
+
+          def without_version(document, path):
+              if not isinstance(document, dict):
+                  return document
+              clone = json.loads(json.dumps(document))
+              clone.pop("version", None)
+              if path.endswith("package-lock.json"):
+                  packages = clone.get("packages")
+                  if isinstance(packages, dict):
+                      root_package = packages.get("")
+                      if isinstance(root_package, dict):
+                          root_package.pop("version", None)
+              return clone
+
+          for path in changed:
+              before = load("HEAD~1", path)
+              after = load("HEAD", path)
+              if (
+                  before is None
+                  or after is None
+                  or without_version(before, path) != without_version(after, path)
+              ):
+                  print("false")
+                  raise SystemExit(0)
+          print("true")
+          PY
+          )"
+            fi
+          fi
+          echo "version_only=${VERSION_ONLY}" >> "$GITHUB_OUTPUT"
+          echo "Version-only backend bump: ${VERSION_ONLY}"
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "24"
           cache: "npm"
@@ -92,6 +172,8 @@ jobs:
 
       - name: Compute image tags
         id: tags
+        env:
+          VERSION_ONLY: ${{ steps.version_only.outputs.version_only }}
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA::7}"
@@ -100,6 +182,8 @@ jobs:
             SEMVER="${GITHUB_REF#refs/tags/v}"
             # Tag builds never move the mutable :latest tag.
             TAGS="${TAGS},docker.io/stenml/khuu:${SEMVER}"
+          elif [[ "${VERSION_ONLY}" == "true" ]]; then
+            echo "::notice::Only backend version fields changed vs HEAD~1; keeping :latest unchanged."
           else
             TAGS="${TAGS},docker.io/stenml/khuu:latest"
           fi

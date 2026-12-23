@@ -5,8 +5,8 @@ contract-check:
 	python3 -m unittest discover -s scripts/ci -p "test_*.py" -v
 	python3 backend/scripts/ci/check_contracts.py
 	python3 -m unittest discover -s backend/scripts/ci -p "test_*.py" -v
-	bash -n scripts/linux/*.sh
-	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh; else echo "[INFO] shellcheck not installed locally; enforced in GitHub Actions CI."; fi
+	bash -n scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh backend/scripts/ci/smoke_container.sh
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning scripts/linux/*.sh .agents/skills/build-and-download-ipa/scripts/build_and_download_ipa.sh backend/scripts/ci/smoke_container.sh; else echo "[INFO] shellcheck not installed locally; enforced in GitHub Actions CI."; fi
 	python3 -c 'import glob, yaml; [list(yaml.safe_load_all(open(p, encoding="utf-8"))) for p in ["project.yml"] + sorted(glob.glob(".github/workflows/*.yml")) + sorted(glob.glob("backend/infra/k8s/*.yaml"))]; print("YAML validation PASSED.")'
 
 swift-parse:

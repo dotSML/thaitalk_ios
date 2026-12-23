@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover - PyYAML is installed in CI/preflight
+    yaml = None  # type: ignore[assignment]
+
 REQUIRED_FIXTURES = (
     "http_live_capabilities.json",
     "http_translate.json",
@@ -446,6 +451,7 @@ def _validate_zero_drift_fixtures(loaded: dict[str, Any]) -> list[str]:
 
 SWIFT_DEFAULT_ARG_SCAN_DIRS = (
     ("Khuu",),
+    ("KhuuWidgets",),
     ("Packages", "KhuuCore", "Sources"),
 )
 
@@ -711,6 +717,129 @@ def _validate_swift_default_argument_visibility(repo_root: Path) -> list[str]:
     return errors
 
 
+def _load_project_yml(repo_root: Path) -> tuple[dict[str, Any] | None, list[str]]:
+    path = repo_root / "project.yml"
+    if not path.is_file():
+        return None, [f"Missing project.yml: {path}"]
+    if yaml is None:
+        return None, ["PyYAML is required to validate project.yml structure"]
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return None, [f"Invalid YAML in project.yml: {exc}"]
+    if not isinstance(document, dict):
+        return None, ["project.yml must be a YAML mapping"]
+    return document, []
+
+
+def _validate_project_yml_packaging(project: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    targets = project.get("targets")
+    if not isinstance(targets, dict):
+        return ["project.yml missing targets mapping"]
+    required_resources = (
+        ("Khuu", "Khuu/App/PrivacyInfo.xcprivacy"),
+        ("KhuuWidgets", "KhuuWidgets/PrivacyInfo.xcprivacy"),
+    )
+    for target_name, resource_path in required_resources:
+        target = targets.get(target_name)
+        if not isinstance(target, dict):
+            errors.append(f"project.yml missing target: {target_name}")
+            continue
+        sources = target.get("sources")
+        if not isinstance(sources, list):
+            errors.append(f"project.yml target {target_name} missing sources list")
+            continue
+        if not any(
+            isinstance(entry, dict)
+            and entry.get("path") == resource_path
+            and entry.get("buildPhase") == "resources"
+            for entry in sources
+        ):
+            errors.append(
+                f"project.yml target {target_name} must include {resource_path} "
+                "as a resources source entry"
+            )
+    return errors
+
+
+def _validate_version_sync(
+    repo_root: Path, project: dict[str, Any] | None
+) -> list[str]:
+    errors: list[str] = []
+
+    project_version: str | None = None
+    if project is not None:
+        settings = project.get("settings")
+        base = settings.get("base") if isinstance(settings, dict) else None
+        raw_marketing = base.get("MARKETING_VERSION") if isinstance(base, dict) else None
+        if raw_marketing is None or not str(raw_marketing).strip():
+            errors.append("project.yml missing settings.base.MARKETING_VERSION")
+        else:
+            project_version = str(raw_marketing).strip()
+
+    pkg_version: str | None = None
+    pkg_path = repo_root / "backend" / "package.json"
+    if not pkg_path.is_file():
+        errors.append(f"Missing backend/package.json: {pkg_path}")
+    else:
+        try:
+            pkg_doc = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Invalid JSON in backend/package.json: {exc}")
+            pkg_doc = None
+        if isinstance(pkg_doc, dict):
+            raw_pkg = pkg_doc.get("version")
+            if isinstance(raw_pkg, str) and raw_pkg.strip():
+                pkg_version = raw_pkg.strip()
+            else:
+                errors.append("backend/package.json missing string version")
+        elif pkg_doc is not None:
+            errors.append("backend/package.json must contain a JSON object")
+
+    lock_top_version: str | None = None
+    lock_root_version: str | None = None
+    lock_path = repo_root / "backend" / "package-lock.json"
+    if not lock_path.is_file():
+        errors.append(f"Missing backend/package-lock.json: {lock_path}")
+    else:
+        try:
+            lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Invalid JSON in backend/package-lock.json: {exc}")
+            lock_doc = None
+        if isinstance(lock_doc, dict):
+            raw_lock = lock_doc.get("version")
+            if isinstance(raw_lock, str) and raw_lock.strip():
+                lock_top_version = raw_lock.strip()
+            else:
+                errors.append("backend/package-lock.json missing string version")
+            packages = lock_doc.get("packages")
+            root_package = packages.get("") if isinstance(packages, dict) else None
+            raw_root = (
+                root_package.get("version") if isinstance(root_package, dict) else None
+            )
+            if isinstance(raw_root, str) and raw_root.strip():
+                lock_root_version = raw_root.strip()
+            else:
+                errors.append('backend/package-lock.json missing packages[""].version')
+        elif lock_doc is not None:
+            errors.append("backend/package-lock.json must contain a JSON object")
+
+    versions = {
+        "project.yml settings.base.MARKETING_VERSION": project_version,
+        "backend/package.json version": pkg_version,
+        "backend/package-lock.json version": lock_top_version,
+        'backend/package-lock.json packages[""].version': lock_root_version,
+    }
+    present = {label: value for label, value in versions.items() if value is not None}
+    if len(set(present.values())) > 1:
+        details = ", ".join(f"{label}={value}" for label, value in present.items())
+        errors.append(f"Version drift detected: {details}")
+
+    return errors
+
+
 def validate_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
@@ -947,7 +1076,14 @@ def validate_repo(repo_root: Path) -> list[str]:
     icon_path = assets_root / "AppIcon.appiconset" / "AppIcon-1024.png"
     errors.extend(_validate_png_icon(icon_path))
 
-    # 9. Verify public default arguments do not reference non-public Swift types.
+    # 9. Verify project.yml packaging resources and version sync across project/backend.
+    project_doc, project_errors = _load_project_yml(repo_root)
+    errors.extend(project_errors)
+    if project_doc is not None:
+        errors.extend(_validate_project_yml_packaging(project_doc))
+    errors.extend(_validate_version_sync(repo_root, project_doc))
+
+    # 10. Verify public default arguments do not reference non-public Swift types.
     # Linux `swiftc -parse` cannot catch Swift 6 access-level leaks in default args.
     errors.extend(_validate_swift_default_argument_visibility(repo_root))
 

@@ -13,3 +13,6 @@ xcuserdata/
 
 backend/node_modules
 backend/evals/reports/
+.env
+.env.*
+!.env.example

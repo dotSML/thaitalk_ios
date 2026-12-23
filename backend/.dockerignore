@@ -8,6 +8,7 @@ scripts
 contracts
 *.log
 *.test.ts
+**/*.test.ts
 .env*
 !.env.example
 AUDIT_REPORT.md

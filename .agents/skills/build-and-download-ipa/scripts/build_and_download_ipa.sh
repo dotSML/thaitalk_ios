@@ -46,17 +46,21 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Default release flow:
-  1. Bumps patch MARKETING_VERSION in project.yml and backend/package.json
+  1. Preflights gh auth, ssh, Docker daemon, curl, and kubectl patch permission
+     before touching the repository.
+  2. Bumps patch MARKETING_VERSION in project.yml and backend/package.json
      (unless --no-bump/--version).
-  2. Stages and commits ALL local changes to '${BRANCH}'.
-  3. Pushes '${BRANCH}' to origin, then dispatches ios-ci.yml with
+  3. Stages and commits ALL local changes to '${BRANCH}'.
+  4. Pushes '${BRANCH}' to origin, then dispatches ios-ci.yml with
      publish_release=true and build_profile=${BUILD_PROFILE} for the new commit.
-  4. Waits for the dispatched workflow run, then downloads + SHA-256 verifies
+  5. Waits for the dispatched workflow run, then downloads + SHA-256 verifies
      the resulting IPA into:
        ${OUT_DIR}/Khuu.ipa
-  5. Checks whether the backend changed since the currently deployed image and,
-     if so, builds/pushes the immutable backend image and rolls out the
-     Kubernetes deployment (verified via rollout status + health/ready checks).
+  6. Only after CI and IPA verification succeed, checks whether the backend
+     changed since the currently deployed image and, if so, builds/smoke-tests
+     and pushes the immutable backend image and rolls out the Kubernetes
+     deployment (verified via rollout status + image/health/ready checks, with
+     automatic kubectl rollout undo on failure).
 
 Options:
   --version X.Y.Z   Use an explicit release version instead of bumping the patch
@@ -163,17 +167,73 @@ else
   PROFILE_ENTITLEMENTS="Khuu/App/Khuu.Sideload.entitlements"
 fi
 
-for cmd in git gh python3; do
+for cmd in git python3; do
   if ! command -v "${cmd}" >/dev/null 2>&1; then
     echo "ERROR: Required command '${cmd}' not found in PATH." >&2
     exit 1
   fi
 done
 
-if ! gh auth status >/dev/null 2>&1; then
-  echo "ERROR: GitHub CLI is not authenticated. Run 'gh auth login' first." >&2
-  exit 1
-fi
+require_gh_auth() {
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: Required command 'gh' not found in PATH." >&2
+    exit 1
+  fi
+  if ! gh auth status >/dev/null 2>&1; then
+    echo "ERROR: GitHub CLI is not authenticated. Run 'gh auth login' first." >&2
+    exit 1
+  fi
+}
+
+sha256_file() {
+  local file_path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${file_path}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${file_path}" | awk '{print $1}'
+  else
+    python3 - "${file_path}" <<'PY'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+  fi
+}
+
+preflight_backend_release() {
+  local required_cmd=""
+  local can_i=""
+  for required_cmd in ssh docker curl; do
+    if ! command -v "${required_cmd}" >/dev/null 2>&1; then
+      echo "ERROR: Required backend deployment command '${required_cmd}' not found in PATH." >&2
+      exit 1
+    fi
+  done
+
+  echo "==> Preflight: checking Docker daemon..."
+  if ! docker info >/dev/null 2>&1; then
+    echo "ERROR: Docker daemon is not available. Run 'docker info' to diagnose." >&2
+    exit 1
+  fi
+
+  echo "==> Preflight: checking SSH and kubectl permissions on ${BACKEND_DEPLOY_HOST}..."
+  if ! can_i="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+    "kubectl -n ${BACKEND_NAMESPACE} auth can-i patch deployment" 2>/dev/null | tr -d '\r' | tail -n 1)"; then
+    echo "ERROR: SSH preflight to ${BACKEND_DEPLOY_HOST} failed." >&2
+    exit 1
+  fi
+  can_i="${can_i//$'\r'/}"
+  if [[ "${can_i}" != "yes" ]]; then
+    echo "ERROR: Preflight 'kubectl -n ${BACKEND_NAMESPACE} auth can-i patch deployment' returned '${can_i:-<empty>}' (expected 'yes')." >&2
+    exit 1
+  fi
+  echo "==> Preflight passed: ssh, docker, curl, and kubectl patch permission verified."
+}
 
 read_marketing_version() {
   python3 - "$1" <<'PY'
@@ -248,10 +308,6 @@ PY
 
 if [[ "${RELEASE_MODE}" == "true" ]]; then
   CURRENT_BRANCH="$(git -C "${REPO_ROOT}" symbolic-ref --quiet --short HEAD || true)"
-  if [[ "${CURRENT_BRANCH}" != "${BRANCH}" ]]; then
-    echo "ERROR: Release flow must run on branch '${BRANCH}' (currently '${CURRENT_BRANCH:-detached HEAD}')." >&2
-    exit 1
-  fi
 
   CURRENT_VERSION="$(read_marketing_version "${REPO_ROOT}/project.yml")"
   if [[ "${NO_BUMP}" == "true" ]]; then
@@ -265,19 +321,29 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
   echo "==> Release mode: MARKETING_VERSION ${CURRENT_VERSION} -> ${NEW_VERSION} on ${BRANCH}"
 
   if [[ "${DRY_RUN}" == "true" ]]; then
+    echo "[DRY-RUN] Current branch: ${CURRENT_BRANCH:-detached HEAD} (release target branch: ${BRANCH})."
     if [[ "${NO_BUMP}" == "true" ]]; then
       echo "[DRY-RUN] Would keep MARKETING_VERSION=${CURRENT_VERSION}."
     else
       echo "[DRY-RUN] Would update MARKETING_VERSION in project.yml to ${NEW_VERSION}."
     fi
     echo "[DRY-RUN] Build profile: ${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})."
+    echo "[DRY-RUN] Would preflight gh auth, ssh, docker info, curl, and kubectl patch permission before bumping/committing/pushing."
     echo "[DRY-RUN] Would stage ALL local changes: git add -A"
     echo "[DRY-RUN] Would commit with message: chore(release): v${NEW_VERSION}"
     echo "[DRY-RUN] Would push: git push origin HEAD:${BRANCH}"
-    echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true, build_profile=${BUILD_PROFILE}) and download dist/Khuu.ipa."
-    echo "[DRY-RUN] Would check the deployed backend image on ${BACKEND_DEPLOY_HOST}; if backend image inputs changed, would build/push ${BACKEND_IMAGE_REPO}:sha-<new-short> and roll out deployment/${BACKEND_DEPLOYMENT} in namespace ${BACKEND_NAMESPACE}."
+    echo "[DRY-RUN] Would dispatch workflow_dispatch (publish_release=true, build_profile=${BUILD_PROFILE}), wait for CI, and download + SHA-256 verify dist/Khuu.ipa."
+    echo "[DRY-RUN] Only after CI and IPA verification pass, would check the deployed backend image on ${BACKEND_DEPLOY_HOST}; if backend image inputs changed, would smoke-test, build/push ${BACKEND_IMAGE_REPO}:sha-<new-short>, and roll out deployment/${BACKEND_DEPLOYMENT} in namespace ${BACKEND_NAMESPACE} (with automatic rollback on failure)."
     exit 0
   fi
+
+  if [[ "${CURRENT_BRANCH}" != "${BRANCH}" ]]; then
+    echo "ERROR: Release flow must run on branch '${BRANCH}' (currently '${CURRENT_BRANCH:-detached HEAD}')." >&2
+    exit 1
+  fi
+
+  require_gh_auth
+  preflight_backend_release
 
   echo "==> Fetching origin/${BRANCH}..."
   git -C "${REPO_ROOT}" fetch origin "${BRANCH}" --quiet
@@ -324,6 +390,15 @@ if [[ "${RELEASE_MODE}" == "true" ]]; then
   echo "==> Target: pushed ${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}, build_profile=${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})"
 else
   echo "==> Target: origin/${BRANCH} @ ${SHORT_SHA} (${MAIN_SHA}), MARKETING_VERSION=${BASE_VERSION}, build_profile=${BUILD_PROFILE} (${PROFILE_ENTITLEMENTS})"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    if [[ "${REUSE_LATEST}" == "true" ]]; then
+      echo "[DRY-RUN] Would check for an active or latest succeeded ${WORKFLOW_FILE} run for ${SHORT_SHA} before dispatching."
+    fi
+    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref ${BRANCH} -f publish_release=${PUBLISH_RELEASE} -f build_profile=${BUILD_PROFILE}"
+    echo "[DRY-RUN] Would wait for the run and download Khuu.ipa to ${OUT_DIR}/Khuu.ipa."
+    exit 0
+  fi
+  require_gh_auth
 fi
 
 RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
@@ -332,27 +407,31 @@ find_run() {
   local mode="$1"
   python3 -c '
 import json, sys
-mode, sha = sys.argv[1], sys.argv[2]
+mode, sha, publish = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
 runs = json.load(sys.stdin)
 active_statuses = {"queued", "in_progress", "waiting", "requested", "pending"}
+
+def event_matches(run):
+    return (not publish) or run.get("event") == "workflow_dispatch"
+
 if mode == "active":
     for r in runs:
-        if r.get("headSha") == sha and r.get("status") in active_statuses:
+        if r.get("headSha") == sha and r.get("status") in active_statuses and event_matches(r):
             print(r["databaseId"], r["number"], r["status"])
             sys.exit(0)
 elif mode == "latest_success":
     for r in runs:
-        if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success":
+        if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success" and event_matches(r):
             print(r["databaseId"], r["number"], r["status"])
             sys.exit(0)
 elif mode == "any_sha":
     for r in runs:
-        if r.get("headSha") == sha and r.get("event") in ("push", "workflow_dispatch"):
+        if r.get("headSha") == sha and r.get("event") in ("push", "workflow_dispatch") and event_matches(r):
             print(r["databaseId"], r["number"], r.get("status", ""), r.get("conclusion", "") or "")
             sys.exit(0)
 elif mode == "max_id":
     print(max((int(r.get("databaseId", 0)) for r in runs), default=0))
-' "${mode}" "${MAIN_SHA}" <<< "${RUNS_JSON}"
+' "${mode}" "${MAIN_SHA}" "${PUBLISH_RELEASE}" <<< "${RUNS_JSON}"
 }
 
 get_deployed_backend_image() {
@@ -484,18 +563,26 @@ build_backend_image() {
   dirty="$(git -C "${REPO_ROOT}" status --porcelain --untracked-files=no)"
   if [[ "${head_sha}" == "${target_sha}" && -z "${dirty}" ]]; then
     echo "==> Building and smoke-testing ${image_tag} from ${REPO_ROOT}..."
-    bash "${REPO_ROOT}/backend/scripts/ci/smoke_container.sh" "${image_tag}"
+    if ! bash "${REPO_ROOT}/backend/scripts/ci/smoke_container.sh" "${image_tag}"; then
+      echo "ERROR: Container smoke checks failed for ${image_tag}." >&2
+      exit 1
+    fi
   else
     temp_context="$(mktemp -d)"
-    echo "==> Building ${image_tag} from commit ${target_sha:0:7}..."
+    echo "==> Building and smoke-testing ${image_tag} from commit ${target_sha:0:7}..."
     if ! git -C "${REPO_ROOT}" archive "${target_sha}" backend | tar -x -C "${temp_context}"; then
       rm -rf "${temp_context}"
       echo "ERROR: Failed to export backend sources from ${target_sha}." >&2
       exit 1
     fi
-    if ! docker build -t "${image_tag}" "${temp_context}/backend"; then
+    if [[ ! -f "${temp_context}/backend/scripts/ci/smoke_container.sh" ]]; then
       rm -rf "${temp_context}"
-      echo "ERROR: Failed to build backend image ${image_tag}." >&2
+      echo "ERROR: Archived backend from ${target_sha:0:7} is missing scripts/ci/smoke_container.sh; refusing to push untested image." >&2
+      exit 1
+    fi
+    if ! bash "${temp_context}/backend/scripts/ci/smoke_container.sh" "${image_tag}"; then
+      rm -rf "${temp_context}"
+      echo "ERROR: Container smoke checks failed for ${image_tag}." >&2
       exit 1
     fi
     rm -rf "${temp_context}"
@@ -507,29 +594,106 @@ build_backend_image() {
   docker push "${BACKEND_IMAGE_REPO}:latest"
 }
 
+get_deployed_backend_container_image() {
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" \
+    "kubectl -n ${BACKEND_NAMESPACE} get deployment ${BACKEND_DEPLOYMENT} -o jsonpath='{.spec.template.spec.containers[0].image}'"
+}
+
+validate_ready_json() {
+  local body="$1"
+  python3 - "${body}" <<'PY'
+import json
+import sys
+
+raw = sys.argv[1]
+try:
+    doc = json.loads(raw)
+except Exception as exc:
+    print(f"invalid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(doc, dict):
+    print("readiness response must be a JSON object", file=sys.stderr)
+    sys.exit(1)
+problems = []
+if doc.get("ok") is not True:
+    problems.append(f"ok={doc.get('ok')!r}")
+if doc.get("walkieDb") is not True:
+    problems.append(f"walkieDb={doc.get('walkieDb')!r}")
+providers = doc.get("providers")
+if not isinstance(providers, dict):
+    problems.append("providers missing or not an object")
+    providers = {}
+for provider in ("soniox", "gemini"):
+    if providers.get(provider) is not True:
+        problems.append(f"providers.{provider}={providers.get(provider)!r}")
+if problems:
+    print("; ".join(problems), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+rollback_backend_image() {
+  local reason="$1"
+  local previous_image="$2"
+  local rollback_command=""
+  echo "ERROR: ${reason}" >&2
+  echo "Inspect: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} get pods,deploy -o wide\"" >&2
+  echo "==> Rolling back deployment/${BACKEND_DEPLOYMENT} via kubectl rollout undo..." >&2
+  rollback_command="kubectl -n ${BACKEND_NAMESPACE} rollout undo deployment/${BACKEND_DEPLOYMENT} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s"
+  if ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" "${rollback_command}"; then
+    echo "==> Rollback completed (expected previous image: ${previous_image})." >&2
+  else
+    echo "WARNING: automatic kubectl rollout undo failed; manually restore:" >&2
+    echo "  ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${previous_image} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s\"" >&2
+  fi
+  exit 1
+}
+
 deploy_backend_image() {
   local image_tag="$1"
   local previous_image="$2"
   local rollout_command=""
+  local deployed_now_image=""
+  local ready_body=""
+  local ready_error=""
+  local verify_error="unable to verify backend rollout"
   echo "==> Deploying ${image_tag} to ${BACKEND_DEPLOY_HOST} (${BACKEND_NAMESPACE}/${BACKEND_DEPLOYMENT})..."
   rollout_command="kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${image_tag} && kubectl -n ${BACKEND_NAMESPACE} rollout status deployment/${BACKEND_DEPLOYMENT} --timeout=240s"
   if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "${BACKEND_DEPLOY_HOST}" "${rollout_command}"; then
-    echo "ERROR: Backend rollout failed for ${image_tag}. Previous image: ${previous_image}" >&2
-    echo "Rollback: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} set image deployment/${BACKEND_DEPLOYMENT} ${BACKEND_CONTAINER}=${previous_image}\"" >&2
-    exit 1
+    rollback_backend_image "Backend rollout failed for ${image_tag}." "${previous_image}"
   fi
-  echo "==> Verifying backend health (${BACKEND_HEALTH_URL}) and readiness (${BACKEND_READY_URL})..."
+  echo "==> Verifying deployment image, backend health (${BACKEND_HEALTH_URL}), and readiness (${BACKEND_READY_URL})..."
   for _ in $(seq 1 15); do
-    if curl -fsS --max-time 10 "${BACKEND_HEALTH_URL}" >/dev/null 2>&1 &&
-      curl -fsS --max-time 10 "${BACKEND_READY_URL}" >/dev/null 2>&1; then
-      echo "==> Backend health and readiness checks passed."
-      return 0
+    if ! deployed_now_image="$(get_deployed_backend_container_image)"; then
+      verify_error="failed to query deployment image from ${BACKEND_DEPLOY_HOST}"
+      sleep 2
+      continue
     fi
-    sleep 2
+    deployed_now_image="${deployed_now_image//$'\r'/}"
+    if [[ "${deployed_now_image}" != "${image_tag}" ]]; then
+      verify_error="deployment image is '${deployed_now_image}', expected '${image_tag}'"
+      sleep 2
+      continue
+    fi
+    if ! curl -fsS --max-time 10 "${BACKEND_HEALTH_URL}" >/dev/null; then
+      verify_error="health endpoint ${BACKEND_HEALTH_URL} did not return HTTP 200"
+      sleep 2
+      continue
+    fi
+    if ! ready_body="$(curl -fsS --max-time 10 "${BACKEND_READY_URL}")"; then
+      verify_error="readiness endpoint ${BACKEND_READY_URL} did not return HTTP 200"
+      sleep 2
+      continue
+    fi
+    if ! ready_error="$(validate_ready_json "${ready_body}" 2>&1)"; then
+      verify_error="readiness payload check failed: ${ready_error}"
+      sleep 2
+      continue
+    fi
+    echo "==> Backend deployment image, health, and readiness checks passed (${image_tag})."
+    return 0
   done
-  echo "ERROR: Backend image ${image_tag} rolled out, but health/readiness checks timed out." >&2
-  echo "Inspect: ssh ${BACKEND_DEPLOY_HOST} \"kubectl -n ${BACKEND_NAMESPACE} get pods,deploy -o wide\"" >&2
-  exit 1
+  rollback_backend_image "Backend image ${image_tag} rolled out but verification failed: ${verify_error}" "${previous_image}"
 }
 
 release_backend_if_needed() {
@@ -617,15 +781,6 @@ if [[ -z "${RUN_ID}" && "${REUSE_LATEST}" == "true" ]]; then
   fi
 fi
 
-if [[ "${DRY_RUN}" == "true" ]]; then
-  if [[ -n "${RUN_ID}" ]]; then
-    echo "[DRY-RUN] Would use existing run #${RUN_NUMBER} (ID ${RUN_ID}, tag v${BASE_VERSION}-build.${RUN_NUMBER}, build_profile=${BUILD_PROFILE})."
-  else
-    echo "[DRY-RUN] Would dispatch: gh workflow run ${WORKFLOW_FILE} -R ${GH_REPO} --ref ${BRANCH} -f publish_release=${PUBLISH_RELEASE} -f build_profile=${BUILD_PROFILE}"
-  fi
-  exit 0
-fi
-
 if [[ -z "${RUN_ID}" ]]; then
   RUNS_JSON="$(gh run list -R "${GH_REPO}" --workflow="${WORKFLOW_FILE}" --branch "${BRANCH}" --limit 20 --json databaseId,number,status,conclusion,headSha,event,createdAt)"
   PREV_MAX_ID="$(find_run max_id)"
@@ -659,11 +814,16 @@ for r in json.load(sys.stdin):
   echo "==> Created ${WORKFLOW_FILE} run #${RUN_NUMBER} (ID ${RUN_ID}, status=${RUN_STATUS})."
 fi
 
-if [[ "${RELEASE_MODE}" == "true" ]]; then
-  release_backend_if_needed "${MAIN_SHA}" "${SHORT_SHA}"
-fi
-
-if [[ "${RUN_STATUS}" != "completed" ]]; then
+if [[ "${RUN_STATUS}" == "completed" ]]; then
+  RUN_CONCLUSION="$(gh run view "${RUN_ID}" -R "${GH_REPO}" --json conclusion | python3 -c '
+import json, sys
+print(json.load(sys.stdin).get("conclusion") or "")
+')"
+  if [[ "${RUN_CONCLUSION}" != "success" ]]; then
+    echo "ERROR: Run #${RUN_NUMBER} (ID ${RUN_ID}) completed with conclusion '${RUN_CONCLUSION}', not success." >&2
+    exit 1
+  fi
+else
   echo "==> Watching run #${RUN_NUMBER} (ID ${RUN_ID}) until completion..."
   gh run watch "${RUN_ID}" -R "${GH_REPO}" --interval 15 --exit-status
 fi
@@ -684,13 +844,15 @@ else
   fi
   mkdir -p "${OUT_DIR}"
   mv -f "${TMP_DIR}/Khuu.ipa" "${OUT_DIR}/Khuu.ipa"
-  ACTUAL_SHA="$(sha256sum "${OUT_DIR}/Khuu.ipa" | awk '{print $1}')"
+  ACTUAL_SHA="$(sha256_file "${OUT_DIR}/Khuu.ipa")"
   echo "==> Downloaded: ${OUT_DIR}/Khuu.ipa"
   echo "    SHA-256:    ${ACTUAL_SHA}"
   ls -lh "${OUT_DIR}/Khuu.ipa"
 fi
 
 if [[ "${RELEASE_MODE}" == "true" ]]; then
+  echo "==> CI and IPA verification passed; checking/deploying backend..."
+  release_backend_if_needed "${MAIN_SHA}" "${SHORT_SHA}"
   echo "==> Backend: ${BACKEND_UPDATE_STATUS}"
 else
   echo "==> Backend: skipped (build-only mode)"
