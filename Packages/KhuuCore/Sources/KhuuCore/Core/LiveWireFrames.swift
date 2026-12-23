@@ -106,6 +106,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
     public let proMode: Bool
     public let partnerProfile: PartnerProfile?
     public let voiceId: String?
+    public let voiceAutoMatch: Bool?
 
     public init(
         audioBase64: String,
@@ -123,7 +124,8 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         includeAudio: Bool = true,
         proMode: Bool = false,
         partnerProfile: PartnerProfile? = nil,
-        voiceId: String? = nil
+        voiceId: String? = nil,
+        voiceAutoMatch: Bool? = nil
     ) {
         self.audioBase64 = audioBase64
         self.mimeType = mimeType
@@ -141,6 +143,7 @@ public struct VoiceTurnRequestDTO: Codable, Sendable {
         self.proMode = proMode
         self.partnerProfile = partnerProfile
         self.voiceId = voiceId
+        self.voiceAutoMatch = voiceAutoMatch
     }
 }
 
@@ -153,6 +156,7 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
     public let targetLang: LanguageCode?
     public let audioBase64: String?
     public let audioMimeType: String?
+    public let matchedVoiceId: String?
 
     public init(
         transcript: String,
@@ -162,7 +166,8 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
         detectedSourceLang: LanguageCode? = nil,
         targetLang: LanguageCode? = nil,
         audioBase64: String? = nil,
-        audioMimeType: String? = nil
+        audioMimeType: String? = nil,
+        matchedVoiceId: String? = nil
     ) {
         self.transcript = transcript
         self.translation = translation
@@ -172,11 +177,12 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
         self.targetLang = targetLang
         self.audioBase64 = audioBase64
         self.audioMimeType = audioMimeType
+        self.matchedVoiceId = matchedVoiceId
     }
 
     private enum CodingKeys: String, CodingKey {
         case transcript, translation, phonetic, alternatives
-        case detectedSourceLang, targetLang, audioBase64, audioMimeType
+        case detectedSourceLang, targetLang, audioBase64, audioMimeType, matchedVoiceId
     }
 
     public init(from decoder: Decoder) throws {
@@ -191,6 +197,7 @@ public struct VoiceTurnResponseDTO: Codable, Sendable, Equatable {
         targetLang = rawTgt.flatMap(LanguageCode.init(rawValue:))
         audioBase64 = try c.decodeIfPresent(String.self, forKey: .audioBase64)
         audioMimeType = try c.decodeIfPresent(String.self, forKey: .audioMimeType)
+        matchedVoiceId = try c.decodeIfPresent(String.self, forKey: .matchedVoiceId)
     }
 }
 
@@ -202,6 +209,7 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
     public let slow: Bool
     public let sourceLang: LanguageCode?
     public let voiceId: String?
+    public let voiceAutoMatch: Bool?
 
     public init(
         text: String,
@@ -210,7 +218,8 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
         voiceGender: SpeakerGender,
         slow: Bool,
         sourceLang: LanguageCode? = nil,
-        voiceId: String? = nil
+        voiceId: String? = nil,
+        voiceAutoMatch: Bool? = nil
     ) {
         self.text = text
         self.targetLang = targetLang
@@ -219,6 +228,7 @@ public struct TTSRequestDTO: Codable, Sendable, Equatable {
         self.slow = slow
         self.sourceLang = sourceLang
         self.voiceId = voiceId
+        self.voiceAutoMatch = voiceAutoMatch
     }
 }
 

@@ -957,7 +957,14 @@ public struct UserSettings: Codable, Sendable, Equatable {
     public var pausePacing: LivePausePacing = .normal
     public var simultaneousSpeech: Bool = false
     public var gatheringMode: Bool = false
-    public var gatheringAutoClone: Bool = true
+    public var voiceAutoMatch: Bool = true
+    public var voiceCloningEnabled: Bool = false
+    /// Legacy compatibility alias. Maps to voiceCloningEnabled for call sites
+    /// that still read or write the old gathering "Auto-match voices" toggle.
+    public var gatheringAutoClone: Bool {
+        get { voiceCloningEnabled }
+        set { voiceCloningEnabled = newValue }
+    }
     public var dualRouteOutputPolicy: DualRouteOutputPolicy = .splitByLanguage
     public var dualRouteWearer: DualRouteEarbudWearer = .partner
     public var hapticsEnabled: Bool = true
@@ -993,6 +1000,8 @@ public struct UserSettings: Codable, Sendable, Equatable {
         case simultaneousSpeech
         case gatheringMode
         case gatheringAutoClone
+        case voiceAutoMatch
+        case voiceCloningEnabled
         case dualRouteOutputPolicy
         case dualRouteWearer
         case hapticsEnabled
@@ -1043,7 +1052,18 @@ public struct UserSettings: Codable, Sendable, Equatable {
             .flatMap(LivePausePacing.init(rawValue:)) ?? .normal
         simultaneousSpeech = (try? c.decode(Bool.self, forKey: .simultaneousSpeech)) ?? false
         gatheringMode = (try? c.decode(Bool.self, forKey: .gatheringMode)) ?? false
-        gatheringAutoClone = (try? c.decode(Bool.self, forKey: .gatheringAutoClone)) ?? true
+        // Migration: prefer the new voiceAutoMatch key; otherwise inherit the
+        // legacy gatheringAutoClone value (the old "Auto-match voices" toggle);
+        // otherwise default ON.
+        if let voiceAutoMatchValue = try? c.decode(Bool.self, forKey: .voiceAutoMatch) {
+            voiceAutoMatch = voiceAutoMatchValue
+        } else if let legacyAutoClone = try? c.decode(Bool.self, forKey: .gatheringAutoClone) {
+            voiceAutoMatch = legacyAutoClone
+        } else {
+            voiceAutoMatch = true
+        }
+        // Voice cloning is opt-in: never inherit legacy gatheringAutoClone.
+        voiceCloningEnabled = (try? c.decode(Bool.self, forKey: .voiceCloningEnabled)) ?? false
         dualRouteOutputPolicy = (try? c.decode(String.self, forKey: .dualRouteOutputPolicy))
             .flatMap(DualRouteOutputPolicy.init(rawValue:)) ?? .splitByLanguage
         dualRouteWearer = (try? c.decode(String.self, forKey: .dualRouteWearer))
@@ -1080,7 +1100,10 @@ public struct UserSettings: Codable, Sendable, Equatable {
         try c.encode(pausePacing, forKey: .pausePacing)
         try c.encode(simultaneousSpeech, forKey: .simultaneousSpeech)
         try c.encode(gatheringMode, forKey: .gatheringMode)
-        try c.encode(gatheringAutoClone, forKey: .gatheringAutoClone)
+        try c.encode(voiceAutoMatch, forKey: .voiceAutoMatch)
+        try c.encode(voiceCloningEnabled, forKey: .voiceCloningEnabled)
+        // Legacy readers expect gatheringAutoClone; mirror voiceCloningEnabled.
+        try c.encode(voiceCloningEnabled, forKey: .gatheringAutoClone)
         try c.encode(dualRouteOutputPolicy, forKey: .dualRouteOutputPolicy)
         try c.encode(dualRouteWearer, forKey: .dualRouteWearer)
         try c.encode(hapticsEnabled, forKey: .hapticsEnabled)

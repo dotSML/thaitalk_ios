@@ -134,7 +134,8 @@ struct WireSerializationPropertyTests {
         settings.sessionGlossary = PropGen.randomText(&rng, maxTokens: 3)
         settings.pausePacing = rng.pick(LivePausePacing.allCases)
         settings.gatheringMode = rng.bool()
-        settings.gatheringAutoClone = rng.bool()
+        settings.voiceAutoMatch = rng.bool()
+        settings.voiceCloningEnabled = rng.bool()
         settings.dualRouteOutputPolicy = rng.pick(DualRouteOutputPolicy.allCases)
         settings.dualRouteWearer = rng.pick(DualRouteEarbudWearer.allCases)
         settings.hapticsEnabled = rng.bool()
@@ -441,7 +442,8 @@ struct WireSerializationPropertyTests {
                     detectedSourceLang: Self.randomOptionalLang(&rng),
                     targetLang: Self.randomOptionalLang(&rng),
                     audioBase64: PropGen.randomOptionalString(&rng, maxTokens: 2),
-                    audioMimeType: PropGen.randomOptionalString(&rng, maxTokens: 2)
+                    audioMimeType: PropGen.randomOptionalString(&rng, maxTokens: 2),
+                    matchedVoiceId: PropGen.randomOptionalString(&rng, maxTokens: 2)
                 )
                 problem = Self.verifyEquatable(response, label: "VoiceTurnResponseDTO", seed: seed, step: step)
             case 14:
@@ -520,7 +522,8 @@ struct WireSerializationPropertyTests {
                     speakerMemory: memory,
                     includeAudio: rng.bool(),
                     proMode: rng.bool(),
-                    partnerProfile: profile
+                    partnerProfile: profile,
+                    voiceAutoMatch: rng.bool() ? rng.bool() : nil
                 )
                 problem = Self.verifyEncodeStable(dto, label: "VoiceTurnRequestDTO", seed: seed, step: step)
             case 2:
@@ -529,7 +532,8 @@ struct WireSerializationPropertyTests {
                     targetLang: rng.pick(LanguageCode.allCases),
                     tone: rng.pick(tones),
                     voiceGender: rng.pick(genders),
-                    slow: rng.bool()
+                    slow: rng.bool(),
+                    voiceAutoMatch: rng.bool() ? rng.bool() : nil
                 )
                 problem = Self.verifyEncodeStable(dto, label: "TTSRequestDTO", seed: seed, step: step)
             default:
@@ -615,6 +619,152 @@ struct WireSerializationPropertyTests {
         #expect(decoded.keepScreenAwake == true)
         let canonical = try PropCheck.canonicalJSON(decoded)
         #expect(canonical.contains("\"keepScreenAwake\":true"))
+    }
+
+    @Test("UserSettings defaults split auto-match ON from opt-in voice cloning OFF")
+    func voiceSettingsDefaults() {
+        let settings = UserSettings()
+        #expect(settings.voiceAutoMatch == true)
+        #expect(settings.voiceCloningEnabled == false)
+        #expect(settings.gatheringAutoClone == false)
+
+        var compatibility = UserSettings()
+        compatibility.gatheringAutoClone = true
+        #expect(compatibility.voiceCloningEnabled == true)
+        #expect(compatibility.voiceAutoMatch == true)
+    }
+
+    @Test("UserSettings migrates legacy gatheringAutoClone into voiceAutoMatch only")
+    func voiceSettingsLegacyMigration() throws {
+        let legacyTrue = try JSONDecoder().decode(UserSettings.self, from: Data(#"{"gatheringAutoClone":true}"#.utf8))
+        #expect(legacyTrue.voiceAutoMatch == true)
+        #expect(legacyTrue.voiceCloningEnabled == false)
+        #expect(legacyTrue.gatheringAutoClone == false)
+
+        let legacyFalse = try JSONDecoder().decode(UserSettings.self, from: Data(#"{"gatheringAutoClone":false}"#.utf8))
+        #expect(legacyFalse.voiceAutoMatch == false)
+        #expect(legacyFalse.voiceCloningEnabled == false)
+        #expect(legacyFalse.gatheringAutoClone == false)
+
+        let empty = try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8))
+        #expect(empty.voiceAutoMatch == true)
+        #expect(empty.voiceCloningEnabled == false)
+
+        // New keys win over legacy values when both are present.
+        let explicit = try JSONDecoder().decode(
+            UserSettings.self,
+            from: Data(#"{"gatheringAutoClone":true,"voiceAutoMatch":false,"voiceCloningEnabled":true}"#.utf8)
+        )
+        #expect(explicit.voiceAutoMatch == false)
+        #expect(explicit.voiceCloningEnabled == true)
+        #expect(explicit.gatheringAutoClone == true)
+    }
+
+    @Test("UserSettings voiceAutoMatch and voiceCloningEnabled round-trip all combinations")
+    func voiceSettingsRoundTripMatrix() throws {
+        for autoMatch in [false, true] {
+            for cloning in [false, true] {
+                var settings = UserSettings()
+                settings.voiceAutoMatch = autoMatch
+                settings.voiceCloningEnabled = cloning
+                let data = try JSONEncoder().encode(settings)
+                let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+                #expect(object["voiceAutoMatch"] as? Bool == autoMatch)
+                #expect(object["voiceCloningEnabled"] as? Bool == cloning)
+                #expect(object["gatheringAutoClone"] as? Bool == cloning)
+                let decoded = try JSONDecoder().decode(UserSettings.self, from: data)
+                #expect(decoded.voiceAutoMatch == autoMatch)
+                #expect(decoded.voiceCloningEnabled == cloning)
+                #expect(decoded.gatheringAutoClone == cloning)
+            }
+        }
+    }
+
+    @Test("REST DTOs carry optional voiceAutoMatch and matchedVoiceId backward-compatibly")
+    func voiceRoutingDTOCompatibility() throws {
+        let ttsDefault = TTSRequestDTO(
+            text: "Hello",
+            targetLang: .th,
+            tone: .couple,
+            voiceGender: .female,
+            slow: false
+        )
+        let ttsDefaultObject = try Self.jsonObject(ttsDefault) as? [String: Any] ?? [:]
+        #expect(ttsDefaultObject["voiceAutoMatch"] == nil)
+        let legacyTTS = try JSONDecoder().decode(
+            TTSRequestDTO.self,
+            from: Data(#"{"text":"Hello","targetLang":"th","tone":"couple","voiceGender":"female","slow":false}"#.utf8)
+        )
+        #expect(legacyTTS.voiceAutoMatch == nil)
+
+        for flag in [false, true] {
+            let dto = TTSRequestDTO(
+                text: "Hello",
+                targetLang: .th,
+                tone: .couple,
+                voiceGender: .female,
+                slow: false,
+                voiceAutoMatch: flag
+            )
+            let object = try Self.jsonObject(dto) as? [String: Any] ?? [:]
+            #expect(object["voiceAutoMatch"] as? Bool == flag)
+            let decoded = try JSONDecoder().decode(TTSRequestDTO.self, from: JSONEncoder().encode(dto))
+            #expect(decoded == dto)
+            #expect(decoded.voiceAutoMatch == flag)
+        }
+
+        let makeTurn: (Bool?) -> VoiceTurnRequestDTO = { flag in
+            VoiceTurnRequestDTO(
+                audioBase64: "AAAA",
+                mimeType: "audio/wav",
+                sourceLang: "en",
+                targetLang: .th,
+                partnerLanguage: .en,
+                tone: .couple,
+                speakerGender: .male,
+                enSpeakerName: "You",
+                thSpeakerName: "Partner",
+                ambientNoisy: false,
+                voiceAutoMatch: flag
+            )
+        }
+        let turnDefaultObject = try Self.jsonObject(makeTurn(nil)) as? [String: Any] ?? [:]
+        #expect(turnDefaultObject["voiceAutoMatch"] == nil)
+        let legacyTurn = try JSONDecoder().decode(
+            VoiceTurnRequestDTO.self,
+            from: Data(#"{"audioBase64":"AAAA","mimeType":"audio/wav","sourceLang":"en","targetLang":"th","partnerLanguage":"en","tone":"couple","speakerGender":"male","enSpeakerName":"You","thSpeakerName":"Partner","ambientNoisy":false,"contextHistory":[],"includeAudio":true,"proMode":false}"#.utf8)
+        )
+        #expect(legacyTurn.voiceAutoMatch == nil)
+
+        for flag in [false, true] {
+            let dto = makeTurn(flag)
+            let object = try Self.jsonObject(dto) as? [String: Any] ?? [:]
+            #expect(object["voiceAutoMatch"] as? Bool == flag)
+            let decoded = try JSONDecoder().decode(VoiceTurnRequestDTO.self, from: JSONEncoder().encode(dto))
+            #expect(decoded.voiceAutoMatch == flag)
+        }
+
+        let responseDefault = VoiceTurnResponseDTO(transcript: "Hi", translation: "สวัสดี")
+        let defaultResponseObject = try Self.jsonObject(responseDefault) as? [String: Any] ?? [:]
+        #expect(defaultResponseObject["matchedVoiceId"] == nil)
+        let legacyResponse = try JSONDecoder().decode(
+            VoiceTurnResponseDTO.self,
+            from: Data(#"{"transcript":"Hi","translation":"สวัสดี"}"#.utf8)
+        )
+        #expect(legacyResponse.matchedVoiceId == nil)
+        let matchedResponse = VoiceTurnResponseDTO(
+            transcript: "Hi",
+            translation: "สวัสดี",
+            matchedVoiceId: "soniox-preset-en-1"
+        )
+        let responseObject = try Self.jsonObject(matchedResponse) as? [String: Any] ?? [:]
+        #expect(responseObject["matchedVoiceId"] as? String == "soniox-preset-en-1")
+        let decodedResponse = try JSONDecoder().decode(
+            VoiceTurnResponseDTO.self,
+            from: JSONEncoder().encode(matchedResponse)
+        )
+        #expect(decodedResponse == matchedResponse)
+        #expect(decodedResponse.matchedVoiceId == "soniox-preset-en-1")
     }
 
     @Test("voiceId is omitted when nil, emitted when set, and legacy payloads decode without it")
@@ -835,7 +985,8 @@ struct WireSerializationPropertyTests {
         "partnerLanguage", "enSpeakerName", "thSpeakerName", "enSpeakerGender", "thSpeakerGender",
         "defaultTone", "autoPlayAudio", "showPhonetics", "appearance", "darkMode", "liveModel",
         "liveTts", "liveStt", "scenePreset", "sessionGlossary", "pausePacing", "gatheringMode",
-        "gatheringAutoClone", "dualRouteOutputPolicy", "dualRouteWearer", "hapticsEnabled",
+        "gatheringAutoClone", "voiceAutoMatch", "voiceCloningEnabled",
+        "dualRouteOutputPolicy", "dualRouteWearer", "hapticsEnabled",
         "nowPlayingEnabled", // legacy ignored key
         "offlineFallbackEnabled", "autoCarAudioProfile",
         "carPlayLiveActivityEnabled", "keepScreenAwake", "partnerProfile",
