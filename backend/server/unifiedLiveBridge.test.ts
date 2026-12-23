@@ -6,10 +6,13 @@ import { ThinkingLevel, type LiveServerMessage } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 import { float32ToInt16Base64, pcmChunksToWavBase64 } from './shared/utils/audioCodec.ts';
 import type {
+  ContextMessage,
   GatheringSpeakerProfile,
   LanguageCode,
   LiveHealthEvent,
   LiveTurnTelemetry,
+  PartnerProfile,
+  UncertainSpan,
 } from './shared/types/translator.ts';
 import type {
   ConnectUnifiedLiveBridgeOptions,
@@ -3746,6 +3749,263 @@ test('Pro Live configures sampleRate/scene/glossary/pausePacing/diarization, pre
   }
 });
 
+test('onContextSeed forwards hadContext/seeded to gemini-live-native rotation only for first manual valid seed', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const sttServer = await createMockSonioxSttServer();
+  const openedVoices: string[] = [];
+  let closedSessions = 0;
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_context_seed',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-live',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [sttServer.wsUrl],
+      openGeminiSession: async ({ slotConfig }) => {
+        openedVoices.push(slotConfig.voiceName);
+        return {
+          session: {
+            sendClientContent: () => {},
+            close: () => {
+              closedSessions += 1;
+            },
+          } as unknown as Awaited<
+            ReturnType<import('@google/genai').GoogleGenAI['live']['connect']>
+          >,
+          model: 'gemini-4-live',
+        };
+      },
+    });
+    assert.equal(openedVoices.length, 1, 'initial prewarm opens one slot');
+
+    const validTurn: ContextMessage = {
+      speaker: 'en',
+      originalText: 'Hello there',
+      translatedText: 'สวัสดีครับ',
+    };
+    const secondTurn: ContextMessage = {
+      speaker: 'en',
+      originalText: 'Second turn',
+      translatedText: 'เทิร์นที่สอง',
+    };
+
+    // hadContext=false, seeded=false (empty array): no rotation.
+    controller.onContextSeed([]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(openedVoices.length, 1);
+    assert.equal(closedSessions, 0);
+
+    // hadContext=false, seeded=true: triggers exactly one slot rotation/reopen.
+    controller.onContextSeed([validTurn]);
+    await waitForCondition(
+      () => openedVoices.length === 2,
+      2_000,
+      'context seed slot rotation'
+    );
+    assert.equal(closedSessions, 1);
+
+    // hadContext=true, seeded=true: existing context suppresses rotation.
+    controller.onContextSeed([secondTurn]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(openedVoices.length, 2);
+    assert.equal(closedSessions, 1);
+
+    // hadContext=true, seeded=false (invalid turn): no rotation.
+    controller.onContextSeed([
+      { speaker: 'en', originalText: '   ', translatedText: '' },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(openedVoices.length, 2);
+    assert.equal(closedSessions, 1);
+
+    // Closed controller ignores seed entirely.
+    controller.close();
+    controller.onContextSeed([validTurn]);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(openedVoices.length, 2);
+  } finally {
+    controller?.close();
+    await sttServer.close();
+  }
+});
+
+test('updatePartnerProfile mutates params, schedules STT refresh on JSON-diff, normalizes null to undefined, and no-ops on JSON-equal profiles', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+        } else if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  type StartContext = {
+    general?: Array<{ key: string; value: string }>;
+    translation_terms?: Array<{ source: string; target: string }>;
+  };
+  const contextOf = (payload?: Record<string, unknown>): StartContext | undefined =>
+    payload?.context as StartContext | undefined;
+  const hasGeneral = (
+    ctx: StartContext | undefined,
+    key: string,
+    value?: string
+  ): boolean =>
+    Boolean(
+      ctx?.general?.some(
+        (entry) => entry.key === key && (value === undefined || entry.value === value)
+      )
+    );
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const params = makeFastBaseParams({
+      direction: 'en-to-th',
+      turnMode: 'auto',
+      textOnly: true,
+    });
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_partner_profile',
+      params,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttRefreshIdleDelayMs: 20,
+      sttPingIntervalMs: 10_000,
+    });
+    assert.equal(startPayloads.length, 1);
+    assert.equal(
+      hasGeneral(contextOf(startPayloads[0]), 'register'),
+      false,
+      'initial payload without partnerProfile has no register override'
+    );
+
+    const profile1: PartnerProfile = {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: { Siam: 'สยาม' },
+      relationshipPreset: 'elder',
+    };
+    controller.updatePartnerProfile?.(profile1);
+    assert.equal(params.partnerProfile, profile1);
+    await waitForCondition(
+      () => startPayloads.length === 2,
+      2_000,
+      'STT memory refresh after partner profile update'
+    );
+    const ctx1 = contextOf(startPayloads[1]);
+    assert.equal(hasGeneral(ctx1, 'register', 'polite'), true);
+    assert.equal(hasGeneral(ctx1, 'polite_particle', 'khrap'), true);
+    assert.equal(hasGeneral(ctx1, 'relationship_preset', 'elder'), true);
+    assert.deepEqual(ctx1?.translation_terms, [
+      { source: 'Siam', target: 'สยาม' },
+    ]);
+
+    // Deep-equal object with same key insertion order is a JSON-equal no-op:
+    // no params mutation and no refresh.
+    const sameProfile: PartnerProfile = {
+      politeParticle: 'khrap',
+      register: 'polite',
+      customGlossary: { Siam: 'สยาม' },
+      relationshipPreset: 'elder',
+    };
+    controller.updatePartnerProfile?.(sameProfile);
+    assert.equal(
+      params.partnerProfile,
+      profile1,
+      'JSON-equal profile must not overwrite params.partnerProfile reference'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(startPayloads.length, 2);
+
+    // JSON.stringify comparison is key-order sensitive: same values in different
+    // key order are treated as a change and trigger a refresh.
+    const reorderedProfile: PartnerProfile = {
+      register: 'polite',
+      politeParticle: 'khrap',
+      customGlossary: { Siam: 'สยาม' },
+      relationshipPreset: 'elder',
+    };
+    controller.updatePartnerProfile?.(reorderedProfile);
+    assert.equal(params.partnerProfile, reorderedProfile);
+    await waitForCondition(
+      () => startPayloads.length === 3,
+      2_000,
+      'STT refresh after key-order-different profile'
+    );
+    assert.equal(hasGeneral(contextOf(startPayloads[2]), 'register', 'polite'), true);
+
+    // Null normalizes to undefined (not null), mutates params, and refreshes STT.
+    controller.updatePartnerProfile?.(null);
+    assert.equal(params.partnerProfile, undefined);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(params, 'partnerProfile'),
+      true
+    );
+    await waitForCondition(
+      () => startPayloads.length === 4,
+      2_000,
+      'STT refresh after null partner profile'
+    );
+    const ctx4 = contextOf(startPayloads[3]);
+    assert.equal(hasGeneral(ctx4, 'register'), false);
+    assert.equal(hasGeneral(ctx4, 'relationship_preset'), false);
+    assert.equal(ctx4?.translation_terms, undefined);
+
+    // Second null is JSON-equal to undefined -> no refresh.
+    controller.updatePartnerProfile?.(null);
+    assert.equal(params.partnerProfile, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(startPayloads.length, 4);
+
+    // Closed controller ignores profile updates before mutating params.
+    controller.close();
+    controller.updatePartnerProfile?.(profile1);
+    assert.equal(params.partnerProfile, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(startPayloads.length, 4);
+  } finally {
+    controller?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await closeServer(server);
+  }
+});
+
 test('Pro Live drops upstream audio under Soniox WS backpressure (> 96KB ceiling) and emits throttled queue_busy health event', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
@@ -3878,6 +4138,139 @@ test('alignUncertainSpans relocates drifted spans after cleanLiveTranscript/delo
     { start: 0, end: 9, text: 'Starbucks', confidence: 0.55 },
   ]);
   assert.equal(absent, undefined);
+});
+
+test('alignUncertainSpans filters malformed spans and locks start/end sort ordering with tie relocation', () => {
+  assert.equal(
+    alignUncertainSpans('', [{ start: 0, end: 1, text: 'a', confidence: 0.5 }]),
+    undefined
+  );
+  assert.equal(alignUncertainSpans('hello', undefined), undefined);
+  assert.equal(alignUncertainSpans('hello', []), undefined);
+
+  const text = 'abc def ghi';
+  const malformedAndValid: UncertainSpan[] = [
+    { start: -1, end: 3, text: 'abc', confidence: 0.5 },
+    { start: 0.5, end: 2, text: 'ab', confidence: 0.5 },
+    { start: 0, end: 2.5, text: 'ab', confidence: 0.5 },
+    { start: Number.NaN, end: 3, text: 'abc', confidence: 0.5 },
+    { start: 0, end: Number.POSITIVE_INFINITY, text: 'abc', confidence: 0.5 },
+    { start: 0, end: 0, text: '', confidence: 0.5 },
+    { start: 4, end: 3, text: 'de', confidence: 0.5 },
+    { start: 0, end: 3, text: '', confidence: 0.5 },
+    { start: 0, end: 3, text: 'abc', confidence: 0.61, isEntityOrNumber: true },
+    { start: 8, end: 11, text: 'ghi', confidence: 0.62 },
+  ];
+  const filtered = alignUncertainSpans(text, malformedAndValid);
+  assert.deepEqual(filtered, [
+    { start: 0, end: 3, text: 'abc', confidence: 0.61, isEntityOrNumber: true },
+    { start: 8, end: 11, text: 'ghi', confidence: 0.62 },
+  ]);
+  assert.notEqual(filtered?.[0], malformedAndValid[8]);
+
+  // Same start -> smaller end sorts first, advancing the cursor and making the
+  // wider overlapping span unrelocatable once it can no longer find its text at/after cursor.
+  const sameStart = alignUncertainSpans('foo bar foo', [
+    { start: 0, end: 7, text: 'foo bar', confidence: 0.5 },
+    { start: 0, end: 3, text: 'foo', confidence: 0.7 },
+  ]);
+  assert.equal(sameStart?.length, 1);
+  assert.equal(sameStart?.[0]?.start, 0);
+  assert.equal(sameStart?.[0]?.end, 3);
+  assert.equal(sameStart?.[0]?.text, 'foo');
+  assert.equal(sameStart?.[0]?.confidence, 0.7);
+
+  // Full sort tie -> stable input order is preserved; duplicate spans walk forward through
+  // subsequent occurrences via cursor-bounded nearest-match relocation.
+  const duplicateText = 'foo bar foo';
+  const duplicateSpans: UncertainSpan[] = [
+    { start: 0, end: 3, text: 'foo', confidence: 0.51 },
+    { start: 0, end: 3, text: 'foo', confidence: 0.52 },
+  ];
+  const duplicateAligned = alignUncertainSpans(duplicateText, duplicateSpans);
+  assert.equal(duplicateAligned?.length, 2);
+  assert.equal(duplicateAligned?.[0]?.start, 0);
+  assert.equal(duplicateAligned?.[0]?.end, 3);
+  assert.equal(duplicateAligned?.[0]?.confidence, 0.51);
+  assert.equal(duplicateAligned?.[1]?.start, 8);
+  assert.equal(duplicateAligned?.[1]?.end, 11);
+  assert.equal(duplicateAligned?.[1]?.confidence, 0.52);
+
+  // Same start+end but different text preserves stable order: first matches in place,
+  // second relocates to its later occurrence.
+  const sameRange = alignUncertainSpans('aaa bbb', [
+    { start: 0, end: 3, text: 'aaa', confidence: 0.6 },
+    { start: 0, end: 3, text: 'bbb', confidence: 0.6 },
+  ]);
+  assert.equal(sameRange?.length, 2);
+  assert.equal(sameRange?.[0]?.start, 0);
+  assert.equal(sameRange?.[0]?.text, 'aaa');
+  assert.equal(sameRange?.[1]?.start, 4);
+  assert.equal(sameRange?.[1]?.end, 7);
+  assert.equal(sameRange?.[1]?.text, 'bbb');
+});
+
+test('alignUncertainSpans locks nearest-match tie/break behavior and cleanedNeedle relocation', () => {
+  // Equal-distance matches around targetStart keep the leftmost occurrence.
+  const tie = alignUncertainSpans('abxxab', [
+    { start: 2, end: 4, text: 'ab', confidence: 0.6 },
+  ]);
+  assert.equal(tie?.length, 1);
+  assert.equal(tie?.[0]?.start, 0);
+  assert.equal(tie?.[0]?.end, 2);
+  assert.equal(tie?.[0]?.text, 'ab');
+
+  // Once an occurrence at/after targetStart is farther than the best match, the scan
+  // breaks immediately instead of probing later offsets.
+  const probeSource = 'abXXcdabXXabYYYY';
+  const indexOfCalls: Array<{ search: string; position: number }> = [];
+  const probeText = new String(probeSource) as unknown as string;
+  Object.defineProperty(probeText, 'indexOf', {
+    value: (search: string, position = 0): number => {
+      indexOfCalls.push({ search, position });
+      return probeSource.indexOf(search, position);
+    },
+  });
+  const probed = alignUncertainSpans(probeText, [
+    { start: 4, end: 6, text: 'ab', confidence: 0.6 },
+  ]);
+  assert.equal(probed?.length, 1);
+  assert.equal(probed?.[0]?.start, 6);
+  assert.equal(probed?.[0]?.end, 8);
+  assert.deepEqual(indexOfCalls, [
+    { search: 'ab', position: 0 },
+    { search: 'ab', position: 1 },
+    { search: 'ab', position: 7 },
+  ]);
+
+  // `cleanLiveTranscript(span.text) !== span.text` fallback relocates using cleaned text.
+  const cleanedText = 'Meet  at  Starbucks.';
+  const cleaned = alignUncertainSpans(cleanedText, [
+    {
+      start: 0,
+      end: 19,
+      text: '[noise]   Starbucks',
+      confidence: 0.63,
+      isEntityOrNumber: true,
+    },
+  ]);
+  assert.equal(cleaned?.length, 1);
+  assert.equal(cleaned?.[0]?.start, 10);
+  assert.equal(cleaned?.[0]?.end, 19);
+  assert.equal(cleaned?.[0]?.text, 'Starbucks');
+  assert.equal(cleaned?.[0]?.confidence, 0.63);
+  assert.equal(cleanedText.slice(10, 19), 'Starbucks');
+
+  // Cleaned needle absent from the transcript -> span is skipped entirely.
+  const cleanedAbsent = alignUncertainSpans('Meet at home', [
+    {
+      start: 0,
+      end: 17,
+      text: '[noise] Starbucks',
+      confidence: 0.5,
+    },
+  ]);
+  assert.equal(cleanedAbsent, undefined);
 });
 
 test('Pro Live preserves drifted uncertainSpans end-to-end when cleanLiveTranscript removes [noise] prefix', async () => {
@@ -5752,6 +6145,171 @@ test('Gathering Mode deferred clone failure increments gatheringCloneFails and r
   }
 });
 
+test('Gathering Mode async voice clone onFailed returns speaker to preset, re-emits profile, and ignores callbacks after close', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createGatheringSttHarness();
+  const enrollRequests: Array<{
+    speakerId: string;
+    callbacks?: SonioxVoiceEnrollCallbacks;
+  }> = [];
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (
+      speakerId: string,
+      _pcm: Buffer | Uint8Array,
+      _sampleRate: number,
+      callbacks?: SonioxVoiceEnrollCallbacks
+    ) => {
+      enrollRequests.push({ speakerId, callbacks });
+      return true;
+    },
+    cleanupAll: async () => {},
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const speakerEvents: GatheringSpeakerProfile[] = [];
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_async_clone_fail',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onGatheringSpeaker: (speaker) => speakerEvents.push(speaker),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.wsPort}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.wsPort}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out = 'วันนี้อากาศดีมากเลยครับ';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    sendSinePcmAudio(controller, 125, 5000);
+    requireWs(harness.getSttWs(), 'Gathering STT (async onFailed)').send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            speaker: '1',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'Gathering turn complete');
+    await waitForCondition(
+      () =>
+        speakerEvents.some(
+          (s) => s.speakerId === '1' && s.voiceStatus === 'preset'
+        ),
+      2_000,
+      'initial preset profile emitted'
+    );
+
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(enrollRequests.length, 1);
+    assert.equal(enrollRequests[0]?.speakerId, '1');
+    await waitForCondition(
+      () =>
+        speakerEvents.some(
+          (s) => s.speakerId === '1' && s.voiceStatus === 'cloning'
+        ),
+      2_000,
+      'cloning profile emitted'
+    );
+
+    enrollRequests[0]?.callbacks?.onFailed?.('simulated voice clone failure');
+    const failedProfile = speakerEvents[speakerEvents.length - 1];
+    assert.equal(failedProfile?.speakerId, '1');
+    assert.equal(failedProfile?.voiceStatus, 'preset');
+    assert.equal(failedProfile?.clonedVoiceId, undefined);
+    const statsAfterFail = controller.getUsageStats?.();
+    assert.equal(statsAfterFail?.gatheringClones, 0);
+    assert.equal(statsAfterFail?.gatheringCloneFails, 1);
+
+    controller.close();
+    const eventsAfterClose = speakerEvents.length;
+    enrollRequests[0]?.callbacks?.onFailed?.('late failure after close');
+    assert.equal(controller.getUsageStats?.()?.gatheringCloneFails, 1);
+    assert.equal(speakerEvents.length, eventsAfterClose);
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Gathering Mode close swallows rejected voiceManager.cleanupAll without unhandled rejection and cleans up once', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const sttServer = await createMockSonioxSttServer();
+  let cleanupCalls = 0;
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: () => true,
+    cleanupAll: () => {
+      cleanupCalls += 1;
+      return Promise.reject(new Error('simulated cleanup rejection'));
+    },
+  } as unknown as SonioxEphemeralVoiceManager;
+  const unhandled: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_cleanup_reject',
+      params: makeBaseParams({
+        direction: 'et-to-th',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        textOnly: true,
+        gatheringMode: true,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [sttServer.wsUrl],
+    });
+    assert.doesNotThrow(() => controller?.close());
+    assert.doesNotThrow(() => controller?.close());
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(cleanupCalls, 1);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection);
+    controller?.close();
+    await sttServer.close();
+  }
+});
+
 async function createFaceToFaceLiveHarness(): Promise<{
   port: number;
   getSttWs: () => WebSocket | null;
@@ -6242,6 +6800,290 @@ test('Face-to-Face Auto Live textOnly buffers clean PCM in RAM, defers enrollmen
       2_000,
       'voiceManager cleanupAll called on close()'
     );
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Face-to-Face Auto Live immediate enrollment failures count gatheringCloneFails, clear pending enrollment, and do not retry on unmute alone', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const enrollRequests: Array<{
+    speakerId: string;
+    pcmBytes: number;
+    sampleRate: number;
+  }> = [];
+  let cleanupCalls = 0;
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (
+      speakerId: string,
+      pcm: Buffer | Uint8Array,
+      sampleRate: number
+    ) => {
+      enrollRequests.push({
+        speakerId,
+        pcmBytes: pcm.byteLength,
+        sampleRate,
+      });
+      return false;
+    },
+    cleanupAll: async () => {
+      cleanupCalls += 1;
+    },
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_immediate_fail',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        textOnly: true,
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: true,
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'สวัสดีครับ วันนี้อากาศดีมากเลยครับ'
+            : 'Tere, täna on väga ilus ilm.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Immediate-fail F2F STT');
+    sendSinePcmAudio(controller, 125, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'muted turn 1');
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'muted turn 2');
+    assert.equal(enrollRequests.length, 0);
+
+    controller.onVoiceOutputUpdate(false);
+    assert.deepEqual(
+      enrollRequests.map((r) => r.speakerId),
+      ['f2f-partner', 'f2f-th']
+    );
+    for (const request of enrollRequests) {
+      assert.equal(request.pcmBytes, 5000 * 32);
+      assert.equal(request.sampleRate, 16000);
+    }
+    const failedStats = controller.getUsageStats?.();
+    assert.equal(failedStats?.gatheringClones, 0);
+    assert.equal(failedStats?.gatheringCloneFails, 2);
+    assert.equal(failedStats?.voiceOutputToggles, 1);
+
+    // markCloneFailed cleared pending audio: toggling output again without fresh
+    // speech must not re-enroll until a new turn accumulates clean PCM.
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(enrollRequests.length, 2);
+    assert.equal(controller.getUsageStats?.()?.gatheringCloneFails, 2);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 3);
+
+    controller.close();
+    controller = null;
+    await waitForCondition(() => cleanupCalls === 1, 2_000, 'cleanup on close');
+  } finally {
+    controller?.close();
+    await harness.close();
+  }
+});
+
+test('Face-to-Face persistent partner voice skips enrollment while deferred Thai clone flushes on unmute and ignores repeated mute/unmute until completion', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const harness = await createFaceToFaceLiveHarness();
+  const enrollRequests: Array<{
+    speakerId: string;
+    pcmBytes: number;
+    sampleRate: number;
+    callbacks?: SonioxVoiceEnrollCallbacks;
+  }> = [];
+  let cleanupCalls = 0;
+  const fakeVoiceManager = {
+    enrollSpeakerVoice: (
+      speakerId: string,
+      pcm: Buffer | Uint8Array,
+      sampleRate: number,
+      callbacks?: SonioxVoiceEnrollCallbacks
+    ) => {
+      enrollRequests.push({
+        speakerId,
+        pcmBytes: pcm.byteLength,
+        sampleRate,
+        callbacks,
+      });
+      return true;
+    },
+    cleanupAll: async () => {
+      cleanupCalls += 1;
+    },
+  } as unknown as SonioxEphemeralVoiceManager;
+
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null =
+    null;
+  try {
+    const completes: number[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_f2f_persistent_deferred',
+      params: makeBaseParams({
+        direction: 'auto',
+        partnerLang: 'et',
+        turnMode: 'auto',
+        liveTts: 'soniox-tts-rt-v2',
+        textOnly: true,
+        enSpeakerGender: 'male',
+        thSpeakerGender: 'female',
+        gatheringMode: false,
+        gatheringAutoClone: true,
+        enVoiceId: 'voice_saved_partner',
+      }),
+      voiceManager: fakeVoiceManager,
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => completes.push(turnId),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [
+        `ws://127.0.0.1:${harness.port}/transcribe-websocket`,
+      ],
+      ttsCandidateUrls: [`ws://127.0.0.1:${harness.port}/tts-websocket`],
+      streamTextTranslation: async (p) => {
+        const out =
+          p.targetLang === 'th'
+            ? 'สวัสดีครับ วันนี้อากาศดีมากเลยครับ'
+            : 'Tere, täna on väga ilus ilm.';
+        p.onTextDelta(out);
+        return { producedOutput: true, fullText: out };
+      },
+    });
+
+    const stt = requireWs(harness.getSttWs(), 'Persistent deferred F2F STT');
+    sendSinePcmAudio(controller, 125, 5000);
+    sendSinePcmAudio(controller, 220, 5000);
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Täna on Tallinnas väga ilus ilm ja meil on hea meel siin olla.',
+            is_final: true,
+            language: 'et',
+            confidence: 0.95,
+            start_ms: 0,
+            end_ms: 5000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 1, 3_000, 'persistent turn 1');
+    stt.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'วันนี้อากาศดีมากและฉันดีใจที่ได้มาเที่ยวที่นี่กับทุกคน',
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+            start_ms: 5000,
+            end_ms: 10000,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(() => completes.length === 2, 3_000, 'persistent turn 2');
+    assert.equal(enrollRequests.length, 0);
+
+    // Muted value equal to current textOnly=true is a no-op.
+    controller.onVoiceOutputUpdate(true);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 0);
+    assert.equal(enrollRequests.length, 0);
+
+    // Unmute flushes only the pending non-persistent Thai slot.
+    controller.onVoiceOutputUpdate(false);
+    assert.deepEqual(
+      enrollRequests.map((r) => r.speakerId),
+      ['f2f-th']
+    );
+    assert.equal(enrollRequests[0]?.pcmBytes, 5000 * 32);
+    assert.equal(enrollRequests[0]?.sampleRate, 16000);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 1);
+
+    // Repeated mute/unmute before async clone completion must not re-enroll.
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(enrollRequests.length, 1);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 5);
+
+    enrollRequests[0]?.callbacks?.onReady?.('voice_deferred_f2f_th');
+    const clonedStats = controller.getUsageStats?.();
+    assert.equal(clonedStats?.gatheringClones, 1);
+    assert.equal(clonedStats?.gatheringCloneFails, 0);
+
+    // Even after cloned, toggling output must not trigger duplicate enrollment.
+    controller.onVoiceOutputUpdate(true);
+    controller.onVoiceOutputUpdate(false);
+    assert.equal(enrollRequests.length, 1);
+    assert.equal(controller.getUsageStats?.()?.voiceOutputToggles, 7);
+
+    controller.close();
+    controller = null;
+    await waitForCondition(() => cleanupCalls === 1, 2_000, 'cleanup on close');
   } finally {
     controller?.close();
     await harness.close();
@@ -10139,6 +10981,223 @@ test('DevConfig: echoGuardEnabled=false & bargeInEnabled=false bypass echo/barge
   }
 });
 
+test('DevConfig: updateDevConfig preserves session-only overrides, deletes non-initial session keys, refreshes only on endpoint/strict changes, and immutably snapshots when closed', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const startPayloads: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sockets.push(ws);
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.model) {
+          startPayloads.push(msg);
+        } else if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_dev_config_edges',
+      params: makeFastBaseParams({
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+        devConfig: { maxClonedSpeakers: 4 },
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttRefreshIdleDelayMs: 20,
+      sttPingIntervalMs: 10_000,
+    });
+    assert.equal(startPayloads.length, 1);
+    assert.deepEqual(controller.getAppliedDevConfig?.(), {
+      maxClonedSpeakers: 4,
+    });
+
+    // Live-only override must not schedule an STT refresh.
+    const unrelated = controller.updateDevConfig?.({ coalesceMaxMerges: 3 });
+    assert.ok(unrelated);
+    assert.deepEqual(unrelated.pendingRestartKeys, ['maxClonedSpeakers']);
+    assert.deepEqual(unrelated.appliedDevConfig, {
+      coalesceMaxMerges: 3,
+      maxClonedSpeakers: 4,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(startPayloads.length, 1);
+
+    // First explicit endpoint override (even at the resolved default 1500ms)
+    // changes override presence and schedules a refresh.
+    const endpointFirst = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 1500,
+    });
+    assert.ok(endpointFirst);
+    assert.deepEqual(endpointFirst.appliedDevConfig, {
+      maxEndpointDelayMs: 1500,
+      maxClonedSpeakers: 4,
+    });
+    await waitForCondition(
+      () => startPayloads.length === 2,
+      2_000,
+      'first maxEndpointDelayMs override refresh'
+    );
+    assert.equal(startPayloads[1]?.max_endpoint_delay_ms, 1500);
+
+    // Repeating the same endpoint override does not schedule a refresh.
+    const endpointSame = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 1500,
+    });
+    assert.ok(endpointSame);
+    assert.deepEqual(endpointSame.appliedDevConfig, {
+      maxEndpointDelayMs: 1500,
+      maxClonedSpeakers: 4,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(startPayloads.length, 2);
+
+    // languageHintsStrict auto -> on changes resolved config and refreshes.
+    const strictChange = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 1500,
+      languageHintsStrict: 'on',
+    });
+    assert.ok(strictChange);
+    assert.deepEqual(strictChange.appliedDevConfig, {
+      maxEndpointDelayMs: 1500,
+      languageHintsStrict: 'on',
+      maxClonedSpeakers: 4,
+    });
+    await waitForCondition(
+      () => startPayloads.length === 3,
+      2_000,
+      'languageHintsStrict change refresh'
+    );
+    assert.equal(startPayloads[2]?.language_hints_strict, true);
+
+    // Same strict hints + same endpoint override -> no refresh.
+    const strictSame = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 1500,
+      languageHintsStrict: 'on',
+    });
+    assert.ok(strictSame);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(startPayloads.length, 3);
+
+    // Session-only keys report pendingRestartKeys, restore initial override
+    // values for keys present at session start, and omit keys absent at start.
+    const sessionOnly = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 1500,
+      languageHintsStrict: 'on',
+      maxClonedSpeakers: 2,
+      sonioxRegion: 'eu',
+      geminiLiveTranslateModel: 'gemini-4-live-translate',
+    });
+    assert.ok(sessionOnly);
+    assert.deepEqual(sessionOnly.pendingRestartKeys.slice().sort(), [
+      'geminiLiveTranslateModel',
+      'maxClonedSpeakers',
+      'sonioxRegion',
+    ]);
+    assert.deepEqual(sessionOnly.appliedDevConfig, {
+      maxEndpointDelayMs: 1500,
+      languageHintsStrict: 'on',
+      maxClonedSpeakers: 4,
+    });
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        sessionOnly.appliedDevConfig,
+        'sonioxRegion'
+      ),
+      false
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        sessionOnly.appliedDevConfig,
+        'geminiLiveTranslateModel'
+      ),
+      false
+    );
+    assert.deepEqual(
+      controller.getAppliedDevConfig?.(),
+      sessionOnly.appliedDevConfig
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+      startPayloads.length,
+      3,
+      'session-only/next-start keys must not schedule STT refresh'
+    );
+
+    const lastOpenApplied = { ...sessionOnly.appliedDevConfig };
+    controller.close();
+    const closedAck = controller.updateDevConfig?.({
+      maxEndpointDelayMs: 900,
+      languageHintsStrict: 'off',
+      maxClonedSpeakers: 2,
+      sonioxRegion: 'eu',
+      geminiLiveTranslateModel: 'gemini-4-live-translate',
+    });
+    assert.ok(closedAck);
+    assert.deepEqual(closedAck.pendingRestartKeys.slice().sort(), [
+      'geminiLiveTranslateModel',
+      'maxClonedSpeakers',
+      'sonioxRegion',
+    ]);
+    assert.deepEqual(closedAck.appliedDevConfig, {
+      maxEndpointDelayMs: 900,
+      languageHintsStrict: 'off',
+      maxClonedSpeakers: 4,
+    });
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        closedAck.appliedDevConfig,
+        'sonioxRegion'
+      ),
+      false
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        closedAck.appliedDevConfig,
+        'geminiLiveTranslateModel'
+      ),
+      false
+    );
+    assert.deepEqual(controller.getAppliedDevConfig?.(), lastOpenApplied);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(
+      startPayloads.length,
+      3,
+      'closed updateDevConfig must return snapshot without mutating or refreshing'
+    );
+  } finally {
+    controller?.close();
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    await closeServer(server);
+  }
+});
+
 test('DevConfig: gemini-4-live applies ttsVoiceEnToTh override, rotates slots on mid-session voice change, and honors geminiLiveMaxTurns', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
@@ -10665,6 +11724,313 @@ test('Unified Live paces agent_text echo-suppression frames from playback_progre
   }
 });
 
+test('agent_text playback pacing falls back to playedMs/durationMs ratio, text.length*55 duration with 250ms floor, and 80ms lookahead', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const receivedFrames: Array<Record<string, unknown>> = [];
+  let sttWs: WebSocket | null = null;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        receivedFrames.push(msg);
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_fallbacks',
+      params: makeBaseParams({
+        liveModel: 'soniox_gemini_polish',
+        liveTts: 'soniox-tts-rt-v2',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttVerifyTimeoutMs: 100,
+      sttPingIntervalMs: 10_000,
+    });
+    assert.ok(sttWs, 'Expected STT websocket to connect');
+
+    const agentFrames = () =>
+      receivedFrames.filter((frame) => frame.type === 'agent_text');
+    const waitForFrame = async (
+      count: number,
+      label: string
+    ): Promise<Record<string, unknown>> => {
+      await waitForCondition(() => agentFrames().length >= count, 1_000, label);
+      return agentFrames()[count - 1]!;
+    };
+    const text10 = 'abcdefghij';
+
+    // No characterIndex -> playedMs/durationMs proportional fallback: 5/10 * 10 = 5
+    // chars; 80ms lookahead over 1000ms = ceil(0.8) = 1; total 6.
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: text10,
+      playedMs: 500,
+      durationMs: 1000,
+      audioEnded: false,
+    });
+    const proportional = await waitForFrame(1, 'proportional playedMs fallback');
+    assert.deepEqual(proportional, {
+      type: 'agent_text',
+      text: 'abcdef',
+      end_of_segment: false,
+    });
+
+    // Non-finite characterIndex falls through to proportional branch with Math.round:
+    // 250/1000 * 10 = 2.5 -> 3 chars + 1 lookahead = 4 chars.
+    controller.onPlaybackProgress?.({
+      turnId: 2,
+      text: text10,
+      characterIndex: Number.NaN,
+      playedMs: 250,
+      durationMs: 1000,
+      audioEnded: false,
+    });
+    const rounded = await waitForFrame(2, 'non-finite characterIndex fallback');
+    assert.deepEqual(rounded, {
+      type: 'agent_text',
+      text: 'abcd',
+      end_of_segment: false,
+    });
+
+    // Missing durationMs for 10-char text -> max(250, 10*55=550)=550ms; lookahead
+    // ceil(800/550)=2; playedChars falls back to sentChars=0 -> first 2 chars.
+    controller.onPlaybackProgress?.({
+      turnId: 3,
+      text: text10,
+      playedMs: 500,
+      audioEnded: false,
+    });
+    const defaultDuration = await waitForFrame(3, 'text.length*55 duration fallback');
+    assert.equal(defaultDuration.text, 'ab');
+    assert.equal(defaultDuration.end_of_segment, false);
+
+    // 2-char text -> max(250, 110)=250ms floor; lookahead ceil(160/250)=1 -> 1 char.
+    controller.onPlaybackProgress?.({
+      turnId: 4,
+      text: 'ab',
+      playedMs: 500,
+      audioEnded: false,
+    });
+    const floorDuration = await waitForFrame(4, '250ms duration floor');
+    assert.equal(floorDuration.text, 'a');
+    assert.equal(floorDuration.end_of_segment, false);
+
+    // playedMs > durationMs clamps playedChars to text.length and sends full text
+    // while keeping the segment open because audioEnded is still false.
+    controller.onPlaybackProgress?.({
+      turnId: 5,
+      text: 'xyz',
+      playedMs: 900,
+      durationMs: 1000,
+      audioEnded: false,
+    });
+    const clamped = await waitForFrame(5, 'playedMs clamp');
+    assert.deepEqual(clamped, {
+      type: 'agent_text',
+      text: 'xyz',
+      end_of_segment: false,
+    });
+
+    // Close the extra turns 2-5 without emitting trailers so turn 1 is the last
+    // open agent_text turn when its audioEnded trailer is tested below.
+    for (const closedTurnId of [2, 3, 4, 5]) {
+      controller.onCancelPlayback?.(closedTurnId);
+    }
+    assert.equal(agentFrames().length, 5);
+
+    // audioEnded forces all remaining chars for turn 1 (sent=6) then closes segment.
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: text10,
+      audioEnded: true,
+    });
+    const remainder = await waitForFrame(6, 'turn 1 audioEnded remainder');
+    assert.deepEqual(remainder, {
+      type: 'agent_text',
+      text: 'ghij',
+      end_of_segment: false,
+    });
+    const trailer = await waitForFrame(7, 'turn 1 audioEnded trailer');
+    assert.deepEqual(trailer, {
+      type: 'agent_text',
+      text: '',
+      end_of_segment: true,
+    });
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('agent_text safety timer delay includes active client playback deadline (max(1000, playbackDeadline-now+2000))', async (t) => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const receivedFrames: Array<Record<string, unknown>> = [];
+  let sttWs: WebSocket | null = null;
+  let resolveEndFrame: (() => void) | null = null;
+  let resolveTurnComplete: ((turnId: number) => void) | null = null;
+  const turnCompletePromise = new Promise<number>((resolve) => {
+    resolveTurnComplete = resolve;
+  });
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw) => {
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+          return;
+        }
+        if (msg.type !== 'agent_text') return;
+        receivedFrames.push(msg);
+        if (msg.end_of_segment === true) {
+          resolveEndFrame?.();
+          resolveEndFrame = null;
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_agent_text_deadline',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (_empty, turnId) => {
+        resolveTurnComplete?.(turnId);
+      },
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      sttPingIntervalMs: 10_000,
+      streamTextTranslation: async (p) => {
+        p.onTextDelta('สวัสดีครับ');
+        return {
+          producedOutput: true,
+          fullText: 'สวัสดีครับ',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 2,
+          durationMs: 4,
+        };
+      },
+    });
+    const ws = requireWs(sttWs, 'Safety-deadline STT');
+
+    t.mock.timers.enable({
+      apis: ['setTimeout', 'Date'],
+      now: 1_700_000_000_000,
+    });
+
+    // Client playback deadline = now + 100ms startsIn + 2000ms remaining = +2100ms.
+    controller.onPlaybackState?.({
+      state: 'started',
+      turnId: 1,
+      startsInMs: 100,
+      remainingMs: 2000,
+      hardwareTailMs: 200,
+    });
+    controller.onPlaybackProgress?.({
+      turnId: 1,
+      text: 'สวัสดีครับ',
+      playedMs: 200,
+      durationMs: 1000,
+      characterIndex: 2,
+      audioEnded: false,
+    });
+
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          { text: 'Hello', is_final: true, language: 'en', confidence: 0.95 },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    assert.equal(await turnCompletePromise, 1);
+    assert.equal(
+      receivedFrames.some((frame) => frame.end_of_segment === true),
+      false
+    );
+
+    const endFramePromise = new Promise<void>((resolve) => {
+      resolveEndFrame = resolve;
+    });
+    // Scheduled delay = max(1000, 2100 + 2000) = 4100ms.
+    t.mock.timers.tick(4099);
+    assert.equal(
+      receivedFrames.some((frame) => frame.end_of_segment === true),
+      false,
+      'safety timer must not fire before active playback deadline + 2000ms'
+    );
+    t.mock.timers.tick(1);
+    assert.equal(controller.getUsageStats?.()?.agentTextSafetyFires, 1);
+    await endFramePromise;
+
+    const ends = receivedFrames.filter(
+      (frame) => frame.end_of_segment === true
+    );
+    assert.equal(ends.length, 1);
+    assert.deepEqual(ends[0], {
+      type: 'agent_text',
+      text: '',
+      end_of_segment: true,
+    });
+    assert.ok(
+      receivedFrames.some(
+        (frame) =>
+          frame.end_of_segment === false &&
+          typeof frame.text === 'string' &&
+          frame.text.length > 0
+      )
+    );
+  } finally {
+    t.mock.timers.reset();
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
 test('Soniox Gemini Polish default engine speaks direct Soniox translation when Gemini polish is unavailable and rejects meta-commentary direct finals with guardrail_event', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
@@ -10811,6 +12177,119 @@ test('Pro Live with Gemini Transcribe Live 1 reports the Gemini STT prefix in co
       controller.model,
       'gemini-transcribe-live-1+gemini-4-helium+gemini-3.8-tts'
     );
+  } finally {
+    controller?.close();
+  }
+});
+
+test('Gemini Transcribe Live session hints trim terms, dedupe case-insensitively across glossary and memory, and filter whitespace-only entries', async () => {
+  const capturedHints: Array<{
+    languageCodes?: string[];
+    customVocabulary?: string[];
+  }> = [];
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: '',
+      geminiApiKey: 'gm_test_valid',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        liveStt: 'gemini-transcribe-live-1',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        sessionGlossary: '  Somchai  , somchai;   ,  Bangkok  ',
+        speakerMemory: {
+          vocabulary: [
+            '  Somchai ',
+            'SOMCHAI',
+            '   ',
+            '',
+            '  Bangkok ',
+            ' Phuket ',
+            'phuket',
+          ],
+          corrections: [],
+        },
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => false,
+      openGeminiTranscribeSession: async (params) => {
+        capturedHints.push(
+          params.config.inputAudioTranscription ?? {}
+        );
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        };
+      },
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    assert.equal(capturedHints.length, 1);
+    assert.deepEqual(capturedHints[0]?.languageCodes, ['en-US']);
+    assert.deepEqual(capturedHints[0]?.customVocabulary, [
+      'Somchai',
+      'Bangkok',
+      'Phuket',
+    ]);
+  } finally {
+    controller?.close();
+  }
+});
+
+test('Gemini Transcribe Live session hints cap custom vocabulary at exactly 1000 unique cleaned terms', async () => {
+  const capturedHints: Array<{
+    customVocabulary?: string[];
+  }> = [];
+  const vocabulary = [
+    'dup',
+    'DUP',
+    '   ',
+    ...Array.from({ length: 1005 }, (_, index) => `Term${index}`),
+  ];
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    controller = await connectUnifiedLiveBridge({
+      apiKey: '',
+      geminiApiKey: 'gm_test_valid',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        liveStt: 'gemini-transcribe-live-1',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        speakerMemory: { vocabulary, corrections: [] },
+      }),
+      isAborted: () => false,
+      canUseGeminiFallback: () => false,
+      openGeminiTranscribeSession: async (params) => {
+        capturedHints.push(
+          params.config.inputAudioTranscription ?? {}
+        );
+        return {
+          sendRealtimeInput: () => {},
+          close: () => {},
+        };
+      },
+      onInputTranscript: () => {},
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: () => {},
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+    });
+    const customVocabulary = capturedHints[0]?.customVocabulary ?? [];
+    assert.equal(customVocabulary.length, 1000);
+    assert.equal(customVocabulary[0], 'dup');
+    assert.equal(customVocabulary[1], 'Term0');
+    assert.equal(customVocabulary[999], 'Term998');
+    assert.equal(customVocabulary.includes('Term999'), false);
+    assert.equal(customVocabulary.includes('DUP'), false);
   } finally {
     controller?.close();
   }
@@ -12672,6 +14151,175 @@ test('attachBinaryAudioSupport sends KPA1 PCM zero-copy to controllers with send
   assert.equal(Buffer.from(fallbackBase64[0]!, 'base64').equals(pcm), true);
 });
 
+test('attachBinaryAudioSupport rejects isClosed() and local closed states, collapses repeated close(), and delegates Gemini controller close once', () => {
+  const makeCallbacks = () => ({
+    onActivityEnd: () => {},
+    onAudioStreamEnd: () => {},
+    onToneUpdate: () => {},
+    onGenderUpdate: () => {},
+    onVoiceOutputUpdate: () => {},
+    onContextSeed: () => {},
+    onCancelPlayback: () => {},
+    onPlaybackState: () => {},
+  });
+  const pcm = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+  const frame = buildTestBinaryAudioFrame(pcm, { sequence: 7 });
+
+  let externallyClosed = false;
+  let closeCalls = 0;
+  const pcmSent: Buffer[] = [];
+  const zeroCopyController: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {},
+    sendAudioPcm16: (data) => {
+      pcmSent.push(data);
+    },
+    ...makeCallbacks(),
+    close: () => {
+      closeCalls += 1;
+    },
+  };
+  const attached = attachBinaryAudioSupport(zeroCopyController, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => externallyClosed,
+  });
+  assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
+    accepted: true,
+    payloadBytes: 4,
+    sampleRate: 16_000,
+    sequence: 7,
+  });
+  assert.equal(pcmSent.length, 1);
+
+  externallyClosed = true;
+  assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
+    accepted: false,
+    reason: 'closed',
+  });
+  assert.equal(pcmSent.length, 1, 'isClosed() must reject before sending audio');
+
+  externallyClosed = false;
+  attached.close();
+  assert.equal(closeCalls, 1);
+  attached.close();
+  assert.equal(closeCalls, 1, 'double close must delegate only once');
+  assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
+    accepted: false,
+    reason: 'closed',
+  });
+  assert.equal(pcmSent.length, 1, 'locally closed controller must reject frames');
+
+  // Delegated Gemini-style controller (base64 only) close behavior.
+  const base64Sent: string[] = [];
+  let geminiCloseCalls = 0;
+  const delegatedController: SonioxLiveBridgeController = {
+    model: 'gemini-4-live',
+    sendAudioBase64: (base64Pcm) => {
+      base64Sent.push(base64Pcm);
+    },
+    ...makeCallbacks(),
+    close: () => {
+      geminiCloseCalls += 1;
+    },
+  };
+  const delegated = attachBinaryAudioSupport(delegatedController, {
+    binaryAudio: true,
+    sampleRate: 8_000,
+    isClosed: () => false,
+  });
+  const sample8kFrame = buildTestBinaryAudioFrame(pcm, {
+    sampleRate: 8_000,
+    sequence: 11,
+  });
+  assert.deepEqual(delegated.sendBinaryAudioFrame(sample8kFrame), {
+    accepted: true,
+    payloadBytes: 4,
+    sampleRate: 8_000,
+    sequence: 11,
+  });
+  assert.deepEqual(base64Sent, [pcm.toString('base64')]);
+  delegated.close();
+  delegated.close();
+  assert.equal(geminiCloseCalls, 1);
+  assert.deepEqual(delegated.sendBinaryAudioFrame(sample8kFrame), {
+    accepted: false,
+    reason: 'closed',
+  });
+  assert.equal(base64Sent.length, 1);
+
+  // not_negotiated takes precedence over the closed check.
+  let notNegotiatedClosed = true;
+  const notNegotiated = attachBinaryAudioSupport(delegatedController, {
+    binaryAudio: false,
+    sampleRate: 8_000,
+    isClosed: () => notNegotiatedClosed,
+  });
+  assert.deepEqual(notNegotiated.sendBinaryAudioFrame(sample8kFrame), {
+    accepted: false,
+    reason: 'not_negotiated',
+  });
+  notNegotiatedClosed = false;
+  notNegotiated.close();
+  assert.deepEqual(notNegotiated.sendBinaryAudioFrame(sample8kFrame), {
+    accepted: false,
+    reason: 'not_negotiated',
+  });
+});
+
+test('attachBinaryAudioSupport returns rate_limited with retryAfterMs after the per-second frame budget is exhausted', () => {
+  const pcm = Buffer.from([0x10, 0x20]);
+  const sent: Buffer[] = [];
+  let closeCalls = 0;
+  const controller: SonioxLiveBridgeController = {
+    model: 'soniox-direct',
+    sendAudioBase64: () => {},
+    sendAudioPcm16: (data) => {
+      sent.push(data);
+    },
+    onActivityEnd: () => {},
+    onAudioStreamEnd: () => {},
+    onToneUpdate: () => {},
+    onGenderUpdate: () => {},
+    onVoiceOutputUpdate: () => {},
+    onContextSeed: () => {},
+    onCancelPlayback: () => {},
+    onPlaybackState: () => {},
+    close: () => {
+      closeCalls += 1;
+    },
+  };
+  const attached = attachBinaryAudioSupport(controller, {
+    binaryAudio: true,
+    sampleRate: 16_000,
+    isClosed: () => false,
+  });
+  const frame = buildTestBinaryAudioFrame(pcm, { sequence: 1 });
+  for (
+    let sentCount = 0;
+    sentCount < MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND;
+    sentCount += 1
+  ) {
+    assert.deepEqual(attached.sendBinaryAudioFrame(frame), {
+      accepted: true,
+      payloadBytes: 2,
+      sampleRate: 16_000,
+      sequence: 1,
+    });
+  }
+  assert.equal(sent.length, MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND);
+
+  const limited = attached.sendBinaryAudioFrame(frame);
+  if (limited.accepted) throw new Error('Expected rate_limited result');
+  assert.deepEqual(limited, {
+    accepted: false,
+    reason: 'rate_limited',
+    retryAfterMs: 1000,
+  });
+  assert.equal(sent.length, MAX_LIVE_BINARY_AUDIO_FRAMES_PER_SECOND);
+  assert.equal(closeCalls, 0);
+});
+
 test('Manual Done still arms fallback flush and settles turnComplete when finalize send fails during STT unavailability', async () => {
   resetSonioxSttRegionPreferenceForTests();
   const server = http.createServer();
@@ -12744,6 +14392,234 @@ test('Manual Done still arms fallback flush and settles turnComplete when finali
     );
     assert.equal(completes[0]?.empty, true);
     assert.equal(finalizeFramesReceived, 0);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('onAudioStreamEnd triggers finalize(false) when lane router has pending text and never finalizes when idle', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let finalizeFrames = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          finalizeFrames += 1;
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const inputTranscripts: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const prompts: string[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_audio_stream_end_pending_text',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        direction: 'en-to-th',
+        turnMode: 'manual',
+        textOnly: true,
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text) => inputTranscripts.push(text),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      manualFinalizeFallbackMs: 800,
+      manualFinalizeSettleMs: 30,
+      manualFinalizeMaxSettleMs: 120,
+      manualFinalizeWaitEmptyMs: 300,
+      streamTextTranslation: async (p) => {
+        prompts.push(extractUtterance(p.turnPrompt));
+        p.onTextDelta('สวัสดีครับ');
+        return {
+          producedOutput: true,
+          fullText: 'สวัสดีครับ',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 2,
+          durationMs: 4,
+        };
+      },
+    });
+    const ws = requireWs(sttWs, 'Pending-text manual STT');
+
+    // No pending text/hold -> onAudioStreamEnd is a no-op (no finalize).
+    controller.onAudioStreamEnd();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(finalizeFrames, 0);
+    assert.equal(completes.length, 0);
+
+    // Manual finalized tokens without <fin> leave pending text in the lane assembler.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Hello there',
+            is_final: true,
+            language: 'en',
+            confidence: 0.95,
+          },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => inputTranscripts.length === 1,
+      1_500,
+      'pending manual input delta emitted'
+    );
+    assert.equal(inputTranscripts[0], 'Hello there');
+    assert.equal(completes.length, 0);
+    assert.equal(finalizeFrames, 0);
+
+    // Pending text branch calls triggerFinalize(false): sends finalize and waits
+    // for the <fin> ack to flush the completed turn.
+    controller.onAudioStreamEnd();
+    await waitForCondition(
+      () => finalizeFrames === 1,
+      1_500,
+      'finalize frame after pending text audioStreamEnd'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(completes.length, 0, 'must not settle before finalize ack');
+    ws.send(JSON.stringify({ tokens: [{ text: '<fin>', is_final: true }] }));
+    await waitForCondition(
+      () => completes.length === 1,
+      2_000,
+      'finalize ack completes pending manual turn'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.equal(completes[0]?.turnId, 1);
+    assert.deepEqual(prompts, ['Hello there']);
+  } finally {
+    controller?.close();
+    wss.close();
+    await closeServer(server);
+  }
+});
+
+test('onAudioStreamEnd flushes pending auto coalescer hold immediately without sending finalize', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let sttWs: WebSocket | null = null;
+  let finalizeFrames = 0;
+
+  server.on('upgrade', (_req, socket, head) => {
+    wss.handleUpgrade(_req, socket, head, (ws) => {
+      sttWs = ws;
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        const text = wsRawDataToUtf8(raw);
+        if (!text.startsWith('{')) return;
+        const msg = JSON.parse(text) as Record<string, unknown>;
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', id: msg.id ?? 0 }));
+        } else if (msg.type === 'finalize') {
+          finalizeFrames += 1;
+        }
+      });
+    });
+  });
+
+  const port = await listenEphemeral(server);
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const inputTranscripts: string[] = [];
+    const completes: Array<{ turnId: number; empty: boolean | undefined }> = [];
+    const prompts: string[] = [];
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_audio_stream_end_hold',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+        textOnly: true,
+        devConfig: { coalesceConnectorMs: 2_000 },
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text) => inputTranscripts.push(text),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId) => completes.push({ turnId, empty }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [`ws://127.0.0.1:${port}/transcribe-websocket`],
+      streamTextTranslation: async (p) => {
+        prompts.push(extractUtterance(p.turnPrompt));
+        p.onTextDelta('อยากไปเหมือนกัน');
+        return {
+          producedOutput: true,
+          fullText: 'อยากไปเหมือนกัน',
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 2,
+          durationMs: 4,
+        };
+      },
+    });
+    const ws = requireWs(sttWs, 'Pending-hold auto STT');
+
+    // Trailing connector "to" triggers an auto coalescer hold (2000ms configured).
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'I want to',
+            is_final: true,
+            language: 'en',
+            confidence: 0.95,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => inputTranscripts.length === 1,
+      1_500,
+      'held turn input delta emitted'
+    );
+    assert.equal(inputTranscripts[0], 'I want to');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(completes.length, 0, 'connector turn is held in coalescer');
+    assert.equal(finalizeFrames, 0);
+
+    controller.onAudioStreamEnd();
+    await waitForCondition(
+      () => completes.length === 1,
+      1_500,
+      'pending hold flushed immediately (well before 2000ms timer)'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.equal(completes[0]?.turnId, 1);
+    assert.deepEqual(prompts, ['I want to']);
+    assert.equal(finalizeFrames, 0, 'hold flush must not trigger finalize');
+
+    // Flush clears the hold timer so no duplicate completion arrives later.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(completes.length, 1);
   } finally {
     controller?.close();
     wss.close();
@@ -16824,6 +18700,198 @@ test('Tabletop Thai playback drops near-match mutated echo while genuine short h
     controller?.close();
     wss.close();
     await closeServer(server);
+  }
+});
+
+test('Auto-mode onEchoDropped settles held echo fragments via microtask cleanup and following turns continue cleanly', async () => {
+  resetSonioxSttRegionPreferenceForTests();
+  const sttServer = await createMockSonioxSttServer();
+  let controller: Awaited<ReturnType<typeof connectUnifiedLiveBridge>> | null = null;
+  try {
+    const completes: Array<{
+      turnId: number;
+      empty: boolean | undefined;
+      meta?: LiveTurnCompleteMeta;
+    }> = [];
+    const inputTranscripts: Array<{
+      text: string;
+      turnId: number;
+      meta?: LiveInputTranscriptMeta;
+    }> = [];
+    const mtUtterances: string[] = [];
+    const echoOutput = 'อร่อยมาก';
+    controller = await connectUnifiedLiveBridge({
+      apiKey: 'sk_test_echo_drop_microtask',
+      params: makeBaseParams({
+        liveModel: 'gemini-4-helium',
+        liveTts: 'gemini-3.8-tts',
+        direction: 'en-to-th',
+        turnMode: 'auto',
+      }),
+      isAborted: () => false,
+      onInputTranscript: (text, turnId, meta) =>
+        inputTranscripts.push({ text, turnId, meta }),
+      onOutputTranscript: () => {},
+      onAudioChunk: () => {},
+      onTurnComplete: (empty, turnId, meta) =>
+        completes.push({ turnId, empty, meta }),
+      onRuntimeError: () => {},
+      onRuntimeClose: () => {},
+      sttCandidateUrls: [sttServer.wsUrl],
+      streamTextTranslation: async (p) => {
+        mtUtterances.push(extractUtterance(p.turnPrompt));
+        p.onTextDelta(echoOutput);
+        return {
+          producedOutput: true,
+          fullText: echoOutput,
+          model: 'gemini-4-helium',
+          usedFallback: false,
+          ttftMs: 2,
+          durationMs: 4,
+        };
+      },
+      streamNativeSpeech: async (p) => {
+        p.onAudioChunk(makeFakePcmBase64(4800, 0x22));
+        return {
+          emittedAudio: true,
+          totalBytes: 4800,
+          chunkCount: 1,
+          model: 'gemini-3.8-flash-tts',
+        };
+      },
+    });
+    const ws = requireWs(sttServer.getClientSocket(), 'Echo cleanup STT');
+
+    // Turn 1 produces echo-tracked Thai audio.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'The soup is very delicious',
+            is_final: true,
+            language: 'en',
+            confidence: 0.95,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 1,
+      3_000,
+      'turn 1 complete with audio'
+    );
+    assert.equal(completes[0]?.empty, false);
+    assert.ok(inputTranscripts.some((frame) => frame.text.includes('delicious')));
+    controller.onPlaybackState?.({
+      state: 'started',
+      turnId: completes[0].turnId,
+      remainingMs: 1500,
+      hardwareTailMs: 250,
+    });
+    const mtCountAfterTurn1 = mtUtterances.length;
+    const inputCountAfterTurn1 = inputTranscripts.length;
+    assert.equal(mtCountAfterTurn1, 1);
+
+    // Held echo fragment: playback is active so captions stay buffered and the
+    // dropped echo emits no turnComplete; queueMicrotask clears per-turn state.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: echoOutput,
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => controller?.getUsageStats?.()?.echoDrops === 1,
+      1_500,
+      'held echo drop counted'
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(completes.length, 1, 'held echo fragment emits no turnComplete');
+    assert.equal(mtUtterances.length, mtCountAfterTurn1, 'echo never reaches MT');
+    assert.equal(
+      inputTranscripts.length,
+      inputCountAfterTurn1,
+      'held echo captions are never emitted to the client'
+    );
+    const statsAfterHeld = controller.getUsageStats?.();
+    assert.equal(statsAfterHeld?.echoDrops, 1);
+    assert.equal(statsAfterHeld?.turns, 1);
+    assert.equal(statsAfterHeld?.droppedTurns, 0);
+
+    // Following genuine reply (while still in echo-risk hold) dispatches from its
+    // buffered caption and still completes with its own turn id.
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: 'Thank you',
+            is_final: true,
+            language: 'en',
+            confidence: 0.95,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => completes.length === 2,
+      3_000,
+      'genuine reply after held echo completes'
+    );
+    assert.equal(completes[1]?.empty, false);
+    assert.notEqual(completes[1]?.meta?.echoFiltered, true);
+    assert.ok(mtUtterances.some((utterance) => utterance.includes('Thank you')));
+    assert.ok(inputTranscripts.some((frame) => frame.text.includes('Thank you')));
+    const statsAfterReply = controller.getUsageStats?.();
+    assert.equal(statsAfterReply?.echoDrops, 1);
+    assert.equal(statsAfterReply?.turns, 2);
+    assert.equal(statsAfterReply?.droppedTurns, 0);
+
+    // A second held echo fragment after a following turn drops and cleans up
+    // independently without corrupting per-turn maps or the earlier turn.
+    controller.onPlaybackState?.({
+      state: 'started',
+      turnId: completes[1].turnId,
+      remainingMs: 1500,
+      hardwareTailMs: 250,
+    });
+    ws.send(
+      JSON.stringify({
+        tokens: [
+          {
+            text: echoOutput,
+            is_final: true,
+            language: 'th',
+            confidence: 0.95,
+          },
+          { text: '<end>', is_final: true },
+        ],
+      })
+    );
+    await waitForCondition(
+      () => controller?.getUsageStats?.()?.echoDrops === 2,
+      1_500,
+      'second held echo drop counted'
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(completes.length, 2);
+    assert.equal(controller.getUsageStats?.()?.echoDrops, 2);
+    assert.equal(controller.getUsageStats?.()?.turns, 2);
+    assert.equal(
+      inputTranscripts.some((frame) => frame.text.includes(echoOutput)),
+      false
+    );
+  } finally {
+    controller?.close();
+    await sttServer.close();
   }
 });
 
