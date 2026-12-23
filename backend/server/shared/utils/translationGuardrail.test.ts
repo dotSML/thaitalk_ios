@@ -165,16 +165,33 @@ test('TranslationGuardrail allows Thailand, carries a bag, cultural centre, poli
 });
 
 test('TranslationGuardrail rejects Estonian meta-commentary, catches Estonian-diacritic loops, and calibrates TH->ET expansion', () => {
+  const metaSource = 'Hello, how are you doing today?';
   const metaCases = [
-    ['Hello', 'Tere. Tõlge: tere', 'et'],
-    ['Hi', 'Märkus: see on tervitus.', 'et'],
-    ['Hi', 'See tähendab tervitust.', 'et'],
-    ['Hi', 'Eesti keeles on see tervitus.', 'et'],
+    [metaSource, 'Tõlge: Tere hommikust!', 'et'],
+    [metaSource, 'Märkus: see on tervitus.', 'et'],
+    [metaSource, 'See sõna tähendab tervitust.', 'et'],
+    [metaSource, 'Eesti keeles tähendab see tervitust.', 'et'],
+    [metaSource, 'Tere! See väljend tähendab tervitust.', 'et'],
+    [metaSource, 'See võib tõlkida kui tere.', 'et'],
+    [metaSource, 'Sõna-sõnalt tähendab see tervitust.', 'et'],
   ] as const;
   for (const [sourceText, outputText, targetLang] of metaCases) {
     const verdict = evaluateTranslationGuardrail({ sourceText, outputText, targetLang });
     assert.equal(verdict.ok, false, `Expected Estonian meta rejection for ${outputText}`);
     assert.equal(verdict.reason, 'meta_commentary');
+  }
+
+  // Ordinary Estonian sentences containing standalone "tähendab" or
+  // "eesti keeles" must not be rejected as meta-commentary.
+  const ordinaryCases = [
+    ['หมายความว่าอะไร', 'Mida see tähendab?', 'et'],
+    ['Mis see tähendab?', 'See tähendab, et homme sajab vihma.', 'et'],
+    ['คุณพูดภาษาเอสโตเนียได้ไหม', 'Kas sa räägid eesti keeles?', 'et'],
+    ['Kas sa räägid eesti keeles?', 'Ma ei räägi eesti keeles.', 'et'],
+  ] as const;
+  for (const [sourceText, outputText, targetLang] of ordinaryCases) {
+    const verdict = evaluateTranslationGuardrail({ sourceText, outputText, targetLang });
+    assert.equal(verdict.ok, true, `Expected pass for ordinary Estonian ${outputText}: ${JSON.stringify(verdict)}`);
   }
 
   // A literal translation of a language question stays allowed (no false positive).
@@ -185,6 +202,14 @@ test('TranslationGuardrail rejects Estonian meta-commentary, catches Estonian-di
     sourceLang: 'en',
   });
   assert.equal(literalQuestion.ok, true, JSON.stringify(literalQuestion));
+
+  const literalGlossQuestion = evaluateTranslationGuardrail({
+    sourceText: 'คำนี้หมายความว่าอะไร',
+    outputText: 'Mida see sõna tähendab?',
+    targetLang: 'et',
+    sourceLang: 'th',
+  });
+  assert.equal(literalGlossQuestion.ok, true, JSON.stringify(literalGlossQuestion));
 
   for (const looped of ['tänatänatäna', 'õhtuõhtuõhtu']) {
     const verdict = evaluateTranslationGuardrail({

@@ -659,6 +659,7 @@ export function renderMarkdownReport(report: RunReport): string {
         reasons.push('gender particle mismatch');
       }
       if (!result.score.metaPhrase.ok) reasons.push('meta phrase');
+      if (!result.score.finnishLeakage.ok) reasons.push('finnish leakage');
       lines.push(
         `- [${result.variantId}] ${result.caseId}: ${reasons.join('; ')}`
       );

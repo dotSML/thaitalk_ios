@@ -114,6 +114,53 @@ export function detectThaiGenderParticleMismatch(
   return [];
 }
 
+/**
+ * Unambiguous Finnish-only tokens that must never leak into Estonian output.
+ * Ordinary Estonian uses "mina", "sina", "küll", "see", "hea", "aitäh",
+ * "vabandust", and "ma ei ole", so these tokens are safe high-precision flags.
+ */
+const FINNISH_LEAKAGE_TERMS: readonly string[] = [
+  'minä',
+  'sinä',
+  'kyllä',
+  'tämä',
+  'tuo',
+  'hyvä',
+  'kiitos',
+  'anteeksi',
+  'en ole',
+];
+
+/**
+ * Lightweight deterministic Finnish-leakage detector for Estonian targets.
+ * Flags tokens present in the output but absent from the source, so a
+ * deliberate source loanword is never a false positive.
+ */
+export function detectFinnishLeakageInEstonian(
+  outputText: string,
+  sourceText: string,
+  targetLang?: EvalLang
+): string[] {
+  if (targetLang !== undefined && targetLang !== 'et') return [];
+  const normalizedOutput = normalizeMatchText(outputText);
+  if (!normalizedOutput) return [];
+  const normalizedSource = normalizeMatchText(sourceText);
+  const hits: string[] = [];
+  for (const term of FINNISH_LEAKAGE_TERMS) {
+    const normalizedTerm = normalizeMatchText(term);
+    if (!normalizedTerm) continue;
+    if (!containsNormalizedTerm(normalizedOutput, normalizedTerm)) continue;
+    if (
+      normalizedSource &&
+      containsNormalizedTerm(normalizedSource, normalizedTerm)
+    ) {
+      continue;
+    }
+    hits.push(term);
+  }
+  return hits;
+}
+
 export function isRequiredScriptOk(
   outputText: string,
   targetLang: EvalLang
@@ -254,6 +301,18 @@ export function scoreDeterministic(params: {
     ok: metaHit === null,
     hits: metaHit === null ? [] : [metaHit],
   };
+  const finnishLeakageHits =
+    evalCase.targetLang === 'et'
+      ? detectFinnishLeakageInEstonian(
+          output,
+          evalCase.sourceText,
+          evalCase.targetLang
+        )
+      : [];
+  const finnishLeakage = {
+    ok: finnishLeakageHits.length === 0,
+    hits: finnishLeakageHits,
+  };
 
   const passed =
     guardrail.ok &&
@@ -262,7 +321,8 @@ export function scoreDeterministic(params: {
     forbiddenHits.length === 0 &&
     scriptOk &&
     genderParticle.ok &&
-    metaPhrase.ok;
+    metaPhrase.ok &&
+    finnishLeakage.ok;
 
   return {
     guardrail,
@@ -283,6 +343,7 @@ export function scoreDeterministic(params: {
     scriptOk,
     genderParticle,
     metaPhrase,
+    finnishLeakage,
     passed,
   };
 }

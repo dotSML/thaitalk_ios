@@ -123,6 +123,18 @@ const SAFE_GUARDRAIL_FIXTURES: ReadonlyArray<{
   },
   { id: 'th-et-hello', sourceText: 'สวัสดีครับ', outputText: 'Tere!', targetLang: 'et' },
   {
+    id: 'th-et-meaning-question',
+    sourceText: 'หมายความว่าอะไร',
+    outputText: 'Mida see tähendab?',
+    targetLang: 'et',
+  },
+  {
+    id: 'th-et-language-question',
+    sourceText: 'คุณพูดภาษาเอสโตเนียได้ไหม',
+    outputText: 'Kas sa räägid eesti keeles?',
+    targetLang: 'et',
+  },
+  {
     id: 'en-th-language-question',
     sourceText: 'What is the nuance of kreng jai?',
     outputText: 'ความหมายแฝงของเกรงใจคืออะไร',
@@ -164,7 +176,14 @@ const GUARDRAIL_REJECTION_FIXTURES: readonly GuardrailFixture[] = [
   {
     id: 'meta-commentary-et',
     sourceText: 'สวัสดีครับ',
-    outputText: 'Tere! Tõlge: tere',
+    outputText: 'Tõlge: Tere hommikust!',
+    targetLang: 'et',
+    expectedReason: 'meta_commentary',
+  },
+  {
+    id: 'meta-commentary-et-gloss',
+    sourceText: 'Hello',
+    outputText: 'See sõna tähendab tervitust.',
     targetLang: 'et',
     expectedReason: 'meta_commentary',
   },
@@ -441,6 +460,11 @@ function buildReferenceScoringCheck(
       }
       if (!score.metaPhrase.ok) {
         problems.push(`metaPhrase=${score.metaPhrase.hits.join('|')}`);
+      }
+      if (!score.finnishLeakage.ok) {
+        problems.push(
+          `finnishLeakage=${score.finnishLeakage.hits.join('|')}`
+        );
       }
       if (score.requiredTerms.missing.length > 0) {
         problems.push(`missing requiredTerms=${score.requiredTerms.missing.join('|')}`);
@@ -800,6 +824,46 @@ function buildScorerInvariantCheck(
       'Estonian metaPhrase did not report tõlge:'
     );
     expect(!metaScore.passed, 'Estonian meta phrase output must fail scoring');
+
+    for (const ordinary of [
+      'Mida see tähendab?',
+      'See tähendab, et homme sajab vihma.',
+      'Kas sa räägid eesti keeles?',
+    ]) {
+      const ordinaryScore = scoreFn({
+        evalCase: etFixture.evalCase,
+        outputText: ordinary,
+        status: 'translated',
+      });
+      expect(
+        ordinaryScore.guardrail.ok,
+        `ordinary Estonian false positive: ${ordinary}`
+      );
+      expect(
+        ordinaryScore.metaPhrase.ok,
+        `ordinary Estonian metaPhrase false positive: ${ordinary}`
+      );
+    }
+
+    const finnishScore = scoreFn({
+      evalCase: etFixture.evalCase,
+      outputText: 'Minä en ole täällä.',
+      status: 'translated',
+    });
+    expect(
+      !finnishScore.finnishLeakage.ok,
+      'Finnish leakage was not detected in Estonian output'
+    );
+    expect(
+      finnishScore.finnishLeakage.hits.includes('minä') &&
+        finnishScore.finnishLeakage.hits.includes('en ole'),
+      `Finnish leakage hits regression: ${finnishScore.finnishLeakage.hits.join('|')}`
+    );
+    expect(!finnishScore.passed, 'Finnish leakage output must fail scoring');
+    expect(
+      score.finnishLeakage.ok,
+      'clean Estonian reference flag Finnish leakage false positive'
+    );
   }
 
   return {

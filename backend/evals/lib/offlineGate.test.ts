@@ -215,5 +215,5 @@ test('offline gate detects guardrail false-positive and missed-rejection regress
   const rejectionCheck = missedRejection.checks.find(
     (check) => check.name === 'guardrail-rejections'
   );
-  assert.equal(rejectionCheck?.summary, 'checked=7');
+  assert.equal(rejectionCheck?.summary, 'checked=8');
 });

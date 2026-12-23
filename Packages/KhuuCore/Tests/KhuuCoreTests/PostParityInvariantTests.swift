@@ -2202,7 +2202,9 @@ struct PostParityLogicInvariantTests {
         // Detection rules: script counts, grammar markers vs partner function words, excluded Thai digits/currency.
         #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("ok นะ", partner: .en) == .th)
         #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("the นะ", partner: .en) == .en)
-        #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("the นะ", partner: .et) == .et)
+        // Estonian partner uses Estonian-only function words, so English loanwords
+        // do not flip a Thai-framed utterance to Estonian.
+        #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("the นะ", partner: .et) == .th)
         #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("Tere นะ", partner: .en) == .th)
         #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("hello นะ", partner: .en) == .th)
         #expect(LiveTurnLanguageResolver.detectPrimaryLanguage("ไป Starbucks กันมั้ย", partner: .et) == .th)

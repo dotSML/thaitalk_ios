@@ -98,10 +98,17 @@ public enum LiveTurnLanguageResolver {
         if thai == 0 { return safePartner }
         if latin == 0 { return .th }
         if thai > latin { return .th }
-        let hasPartnerFunctionWord =
-            regexMatches(enFunctionWord, text) ||
-            regexMatches(lowercaseThe, text) ||
-            (safePartner == .et && regexMatches(etFunctionWord, text))
+        // When the partner language is Estonian, English loanwords (e.g.
+        // "ไป The Mall กัน", "for you นะ") must not flip a Thai utterance to
+        // Estonian; require Estonian-specific function words instead.
+        let hasPartnerFunctionWord: Bool
+        if safePartner == .et {
+            hasPartnerFunctionWord = regexMatches(etFunctionWord, text)
+        } else {
+            hasPartnerFunctionWord =
+                regexMatches(enFunctionWord, text) ||
+                regexMatches(lowercaseThe, text)
+        }
         if thai >= 2 && regexMatches(thaiGrammarMarker, text) && !hasPartnerFunctionWord {
             return .th
         }

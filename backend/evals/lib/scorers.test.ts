@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   computeAsrScore,
   computeChrF,
+  detectFinnishLeakageInEstonian,
   detectThaiGenderParticleMismatch,
   isRequiredScriptOk,
   scoreDeterministic,
@@ -243,10 +244,18 @@ test('detectThaiGenderParticleMismatch and detectEstonianMetaPhrase are precise'
   assert.equal(
     detectEstonianMetaPhrase({
       sourceText: 'สวัสดีครับ',
-      outputText: 'Tere! Tõlge: tere',
+      outputText: 'Tõlge: Tere hommikust!',
       targetLang: 'et',
     }),
     'tõlge:'
+  );
+  assert.equal(
+    detectEstonianMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'See sõna tähendab tervitust.',
+      targetLang: 'et',
+    }),
+    'see sõna tähendab'
   );
   assert.equal(
     detectEstonianMetaPhrase({
@@ -284,4 +293,90 @@ test('scoreDeterministic flags gender particle mismatch and Estonian meta phrase
   assert.equal(meta.metaPhrase.ok, false);
   assert.deepEqual(meta.metaPhrase.hits, ['tõlge:']);
   assert.equal(meta.passed, false);
+
+  for (const ordinary of [
+    'Mida see tähendab?',
+    'See tähendab, et homme sajab vihma.',
+    'Kas sa räägid eesti keeles?',
+  ]) {
+    const clean = detectEstonianMetaPhrase({
+      sourceText: 'หมายความว่าอะไร',
+      outputText: ordinary,
+      targetLang: 'et',
+    });
+    assert.equal(clean, null, `ordinary Estonian flagged: ${ordinary}`);
+  }
+});
+
+test('detectFinnishLeakageInEstonian flags unambiguous Finnish-only tokens absent from source', () => {
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Minä en ole täällä.', 'Ma ei ole siin.'),
+    ['minä', 'en ole']
+  );
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Kyllä kiitos, hyvä.', 'Jah, aitäh, hea.'),
+    ['kyllä', 'hyvä', 'kiitos']
+  );
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Tämä on sinä anteeksi.', 'See on sinu vabandus.'),
+    ['sinä', 'tämä', 'anteeksi']
+  );
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Tere hommikust!', 'สวัสดีครับ', 'et'),
+    []
+  );
+  // Tokens echoed verbatim from the source are not treated as leakage.
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Kiitos, aitäh!', 'Kiitos!', 'et'),
+    []
+  );
+  // Non-Estonian targets never report Finnish leakage.
+  assert.deepEqual(
+    detectFinnishLeakageInEstonian('Minä olen.', 'I am.', 'th'),
+    []
+  );
+});
+
+test('scoreDeterministic fails Estonian output containing Finnish leakage', () => {
+  const etCase = makeResolvedCase({
+    id: 'et-finnish-leak',
+    sourceLang: 'th',
+    sourceText: 'สวัสดีครับ',
+    references: ['Tere!'],
+    targetLang: 'et',
+    partnerLanguage: 'et',
+    tone: 'casual',
+    speakerGender: 'male',
+  });
+  const leaked = scoreDeterministic({
+    evalCase: etCase,
+    outputText: 'Minä olen täällä.',
+    status: 'translated',
+  });
+  assert.equal(leaked.finnishLeakage.ok, false);
+  assert.deepEqual(leaked.finnishLeakage.hits, ['minä']);
+  assert.equal(leaked.passed, false);
+
+  const clean = scoreDeterministic({
+    evalCase: etCase,
+    outputText: 'Tere!',
+    status: 'translated',
+  });
+  assert.equal(clean.finnishLeakage.ok, true);
+  assert.deepEqual(clean.finnishLeakage.hits, []);
+  assert.equal(clean.passed, true);
+
+  const thaiCase = makeResolvedCase({
+    id: 'th-clean',
+    sourceLang: 'th',
+    sourceText: 'สวัสดีครับ',
+    references: ['Hello.'],
+    targetLang: 'en',
+  });
+  const english = scoreDeterministic({
+    evalCase: thaiCase,
+    outputText: 'Minä olen.',
+    status: 'translated',
+  });
+  assert.equal(english.finnishLeakage.ok, true);
 });

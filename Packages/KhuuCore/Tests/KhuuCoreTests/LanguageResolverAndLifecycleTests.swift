@@ -107,6 +107,19 @@ struct LanguageResolverAndLifecycleTests {
         #expect(noiseComplete.snapshot.committed.isEmpty)
     }
 
+    @Test("Thai with English loanwords stays Thai when partner is Estonian")
+    func thaiEnglishLoanwordsWithEstonianPartner() {
+        for text in ["ไป The Mall กัน", "for you นะ", "ไป Starbucks กันมั้ย"] {
+            #expect(
+                LiveTurnLanguageResolver.detectPrimaryLanguage(text, partner: .et) == .th,
+                "Expected Thai for: \(text)"
+            )
+        }
+        #expect(
+            LiveTurnLanguageResolver.detectPrimaryLanguage("Tere hommikust", partner: .et) == .et
+        )
+    }
+
     @Test("Walkie text direction uses canonical script detector")
     func walkieCanonicalDetector() {
         let mixed = "ไป Starbucks กันมั้ย"

@@ -118,6 +118,7 @@ export interface DeterministicScoreResult {
   scriptOk: boolean;
   genderParticle: { ok: boolean; expected: SpeakerGender; found: string[] };
   metaPhrase: { ok: boolean; hits: string[] };
+  finnishLeakage: { ok: boolean; hits: string[] };
   /** Hard pass: guardrail + status + required terms + forbidden + script. */
   passed: boolean;
 }

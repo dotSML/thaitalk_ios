@@ -47,10 +47,23 @@ const EN_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
 ];
 
 const ET_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
-  { label: 'tõlge:', regex: /\btõlge\s*:/iu },
-  { label: 'tähendab', regex: /\btähendab\b/iu },
-  { label: 'eesti keeles', regex: /\beesti\s+keeles\b/iu },
-  { label: 'märkus:', regex: /\bmärkus\s*:/iu },
+  { label: 'tõlge:', regex: /^\s*tõlge\s*:/iu },
+  { label: 'märkus:', regex: /^\s*märkus\s*:/iu },
+  { label: 'selgitus:', regex: /^\s*selgitus\s*:/iu },
+  { label: 'tähendus:', regex: /^\s*tähendus\s*:/iu },
+  {
+    label: 'eesti keeles tähendab see',
+    regex: /eesti\s+keeles\s+tähendab\s+see/iu,
+  },
+  { label: 'see väljend tähendab', regex: /see\s+väljend\s+tähendab/iu },
+  { label: 'see sõna tähendab', regex: /see\s+sõna\s+tähendab/iu },
+  { label: 'tai keeles tähendab', regex: /tai\s+keeles\s+tähendab/iu },
+  { label: 'võib tõlkida kui', regex: /võib\s+tõlkida\s+kui/iu },
+  { label: 'sõna-sõnalt tähendab', regex: /sõna-sõnalt\s+tähendab/iu },
+  {
+    label: 'quoted gloss',
+    regex: /[„“"'][^„“"']+["“”']\s+tähendab\b/iu,
+  },
 ];
 
 const TH_META_PHRASES: ReadonlyArray<string> = [
@@ -144,10 +157,10 @@ function sourceAsksAboutLanguage(sourceLower: string): boolean {
     /\b(?:nuance|meaning|means|note|particle|translate|translation|thai|thailand|word|phrase|culture|cultural)\b/i.test(
       sourceLower
     ) ||
-    /(?:หมายถึง|แปลว่า|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)/u.test(
+    /(?:หมายถึง|หมายความ|แปลว่า|แปลว่าอะไร|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)/u.test(
       sourceLower
     ) ||
-    /\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|kas)\b/iu.test(
+    /\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|tai keeles)\b/iu.test(
       sourceLower
     )
   );

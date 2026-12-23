@@ -44,8 +44,18 @@ public enum TranslationGuardrail {
         "ฟังดูสุภาพ", "แปลเป็นภาษาไทยว่า", "หมายเหตุ",
     ]
 
-    private static let estonianMetaPhrases: [String] = [
-        "tõlge:", "tähendab", "eesti keeles", "märkus:",
+    private static let estonianMetaPatterns: [(label: String, regex: NSRegularExpression)] = [
+        ("tõlge:", try! NSRegularExpression(pattern: #"^\s*tõlge\s*:"#, options: [.caseInsensitive])),
+        ("märkus:", try! NSRegularExpression(pattern: #"^\s*märkus\s*:"#, options: [.caseInsensitive])),
+        ("selgitus:", try! NSRegularExpression(pattern: #"^\s*selgitus\s*:"#, options: [.caseInsensitive])),
+        ("tähendus:", try! NSRegularExpression(pattern: #"^\s*tähendus\s*:"#, options: [.caseInsensitive])),
+        ("eesti keeles tähendab see", try! NSRegularExpression(pattern: #"eesti\s+keeles\s+tähendab\s+see"#, options: [.caseInsensitive])),
+        ("see väljend tähendab", try! NSRegularExpression(pattern: #"see\s+väljend\s+tähendab"#, options: [.caseInsensitive])),
+        ("see sõna tähendab", try! NSRegularExpression(pattern: #"see\s+sõna\s+tähendab"#, options: [.caseInsensitive])),
+        ("tai keeles tähendab", try! NSRegularExpression(pattern: #"tai\s+keeles\s+tähendab"#, options: [.caseInsensitive])),
+        ("võib tõlkida kui", try! NSRegularExpression(pattern: #"võib\s+tõlkida\s+kui"#, options: [.caseInsensitive])),
+        ("sõna-sõnalt tähendab", try! NSRegularExpression(pattern: #"sõna-sõnalt\s+tähendab"#, options: [.caseInsensitive])),
+        ("quoted gloss", try! NSRegularExpression(pattern: #"[„“"'][^„“"']+["“”']\s+tähendab\b"#, options: [.caseInsensitive])),
     ]
 
     public static func evaluate(
@@ -146,6 +156,28 @@ public enum TranslationGuardrail {
             guard !sourceLower.contains(matched) else { continue }
             return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(label)")
         }
+        let matchedEstonianMeta = matchedEstonianMetaLabels(
+            output: output,
+            sourceLower: sourceLower
+        )
+        if !matchedEstonianMeta.isEmpty {
+            // Tightened to genuine meta/assistant leakage only: ordinary
+            // Estonian sentences containing standalone "tähendab" or
+            // "eesti keeles" are never flagged.
+            let isQuestionLike = output.range(
+                of: #"\?\s*$"#,
+                options: [.regularExpression]
+            ) != nil
+            let shortEnough = outLen <= max(Int(Double(srcLen) * 2.5), 80)
+            let allowedLiteralQuestion = target == "et"
+                && sourceAsksAboutLanguage(sourceLower)
+                && matchedEstonianMeta.count == 1
+                && shortEnough
+                && isQuestionLike
+            if !allowedLiteralQuestion {
+                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedEstonianMeta[0])")
+            }
+        }
         let matchedThaiMeta = thaiMetaPhrases.filter {
             outputLower.contains($0) && !sourceLower.contains($0)
         }
@@ -163,28 +195,6 @@ public enum TranslationGuardrail {
                 && isQuestionLike
             if !allowedLiteralQuestion {
                 return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedThaiMeta[0])")
-            }
-        }
-        let matchedEstonianMeta = estonianMetaPhrases.filter {
-            outputLower.contains($0) && !sourceLower.contains($0)
-        }
-        if !matchedEstonianMeta.isEmpty {
-            // "tähendab" is ordinary Estonian for "means", so a literal
-            // language question ("What does this word mean?" -> "Mida see
-            // tähendab?") is not assistant meta-commentary.
-            let isQuestionLike = output.range(
-                of: #"[?？]\s*$"#,
-                options: [.regularExpression]
-            ) != nil
-            let shortEnough = outLen <= max(Int(Double(srcLen) * 1.8), 60)
-            let allowedLiteralQuestion = target == "et"
-                && sourceAsksAboutLanguage(sourceLower)
-                && matchedEstonianMeta.count == 1
-                && matchedEstonianMeta[0] == "tähendab"
-                && shortEnough
-                && isQuestionLike
-            if !allowedLiteralQuestion {
-                return TranslationGuardrailResult(ok: false, reason: .metaCommentary, detail: "meta phrase: \(matchedEstonianMeta[0])")
             }
         }
 
@@ -343,11 +353,32 @@ public enum TranslationGuardrail {
             || (0xFB00...0xFB06).contains(v)
     }
 
+    private static func matchedEstonianMetaLabels(
+        output: String,
+        sourceLower: String
+    ) -> [String] {
+        var labels: [String] = []
+        let nsOutput = output as NSString
+        for (label, regex) in estonianMetaPatterns {
+            guard let match = regex.firstMatch(
+                in: output,
+                range: NSRange(location: 0, length: nsOutput.length)
+            ) else { continue }
+            let matchedLower = nsOutput.substring(with: match.range).lowercased()
+            guard !sourceLower.contains(matchedLower) else { continue }
+            labels.append(label)
+        }
+        return labels
+    }
+
     private static func sourceAsksAboutLanguage(_ sourceLower: String) -> Bool {
         sourceLower.range(
             of: #"\b(?:nuance|meaning|means|note|particle|translate|translation|thai|thailand|word|phrase|culture|cultural)\b"#,
-            options: [.regularExpression]
-        ) != nil || sourceLower.range(of: #"(?:หมายถึง|แปลว่า|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)"#, options: [.regularExpression]) != nil
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil || sourceLower.range(of: #"(?:หมายถึง|หมายความ|แปลว่า|แปลว่าอะไร|ความหมาย|คำว่า|ภาษาไทย|คำลงท้าย|หมายเหตุ)"#, options: [.regularExpression]) != nil || sourceLower.range(
+            of: #"\b(?:tõlge|tähendab|märkus|sõna|väljend|eesti keeles|tai keeles)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     private static func stripSourceVerbatimLatinTokens(output: String, source: String) -> String {

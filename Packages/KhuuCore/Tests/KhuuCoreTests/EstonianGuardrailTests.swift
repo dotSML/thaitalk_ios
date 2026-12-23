@@ -7,9 +7,12 @@ struct EstonianGuardrailTests {
     @Test("Rejects Estonian meta-commentary phrases absent from source")
     func rejectsEstonianMetaCommentary() {
         let cases: [(source: String, output: String)] = [
-            ("Hello", "Tõlge: tere"),
-            ("Hello", "See tähendab tere"),
-            ("Hello", "See on eesti keeles tere"),
+            ("สวัสดีครับ", "Tõlge: Tere hommikust!"),
+            ("Hello", "See sõna tähendab tervitust."),
+            ("Hello", "Eesti keeles tähendab see tervitust."),
+            ("Hello", "Tere! See väljend tähendab tervitust."),
+            ("Hello", "See võib tõlkida kui tere."),
+            ("Hello", "Sõna-sõnalt tähendab see tervitust."),
             ("Hello", "Märkus: tere"),
         ]
         for (source, output) in cases {
@@ -31,6 +34,24 @@ struct EstonianGuardrailTests {
         #expect(echoed.ok, "\(echoed)")
     }
 
+    @Test("Allows ordinary Estonian tähendab and eesti keeles sentences")
+    func allowsOrdinaryEstonianTähendabAndEestiKeeles() {
+        let cases: [(source: String, output: String)] = [
+            ("หมายความว่าอะไร", "Mida see tähendab?"),
+            ("Mis see tähendab?", "See tähendab, et homme sajab vihma."),
+            ("คุณพูดภาษาเอสโตเนียได้ไหม", "Kas sa räägid eesti keeles?"),
+            ("Kas sa räägid eesti keeles?", "Ma ei räägi eesti keeles."),
+        ]
+        for (source, output) in cases {
+            let result = TranslationGuardrail.evaluate(
+                sourceText: source,
+                outputText: output,
+                targetLang: .et
+            )
+            #expect(result.ok, "\(output): \(result)")
+        }
+    }
+
     @Test("Allows Estonian tähendab only in literal language questions")
     func allowsLiteralEstonianQuestion() {
         let literal = TranslationGuardrail.evaluate(
@@ -39,6 +60,15 @@ struct EstonianGuardrailTests {
             targetLang: .et
         )
         #expect(literal.ok, "\(literal)")
+
+        // A literal gloss of a Thai question about a word is allowed only when
+        // the output remains a short question.
+        let gloss = TranslationGuardrail.evaluate(
+            sourceText: "คำนี้หมายความว่าอะไร",
+            outputText: "Mida see sõna tähendab?",
+            targetLang: .et
+        )
+        #expect(gloss.ok, "\(gloss)")
     }
 
     @Test("Detects unspaced repetition loops containing Estonian diacritics")
