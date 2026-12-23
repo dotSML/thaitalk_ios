@@ -21,6 +21,57 @@ export interface PartnerProfile {
   relationshipPreset?: RelationshipPreset;
 }
 
+/**
+ * Minimal profile shape accepted by `resolveEffectiveThaiPoliteParticle`.
+ * `na` is an intimacy/register particle (not speaker-gendered) and is
+ * preserved as-is when supplied by older/newer clients even though the wire
+ * enum currently exposes `khrap` | `kha` | `none`.
+ */
+export interface EffectiveThaiPoliteParticleProfile {
+  politeParticle?: ThaiPoliteParticle | 'na';
+}
+
+export type NativeTranslationPartnerProfileInput = Partial<
+  Omit<PartnerProfile, 'politeParticle'>
+> & {
+  politeParticle?: ThaiPoliteParticle | 'na';
+};
+
+/**
+ * Resolves the effective Thai polite particle for the ACTIVE speaker.
+ *
+ * Linguistic rule:
+ * - `khrap` (ครับ) and `kha` (ค่ะ) are speaker-gendered. An explicit active
+ *   speaker gender always wins over a conflicting gendered particle stored on
+ *   the partner profile (e.g. a female Thai partner's `kha` must never make a
+ *   male English/Estonian speaker end Thai sentences with ค่ะ).
+ * - `none` and `na` are intimacy/register choices, not gender, so they are
+ *   preserved verbatim.
+ * - When the profile does not specify a particle, a known speaker gender gets
+ *   its natural polite ending (`khrap` male / `kha` female); neutral or
+ *   unspecified returns `undefined` so callers can keep their existing
+ *   fallback behavior.
+ */
+export function resolveEffectiveThaiPoliteParticle(params: {
+  speakerGender?: SpeakerGender | null;
+  profile?: EffectiveThaiPoliteParticleProfile | null;
+}): ThaiPoliteParticle | undefined {
+  const gender = params.speakerGender ?? undefined;
+  const raw = params.profile?.politeParticle;
+  if (raw === undefined || raw === null || (raw as string) === '') {
+    if (gender === 'male') return 'khrap';
+    if (gender === 'female') return 'kha';
+    return undefined;
+  }
+  if (raw === 'khrap' || raw === 'kha') {
+    if (gender === 'male') return 'khrap';
+    if (gender === 'female') return 'kha';
+    return raw;
+  }
+  // `none` and intimacy/register particles such as `na` are speaker-neutral.
+  return raw as ThaiPoliteParticle;
+}
+
 const RELATIONSHIP_PRESET_THAI_POLICY: Record<
   RelationshipPreset,
   Record<SpeakerGender, string>
@@ -142,7 +193,7 @@ export function buildNativeTranslationPrompt(params: {
   speakerGender: SpeakerGender;
   contextHistory?: ContextMessage[];
   speakerMemory?: SpeakerMemory;
-  partnerProfile?: Partial<PartnerProfile>;
+  partnerProfile?: NativeTranslationPartnerProfileInput;
 }): string {
   const {
     sourceLang,
@@ -162,8 +213,10 @@ export function buildNativeTranslationPrompt(params: {
     targetLang === 'th' ? 'Thai' : targetLang === 'et' ? 'Estonian' : 'English';
   const register = partnerProfile?.register ?? tone;
   const particle =
-    partnerProfile?.politeParticle ??
-    (speakerGender === 'male' ? 'khrap' : speakerGender === 'female' ? 'kha' : 'none');
+    resolveEffectiveThaiPoliteParticle({
+      speakerGender,
+      profile: partnerProfile,
+    }) ?? 'none';
   // In polite/formal register, explicit politeParticle:'none' must not make Thai
   // sound abrupt/dropped: default to the speaker's gender when known, otherwise
   // keep naturally polite Thai endings.

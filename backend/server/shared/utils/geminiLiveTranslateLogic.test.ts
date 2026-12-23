@@ -67,3 +67,68 @@ test('Gemini Live Translate instruction instructs literal translation with struc
   assert.match(instruction, /kreng jai/);
   assert.doesNotMatch(instruction, /nuance/i);
 });
+
+test('Gemini Live Translate resolves polite particle from active speaker gender and never hardcodes kha for male speakers', () => {
+  const maleWithKha = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    politeParticle: 'kha',
+    speakerGender: 'male',
+  });
+  assert.match(maleWithKha, /Polite particle: ครับ\./);
+  assert.doesNotMatch(maleWithKha, /Polite particle: ค่ะ\./);
+
+  const femaleWithKhrap = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    politeParticle: 'khrap',
+    speakerGender: 'female',
+  });
+  assert.match(femaleWithKhrap, /Polite particle: ค่ะ\./);
+  assert.doesNotMatch(femaleWithKhrap, /Polite particle: ครับ\./);
+
+  const maleWithNone = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    politeParticle: 'none',
+    speakerGender: 'male',
+  });
+  assert.match(maleWithNone, /Polite particle: none\./);
+
+  const malePoliteDefault = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    speakerGender: 'male',
+  });
+  assert.match(malePoliteDefault, /Polite particle: ครับ\./);
+  assert.doesNotMatch(malePoliteDefault, /Polite particle: ค่ะ\./);
+
+  const femalePoliteDefault = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    speakerGender: 'female',
+  });
+  assert.match(femalePoliteDefault, /Polite particle: ค่ะ\./);
+
+  const neutralDefault = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    speakerGender: 'neutral',
+  });
+  assert.match(neutralDefault, /Polite particle: ค่ะ\./);
+
+  const neutralWithKha = buildGeminiLiveTranslateInstruction({
+    targetLanguageCode: 'th',
+    tone: 'polite',
+    register: 'polite',
+    politeParticle: 'kha',
+    speakerGender: 'neutral',
+  });
+  assert.match(neutralWithKha, /Polite particle: ค่ะ\./);
+});

@@ -3328,3 +3328,75 @@ test('streamLiveTextTranslation cascades to Anthropic/OpenRouter on Gemini 429 a
     resetGeminiTextCooldownForTesting();
   }
 });
+
+test('generateNativeTranslation resolves Thai polite particle from active speaker gender for prompt and register audit', async () => {
+  const buildMock = (responses: string[]) => {
+    const calls: Array<{ config?: Record<string, unknown>; contents?: unknown }> = [];
+    return {
+      calls,
+      aiClient: {
+        models: {
+          generateContent: async (req: unknown) => {
+            const payload = req as {
+              config?: Record<string, unknown>;
+              contents?: unknown;
+            };
+            calls.push(payload);
+            const text = responses[Math.min(calls.length - 1, responses.length - 1)];
+            return { text };
+          },
+        },
+      },
+    };
+  };
+  const translated = (translation: string) =>
+    JSON.stringify({
+      status: 'translated',
+      source_lang: 'en',
+      target_lang: 'th',
+      translation,
+    });
+
+  const cleanMock = buildMock([translated('ขอบคุณครับ')]);
+  const cleanRes = await generateNativeTranslation({
+    text: 'Thank you.',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'kha',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+    aiClient: cleanMock.aiClient,
+  });
+  assert.equal(cleanRes.translation, 'ขอบคุณครับ');
+  assert.equal(cleanMock.calls.length, 1);
+  const cleanSystem = asString(cleanMock.calls[0]?.config?.systemInstruction);
+  assert.match(cleanSystem, /Use polite\/formal Thai for this male speaker/);
+  assert.match(cleanSystem, /statements end with ครับ/);
+  assert.doesNotMatch(cleanSystem, /statements end with ค่ะ/);
+
+  const repairMock = buildMock([translated('ขอบคุณค่ะ'), translated('ขอบคุณครับ')]);
+  const repairRes = await generateNativeTranslation({
+    text: 'Thank you.',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'male',
+    partnerProfile: {
+      politeParticle: 'kha',
+      register: 'polite',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+    aiClient: repairMock.aiClient,
+  });
+  assert.equal(repairRes.translation, 'ขอบคุณครับ');
+  assert.equal(repairMock.calls.length, 2);
+  const repairSystem = asString(repairMock.calls[1]?.config?.systemInstruction);
+  assert.match(repairSystem, /REGISTER REPAIR REQUIRED/);
+  assert.match(repairSystem, /maleFemaleParticle/);
+});

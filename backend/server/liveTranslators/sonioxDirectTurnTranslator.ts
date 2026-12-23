@@ -1255,7 +1255,13 @@ export function createSonioxDirectTurnTranslator(
           outputMode: 'text',
           directionLock,
         }),
-        host.getPartnerProfile()
+        host.getPartnerProfile(),
+        {
+          speakerGender:
+            targetLang === 'th' ? currentEnGender : currentThGender,
+          targetLang,
+          directionLock,
+        }
       );
       const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({
         text: state.sourceText,

@@ -90,7 +90,18 @@ export async function openGeminiLiveTranslator(
       scenePreset: params.scenePreset ?? params.sessionParams.scenePreset,
       directionLock: params.slotConfig.directionLock,
     }),
-    params.sessionParams.partnerProfile
+    params.sessionParams.partnerProfile,
+    {
+      speakerGender:
+        params.slotConfig.directionLock === 'to-th'
+          ? params.enSpeakerGender
+          : params.slotConfig.directionLock === 'to-partner'
+          ? params.thSpeakerGender
+          : undefined,
+      ...(params.slotConfig.directionLock
+        ? { directionLock: params.slotConfig.directionLock }
+        : {}),
+    }
   );
 
   const config: LiveConnectConfig = {
@@ -999,7 +1010,15 @@ export function createGeminiLiveSlotTranslator(
         outputMode: 'text',
         directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
       }),
-      host.getPartnerProfile()
+      host.getPartnerProfile(),
+      {
+        speakerGender:
+          targetLang === 'th'
+            ? host.getEnSpeakerGender()
+            : host.getThSpeakerGender(),
+        targetLang,
+        directionLock: targetLang === 'th' ? 'to-th' : 'to-partner',
+      }
     );
     let emittedAnyOutput = false;
     let openingBufferOpen = true;

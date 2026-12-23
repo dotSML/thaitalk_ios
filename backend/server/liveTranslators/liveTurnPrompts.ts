@@ -2,12 +2,14 @@ import { ThinkingLevel } from '@google/genai';
 import type {
   ContextMessage,
   LanguageCode,
+  LiveDirection,
   LiveScenePreset,
   LiveThinkingLevel,
   PartnerLanguage,
   PartnerProfile,
   SpeakerGender,
   SpeakerMemory,
+  ThaiPoliteParticle,
   ToneRegister,
   UncertainSpan,
 } from '../shared/types/translator.ts';
@@ -15,6 +17,7 @@ import {
   buildSonioxToGeminiLiveSystemInstruction,
   buildSonioxToGeminiLiveTurnPrompt,
 } from '../shared/utils/sonioxLiveLogic.ts';
+import { resolveEffectiveThaiPoliteParticle } from '../shared/utils/translationPrompts.ts';
 
 export function toGeminiThinkingLevel(level: LiveThinkingLevel): ThinkingLevel {
   switch (level) {
@@ -52,23 +55,70 @@ export interface LiveLlmTurnPromptParams {
   partnerProfile?: PartnerProfile;
 }
 
-/** Formats the partner register/particle/glossary block shared by live system instructions. */
+export interface LivePartnerProfilePromptContext {
+  speakerGender?: SpeakerGender | null;
+  targetLang?: LanguageCode;
+  directionLock?: 'to-th' | 'to-partner';
+  direction?: LiveDirection;
+}
+
+export type LivePartnerProfileInput = Omit<PartnerProfile, 'politeParticle'> & {
+  politeParticle?: ThaiPoliteParticle | 'na';
+};
+
+function isThaiTargetForPromptContext(
+  context?: LivePartnerProfilePromptContext
+): boolean {
+  if (!context) return true;
+  if (context.targetLang !== undefined) return context.targetLang === 'th';
+  if (context.directionLock !== undefined) {
+    return context.directionLock === 'to-th';
+  }
+  if (context.direction !== undefined) {
+    return (
+      context.direction === 'auto' ||
+      context.direction === 'en-to-th' ||
+      context.direction === 'et-to-th'
+    );
+  }
+  return true;
+}
+
+/**
+ * Formats the partner register/particle/glossary block shared by live system
+ * instructions. Thai polite particles are only appended when the output target
+ * is Thai, and are resolved against the active speaker's gender so a female
+ * Thai partner's `kha` preference never forces a male EN/ET speaker to say ค่ะ.
+ */
 export function formatLivePartnerProfilePromptBlock(
-  profile?: PartnerProfile | null
+  profile?: LivePartnerProfileInput | null,
+  context?: LivePartnerProfilePromptContext
 ): string {
   if (!profile) return '';
   const lines: string[] = [];
   if (profile.register) {
     lines.push(`Register: ${profile.register}.`);
   }
-  if (profile.politeParticle) {
-    const particleLabel =
-      profile.politeParticle === 'khrap'
-        ? 'ครับ'
-        : profile.politeParticle === 'kha'
-        ? 'ค่ะ'
-        : 'none';
-    lines.push(`Polite particle: ${particleLabel}.`);
+  if (
+    isThaiTargetForPromptContext(context) &&
+    profile.politeParticle !== undefined
+  ) {
+    const resolvedParticle = resolveEffectiveThaiPoliteParticle({
+      speakerGender: context?.speakerGender,
+      profile,
+    });
+    if (resolvedParticle !== undefined) {
+      const rawParticle = resolvedParticle as string;
+      const particleLabel =
+        rawParticle === 'khrap'
+          ? 'ครับ'
+          : rawParticle === 'kha'
+          ? 'ค่ะ'
+          : rawParticle === 'na'
+          ? 'นะ'
+          : 'none';
+      lines.push(`Polite particle: ${particleLabel}.`);
+    }
   }
   const glossary = Object.entries(profile.customGlossary ?? {})
     .slice(0, 24)
@@ -86,9 +136,10 @@ export function formatLivePartnerProfilePromptBlock(
 
 export function applyPartnerProfileToInstruction(
   instruction: string,
-  profile?: PartnerProfile | null
+  profile?: LivePartnerProfileInput | null,
+  context?: LivePartnerProfilePromptContext
 ): string {
-  const block = formatLivePartnerProfilePromptBlock(profile);
+  const block = formatLivePartnerProfilePromptBlock(profile, context);
   return block ? `${instruction}\n${block}` : instruction;
 }
 
@@ -119,7 +170,12 @@ export function buildLiveLlmTurnPrompts(params: LiveLlmTurnPromptParams): {
         : {}),
       ...(params.gatheringMode ? { gatheringMode: true } : {}),
     }),
-    params.partnerProfile
+    params.partnerProfile,
+    {
+      speakerGender: params.speakerGenderOverride ?? params.speakerGender,
+      targetLang: params.targetLang,
+      directionLock: params.directionLock,
+    }
   );
   const turnPrompt = buildSonioxToGeminiLiveTurnPrompt({
     text: params.text,

@@ -785,6 +785,10 @@ export async function connectGeminiLiveTranslateBridge(
       const instruction = buildGeminiLiveTranslateInstruction({
         targetLanguageCode: slot.targetLang,
         tone: params.tone,
+        speakerGender:
+          slot.targetLang === 'th'
+            ? params.enSpeakerGender
+            : params.thSpeakerGender,
         ...(params.partnerProfile
           ? {
               register: params.partnerProfile.register,

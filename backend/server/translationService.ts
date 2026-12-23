@@ -6,6 +6,7 @@ import {
   detectPrimaryLanguage,
   isForeignOrNoiseHallucination,
   parseTranslationResponse,
+  resolveEffectiveThaiPoliteParticle,
   resolveVoiceNameForGender,
 } from './shared/utils/translationLogic.ts';
 import { evaluateLiveOutputGate } from './liveOutputGate.ts';
@@ -869,6 +870,14 @@ export async function generateNativeTranslation(params: {
     !usedNonGeminiFallback &&
     !(trackGeminiCircuit && isGeminiTextCoolingDown())
   ) {
+    // The active speaker's gender always wins over a conflicting gendered
+    // particle stored on the Thai partner profile (e.g. a female partner's
+    // `kha` must never make a male English/Estonian speaker's ครับ look wrong).
+    const auditPoliteParticle =
+      resolveEffectiveThaiPoliteParticle({
+        speakerGender: params.speakerGender,
+        profile: params.partnerProfile,
+      }) ?? ('none' as const);
     const auditInput = {
       thaiText: parsed.translation,
       speakerGender: params.speakerGender,
@@ -876,7 +885,7 @@ export async function generateNativeTranslation(params: {
       register:
         params.partnerProfile?.register ??
         (params.tone === 'polite' ? ('polite' as const) : ('casual' as const)),
-      politeParticle: params.partnerProfile?.politeParticle ?? ('none' as const),
+      politeParticle: auditPoliteParticle,
     };
     const findings = auditThaiRegister(auditInput);
     const seriousFindings = findings.filter((finding) =>
