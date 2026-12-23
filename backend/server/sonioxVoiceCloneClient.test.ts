@@ -12,6 +12,7 @@ import {
   normalizeEnrollmentAudioToWav,
   pcm16BufferToWavBuffer,
   prepareSonioxCloneUploadWav,
+  resolveDefaultSonioxRegion,
   resolveSonioxVoiceApiBaseUrl,
   waitForSonioxVoiceReady,
 } from './sonioxVoiceCloneClient.ts';
@@ -142,6 +143,30 @@ test('resolveSonioxVoiceApiBaseUrl maps EU and Global regions to their region-sc
     resolveSonioxVoiceApiBaseUrl('global'),
     'https://api.soniox.com'
   );
+});
+
+test('resolveDefaultSonioxRegion defaults to EU unless SONIOX_REGION is global', () => {
+  assert.equal(resolveDefaultSonioxRegion(undefined), 'eu');
+  assert.equal(resolveDefaultSonioxRegion(''), 'eu');
+  assert.equal(resolveDefaultSonioxRegion('eu'), 'eu');
+  assert.equal(resolveDefaultSonioxRegion('EU'), 'eu');
+  assert.equal(resolveDefaultSonioxRegion('global'), 'global');
+  assert.equal(resolveDefaultSonioxRegion(' GLOBAL '), 'global');
+});
+
+test('resolveDefaultSonioxRegion reads process.env.SONIOX_REGION by default', () => {
+  const previous = process.env.SONIOX_REGION;
+  try {
+    delete process.env.SONIOX_REGION;
+    assert.equal(resolveDefaultSonioxRegion(), 'eu');
+    process.env.SONIOX_REGION = 'global';
+    assert.equal(resolveDefaultSonioxRegion(), 'global');
+    process.env.SONIOX_REGION = 'eu';
+    assert.equal(resolveDefaultSonioxRegion(), 'eu');
+  } finally {
+    if (previous === undefined) delete process.env.SONIOX_REGION;
+    else process.env.SONIOX_REGION = previous;
+  }
 });
 
 test('pcm16BufferToWavBuffer builds a valid 44-byte mono PCM16 RIFF/WAVE header with even-byte alignment', () => {

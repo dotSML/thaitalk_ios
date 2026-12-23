@@ -1189,6 +1189,107 @@ test('GET/POST/DELETE /api/voices enroll, list, replace (deletes old voice), and
   }
 });
 
+test('SONIOX_REGION=global routes voice enroll, delete, and REST TTS to https://api.soniox.com', async () => {
+  const tmpDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'khuu-api-voices-global-')
+  );
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  const createBaseUrls: string[] = [];
+  const deleteBaseUrls: string[] = [];
+  const ttsRegions: Array<string | undefined> = [];
+
+  const voiceCloneOps: SavedVoiceCloneApiOps = {
+    create: async (params) => {
+      createBaseUrls.push(params.baseUrl ?? '');
+      return {
+        id: 'voice_global_1',
+        name: params.name,
+        models: [{ model: 'tts-rt-v2', status: 'ready' }],
+      };
+    },
+    waitForReady: async () => true,
+    delete: async (params) => {
+      deleteBaseUrls.push(params.baseUrl ?? '');
+      return true;
+    },
+  };
+  const synthesizeSonioxTts: typeof synthesizeSonioxTtsWavBase64 = async (
+    params
+  ) => {
+    ttsRegions.push(params.region);
+    return Buffer.from('GLOBAL_AUDIO').toString('base64');
+  };
+
+  try {
+    await withEnv(
+      {
+        SONIOX_API_KEY: 'sx_global_key',
+        SONIOX_REGION: 'global',
+        GEMINI_API_KEY: 'gm_global_key',
+      },
+      async () => {
+        await withTestServer(
+          async (baseUrl) => {
+            const enrollRes = await fetch(`${baseUrl}/api/voices/enroll`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                slot: 'partner',
+                audioBase64: makeEnrollmentWavBase64(),
+              }),
+            });
+            assert.equal(enrollRes.status, 200);
+            const enrollBody = (await enrollRes.json()) as {
+              voice: { region?: string };
+            };
+            assert.equal(enrollBody.voice.region, 'global');
+            assert.equal(store.get('partner')?.region, 'global');
+            assert.deepEqual(createBaseUrls, ['https://api.soniox.com']);
+
+            const ttsRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: 'voice_global_1',
+              }),
+            });
+            assert.equal(ttsRes.status, 200);
+            assert.deepEqual(ttsRegions, ['global']);
+
+            // Unmatched voice id also defaults to global from SONIOX_REGION.
+            const unmatchedTtsRes = await fetch(`${baseUrl}/api/tts`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: 'สวัสดีครับ',
+                targetLang: 'th',
+                voiceId: 'voice_unknown_global',
+              }),
+            });
+            assert.equal(unmatchedTtsRes.status, 200);
+            assert.deepEqual(ttsRegions, ['global', 'global']);
+
+            const deleteRes = await fetch(`${baseUrl}/api/voices/partner`, {
+              method: 'DELETE',
+            });
+            assert.equal(deleteRes.status, 200);
+            assert.deepEqual(deleteBaseUrls, ['https://api.soniox.com']);
+          },
+          {
+            savedVoicesStore: store,
+            voiceCloneOps,
+            synthesizeSonioxTts,
+          }
+        );
+      }
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and missing Soniox key cleanly', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-reject-'));
   const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));

@@ -129,6 +129,7 @@ import {
 } from './sonioxTtsClient.ts';
 import {
   SonioxEphemeralVoiceManager,
+  resolveDefaultSonioxRegion,
   resolveSonioxVoiceApiBaseUrl,
 } from './sonioxVoiceCloneClient.ts';
 import { sanitizeClonedVoiceId } from './savedVoicesStore.ts';
@@ -1087,7 +1088,7 @@ export async function connectUnifiedLiveBridge(
       sonioxTtsClient = new SonioxTtsWebSocketClient({
         apiKey,
         isClosed: () => closed || isAborted(),
-        initialRegion: getCurrentSttRegion() ?? 'eu',
+        initialRegion: getCurrentSttRegion() ?? resolveDefaultSonioxRegion(),
         regionPreference: initialSessionDevConfig.sonioxRegion,
         candidateUrls: options.ttsCandidateUrls,
         connectTimeoutMs: options.ttsConnectTimeoutMs,
@@ -1796,7 +1797,9 @@ export async function connectUnifiedLiveBridge(
             : {}),
           baseUrl:
             options.voiceCloneClientOptions?.baseUrl ??
-            resolveSonioxVoiceApiBaseUrl(getCurrentSttRegion() ?? 'eu'),
+            resolveSonioxVoiceApiBaseUrl(
+              getCurrentSttRegion() ?? resolveDefaultSonioxRegion()
+            ),
           logPrefix: '[UnifiedLiveBridge][VoiceClone]',
         })
       : null;

@@ -69,6 +69,7 @@ import {
   createSonioxClonedVoice,
   deleteSonioxClonedVoice,
   normalizeEnrollmentAudioToWav,
+  resolveDefaultSonioxRegion,
   resolveSonioxVoiceApiBaseUrl,
   waitForSonioxVoiceReady,
   type SonioxClonedVoiceResponse,
@@ -470,7 +471,8 @@ export function registerApiRoutes(
         return res.status(400).json({ error: normalized.error });
       }
 
-      const baseUrl = resolveSonioxVoiceApiBaseUrl('eu');
+      const region = resolveDefaultSonioxRegion();
+      const baseUrl = resolveSonioxVoiceApiBaseUrl(region);
       const requestedLabel = req.body?.name ?? req.body?.userName;
       const voiceName = buildSavedVoiceName(slot, requestedLabel);
 
@@ -530,14 +532,14 @@ export function registerApiRoutes(
             : voiceName,
         createdAt: new Date().toISOString(),
         durationSec: Math.round(normalized.durationSec * 100) / 100,
-        region: 'eu',
+        region,
       };
       const voices = savedVoicesStore.set(record);
       if (previous && previous.voiceId !== record.voiceId) {
         await bestEffortDeleteClonedVoice(
           apiKey,
           previous.voiceId,
-          resolveSonioxVoiceApiBaseUrl(previous.region ?? 'eu')
+          resolveSonioxVoiceApiBaseUrl(previous.region ?? region)
         );
       }
 
@@ -563,7 +565,7 @@ export function registerApiRoutes(
       await bestEffortDeleteClonedVoice(
         apiKey,
         removed.voiceId,
-        resolveSonioxVoiceApiBaseUrl(removed.region ?? 'eu')
+        resolveSonioxVoiceApiBaseUrl(removed.region ?? resolveDefaultSonioxRegion())
       );
     }
     res.set('Cache-Control', 'no-store');
@@ -855,7 +857,7 @@ export function registerApiRoutes(
                 voice: voiceId,
                 targetLang: effectiveTarget,
                 text: translated.translation,
-                region: matchedRegion ?? 'eu',
+                region: matchedRegion ?? resolveDefaultSonioxRegion(),
                 timeoutMs: voiceTurnTtsTimeoutMs,
                 signal,
               });
@@ -991,7 +993,7 @@ export function registerApiRoutes(
             voice: voiceId,
             targetLang: targetForTts,
             text: text.trim(),
-            region: matchedRegion ?? 'eu',
+            region: matchedRegion ?? resolveDefaultSonioxRegion(),
             timeoutMs: REST_SONIOX_TTS_TIMEOUT_MS,
             signal,
           });

@@ -9,6 +9,12 @@ export function resolveSonioxVoiceApiBaseUrl(region: 'eu' | 'global'): string {
     : SONIOX_VOICE_API_BASE_URL;
 }
 
+export function resolveDefaultSonioxRegion(
+  envRegion: string | undefined = process.env.SONIOX_REGION
+): 'eu' | 'global' {
+  return envRegion?.trim().toLowerCase() === 'global' ? 'global' : 'eu';
+}
+
 const DEFAULT_TARGET_MODEL = 'tts-rt-v2';
 const DEFAULT_UPLOAD_TIMEOUT_MS = 15_000;
 const DEFAULT_STATUS_TIMEOUT_MS = 10_000;
