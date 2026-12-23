@@ -83,6 +83,57 @@ function tokenizeThai(text: string): ThaiToken[] {
   return tokens;
 }
 
+interface QuotedRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Finds quoted/reported speech ranges (`"..."`, `“...”`, `'...'`, `‘...’`)
+ * so particles inside a quoted partner's speech are never audited as the
+ * active speaker's own particle usage.
+ */
+function findQuotedRanges(text: string): QuotedRange[] {
+  const ranges: QuotedRange[] = [];
+  let openIndex = -1;
+  let openChar = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (openIndex < 0) {
+      if (ch === '"' || ch === "'" || ch === '“' || ch === '‘') {
+        openIndex = i;
+        openChar = ch;
+      }
+      continue;
+    }
+    const isClosing =
+      (openChar === '"' && ch === '"') ||
+      (openChar === "'" && ch === "'") ||
+      (openChar === '“' && ch === '”') ||
+      (openChar === '‘' && ch === '’');
+    if (isClosing) {
+      ranges.push({ start: openIndex, end: i });
+      openIndex = -1;
+      openChar = '';
+    }
+  }
+  return ranges;
+}
+
+function filterUnquotedTokens(
+  tokens: readonly ThaiToken[],
+  ranges: readonly QuotedRange[]
+): ThaiToken[] {
+  if (ranges.length === 0) return [...tokens];
+  return tokens.filter((token) => {
+    const tokenStart = token.offset;
+    const tokenEnd = token.offset + token.token.length;
+    return !ranges.some(
+      (range) => tokenStart < range.end && tokenEnd > range.start
+    );
+  });
+}
+
 function matchesParticleSet(
   token: string,
   particles: readonly string[]
@@ -132,7 +183,10 @@ export function auditThaiRegister(
 
   const text = input.thaiText.normalize('NFC');
   if (!text.trim()) return [];
-  const tokens = tokenizeThai(text);
+  const tokens = filterUnquotedTokens(
+    tokenizeThai(text),
+    findQuotedRanges(text)
+  );
   if (tokens.length === 0) return [];
 
   const findings: RegisterAuditFinding[] = [];
@@ -162,9 +216,9 @@ export function auditThaiRegister(
     countThaiLetters(text) < MIN_TRIVIAL_THAI_LETTERS &&
     tokens.length < MIN_TRIVIAL_TOKENS;
 
-  // 3. Missing polite ending for elder (always) or service (non-casual).
-  const requiresPoliteEnding =
-    preset === 'elder' || (preset === 'service' && input.register !== 'casual');
+  // 3. Missing polite ending for elder/service presets (preset policy mandates
+  // polite endings even when the raw profile register says 'casual').
+  const requiresPoliteEnding = preset === 'elder' || preset === 'service';
   if (requiresPoliteEnding && !isTrivial) {
     if (!endsWithAnyPoliteSuffix(lastToken.token)) {
       push('missingPoliteEnding', lastToken);

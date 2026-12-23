@@ -113,29 +113,36 @@ export function formatLivePartnerProfilePromptBlock(
     profile.politeParticle !== undefined
   ) {
     const isUntouchedDefaultProfile =
-      !profile.relationshipPreset &&
       profile.register === 'casual' &&
       profile.politeParticle === 'none';
+    const mandatesPoliteEndings =
+      effectiveRegister === 'polite' ||
+      effectiveRegister === 'formal' ||
+      profile.relationshipPreset === 'elder' ||
+      profile.relationshipPreset === 'service';
     let resolvedParticle = resolveEffectiveThaiPoliteParticle({
       speakerGender: context?.speakerGender,
       profile,
     });
-    if (isUntouchedDefaultProfile && resolvedParticle === 'none') {
-      if (effectiveRegister === 'polite' || effectiveRegister === 'formal') {
-        // Untouched default profile paired with an explicit polite tone: derive
-        // the polite particle from the active speaker's gender instead of
-        // emitting "Polite particle: none.".
-        resolvedParticle =
-          context?.speakerGender === 'male'
-            ? 'khrap'
-            : context?.speakerGender === 'female'
-            ? 'kha'
-            : undefined;
-      } else if (context?.tone && context.tone !== 'casual') {
-        // Couple tone from an untouched default profile: omit the profile's
-        // default "none" so it does not contradict affectionate couple Thai.
-        resolvedParticle = undefined;
-      }
+    if (resolvedParticle === 'none' && mandatesPoliteEndings) {
+      // Elder/service presets and polite/formal registers mandate polite
+      // endings: derive the particle from the active speaker's gender instead
+      // of emitting "Polite particle: none.".
+      resolvedParticle =
+        context?.speakerGender === 'male'
+          ? 'khrap'
+          : context?.speakerGender === 'female'
+          ? 'kha'
+          : undefined;
+    } else if (
+      isUntouchedDefaultProfile &&
+      resolvedParticle === 'none' &&
+      (effectiveRegister === 'couple' ||
+        (context?.tone && context.tone !== 'casual'))
+    ) {
+      // Couple tone from an untouched default profile: omit the profile's
+      // default "none" so it does not contradict affectionate couple Thai.
+      resolvedParticle = undefined;
     }
     if (resolvedParticle !== undefined) {
       const rawParticle = resolvedParticle as string;

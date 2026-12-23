@@ -46,7 +46,7 @@ test('buildNativeTranslationPrompt includes register, gender, and recent context
     ],
   });
 
-  assert.match(prompt, /Register: couple\. Use warm, natural conversational phrasing/);
+  assert.match(prompt, /Register: couple\. Use warm, intimate everyday couple Thai/);
   assert.match(prompt, /The active speaker is male\./);
   assert.match(prompt, /literal speech-translation compiler/);
   assert.match(prompt, /<source_utterance>/);
@@ -1126,7 +1126,8 @@ test('buildNativeTranslationPrompt ignores untouched default partner profile whe
     partnerProfile: untouchedDefault,
   });
   assert.match(couple, /Register: couple\./);
-  assert.match(couple, /Use warm, natural conversational phrasing/);
+  assert.match(couple, /Use warm, intimate everyday couple Thai/);
+  assert.match(couple, /soft particles like นะ, จัง, เลย, อ่ะ/);
   assert.doesNotMatch(couple, /Register: casual\./);
   assert.doesNotMatch(couple, /Use relaxed casual everyday Thai/);
 });
@@ -1203,4 +1204,92 @@ test('buildNativeTranslationPrompt emits Estonian register rules and full TH->ET
   assert.doesNotMatch(thToEn, /Use polite\/formal Thai/);
   assert.doesNotMatch(thToEn, /Use respectful polite Estonian/);
   assert.doesNotMatch(thToEn, /Thai → Estonian spoken guidance/);
+  assert.match(thToEn, /Thai → English spoken guidance/);
+  assert.match(thToEn, /สามทุ่ม → 9 PM/);
+  assert.match(thToEn, /ตีห้า → 5 AM/);
+  assert.match(thToEn, /บ่ายสอง → 2 PM/);
+  assert.match(thToEn, /three knocks/);
+  assert.match(thToEn, /พ\.ศ\. 2569 → 2026/);
+  assert.match(thToEn, /ครับ\/ค่ะ\/นะ/);
+  assert.match(thToEn, /พี่\/น้อง\/คุณ/);
+  assert.match(thToEn, /subtract 543/);
+});
+
+test('resolveEffectiveRegister resolves untouched default elder/service profiles to polite and prompts derive gender-appropriate particles', () => {
+  const untouchedDefault = {
+    register: 'casual' as const,
+    politeParticle: 'none' as const,
+    customGlossary: {},
+  };
+  for (const preset of ['elder', 'service'] as const) {
+    assert.equal(
+      resolveEffectiveRegister({
+        tone: 'couple',
+        partnerProfile: { ...untouchedDefault, relationshipPreset: preset },
+      }),
+      'polite'
+    );
+  }
+  // Explicit non-default profile registers still win for elder/service.
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'polite',
+      partnerProfile: {
+        register: 'formal',
+        politeParticle: 'none',
+        relationshipPreset: 'elder',
+      },
+    }),
+    'formal'
+  );
+  // Partner/friend presets keep the documented untouched-default precedence.
+  assert.equal(
+    resolveEffectiveRegister({
+      tone: 'polite',
+      partnerProfile: { ...untouchedDefault, relationshipPreset: 'partner' },
+    }),
+    'casual'
+  );
+
+  const maleService = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'male',
+    partnerProfile: { ...untouchedDefault, relationshipPreset: 'service' },
+  });
+  assert.match(maleService, /Register: polite\./);
+  assert.doesNotMatch(maleService, /Register: casual\./);
+  assert.match(maleService, /statements end with ครับ/);
+  assert.doesNotMatch(maleService, /Polite particle: none/);
+
+  const femaleElder = buildNativeTranslationPrompt({
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'female',
+    partnerProfile: { ...untouchedDefault, relationshipPreset: 'elder' },
+  });
+  assert.match(femaleElder, /Register: polite\./);
+  assert.match(femaleElder, /statements end with ค่ะ/);
+});
+
+test('buildLiveInterpreterInstruction forbids SEA languages and Finnish for both partner languages', () => {
+  for (const partnerLang of ['en', 'et'] as const) {
+    const instruction = buildLiveInterpreterInstruction({
+      direction: 'auto',
+      partnerLang,
+      tone: 'casual',
+      enSpeakerGender: 'neutral',
+      thSpeakerGender: 'neutral',
+    });
+    assert.match(instruction, /Finnish/);
+    assert.match(instruction, /Lao/);
+    assert.match(instruction, /Vietnamese/);
+    assert.match(instruction, /Burmese/);
+    assert.match(instruction, /Khmer/);
+    assert.match(instruction, /Malay/);
+    assert.match(instruction, /Indonesian/);
+    assert.match(instruction, /Filipino\/Tagalog/);
+  }
 });

@@ -614,6 +614,7 @@ export function createLlmTurnTranslator(
           isAborted: () =>
             host.isClosedOrAborted() || activeTurn.streamAbort.signal.aborted,
           sourceText: mtInputText,
+          sourceLang,
           targetLang,
           partnerLang: host.params.partnerLang,
           knownTerms: knownCopyThroughTerms,

@@ -82,7 +82,6 @@ test('HARD_NON_SPEECH_PHANTOM_RE drops broadcast markers unconditionally while C
 
   // BoH phrases match CONFIDENCE_GATED_BOH_RE
   for (const boh of [
-    'Thank you',
     'Thanks for watching!',
     'Gracias',
     'Merci',
@@ -93,6 +92,14 @@ test('HARD_NON_SPEECH_PHANTOM_RE drops broadcast markers unconditionally while C
     'Subscribe',
   ]) {
     assert.equal(CONFIDENCE_GATED_BOH_RE.test(boh), true, `Expected BoH match for "${boh}"`);
+  }
+  // Everyday English polite replies are not high-threshold BoH phantoms.
+  for (const polite of ['Thank you', 'Thanks', 'You']) {
+    assert.equal(
+      CONFIDENCE_GATED_BOH_RE.test(polite),
+      false,
+      `"${polite}" must not be gated at normal confidence`
+    );
   }
 
   // Clear high-confidence "Gracias" (0.95) survives!
@@ -115,19 +122,41 @@ test('HARD_NON_SPEECH_PHANTOM_RE drops broadcast markers unconditionally while C
     true
   );
   assert.equal(
-    isConfidenceGatedPhantom('Thank you', { calibratedConfidence: 0.68 }),
-    true
-  );
-  assert.equal(
     isForeignOrNoiseHallucination('ขอบคุณที่รับชม', 'en', {
       calibratedConfidence: 0.6,
     }),
     true
   );
 
-  // Short Auto Live (< 2000ms && < 0.85) BoH drops, while >= 0.85 survives
+  // Clear "Thank you"/"Thanks" replies survive even short Auto Live turns; only
+  // very low confidence (< 0.42) treats them as phantoms.
+  for (const polite of ['Thank you', 'Thanks', 'You']) {
+    assert.equal(
+      isConfidenceGatedPhantom(polite, { calibratedConfidence: 0.68 }),
+      false
+    );
+    assert.equal(
+      isConfidenceGatedPhantom(polite, {
+        calibratedConfidence: 0.8,
+        durationMs: 1100,
+        isAuto: true,
+      }),
+      false
+    );
+    assert.equal(
+      isConfidenceGatedPhantom(polite, {
+        calibratedConfidence: 0.35,
+        durationMs: 1100,
+        isAuto: true,
+      }),
+      true
+    );
+    assert.equal(isConfidenceGatedPhantom(polite), false);
+  }
+
+  // Other BoH phrases still drop on short Auto Live (< 2000ms && < 0.85).
   assert.equal(
-    isConfidenceGatedPhantom('Thank you', {
+    isConfidenceGatedPhantom('Gracias', {
       calibratedConfidence: 0.8,
       durationMs: 1100,
       isAuto: true,
@@ -135,7 +164,7 @@ test('HARD_NON_SPEECH_PHANTOM_RE drops broadcast markers unconditionally while C
     true
   );
   assert.equal(
-    isConfidenceGatedPhantom('Thank you', {
+    isConfidenceGatedPhantom('Gracias', {
       calibratedConfidence: 0.9,
       durationMs: 1100,
       isAuto: true,
@@ -186,6 +215,43 @@ test('isShortTurnRatePhantom drops < 2000ms impossible-rate bursts at low calibr
 
   // Normal short Thai reply in 700ms at 0.65 -> survives!
   assert.equal(isShortTurnRatePhantom('หิวมากเลย', 700, 0.65, 'th'), false);
+
+  // Short natural Thai with combining marks must count base graphemes, not raw
+  // codepoints, so "ไม่เป็นไรค่ะ" is never dropped as a rate phantom.
+  assert.equal(isShortTurnRatePhantom('ไม่เป็นไรค่ะ', 700, 0.65, 'th'), false);
+  assert.equal(isShortTurnRatePhantom('ไม่เป็นไรค่ะ', 300, 0.5, 'th'), false);
+});
+
+test('SEA scripts and Vietnamese diacritics are flagged as foreign noise, while high-confidence names like Müller survive', () => {
+  for (const foreign of [
+    'ສະບາຍດີ',
+    'မင်္ဂလာပါ',
+    'សួស្តី',
+    'བོད་སྐད',
+    'Xin chào bạn',
+    'Cảm ơn nhiều',
+  ]) {
+    assert.equal(
+      isForeignOrNoiseHallucination(foreign, 'en', {
+        calibratedConfidence: 0.95,
+      }),
+      true,
+      `Expected foreign rejection for "${foreign}"`
+    );
+  }
+
+  assert.equal(
+    isForeignOrNoiseHallucination('Müller', 'en', {
+      calibratedConfidence: 0.95,
+    }),
+    false
+  );
+  assert.equal(
+    isForeignOrNoiseHallucination('Müller', 'en', {
+      calibratedConfidence: 0.4,
+    }),
+    true
+  );
 });
 
 test('detectPrimaryLanguage treats Thai-matrix speech with English loanwords as Thai for Estonian partners', () => {
@@ -200,4 +266,14 @@ test('detectPrimaryLanguage treats Thai-matrix speech with English loanwords as 
   // English partner behavior remains intact.
   assert.equal(detectPrimaryLanguage('ไป The Mall กัน', 'en'), 'th');
   assert.equal(detectPrimaryLanguage('I think we should go', 'en'), 'en');
+
+  // Thai-matrix code-switching with expanded grammar markers (เปิด/กี่โมง)
+  assert.equal(
+    detectPrimaryLanguage('ร้าน Starbucks Central World เปิดกี่โมง', 'et'),
+    'th'
+  );
+  assert.equal(
+    detectPrimaryLanguage('ร้าน Starbucks Central World เปิดกี่โมง', 'en'),
+    'th'
+  );
 });

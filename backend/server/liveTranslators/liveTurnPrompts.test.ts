@@ -61,7 +61,8 @@ test('buildLiveLlmTurnPrompts propagates tightened prompt guidance and stays com
   assert.match(toTh.systemInstruction, /Short 1–3 word replies/);
   assert.match(toTh.systemInstruction, /6b\. Estonian → Thai/);
   assert.match(toTh.systemInstruction, /1\. Output ONLY/);
-  assert.ok(toTh.systemInstruction.length < 3350);
+  assert.match(toTh.systemInstruction, /ONLY TWO LANGUAGES EXIST IN THIS CONVERSATION: Thai and Estonian\./);
+  assert.ok(toTh.systemInstruction.length < 3500);
   assert.match(toTh.turnPrompt, /<source_utterance lang="et" target="th">/);
 
   const toPartner = buildLiveLlmTurnPrompts({
@@ -80,7 +81,7 @@ test('buildLiveLlmTurnPrompts propagates tightened prompt guidance and stays com
   assert.match(toPartner.systemInstruction, /สามทุ่ม ↔ 9 PM \/ kell üheksa õhtul/);
   assert.match(toPartner.systemInstruction, /6\. For Estonian output, write idiomatic, native Estonian \(never Finnish\)/);
   assert.doesNotMatch(toPartner.systemInstruction, /Estonian → Thai/);
-  assert.ok(toPartner.systemInstruction.length < 2750);
+  assert.ok(toPartner.systemInstruction.length < 2900);
   assert.match(toPartner.turnPrompt, /<source_utterance lang="th" target="et">/);
 });
 
@@ -246,4 +247,50 @@ test('untouched default PartnerProfile does not downgrade polite/couple tone in 
   assert.match(toPartnerPolite.systemInstruction, /Register: polite\./);
   assert.doesNotMatch(toPartnerPolite.systemInstruction, /Polite particle:/);
   assert.doesNotMatch(toPartnerPolite.systemInstruction, /Register: casual\./);
+});
+
+test('elder/service relationship presets with untouched default profile never emit Polite particle: none and derive speaker-gender particles', () => {
+  const untouchedDefault = {
+    politeParticle: 'none' as const,
+    register: 'casual' as const,
+    customGlossary: {},
+  };
+  const base = {
+    partnerLang: 'en' as const,
+    tone: 'couple' as const,
+    enSpeakerGender: 'male' as const,
+    thSpeakerGender: 'female' as const,
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    directionLock: 'to-th' as const,
+    text: 'Thank you.',
+    sourceLang: 'en' as const,
+    targetLang: 'th' as const,
+  };
+  for (const relationshipPreset of ['elder', 'service'] as const) {
+    const male = buildLiveLlmTurnPrompts({
+      ...base,
+      speakerGender: 'male',
+      partnerProfile: { ...untouchedDefault, relationshipPreset },
+    });
+    assert.match(male.systemInstruction, /Register: polite\./);
+    assert.match(male.systemInstruction, /Polite particle: ครับ\./);
+    assert.doesNotMatch(male.systemInstruction, /Polite particle: none\./);
+    assert.doesNotMatch(male.systemInstruction, /Register: casual\./);
+
+    const female = buildLiveLlmTurnPrompts({
+      ...base,
+      speakerGender: 'female',
+      partnerProfile: { ...untouchedDefault, relationshipPreset },
+    });
+    assert.match(female.systemInstruction, /Polite particle: ค่ะ\./);
+    assert.doesNotMatch(female.systemInstruction, /Polite particle: none\./);
+
+    const neutral = buildLiveLlmTurnPrompts({
+      ...base,
+      speakerGender: 'neutral',
+      partnerProfile: { ...untouchedDefault, relationshipPreset },
+    });
+    assert.doesNotMatch(neutral.systemInstruction, /Polite particle: none\./);
+  }
 });

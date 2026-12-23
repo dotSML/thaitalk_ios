@@ -18,7 +18,11 @@ import {
   extractUncertainSpans,
 } from './confidenceCalibration.ts';
 import { parseGlossaryTerms } from './liveProtocolLogic.ts';
-import { buildRelationshipPresetPromptRule } from './translationPrompts.ts';
+import {
+  buildRelationshipPresetPromptRule,
+  resolveEffectiveRegister,
+  resolveEffectiveThaiPoliteParticle,
+} from './translationPrompts.ts';
 import { extractLearnedVocabForAsr } from './speakerMemoryLogic.ts';
 import {
   buildLiveToneUpdateCue,
@@ -53,7 +57,7 @@ export const SONIOX_PRO_LIVE_VOICE_MODEL = buildLiveSessionModelName(
 export const STREAMING_TTS_APPEND_MIN_BREAK_CHARS = 24;
 export const STREAMING_TTS_THAI_MAX_CHARS = 48;
 const STREAMING_TTS_BREAK_CHAR_RE = /[.!?…,;:—–\n\s]/;
-const THAI_COMBINING_MARK_RE = /(?:\u0E33|[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/;
+const THAI_COMBINING_MARK_RE = /[\u0E30-\u0E3A\u0E45-\u0E4E]/;
 const THAI_LEADING_VOWEL_RE = /[\u0E40-\u0E44]/;
 const ANY_THAI_SCRIPT_RE = /[\u0E00-\u0E7F]/;
 
@@ -182,6 +186,8 @@ export interface SonioxLiveConfigParams {
   maxEndpointDelayMs?: number;
   languageHintsStrict?: 'auto' | 'on' | 'off';
   partnerProfile?: PartnerProfile;
+  speakerGender?: SpeakerGender;
+  relationshipPreset?: RelationshipPreset;
   enableAgentTextInput?: boolean;
   enableReconnect?: boolean;
   idleTimeoutMs?: number;
@@ -450,10 +456,51 @@ export function buildSonioxLiveStartConfig(
     });
   }
   if (params.partnerProfile) {
-    general.push(
-      { key: 'register', value: params.partnerProfile.register },
-      { key: 'polite_particle', value: params.partnerProfile.politeParticle }
-    );
+    const profile = params.partnerProfile;
+    const effectiveRegister = resolveEffectiveRegister({
+      tone: params.tone,
+      partnerProfile: profile,
+    });
+    const isUntouchedDefaultProfile =
+      profile.register === 'casual' && profile.politeParticle === 'none';
+    const mandatesPoliteEndings =
+      effectiveRegister === 'polite' ||
+      effectiveRegister === 'formal' ||
+      profile.relationshipPreset === 'elder' ||
+      profile.relationshipPreset === 'service' ||
+      params.relationshipPreset === 'elder' ||
+      params.relationshipPreset === 'service';
+    let resolvedParticle = resolveEffectiveThaiPoliteParticle({
+      speakerGender: params.speakerGender,
+      profile,
+    });
+    if (resolvedParticle === 'none' && mandatesPoliteEndings) {
+      resolvedParticle =
+        params.speakerGender === 'male'
+          ? 'khrap'
+          : params.speakerGender === 'female'
+          ? 'kha'
+          : undefined;
+    } else if (
+      isUntouchedDefaultProfile &&
+      resolvedParticle === 'none' &&
+      (effectiveRegister === 'couple' ||
+        (params.tone && params.tone !== 'casual'))
+    ) {
+      resolvedParticle = undefined;
+    }
+    general.push({ key: 'register', value: effectiveRegister });
+    if (resolvedParticle !== undefined) {
+      general.push({ key: 'polite_particle', value: resolvedParticle });
+    }
+  }
+  if (params.speakerGender) {
+    general.push({ key: 'speaker_gender', value: params.speakerGender });
+  }
+  const relationshipPreset =
+    params.relationshipPreset ?? params.partnerProfile?.relationshipPreset;
+  if (relationshipPreset) {
+    general.push({ key: 'relationship_preset', value: relationshipPreset });
   }
 
   // Never inject verbatim mixed-language prior utterances into Soniox `context.text`:
@@ -524,11 +571,17 @@ export function buildSonioxLiveStartConfig(
     Number.isFinite(params.endpointSensitivity)
       ? Math.max(-1, Math.min(1, params.endpointSensitivity))
       : 0.0;
-  const idleTimeoutMs =
+  // Keep a clean 20s idle margin above iOS's 8s silence pause; clamp shorter
+  // caller-requested values up to 20s (Soniox idle_timeout_ms max 20s).
+  const requestedIdleTimeoutMs =
     typeof params.idleTimeoutMs === 'number' &&
     Number.isFinite(params.idleTimeoutMs)
-      ? Math.max(3000, Math.min(20000, Math.round(params.idleTimeoutMs)))
-      : 15000;
+      ? Math.round(params.idleTimeoutMs)
+      : 20000;
+  const idleTimeoutMs = Math.max(
+    20000,
+    Math.min(20000, requestedIdleTimeoutMs)
+  );
 
   return {
     model: SONIOX_LIVE_MODEL,
@@ -576,10 +629,15 @@ export function resolveSonioxTurnLanguages(params: {
   if (normalizedHint === 'th') {
     return { sourceLang: 'th', targetLang: params.partnerLang };
   }
-  if (normalizedHint === params.partnerLang) {
-    return { sourceLang: params.partnerLang, targetLang: 'th' };
+  if (normalizedHint === 'en') {
+    // Never force a detected English turn into Estonian when the partner is
+    // Estonian — English is a real supported LanguageCode of its own.
+    return { sourceLang: 'en', targetLang: 'th' };
   }
-  if (normalizedHint === 'en' || normalizedHint === 'et') {
+  if (normalizedHint === 'et') {
+    return { sourceLang: 'et', targetLang: 'th' };
+  }
+  if (normalizedHint === params.partnerLang) {
     return { sourceLang: params.partnerLang, targetLang: 'th' };
   }
 
@@ -591,6 +649,11 @@ export function resolveSonioxTurnLanguages(params: {
 
 const LANE_THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 const LANE_LATIN_LETTER_RE = /[A-Za-zÄÖÜÕäöüõŠŽšž]/;
+const LANE_EN_FUNCTION_WORD_RE =
+  /\b(?:i|you|we|they|he|she|it|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|us|get|want|to|for|with|from|this|that|what|where|when|why|how)\b/i;
+const LANE_ET_FUNCTION_WORD_RE =
+  /\b(?:ma|sa|ta|me|te|nad|on|ei|kas|kui|et|ja|või|aga|see|seda|mul|sul)\b/i;
+const LANE_LOWERCASE_THE_RE = /\bthe\b/;
 
 /**
  * Resolves the source/target language pair for a completed lane turn while cross-checking
@@ -616,7 +679,20 @@ export function resolveLaneAwareTurnLanguages(params: {
 
   if (params.lane === 'th') {
     if (!hasThai && hasLatin) {
-      return { sourceLang: params.partnerLang, targetLang: 'th' };
+      // Short Latin brand/loanword tokens in the Thai lane ("OK", "Grab",
+      // "LINE", "Shopee", "Central", "coffee") stay in th -> partner unless
+      // the phrasing is clearly a partner-language sentence (function word or
+      // 3+ words), rather than flipping direction on every loanword.
+      const words = trimmed.split(/\s+/).filter(Boolean);
+      const hasPartnerFunctionWord =
+        params.partnerLang === 'et'
+          ? LANE_ET_FUNCTION_WORD_RE.test(trimmed)
+          : LANE_EN_FUNCTION_WORD_RE.test(trimmed) ||
+            LANE_LOWERCASE_THE_RE.test(trimmed);
+      if (hasPartnerFunctionWord || words.length >= 3) {
+        return { sourceLang: params.partnerLang, targetLang: 'th' };
+      }
+      return { sourceLang: 'th', targetLang: params.partnerLang };
     }
     return { sourceLang: 'th', targetLang: params.partnerLang };
   }
@@ -649,7 +725,7 @@ const OPENING_BUFFER_META_RISK_PREFIX_RE =
   /^(?:[["'“”‘’„<]|(?:translation|translated|meaning|note|tõlge)\b|(?:this|the|in|sure|i|it|let\s+me|hmm|wait|as\s+an|here(?:'s|\s+is)|please|sorry|there\s+is)\b|คำว่า|tai\s+keeles|sõna\b)/i;
 
 const STANDALONE_QUICK_REPLY_RE =
-  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|โอเค|ขอบคุณ|ขอบคุณนะ|ขอโทษ|สวัสดี|จริงเหรอ|อร่อย|อร่อยมาก|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ไม่เป็นไร|แป๊บ|แป๊บนึง|เดี๋ยว|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|ja|jah|jaa|ei|ei tea|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?]*$/i;
+  /^(?:yes|yeah|yep|yup|no|nope|ok|okay|sure|thanks|thank you|sorry|hello|hi|hey|bye|goodbye|really|wait|what|fine|good|great|nice|ใช่|ใช่เลย|ไม่ใช่|ไม่|ได้|ได้เลย|ได้ครับ|ได้ค่ะ|ได้ไหม|โอเค|โอเคเลย|ขอบคุณ|ขอบคุณนะ|ขอบคุณครับ|ขอบคุณค่ะ|ขอบคุณนะครับ|ขอบคุณนะคะ|ขอโทษ|สวัสดี|สวัสดีครับ|สวัสดีค่ะ|จริงเหรอ|อร่อย|อร่อยมาก|ครับ|ค่ะ|คะ|จ้า|จ๊ะ|เปล่า|ป่าว|ป่ะ|ไม่เป็นไร|ไม่เป็นไรครับ|ไม่เป็นไรค่ะ|แป๊บ|แป๊บนึง|เดี๋ยว|เดี๋ยวนะ|ไปกัน|ไปเลย|มาแล้ว|เอา|ไม่เอา|อันนี้|ตรงนี้|ถูกต้อง|ที่ไหน|อะไร|อะไรนะ|ทำไม|เมื่อไหร่|เท่าไหร่|กี่โมง|หิว|หิวแล้ว|อิ่ม|ร้อน|หนาว|เหนื่อย|ง่วง|รักนะ|คิดถึง|ไม่รู้|รู้แล้ว|เข้าใจ|ดี|ดีมาก|สวย|น่ารัก|เก่ง|เผ็ด|หวาน|เค็ม|เปรี้ยว|จริง|จริงดิ|จริงอ่ะ|เหรอ|ไปไหม|ไปมั้ย|เอาไหม|เอามั้ย|ja|jah|jaa|ei|ei tea|okei|aitäh|tänan|vabandust|tere|tsau|hea|väga hea|mis|kus|kes|oota|palun|halba|mhm|noh)[.!?]*$/i;
 
 const NUMERIC_OR_CURRENCY_COPY_THROUGH_RE =
   /^[฿$€£¥\s]*(?:[0-9\u0E50-\u0E59]+(?:[.,:/-][0-9\u0E50-\u0E59]+)*)(?:\s*(?:%|฿|\$|€|£|¥|thb|usd|eur|am|pm))?[.!?]*$/i;
@@ -1050,21 +1126,25 @@ function resolveAssemblerTokenLang(
   langCode: string,
   text: string,
   partnerLang: PartnerLanguage
-): LanguageCode {
+): string {
   if (langCode === 'th') return 'th';
+  if (ANY_THAI_SCRIPT_RE.test(text)) return 'th';
   if (
     partnerLang === 'et' &&
-    langCode === 'fi' &&
+    (langCode === 'fi' || langCode === 'en') &&
     LANE_LATIN_LETTER_RE.test(text) &&
     !ANY_THAI_SCRIPT_RE.test(text)
   ) {
-    // Soniox low-resource LID routinely tags Estonian words as Finnish.
+    // Soniox low-resource LID routinely tags Estonian words as Finnish and
+    // Estonians routinely mix English loanwords/brands.
     return 'et';
   }
   if (langCode === 'et') return 'et';
   if (langCode === 'en') return 'en';
-  if (ANY_THAI_SCRIPT_RE.test(text)) return 'th';
-  return partnerLang;
+  // Explicit third-language tags (vi, id, ms, tl, lo, km, my, ...) stay
+  // distinct instead of being coerced into the partner language.
+  if (langCode) return langCode;
+  return detectPrimaryLanguage(text, partnerLang);
 }
 
 /**
@@ -1141,7 +1221,7 @@ export function computeThirdLangRatio(
 
 function summarizeTurnTokens(
   rawTokens: CompletedSonioxTurnToken[],
-  dominantLang: LanguageCode,
+  dominantLang: string,
   partnerLang: PartnerLanguage
 ): {
   tokens: CompletedSonioxTurnToken[];
@@ -1341,10 +1421,15 @@ export class SonioxLiveTurnAssembler {
   private resolveDominantLanguageCode(
     text: string,
     hint: string | undefined
-  ): LanguageCode {
-    if (hint === 'th') return 'th';
-    if (hint === 'et') return 'et';
-    if (hint === 'en') return 'en';
+  ): string {
+    const normalizedHint = (hint ?? '').trim().toLowerCase().slice(0, 2);
+    if (normalizedHint === 'th') return 'th';
+    if (normalizedHint === 'et') return 'et';
+    if (normalizedHint === 'en') return 'en';
+    // Preserve explicit third-language tags (vi, id, ms, tl, lo, km, my, ...)
+    // instead of coercing them into the partner language.
+    if (normalizedHint) return normalizedHint;
+    if (ANY_THAI_SCRIPT_RE.test(text)) return 'th';
     return detectPrimaryLanguage(text, this.partnerLang);
   }
 
@@ -1809,19 +1894,24 @@ export class SonioxLiveTurnAssembler {
   }
 }
 
-// Non-lexical hesitation noises dropped unconditionally in Auto Live
+// Non-lexical hesitation noises dropped unconditionally in Auto Live.
+// Ambiguous acknowledgements ("ah"/"oh"/"อ่า") also serve as real replies, so
+// they are gated on low confidence in STANDALONE_BORDERLINE_BACKCHANNEL_RE.
 const STANDALONE_HESITATION_FILLER_RE =
-  /^(?:uh+|um+|er+|err+|hm+|hmm+|mm+|ah+|oh+|เอ่อ+|อ่า+|ฮึ|ee+|öö+|äh+)[.!?…]*$/i;
+  /^(?:uh+|um+|er+|err+|hm+|hmm+|mm+|เอ่อ+|ฮึ|ee+|öö+|äh+)[.!?…]*$/i;
 
 export function isStandaloneHesitationFiller(cleanedText: string): boolean {
   const trimmed = cleanedText.replace(/\s+/g, ' ').trim();
+  // Ambiguous acknowledgements ("ah"/"oh"/"อ่า") are confidence-gated in
+  // isLowConfidenceAutoNoiseFragment and must not be dropped unconditionally.
   return STANDALONE_HESITATION_FILLER_RE.test(trimmed);
 }
 
-// Natural Thai/English conversational backchannels ("เออ" = yeah/right, "อือ/อืม", "หืม?", "อะ/อ่ะ", "uh-huh"):
+// Natural Thai/English conversational backchannels ("เออ" = yeah/right, "อือ/อืม",
+// "หืม?", "อะ/อ่ะ", "uh-huh", ambiguous "ah"/"oh"/"อ่า"):
 // only drop when calibrated ASR confidence is low, preserving clear spoken replies.
 const STANDALONE_BORDERLINE_BACKCHANNEL_RE =
-  /^(?:mhm|uh-huh|huh|อืม+|อือ+|เออ+|หืม+|อะ+|อ่ะ+|noh)[.!?…]*$/i;
+  /^(?:mhm|uh-huh|huh|ah+|oh+|อ่า+|อืม+|อือ+|เออ+|หืม+|อะ+|อ่ะ+|noh)[.!?…]*$/i;
 
 export interface AutoNoiseFragmentOptions {
   minConfidenceFloor?: number;
@@ -2004,7 +2094,7 @@ export function shouldBufferShortTurnOutput(cleanedText: string): boolean {
 }
 
 const THAI_TERMINAL_PARTICLE_RE =
-  /(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|จัง|(?<!ก็)เลย|มั้ย|ไหม|เหรอ|หรือเปล่า|ป่าว|สิ|เถอะ|ด้วย|แล้วนะ|ก็ได้)$/;
+  /(?:ครับ|ค่ะ|คะ|นะครับ|นะคะ|นะ|จัง|(?<!ก็)เลย|มั้ย|ไหม|เหรอ|หรือเปล่า|หรือยัง|รึยัง|ป่าว|ป่ะ|ยัง|สิ|เถอะ|ด้วย|แล้วนะ|ก็ได้)$/;
 
 const TRAILING_INCOMPLETE_PUNCT_RE = /(?:[,;:—–-]|\.\.\.|…)$/;
 
@@ -3135,10 +3225,10 @@ export function buildSonioxToneUpdateCue(params: {
 }
 
 const THAI_QUESTION_PARTICLE_RESTORE_RE =
-  /(?:ไหม|มั้ย|เหรอ|หรือเปล่า|ป่าว|หรือยัง|รึยัง)\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\s*)*$/;
+  /(?:หรือยัง|รึยัง|หรือเปล่า|ไหม|มั้ย|เหรอ|ป่าว|ป่ะ|หรอ|หรือ|รึ|ยัง)\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|จ๊ะ|จ้ะ|จ๋า|ล่ะ|หล่ะ|เนอะ|เนาะ)\s*)*$/;
 
 const THAI_WH_QUESTION_RESTORE_RE =
-  /(?:อะไร|ที่ไหน|ไปไหน|อยู่ไหน|เมื่อไหร่|ทำไม|ยังไง|อย่างไร|เท่าไหร่|เท่าไร|กี่(?:บาท|โมง|คน|วัน|อัน|นาที|ชั่วโมง|ชิ้น|แก้ว|จาน))\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|เหรอ|ล่ะ|ดี|กัน|บ้าง)\s*)*$/;
+  /(?:อะไร|ที่ไหน|ไปไหน|อยู่ไหน|เมื่อไหร่|เมื่อไร|ทำไม|ยังไง|อย่างไร|เท่าไหร่|เท่าไร|ใคร|ไหน|กี่(?:บาท|โมง|คน|วัน|อัน|นาที|ชั่วโมง|ชิ้น|แก้ว|จาน))\s*(?:(?:คะ|ค่ะ|ครับ|คับ|นะ|นะคะ|นะครับ|เหรอ|ล่ะ|ดี|กัน|บ้าง)\s*)*$/;
 
 const THAI_INDIRECT_NON_QUESTION_RE =
   /(?:ไม่รู้(?:ว่า)?|ไม่แน่ใจ(?:ว่า)?|จำไม่ได้(?:ว่า)?|ยังไงก็ได้|อะไรก็ได้|ที่ไหนก็ได้|เมื่อไหร่ก็ได้)/;
@@ -3404,7 +3494,7 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
   const outputVerb = isTextOnly ? 'Output' : 'Speak';
   const outputVerbLower = isTextOnly ? 'output' : 'speak';
 
-  const roleLine = isGathering
+  let roleLine = isGathering
     ? params.directionLock === 'to-th'
       ? `${isTextOnly ? 'Multi-speaker' : 'Spoken multi-speaker'} gathering interpreter translating multiple ${partnerName} speakers around a table into native spoken Bangkok Thai.`
       : params.directionLock === 'to-partner'
@@ -3468,7 +3558,7 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
   if (/nuance/i.test(roleLine)) {
     // Never use the word "nuance" in translation instructions — it primes
     // chat-tuned models to comment on Thai nuance instead of translating.
-    roleLine.replace(/nuance/gi, 'register');
+    roleLine = roleLine.replace(/nuance/gi, 'register');
   }
 
   const relationshipPresetRule = buildRelationshipPresetPromptRule({
@@ -3506,6 +3596,7 @@ export function buildSonioxToGeminiLiveSystemInstruction(params: {
   }
 
   parts.push(
+    `ONLY TWO LANGUAGES EXIST IN THIS CONVERSATION: Thai and ${partnerName}. Ignore / return empty for any other language (including Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Finnish, etc.).`,
     '7. Keep question intent and "?" even if ASR drops "?" or writes "." (Thai ไหม/มั้ย/เหรอ/หรือเปล่า/หรือยัง, Estonian "kas", English syntax).',
     '8. Preserve numbers, prices, currencies, dates, times, addresses, Thai magnitude units (ร้อย=100, พัน=1,000, หมื่น=10,000, แสน=100,000, ล้าน=1,000,000), and proper nouns exactly — NEVER drop/alter digits or names. Keep embedded target-language phrases, brands, venues.',
     '9. If <uncertain>...</uncertain> marks low-confidence ASR, use <readonly_context>/scene only to disambiguate that span; never rewrite unmarked words/entities, mention uncertainty, or output reasoning—emit ONLY the translation.',

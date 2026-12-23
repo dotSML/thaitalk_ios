@@ -20,12 +20,13 @@ const PROB_EPSILON = 1e-4;
 const ALPHANUM_RE = /[\p{L}\p{N}]/u;
 const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
 const THAI_CHAR_GLOBAL_RE = /[\u0E00-\u0E7F]/g;
+const THAI_COMBINING_MARK_GLOBAL_RE = /[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g;
 const THAI_COMBINING_MARK_ONLY_RE = /^[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]+$/;
 const DIGIT_RE = /[0-9\u0E50-\u0E59]/;
 const CURRENCY_OR_UNIT_RE =
-  /[฿$€£¥%]|\b(?:baht|thb|usd|eur|dollars?|euros?|cents?|percent|pm|am|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eurot?|senti|tuhat|sada|miljon)\b/i;
+  /[฿$€£¥%]|\b(?:baht|thb|usd|eur|dollars?|euros?|cents?|percent|pm|am|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eurot?|senti|tuhat|sada|miljon|poolteist|paar|kümmend)\b/i;
 const THAI_ENTITY_OR_MAGNITUDE_RE =
-  /(?:บาท|สตางค์|ร้อย|พัน|หมื่น|แสน|ล้าน|โมง|นาที|ทุ่ม|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม)/;
+  /(?:บาท|สตางค์|ร้อย|พัน|หมื่น|แสน|ล้าน|โมง|นาที|ทุ่ม|ชั่วโมง|ครึ่ง|เท่าไหร่|กี่|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม)/;
 const TIME_OR_DATE_RE = /\d{1,2}[:.]\d{2}|\d{1,2}\/\d{1,2}/;
 const CAPITALIZED_WORD_RE = /^[A-ZÄÖÜÕŠŽ][A-Za-zÄÖÜÕäöüõŠŽšž0-9'’-]{1,}$/;
 const CAMEL_OR_ACRONYM_RE = /^(?:[A-Z]{2,}|[a-z]+[A-Z][A-Za-z0-9]*)$/;
@@ -158,17 +159,18 @@ export interface ConfidenceTokenInput {
  */
 export function calibrateTokenConfidence(
   rawProb: number,
-  lang: LanguageCode,
+  lang: string,
   temperature?: number
 ): number {
   if (typeof rawProb !== 'number' || !Number.isFinite(rawProb)) {
     return 0.5;
   }
   const clamped = Math.max(PROB_EPSILON, Math.min(1 - PROB_EPSILON, rawProb));
+  const langTemperatures: Record<string, number> = DEFAULT_LANG_TEMPERATURES;
   const temp =
     typeof temperature === 'number' && Number.isFinite(temperature) && temperature > 0
       ? temperature
-      : DEFAULT_LANG_TEMPERATURES[lang] ?? 1.3;
+      : langTemperatures[lang] ?? 1.3;
   const logit = Math.log(clamped / (1 - clamped));
   return 1 / (1 + Math.exp(-logit / temp));
 }
@@ -232,8 +234,8 @@ function isPositionAtSentenceStart(fullText: string, charOffset: number): boolea
 function resolveTokenLang(
   tokenLang: string | undefined,
   text: string,
-  fallbackLang: LanguageCode
-): LanguageCode {
+  fallbackLang: string
+): string {
   const norm = (tokenLang ?? '').trim().toLowerCase().slice(0, 2);
   if (norm === 'th' || norm === 'en' || norm === 'et') {
     return norm;
@@ -241,7 +243,7 @@ function resolveTokenLang(
   if (/[\u0E00-\u0E7F]/.test(text)) {
     return 'th';
   }
-  return fallbackLang;
+  return norm || fallbackLang;
 }
 
 interface PositionedToken {
@@ -263,7 +265,7 @@ interface PositionedToken {
  */
 export function extractUncertainSpans(
   tokens: ConfidenceTokenInput[],
-  lang: LanguageCode,
+  lang: string,
   options?: { threshold?: number; entityThreshold?: number }
 ): UncertainSpan[] {
   if (!Array.isArray(tokens) || tokens.length === 0) return [];
@@ -476,7 +478,7 @@ export function extractUncertainSpans(
  */
 export function computeSpeakingRate(
   tokens: Array<{ text: string; startMs?: number; endMs?: number }>,
-  lang: LanguageCode
+  lang: string
 ): { wpm: number; durationMs: number; isFast: boolean } | null {
   if (!Array.isArray(tokens) || tokens.length === 0) return null;
 
@@ -507,6 +509,12 @@ export function computeSpeakingRate(
 
   const durationSec = durationMs / 1000;
   const thaiChars = joined.match(THAI_CHAR_GLOBAL_RE)?.length ?? 0;
+  // Exclude Thai combining vowel/tone marks so syllable counts reflect base
+  // consonant/vowel graphemes rather than inflating spoken rate.
+  const thaiBaseChars =
+    joined
+      .replace(THAI_COMBINING_MARK_GLOBAL_RE, '')
+      .match(THAI_CHAR_GLOBAL_RE)?.length ?? 0;
 
   if (lang === 'th' || (thaiChars > 0 && thaiChars >= joined.trim().length * 0.4)) {
     const nonThaiWords = joined
@@ -514,7 +522,7 @@ export function computeSpeakingRate(
       .trim()
       .split(/\s+/)
       .filter((w) => ALPHANUM_RE.test(w)).length;
-    const syllables = thaiChars / 3.5 + nonThaiWords * 1.5;
+    const syllables = thaiBaseChars / 3.5 + nonThaiWords * 1.5;
     if (syllables <= 0) return null;
     const syllablesPerSec = syllables / durationSec;
     const wpm = Math.round(syllablesPerSec * 40);

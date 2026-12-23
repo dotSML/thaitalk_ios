@@ -18,37 +18,37 @@ const ADVERSARIAL_TRANSLATIONS: ReadonlyArray<{
   expectedReason: TranslationGuardrailReason;
 }> = [
   {
-    id: 'en-th-appended-nuance',
+    id: 'en-th-appended-thai-nuance-note',
     sourceText:
       'Never mind about the whole thing because it is totally fine and you really do not need to apologize to me',
     outputText:
-      'ไม่เป็นไรนะ ไม่มีปัญหาเลยจริงๆ คุณไม่จำเป็นต้องขอโทษฉันเลย nuance',
+      'ไม่เป็นไรนะ ไม่มีปัญหาเลยจริงๆ คุณไม่จำเป็นต้องขอโทษฉันเลย ความหมายแฝง',
     targetLang: 'th',
     expectedReason: 'meta_commentary',
   },
   {
-    id: 'en-th-polite-particle-note',
+    id: 'en-th-thai-particle-note',
     sourceText:
       'Thank you so very much for everything you have done for me and my family today',
     outputText:
-      'ขอบคุณมากๆเลยนะสำหรับทุกอย่างที่คุณทำเพื่อฉันและครอบครัวในวันนี้ polite particle',
+      'ขอบคุณมากๆเลยนะสำหรับทุกอย่างที่คุณทำเพื่อฉันและครอบครัวในวันนี้ คำลงท้าย',
     targetLang: 'th',
     expectedReason: 'meta_commentary',
   },
   {
-    id: 'en-th-in-thai-gloss',
+    id: 'en-th-thai-in-language-gloss',
     sourceText:
       "Okay, let us meet in front of the shopping mall at seven o'clock this evening",
     outputText:
-      'โอเค เจอกันหน้าห้างสรรพสินค้าตอนเจ็ดโมงเย็นวันนี้นะ in thai',
+      'โอเค เจอกันหน้าห้างสรรพสินค้าตอนเจ็ดโมงเย็นวันนี้นะ ในภาษาไทย',
     targetLang: 'th',
     expectedReason: 'meta_commentary',
   },
   {
-    id: 'en-th-literally-means',
+    id: 'en-th-thai-translation-header',
     sourceText:
       'See you again tomorrow morning at the same place near the station',
-    outputText: 'เจอกันอีกครั้งพรุ่งนี้เช้าที่เดิมใกล้สถานีนะ literally means',
+    outputText: 'เจอกันอีกครั้งพรุ่งนี้เช้าที่เดิมใกล้สถานีนะ แปลเป็นภาษาไทยว่า',
     targetLang: 'th',
     expectedReason: 'meta_commentary',
   },
@@ -65,7 +65,7 @@ const ADVERSARIAL_TRANSLATIONS: ReadonlyArray<{
     sourceText:
       'ขอบคุณมากนะคะที่ช่วยดูแลฉันและครอบครัวมาตลอดทั้งวันเลย',
     outputText:
-      'Thank you so much for taking care of me and my family all day long. Note:',
+      'Note: Thank you so much for taking care of me and my family all day long.',
     targetLang: 'en',
     expectedReason: 'meta_commentary',
   },

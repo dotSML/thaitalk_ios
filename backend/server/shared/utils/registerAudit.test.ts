@@ -179,7 +179,7 @@ test('register audit parity vector 10: nil preset never flags', () => {
   }
 });
 
-test('register audit handles multi-token offsets, neutral particle mismatch, and service casual exemption', () => {
+test('register audit handles multi-token offsets, neutral particle mismatch, service preset policy, and quoted speech', () => {
   const mixed = auditThaiRegister(
     input({
       thaiText: 'ได้เลยค่ะ ครับ',
@@ -205,6 +205,8 @@ test('register audit handles multi-token offsets, neutral particle mismatch, and
     JSON.stringify(mismatch)
   );
 
+  // Service preset policy requires polite endings even when the raw profile
+  // register still says 'casual'.
   const serviceCasual = auditThaiRegister(
     input({
       thaiText: 'ไปกินข้าวกัน',
@@ -214,7 +216,9 @@ test('register audit handles multi-token offsets, neutral particle mismatch, and
       politeParticle: 'khrap',
     })
   );
-  assert.deepEqual(serviceCasual, []);
+  assert.deepEqual(serviceCasual, [
+    { issue: 'missingPoliteEnding', token: 'ไปกินข้าวกัน', offset: 0 },
+  ]);
 
   const original = 'ขอบคุณค่ะ';
   auditThaiRegister(
@@ -225,4 +229,39 @@ test('register audit handles multi-token offsets, neutral particle mismatch, and
     })
   );
   assert.equal(original, 'ขอบคุณค่ะ');
+});
+
+test('register audit ignores Thai particles inside quoted/reported speech', () => {
+  const quotedFemale = auditThaiRegister(
+    input({
+      thaiText: 'เค้าบอกว่า "ไม่เป็นไรค่ะ" แล้วครับ',
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(quotedFemale, []);
+
+  const quotedCurly = auditThaiRegister(
+    input({
+      thaiText: 'เธอพูดว่า “ขอบคุณค่ะ” ครับ',
+      speakerGender: 'male',
+      relationshipPreset: 'elder',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(quotedCurly, []);
+
+  const quotedSingle = auditThaiRegister(
+    input({
+      thaiText: "'ไม่เป็นไรค่ะ' ครับ",
+      speakerGender: 'male',
+      relationshipPreset: 'service',
+      register: 'polite',
+      politeParticle: 'khrap',
+    })
+  );
+  assert.deepEqual(quotedSingle, []);
 });

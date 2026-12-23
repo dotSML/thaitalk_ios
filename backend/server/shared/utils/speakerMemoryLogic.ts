@@ -376,10 +376,47 @@ export function addVocabularyTerm(
   };
 }
 
+function countSegmentedWords(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const whitespaceWords = trimmed.split(/\s+/).filter(Boolean);
+  if (!THAI_SCRIPT_RE.test(trimmed)) return whitespaceWords.length;
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    try {
+      const segmenter = new Intl.Segmenter('th', { granularity: 'word' });
+      let count = 0;
+      for (const part of segmenter.segment(trimmed)) {
+        if (/[\p{L}\p{N}]/u.test(part.segment)) {
+          count += 1;
+        }
+      }
+      if (count > 0) return count;
+    } catch {
+      // Fall through to conservative fallback.
+    }
+  }
+  return whitespaceWords.length > 1
+    ? whitespaceWords.length
+    : trimmed.length <= 10
+    ? 1
+    : 4;
+}
+
+function isPromotableVocabularyTerm(term: string): boolean {
+  const cleaned = cleanShortTerm(term, MAX_VOCAB_TERM_LEN);
+  if (!cleaned || cleaned.length > 28) return false;
+  if (!isUsefulVocabTerm(cleaned)) return false;
+  if (cleaned.split(/\s+/).filter(Boolean).length > 3) return false;
+  return countSegmentedWords(cleaned) <= 3;
+}
+
 export function recordCorrection(
   memory: SpeakerMemory,
   params: { heard: string; meant: string; lang: LanguageCode }
 ): SpeakerMemory {
+  // Resolve the narrow changed word/phrase BEFORE truncating long unspaced Thai
+  // sentences to 40 chars.
+  const correctionPair = extractCorrectionPair(params.heard, params.meant);
   const heard = cleanShortTerm(params.heard, 40);
   const meant = cleanShortTerm(params.meant, 40);
   if (!heard || !meant || heard.toLowerCase() === meant.toLowerCase()) {
@@ -404,8 +441,12 @@ export function recordCorrection(
     corrections: [nextCorrection, ...deduped].slice(0, MAX_CORRECTIONS),
   };
 
-  if (meant.length <= 28 && meant.split(/\s+/).length <= 3) {
-    updated = addVocabularyTerm(updated, meant);
+  // Promote only the narrow corrected proper noun/short phrase (never a full
+  // unspaced Thai sentence that splits as "one word" on whitespace).
+  const vocabCandidateRaw = correctionPair?.meant ?? params.meant;
+  const vocabCandidate = cleanShortTerm(vocabCandidateRaw, 40);
+  if (isPromotableVocabularyTerm(vocabCandidate)) {
+    updated = addVocabularyTerm(updated, vocabCandidate);
   }
   return updated;
 }

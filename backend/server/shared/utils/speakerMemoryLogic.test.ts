@@ -183,3 +183,39 @@ test('sanitizeSpeakerMemory ignores legacy fields safely, returns fresh arrays, 
   assert.equal('styleNotes' in sanitized, false);
   assert.equal('speakingPace' in sanitized, false);
 });
+
+test('recordCorrection never promotes whole unspaced Thai sentences into vocabulary/ASR context terms', () => {
+  const sentenceHeard =
+    'วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพอยกันไหมเธอ';
+  const sentenceMeant =
+    'วันนี้ตอนเย็นเราไปกินข้าวแถวทองหล่อกับพลอยกันไหมเธอ';
+  // Known extractCorrectionPair fixture from above isolates พอย -> พลอย.
+  const mem = recordCorrection(EMPTY_SPEAKER_MEMORY, {
+    heard: sentenceHeard,
+    meant: sentenceMeant,
+    lang: 'th',
+  });
+  assert.equal(mem.corrections.length, 1);
+  assert.equal(mem.vocabulary.includes(sentenceMeant), false);
+  assert.deepEqual(mem.vocabulary, ['พลอย']);
+
+  const mem2 = recordCorrection(mem, {
+    heard: 'พอย',
+    meant: 'พลอย',
+    lang: 'th',
+  });
+  assert.equal(mem2.vocabulary.includes('พลอย'), true);
+  const asrTerms = extractLearnedVocabForAsr(mem2, 'auto', 'en');
+  assert.equal(asrTerms.includes(sentenceMeant), false);
+  assert.equal(asrTerms.includes('พลอย'), true);
+
+  // A short full Thai sentence that whitespace-splits as one word is still rejected.
+  const shortHeard = 'ไปกินข้าวกันไหม';
+  const shortMeant = 'ไปกินข้าวด้วยกันไหม';
+  const mem3 = recordCorrection(EMPTY_SPEAKER_MEMORY, {
+    heard: shortHeard,
+    meant: shortMeant,
+    lang: 'th',
+  });
+  assert.equal(mem3.vocabulary.includes(shortMeant), false);
+});

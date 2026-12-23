@@ -43,7 +43,21 @@ const EN_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: 'here is the translation', regex: /\bhere(?:'s| is) the translation\b/i },
   { label: 'this phrase means', regex: /\bthis phrase (?:means|carries)\b/i },
   { label: 'would you like me to', regex: /\bwould you like me to\b/i },
-  { label: 'note:', regex: /\bnote\s*:/i },
+  { label: 'note:', regex: /^\s*note\s*:/i },
+];
+
+// Unambiguous Finnish-only markers absent from the source that indicate
+// Finnish drift in Estonian output (TH -> ET production guardrail).
+const FINNISH_ONLY_MARKERS: readonly string[] = [
+  'minä',
+  'sinä',
+  'kyllä',
+  'tämä',
+  'tuo',
+  'hyvä',
+  'kiitos',
+  'anteeksi',
+  'en ole',
 ];
 
 const ET_META_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
@@ -127,6 +141,44 @@ function stripSourceVerbatimLatinTokens(
   return stripped;
 }
 
+function stripSourceVerbatimThaiTokens(
+  output: string,
+  source: string
+): string {
+  if (!source) return output;
+  // Mirror stripSourceVerbatimLatinTokens: only whitespace/punctuation-delimited
+  // Thai tokens that appear verbatim in the source (e.g. สบายดี in
+  // "คำว่า สบายดี หมายถึงอะไร") are treated as quoted source words.
+  const sourceTokens = new Set<string>();
+  for (const run of source.match(/[\u0E00-\u0E7F]+/gu) ?? []) {
+    if (run.length >= 2) sourceTokens.add(run);
+  }
+  if (sourceTokens.size === 0) return output;
+  let stripped = output;
+  // Longest first so a full quoted phrase is stripped before shorter subwords.
+  const sortedTokens = [...sourceTokens].sort((a, b) => b.length - a.length);
+  for (const token of sortedTokens) {
+    stripped = stripped.replace(new RegExp(escapeRegExp(token), 'g'), ' ');
+  }
+  return stripped;
+}
+
+function findFinnishLeakageMarker(
+  output: string,
+  source: string
+): string | null {
+  for (const marker of FINNISH_ONLY_MARKERS) {
+    const regex = new RegExp(
+      `(?<![\\p{L}])${escapeRegExp(marker)}(?![\\p{L}])`,
+      'iu'
+    );
+    if (regex.test(output) && !regex.test(source)) {
+      return marker;
+    }
+  }
+  return null;
+}
+
 function hasMetaPhraseAbsentFromSource(
   outputLower: string,
   sourceLower: string,
@@ -135,21 +187,6 @@ function hasMetaPhraseAbsentFromSource(
   if (!outputLower.includes(phrase)) return false;
   if (sourceLower.includes(phrase)) return false;
   return true;
-}
-
-function findPatternMetaLabel(
-  output: string,
-  patterns: ReadonlyArray<{ label: string; regex: RegExp }>,
-  sourceLower: string
-): string | null {
-  for (const { label, regex } of patterns) {
-    const match = regex.exec(output);
-    if (!match) continue;
-    const matchedLower = match[0].toLowerCase();
-    if (sourceLower.includes(matchedLower)) continue;
-    return label;
-  }
-  return null;
 }
 
 function sourceAsksAboutLanguage(sourceLower: string): boolean {
@@ -204,6 +241,41 @@ export interface EstonianMetaCheckParams {
   outputText: string;
   targetLang?: string;
   sourceLang?: string;
+}
+
+/**
+ * Returns the matched English meta-commentary label for an `en` target, or
+ * `null` when the output is clean or is an allowed literal translation of a
+ * question *about* language/meaning (e.g. "Do you speak in Thai?").
+ * Only applies when `targetLang === 'en'` so Thai/Estonian outputs are never
+ * false-rejected by English helper phrases.
+ */
+export function detectEnglishMetaPhrase(
+  params: EstonianMetaCheckParams
+): string | null {
+  const output = params.outputText.trim();
+  const source = params.sourceText.trim();
+  const target = (params.targetLang || '').trim().toLowerCase().slice(0, 2);
+  if (target !== 'en') return null;
+  const sourceLower = source.toLowerCase();
+  const srcLen = scalarLength(source);
+  const outLen = scalarLength(output);
+  const matchedEnMeta = EN_META_PATTERNS.filter(({ regex }) => {
+    const match = regex.exec(output);
+    if (!match) return false;
+    return !sourceLower.includes(match[0].toLowerCase());
+  });
+  if (matchedEnMeta.length === 0) return null;
+  // Allow a literal translation of a Thai/English question *about* language.
+  const isQuestionLike = /\?\s*$/u.test(output);
+  const shortEnough = outLen <= Math.max(srcLen * 2.5, 80);
+  const allowedLiteralQuestion =
+    sourceAsksAboutLanguage(sourceLower) &&
+    matchedEnMeta.length === 1 &&
+    shortEnough &&
+    isQuestionLike;
+  if (allowedLiteralQuestion) return null;
+  return matchedEnMeta[0]?.label ?? 'en';
 }
 
 /**
@@ -315,7 +387,10 @@ export function evaluateTranslationGuardrail(
       }
     }
   } else if (target === 'en' || target === 'et') {
-    const thaiCount = countMatches(output, THAI_SCALAR_RE);
+    // Thai source words quoted inside an EN/ET answer (e.g. "What does สบายดี mean?")
+    // are legitimate and must not count toward script contamination.
+    const strippedOutput = stripSourceVerbatimThaiTokens(output, source);
+    const thaiCount = countMatches(strippedOutput, THAI_SCALAR_RE);
     const latinCount = countMatches(output, LATIN_LETTER_RE);
     const alphaTotal = thaiCount + latinCount;
     if (alphaTotal > 0 && thaiCount / alphaTotal > 0.2) {
@@ -327,15 +402,28 @@ export function evaluateTranslationGuardrail(
     }
   }
 
+  // 2b. Production Finnish-leakage detector for Estonian targets.
+  if (target === 'et') {
+    const finnishMarker = findFinnishLeakageMarker(output, source);
+    if (finnishMarker !== null) {
+      return {
+        ok: false,
+        reason: 'script_purity',
+        detail: `finnish leakage: ${finnishMarker}`,
+      };
+    }
+  }
+
   // 3. Bilingual meta-commentary blacklist (absent from source).
   const outputLower = output.toLowerCase();
   const sourceLower = source.toLowerCase();
-  const metaLabel = findPatternMetaLabel(
-    output,
-    EN_META_PATTERNS,
-    sourceLower
-  );
-  if (metaLabel) {
+  const metaLabel = detectEnglishMetaPhrase({
+    sourceText: params.sourceText,
+    outputText: params.outputText,
+    targetLang: params.targetLang,
+    sourceLang: params.sourceLang,
+  });
+  if (metaLabel !== null) {
     return {
       ok: false,
       reason: 'meta_commentary',

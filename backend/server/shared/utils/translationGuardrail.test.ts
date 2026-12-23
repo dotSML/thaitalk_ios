@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluateTranslationGuardrail } from './translationGuardrail.ts';
+import {
+  detectEnglishMetaPhrase,
+  evaluateTranslationGuardrail,
+} from './translationGuardrail.ts';
 
 test('TranslationGuardrail passes calibrated legitimate EN<->TH pairs', () => {
   const cases: Array<[string, string, 'en' | 'th']> = [
@@ -257,4 +260,79 @@ test('TranslationGuardrail rejects Estonian meta-commentary, catches Estonian-di
   });
   assert.equal(enLong.ok, false);
   assert.equal(enLong.reason, 'length_ratio');
+});
+
+test('TranslationGuardrail passes real TH->EN language/meaning questions, quoted Thai source words, mid-sentence note:, and catches Finnish leakage in ET', () => {
+  // EN_META_PATTERNS only applies to English targets and grants the literal
+  // language-question exemption, so real TH->EN translations are not withheld.
+  const speakThai = evaluateTranslationGuardrail({
+    sourceText: 'คุณพูดภาษาไทยได้ไหม',
+    outputText: 'Do you speak in Thai?',
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(speakThai.ok, true, JSON.stringify(speakThai));
+
+  const nuanceQuestion = evaluateTranslationGuardrail({
+    sourceText: 'ความหมายแฝงของคำนี้คืออะไร',
+    outputText: 'What is the nuance of this word?',
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(nuanceQuestion.ok, true, JSON.stringify(nuanceQuestion));
+
+  // Quoted Thai source word inside an English answer must not trip script purity.
+  const quotedThai = evaluateTranslationGuardrail({
+    sourceText: 'คำว่า สบายดี หมายถึงอะไร',
+    outputText: 'What does สบายดี mean?',
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(quotedThai.ok, true, JSON.stringify(quotedThai));
+
+  // English meta patterns are gated off for Thai/Estonian targets.
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'There is a nuance here',
+      targetLang: 'th',
+    }),
+    null
+  );
+  assert.equal(
+    detectEnglishMetaPhrase({
+      sourceText: 'Hello',
+      outputText: 'There is a nuance here',
+      targetLang: 'en',
+    }),
+    'nuance'
+  );
+
+  // "note:" is only meta as a leading assistant preface, not mid-sentence.
+  const midNote = evaluateTranslationGuardrail({
+    sourceText: 'กรุณาเขียนโน้ตว่าซื้อนม',
+    outputText: 'Please write a note: buy milk.',
+    targetLang: 'en',
+    sourceLang: 'th',
+  });
+  assert.equal(midNote.ok, true, JSON.stringify(midNote));
+
+  // Production Finnish-leakage detector for TH->ET.
+  const finnishLeak = evaluateTranslationGuardrail({
+    sourceText: 'สวัสดีครับ',
+    outputText: 'Minä olen täällä.',
+    targetLang: 'et',
+    sourceLang: 'th',
+  });
+  assert.equal(finnishLeak.ok, false, JSON.stringify(finnishLeak));
+  assert.equal(finnishLeak.reason, 'script_purity');
+  assert.match(finnishLeak.detail ?? '', /finnish leakage: minä/);
+
+  const cleanEstonian = evaluateTranslationGuardrail({
+    sourceText: 'สวัสดีครับ',
+    outputText: 'Tere!',
+    targetLang: 'et',
+    sourceLang: 'th',
+  });
+  assert.equal(cleanEstonian.ok, true, JSON.stringify(cleanEstonian));
 });

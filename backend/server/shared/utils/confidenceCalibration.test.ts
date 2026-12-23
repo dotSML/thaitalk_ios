@@ -340,3 +340,31 @@ test('computeSpeakingRate requires >= 1200ms and detects fast EN/ET (> 180 WPM) 
   assert.equal(fastTh.wpm, 200);
   assert.equal(fastTh.isFast, true);
 });
+
+test('isEntityOrNumericText covers Thai duration/magnitude/question units and Estonian quantity/currency words', () => {
+  for (const entity of [
+    'ชั่วโมง',
+    'ครึ่ง',
+    'เท่าไหร่',
+    'กี่โมง',
+    'poolteist',
+    'paar',
+    'kümmend',
+  ]) {
+    assert.equal(
+      isEntityOrNumericText(entity),
+      true,
+      `Expected entity=true for "${entity}"`
+    );
+  }
+});
+
+test('computeSpeakingRate excludes Thai combining vowel/tone marks from syllable counts', () => {
+  const rate = computeSpeakingRate(
+    [{ text: 'ก่'.repeat(10), startMs: 0, endMs: 2000 }],
+    'th'
+  );
+  assert.ok(rate);
+  // 10 base Thai chars (not 20 raw codepoints) / 3.5 = 2.857 syllables / 2s -> 57 WPM eq.
+  assert.equal(rate.wpm, 57);
+});

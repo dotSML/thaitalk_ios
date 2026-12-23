@@ -85,7 +85,7 @@ test('buildSonioxLiveStartConfig builds two-way auto live config with Estonian a
   assert.equal(cfg.max_endpoint_delay_ms, 1500);
   assert.equal(cfg.enable_agent_text_input, true);
   assert.equal(cfg.enable_reconnect, true);
-  assert.equal(cfg.idle_timeout_ms, 15000);
+  assert.equal(cfg.idle_timeout_ms, 20000);
   assert.equal(cfg.endpoint_latency_adjustment_level, 1);
   assert.equal(cfg.endpoint_sensitivity, 0.0);
   assert.ok(
@@ -1817,8 +1817,32 @@ test('isLowConfidenceAutoNoiseFragment splits hesitation fillers from confidence
   // Unconditional non-lexical hesitation fillers
   assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'hmm'), true);
   assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'mm...'), true);
-  assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'อ่า'), true);
   assert.equal(isLowConfidenceAutoNoiseFragment({}, 'auto', 'ฮึ'), true);
+  // Ambiguous acknowledgements survive without confidence metadata and drop only at low confidence.
+  for (const acknowledgement of ['อ่า', 'ah', 'oh']) {
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment({}, 'auto', acknowledgement),
+      false
+    );
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment(
+        { avgConfidence: 0.4 },
+        'auto',
+        acknowledgement
+      ),
+      true,
+      `Expected low-confidence "${acknowledgement}" to drop`
+    );
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment(
+        { avgConfidence: 0.75 },
+        'auto',
+        acknowledgement
+      ),
+      false,
+      `Expected clear "${acknowledgement}" to survive`
+    );
+  }
 
   // Borderline conversational backchannels: dropped on low conf, preserved on clear speech.
   // Thai backchannels use a gentler 0.50 floor so clear spoken "เออ/อืม" (yeah/right) survive.
@@ -1895,12 +1919,25 @@ test('isStandaloneHesitationFiller matches bare fillers only and never real shor
     '  hmm  ',
     'mm...',
     'uh!',
-    'อ่า',
     'ฮึ',
   ]) {
     assert.equal(isStandaloneHesitationFiller(filler), true, `filler: ${filler}`);
   }
-  for (const reply of ['yes', 'why', 'ครับ', 'no', 'ok', 'เออ', 'อืม', 'uh-huh', 'อะ', 'อ่ะ']) {
+  for (const reply of [
+    'yes',
+    'why',
+    'ครับ',
+    'no',
+    'ok',
+    'เออ',
+    'อืม',
+    'uh-huh',
+    'อะ',
+    'อ่ะ',
+    'อ่า',
+    'ah',
+    'oh',
+  ]) {
     assert.equal(isStandaloneHesitationFiller(reply), false, `reply: ${reply}`);
   }
 });
@@ -3158,12 +3195,28 @@ test('buildSonioxToGeminiLiveSystemInstruction stays compact while strengthening
     gatheringMode: true,
   });
 
-  // Prompt-tightening regression budgets (baselines before Sprint 5: 3113 / 3597 / 2580 / 2710 / 3806 chars).
-  assert.ok(enToTh.length < 2750, `enToTh bloated to ${enToTh.length} chars`);
-  assert.ok(etToTh.length < 3200, `etToTh bloated to ${etToTh.length} chars`);
-  assert.ok(thToEn.length < 2400, `thToEn bloated to ${thToEn.length} chars`);
-  assert.ok(thToEt.length < 2600, `thToEt bloated to ${thToEt.length} chars`);
-  assert.ok(gatheringEt.length < 3600, `gatheringEt bloated to ${gatheringEt.length} chars`);
+  // Prompt-tightening regression budgets (including the unconditional
+  // only-two-languages SEA/Finnish guard added in Sprint 25).
+  assert.ok(enToTh.length < 2900, `enToTh bloated to ${enToTh.length} chars`);
+  assert.ok(etToTh.length < 3350, `etToTh bloated to ${etToTh.length} chars`);
+  assert.ok(thToEn.length < 2550, `thToEn bloated to ${thToEn.length} chars`);
+  assert.ok(thToEt.length < 2760, `thToEt bloated to ${thToEt.length} chars`);
+  assert.ok(gatheringEt.length < 3700, `gatheringEt bloated to ${gatheringEt.length} chars`);
+
+  for (const [sys, partnerName] of [
+    [enToTh, 'English'],
+    [thToEn, 'English'],
+    [etToTh, 'Estonian'],
+    [thToEt, 'Estonian'],
+  ] as const) {
+    assert.match(
+      sys,
+      new RegExp(
+        `ONLY TWO LANGUAGES EXIST IN THIS CONVERSATION: Thai and ${partnerName}\\.`
+      )
+    );
+    assert.match(sys, /Lao, Vietnamese, Indonesian, Malay, Burmese, Khmer, Filipino, Finnish/);
+  }
 
   for (const sys of [enToTh, etToTh, thToEn, thToEt]) {
     assert.match(sys, /250 baht ↔ สองร้อยห้าสิบบาท/);
@@ -3309,4 +3362,221 @@ test('Estonian short quick replies survive Auto Live noise filtering and fi/en L
   });
   assert.ok(esRes.completedTurn);
   assert.equal(esRes.completedTurn.thirdLangRatio, 1);
+});
+
+test('buildSonioxLiveStartConfig resolves effective register/particle and includes speaker_gender/relationship_preset context', () => {
+  const untouchedDefault = {
+    register: 'casual' as const,
+    politeParticle: 'none' as const,
+    customGlossary: {},
+  };
+  const coupleCfg = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    partnerProfile: untouchedDefault,
+  });
+  const coupleGeneral = coupleCfg.context?.general ?? [];
+  assert.ok(
+    coupleGeneral.some((g) => g.key === 'register' && g.value === 'couple')
+  );
+  assert.equal(
+    coupleGeneral.some(
+      (g) => g.key === 'polite_particle' && g.value === 'none'
+    ),
+    false
+  );
+
+  const serviceCfg = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'couple',
+    speakerGender: 'male',
+    partnerProfile: {
+      ...untouchedDefault,
+      relationshipPreset: 'service',
+    },
+  });
+  const serviceGeneral = serviceCfg.context?.general ?? [];
+  assert.ok(
+    serviceGeneral.some((g) => g.key === 'register' && g.value === 'polite')
+  );
+  assert.ok(
+    serviceGeneral.some(
+      (g) => g.key === 'polite_particle' && g.value === 'khrap'
+    )
+  );
+  assert.ok(
+    serviceGeneral.some(
+      (g) => g.key === 'speaker_gender' && g.value === 'male'
+    )
+  );
+  assert.ok(
+    serviceGeneral.some(
+      (g) => g.key === 'relationship_preset' && g.value === 'service'
+    )
+  );
+
+  const explicitCasual = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'casual',
+    partnerProfile: untouchedDefault,
+  });
+  const casualGeneral = explicitCasual.context?.general ?? [];
+  assert.ok(
+    casualGeneral.some((g) => g.key === 'register' && g.value === 'casual')
+  );
+  assert.ok(
+    casualGeneral.some(
+      (g) => g.key === 'polite_particle' && g.value === 'none'
+    )
+  );
+});
+
+test('resolveSonioxTurnLanguages, resolveLaneAwareTurnLanguages, and assembler calibration stop coercing explicit third-language tags and Thai loanwords', () => {
+  assert.deepEqual(
+    resolveSonioxTurnLanguages({
+      text: 'I think so',
+      direction: 'auto',
+      partnerLang: 'et',
+      detectedLangHint: 'en',
+    }),
+    { sourceLang: 'en', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveSonioxTurnLanguages({
+      text: 'Tere hommikust',
+      direction: 'auto',
+      partnerLang: 'en',
+      detectedLangHint: 'et',
+    }),
+    { sourceLang: 'et', targetLang: 'th' }
+  );
+  assert.deepEqual(
+    resolveSonioxTurnLanguages({
+      text: 'กินข้าวหรือยังคะ',
+      direction: 'auto',
+      partnerLang: 'en',
+      detectedLangHint: 'en',
+    }),
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+
+  for (const loanword of ['OK', 'Grab', 'LINE', 'Shopee', 'Central', 'coffee']) {
+    assert.deepEqual(
+      resolveLaneAwareTurnLanguages({
+        text: loanword,
+        lane: 'th',
+        direction: 'auto',
+        partnerLang: 'en',
+      }),
+      { sourceLang: 'th', targetLang: 'en' },
+      `Expected Thai-lane loanword "${loanword}" to stay th -> en`
+    );
+  }
+  assert.deepEqual(
+    resolveLaneAwareTurnLanguages({
+      text: 'Shopee',
+      lane: 'th',
+      direction: 'auto',
+      partnerLang: 'et',
+    }),
+    { sourceLang: 'th', targetLang: 'et' }
+  );
+  assert.deepEqual(
+    resolveLaneAwareTurnLanguages({
+      text: 'I want to go home now',
+      lane: 'th',
+      direction: 'auto',
+      partnerLang: 'en',
+    }),
+    { sourceLang: 'en', targetLang: 'th' }
+  );
+
+  const asm = new SonioxLiveTurnAssembler('auto', 'en');
+  const res = asm.pushMessage({
+    tokens: [
+      { text: 'Xin chào', is_final: true, language: 'vi', confidence: 0.95 },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  const turn = res.completedTurn;
+  assert.ok(turn);
+  assert.equal(turn.tokens?.[0]?.language, 'vi');
+  const expectedVi = calibrateTokenConfidence(0.95, 'vi');
+  const expectedEn = calibrateTokenConfidence(0.95, 'en');
+  assert.notEqual(expectedVi, expectedEn);
+  assert.ok(
+    Math.abs((turn.tokens?.[0]?.calibratedConfidence ?? 0) - expectedVi) < 1e-9
+  );
+  assert.equal(turn.detectedLangHint, 'vi');
+});
+
+test('Thai question restoration, terminal particle coalescing, and quick replies cover expanded colloquial particles', () => {
+  for (const [input, expected] of [
+    ['ไปป่ะ', 'ไปป่ะ?'],
+    ['ไปหรอ', 'ไปหรอ?'],
+    ['ไปหรือ', 'ไปหรือ?'],
+    ['ไปรึ', 'ไปรึ?'],
+    ['กินข้าวยัง', 'กินข้าวยัง?'],
+    ['นั่นใคร', 'นั่นใคร?'],
+    ['อันไหนดี', 'อันไหนดี?'],
+    ['จะไปเมื่อไร', 'จะไปเมื่อไร?'],
+  ] as const) {
+    assert.equal(restoreMissingQuestionMark(input, 'th'), expected);
+  }
+
+  for (const terminal of ['คุณกินข้าวหรือยัง', 'ไปกันป่ะ', 'กินข้าวรึยัง', 'ไปแล้วยัง']) {
+    assert.equal(
+      resolveAutoTurnCoalesceDelayMs({
+        text: terminal,
+        turnMode: 'auto',
+        reason: 'endpoint',
+      }),
+      0,
+      `Expected terminal phrase "${terminal}" to dispatch immediately`
+    );
+  }
+
+  for (const phrase of [
+    'สวัสดี',
+    'สวัสดีครับ',
+    'สวัสดีค่ะ',
+    'ได้ครับ',
+    'ได้ค่ะ',
+    'ไม่เป็นไรครับ',
+    'ไม่เป็นไรค่ะ',
+    'ขอบคุณครับ',
+    'ขอบคุณค่ะ',
+    'ขอบคุณนะครับ',
+    'ขอบคุณนะคะ',
+    'โอเคเลย',
+    'ป่ะ',
+    'เดี๋ยวนะ',
+    'ได้ไหม',
+    'ถูกต้อง',
+  ]) {
+    assert.equal(
+      isLowConfidenceAutoNoiseFragment({ avgConfidence: 0.35 }, 'auto', phrase),
+      false,
+      `Expected Thai quick reply "${phrase}" to survive at 0.35`
+    );
+  }
+});
+
+test('extractStreamingTtsChunk never splits before Thai ะ/า/ๆ continuation marks', () => {
+  const prefix = 'ก'.repeat(47);
+  for (const [tail, expectedEmit, expectedRemainder] of [
+    [`ด\u0E30ไป`, `${prefix}ด\u0E30`, 'ไป'],
+    [`ด\u0E32มาก`, `${prefix}ด\u0E32`, 'มาก'],
+    [`ด\u0E46มาก`, `${prefix}ด\u0E46`, 'มาก'],
+  ] as const) {
+    const split = extractStreamingTtsChunk(`${prefix}${tail}`, 'th');
+    assert.equal(split.emit, expectedEmit);
+    assert.equal(split.remainder, expectedRemainder);
+  }
 });

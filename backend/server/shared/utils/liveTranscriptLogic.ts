@@ -4,7 +4,7 @@ const THAI_CHAR_REGEX = /[\u0E00-\u0E7F]/g;
 const LATIN_CHAR_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž]/g;
 const LETTER_OR_DIGIT_REGEX = /[A-Za-zÄÖÜÕäöüõŠŽšž\u0E00-\u0E7F0-9\u0E50-\u0E59]/;
 const THAI_GRAMMAR_MARKER_REGEX =
-  /(?:นะ|ครับ|ค่ะ|คะ|มั้ย|ไหม|ป่าว|เหรอ|หรือ|ยัง|แล้ว|อยู่|หน่อย|กัน|เลย|มาก|ไป|มา|ไม่|ได้|จะ|ให้|เอา|อยาก|ต้อง|ซื้อ|กิน|ดู|สั่ง|ส่ง|ชอบ|จอง|เจอ|ที่|ใช้|กำลัง|เพิ่ง)/;
+  /(?:นะ|ครับ|ค่ะ|คะ|มั้ย|ไหม|ป่าว|เหรอ|หรือ|ยัง|แล้ว|อยู่|หน่อย|กัน|เลย|มาก|ไป|มา|ไม่|ได้|จะ|ให้|เอา|อยาก|ต้อง|ซื้อ|กิน|ดู|สั่ง|ส่ง|ชอบ|จอง|เจอ|ที่|ใช้|กำลัง|เพิ่ง|เปิด|ปิด|มี|เป็น|คือ|ว่า|ก็|กี่|เท่าไหร่|เท่าไร|ใคร|ไหน)/;
 const EN_FUNCTION_WORD_REGEX =
   /\b(?:i|you|we|they|he|she|it|is|are|was|were|am|do|does|did|can|will|would|should|have|has|had|let|us|get|want|to|for|with|from|this|that|what|where|when|why|how)\b/i;
 const ET_FUNCTION_WORD_REGEX =
@@ -12,7 +12,7 @@ const ET_FUNCTION_WORD_REGEX =
 const LOWERCASE_THE_REGEX = /\bthe\b/;
 
 const NON_EN_TH_SCRIPT_REGEX =
-  /\p{Script=Cyrillic}|\p{Script=Hebrew}|\p{Script=Arabic}|\p{Script=Devanagari}|\p{Script=Hangul}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Han}/u;
+  /\p{Script=Cyrillic}|\p{Script=Hebrew}|\p{Script=Arabic}|\p{Script=Devanagari}|\p{Script=Hangul}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Han}|\p{Script=Lao}|\p{Script=Myanmar}|\p{Script=Khmer}|\p{Script=Tibetan}/u;
 
 /** Returns true when text contains scripts outside Thai/English/Estonian (e.g. CJK, Cyrillic, Arabic, Hangul). */
 export function hasNonConversationScript(text: string): boolean {
@@ -20,7 +20,8 @@ export function hasNonConversationScript(text: string): boolean {
 }
 
 // Characters that never occur in Thai, English, or Estonian and reliably indicate 3rd-language ASR hallucinations.
-const STRICT_FOREIGN_LATIN_REGEX = /[¿¡ßğĞşŞłŁżŻźŹąĄęĘćĆńŃśŚ]/;
+const STRICT_FOREIGN_LATIN_REGEX =
+  /[¿¡ßğĞşŞłŁżŻźŹąĄęĘćĆńŃśŚăâđêôơưĂÂĐÊÔƠƯảạấầẩẫậắằẳẵặẻẽẹếềểễệỉĩịỏọốồổỗộớờởỡợủũụứừửữựỳỷỹỵ]/;
 
 // Soft European diacritics that can legitimately appear inside names/loanwords (e.g. "Pärnu", "jalapeño", "café", "Müller")
 // in multi-word sentences, and should only be rejected as noise when they appear as short isolated non-Thai fragments.
@@ -40,7 +41,12 @@ export const HARD_NON_SPEECH_PHANTOM_RE =
  * Must be gated on calibrated confidence / short-turn duration via `isConfidenceGatedPhantom`.
  */
 export const CONFIDENCE_GATED_BOH_RE =
-  /^(?:thank\s+you|thanks|you|thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|see\s+you\s+next\s+time|subscribe|please\s+subscribe|like\s+and\s+subscribe|gracias|muchas\s+gracias|bueno|por\s+favor|hola|sí|si|danke|vielen\s+dank|bitte|tschüss|guten\s+tag|merci|bonjour|salut|ciao|prego|subtiitrid|ขอบคุณที่รับชม|ขอบคุณสำหรับการรับชม|จบข่าว|โปรดติดตามตอนต่อไป)[.!?\s]*$/i;
+  /^(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|see\s+you\s+next\s+time|subscribe|please\s+subscribe|like\s+and\s+subscribe|gracias|muchas\s+gracias|bueno|por\s+favor|hola|sí|si|danke|vielen\s+dank|bitte|tschüss|guten\s+tag|merci|bonjour|salut|ciao|prego|subtiitrid|ขอบคุณที่รับชม|ขอบคุณสำหรับการรับชม|จบข่าว|โปรดติดตามตอนต่อไป)[.!?\s]*$/i;
+
+// Everyday English polite replies must never be silently dropped at normal
+// confidence; only treat them as phantoms below a very low confidence floor.
+const EVERYDAY_POLITE_REPLY_RE = /^(?:thank\s+you|thanks|you)[.!?\s]*$/i;
+const EVERYDAY_POLITE_REPLY_CONFIDENCE_CUTOFF = 0.42;
 
 // Legacy confidence-less fallback subset (excludes everyday English "thank you"/"thanks"/"you"
 // so 2-arg callers without token confidence never falsely reject clear English replies).
@@ -237,7 +243,10 @@ export function isConfidenceGatedPhantom(
 ): boolean {
   const cleaned = cleanLiveTranscript(text);
   if (!cleaned) return false;
-  if (!CONFIDENCE_GATED_BOH_RE.test(cleaned)) return false;
+  const isEverydayPoliteReply = EVERYDAY_POLITE_REPLY_RE.test(cleaned);
+  if (!isEverydayPoliteReply && !CONFIDENCE_GATED_BOH_RE.test(cleaned)) {
+    return false;
+  }
 
   const threshold =
     typeof options?.phantomFilterConfidence === 'number' &&
@@ -247,6 +256,15 @@ export function isConfidenceGatedPhantom(
   if (threshold <= 0) return false;
 
   const conf = options?.calibratedConfidence;
+  if (isEverydayPoliteReply) {
+    if (typeof conf === 'number' && Number.isFinite(conf)) {
+      return (
+        conf <
+        Math.min(threshold, EVERYDAY_POLITE_REPLY_CONFIDENCE_CUTOFF)
+      );
+    }
+    return false;
+  }
   if (typeof conf === 'number' && Number.isFinite(conf)) {
     if (conf < threshold) return true;
     const shortAutoThreshold = Math.min(
@@ -313,12 +331,18 @@ export function isShortTurnRatePhantom(
 
   const durationSec = Math.max(0.15, durationMs / 1000);
   const thaiChars = cleaned.match(THAI_CHAR_REGEX)?.length ?? 0;
+  // Count Thai base graphemes (excluding combining vowel/tone marks) so normal
+  // short replies like "ไม่เป็นไรค่ะ" are never flagged as rate phantoms.
+  const thaiBaseChars =
+    cleaned
+      .replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '')
+      .match(THAI_CHAR_REGEX)?.length ?? 0;
 
   if (lang === 'th' || (thaiChars > 0 && thaiChars >= cleaned.length * 0.4)) {
-    const charsPerSec = thaiChars / durationSec;
+    const charsPerSec = thaiBaseChars / durationSec;
     return (
-      (thaiChars >= 12 && charsPerSec > 32) ||
-      (durationMs < 350 && thaiChars >= 10)
+      (thaiBaseChars >= 12 && charsPerSec > 32) ||
+      (durationMs < 350 && thaiBaseChars >= 10)
     );
   }
 
@@ -530,7 +554,8 @@ export function cleanLiveTranscript(text: string): string {
 
 function hasSuspiciousForeignLatin(
   cleaned: string,
-  partnerLang: PartnerLanguage
+  partnerLang: PartnerLanguage,
+  options?: ConfidenceGatedPhantomOptions
 ): boolean {
   if (STRICT_FOREIGN_LATIN_REGEX.test(cleaned)) {
     return true;
@@ -548,7 +573,24 @@ function hasSuspiciousForeignLatin(
     return false;
   }
   const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
-  return wordCount <= 2;
+  if (wordCount > 2) {
+    return false;
+  }
+  // High-confidence proper names/loanwords like "Müller" must survive.
+  const threshold =
+    typeof options?.phantomFilterConfidence === 'number' &&
+    Number.isFinite(options.phantomFilterConfidence)
+      ? options.phantomFilterConfidence
+      : 0.72;
+  if (
+    threshold > 0 &&
+    typeof options?.calibratedConfidence === 'number' &&
+    Number.isFinite(options.calibratedConfidence) &&
+    options.calibratedConfidence >= threshold
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -569,7 +611,7 @@ export function isForeignOrNoiseHallucination(
   if (NON_EN_TH_SCRIPT_REGEX.test(cleaned)) {
     return true;
   }
-  if (hasSuspiciousForeignLatin(cleaned, partnerLang)) {
+  if (hasSuspiciousForeignLatin(cleaned, partnerLang, options)) {
     return true;
   }
   if (HARD_NON_SPEECH_PHANTOM_RE.test(cleaned)) {
