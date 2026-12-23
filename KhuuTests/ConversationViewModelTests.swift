@@ -15,6 +15,13 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         var ttsRequests: [TTSRequestDTO] = []
         var phoneticHandler: (@Sendable (String, PartnerLanguage) async -> String)?
         var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] = []
+        var savedVoicesResponse = SavedVoicesResponseDTO(voices: SavedVoicesStateDTO(), sonioxConfigured: true)
+        var enrollVoiceResponse: EnrollVoiceResponseDTO? = nil
+        var deleteVoiceResponse: DeleteVoiceResponseDTO? = nil
+        var savedVoicesFetchCount: Int = 0
+        var enrollVoiceRequests: [EnrollVoiceRequestDTO] = []
+        var deletedVoiceSlots: [SavedVoiceSlot] = []
+        var savedVoicesError: Error? = nil
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -35,6 +42,25 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
     var ttsRequests: [TTSRequestDTO] { lock.withLockUnchecked { $0.ttsRequests } }
     var phoneticRequests: [(thaiText: String, partnerLanguage: PartnerLanguage)] {
         lock.withLockUnchecked { $0.phoneticRequests }
+    }
+    var savedVoicesFetchCount: Int { lock.withLockUnchecked { $0.savedVoicesFetchCount } }
+    var enrollVoiceRequests: [EnrollVoiceRequestDTO] { lock.withLockUnchecked { $0.enrollVoiceRequests } }
+    var deletedVoiceSlots: [SavedVoiceSlot] { lock.withLockUnchecked { $0.deletedVoiceSlots } }
+
+    func setSavedVoicesResponse(_ response: SavedVoicesResponseDTO) {
+        lock.withLockUnchecked { $0.savedVoicesResponse = response }
+    }
+
+    func setEnrollVoiceResponse(_ response: EnrollVoiceResponseDTO?) {
+        lock.withLockUnchecked { $0.enrollVoiceResponse = response }
+    }
+
+    func setDeleteVoiceResponse(_ response: DeleteVoiceResponseDTO?) {
+        lock.withLockUnchecked { $0.deleteVoiceResponse = response }
+    }
+
+    func setSavedVoicesError(_ error: Error?) {
+        lock.withLockUnchecked { $0.savedVoicesError = error }
     }
 
     func setPhoneticHandler(_ h: @escaping @Sendable (String, PartnerLanguage) async -> String) {
@@ -98,6 +124,47 @@ private final class FakeKhuuAPI: KhuuAPIProviding, @unchecked Sendable {
         }
         if let handler { return await handler(thaiText, partnerLanguage) }
         return ""
+    }
+
+    func fetchSavedVoices() async throws -> SavedVoicesResponseDTO {
+        let snapshot = lock.withLockUnchecked { state -> (SavedVoicesResponseDTO, Error?) in
+            state.savedVoicesFetchCount += 1
+            return (state.savedVoicesResponse, state.savedVoicesError)
+        }
+        if let error = snapshot.1 { throw error }
+        return snapshot.0
+    }
+
+    func enrollSavedVoice(_ request: EnrollVoiceRequestDTO) async throws -> EnrollVoiceResponseDTO {
+        let snapshot = lock.withLockUnchecked { state -> (EnrollVoiceResponseDTO?, Error?) in
+            state.enrollVoiceRequests.append(request)
+            return (state.enrollVoiceResponse, state.savedVoicesError)
+        }
+        if let error = snapshot.1 { throw error }
+        if let response = snapshot.0 { return response }
+        let record = SavedVoiceRecordDTO(
+            slot: request.slot,
+            voiceId: "voice-\(request.slot.rawValue)",
+            name: request.name ?? "Saved Voice",
+            createdAt: "2026-12-23T00:00:00Z"
+        )
+        let voices: SavedVoicesStateDTO
+        switch request.slot {
+        case .partner:
+            voices = SavedVoicesStateDTO(partner: record)
+        case .th:
+            voices = SavedVoicesStateDTO(th: record)
+        }
+        return EnrollVoiceResponseDTO(voice: record, voices: voices)
+    }
+
+    func deleteSavedVoice(slot: SavedVoiceSlot) async throws -> DeleteVoiceResponseDTO {
+        let snapshot = lock.withLockUnchecked { state -> (DeleteVoiceResponseDTO?, Error?) in
+            state.deletedVoiceSlots.append(slot)
+            return (state.deleteVoiceResponse, state.savedVoicesError)
+        }
+        if let error = snapshot.1 { throw error }
+        return snapshot.0 ?? DeleteVoiceResponseDTO(deleted: true, voices: SavedVoicesStateDTO())
     }
 
     func createWalkieRoom(deviceId: String, displayName: String, roomName: String, lang: LanguageCode, uiLocale: LanguageCode, gender: SpeakerGender, tone: ToneRegister, partnerLanguage: PartnerLanguage) async throws -> WalkieRoomResponseDTO {
@@ -3812,6 +3879,197 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.turns[5].phonetic, "already-present")
         XCTAssertTrue(vm.turns[1].phonetic.isEmpty)
         XCTAssertTrue(vm.turns[2].phonetic.isEmpty)
+    }
+
+    // MARK: - Sprint 20: Persistent Saved Voices
+
+    func testRefreshSavedVoicesSyncsTrimmedIdsIntoPersistedSettings() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+
+        env.api.setSavedVoicesResponse(
+            SavedVoicesResponseDTO(
+                voices: SavedVoicesStateDTO(
+                    partner: SavedVoiceRecordDTO(
+                        slot: .partner,
+                        voiceId: "  v_me_123  ",
+                        name: "Me",
+                        createdAt: "2026-12-23T00:00:00Z"
+                    ),
+                    th: SavedVoiceRecordDTO(
+                        slot: .th,
+                        voiceId: "v_partner_456",
+                        name: "Partner",
+                        createdAt: "2026-12-23T00:00:00Z"
+                    )
+                ),
+                sonioxConfigured: true
+            )
+        )
+
+        await vm.refreshSavedVoices()
+
+        XCTAssertEqual(env.api.savedVoicesFetchCount, 1)
+        XCTAssertEqual(vm.savedVoicesState.partner?.voiceId, "  v_me_123  ")
+        XCTAssertEqual(vm.savedVoicesState.th?.voiceId, "v_partner_456")
+        XCTAssertEqual(vm.settings.savedEnVoiceId, "v_me_123")
+        XCTAssertEqual(vm.settings.savedThVoiceId, "v_partner_456")
+        XCTAssertTrue(vm.sonioxVoiceCloningAvailable)
+        XCTAssertNil(vm.savedVoiceErrorMessage)
+        XCTAssertFalse(vm.isRefreshingSavedVoices)
+
+        let persisted = LocalPersistence(defaults: env.defaults, storageDirectory: env.storageDirectory).loadSettings()
+        XCTAssertEqual(persisted.savedEnVoiceId, "v_me_123")
+        XCTAssertEqual(persisted.savedThVoiceId, "v_partner_456")
+
+        env.api.setSavedVoicesResponse(
+            SavedVoicesResponseDTO(voices: SavedVoicesStateDTO(), sonioxConfigured: false)
+        )
+        await vm.refreshSavedVoices()
+        XCTAssertFalse(vm.sonioxVoiceCloningAvailable)
+        XCTAssertNil(vm.settings.savedEnVoiceId)
+        XCTAssertNil(vm.settings.savedThVoiceId)
+    }
+
+    func testEnrollSavedVoiceUpdatesSettingsAndEnablesToggle() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.useSavedEnVoice = false
+        vm.settings.useSavedThVoice = false
+
+        let wav = Data([0x52, 0x49, 0x46, 0x46, 0x01, 0x02])
+        let ok = await vm.enrollSavedVoice(slot: .partner, wavData: wav, name: "My Voice")
+
+        XCTAssertTrue(ok)
+        XCTAssertEqual(env.api.enrollVoiceRequests.count, 1)
+        let request = env.api.enrollVoiceRequests.last
+        XCTAssertEqual(request?.slot, .partner)
+        XCTAssertEqual(request?.audioBase64, wav.base64EncodedString())
+        XCTAssertEqual(request?.mimeType, "audio/wav")
+        XCTAssertEqual(request?.sampleRate, 16_000)
+        XCTAssertEqual(request?.name, "My Voice")
+        XCTAssertEqual(vm.savedVoicesState.partner?.voiceId, "voice-partner")
+        XCTAssertEqual(vm.settings.savedEnVoiceId, "voice-partner")
+        XCTAssertTrue(vm.settings.useSavedEnVoice)
+        XCTAssertNil(vm.enrollingVoiceSlot)
+        XCTAssertNil(vm.savedVoiceErrorMessage)
+
+        let persisted = LocalPersistence(defaults: env.defaults, storageDirectory: env.storageDirectory).loadSettings()
+        XCTAssertEqual(persisted.savedEnVoiceId, "voice-partner")
+        XCTAssertTrue(persisted.useSavedEnVoice)
+
+        // Enrolling the Thai-slot partner voice enables the TH toggle as well.
+        let okTh = await vm.enrollSavedVoice(slot: .th, wavData: wav)
+        XCTAssertTrue(okTh)
+        XCTAssertEqual(vm.settings.savedThVoiceId, "voice-th")
+        XCTAssertTrue(vm.settings.useSavedThVoice)
+    }
+
+    func testDeleteSavedVoiceClearsSavedIdsAndPersists() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.savedEnVoiceId = "v_old_en"
+        vm.settings.savedThVoiceId = "v_old_th"
+        vm.persistSettings()
+        env.api.setDeleteVoiceResponse(
+            DeleteVoiceResponseDTO(deleted: true, voices: SavedVoicesStateDTO())
+        )
+
+        let ok = await vm.deleteSavedVoice(slot: .partner)
+
+        XCTAssertTrue(ok)
+        XCTAssertEqual(env.api.deletedVoiceSlots, [.partner])
+        XCTAssertNil(vm.settings.savedEnVoiceId)
+        XCTAssertNil(vm.settings.savedThVoiceId)
+        XCTAssertNil(vm.deletingVoiceSlot)
+        XCTAssertNil(vm.savedVoicesState.partner)
+        XCTAssertNil(vm.savedVoicesState.th)
+        let persisted = LocalPersistence(defaults: env.defaults, storageDirectory: env.storageDirectory).loadSettings()
+        XCTAssertNil(persisted.savedEnVoiceId)
+        XCTAssertNil(persisted.savedThVoiceId)
+    }
+
+    func testReplayTurnAndSpeakAlternativeForwardSavedVoiceIdAndIsolateCache() async {
+        let env = makeEnv()
+        defer { env.cleanup() }
+        let vm = env.vm
+        vm.settings.savedEnVoiceId = "v_me"
+        vm.settings.savedThVoiceId = "v_partner"
+        vm.settings.useSavedEnVoice = true
+        vm.settings.useSavedThVoice = true
+
+        let enToTh = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hello",
+            translatedText: "สวัสดี",
+            tone: .couple
+        )
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+
+        // Same turn hits the cloned-voice cache entry.
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 1)
+
+        // Toggling off must miss the cloned-voice cache entry and omit voiceId.
+        vm.settings.useSavedEnVoice = false
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 2)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+
+        // Toggling back on must reuse the earlier cloned-voice cache entry.
+        vm.settings.useSavedEnVoice = true
+        await vm.replayTurn(enToTh, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.count, 2)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+
+        // TH source respects useSavedThVoice independently.
+        vm.settings.useSavedThVoice = false
+        let thToEn = ConversationTurn(
+            speaker: .th,
+            sourceLang: .th,
+            targetLang: .en,
+            originalText: "สวัสดี",
+            translatedText: "Hello",
+            tone: .couple
+        )
+        await vm.replayTurn(thToEn, slow: false)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+        vm.settings.useSavedThVoice = true
+        await vm.replayTurn(thToEn, slow: false)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_partner")
+
+        // Diarized Gathering guest turns must never inherit the 1:1 saved voice.
+        let gatheringTurn = ConversationTurn(
+            speaker: .en,
+            sourceLang: .en,
+            targetLang: .th,
+            originalText: "Hi guest",
+            translatedText: "สวัสดีแขก",
+            tone: .couple,
+            speakerId: "guest-1"
+        )
+        await vm.replayTurn(gatheringTurn, slow: false)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
+
+        // speakAlternativeText forwards the active saved voice id and separates cache keys.
+        vm.settings.partnerLanguage = .en
+        let beforeAlt = env.api.ttsRequests.count
+        await vm.speakAlternativeText("สวัสดีค่ะ", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.count, beforeAlt + 1)
+        XCTAssertEqual(env.api.ttsRequests.last?.voiceId, "v_me")
+        await vm.speakAlternativeText("สวัสดีค่ะ", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.count, beforeAlt + 1)
+        vm.settings.useSavedEnVoice = false
+        await vm.speakAlternativeText("สวัสดีค่ะ", targetLang: .th)
+        XCTAssertEqual(env.api.ttsRequests.count, beforeAlt + 2)
+        XCTAssertNil(env.api.ttsRequests.last?.voiceId)
     }
 
 }

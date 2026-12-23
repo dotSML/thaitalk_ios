@@ -378,6 +378,16 @@ public final class SessionConnectionStore {
             effectiveTts = currentSettings.liveTts
         }
         let effectiveStt = resolveEffectiveStt(for: effectiveModel, gatheringMode: isGatheringSession)
+        let savedEnVoiceId: String? = {
+            guard !currentSettings.gatheringMode, turnMode == "auto", currentSettings.useSavedEnVoice else { return nil }
+            let trimmed = currentSettings.savedEnVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+        let savedThVoiceId: String? = {
+            guard !currentSettings.gatheringMode, turnMode == "auto", currentSettings.useSavedThVoice else { return nil }
+            let trimmed = currentSettings.savedThVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }()
         let options = LiveSessionStartOptions(
             direction: direction,
             partnerLang: currentSettings.partnerLanguage,
@@ -403,7 +413,9 @@ public final class SessionConnectionStore {
             devConfig: effectiveServerDevConfig(),
             partnerProfile: currentSettings.partnerProfile,
             simultaneousSpeech: currentSettings.simultaneousSpeech && currentSettings.liveModel.supportsSimultaneousSpeech,
-            binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true
+            binaryAudioEnabled: devSettings.enabled ? devSettings.client.binaryAudioEnabled : true,
+            enVoiceId: savedEnVoiceId,
+            thVoiceId: savedThVoiceId
         )
         sessionOptionsSnapshot.withLock { $0 = options }
         return options

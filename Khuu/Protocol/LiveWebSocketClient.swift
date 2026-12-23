@@ -29,6 +29,8 @@ public struct LiveSessionStartOptions: Sendable {
     public let partnerProfile: PartnerProfile?
     public let simultaneousSpeech: Bool
     public let binaryAudioEnabled: Bool
+    public let enVoiceId: String?
+    public let thVoiceId: String?
 
     public init(
         direction: LiveDirection,
@@ -56,7 +58,9 @@ public struct LiveSessionStartOptions: Sendable {
         walkieMemberToken: String? = nil,
         partnerProfile: PartnerProfile? = nil,
         simultaneousSpeech: Bool = false,
-        binaryAudioEnabled: Bool = true
+        binaryAudioEnabled: Bool = true,
+        enVoiceId: String? = nil,
+        thVoiceId: String? = nil
     ) {
         self.direction = direction
         self.partnerLang = partnerLang
@@ -84,6 +88,8 @@ public struct LiveSessionStartOptions: Sendable {
         self.partnerProfile = partnerProfile
         self.simultaneousSpeech = simultaneousSpeech
         self.binaryAudioEnabled = binaryAudioEnabled
+        self.enVoiceId = enVoiceId
+        self.thVoiceId = thVoiceId
     }
 }
 
@@ -1057,6 +1063,14 @@ public final class LiveWebSocketClient: LiveWebSocketProviding, @unchecked Senda
         }
         if options.gatheringMode || options.turnMode == "auto" {
             items.append(URLQueryItem(name: "autoClone", value: options.gatheringAutoClone ? "1" : "0"))
+        }
+        if !options.gatheringMode && options.turnMode == "auto" {
+            if let enId = options.enVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines), !enId.isEmpty {
+                items.append(URLQueryItem(name: "enVoiceId", value: enId))
+            }
+            if let thId = options.thVoiceId?.trimmingCharacters(in: .whitespacesAndNewlines), !thId.isEmpty {
+                items.append(URLQueryItem(name: "thVoiceId", value: thId))
+            }
         }
         if options.textOnly {
             items.append(URLQueryItem(name: "textOnly", value: "1"))

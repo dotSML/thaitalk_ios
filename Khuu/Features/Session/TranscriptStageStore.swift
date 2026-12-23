@@ -797,14 +797,27 @@ public final class TranscriptStageStore {
 
     // MARK: - Replay & TTS Cache
 
+    private func activeSavedVoiceId(for sourceLang: LanguageCode) -> String? {
+        let current = settings
+        let raw: String?
+        if sourceLang == .th {
+            raw = current.useSavedThVoice ? current.savedThVoiceId : nil
+        } else {
+            raw = current.useSavedEnVoice ? current.savedEnVoiceId : nil
+        }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private func ttsCacheKey(
         sourceLang: LanguageCode,
         targetLang: LanguageCode,
         tone: ToneRegister,
         voiceGender: SpeakerGender,
-        text: String
+        text: String,
+        voiceId: String? = nil
     ) -> String {
-        "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)"
+        "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)|\(voiceId ?? "preset")"
     }
 
     public func replayTurn(_ turn: ConversationTurn, slow: Bool) async {
@@ -820,12 +833,16 @@ public final class TranscriptStageStore {
         }
         let voiceGender = diarizedGender
             ?? (turn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender)
+        // Saved cloned voices apply to Face-to-Face turns only; diarized Gathering guests
+        // keep their per-speaker presets and must never inherit the 1:1 saved voice.
+        let savedVoiceId = turn.speakerId == nil ? activeSavedVoiceId(for: turn.sourceLang) : nil
         let cacheKey = ttsCacheKey(
             sourceLang: turn.sourceLang,
             targetLang: turn.targetLang,
             tone: turn.tone,
             voiceGender: voiceGender,
-            text: text
+            text: text,
+            voiceId: savedVoiceId
         )
         replayGeneration &+= 1
         let expectedReplayGen = replayGeneration
@@ -862,7 +879,8 @@ public final class TranscriptStageStore {
                     tone: turn.tone,
                     voiceGender: voiceGender,
                     slow: false,
-                    sourceLang: turn.sourceLang
+                    sourceLang: turn.sourceLang,
+                    voiceId: savedVoiceId
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
@@ -904,12 +922,14 @@ public final class TranscriptStageStore {
         let sourceLang: LanguageCode = targetLang == .th
             ? (settings.partnerLanguage == .et ? .et : .en)
             : .th
+        let savedVoiceId = activeSavedVoiceId(for: sourceLang)
         let cacheKey = ttsCacheKey(
             sourceLang: sourceLang,
             targetLang: targetLang,
             tone: settings.defaultTone,
             voiceGender: voiceGender,
-            text: trimmed
+            text: trimmed,
+            voiceId: savedVoiceId
         )
         let tokenId = "alt-\(trimmed.hashValue)"
         replayGeneration &+= 1
@@ -946,7 +966,8 @@ public final class TranscriptStageStore {
                     tone: settings.defaultTone,
                     voiceGender: voiceGender,
                     slow: false,
-                    sourceLang: sourceLang
+                    sourceLang: sourceLang,
+                    voiceId: savedVoiceId
                 )
             )
             storeTtsCache(key: cacheKey, data: wav)
@@ -987,12 +1008,14 @@ public final class TranscriptStageStore {
     @discardableResult
     func playManualFallbackAudio(data: Data, turn: ConversationTurn, translatedText: String) -> Bool {
         let voiceGender = turn.sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
+        let savedVoiceId = turn.speakerId == nil ? activeSavedVoiceId(for: turn.sourceLang) : nil
         let key = ttsCacheKey(
             sourceLang: turn.sourceLang,
             targetLang: turn.targetLang,
             tone: settings.defaultTone,
             voiceGender: voiceGender,
-            text: translatedText
+            text: translatedText,
+            voiceId: savedVoiceId
         )
         storeTtsCache(key: key, data: data)
         replayGeneration &+= 1
@@ -1015,7 +1038,8 @@ public final class TranscriptStageStore {
             targetLang: targetLang,
             tone: settings.defaultTone,
             voiceGender: voiceGender,
-            text: translatedText
+            text: translatedText,
+            voiceId: activeSavedVoiceId(for: sourceLang)
         )
         storeTtsCache(key: key, data: wav)
     }

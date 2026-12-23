@@ -62,7 +62,9 @@ final class WebSocketLifecycleTests: XCTestCase {
         gathering: Bool = false,
         gatheringAutoClone: Bool = true,
         turnMode: String = "auto",
-        binaryAudioEnabled: Bool = true
+        binaryAudioEnabled: Bool = true,
+        enVoiceId: String? = nil,
+        thVoiceId: String? = nil
     ) -> LiveSessionStartOptions {
         LiveSessionStartOptions(
             direction: .auto,
@@ -85,8 +87,71 @@ final class WebSocketLifecycleTests: XCTestCase {
             gatheringMode: gathering,
             gatheringAutoClone: gatheringAutoClone,
             textOnly: false,
-            binaryAudioEnabled: binaryAudioEnabled
+            binaryAudioEnabled: binaryAudioEnabled,
+            enVoiceId: enVoiceId,
+            thVoiceId: thVoiceId
         )
+    }
+
+    func testFaceToFaceAutoLiveAppendsSavedVoiceIdsOnlyWhenTrimmedNonEmpty() throws {
+        func queryValues(_ options: LiveSessionStartOptions) throws -> [String: String] {
+            let url = try XCTUnwrap(
+                LiveWebSocketClient.buildWebSocketURL(
+                    baseURLString: "https://khuu.sml.ee",
+                    options: options
+                )
+            )
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            var result: [String: String] = [:]
+            for item in components.queryItems ?? [] {
+                result[item.name] = item.value ?? ""
+            }
+            return result
+        }
+
+        let faceToFace = try queryValues(
+            makeLiveOptions(
+                gathering: false,
+                turnMode: "auto",
+                enVoiceId: "  v_en_123  ",
+                thVoiceId: "v_th_456"
+            )
+        )
+        XCTAssertEqual(faceToFace["enVoiceId"], "v_en_123")
+        XCTAssertEqual(faceToFace["thVoiceId"], "v_th_456")
+
+        let blankValues = try queryValues(
+            makeLiveOptions(
+                gathering: false,
+                turnMode: "auto",
+                enVoiceId: "   ",
+                thVoiceId: ""
+            )
+        )
+        XCTAssertNil(blankValues["enVoiceId"])
+        XCTAssertNil(blankValues["thVoiceId"])
+
+        let gathering = try queryValues(
+            makeLiveOptions(
+                gathering: true,
+                turnMode: "auto",
+                enVoiceId: "v_en_123",
+                thVoiceId: "v_th_456"
+            )
+        )
+        XCTAssertNil(gathering["enVoiceId"])
+        XCTAssertNil(gathering["thVoiceId"])
+
+        let manual = try queryValues(
+            makeLiveOptions(
+                gathering: false,
+                turnMode: "manual",
+                enVoiceId: "v_en_123",
+                thVoiceId: "v_th_456"
+            )
+        )
+        XCTAssertNil(manual["enVoiceId"])
+        XCTAssertNil(manual["thVoiceId"])
     }
 
     func testLiveAndWalkieWebSocketURLBuildersPreserveSubpathsAndHandleUpperCaseSchemes() throws {

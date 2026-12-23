@@ -17,6 +17,15 @@ public final class ConversationViewModel {
     public private(set) var isPlayingLiveAudio: Bool = false
     public private(set) var activePlaybackTargetLang: LanguageCode? = nil
 
+    // MARK: - Persistent Saved Voices (Voice Studio state)
+    public var savedVoicesState: SavedVoicesStateDTO = SavedVoicesStateDTO()
+    public var isRefreshingSavedVoices: Bool = false
+    public var enrollingVoiceSlot: SavedVoiceSlot? = nil
+    public var deletingVoiceSlot: SavedVoiceSlot? = nil
+    public var previewingVoiceSlot: SavedVoiceSlot? = nil
+    public var savedVoiceErrorMessage: String? = nil
+    public var sonioxVoiceCloningAvailable: Bool = true
+
     public let api: any KhuuAPIProviding
     public let audioRoute: AudioRouteController
     public let keychain: KeychainStore
@@ -397,6 +406,23 @@ public final class ConversationViewModel {
         speaker == .th ? partnerLangCode : .th
     }
 
+    /// Returns the active cloned voice ID for a turn whose source language is `sourceLang`,
+    /// respecting the per-speaker toggle and trimming blank persisted IDs.
+    public func activeSavedVoiceId(for sourceLang: LanguageCode) -> String? {
+        let raw: String?
+        if sourceLang == .th {
+            raw = settings.useSavedThVoice ? settings.savedThVoiceId : nil
+        } else {
+            raw = settings.useSavedEnVoice ? settings.savedEnVoiceId : nil
+        }
+        return Self.normalizedSavedVoiceId(raw)
+    }
+
+    private static func normalizedSavedVoiceId(_ raw: String?) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     public func isYourTurn(for lang: LanguageCode) -> Bool {
         guard liveMode == nil, !isSendingText, let latest = turns.last else { return false }
         return latest.targetLang == lang
@@ -468,7 +494,11 @@ public final class ConversationViewModel {
             previous.liveTts != settings.liveTts ||
             previous.liveStt != settings.liveStt ||
             previous.enSpeakerName != settings.enSpeakerName ||
-            previous.thSpeakerName != settings.thSpeakerName
+            previous.thSpeakerName != settings.thSpeakerName ||
+            previous.savedEnVoiceId != settings.savedEnVoiceId ||
+            previous.savedThVoiceId != settings.savedThVoiceId ||
+            previous.useSavedEnVoice != settings.useSavedEnVoice ||
+            previous.useSavedThVoice != settings.useSavedThVoice
         ws.updateOptions(sessionConnection.buildSessionStartOptions(direction: .auto, turnMode: "auto"))
         if connectTimeChanged {
             ws.forceReconnect(reason: .serverConfigChanged)
@@ -505,6 +535,176 @@ public final class ConversationViewModel {
             surfaceSync.startLiveActivity()
         }
         syncCarPlaySurfaces(immediate: true)
+    }
+
+    // MARK: - Persistent Saved Voices (Voice Studio)
+
+    public func refreshSavedVoices() async {
+        guard !isRefreshingSavedVoices else { return }
+        isRefreshingSavedVoices = true
+        savedVoiceErrorMessage = nil
+        defer { isRefreshingSavedVoices = false }
+        do {
+            let response = try await api.fetchSavedVoices()
+            savedVoicesState = response.voices
+            sonioxVoiceCloningAvailable = response.sonioxConfigured
+            let enId = Self.normalizedSavedVoiceId(response.voices.partner?.voiceId)
+            let thId = Self.normalizedSavedVoiceId(response.voices.th?.voiceId)
+            var changed = false
+            if settings.savedEnVoiceId != enId {
+                settings.savedEnVoiceId = enId
+                changed = true
+            }
+            if settings.savedThVoiceId != thId {
+                settings.savedThVoiceId = thId
+                changed = true
+            }
+            if changed {
+                persistSettings()
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            savedVoiceErrorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func enrollSavedVoice(
+        slot: SavedVoiceSlot,
+        wavData: Data,
+        name: String? = nil
+    ) async -> Bool {
+        guard enrollingVoiceSlot == nil else { return false }
+        enrollingVoiceSlot = slot
+        savedVoiceErrorMessage = nil
+        defer { enrollingVoiceSlot = nil }
+        do {
+            let response = try await api.enrollSavedVoice(
+                EnrollVoiceRequestDTO(
+                    slot: slot,
+                    audioBase64: wavData.base64EncodedString(),
+                    mimeType: "audio/wav",
+                    sampleRate: 16_000,
+                    name: name
+                )
+            )
+            savedVoicesState = response.voices
+            let partnerId = Self.normalizedSavedVoiceId(response.voices.partner?.voiceId)
+            let thId = Self.normalizedSavedVoiceId(response.voices.th?.voiceId)
+            let enrolledId = Self.normalizedSavedVoiceId(response.voice.voiceId)
+            settings.savedEnVoiceId = slot == .partner ? (partnerId ?? enrolledId) : partnerId
+            settings.savedThVoiceId = slot == .th ? (thId ?? enrolledId) : thId
+            if slot == .partner, settings.savedEnVoiceId != nil {
+                settings.useSavedEnVoice = true
+            } else if slot == .th, settings.savedThVoiceId != nil {
+                settings.useSavedThVoice = true
+            }
+            persistSettings()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            savedVoiceErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func deleteSavedVoice(slot: SavedVoiceSlot) async -> Bool {
+        guard deletingVoiceSlot == nil else { return false }
+        deletingVoiceSlot = slot
+        savedVoiceErrorMessage = nil
+        defer { deletingVoiceSlot = nil }
+        do {
+            let response = try await api.deleteSavedVoice(slot: slot)
+            savedVoicesState = response.voices
+            settings.savedEnVoiceId = Self.normalizedSavedVoiceId(response.voices.partner?.voiceId)
+            settings.savedThVoiceId = Self.normalizedSavedVoiceId(response.voices.th?.voiceId)
+            persistSettings()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            savedVoiceErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func previewSavedVoice(slot: SavedVoiceSlot) async {
+        let voiceId: String?
+        switch slot {
+        case .partner:
+            voiceId = Self.normalizedSavedVoiceId(settings.savedEnVoiceId)
+        case .th:
+            voiceId = Self.normalizedSavedVoiceId(settings.savedThVoiceId)
+        }
+        guard let voiceId else {
+            savedVoiceErrorMessage = "No saved voice available to preview yet."
+            return
+        }
+        savedVoiceErrorMessage = nil
+        previewingVoiceSlot = slot
+
+        let partnerLang: LanguageCode = settings.partnerLanguage == .et ? .et : .en
+        let request: TTSRequestDTO
+        switch slot {
+        case .partner:
+            let text = settings.enSpeakerGender == .female
+                ? "สวัสดีค่ะ นี่คือเสียงของฉันเวลาพูดภาษาไทยค่ะ"
+                : "สวัสดีครับ นี่คือเสียงของผมเวลาพูดภาษาไทยครับ"
+            request = TTSRequestDTO(
+                text: text,
+                targetLang: .th,
+                tone: settings.defaultTone,
+                voiceGender: settings.enSpeakerGender,
+                slow: false,
+                sourceLang: partnerLang,
+                voiceId: voiceId
+            )
+        case .th:
+            let text = settings.partnerLanguage == .et
+                ? "Tere! Selline on minu hääl eesti keeles."
+                : "Hello! This is how my voice sounds in English."
+            request = TTSRequestDTO(
+                text: text,
+                targetLang: partnerLang,
+                tone: settings.defaultTone,
+                voiceGender: settings.thSpeakerGender,
+                slow: false,
+                sourceLang: .th,
+                voiceId: voiceId
+            )
+        }
+
+        do {
+            let wav = try await api.fetchTTS(request)
+            guard previewingVoiceSlot == slot else { return }
+            sessionConnection.markStandalonePlaybackIfNeeded()
+            audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: .tabletopFarField)
+            audioEngine.playWavData(wav, playbackRate: 1.0, bus: .defaultBus) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.previewingVoiceSlot == slot {
+                        self.previewingVoiceSlot = nil
+                    }
+                    self.sessionConnection.maybeDeactivateAfterTrailingPlayback()
+                }
+            }
+        } catch is CancellationError {
+            if previewingVoiceSlot == slot {
+                previewingVoiceSlot = nil
+            }
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            if previewingVoiceSlot == slot {
+                previewingVoiceSlot = nil
+            }
+            savedVoiceErrorMessage = error.localizedDescription
+        }
     }
 
     public func persistSpeakerMemory() {
@@ -2299,7 +2499,8 @@ public final class ConversationViewModel {
                     speakerMemory: speakerMemory,
                     includeAudio: settings.autoPlayAudio,
                     proMode: settings.liveModel == .gemini4Helium || settings.liveModel == .gemini4Neon,
-                    partnerProfile: settings.partnerProfile
+                    partnerProfile: settings.partnerProfile,
+                    voiceId: activeSavedVoiceId(for: speaker)
                 )
             )
             guard sessionGeneration == expectedGen else {

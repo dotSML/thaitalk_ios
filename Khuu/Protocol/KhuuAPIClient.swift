@@ -46,6 +46,9 @@ public protocol KhuuAPIProviding: Sendable {
         partnerLanguage: PartnerLanguage,
         walkieToken: String?
     ) async -> String
+    func fetchSavedVoices() async throws -> SavedVoicesResponseDTO
+    func enrollSavedVoice(_ request: EnrollVoiceRequestDTO) async throws -> EnrollVoiceResponseDTO
+    func deleteSavedVoice(slot: SavedVoiceSlot) async throws -> DeleteVoiceResponseDTO
     func createWalkieRoom(
         deviceId: String,
         displayName: String,
@@ -133,6 +136,18 @@ public extension KhuuAPIProviding {
 
     func enrichThaiPhonetics(thaiText: String, partnerLanguage: PartnerLanguage) async -> String {
         await enrichThaiPhonetics(thaiText: thaiText, partnerLanguage: partnerLanguage, walkieToken: nil)
+    }
+
+    func fetchSavedVoices() async throws -> SavedVoicesResponseDTO {
+        SavedVoicesResponseDTO(voices: SavedVoicesStateDTO(), sonioxConfigured: false)
+    }
+
+    func enrollSavedVoice(_ request: EnrollVoiceRequestDTO) async throws -> EnrollVoiceResponseDTO {
+        throw KhuuAPIError.decodingFailed
+    }
+
+    func deleteSavedVoice(slot: SavedVoiceSlot) async throws -> DeleteVoiceResponseDTO {
+        DeleteVoiceResponseDTO(deleted: false, voices: SavedVoicesStateDTO())
     }
 }
 
@@ -318,6 +333,28 @@ public final class KhuuAPIClient: KhuuAPIProviding, @unchecked Sendable {
         } catch {
             return ""
         }
+    }
+
+    // MARK: - Persistent Saved Voices
+
+    public func fetchSavedVoices() async throws -> SavedVoicesResponseDTO {
+        try await get(path: "/api/voices", timeout: 15, includeAuth: true)
+    }
+
+    public func enrollSavedVoice(_ request: EnrollVoiceRequestDTO) async throws -> EnrollVoiceResponseDTO {
+        try await post(path: "/api/voices/enroll", body: request, timeout: 45)
+    }
+
+    public func deleteSavedVoice(slot: SavedVoiceSlot) async throws -> DeleteVoiceResponseDTO {
+        guard let encodedSlot = KhuuURLBuilder.encodePathSegment(slot.rawValue) else {
+            throw KhuuAPIError.invalidBaseURL
+        }
+        let url = try makeURL(percentEncodedPath: "/api/voices/\(encodedSlot)")
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        req.timeoutInterval = 15
+        applyAuthHeaders(&req, tokenOverride: nil, walkieToken: nil, includeAuth: true)
+        return try await execute(req)
     }
 
     // MARK: - Walkie REST Endpoints
