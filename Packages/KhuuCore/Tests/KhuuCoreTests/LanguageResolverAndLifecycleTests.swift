@@ -315,4 +315,77 @@ struct SpeakerMemoryCorrectionPairTests {
         )
         #expect(short.vocabulary == ["ส้มตำ"])
     }
+
+    @Test("Thai correction extraction backs off combining marks and expands to word boundaries")
+    func thaiCombiningBackoffAndBoundaryExpansion() {
+        // Common prefix stops before differing tone marks; combining-prefix backoff restores both marks.
+        let prefixMark = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "ก่",
+            correctedText: "ก้"
+        )
+        #expect(prefixMark?.heard == "ก่")
+        #expect(prefixMark?.meant == "ก้")
+
+        // Common suffix starts on a combining tone mark; suffix backoff keeps the full syllable.
+        let suffixMark = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "ก่า",
+            correctedText: "ข่า"
+        )
+        #expect(suffixMark?.heard == "ก่า")
+        #expect(suffixMark?.meant == "ข่า")
+
+        let suffixMarkTwo = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "ก่ะ",
+            correctedText: "ข่ะ"
+        )
+        #expect(suffixMarkTwo?.heard == "ก่ะ")
+        #expect(suffixMarkTwo?.meant == "ข่ะ")
+
+        // Left/right expansion walks back to a Thai boundary then forward until both sides align.
+        let expanded = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "กับพอย",
+            correctedText: "กับพลอย"
+        )
+        #expect(expanded?.heard == "พอย")
+        #expect(expanded?.meant == "พลอย")
+
+        let compound = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "ไปทองรอกันไหม",
+            correctedText: "ไปทองหล่อกันไหม"
+        )
+        #expect(compound?.heard == "ทองรอ")
+        #expect(compound?.meant == "ทองหล่อ")
+    }
+
+    @Test("narrowSharedThaiAffixes strips repeated shared prefix words and stops before emptying")
+    func thaiSharedPrefixNarrowing() {
+        let twoPrefixes = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "กับตอนก",
+            correctedText: "กับตอนข"
+        )
+        #expect(twoPrefixes?.heard == "ก")
+        #expect(twoPrefixes?.meant == "ข")
+
+        let prefixAndPhrase = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "กับตอนทองรอ",
+            correctedText: "กับตอนทองหล่อ"
+        )
+        #expect(prefixAndPhrase?.heard == "ทองรอ")
+        #expect(prefixAndPhrase?.meant == "ทองหล่อ")
+
+        let singlePrefix = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "กับก",
+            correctedText: "กับข"
+        )
+        #expect(singlePrefix?.heard == "ก")
+        #expect(singlePrefix?.meant == "ข")
+
+        // Stripping requires both sides to be longer than the prefix word ("h.count > w.count").
+        let wouldEmpty = SpeakerMemoryLogic.extractCorrectionPair(
+            originalText: "กับ",
+            correctedText: "กับข"
+        )
+        #expect(wouldEmpty?.heard == "กับ")
+        #expect(wouldEmpty?.meant == "กับข")
+    }
 }

@@ -191,4 +191,87 @@ struct MutationHardeningLiveTests {
         #expect(assembler.hasProvisionalText())
         #expect(result.provisionalText == nil)
     }
+
+    @Test("LIVE-26 cleanLiveTranscript strips every tag and marker family deterministically")
+    func live26CleanTranscriptAllMarkerFamilies() {
+        // Paired thought/thinking/meta blocks are case-insensitive, lazy, and remove content.
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("A<thought>secret</thought>B") == "A B")
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<THINKING foo='x'>hidden</thinking>B") == "A B"
+        )
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("A<meta data-x>m</META>B") == "A B")
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<thought>1</thought>B<thought>2</thought>C") == "A B C"
+        )
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<thought>line1\nline2</thought>B") == "A B"
+        )
+        // Mismatched closing tag is not removed as a block; standalone tag cleanup strips both tags.
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("<thought>keep</meta>") == "keep")
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("<thoughtx>a</thoughtx>") == "<thoughtx>a</thoughtx>")
+
+        // Standalone speaker/partial/tag cleanup.
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<speaker:1>Hi</speaker:1>B") == "A Hi B"
+        )
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<SPEAKER>B</speaker>C") == "A B C"
+        )
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<partial>B</partial>C") == "A B C"
+        )
+        // Paired block content B is removed before the standalone <meta> tag becomes trailing whitespace.
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("A<thought>B</thought><meta>") == "A"
+        )
+
+        // Angle-bracket noise markers.
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript(
+                "A<no speech>B<no-speech>C<NO_SPEECH>D<noise>E<unk>F<inaudible>G<silence>H<music>I<laughter>J<pause>K"
+            ) == "A B C D E F G H I J K"
+        )
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("A<applause>B") == "A<applause>B")
+
+        // Bracket markers (including blank_audio and applause).
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript(
+                "A[no speech]B[no-speech]C[noise]D[inaudible]E[music]F[silence]G[applause]H[laughter]I[blank_audio]J[pause]K"
+            ) == "A B C D E F G H I J K"
+        )
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("A[cough]B") == "A[cough]B")
+
+        // Brace markers.
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript(
+                "A{no speech}B{noise}C{inaudible}D{music}E{silence}F{pause}G{laughter}H"
+            ) == "A B C D E F G H"
+        )
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("A{applause}B{blank_audio}C") == "A{applause}B{blank_audio}C")
+
+        // Parenthesized markers (single-space "background noise" only).
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript(
+                "A(noise)B(inaudible)C(music)D(cough)E(sigh)F(laughter)G(background noise)H(pause)I"
+            ) == "A B C D E F G H I"
+        )
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("X(background  noise)Y(applause)") ==
+                "X(background noise)Y(applause)"
+        )
+    }
+
+    @Test("LIVE-27 cleanLiveTranscript collapses whitespace and trims space before punctuation")
+    func live27CleanTranscriptWhitespaceAndPunctuation() {
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("  Hello \n\t world  ") == "Hello world")
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("Hello <noise> , world !") == "Hello, world!")
+        #expect(
+            LiveTranscriptLogic.cleanLiveTranscript("Why ? Really : yes ; ok . fine , maybe ? !") ==
+                "Why? Really: yes; ok. fine, maybe?!"
+        )
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("Hi (cough) !") == "Hi!")
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("ok <speaker:1> ; done") == "ok; done")
+        // The punctuation pass only targets , ? ! . : ; (not closing delimiters).
+        #expect(LiveTranscriptLogic.cleanLiveTranscript("value )") == "value )")
+    }
 }
