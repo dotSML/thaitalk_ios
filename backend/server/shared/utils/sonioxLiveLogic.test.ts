@@ -3132,6 +3132,16 @@ test('Estonian short quick replies survive Auto Live noise filtering and fi/en L
     ),
     true
   );
+  // Non-Latin foreign script without a tokens array still drops in ET mode.
+  assert.equal(
+    isLowConfidenceAutoNoiseFragment(
+      { avgConfidence: 0.55, thirdLangRatio: 1 },
+      'auto',
+      'Привет как дела',
+      { partnerLang: 'et' }
+    ),
+    true
+  );
   // Default partnerLang remains 'en' and still drops high thirdLangRatio low-conf turns.
   assert.equal(
     isLowConfidenceAutoNoiseFragment(

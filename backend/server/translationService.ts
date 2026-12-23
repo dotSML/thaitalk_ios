@@ -1073,9 +1073,7 @@ export async function polishRegisterTranslation(params: {
       process.env.KHUU_TRANSLATION_MODEL?.trim() ||
       'gemini-3.5-flash-lite';
     const isEstonianPolishPair =
-      params.sourceLang === 'et' ||
-      params.targetLang === 'et' ||
-      params.partnerLanguage === 'et';
+      params.sourceLang === 'et' || params.targetLang === 'et';
     const effectivePolishModel =
       isEstonianPolishPair &&
       configuredPolishPrimary === 'gemini-3.5-flash-lite'

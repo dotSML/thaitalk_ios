@@ -1827,17 +1827,28 @@ export interface AutoNoiseFragmentOptions {
   partnerLang?: PartnerLanguage;
 }
 
+function hasNonLatinLetter(text: string): boolean {
+  return /\p{L}/u.test(text.replace(/\p{Script=Latin}+/gu, ''));
+}
+
 function isEtExemptThirdLangTokens(
-  turn: { tokens?: CompletedSonioxTurnToken[] }
+  turn: { tokens?: CompletedSonioxTurnToken[] },
+  trimmed: string
 ): boolean {
   const tokens = turn.tokens;
-  if (!Array.isArray(tokens) || tokens.length === 0) return true;
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return LANE_LATIN_LETTER_RE.test(trimmed) && !hasNonLatinLetter(trimmed);
+  }
   for (const tok of tokens) {
     const text = typeof tok.text === 'string' ? tok.text : '';
     if (!ALPHANUM_TOKEN_RE.test(text)) continue;
     const lang = (tok.language ?? '').trim().toLowerCase().slice(0, 2);
     if (!lang || lang === 'th' || lang === 'et') continue;
-    if ((lang === 'fi' || lang === 'en') && !ANY_THAI_SCRIPT_RE.test(text)) {
+    if (
+      (lang === 'fi' || lang === 'en') &&
+      !ANY_THAI_SCRIPT_RE.test(text) &&
+      !hasNonLatinLetter(text)
+    ) {
       continue;
     }
     return false;
@@ -1895,7 +1906,7 @@ export function isLowConfidenceAutoNoiseFragment(
     const etThirdLangRatioExempt =
       partnerLang === 'et' &&
       inferredLang === 'et' &&
-      isEtExemptThirdLangTokens(turn);
+      isEtExemptThirdLangTokens(turn, trimmed);
     if (
       !etThirdLangRatioExempt &&
       typeof turn.thirdLangRatio === 'number' &&

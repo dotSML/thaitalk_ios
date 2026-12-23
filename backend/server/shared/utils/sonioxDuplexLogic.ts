@@ -85,15 +85,17 @@ export function isStrayThirdLanguageNoiseToken(
     return false;
   }
   if (partnerLang === 'et') {
+    const hasNonLatinLetter = /\p{L}/u.test(
+      text.replace(/\p{Script=Latin}+/gu, '')
+    );
+    // Truly foreign scripts (Cyrillic/Arabic/CJK/etc.) remain stray noise even
+    // at high token confidence or if mis-tagged `en`/`fi`.
+    if (hasNonLatinLetter) return true;
     // Estonian speakers routinely mix English brands/loanwords (Bolt, Wi-Fi,
     // check-in) and Soniox's low-resource LID often tags Estonian words as
     // Finnish. Keep those Latin-script tokens on the Estonian side.
     if (lang === 'en') return false;
     if (lang === 'fi' && LATIN_LETTER_RE.test(text)) return false;
-    // Truly foreign scripts (Cyrillic/Arabic/CJK/etc.) or non-Latin third
-    // languages remain stray noise even at high token confidence.
-    const hasLetters = /\p{L}/u.test(text);
-    if (hasLetters && !/\p{Script=Latin}/u.test(text)) return true;
   }
   if (typeof tok.confidence !== 'number' || !Number.isFinite(tok.confidence)) {
     return false;
