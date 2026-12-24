@@ -150,6 +150,153 @@ const PROVISIONAL_EMIT_THROTTLE_MS = 100;
 const ECHO_OSCILLATION_RETENTION_MS = 10_000;
 const SONIOX_MANUAL_FINALIZE_FALLBACK_MS = 3_000;
 const SIMULTANEOUS_ECHO_COOLDOWN_MS = 20_000;
+const TURN_ID_RETENTION_LIMIT = 256;
+const CANCELLED_AUDIO_TURN_ID_LIMIT = 32;
+const RECENT_SPOKEN_OUTPUT_LIMIT = 4;
+const POST_PLAYBACK_ECHO_WINDOW_MS = 800;
+const BARGE_IN_ECHO_WINDOW_MS = 6_000;
+const DEFAULT_TTS_PCM_COALESCE_MAX_WAIT_MS = 60;
+const CLEAN_VOICE_MIN_DURATION_MS = 700;
+const CLEAN_VOICE_MIN_CONFIDENCE = 0.65;
+const GEMINI_CUSTOM_VOCABULARY_LIMIT = 1_000;
+const FACE_TO_FACE_TH_SLOT: FaceToFaceVoiceSlot = 'f2f-th';
+const FACE_TO_FACE_PARTNER_SLOT: FaceToFaceVoiceSlot = 'f2f-partner';
+const GEMINI_MENTION_RE = /GEMINI_API_KEY|\bGemini\b/i;
+
+function faceToFaceSlotForSourceLang(
+  sourceLang: LanguageCode
+): FaceToFaceVoiceSlot {
+  return sourceLang === 'th' ? FACE_TO_FACE_TH_SLOT : FACE_TO_FACE_PARTNER_SLOT;
+}
+
+function buildGeminiCustomVocabulary(terms: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const customVocabulary: string[] = [];
+  for (const term of terms) {
+    const clean = typeof term === 'string' ? term.trim() : '';
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    customVocabulary.push(clean);
+    if (customVocabulary.length >= GEMINI_CUSTOM_VOCABULARY_LIMIT) break;
+  }
+  return customVocabulary;
+}
+
+function resolvePlayedCharacterCount(
+  text: string,
+  event: LivePlaybackProgressEvent,
+  sentChars: number
+): number {
+  if (
+    typeof event.characterIndex === 'number' &&
+    Number.isFinite(event.characterIndex)
+  ) {
+    return Math.max(
+      0,
+      Math.min(text.length, Math.round(event.characterIndex))
+    );
+  }
+  if (
+    typeof event.playedMs === 'number' &&
+    Number.isFinite(event.playedMs) &&
+    typeof event.durationMs === 'number' &&
+    event.durationMs > 0 &&
+    text.length > 0
+  ) {
+    return Math.max(
+      0,
+      Math.min(
+        text.length,
+        Math.round((event.playedMs / event.durationMs) * text.length)
+      )
+    );
+  }
+  return sentChars;
+}
+
+function resolveAgentTextTargetChars(
+  text: string,
+  event: LivePlaybackProgressEvent,
+  playedChars: number
+): number {
+  const durationMs =
+    typeof event.durationMs === 'number' && event.durationMs > 0
+      ? event.durationMs
+      : Math.max(250, text.length * 55);
+  const lookaheadChars = Math.max(
+    1,
+    Math.ceil((text.length * 80) / durationMs)
+  );
+  return event.audioEnded
+    ? text.length
+    : Math.min(text.length, playedChars + lookaheadChars);
+}
+
+function resolveProviderAuthConfigErrorMessage(
+  err: unknown,
+  provider: 'gemini' | 'anthropic' | 'openrouter'
+): string | null {
+  const errMsg =
+    err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (provider === 'openrouter') {
+    if (GEMINI_MENTION_RE.test(errMsg)) {
+      return null;
+    }
+    if (/OPENROUTER_API_KEY is not configured/i.test(errMsg)) {
+      return 'Translation service is not configured on this server (missing OPENROUTER_API_KEY).';
+    }
+    if (
+      /OpenRouter.*(?:credit balance|insufficient.?credits|spend limit|\b402\b)|insufficient.?credits/i.test(
+        errMsg
+      )
+    ) {
+      return 'OpenRouter API credit balance or spend limit reached. Please check your OpenRouter billing settings.';
+    }
+    if (/invalid_request_error/i.test(errMsg)) {
+      return null;
+    }
+    if (
+      /OpenRouter.*(?:authentication|permission|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|bearer|token|credentials)|user not found)|OpenRouter API \((?:401|403)\b/i.test(
+        errMsg
+      )
+    ) {
+      return 'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.';
+    }
+    return null;
+  }
+  if (provider === 'anthropic') {
+    if (GEMINI_MENTION_RE.test(errMsg)) {
+      return null;
+    }
+    if (/ANTHROPIC_API_KEY is not configured/i.test(errMsg)) {
+      return 'Translation service is not configured on this server (missing ANTHROPIC_API_KEY).';
+    }
+    if (/credit balance|spend limit/i.test(errMsg)) {
+      return 'Anthropic API credit balance or spend limit reached. Please check your Anthropic billing settings.';
+    }
+    if (/invalid_request_error/i.test(errMsg)) {
+      return null;
+    }
+    if (
+      /Anthropic.*(?:authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|x-api-key|bearer|token|credentials))|authentication_error|permission_error|invalid.*(?:x-api-key|bearer)/i.test(
+        errMsg
+      )
+    ) {
+      return 'Anthropic API access was rejected. Please verify ANTHROPIC_API_KEY in Settings > Secrets.';
+    }
+    return null;
+  }
+
+  if (/GEMINI_API_KEY is not configured/i.test(errMsg)) {
+    return 'Translation service is not configured on this server (missing GEMINI_API_KEY).';
+  }
+  if (/API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b/i.test(errMsg)) {
+    return 'Gemini API access was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.';
+  }
+  return null;
+}
 
 export type UnifiedLiveBridgeOptions = ConnectUnifiedLiveBridgeOptions & {
   /**
@@ -401,19 +548,17 @@ export function alignUncertainSpans(
 
     // Handle `cleanLiveTranscript` collapsing internal spaces before punctuation inside the span
     const cleanedNeedle = cleanLiveTranscript(span.text);
-    if (cleanedNeedle && cleanedNeedle !== span.text) {
-      const cleanedIdx = findNearestMatch(cleanedNeedle, span.start, cursor);
-      if (cleanedIdx >= 0) {
-        const relocatedEnd = cleanedIdx + cleanedNeedle.length;
-        aligned.push({
-          ...span,
-          start: cleanedIdx,
-          end: relocatedEnd,
-          text: cleanedNeedle,
-        });
-        cursor = relocatedEnd;
-      }
-    }
+    if (!cleanedNeedle || cleanedNeedle === span.text) continue;
+    const cleanedIdx = findNearestMatch(cleanedNeedle, span.start, cursor);
+    if (cleanedIdx < 0) continue;
+    const relocatedEnd = cleanedIdx + cleanedNeedle.length;
+    aligned.push({
+      ...span,
+      start: cleanedIdx,
+      end: relocatedEnd,
+      text: cleanedNeedle,
+    });
+    cursor = relocatedEnd;
   }
 
   return aligned.length > 0 ? aligned : undefined;
@@ -521,35 +666,25 @@ export async function connectUnifiedLiveBridge(
       options.onGuardrailEvent?.(event);
     },
   };
+  const wrapDirectBridge = <T extends SonioxLiveBridgeController>(
+    controller: T
+  ): T & LiveBinaryAudioControllerSurface =>
+    attachBinaryAudioSupport(controller, {
+      binaryAudio: binaryAudioRequested,
+      sampleRate: requestedInputSampleRate,
+      isClosed: () => isAborted(),
+    });
+
   if (modelSpec.pipeline === 'gemini-live-translate') {
-    return attachBinaryAudioSupport(
-      await connectGeminiLiveTranslateBridge(countedDirectOptions),
-      {
-        binaryAudio: binaryAudioRequested,
-        sampleRate: requestedInputSampleRate,
-        isClosed: () => isAborted(),
-      }
+    return wrapDirectBridge(
+      await connectGeminiLiveTranslateBridge(countedDirectOptions)
     );
   }
   if (modelSpec.pipeline === 'gemini-live-duplex') {
-    return attachBinaryAudioSupport(
-      await connectGeminiLiveDuplexBridge(countedDirectOptions),
-      {
-        binaryAudio: binaryAudioRequested,
-        sampleRate: requestedInputSampleRate,
-        isClosed: () => isAborted(),
-      }
-    );
+    return wrapDirectBridge(await connectGeminiLiveDuplexBridge(countedDirectOptions));
   }
   if (modelSpec.pipeline === 'gemini-live-native-full') {
-    return attachBinaryAudioSupport(
-      await connectGeminiLiveNativeBridge(countedDirectOptions),
-      {
-        binaryAudio: binaryAudioRequested,
-        sampleRate: requestedInputSampleRate,
-        isClosed: () => isAborted(),
-      }
-    );
+    return wrapDirectBridge(await connectGeminiLiveNativeBridge(countedDirectOptions));
   }
   if (modelSpec.pipeline === 'apple-offline') {
     throw new Error(
@@ -592,8 +727,12 @@ export async function connectUnifiedLiveBridge(
     const thVoiceId = sanitizeClonedVoiceId(
       options.thVoiceId ?? params.thVoiceId
     );
-    if (enVoiceId) persistentFaceToFaceVoices['f2f-partner'] = enVoiceId;
-    if (thVoiceId) persistentFaceToFaceVoices['f2f-th'] = thVoiceId;
+    if (enVoiceId) {
+      persistentFaceToFaceVoices[FACE_TO_FACE_PARTNER_SLOT] = enVoiceId;
+    }
+    if (thVoiceId) {
+      persistentFaceToFaceVoices[FACE_TO_FACE_TH_SLOT] = thVoiceId;
+    }
   }
   const enableSpeakerDiarization =
     gatheringMode || Boolean(params.enableSpeakerDiarization);
@@ -637,7 +776,6 @@ export async function connectUnifiedLiveBridge(
   const agentTextEndedTurns = new Set<number>();
   const clientPlaybackEndedTurnIds = new Set<number>();
   const clientProgressSeenTurns = new Set<number>();
-  const emittedAudioMsByTurn = new Map<number, number>();
   const serverCompletedTurnIds = new Set<number>();
   const agentTextCleanupTimers = new Map<
     number,
@@ -765,23 +903,22 @@ export async function connectUnifiedLiveBridge(
     return { enabled: defaultSplitOnSpeakerChange, allLanes: false };
   };
 
+  const resolveDevVoiceForTargetLang = (targetLang: LanguageCode): string =>
+    targetLang === 'th'
+      ? devConfig.ttsVoiceEnToTh
+      : devConfig.ttsVoiceThToPartner;
+
   const resolveGeminiVoiceOverride = (
     targetLang: LanguageCode
   ): GeminiTtsVoice | undefined => {
-    const raw =
-      targetLang === 'th'
-        ? devConfig.ttsVoiceEnToTh
-        : devConfig.ttsVoiceThToPartner;
+    const raw = resolveDevVoiceForTargetLang(targetLang);
     return raw !== 'auto' && isGeminiTtsVoice(raw) ? raw : undefined;
   };
 
   const resolveSonioxVoiceOverride = (
     targetLang: LanguageCode
   ): SonioxTtsVoice | undefined => {
-    const raw =
-      targetLang === 'th'
-        ? devConfig.ttsVoiceEnToTh
-        : devConfig.ttsVoiceThToPartner;
+    const raw = resolveDevVoiceForTargetLang(targetLang);
     return raw !== 'auto' && isSonioxTtsVoice(raw) ? raw : undefined;
   };
 
@@ -797,6 +934,18 @@ export async function connectUnifiedLiveBridge(
           sampleRate: inputSampleRate,
         })
       : null;
+  const hasCleanVoiceWindow = (
+    turn: CompletedSonioxTurn
+  ): turn is CompletedSonioxTurn &
+    Required<
+      Pick<CompletedSonioxTurn, 'turnStartMs' | 'turnEndMs' | 'durationMs'>
+    > =>
+    pcmRingBuffer !== null &&
+    typeof turn.turnStartMs === 'number' &&
+    typeof turn.turnEndMs === 'number' &&
+    typeof turn.durationMs === 'number' &&
+    turn.durationMs >= CLEAN_VOICE_MIN_DURATION_MS &&
+    (turn.avgConfidence ?? 1) >= CLEAN_VOICE_MIN_CONFIDENCE;
   const speakerRegistry = gatheringMode
     ? new GatheringSpeakerRegistry({
         ...(effectiveMaxClonedSpeakers !== undefined
@@ -870,21 +1019,24 @@ export async function connectUnifiedLiveBridge(
     }
   };
 
-  const clearAllAgentTextState = (): void => {
+  const clearAllAgentTextCleanupTimers = (): void => {
     for (const timer of agentTextCleanupTimers.values()) {
       clearTimeout(timer);
     }
     agentTextCleanupTimers.clear();
+  };
+
+  const clearAllAgentTextState = (): void => {
+    clearAllAgentTextCleanupTimers();
     agentTextSentCharsByTurn.clear();
     clientPlaybackEndedTurnIds.clear();
     clientProgressSeenTurns.clear();
-    emittedAudioMsByTurn.clear();
   };
 
   const markAgentTextEnded = (turnId: number): void => {
     agentTextEndedTurns.delete(turnId);
     agentTextEndedTurns.add(turnId);
-    while (agentTextEndedTurns.size > 256) {
+    while (agentTextEndedTurns.size > TURN_ID_RETENTION_LIMIT) {
       const oldest = agentTextEndedTurns.values().next().value;
       if (oldest === undefined) break;
       agentTextEndedTurns.delete(oldest);
@@ -907,14 +1059,10 @@ export async function connectUnifiedLiveBridge(
       clearAgentTextTimer(id);
       markAgentTextEnded(id);
     }
-    for (const timer of agentTextCleanupTimers.values()) {
-      clearTimeout(timer);
-    }
-    agentTextCleanupTimers.clear();
+    clearAllAgentTextCleanupTimers();
     agentTextSentCharsByTurn.clear();
     clientPlaybackEndedTurnIds.clear();
     clientProgressSeenTurns.clear();
-    emittedAudioMsByTurn.clear();
     if (openIds.length > 0) {
       sendAgentText('', true);
     }
@@ -942,7 +1090,6 @@ export async function connectUnifiedLiveBridge(
     }
     clientPlaybackEndedTurnIds.delete(turnId);
     clientProgressSeenTurns.delete(turnId);
-    emittedAudioMsByTurn.delete(turnId);
     serverCompletedTurnIds.delete(turnId);
     turnOutputTextById.delete(turnId);
   };
@@ -1002,33 +1149,10 @@ export async function connectUnifiedLiveBridge(
       (typeof event.text === 'string' && event.text) ||
       '';
     const sentChars = agentTextSentCharsByTurn.get(turnId) ?? 0;
-    let playedChars: number;
-    if (typeof event.characterIndex === 'number' && Number.isFinite(event.characterIndex)) {
-      playedChars = Math.max(0, Math.min(text.length, Math.round(event.characterIndex)));
-    } else if (
-      typeof event.playedMs === 'number' &&
-      Number.isFinite(event.playedMs) &&
-      typeof event.durationMs === 'number' &&
-      event.durationMs > 0 &&
-      text.length > 0
-    ) {
-      playedChars = Math.max(
-        0,
-        Math.min(text.length, Math.round((event.playedMs / event.durationMs) * text.length))
-      );
-    } else {
-      playedChars = sentChars;
-    }
+    const playedChars = resolvePlayedCharacterCount(text, event, sentChars);
     // Tiny 80ms lookahead max: feed agent_text only up to confirmed/near-current
     // playback so Soniox never swallows real Thai quick replies inside STT.
-    const durationMs =
-      typeof event.durationMs === 'number' && event.durationMs > 0
-        ? event.durationMs
-        : Math.max(250, text.length * 55);
-    const lookaheadChars = Math.max(1, Math.ceil((text.length * 80) / durationMs));
-    const targetChars = event.audioEnded
-      ? text.length
-      : Math.min(text.length, playedChars + lookaheadChars);
+    const targetChars = resolveAgentTextTargetChars(text, event, playedChars);
     if (text && targetChars > sentChars) {
       const chunk = text.slice(sentChars, targetChars);
       if (chunk) {
@@ -1098,71 +1222,9 @@ export async function connectUnifiedLiveBridge(
     provider: 'gemini' | 'anthropic' | 'openrouter'
   ) => {
     if (closed || isAborted()) return;
-    const errMsg =
-      err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-    if (provider === 'openrouter') {
-      if (/GEMINI_API_KEY|\bGemini\b/i.test(errMsg)) {
-        return;
-      }
-      if (/OPENROUTER_API_KEY is not configured/i.test(errMsg)) {
-        options.onRuntimeError(
-          'Translation service is not configured on this server (missing OPENROUTER_API_KEY).'
-        );
-      } else if (
-        /OpenRouter.*(?:credit balance|insufficient.?credits|spend limit|\b402\b)|insufficient.?credits/i.test(
-          errMsg
-        )
-      ) {
-        options.onRuntimeError(
-          'OpenRouter API credit balance or spend limit reached. Please check your OpenRouter billing settings.'
-        );
-      } else if (/invalid_request_error/i.test(errMsg)) {
-        return;
-      } else if (
-        /OpenRouter.*(?:authentication|permission|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|bearer|token|credentials)|user not found)|OpenRouter API \((?:401|403)\b/i.test(
-          errMsg
-        )
-      ) {
-        options.onRuntimeError(
-          'OpenRouter API access was rejected. Please verify OPENROUTER_API_KEY in Settings > Secrets.'
-        );
-      }
-      return;
-    }
-    if (provider === 'anthropic') {
-      if (/GEMINI_API_KEY|\bGemini\b/i.test(errMsg)) {
-        return;
-      }
-      if (/ANTHROPIC_API_KEY is not configured/i.test(errMsg)) {
-        options.onRuntimeError(
-          'Translation service is not configured on this server (missing ANTHROPIC_API_KEY).'
-        );
-      } else if (/credit balance|spend limit/i.test(errMsg)) {
-        options.onRuntimeError(
-          'Anthropic API credit balance or spend limit reached. Please check your Anthropic billing settings.'
-        );
-      } else if (/invalid_request_error/i.test(errMsg)) {
-        return;
-      } else if (
-        /Anthropic.*(?:authentication_error|permission_error|\b401\b|\b403\b|rejected|unauthorized|invalid.*(?:api.?key|x-api-key|bearer|token|credentials))|authentication_error|permission_error|invalid.*(?:x-api-key|bearer)/i.test(
-          errMsg
-        )
-      ) {
-        options.onRuntimeError(
-          'Anthropic API access was rejected. Please verify ANTHROPIC_API_KEY in Settings > Secrets.'
-        );
-      }
-      return;
-    }
-
-    if (/GEMINI_API_KEY is not configured/i.test(errMsg)) {
-      options.onRuntimeError(
-        'Translation service is not configured on this server (missing GEMINI_API_KEY).'
-      );
-    } else if (/API_KEY_INVALID|PERMISSION_DENIED|\b401\b|\b403\b/i.test(errMsg)) {
-      options.onRuntimeError(
-        'Gemini API access was rejected. Please verify GEMINI_API_KEY in Settings > Secrets.'
-      );
+    const message = resolveProviderAuthConfigErrorMessage(err, provider);
+    if (message !== null) {
+      options.onRuntimeError(message);
     }
   };
 
@@ -1194,14 +1256,14 @@ export async function connectUnifiedLiveBridge(
     return sonioxTtsClient;
   };
 
-  const clearFinalizeTimer = () => {
+  const clearFinalizeTimer = (): void => {
     if (finalizeTimer) {
       clearTimeout(finalizeTimer);
       finalizeTimer = null;
     }
   };
 
-  const clearProvisionalStateForTurn = (turnId: number) => {
+  const clearProvisionalStateForTurn = (turnId: number): void => {
     for (const [key, state] of provisionalStateByKey.entries()) {
       if (state.turnId === turnId) {
         if (state.timer) clearTimeout(state.timer);
@@ -1210,7 +1272,7 @@ export async function connectUnifiedLiveBridge(
     }
   };
 
-  const clearAllProvisionalState = () => {
+  const clearAllProvisionalState = (): void => {
     for (const state of provisionalStateByKey.values()) {
       if (state.timer) clearTimeout(state.timer);
     }
@@ -1339,7 +1401,7 @@ export async function connectUnifiedLiveBridge(
       if (lane) existing.lane = lane;
     } else {
       recentSpokenOutputs.push({ turnId, text: clean, at: now, ...(lane ? { lane } : {}) });
-      while (recentSpokenOutputs.length > 4) {
+      while (recentSpokenOutputs.length > RECENT_SPOKEN_OUTPUT_LIMIT) {
         recentSpokenOutputs.shift();
       }
     }
@@ -1402,7 +1464,6 @@ export async function connectUnifiedLiveBridge(
       const turnSttLagMs =
         storedTelemetry?.sttLagMs ??
         Math.round(sttSessionRef?.getCurrentSttLagMs?.() ?? 0);
-      const effectiveDropReason: string | null = turnDropReason;
       const sttLangHist = (usageStats.sttLangHist ??= {});
       if (sourceLang) {
         sttLangHist[sourceLang] = (sttLangHist[sourceLang] ?? 0) + 1;
@@ -1454,7 +1515,7 @@ export async function connectUnifiedLiveBridge(
         sttLagMs: turnSttLagMs,
         empty: Boolean(empty),
         guardrail: turnGuardrailReason ?? null,
-        dropReason: effectiveDropReason,
+        dropReason: turnDropReason,
         echoDrop,
         aec: currentAecActive,
         clauseSeals: turnClauseSeals,
@@ -1476,7 +1537,6 @@ export async function connectUnifiedLiveBridge(
       clearProvisionalStateForTurn(turnId);
       cancelledAudioTurnIds.delete(turnId);
       clientProgressSeenTurns.delete(turnId);
-      emittedAudioMsByTurn.delete(turnId);
       // Streaming TTS often finishes generating before the client finishes playing it.
       // Keep an open agent_text segment paced by playback_progress until audioEnded, then
       // clean up; a safety timer closes it if the client's audioEnded frame is lost.
@@ -1523,7 +1583,7 @@ export async function connectUnifiedLiveBridge(
           typeof storedTelemetry?.e2eMs === 'number'
             ? storedTelemetry.e2eMs
             : null,
-        dropReason: effectiveDropReason,
+        dropReason: turnDropReason,
         echoDrop,
         guardrail: turnGuardrailReason ?? null,
         sttFinalLagMs: turnSttLagMs,
@@ -1612,9 +1672,9 @@ export async function connectUnifiedLiveBridge(
     );
   };
 
-  const emitTurnComplete = (empty: boolean | undefined, turnId: number) => {
+  const emitTurnComplete = (empty: boolean | undefined, turnId: number): void => {
     serverCompletedTurnIds.add(turnId);
-    while (serverCompletedTurnIds.size > 256) {
+    while (serverCompletedTurnIds.size > TURN_ID_RETENTION_LIMIT) {
       const oldest = serverCompletedTurnIds.values().next().value;
       if (oldest === undefined) break;
       serverCompletedTurnIds.delete(oldest);
@@ -1622,8 +1682,8 @@ export async function connectUnifiedLiveBridge(
     audioSequencer.complete(turnId, empty);
   };
 
-  const pruneCancelledTurnIds = () => {
-    while (cancelledAudioTurnIds.size > 32) {
+  const pruneCancelledTurnIds = (): void => {
+    while (cancelledAudioTurnIds.size > CANCELLED_AUDIO_TURN_ID_LIMIT) {
       const oldest = cancelledAudioTurnIds.values().next().value;
       if (oldest === undefined) break;
       cancelledAudioTurnIds.delete(oldest);
@@ -1701,8 +1761,7 @@ export async function connectUnifiedLiveBridge(
           ) || faceToFaceVoiceTracker?.hasActiveOrPendingClones()
       ),
     resolveFaceToFaceClonedVoice: (sourceLang) => {
-      const slot: FaceToFaceVoiceSlot =
-        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      const slot = faceToFaceSlotForSourceLang(sourceLang);
       return (
         persistentFaceToFaceVoices[slot] ??
         faceToFaceVoiceTracker?.getClonedVoiceId(slot)
@@ -1710,7 +1769,7 @@ export async function connectUnifiedLiveBridge(
     },
     resolveFaceToFaceMatchedVoice: (sourceLang) =>
       faceToFacePresetMatcher?.getMatchedVoice(
-        sourceLang === 'th' ? 'f2f-th' : 'f2f-partner'
+        faceToFaceSlotForSourceLang(sourceLang)
       ),
     contextTracker,
     audioSequencer,
@@ -1779,11 +1838,9 @@ export async function connectUnifiedLiveBridge(
     reserveLaneFirstAudioBarrier,
   };
 
-  const translator: LiveTurnTranslator =
-    modelSpec.pipeline === 'soniox-direct' ||
-    modelSpec.pipeline === 'soniox-gemini-polish'
-      ? createSonioxDirectTurnTranslator(host, options)
-      : modelSpec.pipeline === 'gemini-live-native'
+  const translator: LiveTurnTranslator = isSonioxDirectOrPolish
+    ? createSonioxDirectTurnTranslator(host, options)
+    : modelSpec.pipeline === 'gemini-live-native'
       ? createGeminiLiveSlotTranslator(host, options)
       : createLlmTurnTranslator(host, options);
 
@@ -1855,8 +1912,7 @@ export async function connectUnifiedLiveBridge(
         ? { languageHintsStrict: devConfig.languageHintsStrict }
         : {}),
     };
-    return modelSpec.pipeline === 'soniox-direct' ||
-      modelSpec.pipeline === 'soniox-gemini-polish'
+    return isSonioxDirectOrPolish
       ? buildSonioxFastStartConfig(cfgParams)
       : buildSonioxLiveStartConfig(cfgParams);
   };
@@ -1890,20 +1946,9 @@ export async function connectUnifiedLiveBridge(
       buildGeminiSessionHints: () => {
         const glossary = parseGlossaryTerms(currentSessionGlossary || '');
         const vocab = currentSpeakerMemory.vocabulary ?? [];
-        const seen = new Set<string>();
-        const customVocabulary: string[] = [];
-        for (const term of [...glossary, ...vocab]) {
-          const clean = typeof term === 'string' ? term.trim() : '';
-          if (!clean) continue;
-          const key = clean.toLowerCase();
-          if (seen.has(key)) continue;
-          seen.add(key);
-          customVocabulary.push(clean);
-          if (customVocabulary.length >= 1000) break;
-        }
         return {
           languageCodes: geminiLanguageCodes,
-          customVocabulary,
+          customVocabulary: buildGeminiCustomVocabulary([...glossary, ...vocab]),
         };
       },
     });
@@ -1917,6 +1962,39 @@ export async function connectUnifiedLiveBridge(
     translator.dispose();
     throw setupErr;
   }
+
+  const markEchoDrop = (turnId: number): void => {
+    if (!echoDroppedTurnIds.has(turnId)) {
+      echoDroppedTurnIds.add(turnId);
+      usageStats.echoDrops += 1;
+    }
+  };
+
+  const emitDroppedTurnTelemetry = (
+    turn: CompletedSonioxTurn,
+    turnId: number,
+    dropReason: string,
+    timestamp?: number
+  ): void => {
+    const sttRegion = getCurrentSttRegion();
+    emitTurnTelemetry({
+      turnId,
+      sttBackend: effectiveStt,
+      ...(sttRegion ? { sttRegion } : {}),
+      dropReason,
+      ...(typeof turn.rawAvgConfidence === 'number'
+        ? { rawAvgConfidence: turn.rawAvgConfidence }
+        : {}),
+      ...(typeof turn.avgConfidence === 'number'
+        ? { calibratedConfidence: turn.avgConfidence }
+        : {}),
+      ...(typeof turn.durationMs === 'number'
+        ? { turnDurationMs: turn.durationMs }
+        : {}),
+      sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
+      timestamp: timestamp ?? Date.now(),
+    });
+  };
 
   const faceToFaceMaxClones =
     devOverrides.maxClonedSpeakers !== undefined
@@ -2174,25 +2252,7 @@ export async function connectUnifiedLiveBridge(
       console.info(
         `[UnifiedLiveBridge] Dropped turn ${turnId} (${lane ?? 'all'}, ${cleanedOriginal.length} chars, conf=${confLabel}, reason=${dropReason}).`
       );
-      emitTurnTelemetry({
-        turnId,
-        sttBackend: effectiveStt,
-        ...(getCurrentSttRegion()
-          ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
-          : {}),
-        dropReason,
-        ...(typeof turn.rawAvgConfidence === 'number'
-          ? { rawAvgConfidence: turn.rawAvgConfidence }
-          : {}),
-        ...(typeof turn.avgConfidence === 'number'
-          ? { calibratedConfidence: turn.avgConfidence }
-          : {}),
-        ...(typeof turn.durationMs === 'number'
-          ? { turnDurationMs: turn.durationMs }
-          : {}),
-        sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
-        timestamp: now,
-      });
+      emitDroppedTurnTelemetry(turn, turnId, dropReason, now);
       translator.onTurnDropped?.(lane, turnId);
       if (!closed && !isAborted()) {
         emitTurnComplete(true, turnId);
@@ -2224,7 +2284,8 @@ export async function connectUnifiedLiveBridge(
         const withinAcousticEchoWindow =
           isPlaybackActiveNow(now) ||
           echoTracker.isEchoRisk('all', now) ||
-          (lastPlaybackEndAt > 0 && now - lastPlaybackEndAt <= 800);
+          (lastPlaybackEndAt > 0 &&
+            now - lastPlaybackEndAt <= POST_PLAYBACK_ECHO_WINDOW_MS);
         if (!withinAcousticEchoWindow) {
           continue;
         }
@@ -2245,10 +2306,7 @@ export async function connectUnifiedLiveBridge(
             targetLang: langs.targetLang,
             echoFiltered: true,
           });
-          if (!echoDroppedTurnIds.has(turnId)) {
-            echoDroppedTurnIds.add(turnId);
-            usageStats.echoDrops += 1;
-          }
+          markEchoDrop(turnId);
           engageSimultaneousEchoHold(now);
           emitHealthEvent({
             code: 'echo_leak',
@@ -2257,25 +2315,7 @@ export async function connectUnifiedLiveBridge(
               'Speaker echo detected — switching to safer echo protection.',
             detail: `turn=${turnId} matchedTurn=${prevSpoken.turnId} elapsedMs=${Math.max(0, now - prevSpoken.at)}`,
           });
-          emitTurnTelemetry({
-            turnId,
-            sttBackend: effectiveStt,
-            ...(getCurrentSttRegion()
-              ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
-              : {}),
-            dropReason: 'echo-oscillation',
-            ...(typeof turn.rawAvgConfidence === 'number'
-              ? { rawAvgConfidence: turn.rawAvgConfidence }
-              : {}),
-            ...(typeof turn.avgConfidence === 'number'
-              ? { calibratedConfidence: turn.avgConfidence }
-              : {}),
-            ...(typeof turn.durationMs === 'number'
-              ? { turnDurationMs: turn.durationMs }
-              : {}),
-            sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
-            timestamp: now,
-          });
+          emitDroppedTurnTelemetry(turn, turnId, 'echo-oscillation', now);
           translator.onTurnDropped?.(lane, turnId);
           if (!closed && !isAborted()) {
             emitTurnComplete(true, turnId);
@@ -2311,11 +2351,7 @@ export async function connectUnifiedLiveBridge(
 
       if (
         pcmRingBuffer &&
-        typeof turn.turnStartMs === 'number' &&
-        typeof turn.turnEndMs === 'number' &&
-        typeof turn.durationMs === 'number' &&
-        turn.durationMs >= 700 &&
-        (turn.avgConfidence ?? 1) >= 0.65
+        hasCleanVoiceWindow(turn)
       ) {
         const cleanSlice = pcmRingBuffer.extractCleanRange(
           turn.turnStartMs,
@@ -2366,14 +2402,9 @@ export async function connectUnifiedLiveBridge(
       faceToFaceAutoClone &&
       faceToFaceVoiceTracker &&
       pcmRingBuffer &&
-      typeof turn.turnStartMs === 'number' &&
-      typeof turn.turnEndMs === 'number' &&
-      typeof turn.durationMs === 'number' &&
-      turn.durationMs >= 700 &&
-      (turn.avgConfidence ?? 1) >= 0.65
+      hasCleanVoiceWindow(turn)
     ) {
-      const slot: FaceToFaceVoiceSlot =
-        langs.sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      const slot = faceToFaceSlotForSourceLang(langs.sourceLang);
       if (!persistentFaceToFaceVoices[slot]) {
         const cleanSlice = pcmRingBuffer.extractCleanRange(
           turn.turnStartMs,
@@ -2405,14 +2436,9 @@ export async function connectUnifiedLiveBridge(
       faceToFaceVoiceAutoMatch &&
       faceToFacePresetMatcher &&
       pcmRingBuffer &&
-      typeof turn.turnStartMs === 'number' &&
-      typeof turn.turnEndMs === 'number' &&
-      typeof turn.durationMs === 'number' &&
-      turn.durationMs >= 700 &&
-      (turn.avgConfidence ?? 1) >= 0.65
+      hasCleanVoiceWindow(turn)
     ) {
-      const slot: FaceToFaceVoiceSlot =
-        langs.sourceLang === 'th' ? 'f2f-th' : 'f2f-partner';
+      const slot = faceToFaceSlotForSourceLang(langs.sourceLang);
       const hasCloneForSlot =
         Boolean(persistentFaceToFaceVoices[slot]) ||
         Boolean(faceToFaceVoiceTracker?.getClonedVoiceId(slot));
@@ -2574,7 +2600,7 @@ export async function connectUnifiedLiveBridge(
             !isForeignOrNoiseHallucination(cleanCommitted, params.partnerLang)
           ) {
             const laneId: SonioxLaneId = lane ?? 'all';
-            const windowStart = Math.max(0, now - 6_000);
+            const windowStart = Math.max(0, now - BARGE_IN_ECHO_WINDOW_MS);
             const matchesEcho = devConfig.echoGuardEnabled
               ? echoTracker.echoScore('all', cleanCommitted, windowStart) >=
                   devConfig.bargeInMaxEchoScore ||
@@ -2624,33 +2650,12 @@ export async function connectUnifiedLiveBridge(
           ...(langs ?? {}),
           echoFiltered: true,
         });
-        if (!echoDroppedTurnIds.has(turnId)) {
-          echoDroppedTurnIds.add(turnId);
-          usageStats.echoDrops += 1;
-        }
+        markEchoDrop(turnId);
         translator.onEchoDropped?.(lane, turnId);
         console.info(
           `[UnifiedLiveBridge] Dropped speaker echo (${lane}, turn ${turnId}, ${turn.text.length} chars).`
         );
-        emitTurnTelemetry({
-          turnId,
-          sttBackend: effectiveStt,
-          ...(getCurrentSttRegion()
-            ? { sttRegion: getCurrentSttRegion() as SonioxRegion }
-            : {}),
-          dropReason: 'echo',
-          ...(typeof turn.rawAvgConfidence === 'number'
-            ? { rawAvgConfidence: turn.rawAvgConfidence }
-            : {}),
-          ...(typeof turn.avgConfidence === 'number'
-            ? { calibratedConfidence: turn.avgConfidence }
-            : {}),
-          ...(typeof turn.durationMs === 'number'
-            ? { turnDurationMs: turn.durationMs }
-            : {}),
-          sttLagMs: Math.round(sttSession.getCurrentSttLagMs()),
-          timestamp: Date.now(),
-        });
+        emitDroppedTurnTelemetry(turn, turnId, 'echo');
         // In manual mode, if captions were held during playback drain and dropped as echo,
         // SonioxLanguageLaneRouter skips onEmptyTurnComplete; settle turnId cleanly so the
         // client's finishing-turn wait never stalls. In auto mode, an unheld dropped caption
@@ -2758,7 +2763,7 @@ export async function connectUnifiedLiveBridge(
     }
   };
 
-  const handleSonioxMessage = (msg: SonioxStreamMessage) => {
+  const handleSonioxMessage = (msg: SonioxStreamMessage): void => {
     if (closed || isAborted()) return;
     if (translator.handleRawSttMessage) {
       translator.handleRawSttMessage(msg, pushOriginalSonioxMessage);
@@ -2767,7 +2772,7 @@ export async function connectUnifiedLiveBridge(
     pushOriginalSonioxMessage(msg);
   };
 
-  const flushRouterBeforeSocketSwap = () => {
+  const flushRouterBeforeSocketSwap = (): void => {
     clearFinalizeTimer();
     const shouldEmitEmpty = awaitingFinalizeAck && awaitingFinalizeEmitEmpty;
     awaitingFinalizeAck = false;
@@ -2782,7 +2787,7 @@ export async function connectUnifiedLiveBridge(
   };
 
   let sessionCountersEmitted = false;
-  const emitSessionCountersOnce = () => {
+  const emitSessionCountersOnce = (): void => {
     if (sessionCountersEmitted) return;
     sessionCountersEmitted = true;
     recordUsageSessionCounters(telemetrySid, usageStats);
@@ -2792,7 +2797,7 @@ export async function connectUnifiedLiveBridge(
     });
   };
 
-  const cleanupAll = () => {
+  const cleanupAll = (): void => {
     emitSessionCountersOnce();
     clearFinalizeTimer();
     if (simultaneousEchoResumeTimer) {
@@ -3064,13 +3069,9 @@ export async function connectUnifiedLiveBridge(
         }
         clientPlaybackEndedTurnIds.delete(turnId);
         clientProgressSeenTurns.delete(turnId);
-        emittedAudioMsByTurn.delete(turnId);
         serverCompletedTurnIds.delete(turnId);
       } else {
-        for (const timer of agentTextCleanupTimers.values()) {
-          clearTimeout(timer);
-        }
-        agentTextCleanupTimers.clear();
+        clearAllAgentTextCleanupTimers();
         let hasOpenAgentTextSegment = false;
         for (const id of agentTextSentCharsByTurn.keys()) {
           if (!agentTextEndedTurns.has(id)) {
@@ -3085,7 +3086,6 @@ export async function connectUnifiedLiveBridge(
         agentTextEndedTurns.clear();
         clientPlaybackEndedTurnIds.clear();
         clientProgressSeenTurns.clear();
-        emittedAudioMsByTurn.clear();
         serverCompletedTurnIds.clear();
       }
       translator.onCancelPlayback(turnId);
@@ -3225,14 +3225,12 @@ export async function connectUnifiedLiveBridge(
         currentAecActive = update.aecActive;
         if (changed) {
           usageStats.aecFlips += 1;
-        }
-        if (changed) {
           simultaneousStateChanged = true;
-        }
-        if (changed && !currentAecActive) {
-          console.info(
-            '[UnifiedLiveBridge] Client reported AEC inactive; maintaining strict server-side echo protection.'
-          );
+          if (!currentAecActive) {
+            console.info(
+              '[UnifiedLiveBridge] Client reported AEC inactive; maintaining strict server-side echo protection.'
+            );
+          }
         }
       }
       if (simultaneousStateChanged) {
@@ -3325,7 +3323,8 @@ export async function connectUnifiedLiveBridge(
         sonioxTtsClient.setPcmCoalesceMaxWaitMs(
           devOverrides.ttsPcmCoalesceMaxWaitMs !== undefined
             ? devConfig.ttsPcmCoalesceMaxWaitMs
-            : options.ttsPcmCoalesceMaxWaitMs ?? 60
+            : options.ttsPcmCoalesceMaxWaitMs ??
+              DEFAULT_TTS_PCM_COALESCE_MAX_WAIT_MS
         );
       }
 
