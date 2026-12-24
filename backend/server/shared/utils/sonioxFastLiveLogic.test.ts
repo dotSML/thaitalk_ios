@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_SIMULTANEOUS_MIN_START_CHARS,
+  FAST_ECHO_SUPPRESS_WINDOW_MS,
   FAST_IDLE_PENDING_STALE_MS,
   FAST_MANUAL_FINALIZE_MAX_SETTLE_MS,
   FAST_MANUAL_FINALIZE_SETTLE_MS,
@@ -1042,4 +1043,560 @@ test('FastLiveTranslationCoordinator keeps a brief recently-flushed turn slot ac
     targetLang: 'th',
   });
   assert.deepEqual(h.events, ['out:1:ครับ']);
+});
+
+test('parseSonioxTtsServerMessage tolerates malformed root/nested timestamps, invalid fields, and empty values', () => {
+  for (const raw of ['', 'null', '[]', '"text"', '123', 'true', '{bad']) {
+    assert.equal(parseSonioxTtsServerMessage(raw), null, `raw=${raw}`);
+  }
+
+  const defaults = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      stream_id: 42,
+      audio: '',
+      audio_end: 'true',
+      terminated: 1,
+      error_code: null,
+      error_type: '   ',
+      error_message: 123,
+      timestamps: { character_start_times_seconds: [0] },
+    })
+  );
+  assert.ok(defaults);
+  assert.equal(defaults.streamId, '');
+  assert.equal(defaults.audio, undefined);
+  assert.equal(defaults.audioEnd, false);
+  assert.equal(defaults.terminated, false);
+  assert.equal(defaults.errorCode, undefined);
+  assert.equal(defaults.errorType, undefined);
+  assert.equal(defaults.errorMessage, undefined);
+  // Root timestamps are absent, so the nested valid start array is still picked up.
+  assert.deepEqual(defaults.characterStartTimesSeconds, [0]);
+  assert.equal('characterEndTimesSeconds' in defaults, false);
+
+  const errors = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      stream_id: 's1',
+      audio: 'QUJD',
+      error_code: 0,
+      error_type: '  invalid_stream_state  ',
+      error_message: '  duplicate stream  ',
+    })
+  );
+  assert.equal(errors?.errorCode, 0);
+  assert.equal(errors?.errorType, 'invalid_stream_state');
+  assert.equal(errors?.errorMessage, 'duplicate stream');
+  const nonFiniteError = parseSonioxTtsServerMessage(
+    '{"error_code":1e999,"error_type":5,"error_message":"x","stream_id":"s"}'
+  );
+  assert.equal(nonFiniteError?.errorCode, undefined);
+  assert.equal(nonFiniteError?.errorType, undefined);
+  assert.equal(nonFiniteError?.errorMessage, 'x');
+
+  // Root timestamp arrays win over nested values; mixed entries filter to finite numbers.
+  const mixedRoot = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      stream_id: 's2',
+      character_start_times_seconds: [0, 'bad', null, true, 0.25, -1],
+      character_end_times_seconds: [],
+      timestamps: {
+        character_start_times_seconds: [9],
+        character_end_times_seconds: [9],
+      },
+    })
+  );
+  assert.deepEqual(mixedRoot?.characterStartTimesSeconds, [0, 0.25, -1]);
+  assert.equal(mixedRoot?.characterEndTimesSeconds, undefined);
+
+  // Null root timestamp falls back to nested, while malformed root type blocks fallback.
+  const nullRoot = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      character_start_times_seconds: null,
+      timestamps: {
+        character_start_times_seconds: [0.1, 0.2],
+        character_end_times_seconds: [0.2, 0.3],
+      },
+    })
+  );
+  assert.deepEqual(nullRoot?.characterStartTimesSeconds, [0.1, 0.2]);
+  assert.deepEqual(nullRoot?.characterEndTimesSeconds, [0.2, 0.3]);
+  const badRoot = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      character_start_times_seconds: [],
+      timestamps: {
+        character_start_times_seconds: [0.1],
+      },
+    })
+  );
+  assert.equal(badRoot?.characterStartTimesSeconds, undefined);
+
+  // Invalid nested timestamp containers are ignored without throwing.
+  const nestedArray = parseSonioxTtsServerMessage(
+    JSON.stringify({ timestamps: [1, 2], character_end_times_seconds: [0.5] })
+  );
+  assert.deepEqual(nestedArray?.characterEndTimesSeconds, [0.5]);
+  const nestedNoise = parseSonioxTtsServerMessage(
+    JSON.stringify({
+      timestamps: {
+        character_start_times_seconds: ['x', null],
+        character_end_times_seconds: [],
+      },
+    })
+  );
+  assert.equal(nestedNoise?.characterStartTimesSeconds, undefined);
+  assert.equal(nestedNoise?.characterEndTimesSeconds, undefined);
+});
+
+test('segmentSonioxFastFrameTokens handles multi-boundary bursts, non-final leading translations, and empty-text tokens', () => {
+  // After a boundary, finalized translations attach to the pre-boundary segment; a second
+  // boundary then flushes a separate bare-boundary segment carrying post-boundary translations.
+  const doubleBoundary = segmentSonioxFastFrameTokens(
+    [
+      { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+      { text: '<end>', is_final: true },
+      {
+        text: 'สวัสดี',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      { text: '<end>', is_final: true },
+      {
+        text: 'บาย',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+    ],
+    'en',
+    true
+  );
+  assert.equal(doubleBoundary.segments.length, 2);
+  assert.equal(
+    doubleBoundary.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    'Hello<end>'
+  );
+  assert.deepEqual(doubleBoundary.segments[0]?.activeSpeechLanes, ['partner']);
+  assert.equal(
+    doubleBoundary.segments[0]?.finalizedTranslationsByLane.get('partner'),
+    'สวัสดี'
+  );
+  assert.equal(
+    doubleBoundary.segments[1]?.originalTokens.map((t) => t.text).join(''),
+    '<end>'
+  );
+  assert.deepEqual(doubleBoundary.segments[1]?.activeSpeechLanes, []);
+  assert.equal(
+    doubleBoundary.segments[1]?.finalizedTranslationsByLane.get('partner'),
+    'บาย'
+  );
+
+  // Consecutive boundaries without an in-between translation stay glued in one segment.
+  const glued = segmentSonioxFastFrameTokens(
+    [
+      { text: 'Hello', is_final: true, language: 'en', translation_status: 'original' },
+      { text: '<end>', is_final: true },
+      {
+        text: 'ยังไม่จบ',
+        is_final: false,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      { text: '<end>', is_final: true },
+      { text: 'Next', is_final: true, language: 'en', translation_status: 'original' },
+    ],
+    'en',
+    true
+  );
+  assert.equal(glued.segments.length, 2);
+  assert.equal(
+    glued.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    'Hello<end><end>'
+  );
+  assert.equal(glued.segments[0]?.finalizedTranslationsByLane.size, 0);
+  assert.equal(
+    glued.segments[1]?.originalTokens.map((t) => t.text).join(''),
+    'Next'
+  );
+
+  // Leading finalized translation before a boundary stays with the boundary segment's
+  // originals; non-speech punctuation after boundary forms an activeSpeechLanes-empty segment.
+  const leadingBeforeBoundary = segmentSonioxFastFrameTokens(
+    [
+      {
+        text: 'ครับ',
+        is_final: true,
+        language: 'th',
+        source_language: 'en',
+        translation_status: 'translation',
+      },
+      { text: '<end>', is_final: true },
+      { text: '...', is_final: true, translation_status: 'original' },
+    ],
+    'en',
+    false
+  );
+  assert.equal(leadingBeforeBoundary.segments.length, 2);
+  assert.equal(
+    leadingBeforeBoundary.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    '<end>'
+  );
+  assert.equal(
+    leadingBeforeBoundary.segments[0]?.finalizedTranslationsByLane.get('all'),
+    'ครับ'
+  );
+  assert.equal(
+    leadingBeforeBoundary.segments[1]?.originalTokens.map((t) => t.text).join(''),
+    '...'
+  );
+  assert.deepEqual(leadingBeforeBoundary.segments[1]?.activeSpeechLanes, []);
+
+  // Empty-text tokens are skipped entirely, including empty translation_status entries.
+  const emptyText = segmentSonioxFastFrameTokens(
+    [
+      { text: '', is_final: true, translation_status: 'original' },
+      { text: 'Hi', is_final: true, language: 'en', translation_status: 'original' },
+      { text: '', is_final: true, translation_status: 'translation' },
+    ],
+    'en',
+    true
+  );
+  assert.equal(emptyText.segments.length, 1);
+  assert.equal(
+    emptyText.segments[0]?.originalTokens.map((t) => t.text).join(''),
+    'Hi'
+  );
+});
+
+test('FastLiveTranslationCoordinator locks isIdle on unopened waiting dispatch, recent slot boundary, suppress expiry, active TTS echo cancel, and multi-lane flushAll/reset', () => {
+  // 1. Known quirk: dispatched turn awaiting first translation with ttsOpened=false reports idle.
+  const waiting = createCoordinatorHarness();
+  waiting.coordinator.noteInputEmitted('th', 3, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.equal(waiting.coordinator.isIdle(), false);
+  waiting.coordinator.onTurnDispatched({
+    laneId: 'th',
+    turnId: 3,
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.equal(waiting.coordinator.isIdle(), true);
+  waiting.advance(100);
+  waiting.coordinator.pushTranslationDelta('th', 'Hello', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.equal(waiting.coordinator.isIdle(), false);
+  waiting.advance(FAST_TRANSLATION_TRAILING_SETTLE_MS);
+  assert.equal(waiting.coordinator.isIdle(), true);
+
+  // 2. Recently-flushed slot survives exactly FAST_RECENTLY_FLUSHED_TURN_MS across reset, then expires.
+  const recent = createCoordinatorHarness();
+  recent.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  recent.coordinator.pushTranslationDelta('partner', 'Hi', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  recent.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  recent.coordinator.flushAll();
+  recent.coordinator.reset();
+  recent.events.length = 0;
+  recent.advance(FAST_RECENTLY_FLUSHED_TURN_MS);
+  recent.coordinator.pushTranslationDelta('partner', '!', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(recent.events, ['out:1:!']);
+  recent.advance(1);
+  recent.coordinator.pushTranslationDelta('partner', '?', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(recent.events, ['out:1:!']);
+
+  // 3. Echo suppress window discards deltas strictly before expiry, then recent slot opens at equality.
+  const suppress = createCoordinatorHarness();
+  suppress.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  suppress.coordinator.pushTranslationDelta('partner', 'Hi', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  suppress.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  suppress.coordinator.noteEchoDropped('partner');
+  suppress.events.length = 0;
+  suppress.advance(FAST_ECHO_SUPPRESS_WINDOW_MS - 1);
+  suppress.coordinator.pushTranslationDelta('partner', ' suppressed', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(suppress.events, []);
+  suppress.advance(1);
+  suppress.coordinator.pushTranslationDelta('partner', ' exposed', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(suppress.events, ['out:1: exposed']);
+
+  // 4. noteEchoDropped cancels an actively opened mid-turn TTS stream and clears state.
+  const activeTts = createCoordinatorHarness({ simultaneousEnabled: true });
+  activeTts.coordinator.noteInputEmitted('th', 5, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  activeTts.coordinator.pushTranslationDelta(
+    'th',
+    'Let us go to the market today, then',
+    { sourceLang: 'th', targetLang: 'en' }
+  );
+  assert.ok(
+    activeTts.events.some((e) => e.startsWith('tts-start:5:')),
+    `expected simultaneous TTS to open, got ${JSON.stringify(activeTts.events)}`
+  );
+  activeTts.coordinator.noteEchoDropped('th');
+  assert.ok(activeTts.events.includes('tts-cancel:5'));
+  assert.equal(activeTts.coordinator.isIdle(), true);
+
+  // 5. immediateFinalize empty wait timer settles empty exactly at FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS.
+  const emptyWait = createCoordinatorHarness();
+  emptyWait.coordinator.noteInputEmitted('all', 7, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  emptyWait.coordinator.onTurnDispatched({
+    laneId: 'all',
+    turnId: 7,
+    sourceLang: 'en',
+    targetLang: 'th',
+    immediateFinalize: true,
+  });
+  emptyWait.advance(FAST_MANUAL_FINALIZE_WAIT_EMPTY_MS - 1);
+  assert.deepEqual(emptyWait.events, []);
+  emptyWait.advance(1);
+  assert.deepEqual(emptyWait.events, ['empty:7']);
+
+  // 6. Multi-lane flushAll finishes every dispatched turn; reset preserves each recent slot briefly.
+  const multi = createCoordinatorHarness();
+  multi.coordinator.noteInputEmitted('partner', 1, {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  multi.coordinator.pushTranslationDelta('partner', 'Hi', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  multi.coordinator.onTurnDispatched({
+    laneId: 'partner',
+    turnId: 1,
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  multi.coordinator.noteInputEmitted('th', 2, {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  multi.coordinator.pushTranslationDelta('th', 'Hello', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  multi.coordinator.onTurnDispatched({
+    laneId: 'th',
+    turnId: 2,
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  multi.events.length = 0;
+  multi.coordinator.flushAll();
+  assert.deepEqual(multi.events, ['tts-finish:1:Hi', 'tts-finish:2:Hello']);
+  assert.equal(multi.coordinator.isIdle(), true);
+  multi.coordinator.reset();
+  multi.events.length = 0;
+  multi.coordinator.pushTranslationDelta('partner', ' again', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  multi.coordinator.pushTranslationDelta('th', ' more', {
+    sourceLang: 'th',
+    targetLang: 'en',
+  });
+  assert.deepEqual(multi.events, ['out:1: again', 'out:2: more']);
+  multi.advance(FAST_RECENTLY_FLUSHED_TURN_MS + 1);
+  multi.coordinator.pushTranslationDelta('partner', ' stale', {
+    sourceLang: 'en',
+    targetLang: 'th',
+  });
+  assert.deepEqual(multi.events, ['out:1: again', 'out:2: more']);
+});
+
+test('extractSimultaneousStartChunk custom minStartChars, decimal fallback split, and extended Thai cut markets', () => {
+  // Custom minStartChars enables fallback word-boundary streaming once reached.
+  assert.deepEqual(extractSimultaneousStartChunk('Hello world', 'en', 5), {
+    emit: 'Hello ',
+    remainder: 'world',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('Hello world', 'en', 5.9), {
+    emit: 'Hello ',
+    remainder: 'world',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('Hello world', 'en', 0), {
+    emit: '',
+    remainder: 'Hello world',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('Hello world', 'en', Number.NaN), {
+    emit: '',
+    remainder: 'Hello world',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('Hello world', 'en', -3), {
+    emit: '',
+    remainder: 'Hello world',
+  });
+
+  // Break exactly at the minimum threshold.
+  assert.deepEqual(extractSimultaneousStartChunk('abc de', 'en', 4), {
+    emit: 'abc ',
+    remainder: 'de',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('Hi,bye', 'en', 2), {
+    emit: 'Hi,',
+    remainder: 'bye',
+  });
+
+  // Early loop skips decimal points, but the custom-minStart fallback streaming splitter
+  // still breaks on the period, producing "3." / "14".
+  assert.deepEqual(extractSimultaneousStartChunk('3.14 km', 'en', 2), {
+    emit: '3.14 ',
+    remainder: 'km',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('3.14', 'en', 2), {
+    emit: '3.',
+    remainder: '14',
+  });
+  assert.deepEqual(extractSimultaneousStartChunk('3.14', 'en'), {
+    emit: '',
+    remainder: '3.14',
+  });
+
+  // Raising minStartChars raises thaiMaxChars floor: 30 -> max(42,36)=42.
+  const longThai = `${'ก'.repeat(41)}เกข`;
+  const thaiSplit = extractSimultaneousStartChunk(longThai, 'th', 30);
+  assert.equal(thaiSplit.emit, `${'ก'.repeat(41)}เก`);
+  assert.equal(thaiSplit.remainder, 'ข');
+});
+
+test('isInvalidFastTranslationFinal enforces exact Thai-echo, short-input bloat, and verbatim-echo boundaries', () => {
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: '   ',
+      sourceText: '',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
+  // Pure 2-char Thai echo rejected on non-Thai target; single Thai char passes.
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'ใช่',
+      sourceText: 'yes',
+      targetLang: 'en',
+      partnerLang: 'en',
+    }),
+    true
+  );
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'ก',
+      sourceText: 'a',
+      targetLang: 'en',
+      partnerLang: 'en',
+    }),
+    false
+  );
+  // Two Thai chars with Latin text no longer satisfy thaiCount>=2 && latinCount===0.
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'ใช่ OK',
+      sourceText: 'yes ok',
+      targetLang: 'en',
+      partnerLang: 'en',
+    }),
+    false
+  );
+  // Short-input bloat boundary: compact source <=8 and output >95 chars.
+  const source8 = 'abcdefgh';
+  const source9 = 'abcdefghi';
+  // Varied Thai script (not a 3x repeated loop tail) at the exact 95/96 char boundary.
+  const variedThai = (len: number) =>
+    Array.from(
+      { length: len },
+      (_, i) => String.fromCharCode(0x0e01 + ((i * 7 + Math.floor(i / 5)) % 58))
+    ).join('');
+  const out95 = variedThai(95);
+  const out96 = variedThai(96);
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: out95,
+      sourceText: source8,
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    false
+  );
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: out96,
+      sourceText: source8,
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: out96,
+      sourceText: source9,
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    false
+  );
+  // Verbatim echo rejection only triggers for >=4 src compact chars.
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'yes',
+      sourceText: 'yes',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    false
+  );
+  assert.equal(
+    isInvalidFastTranslationFinal({
+      outputText: 'hello',
+      sourceText: 'hello',
+      targetLang: 'th',
+      partnerLang: 'en',
+    }),
+    true
+  );
 });

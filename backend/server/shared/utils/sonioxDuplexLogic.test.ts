@@ -1630,3 +1630,478 @@ test('flushBeforeSocketSwap cancels coalescer hold timers so rotation cannot bur
   assert.equal(h.dispatched.length, 2);
   assert.equal(h.pendingTimerCount(), 0);
 });
+
+function createDuplexProbeRouter(opts?: {
+  direction?: 'auto' | 'en-to-th';
+  turnMode?: 'auto' | 'manual';
+  withEchoTracker?: boolean;
+}) {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fireAt: number; fn: () => void }>();
+  const inputs: Array<{ text: string; turnId: number; lane?: SonioxLaneId }> = [];
+  const provisionals: Array<{ text: string; turnId: number; lane?: SonioxLaneId }> = [];
+  const dispatched: Array<{ turnId: number; text: string; lane: SonioxLaneId }> = [];
+  const emptyCompleted: number[] = [];
+  const echoDropped: number[] = [];
+  const activities: SonioxLaneId[] = [];
+  const strayNoiseCounts: number[] = [];
+  const now = () => nowMs;
+  const tracker = opts?.withEchoTracker
+    ? new SpokenOutputEchoTracker({ now, networkLeadMs: 200, tailMs: 1500 })
+    : undefined;
+  const router = new SonioxLanguageLaneRouter({
+    direction: opts?.direction ?? 'auto',
+    partnerLang: 'en',
+    turnMode: opts?.turnMode ?? 'auto',
+    echoGuard: tracker,
+    now,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fireAt: nowMs + ms, fn });
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as number);
+    },
+    callbacks: {
+      onInputTranscript: (text, turnId, lane) =>
+        inputs.push({ text, turnId, lane }),
+      onProvisionalTranscript: (text, turnId, lane) =>
+        provisionals.push({ text, turnId, lane }),
+      onDispatchTurn: (turn, turnId, lane) =>
+        dispatched.push({ turnId, text: turn.text, lane }),
+      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+      onEchoDropped: (_turn, turnId) => echoDropped.push(turnId),
+      onTurnActivity: (lane) => activities.push(lane),
+      onStrayNoiseTokens: (count) => strayNoiseCounts.push(count),
+    },
+  });
+  const advance = (ms: number) => {
+    const target = nowMs + ms;
+    for (;;) {
+      let nextId: number | null = null;
+      let nextAt = Infinity;
+      for (const [id, t] of timers) {
+        if (t.fireAt <= target && t.fireAt < nextAt) {
+          nextAt = t.fireAt;
+          nextId = id;
+        }
+      }
+      if (nextId === null) break;
+      const t = timers.get(nextId)!;
+      timers.delete(nextId);
+      nowMs = t.fireAt;
+      t.fn();
+    }
+    nowMs = target;
+  };
+  return {
+    router,
+    tracker,
+    inputs,
+    provisionals,
+    dispatched,
+    emptyCompleted,
+    echoDropped,
+    activities,
+    strayNoiseCounts,
+    advance,
+  };
+}
+
+test('lane router empty-token retraction, single-lane metadata-only retraction, and stray-noise-only frames lock current behavior', () => {
+  // 1. Lane mode: explicit tokens:[] returns early without clearing provisional state (known bug).
+  const laneProbe = createDuplexProbeRouter();
+  laneProbe.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  assert.equal(laneProbe.router.hasPendingText(), true);
+  assert.deepEqual(laneProbe.provisionals, [
+    { text: 'Hel', turnId: 1, lane: 'partner' },
+  ]);
+  const laneEmpty = laneProbe.router.pushMessage({ tokens: [] });
+  assert.equal(laneEmpty.hadInputDelta, false);
+  assert.equal(laneEmpty.completedTurn, false);
+  assert.equal(laneProbe.router.hasPendingText(), true);
+  assert.deepEqual(laneProbe.provisionals, [
+    { text: 'Hel', turnId: 1, lane: 'partner' },
+  ]);
+
+  // 2. Single-lane mode: metadata-only frame omitting tokens is coerced to tokens:[] and
+  //    retracts provisional state exactly like an explicit empty array (known bug).
+  const singleMeta = createDuplexProbeRouter({ turnMode: 'manual' });
+  assert.equal(singleMeta.router.laneMode, false);
+  singleMeta.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  assert.equal(singleMeta.router.hasPendingText(), true);
+  singleMeta.router.pushMessage({ total_audio_proc_ms: 900 });
+  assert.equal(singleMeta.router.hasPendingText(), false);
+  singleMeta.router.markPendingFlush();
+  const metaFin = singleMeta.router.pushMessage({
+    tokens: [{ text: '<fin>', is_final: true }],
+  });
+  assert.equal(metaFin.completedTurn, false);
+  assert.equal(singleMeta.dispatched.length, 0);
+
+  const singleExplicit = createDuplexProbeRouter({ turnMode: 'manual' });
+  singleExplicit.router.pushMessage({
+    tokens: [{ text: 'Hel', is_final: false, language: 'en' }],
+  });
+  singleExplicit.router.pushMessage({ tokens: [] });
+  assert.equal(singleExplicit.router.hasPendingText(), false);
+
+  // 3. Stray third-language noise-only frames: counted, filtered, no activity/input/dispatch.
+  const strayLane = createDuplexProbeRouter();
+  const strayResult = strayLane.router.pushMessage({
+    tokens: [
+      { text: 'xin chào', is_final: true, language: 'vi' },
+      { text: 'Gracias', is_final: false, language: 'es' },
+    ],
+  });
+  assert.equal(strayResult.hadInputDelta, false);
+  assert.equal(strayResult.completedTurn, false);
+  assert.deepEqual(strayLane.strayNoiseCounts, [2]);
+  assert.deepEqual(strayLane.inputs, []);
+  assert.deepEqual(strayLane.dispatched, []);
+  assert.deepEqual(strayLane.activities, []);
+  assert.equal(strayLane.router.hasPendingText(), false);
+
+  const straySingle = createDuplexProbeRouter({ direction: 'en-to-th' });
+  straySingle.router.pushMessage({
+    tokens: [{ text: 'xin chào', is_final: true, language: 'vi' }],
+  });
+  assert.deepEqual(straySingle.strayNoiseCounts, [1]);
+  assert.deepEqual(straySingle.inputs, []);
+  assert.deepEqual(straySingle.activities, []);
+});
+
+test('SpokenOutputEchoTracker updateTuning clamps floors and noteClientPlaybackEnded without turnId confirms only started audio', () => {
+  let now = 1000;
+  const tracker = new SpokenOutputEchoTracker({
+    now: () => now,
+    networkLeadMs: 0,
+    tailMs: 1800,
+    confirmedProvisionalTailMs: 1100,
+    confirmedFinalTailMs: 1550,
+  });
+  tracker.noteOutputText(1, 'partner', 'abcdxxxx');
+  tracker.noteAudioEmitted(1, 'partner', 1000); // audible 1000..2000
+
+  // Containment of "abcdef" against "abcdxxxx" is exactly 2/4 (0.5).
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), false);
+  tracker.updateTuning({ dropMinScore: 0 }); // clamped up to floor 0.05
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), true);
+  tracker.updateTuning({ dropMinScore: Number.NaN }); // ignored
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), true);
+  tracker.updateTuning({ dropMinScore: Number.POSITIVE_INFINITY }); // ignored
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), true);
+  tracker.updateTuning({ dropMinScore: 0.9 });
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), false);
+  tracker.updateTuning({ dropMinScore: 0.2 });
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), true);
+  tracker.updateTuning({ dropMinScore: -1 }); // ignored
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), true);
+  tracker.updateTuning({ dropMinScore: 5 }); // clamped to 1
+  assert.equal(tracker.shouldDropAsEcho('partner', 'abcdef', 1000, false), false);
+
+  // tailMs rounding and invalid-value rejection (default clientHardwareTailMs=200 lead
+  // makes the emitted clip audible 1000..2200).
+  tracker.updateTuning({ tailMs: 100 });
+  assert.equal(tracker.isEchoRisk('partner', 2300, false), true);
+  assert.equal(tracker.isEchoRisk('partner', 2301, false), false);
+  tracker.updateTuning({ tailMs: -1 });
+  assert.equal(tracker.isEchoRisk('partner', 2301, false), false);
+  tracker.updateTuning({ tailMs: Number.NaN });
+  assert.equal(tracker.isEchoRisk('partner', 2301, false), false);
+  tracker.updateTuning({ tailMs: 100.6 }); // rounds to 101
+  assert.equal(tracker.isEchoRisk('partner', 2301, false), true);
+  assert.equal(tracker.isEchoRisk('partner', 2302, false), false);
+
+  // noteClientPlaybackEnded without turnId confirms only entries whose firstAudioAt <= now.
+  let now2 = 1000;
+  const tracker2 = new SpokenOutputEchoTracker({
+    now: () => now2,
+    networkLeadMs: 0,
+    tailMs: 1800,
+    confirmedProvisionalTailMs: 1100,
+    confirmedFinalTailMs: 1550,
+  });
+  tracker2.noteOutputText(1, 'partner', 'Yes');
+  tracker2.noteAudioEmitted(1, 'partner', 1000); // audible 1000..2000
+  tracker2.noteOutputText(2, 'th', 'ครับ');
+  tracker2.noteAudioEmitted(2, 'th', 500); // queued audible 2000..2500
+  now2 = 1500;
+  tracker2.noteClientPlaybackEnded({}); // default hw tail 200 -> actualEndAt 1700
+  // Entry 1 confirmed at 1700: final tail 1550 -> 3250, provisional tail 1100 -> 2800.
+  assert.equal(tracker2.isEchoRisk('partner', 3250, false), true);
+  assert.equal(tracker2.isEchoRisk('partner', 3251, false), false);
+  assert.equal(tracker2.isEchoRisk('partner', 2800, true), true);
+  assert.equal(tracker2.isEchoRisk('partner', 2801, true), false);
+  // Entry 2 (audible 2000..2700) had not started by now2=1500, so it keeps the full
+  // unconfirmed 1800ms tail.
+  assert.equal(tracker2.isEchoRisk('th', 4500, false), true);
+  assert.equal(tracker2.isEchoRisk('th', 4501, false), false);
+});
+
+test('SpokenOutputEchoTracker garbled low-confidence, question-reply 400/500ms boundaries, and cross-lane contributing-entry protection', () => {
+  // Garbled low-confidence echo path: score 0.5 passes low-conf floor 0.3 but not default 0.55.
+  let now = 1000;
+  const garbled = new SpokenOutputEchoTracker({
+    now: () => now,
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  garbled.noteOutputText(1, 'partner', 'abcdxxxx');
+  garbled.noteAudioEmitted(1, 'partner', 1000);
+  // Calibrated confidence threshold is strict (< 0.62).
+  assert.equal(
+    garbled.shouldDropAsEcho('partner', 'abcdef', 1000, false, 2000, 0.62, true),
+    false
+  );
+  assert.equal(
+    garbled.shouldDropAsEcho('partner', 'abcdef', 1000, false, 2000, 0.619, true),
+    true
+  );
+  // Raw EN confidence 0.6 calibrates below 0.62 -> garbled drop; 0.7 calibrates above -> keep.
+  assert.equal(
+    garbled.shouldDropAsEcho('partner', 'abcdef', 1000, false, 2000, 0.6, false),
+    true
+  );
+  assert.equal(
+    garbled.shouldDropAsEcho('partner', 'abcdef', 1000, false, 2000, 0.7, false),
+    false
+  );
+
+  // Standalone quick reply suffix leak boundary at exactly +400ms after confirmed end.
+  let now2 = 1000;
+  const suffix = new SpokenOutputEchoTracker({
+    now: () => now2,
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  suffix.noteOutputText(1, 'partner', 'Are you sure?');
+  suffix.noteAudioEmitted(1, 'partner', 1000); // ends 2000
+  now2 = 2000;
+  suffix.noteClientPlaybackEnded({ turnId: 1, hardwareTailMs: 0 }); // hw floor 80 -> end 2080
+  const end1 = 2080;
+  assert.equal(
+    suffix.shouldDropAsEcho('partner', 'Sure', end1 + 400, true, end1 + 400, 0.5),
+    true
+  );
+  assert.equal(
+    suffix.shouldDropAsEcho('partner', 'Sure', end1 + 401, true, end1 + 401, 0.5),
+    false
+  );
+  assert.equal(
+    suffix.shouldDropAsEcho('partner', 'Sure', end1 + 400, true, end1 + 400, 0.95),
+    false
+  );
+
+  // English question noun reply protection boundary at exactly +500ms after confirmed end.
+  let now3 = 1000;
+  const question = new SpokenOutputEchoTracker({
+    now: () => now3,
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  question.noteOutputText(1, 'partner', 'Do you want coffee?');
+  question.noteAudioEmitted(1, 'partner', 1000);
+  now3 = 2000;
+  question.noteClientPlaybackEnded({ turnId: 1, hardwareTailMs: 0 }); // end 2080
+  const end2 = 2080;
+  assert.equal(
+    question.shouldDropAsEcho('partner', 'coffee', end2 + 499, true, end2 + 499, 0.95),
+    true
+  );
+  assert.equal(
+    question.shouldDropAsEcho('partner', 'coffee', end2 + 500, true, end2 + 500, 0.95),
+    false
+  );
+  assert.equal(
+    question.shouldDropAsEcho('partner', 'coffee', end2 + 500, true, end2 + 500, 0.5),
+    true
+  );
+
+  // Cross-lane echo: non-participating unrelated entry must not poison quick-reply protection.
+  let now4 = 1000;
+  const cross = new SpokenOutputEchoTracker({
+    now: () => now4,
+    networkLeadMs: 0,
+    tailMs: 1800,
+  });
+  cross.noteOutputText(2, 'th', 'Sure');
+  cross.noteAudioEmitted(2, 'th', 500); // audible 1000..1500
+  now4 = 1500;
+  cross.noteClientPlaybackEnded({ turnId: 2, hardwareTailMs: 0 }); // end 1580 confirmed
+  now4 = 1500;
+  cross.noteOutputText(1, 'th', 'Starbucks');
+  cross.noteAudioEmitted(1, 'th', 1000); // queued audible 1500..2500, unconfirmed
+  now4 = 1600;
+  // Quick reply "Sure" overlaps both entries, but only entry 2 contributes >= 0.4 and is ended.
+  assert.equal(cross.shouldDropCrossLaneEcho('partner', 'Sure', 1600, false, 1600), false);
+  // Before entry 2's confirmed end it is not protected.
+  assert.equal(cross.shouldDropCrossLaneEcho('partner', 'Sure', 1500, false, 1600), true);
+  // Non-quick-reply cross-lane echo still drops.
+  assert.equal(
+    cross.shouldDropCrossLaneEcho('partner', 'Starbucks', 1600, false, 1600),
+    true
+  );
+  // Lane 'all' and <3 compact chars never cross-lane drop.
+  assert.equal(cross.shouldDropCrossLaneEcho('all', 'Starbucks', 1600, false, 1600), false);
+  assert.equal(cross.shouldDropCrossLaneEcho('partner', 'Su', 1600, false, 1600), false);
+});
+
+test('SpokenAudioTurnSequencer cancelAll/cancelTurn handle suppressed and completed queued turns', () => {
+  const events: string[] = [];
+  const seq = new SpokenAudioTurnSequencer({
+    emitAudio: (turnId, chunk) => events.push(`a${turnId}:${chunk}`),
+    emitComplete: (turnId, empty) =>
+      events.push(`c${turnId}${empty === undefined ? '' : empty ? ':empty' : ':full'}`),
+  });
+  seq.pushAudio(1, 'one');
+  for (let id = 2; id <= 8; id++) {
+    seq.pushAudio(id, `c${id}`);
+  }
+  // Turn 2 was evicted/suppressed by the 6-queued-turn cap; cancelTurn cannot target it.
+  assert.equal(seq.cancelTurn(2), false);
+  assert.equal(seq.cancelTurn(3), true);
+  seq.complete(4, false); // completed while still queued behind Turn 1
+  const cancelled = seq.cancelAll();
+  assert.deepEqual(cancelled, [1, 2, 4, 5, 6, 7, 8]);
+  assert.equal(seq.speakingTurnId, null);
+  assert.equal(seq.hasQueuedAudio(), false);
+  // Completed queued Turn 4 settled once during cancelAll; late complete emits again.
+  assert.deepEqual(events, ['a1:one', 'c4:full']);
+  seq.complete(4, false);
+  seq.complete(2, false);
+  assert.deepEqual(events, ['a1:one', 'c4:full', 'c4:full', 'c2:full']);
+  // cancelAll cleared suppressedTurnIds, so late audio for Turn 2 now starts speaking.
+  seq.pushAudio(2, 'late');
+  assert.equal(seq.speakingTurnId, 2);
+  assert.deepEqual(events, ['a1:one', 'c4:full', 'c4:full', 'c2:full', 'a2:late']);
+});
+
+test('SonioxLanguageLaneRouter updateDevConfig toggles laneIdleFlushMs reset and splitOnSpeakerChange per lane', () => {
+  // Custom laneIdleFlushMs=100 flushes quiet finalized lane during cross-talk after 100ms.
+  const custom = createRouterHarness();
+  custom.router.updateDevConfig({ laneIdleFlushMs: 100 });
+  custom.router.pushMessage({
+    tokens: [{ text: 'ไปกินข้าว', is_final: true, language: 'th' }],
+  });
+  custom.advance(60);
+  custom.router.pushMessage({
+    tokens: [{ text: 'I am', is_final: false, language: 'en' }],
+  });
+  custom.advance(41);
+  custom.router.pushMessage({
+    tokens: [{ text: ' talking', is_final: false, language: 'en' }],
+  });
+  assert.equal(custom.dispatched.length, 1);
+  assert.equal(custom.dispatched[0]?.lane, 'th');
+
+  // null resets to default LANE_IDLE_FLUSH_MS (1500ms), so 101ms no longer flushes.
+  const reset = createRouterHarness();
+  reset.router.updateDevConfig({ laneIdleFlushMs: 100 });
+  reset.router.updateDevConfig({ laneIdleFlushMs: null });
+  reset.router.pushMessage({
+    tokens: [{ text: 'ไปกินข้าว', is_final: true, language: 'th' }],
+  });
+  reset.advance(1000);
+  reset.router.pushMessage({
+    tokens: [{ text: 'I am', is_final: false, language: 'en' }],
+  });
+  reset.advance(501);
+  reset.router.pushMessage({
+    tokens: [{ text: ' talking', is_final: false, language: 'en' }],
+  });
+  assert.equal(reset.dispatched.length, 1);
+  assert.equal(reset.dispatched[0]?.lane, 'th');
+
+  // splitOnSpeakerChange affects partner lane by default, th lane only with AllLanes.
+  const split = createRouterHarness();
+  split.router.updateDevConfig({ splitOnSpeakerChange: true });
+  split.router.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en', speaker: '1' },
+      { text: 'Hi', is_final: true, language: 'en', speaker: '2' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(split.dispatched.length, 2);
+  assert.deepEqual(
+    split.dispatched.map((d) => d.turn.text),
+    ['Hello', 'Hi']
+  );
+  split.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดีครับ', is_final: true, language: 'th', speaker: '1' },
+      { text: 'ขอบคุณครับ', is_final: true, language: 'th', speaker: '2' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(split.dispatched.length, 3);
+  assert.equal(split.dispatched[2]?.lane, 'th');
+  assert.equal(split.dispatched[2]?.turn.text, 'สวัสดีครับขอบคุณครับ');
+
+  split.router.updateDevConfig({
+    splitOnSpeakerChange: true,
+    splitOnSpeakerChangeAllLanes: true,
+  });
+  split.router.pushMessage({
+    tokens: [
+      { text: 'สวัสดีครับ', is_final: true, language: 'th', speaker: '1' },
+      { text: 'ขอบคุณครับ', is_final: true, language: 'th', speaker: '2' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(split.dispatched.length, 5);
+  assert.deepEqual(
+    split.dispatched.slice(3).map((d) => d.turn.text),
+    ['สวัสดีครับ', 'ขอบคุณครับ']
+  );
+});
+
+test('SonioxLanguageLaneRouter flushBeforeSocketSwap(true), multi-lane forceFlush, and partially active handleMissingTurn', () => {
+  // Fresh lane-mode router: flushBeforeSocketSwap(true) emits one empty completion; repeat is suppressed.
+  const empty = createRouterHarness();
+  empty.router.flushBeforeSocketSwap(true);
+  assert.deepEqual(empty.emptyCompleted, [1]);
+  empty.router.flushBeforeSocketSwap(true);
+  assert.deepEqual(empty.emptyCompleted, [1]);
+
+  // Partially active lane: only th lane has an active ASR turn -> only it settles empty.
+  const partial = createRouterHarness();
+  partial.router.pushMessage({
+    tokens: [{ text: 'สวัสดี', is_final: true, language: 'th' }],
+  });
+  assert.equal(partial.dispatched.length, 0);
+  partial.router.handleMissingTurn(true);
+  assert.deepEqual(partial.emptyCompleted, [1]);
+
+  // Multi-lane forceFlush dispatches both lanes' finalized text immediately.
+  const multi = createRouterHarness();
+  multi.router.pushMessage({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en' },
+      { text: 'สวัสดี', is_final: true, language: 'th' },
+    ],
+  });
+  assert.equal(multi.dispatched.length, 0);
+  multi.router.forceFlush(true);
+  assert.equal(multi.dispatched.length, 2);
+  assert.deepEqual(
+    multi.dispatched.map((d) => ({ lane: d.lane, text: d.turn.text })),
+    [
+      { lane: 'partner', text: 'Hello' },
+      { lane: 'th', text: 'สวัสดี' },
+    ]
+  );
+  assert.deepEqual(multi.emptyCompleted, []);
+
+  // Empty lane-mode forceFlush(true) falls back to a single empty completion.
+  const emptyForce = createRouterHarness();
+  emptyForce.router.forceFlush(true);
+  assert.deepEqual(emptyForce.emptyCompleted, [1]);
+});

@@ -8,6 +8,7 @@ import {
   AUTO_TURN_COALESCE_MAX_TOTAL_HOLD_MS,
   AUTO_TURN_COALESCE_NUMBER_MS,
   AUTO_TURN_COALESCE_NUMBER_RELAXED_MS,
+  SONIOX_CONTEXT_MAX_TERMS,
   SONIOX_LIVE_MODEL,
   SONIOX_MAX_ENDPOINT_DELAY_MS,
   SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS,
@@ -23,6 +24,7 @@ import {
   canMergeAutoLiveTurns,
   checkEntitySurvival,
   extractStreamingTtsChunk,
+  extractStreamingTtsGraphemeSafePrefix,
   isInvalidLiveTranslationOutput,
   isLowConfidenceAutoNoiseFragment,
   isSonioxLiveEnabled,
@@ -3579,4 +3581,1144 @@ test('extractStreamingTtsChunk never splits before Thai ะ/า/ๆ continuation
     assert.equal(split.emit, expectedEmit);
     assert.equal(split.remainder, expectedRemainder);
   }
+});
+
+test('buildSonioxLiveStartConfig clamps idle/endpoint tuning, caps terms at 48, bounds custom glossary at 24, and resolves scene/profile combinations', () => {
+  // idle_timeout_ms is always pinned to 20000 regardless of requested finite/non-finite values.
+  for (const idleTimeoutMs of [
+    0,
+    1000,
+    19999,
+    20000,
+    25000,
+    100000,
+    -5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    const cfg = buildSonioxLiveStartConfig({
+      direction: 'auto',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      tone: 'couple',
+      idleTimeoutMs,
+    });
+    assert.equal(cfg.idle_timeout_ms, 20000);
+  }
+
+  const clamped = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    pausePacing: 'relaxed',
+    maxEndpointDelayMs: 100,
+    endpointLatencyAdjustmentLevel: 9,
+    endpointSensitivity: -9,
+    enableAgentTextInput: false,
+    enableReconnect: false,
+  });
+  assert.equal(clamped.max_endpoint_delay_ms, 500);
+  assert.equal(clamped.endpoint_latency_adjustment_level, 3);
+  assert.equal(clamped.endpoint_sensitivity, -1);
+  assert.equal(clamped.enable_agent_text_input, false);
+  assert.equal(clamped.enable_reconnect, false);
+
+  const clampedHigh = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'et',
+    turnMode: 'auto',
+    tone: 'polite',
+    maxEndpointDelayMs: 9999,
+    endpointLatencyAdjustmentLevel: -4,
+    endpointSensitivity: 7,
+  });
+  assert.equal(clampedHigh.max_endpoint_delay_ms, 3000);
+  assert.equal(clampedHigh.endpoint_latency_adjustment_level, 0);
+  assert.equal(clampedHigh.endpoint_sensitivity, 1);
+
+  const relaxedDefault = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    pausePacing: 'relaxed',
+    maxEndpointDelayMs: Number.NaN,
+  });
+  assert.equal(relaxedDefault.max_endpoint_delay_ms, SONIOX_MAX_ENDPOINT_DELAY_RELAXED_MS);
+  const normalDefault = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    maxEndpointDelayMs: Number.NaN,
+  });
+  assert.equal(normalDefault.max_endpoint_delay_ms, SONIOX_MAX_ENDPOINT_DELAY_MS);
+
+  // Manual mode omits endpoint tuning fields even when supplied, while idle timeout stays pinned.
+  const manual = buildSonioxLiveStartConfig({
+    direction: 'en-to-th',
+    partnerLang: 'en',
+    turnMode: 'manual',
+    tone: 'couple',
+    idleTimeoutMs: 1000,
+    maxEndpointDelayMs: 500,
+    endpointLatencyAdjustmentLevel: 2,
+    endpointSensitivity: 0.5,
+  });
+  assert.equal(manual.idle_timeout_ms, 20000);
+  assert.equal(manual.max_endpoint_delay_ms, undefined);
+  assert.equal(manual.endpoint_latency_adjustment_level, undefined);
+  assert.equal(manual.endpoint_sensitivity, undefined);
+
+  // 48-term cap: 2 names + 40 speaker-memory vocab terms fill indices 0..41, then first 6 glossary terms.
+  const vocab = Array.from(
+    { length: 40 },
+    (_, i) => `VocabTerm${String(i).padStart(2, '0')}`
+  );
+  const glossary = Array.from(
+    { length: 32 },
+    (_, i) => `Gloss${String(i).padStart(2, '0')}`
+  ).join(',');
+  const cappedTerms = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    speakerMemory: { vocabulary: vocab, corrections: [] },
+    sessionGlossary: glossary,
+  });
+  const terms = cappedTerms.context?.terms ?? [];
+  assert.equal(terms.length, SONIOX_CONTEXT_MAX_TERMS);
+  assert.deepEqual(terms.slice(0, 2), ['Sten', 'Ploy']);
+  assert.equal(terms[2], 'VocabTerm00');
+  assert.equal(terms[41], 'VocabTerm39');
+  assert.equal(terms[42], 'Gloss00');
+  assert.equal(terms[47], 'Gloss05');
+  assert.equal(terms.includes('Gloss06'), false);
+
+  // Deduplication is case-insensitive across names + glossary; single-char names are skipped.
+  const dedup = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    enSpeakerName: 'a',
+    thSpeakerName: ' STEN ',
+    sessionGlossary: 'sten, Sten,  x ,Valid, valid',
+  });
+  assert.deepEqual(dedup.context?.terms, ['STEN', 'Valid']);
+
+  // customGlossary: deterministic insertion order, whitespace cleanup, 80-char trimming, 24-item cap.
+  const customGlossary: Record<string, string> = {
+    '   ': 'ignored',
+    ignoredBlankTarget: '   ',
+    [`  ${'S'.repeat(90)}  `]: `  ${'T'.repeat(90)}\n`,
+  };
+  for (let i = 1; i <= 26; i++) {
+    customGlossary[`src${String(i).padStart(2, '0')}`] = `  target   ${i}  `;
+  }
+  const glossaryCfg = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    partnerProfile: {
+      register: 'casual',
+      politeParticle: 'none',
+      customGlossary,
+    },
+  });
+  const translationTerms = glossaryCfg.context?.translation_terms ?? [];
+  assert.equal(translationTerms.length, 24);
+  assert.deepEqual(translationTerms[0], {
+    source: 'S'.repeat(80),
+    target: 'T'.repeat(80),
+  });
+  assert.deepEqual(translationTerms[1], { source: 'src01', target: 'target 1' });
+  assert.deepEqual(translationTerms[23], { source: 'src23', target: 'target 23' });
+  assert.equal(translationTerms[24], undefined);
+  assert.equal(
+    translationTerms.some((entry) => entry.source === 'src24'),
+    false
+  );
+
+  // Scene presets: everyday omits scene key; every other preset adds both scene + domain guidance.
+  const everyday = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    scenePreset: 'everyday',
+  });
+  assert.equal(
+    everyday.context?.general?.some((g) => g.key === 'scene'),
+    false
+  );
+  for (const scene of ['dining', 'travel', 'medical', 'work'] as const) {
+    const cfg = buildSonioxLiveStartConfig({
+      direction: 'auto',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      tone: 'couple',
+      scenePreset: scene,
+    });
+    assert.equal(
+      cfg.context?.general?.some((g) => g.key === 'scene' && g.value === scene),
+      true
+    );
+    assert.ok(
+      cfg.context?.general?.some(
+        (g) => g.key === 'domain' && g.value !== 'everyday spoken conversation'
+      )
+    );
+  }
+
+  // Service profile + female gender resolves polite register + ค่ะ particle; explicit relationshipPreset wins.
+  const serviceFemale = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    speakerGender: 'female',
+    partnerProfile: {
+      register: 'casual',
+      politeParticle: 'none',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+  });
+  const serviceGeneral = serviceFemale.context?.general ?? [];
+  assert.ok(serviceGeneral.some((g) => g.key === 'register' && g.value === 'polite'));
+  assert.ok(serviceGeneral.some((g) => g.key === 'polite_particle' && g.value === 'kha'));
+  assert.ok(serviceGeneral.some((g) => g.key === 'speaker_gender' && g.value === 'female'));
+  assert.ok(serviceGeneral.some((g) => g.key === 'relationship_preset' && g.value === 'service'));
+
+  const overridden = buildSonioxLiveStartConfig({
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    relationshipPreset: 'elder',
+    partnerProfile: {
+      register: 'casual',
+      politeParticle: 'none',
+      customGlossary: {},
+      relationshipPreset: 'service',
+    },
+  });
+  const overriddenGeneral = overridden.context?.general ?? [];
+  assert.ok(overriddenGeneral.some((g) => g.key === 'register' && g.value === 'polite'));
+  assert.ok(overriddenGeneral.some((g) => g.key === 'relationship_preset' && g.value === 'elder'));
+  assert.equal(
+    overriddenGeneral.some((g) => g.key === 'polite_particle'),
+    false
+  );
+  assert.equal(
+    overriddenGeneral.some((g) => g.key === 'speaker_gender'),
+    false
+  );
+});
+
+test('SonioxLiveTurnAssembler splits speaker_change with provisional tokens, persists activeFinalizedSpeaker, and resolves language-weight ties by insertion order', () => {
+  const asm = new SonioxLiveTurnAssembler('auto', 'en', {
+    splitOnSpeakerChange: true,
+  });
+  const f1 = asm.pushMessage({
+    tokens: [
+      { text: 'Hello ', is_final: true, language: 'en', speaker: '1' },
+    ],
+  });
+  assert.equal(f1.completedTurn, null);
+  assert.equal(f1.inputDelta, 'Hello ');
+
+  // Provisional speaker-2 token then finalized speaker-2 token: speaker change flushes speaker 1,
+  // and the provisional segment is carried into the boundary activeSpeechText snapshot.
+  const f2 = asm.pushMessage({
+    tokens: [
+      { text: 'wait', is_final: false, language: 'en', speaker: '2' },
+      { text: 'Sure', is_final: true, language: 'en', speaker: '2' },
+    ],
+  });
+  assert.equal(f2.completedTurn?.text, 'Hello');
+  assert.equal(f2.completedTurn?.reason, 'speaker_change');
+  assert.equal(f2.completedTurn?.speaker, '1');
+  assert.equal(f2.completedTurn?.unemittedInputDelta, undefined);
+  assert.equal(f2.inputDelta, '');
+  assert.equal(f2.postCompleteInputDelta, 'Sure');
+  assert.equal(f2.activeSpeechText, 'Hello wait');
+  assert.equal(f2.hasActiveSpeechTokens, true);
+
+  const f3 = asm.pushMessage({
+    tokens: [{ text: '<end>', is_final: true }],
+  });
+  assert.equal(f3.completedTurn?.text, 'Sure');
+  assert.equal(f3.completedTurn?.speaker, '2');
+
+  // After completion activeFinalizedSpeaker is cleared, so untagged next speech has no speaker.
+  const f4 = asm.pushMessage({
+    tokens: [
+      { text: 'Bye', is_final: true, language: 'en' },
+      { text: ' there', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(f4.completedTurn?.text, 'Bye there');
+  assert.equal(f4.completedTurn?.speaker, undefined);
+
+  // activeFinalizedSpeaker persists across frames until a boundary completes the turn.
+  const persist = new SonioxLiveTurnAssembler('auto', 'en', {
+    splitOnSpeakerChange: true,
+  });
+  persist.pushMessage({
+    tokens: [{ text: 'Tere', is_final: true, language: 'et', speaker: '1' }],
+  });
+  const persistedTurn = persist.pushMessage({
+    tokens: [
+      { text: ' hommikust', is_final: true, language: 'et' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(persistedTurn.completedTurn?.text, 'Tere hommikust');
+  assert.equal(persistedTurn.completedTurn?.speaker, '1');
+
+  // Punctuation-only final token with another speaker does not trigger a split.
+  const punct = new SonioxLiveTurnAssembler('auto', 'en', {
+    splitOnSpeakerChange: true,
+  });
+  punct.pushMessage({
+    tokens: [{ text: 'Hello ', is_final: true, language: 'en', speaker: '1' }],
+  });
+  const punctRes = punct.pushMessage({
+    tokens: [
+      { text: '...', is_final: true, language: 'en', speaker: '2' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(punctRes.completedTurn?.reason, 'endpoint');
+  assert.equal(punctRes.completedTurn?.text, 'Hello ...');
+  assert.equal(punctRes.completedTurn?.speaker, '1');
+
+  // Equal language weights pick the first inserted key (strict > comparison in weight scan).
+  const tie = new SonioxLiveTurnAssembler('auto', 'en');
+  const firstWins = tie.pushMessage({
+    tokens: [
+      { text: 'hi', is_final: true, language: 'en' },
+      { text: 'ไป', is_final: true, language: 'th' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(firstWins.completedTurn?.detectedLangHint, 'en');
+  const secondWins = tie.pushMessage({
+    tokens: [
+      { text: 'ไป', is_final: true, language: 'th' },
+      { text: 'hi', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(secondWins.completedTurn?.detectedLangHint, 'th');
+});
+
+test('resolveAutoTurnCoalesceDelayMs period-stripping and relaxed branches, plus merge token reconstruction, uncertainSpans fallback, and speaking-rate duration override', () => {
+  // Period-stripped trailing number still holds 750ms; Thai connector period still holds 800ms.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'It costs 500.',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    AUTO_TURN_COALESCE_NUMBER_MS
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'ราคา 500.',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    AUTO_TURN_COALESCE_NUMBER_MS
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'ไปกินข้าวก็เลย.',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    AUTO_TURN_COALESCE_CONNECTOR_MS
+  );
+  // Completed period/terminal sentences stay 0 even with trailing number unit present.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'It costs 500 baht.',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'ไปกินข้าวแล้วนะ.',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    0
+  );
+
+  // Relaxed very-short unpunctuated fragment grace vs normal 0; labels/questions/short Thai exceptions.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please',
+      turnMode: 'auto',
+      reason: 'endpoint',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please now more',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'ไปไหน',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    AUTO_TURN_COALESCE_BILINGUAL_GRACE_RELAXED_MS
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'Plan A',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'Kas sa tahad seda',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+    }),
+    0
+  );
+  // Custom tuning: zero connector/number/grace overrides, and maxMerges=0 short-circuits everything.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'I want to go because',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      tuning: { connectorMs: 0 },
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'It costs 500',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      tuning: { numberMs: 0 },
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'coffee please',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      pausePacing: 'relaxed',
+      tuning: { bilingualGraceMs: 0 },
+    }),
+    0
+  );
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'I want to go because',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      tuning: { maxMerges: 0 },
+    }),
+    0
+  );
+  // Non-finite custom tuning falls back to defaults.
+  assert.equal(
+    resolveAutoTurnCoalesceDelayMs({
+      text: 'I want to go because',
+      turnMode: 'auto',
+      reason: 'endpoint',
+      tuning: { connectorMs: Number.NaN },
+    }),
+    AUTO_TURN_COALESCE_CONNECTOR_MS
+  );
+
+  // Merged token reconstruction strips trailing period from last token, inserts separator token,
+  // recomputes weighted confidences, and overrides durationMs with speaking-rate duration.
+  const merged = mergeCompletedSonioxTurns(
+    {
+      text: 'I want coffee.',
+      detectedLangHint: 'en',
+      tokens: [
+        {
+          text: 'I want ',
+          rawConfidence: 0.7,
+          calibratedConfidence: 0.6,
+          startMs: 0,
+          endMs: 500,
+          language: 'en',
+        },
+        {
+          text: 'coffee.',
+          rawConfidence: 0.7,
+          calibratedConfidence: 0.6,
+          startMs: 500,
+          endMs: 1000,
+          language: 'en',
+        },
+      ],
+      durationMs: 400,
+      avgConfidence: 0.6,
+      rawAvgConfidence: 0.7,
+      minConfidence: 0.6,
+      fallbackTranslation: ' First ',
+      reason: 'endpoint',
+    },
+    {
+      text: 'please now',
+      detectedLangHint: 'en',
+      tokens: [
+        {
+          text: 'please',
+          rawConfidence: 0.9,
+          calibratedConfidence: 0.85,
+          startMs: 1100,
+          endMs: 1300,
+          language: 'en',
+        },
+      ],
+      durationMs: 400,
+      avgConfidence: 0.9,
+      rawAvgConfidence: 0.9,
+      minConfidence: 0.85,
+      fallbackTranslation: 'Second',
+      reason: 'endpoint',
+    }
+  );
+  assert.equal(merged.text, 'I want coffee please now');
+  // Merged tokens only reconstruct from supplied token lists (second list lacks " now"),
+  // diverging from merged.text; lock that current behavior.
+  assert.deepEqual(
+    merged.tokens?.map((t) => t.text),
+    ['I want ', 'coffee', ' ', 'please']
+  );
+  assert.equal(merged.fallbackTranslation, 'First Second');
+  assert.equal(merged.minConfidence, 0.6);
+  // w1=13 ('I want coffee'), w2=10 ('please now') -> weighted means.
+  assert.ok(
+    Math.abs((merged.avgConfidence ?? 0) - (0.6 * 13 + 0.9 * 10) / 23) < 1e-9
+  );
+  assert.ok(
+    Math.abs((merged.rawAvgConfidence ?? 0) - (0.7 * 13 + 0.9 * 10) / 23) < 1e-9
+  );
+  // Rate spans 0..1300ms (4 words -> 185 wpm), overriding first+second durationMs 800.
+  assert.equal(merged.durationMs, 1300);
+  assert.equal(merged.speakingRateWpm, 185);
+
+  // uncertainSpans fallback shifts second spans by firstText.length + separator and filters
+  // first spans ending past the stripped period boundary.
+  const spanMerged = mergeCompletedSonioxTurns(
+    {
+      text: 'I want coffee.',
+      detectedLangHint: 'en',
+      uncertainSpans: [
+        { start: 0, end: 6, text: 'I want', confidence: 0.4 },
+        { start: 7, end: 14, text: 'coffee.', confidence: 0.4 },
+      ],
+      reason: 'endpoint',
+    },
+    {
+      text: 'please now',
+      detectedLangHint: 'en',
+      uncertainSpans: [
+        { start: 0, end: 6, text: 'please', confidence: 0.5 },
+      ],
+      reason: 'endpoint',
+    }
+  );
+  assert.equal(spanMerged.text, 'I want coffee please now');
+  assert.equal(spanMerged.tokens, undefined);
+  assert.deepEqual(spanMerged.uncertainSpans, [
+    { start: 0, end: 6, text: 'I want', confidence: 0.4 },
+    { start: 14, end: 20, text: 'please', confidence: 0.5 },
+  ]);
+});
+
+function createLiveCoalescerProbe(opts?: {
+  direction?: 'auto' | 'en-to-th' | 'th-to-en';
+  partnerLang?: 'en' | 'et';
+  turnMode?: 'auto' | 'manual';
+}) {
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fireAt: number; fn: () => void }>();
+  const transcripts: Array<{ turnId: number; text: string }> = [];
+  const provisionals: Array<{ turnId: number; text: string }> = [];
+  const dispatched: Array<{ turnId: number; turn: CompletedSonioxTurn }> = [];
+  const emptyCompleted: number[] = [];
+  const assembler = new SonioxLiveTurnAssembler(opts?.turnMode ?? 'auto');
+  const coalescer = new SonioxAutoTurnCoalescer({
+    direction: opts?.direction ?? 'auto',
+    partnerLang: opts?.partnerLang ?? 'en',
+    turnMode: opts?.turnMode ?? 'auto',
+    now: () => nowMs,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fireAt: nowMs + ms, fn });
+      return id;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as number);
+    },
+    callbacks: {
+      onInputTranscript: (text, turnId) => transcripts.push({ turnId, text }),
+      onProvisionalTranscript: (text, turnId) =>
+        provisionals.push({ turnId, text }),
+      onDispatchTurn: (turn, turnId) => dispatched.push({ turnId, turn }),
+      onEmptyTurnComplete: (turnId) => emptyCompleted.push(turnId),
+      flushFinalizedContinuation: () => assembler.flushFinalizedNow(),
+    },
+  });
+  const push = (msg: SonioxStreamMessage) => {
+    coalescer.handleAssembleResult(assembler.pushMessage(msg));
+  };
+  return {
+    assembler,
+    coalescer,
+    push,
+    transcripts,
+    provisionals,
+    dispatched,
+    emptyCompleted,
+    activeTimerCount: () => timers.size,
+  };
+}
+
+test('SonioxAutoTurnCoalescer handles multi-boundary additional turns, buffered opposite-language deltas, provisional clears, abortOnClose holds, and flushPendingNow continuations', () => {
+  // 1. Multi-boundary burst: additionalCompletedTurns and postCompleteInputDelta dispatch in order.
+  const burst = createLiveCoalescerProbe();
+  burst.push({
+    tokens: [
+      { text: 'Hello', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+      { text: 'Second turn', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+      { text: 'Third', is_final: true, language: 'en' },
+    ],
+  });
+  assert.deepEqual(
+    burst.dispatched.map((d) => ({ turnId: d.turnId, text: d.turn.text })),
+    [
+      { turnId: 1, text: 'Hello' },
+      { turnId: 2, text: 'Second turn' },
+    ]
+  );
+  assert.deepEqual(
+    burst.transcripts,
+    [
+      { turnId: 1, text: 'Hello' },
+      { turnId: 2, text: 'Second turn' },
+      { turnId: 3, text: 'Third' },
+    ]
+  );
+  burst.push({ tokens: [{ text: '<end>', is_final: true }] });
+  assert.deepEqual(
+    burst.dispatched.map((d) => ({ turnId: d.turnId, text: d.turn.text })),
+    [
+      { turnId: 1, text: 'Hello' },
+      { turnId: 2, text: 'Second turn' },
+      { turnId: 3, text: 'Third' },
+    ]
+  );
+  burst.coalescer.dispose();
+
+  // 2. Undecided delta while held buffers; opposite-language completion splits held turn
+  //    and replays buffered deltas under a fresh turnId before streaming the opposite speech.
+  const buffered = createLiveCoalescerProbe();
+  buffered.push({
+    tokens: [
+      { text: 'I want to go because', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(buffered.coalescer.hasPendingHold(), true);
+  buffered.push({
+    tokens: [{ text: '500', is_final: true }],
+  });
+  assert.deepEqual(buffered.transcripts, [
+    { turnId: 1, text: 'I want to go because' },
+  ]);
+  buffered.push({
+    tokens: [
+      { text: 'ไปกินข้าว', is_final: true, language: 'th' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.deepEqual(buffered.transcripts, [
+    { turnId: 1, text: 'I want to go because' },
+    { turnId: 2, text: '500' },
+    { turnId: 2, text: 'ไปกินข้าว' },
+  ]);
+  assert.deepEqual(
+    buffered.dispatched.map((d) => ({ turnId: d.turnId, text: d.turn.text })),
+    [
+      { turnId: 1, text: 'I want to go because' },
+      { turnId: 2, text: '500ไปกินข้าว' },
+    ]
+  );
+  buffered.coalescer.dispose();
+
+  // 3. Provisional clear paths: empty string clears once only when not ack/input; ack or
+  //    inputDelta suppresses the clear and inputDelta also resets active provisional id.
+  const provisional = createLiveCoalescerProbe();
+  provisional.coalescer.handleAssembleResult({
+    inputDelta: '',
+    provisionalText: 'hel',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: false,
+  });
+  provisional.coalescer.handleAssembleResult({
+    inputDelta: '',
+    provisionalText: '',
+    completedTurn: null,
+    receivedFinalizeAck: true,
+    hasActiveSpeechTokens: false,
+  });
+  assert.deepEqual(provisional.provisionals, [
+    { turnId: 1, text: 'hel' },
+  ]);
+  provisional.coalescer.handleAssembleResult({
+    inputDelta: 'hello',
+    provisionalText: '',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: true,
+  });
+  provisional.coalescer.handleAssembleResult({
+    inputDelta: '',
+    provisionalText: '',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: false,
+  });
+  assert.deepEqual(provisional.provisionals, [
+    { turnId: 1, text: 'hel' },
+  ]);
+  provisional.coalescer.dispose();
+
+  // 4. abortOnClose on a held pending turn settles exactly once (held turnId == active turnId).
+  const heldAbort = createLiveCoalescerProbe();
+  heldAbort.push({
+    tokens: [
+      { text: 'I want to go because', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  assert.equal(heldAbort.coalescer.hasPendingHold(), true);
+  heldAbort.coalescer.abortOnClose();
+  assert.deepEqual(heldAbort.emptyCompleted, [1]);
+  heldAbort.coalescer.abortOnClose();
+  assert.deepEqual(heldAbort.emptyCompleted, [1]);
+
+  // Provisional-only active ASR turn also settles once on abortOnClose.
+  const provAbort = createLiveCoalescerProbe();
+  provAbort.coalescer.handleAssembleResult({
+    inputDelta: '',
+    provisionalText: 'คอ',
+    completedTurn: null,
+    receivedFinalizeAck: false,
+    hasActiveSpeechTokens: false,
+  });
+  provAbort.coalescer.abortOnClose();
+  assert.deepEqual(provAbort.emptyCompleted, [1]);
+
+  // 5. flushPendingNow with no pending is a no-op; without continuation dispatches held turn.
+  const flushNoop = createLiveCoalescerProbe();
+  flushNoop.coalescer.flushPendingNow();
+  assert.equal(flushNoop.dispatched.length, 0);
+  const flushPlain = createLiveCoalescerProbe();
+  flushPlain.push({
+    tokens: [
+      { text: 'I want to go because', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  flushPlain.coalescer.flushPendingNow();
+  assert.equal(flushPlain.coalescer.hasPendingHold(), false);
+  assert.equal(flushPlain.activeTimerCount(), 0);
+  assert.deepEqual(
+    flushPlain.dispatched.map((d) => ({ turnId: d.turnId, text: d.turn.text })),
+    [{ turnId: 1, text: 'I want to go because' }]
+  );
+
+  // flushPendingNow with finalized continuation merges continuation into held turn instead of
+  // dispatching the unfinished held fragment alone.
+  const flushWithCont = createLiveCoalescerProbe();
+  flushWithCont.push({
+    tokens: [
+      { text: 'I want to go because', is_final: true, language: 'en' },
+      { text: '<end>', is_final: true },
+    ],
+  });
+  flushWithCont.push({
+    tokens: [{ text: 'we should go', is_final: true, language: 'en' }],
+  });
+  assert.equal(flushWithCont.coalescer.hasPendingHold(), true);
+  flushWithCont.coalescer.flushPendingNow();
+  assert.equal(flushWithCont.coalescer.hasPendingHold(), false);
+  assert.deepEqual(flushWithCont.dispatched.map((d) => ({ turnId: d.turnId, text: d.turn.text })), [
+    { turnId: 1, text: 'I want to go because we should go' },
+  ]);
+  flushWithCont.coalescer.dispose();
+});
+
+test('SonioxSessionContextTracker bounds/seed/getRecent edge cases and prompt uncertain-span/context sanitization boundaries', () => {
+  // Tracker constructor maxTurns floors to >=1; seed keeps last valid turns, sanitizes labels,
+  // trims text to 200 chars; live push locks out future seeds.
+  const tracker = new SonioxSessionContextTracker(undefined, 0);
+  assert.equal(
+    tracker.seed([
+      {
+        speaker: 'en',
+        originalText: '(Spoken turn)',
+        translatedText: 'skip',
+      },
+      {
+        speaker: 'en',
+        originalText: `  ${'A'.repeat(210)}  `,
+        translatedText: '  tr  ',
+        speakerLabel: '[Speaker]\u0007\t1\nName',
+      },
+      {
+        speaker: 'th',
+        originalText: 'Second',
+        translatedText: 'สอง',
+        speakerLabel: '   ',
+      },
+    ]),
+    true
+  );
+  const seeded = tracker.getRecent(10);
+  // maxTurns=0 clamps to 1, so seed keeps only the LAST valid turn ("Second").
+  assert.equal(seeded.length, 1);
+  assert.deepEqual(seeded[0], {
+    speaker: 'th',
+    originalText: 'Second',
+    translatedText: 'สอง',
+  });
+
+  // A fresh tracker with maxTurns=4 exercises label sanitization/200-char caps.
+  const tracker4 = new SonioxSessionContextTracker(undefined, 4);
+  assert.equal(
+    tracker4.seed([
+      {
+        speaker: 'en',
+        originalText: `  ${'A'.repeat(210)}  `,
+        translatedText: '  tr  ',
+        speakerLabel: '[Speaker]\u0007\t1\nName',
+      },
+    ]),
+    true
+  );
+  assert.deepEqual(tracker4.getRecent(4), [
+    {
+      speaker: 'en',
+      originalText: 'A'.repeat(200),
+      translatedText: 'tr',
+      speakerLabel: 'Speaker 1 Name',
+    },
+  ]);
+  assert.equal(tracker4.seed([{ speaker: 'th', originalText: 'x', translatedText: 'y' }]), true);
+  assert.equal(
+    tracker4.push({ speaker: 'th', originalText: 'Turn', translatedText: 'เทิร์น' }, 'Marko'),
+    true
+  );
+  // Pushing turns locks out seed forever.
+  assert.equal(
+    tracker4.seed([{ speaker: 'en', originalText: 'Stale', translatedText: 'เก่า' }]),
+    false
+  );
+  // Explicit empty string speakerLabel override suppresses the turn's own speakerLabel.
+  tracker4.push({
+    speaker: 'en',
+    originalText: 'NoLabel',
+    translatedText: 'ไม่มีชื่อ',
+    speakerLabel: 'Marko',
+  }, '');
+  const recentAll = tracker4.getRecent(10);
+  assert.equal(recentAll.length, 3);
+  assert.equal(recentAll[2]?.speakerLabel, undefined);
+
+  // getRecent edge limits: 0/-1 -> []; NaN/Infinity coerce to slice(0) returning all.
+  assert.deepEqual(tracker4.getRecent(0), []);
+  assert.deepEqual(tracker4.getRecent(-1), []);
+  assert.equal(tracker4.getRecent(Number.NaN).length, 3);
+  assert.equal(tracker4.getRecent(Number.POSITIVE_INFINITY).length, 3);
+  assert.deepEqual(tracker4.getRecent(1), [recentAll[2]]);
+  // Returned entries are copies; mutating them does not alter stored context.
+  recentAll[0]!.originalText = 'mutated';
+  assert.notEqual(tracker4.getRecent(10)[0]?.originalText, 'mutated');
+
+  // Uncertain-span markup: sort, skip overlapping/out-of-range/non-integer/whitespace spans,
+  // and sanitize angle/bracket/newline markers length-preservingly.
+  const markupPrompt = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'abcdef ghij',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'neutral',
+    uncertainSpans: [
+      { start: 7, end: 10, text: 'ghi', confidence: 0.4 },
+      { start: 2, end: 5, text: 'cde', confidence: 0.4 },
+      { start: 0, end: 3, text: 'abc', confidence: 0.4 },
+      { start: 5, end: 99, text: 'overflow', confidence: 0.4 },
+      { start: 5, end: 4, text: 'reversed', confidence: 0.4 },
+      { start: -1, end: 2, text: 'negative', confidence: 0.4 },
+      { start: 1.5, end: 3, text: 'fraction', confidence: 0.4 },
+      { start: 6, end: 7, text: ' ', confidence: 0.4 },
+      { start: 10, end: 11, text: 'j', confidence: 0.4 },
+    ],
+  });
+  assert.match(
+    markupPrompt,
+    /<source_utterance lang="en" target="th"><uncertain>abc<\/uncertain>def <uncertain>ghi<\/uncertain><uncertain>j<\/uncertain><\/source_utterance>/
+  );
+
+  const sanitizedPrompt = buildSonioxToGeminiLiveTurnPrompt({
+    text: '<tag> [x]\n y',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'neutral',
+    uncertainSpans: [{ start: 0, end: 0, text: '', confidence: 0 }],
+  });
+  assert.match(
+    sanitizedPrompt,
+    /<source_utterance lang="en" target="th">‹tag› \(x\) y<\/source_utterance>/
+  );
+
+  // Gender/gathering/neutral header branches and non-Thai label formatting.
+  const gatheringMalePolite = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'neutral',
+    speakerGenderOverride: 'male',
+    speakerLabel: '[Host]\u0007',
+    gatheringMode: true,
+  });
+  assert.match(
+    gatheringMalePolite,
+    /\[Translate English -> Thai \| tone: polite \| speaker: Host, male \(ครับ\/นะครับ\)\]/
+  );
+  const gatheringCoupleFemale = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'female',
+    gatheringMode: true,
+  });
+  assert.match(
+    gatheringCoupleFemale,
+    /\[Translate English -> Thai \| tone: casual \| speaker: female \(casual\/polite ค่ะ\/คะ\/นะคะ or นะ\/เลย\)\]/
+  );
+  const gatheringNeutral = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'casual',
+    speakerGender: 'neutral',
+    gatheringMode: true,
+  });
+  assert.match(
+    gatheringNeutral,
+    /\[Translate English -> Thai \| tone: casual \| speaker: neutral \(natural Thai\)\]/
+  );
+  const nonGatheringPoliteNeutral = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'polite',
+    speakerGender: 'neutral',
+  });
+  assert.match(
+    nonGatheringPoliteNeutral,
+    /\[Translate English -> Thai \| tone: polite \| speaker: neutral \(นะครับ\/นะคะ\)\]/
+  );
+  const nonGatheringCasualMaleLabel = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'casual',
+    speakerGender: 'male',
+    speakerLabel: 'Marko',
+  });
+  assert.match(
+    nonGatheringCasualMaleLabel,
+    /\[Translate English -> Thai \| tone: casual \| speaker: male \(casual นะ\/เลย\/อะ, no formal ครับ\) \| from: Marko\]/
+  );
+  const nonThaiLabel = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'th',
+    targetLang: 'en',
+    tone: 'couple',
+    speakerGender: 'female',
+    speakerLabel: 'Ploy',
+  });
+  assert.match(nonThaiLabel, /\[Translate Thai -> English \| tone: couple \| speaker: Ploy\]/);
+  const nonThaiNoLabel = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'th',
+    targetLang: 'en',
+    tone: 'couple',
+    speakerGender: 'female',
+  });
+  assert.match(nonThaiNoLabel, /\[Translate Thai -> English \| tone: couple\]/);
+
+  // Context escaping/truncation boundaries, maxContextTurns clamp 0, and bracketed labels.
+  const contextPrompt = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'neutral',
+    maxContextTurns: 1,
+    recentContext: [
+      { speaker: 'en', originalText: '(Spoken turn)', translatedText: 'skip' },
+      {
+        speaker: 'th',
+        originalText: `  ${'A'.repeat(170)}  `,
+        translatedText: `[B]`.repeat(100),
+        speakerLabel: ' <Marko>\t\n',
+      },
+    ],
+  });
+  assert.match(
+    contextPrompt,
+    new RegExp(
+      `- \\[Marko\\]: "${'A'.repeat(160)}" -> English: "${'B'.repeat(100)}"`
+    )
+  );
+  const noContextPrompt = buildSonioxToGeminiLiveTurnPrompt({
+    text: 'Hi',
+    sourceLang: 'en',
+    targetLang: 'th',
+    tone: 'couple',
+    speakerGender: 'neutral',
+    maxContextTurns: 0,
+    recentContext: [
+      { speaker: 'en', originalText: 'Hello', translatedText: 'สวัสดี' },
+    ],
+  });
+  assert.doesNotMatch(noContextPrompt, /<readonly_context>/);
+});
+
+test('extractStreamingTtsChunk custom thresholds/leading-vowel cut index and extractStreamingTtsGraphemeSafePrefix Thai boundaries', () => {
+  // Break at exact minimum and exact lowest index.
+  assert.deepEqual(extractStreamingTtsChunk('ab cd', 'en', { minBreakChars: 3 }), {
+    emit: 'ab ',
+    remainder: 'cd',
+  });
+  assert.deepEqual(extractStreamingTtsChunk('abc ', 'en', { minBreakChars: 4 }), {
+    emit: 'abc ',
+    remainder: '',
+  });
+  assert.deepEqual(extractStreamingTtsChunk('abc', 'en', { minBreakChars: 4 }), {
+    emit: '',
+    remainder: 'abc',
+  });
+  assert.deepEqual(extractStreamingTtsChunk('a bc', 'en', { minBreakChars: 2 }), {
+    emit: 'a ',
+    remainder: 'bc',
+  });
+
+  // thaiMaxChars is floored to minBreakChars.
+  assert.deepEqual(
+    extractStreamingTtsChunk('กขคง', 'th', { minBreakChars: 3, thaiMaxChars: 1 }),
+    { emit: 'กขค', remainder: 'ง' }
+  );
+  // Leading vowel guard requires cut > 1: at cut index 1 it splits the leading vowel.
+  assert.deepEqual(
+    extractStreamingTtsChunk('เก', 'th', { minBreakChars: 1, thaiMaxChars: 1 }),
+    { emit: 'เ', remainder: 'ก' }
+  );
+  // Leading vowel at final position with cut === length retreats one character.
+  assert.deepEqual(
+    extractStreamingTtsChunk('กเ', 'th', { minBreakChars: 1, thaiMaxChars: 2 }),
+    { emit: 'ก', remainder: 'เ' }
+  );
+  // Combining mark at cut index is absorbed into emitted chunk.
+  assert.deepEqual(
+    extractStreamingTtsChunk('กข\u0E34', 'th', { minBreakChars: 1, thaiMaxChars: 2 }),
+    { emit: 'กข\u0E34', remainder: '' }
+  );
+  // Combining mark immediately after a punctuation/whitespace break is also absorbed.
+  assert.deepEqual(
+    extractStreamingTtsChunk('ab \u0E31cd', 'en', { minBreakChars: 3 }),
+    { emit: 'ab \u0E31', remainder: 'cd' }
+  );
+
+  // Grapheme-safe prefix holds trailing leading vowels and all-leading-vowel fallback.
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('', 'th'), {
+    emit: '',
+    remainder: '',
+  });
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('Hello', 'en'), {
+    emit: 'Hello',
+    remainder: '',
+  });
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('สวัสดีเ', 'th'), {
+    emit: 'สวัสดี',
+    remainder: 'เ',
+  });
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('ไปเแโใไ', 'th'), {
+    emit: 'ไป',
+    remainder: 'เแโใไ',
+  });
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('เแโใไ', 'th'), {
+    emit: '',
+    remainder: 'เแโใไ',
+  });
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('ก\u0E31เ', 'th'), {
+    emit: 'ก\u0E31',
+    remainder: 'เ',
+  });
+  // Thai script detection triggers Thai grapheme mode even without targetLang='th'.
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('ไปเ', 'en'), {
+    emit: 'ไป',
+    remainder: 'เ',
+  });
+  // targetLang='th' on non-Thai ASCII still emits unchanged.
+  assert.deepEqual(extractStreamingTtsGraphemeSafePrefix('Hello', 'th'), {
+    emit: 'Hello',
+    remainder: '',
+  });
 });

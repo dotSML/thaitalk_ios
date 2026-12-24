@@ -13,6 +13,7 @@ import {
   float32ToInt16Base64,
   float32ToInt16Base64WithMetrics,
   pcmChunksToWavBase64,
+  resampleFloat32,
   resolveTargetCaptureSampleRate,
 } from './audioCodec.ts';
 import {
@@ -435,4 +436,386 @@ test('NarrowbandRollOffDetector detects true brickwall 8kHz narrowband audio at 
   }
   assert.equal(wbDetector.getState().ready, true);
   assert.equal(wbDetector.getState().narrowbandDetected, false);
+});
+
+function makeChunk(id: string, body: Buffer, declaredSize = body.length): Buffer {
+  const header = Buffer.alloc(8);
+  header.write(id, 0, 'ascii');
+  header.writeUInt32LE(declaredSize, 4);
+  const pad = declaredSize % 2 === 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([header, body, pad]);
+}
+
+function makeRiff(...chunks: Buffer[]): Buffer {
+  const payload = Buffer.concat(chunks);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + payload.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  return Buffer.concat([header, payload]);
+}
+
+function makeFmtBody(
+  sampleRate: number,
+  channels = 1,
+  bitsPerSample = 16,
+  audioFormat = 1
+): Buffer {
+  const body = Buffer.alloc(16);
+  body.writeUInt16LE(audioFormat, 0);
+  body.writeUInt16LE(channels, 2);
+  body.writeUInt32LE(sampleRate, 4);
+  body.writeUInt32LE(sampleRate * channels * 2, 8);
+  body.writeUInt16LE(channels * 2, 12);
+  body.writeUInt16LE(bitsPerSample, 14);
+  return body;
+}
+
+function makeWav(
+  sampleRate: number,
+  pcmBytes: Buffer,
+  options: { channels?: number; bits?: number; format?: number } = {}
+): Buffer {
+  return makeRiff(
+    makeChunk(
+      'fmt ',
+      makeFmtBody(sampleRate, options.channels ?? 1, options.bits ?? 16, options.format ?? 1)
+    ),
+    makeChunk('data', pcmBytes)
+  );
+}
+
+test('audioCodec handles corrupt/truncated fmt chunks, odd chunk padding, multiple fmt/data chunks, and overflow guards', () => {
+  const pcm = Buffer.from([0x10, 0x20, 0x30, 0x40]);
+
+  // 1. fmt declares size 8 but 16 valid fmt bytes are physically available.
+  //    Current parser reads all 16 bytes anyway (sampleRate 22050), then advances by
+  //    the declared 8 bytes into the middle of fmt and never finds the data chunk.
+  const fullFmtBody = makeFmtBody(22050);
+  const size8FmtWav = makeRiff(
+    makeChunk('fmt ', fullFmtBody, 8),
+    makeChunk('data', pcm)
+  );
+  assert.deepEqual(extractPcmChunksFromWavBase64(size8FmtWav.toString('base64')), []);
+  const rawPart = Buffer.from([0x01, 0x02]).toString('base64');
+  const stitchedFromSize8 = assembleWavFromAudioParts(
+    [size8FmtWav.toString('base64'), rawPart],
+    24000
+  );
+  assert.ok(stitchedFromSize8);
+  const stitchedSize8Buf = Buffer.from(stitchedFromSize8, 'base64');
+  // sampleRate was parsed despite declared chunk size 8; PCM came only from rawPart
+  assert.equal(stitchedSize8Buf.readUInt32LE(24), 22050);
+  assert.equal(stitchedSize8Buf.readUInt32LE(40), 2);
+
+  // 2. fmt declares size 14 with 14 physically valid bytes followed immediately by data:
+  //    bitsPerSample reads into the next chunk header ("da" = 0x6164), so isMonoPcm16 is false
+  //    and PCM is dropped even though sampleRate 16000 is still selected.
+  const fmt14Body = makeFmtBody(16000).subarray(0, 14);
+  const dataChunk = makeChunk('data', pcm);
+  const size14FmtWav = makeRiff(makeChunk('fmt ', fmt14Body, 14), dataChunk);
+  assert.deepEqual(extractPcmChunksFromWavBase64(size14FmtWav.toString('base64')), []);
+  const stitchedFromSize14 = assembleWavFromAudioParts(
+    [size14FmtWav.toString('base64'), rawPart],
+    24000
+  );
+  assert.ok(stitchedFromSize14);
+  const stitchedSize14Buf = Buffer.from(stitchedFromSize14, 'base64');
+  assert.equal(stitchedSize14Buf.readUInt32LE(24), 16000);
+  assert.equal(stitchedSize14Buf.readUInt32LE(40), 2);
+
+  // 3. Odd-sized unknown chunk padding is skipped, and odd data chunk length trims last byte
+  const oddChunkWav = makeRiff(
+    makeChunk('fmt ', makeFmtBody(16000)),
+    makeChunk('JUNK', Buffer.from('abcde'), 5),
+    makeChunk('data', Buffer.from([0x10, 0x20, 0x30, 0x40, 0x50]), 5)
+  );
+  const oddChunks = extractPcmChunksFromWavBase64(oddChunkWav.toString('base64'));
+  assert.equal(oddChunks.length, 1);
+  assert.deepEqual(Buffer.from(oddChunks[0]!, 'base64'), Buffer.from([0x10, 0x20, 0x30, 0x40]));
+
+  // 4. Multiple fmt/data chunks: last fmt wins for sampleRate/isMonoPcm16, first data wins
+  const multiChunkWav = makeRiff(
+    makeChunk('fmt ', makeFmtBody(16000)),
+    makeChunk('data', Buffer.from([0x11, 0x22, 0x33, 0x44])),
+    makeChunk('fmt ', makeFmtBody(8000)),
+    makeChunk('data', Buffer.from([0x55, 0x66]))
+  );
+  const multiPcm = extractPcmChunksFromWavBase64(multiChunkWav.toString('base64'), 9600);
+  assert.equal(multiPcm.length, 1);
+  assert.deepEqual(Buffer.from(multiPcm[0]!, 'base64'), Buffer.from([0x11, 0x22, 0x33, 0x44]));
+  const stitchedMulti = assembleWavFromAudioParts(
+    [multiChunkWav.toString('base64'), Buffer.from([0x77, 0x88]).toString('base64')],
+    24000
+  );
+  assert.ok(stitchedMulti);
+  const stitchedMultiBuf = Buffer.from(stitchedMulti, 'base64');
+  assert.equal(stitchedMultiBuf.readUInt32LE(24), 8000);
+  assert.deepEqual(
+    stitchedMultiBuf.subarray(44),
+    Buffer.from([0x11, 0x22, 0x33, 0x44, 0x77, 0x88])
+  );
+
+  // 5. Huge chunkSize breaks scan before later data chunk; huge chunkSize still skips past buffer
+  const hugeHeader = Buffer.alloc(8);
+  hugeHeader.write('BIG ', 0, 'ascii');
+  hugeHeader.writeUInt32LE(0xffffffff, 4);
+  const hugeChunkWav = makeRiff(
+    makeChunk('fmt ', makeFmtBody(12000)),
+    hugeHeader,
+    makeChunk('data', pcm)
+  );
+  assert.deepEqual(extractPcmChunksFromWavBase64(hugeChunkWav.toString('base64')), []);
+  const stitchedHuge = assembleWavFromAudioParts(
+    [hugeChunkWav.toString('base64'), rawPart],
+    24000
+  );
+  assert.ok(stitchedHuge);
+  const stitchedHugeBuf = Buffer.from(stitchedHuge, 'base64');
+  assert.equal(stitchedHugeBuf.readUInt32LE(24), 12000);
+  assert.equal(stitchedHugeBuf.readUInt32LE(40), 2);
+
+  // 6. Zero-size unknown chunk advances exactly 8 bytes (does not break/hang) and reaches data
+  const zeroChunkWav = makeRiff(
+    makeChunk('fmt ', makeFmtBody(16000)),
+    makeChunk('ZERO', Buffer.alloc(0), 0),
+    makeChunk('data', Buffer.from([0x21, 0x43]))
+  );
+  const zeroChunks = extractPcmChunksFromWavBase64(zeroChunkWav.toString('base64'));
+  assert.equal(zeroChunks.length, 1);
+  assert.deepEqual(Buffer.from(zeroChunks[0]!, 'base64'), Buffer.from([0x21, 0x43]));
+});
+
+test('assembleWavFromAudioParts handles mixed raw/WAV/empty/odd parts and first-WAV sample-rate selection', () => {
+  assert.equal(assembleWavFromAudioParts([]), undefined);
+  assert.equal(assembleWavFromAudioParts(['', '   ', '!!!']), undefined);
+
+  // Single-part edge cases
+  assert.equal(assembleWavFromAudioParts(['!!!']), undefined);
+  assert.equal(assembleWavFromAudioParts([Buffer.from([0x7f]).toString('base64')]), undefined);
+  const singleRawOdd = assembleWavFromAudioParts(
+    [Buffer.from([0x10, 0x20, 0x30]).toString('base64')],
+    16000
+  );
+  assert.ok(singleRawOdd);
+  const singleRawOddBuf = Buffer.from(singleRawOdd, 'base64');
+  assert.equal(singleRawOddBuf.readUInt32LE(24), 16000);
+  assert.equal(singleRawOddBuf.readUInt32LE(40), 2);
+  assert.deepEqual(singleRawOddBuf.subarray(44), Buffer.from([0x10, 0x20]));
+
+  // Single WAV passes through untouched (trimmed), even header-only WAV with no audio data
+  const headerOnlyWav = makeRiff(makeChunk('fmt ', makeFmtBody(48000)));
+  const headerOnlyB64 = headerOnlyWav.toString('base64');
+  assert.equal(assembleWavFromAudioParts([`  ${headerOnlyB64}  `], 24000), headerOnlyB64);
+
+  // Mixed parts: empty/whitespace skipped; raw odd trimmed; first parsed WAV sample rate
+  // wins over later WAV sample rates, while PCM concatenates in original order.
+  const rawOdd = Buffer.from([1, 2, 3]).toString('base64');
+  const wav1 = makeWav(22050, Buffer.from([4, 5, 6, 7])).toString('base64');
+  const wav2 = makeWav(48000, Buffer.from([8, 9])).toString('base64');
+  const rawEven = Buffer.from([10, 11]).toString('base64');
+  const mixed = assembleWavFromAudioParts(
+    ['', '  ', rawOdd, wav1, '', wav2, rawEven],
+    24000
+  );
+  assert.ok(mixed);
+  const mixedBuf = Buffer.from(mixed, 'base64');
+  assert.equal(mixedBuf.readUInt32LE(24), 22050);
+  assert.equal(mixedBuf.readUInt32LE(40), 10);
+  assert.deepEqual(
+    mixedBuf.subarray(44),
+    Buffer.from([1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
+  );
+
+  // Non-mono (stereo) first WAV still supplies its sampleRate even though its PCM is dropped;
+  // second mono WAV contributes PCM under the first WAV's sampleRate.
+  const stereoWav = makeWav(48000, Buffer.from([1, 2, 3, 4]), { channels: 2 }).toString('base64');
+  const monoWav = makeWav(16000, Buffer.from([0xaa, 0xbb])).toString('base64');
+  const stereoFirst = assembleWavFromAudioParts([stereoWav, monoWav], 24000);
+  assert.ok(stereoFirst);
+  const stereoFirstBuf = Buffer.from(stereoFirst, 'base64');
+  assert.equal(stereoFirstBuf.readUInt32LE(24), 48000);
+  assert.equal(stereoFirstBuf.readUInt32LE(40), 2);
+  assert.deepEqual(stereoFirstBuf.subarray(44), Buffer.from([0xaa, 0xbb]));
+
+  // WAV with sampleRate 0 does not claim foundSampleRate; later WAV sampleRate is selected
+  const zeroRateWav = makeWav(0, Buffer.from([0x11, 0x22])).toString('base64');
+  const laterMonoWav = makeWav(32000, Buffer.from([0x33, 0x44])).toString('base64');
+  const fallbackRate = assembleWavFromAudioParts([zeroRateWav, laterMonoWav], 24000);
+  assert.ok(fallbackRate);
+  const fallbackRateBuf = Buffer.from(fallbackRate, 'base64');
+  assert.equal(fallbackRateBuf.readUInt32LE(24), 32000);
+  assert.deepEqual(fallbackRateBuf.subarray(44), Buffer.from([0x11, 0x22, 0x33, 0x44]));
+});
+
+test('createSilencePcm16Base64 clamps duration/sampleCount boundaries and handles invalid inputs', () => {
+  const decodeSamples = (b64: string) => Buffer.from(b64, 'base64').length / 2;
+
+  // Below 20ms clamps up to 20ms -> 320 samples at 16kHz
+  assert.equal(decodeSamples(createSilencePcm16Base64(19, 16000)), 320);
+  assert.equal(decodeSamples(createSilencePcm16Base64(0, 16000)), 320);
+  assert.equal(decodeSamples(createSilencePcm16Base64(-100, 16000)), 320);
+  // Exact 20ms and 1000ms boundaries
+  assert.equal(decodeSamples(createSilencePcm16Base64(20, 16000)), 320);
+  assert.equal(decodeSamples(createSilencePcm16Base64(1000, 16000)), 16000);
+  // Above 1000ms clamps down to 1000ms
+  assert.equal(decodeSamples(createSilencePcm16Base64(1001, 16000)), 16000);
+  assert.equal(decodeSamples(createSilencePcm16Base64(999.6, 16000)), 16000);
+  // Floor of 160 samples applies at low sample rates
+  assert.equal(decodeSamples(createSilencePcm16Base64(20, 100)), 160);
+  assert.equal(decodeSamples(createSilencePcm16Base64(20, 0)), 160);
+  assert.equal(decodeSamples(createSilencePcm16Base64(20, 16)), 160);
+  // Non-finite duration yields NaN sample count -> empty Float32Array -> empty base64
+  assert.equal(createSilencePcm16Base64(Number.NaN, 16000), '');
+  // Output is always zero-filled 16-bit PCM
+  const silenceBytes = Buffer.from(createSilencePcm16Base64(240, 16000), 'base64');
+  assert.equal(silenceBytes.length, 240 * 32);
+  assert.equal(silenceBytes.every((b) => b === 0), true);
+});
+
+test('resampleFloat32 upsamples linearly, passes through equal/invalid rates by identity, and downsamples constants', () => {
+  const empty = new Float32Array(0);
+  assert.equal(resampleFloat32(empty, 8000, 16000), empty);
+
+  const input = new Float32Array([0, 1, 0, -1]);
+  // equal rounded rates and invalid rates return the exact same array reference
+  assert.equal(resampleFloat32(input, 16000, 16000), input);
+  assert.equal(resampleFloat32(input, 16000, 16000.4), input);
+  assert.equal(resampleFloat32(input, 0, 16000), input);
+  assert.equal(resampleFloat32(input, 8000, 0), input);
+  assert.equal(resampleFloat32(input, Number.NaN, 16000), input);
+  assert.equal(resampleFloat32(input, 8000, Number.POSITIVE_INFINITY), input);
+
+  // Upsampling ratio < 1: 8k -> 16k linear interpolation with edge hold
+  const up = resampleFloat32(input, 8000, 16000);
+  assert.deepEqual(Array.from(up), [0, 0.5, 1, 0.5, 0, -0.5, -1, -1]);
+  const single = resampleFloat32(new Float32Array([0.3]), 8000, 16000);
+  assert.equal(single.length, 2);
+  assert.ok(Math.abs((single[0] ?? 0) - 0.3) < 1e-6);
+  assert.ok(Math.abs((single[1] ?? 0) - 0.3) < 1e-6);
+
+  // Downsampling ratio > 1: constant signal preserved, output length rounded
+  const constant = new Float32Array(12).fill(0.5);
+  const down = resampleFloat32(constant, 48000, 16000);
+  assert.equal(down.length, 4);
+  for (const value of down) {
+    assert.ok(Math.abs(value - 0.5) < 1e-6);
+  }
+});
+
+test('StreamingFloat32Resampler upsampling, partial-chunk flush, rate reset, and pass-through transitions', () => {
+  // 8k -> 16k upsampling with partial process output and flush tails
+  const up = new StreamingFloat32Resampler(8000, 16000);
+  assert.equal(up.getSourceSampleRate(), 8000);
+  assert.equal(up.getTargetSampleRate(), 16000);
+  const first = up.process(new Float32Array([0, 1]));
+  assert.deepEqual(Array.from(first), [0, 0.5]);
+  const flushed = up.flush();
+  assert.deepEqual(Array.from(flushed), [1, 1]);
+  // flush resets buffer but preserves configured rates
+  assert.equal(up.getSourceSampleRate(), 8000);
+  assert.equal(up.getTargetSampleRate(), 16000);
+  assert.equal(up.process(new Float32Array(0)).length, 0);
+
+  // Single sample produces no immediate output, then flush emits interpolated pair
+  const tiny = new StreamingFloat32Resampler(8000, 16000);
+  assert.equal(tiny.process(new Float32Array([0.5])).length, 0);
+  assert.deepEqual(Array.from(tiny.flush()), [0.5, 0.5]);
+
+  // Chunked single-sample process matches contiguous [0, 1] output
+  const chunked = new StreamingFloat32Resampler(8000, 16000);
+  const p1 = chunked.process(new Float32Array([0]));
+  const p2 = chunked.process(new Float32Array([1]));
+  const p3 = chunked.flush();
+  assert.deepEqual(Array.from(p1), []);
+  assert.deepEqual(Array.from(p2), [0, 0.5]);
+  assert.deepEqual(Array.from(p3), [1, 1]);
+
+  // reset(source, target) clears buffered phase and switches ratio to downsample
+  const switching = new StreamingFloat32Resampler(8000, 16000);
+  switching.process(new Float32Array([0, 1]));
+  switching.reset(48000, 16000);
+  assert.equal(switching.getSourceSampleRate(), 48000);
+  assert.equal(switching.getTargetSampleRate(), 16000);
+  const downChunk = switching.process(new Float32Array(48).fill(0.5));
+  assert.equal(downChunk.length, 13);
+  assert.ok(downChunk.every((v) => Math.abs(v - 0.5) < 1e-6));
+  const downFlush = switching.flush();
+  assert.equal(downFlush.length, 3);
+  assert.ok(downFlush.every((v) => Math.abs(v - 0.5) < 1e-6));
+
+  // reset() with no args preserves current source/target rates; invalid rates become pass-through
+  switching.reset();
+  assert.equal(switching.getSourceSampleRate(), 48000);
+  assert.equal(switching.getTargetSampleRate(), 16000);
+
+  switching.reset(Number.NaN, 16000);
+  assert.equal(Number.isNaN(switching.getSourceSampleRate()), true);
+  const raw = new Float32Array([0.1, -0.2]);
+  assert.equal(switching.process(raw), raw);
+  assert.equal(switching.flush().length, 0);
+
+  switching.reset(8000, 8000);
+  assert.equal(switching.process(raw), raw);
+  switching.reset(4000, 8000);
+  assert.equal(switching.process(raw), raw);
+  switching.reset(16000, 16000.2);
+  assert.equal(switching.process(raw), raw);
+  switching.reset(0, 16000);
+  assert.equal(switching.process(raw), raw);
+  switching.reset(48000, -1);
+  assert.equal(switching.process(raw), raw);
+
+  // reset with only source rate keeps existing target rate
+  const partialReset = new StreamingFloat32Resampler(48000, 16000);
+  partialReset.reset(32000);
+  assert.equal(partialReset.getSourceSampleRate(), 32000);
+  assert.equal(partialReset.getTargetSampleRate(), 16000);
+});
+
+test('audioCodec accepts WAV chunks with data before fmt while honoring the later fmt metadata', () => {
+  const pcm = Buffer.from([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+  const dataBeforeFmtMono = makeRiff(
+    makeChunk('data', pcm),
+    makeChunk('fmt ', makeFmtBody(16000))
+  );
+  const chunks = extractPcmChunksFromWavBase64(
+    dataBeforeFmtMono.toString('base64'),
+    9600
+  );
+  assert.equal(chunks.length, 1);
+  assert.deepEqual(Buffer.from(chunks[0]!, 'base64'), pcm);
+
+  const assembled = assembleWavFromAudioParts(
+    [dataBeforeFmtMono.toString('base64')],
+    24000
+  );
+  // Single-part WAV passes through untouched; multi-part reassembles using discovered fmt rate.
+  assert.equal(assembled, dataBeforeFmtMono.toString('base64'));
+  const multi = assembleWavFromAudioParts(
+    [dataBeforeFmtMono.toString('base64'), Buffer.from([0x77, 0x88]).toString('base64')],
+    24000
+  );
+  assert.ok(multi);
+  const multiBuf = Buffer.from(multi, 'base64');
+  assert.equal(multiBuf.readUInt32LE(24), 16000);
+  assert.deepEqual(multiBuf.subarray(44), Buffer.concat([pcm, Buffer.from([0x77, 0x88])]));
+
+  // A stereo fmt appearing AFTER data still invalidates the previously captured PCM.
+  const dataBeforeStereoFmt = makeRiff(
+    makeChunk('data', pcm),
+    makeChunk('fmt ', makeFmtBody(48000, 2))
+  );
+  assert.deepEqual(
+    extractPcmChunksFromWavBase64(dataBeforeStereoFmt.toString('base64')),
+    []
+  );
+  const stereoMulti = assembleWavFromAudioParts(
+    [dataBeforeStereoFmt.toString('base64'), Buffer.from([0x99, 0xaa]).toString('base64')],
+    24000
+  );
+  assert.ok(stereoMulti);
+  const stereoBuf = Buffer.from(stereoMulti, 'base64');
+  assert.equal(stereoBuf.readUInt32LE(24), 48000);
+  assert.deepEqual(stereoBuf.subarray(44), Buffer.from([0x99, 0xaa]));
 });

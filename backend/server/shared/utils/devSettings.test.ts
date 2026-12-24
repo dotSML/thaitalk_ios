@@ -604,3 +604,457 @@ test('exportDevSettingsJson and parseImportedDevSettingsJson round-trip, clamp v
   assert.equal(parseImportedDevSettingsJson('{"client": "nope"}').ok, false);
   assert.equal(parseImportedDevSettingsJson('{"server": 123}').ok, false);
 });
+
+test('sanitizeSpecValue edge cases: nullable-number invalid values, -0 normalization, 4-decimal rounding, select mismatches', () => {
+  // nullable-number rejects all non-null non-finite/non-number values
+  for (const bad of [
+    undefined,
+    '0.3',
+    true,
+    false,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    {},
+    [],
+  ]) {
+    assert.deepEqual(sanitizeServerDevConfig({ geminiTemperature: bad }), {});
+  }
+  assert.deepEqual(sanitizeServerDevConfig({ geminiTemperature: null }), {
+    geminiTemperature: null,
+  });
+
+  // nullable-number clamps [0, 1.5] and rounds to 4 decimals, normalizing -0 to +0
+  const clampedTemp = sanitizeServerDevConfig({
+    geminiTemperature: 9,
+  });
+  assert.equal(clampedTemp.geminiTemperature, 1.5);
+  const clampedLow = sanitizeServerDevConfig({ geminiTemperature: -3 });
+  assert.equal(clampedLow.geminiTemperature, 0);
+  assert.equal(Object.is(clampedLow.geminiTemperature, 0), true);
+  const negZeroTemp = sanitizeServerDevConfig({ geminiTemperature: -0 });
+  assert.equal(negZeroTemp.geminiTemperature, 0);
+  assert.equal(Object.is(negZeroTemp.geminiTemperature, 0), true);
+  assert.equal(
+    sanitizeServerDevConfig({ geminiTemperature: 0.123456 }).geminiTemperature,
+    0.1235
+  );
+  assert.equal(
+    sanitizeServerDevConfig({ geminiTemperature: 0.123454 }).geminiTemperature,
+    0.1235
+  );
+  assert.equal(
+    sanitizeServerDevConfig({ geminiTemperature: 0.123144 }).geminiTemperature,
+    0.1231
+  );
+
+  // 4-decimal rounding on client numbers and integer rounding boundaries
+  assert.equal(
+    sanitizeClientDevConfig({ outputBusGain: 1.23456 }).outputBusGain,
+    1.2346
+  );
+  assert.equal(
+    sanitizeClientDevConfig({ outputBusGain: 1.23454 }).outputBusGain,
+    1.2345
+  );
+  assert.equal(
+    sanitizeClientDevConfig({ outputBusGain: 0.1 }).outputBusGain,
+    0.2
+  );
+  assert.equal(sanitizeServerDevConfig({ coalesceMaxMerges: 2.5 }).coalesceMaxMerges, 3);
+  assert.equal(sanitizeServerDevConfig({ coalesceMaxMerges: 2.4 }).coalesceMaxMerges, 2);
+  assert.equal(sanitizeServerDevConfig({ maxContextTurns: -5 }).maxContextTurns, 0);
+
+  // -0 and tiny negative fractions clamp/normalize to +0 for min=0 numeric fields
+  const negZeroInt = sanitizeClientDevConfig({ highPassCutoffHz: -0 });
+  assert.equal(Object.is(negZeroInt.highPassCutoffHz, 0), true);
+  assert.equal(sanitizeClientDevConfig({ highPassCutoffHz: -12 }).highPassCutoffHz, 0);
+  // Fields with non-zero minimum clamp up to that minimum instead of zero
+  assert.equal(
+    sanitizeClientDevConfig({ speechGateIdleRmsMin: -0.00001 })
+      .speechGateIdleRmsMin,
+    0.0003
+  );
+  assert.equal(
+    Object.is(
+      sanitizeServerDevConfig({ coalesceMaxMerges: -0.00001 }).coalesceMaxMerges,
+      0
+    ),
+    true
+  );
+
+  // number control rejects null/strings/booleans/non-finite values
+  assert.deepEqual(
+    sanitizeClientDevConfig({
+      highPassCutoffHz: null,
+      speechGateHangoverMs: '1000',
+      echoDecayMinMs: true,
+      ttsOnsetRampMs: Number.NaN,
+      outputBusGain: Number.POSITIVE_INFINITY,
+    }),
+    {}
+  );
+
+  // select controls use strict option equality (no string/number coercion)
+  assert.deepEqual(
+    sanitizeClientDevConfig({
+      captureSampleRate: '16000',
+      captureNodeMode: 'bogus',
+      whisperSafeMode: null,
+    }),
+    {}
+  );
+  assert.deepEqual(
+    sanitizeClientDevConfig({
+      captureSampleRate: 8000,
+      captureNodeMode: 'script-processor',
+      whisperSafeMode: 'on',
+    }),
+    { captureSampleRate: 8000, captureNodeMode: 'script-processor', whisperSafeMode: 'on' }
+  );
+  assert.deepEqual(
+    sanitizeServerDevConfig({
+      sonioxRegion: 'moon',
+      anthropicThinkingMode: 'adaptive_low',
+      ttsVoiceEnToTh: 'NotAVoice',
+    }),
+    { anthropicThinkingMode: 'adaptive_low' }
+  );
+});
+
+test('sanitizeDevSettingsState drops malformed nested client/server/root values, strips defaults, and returns fresh objects', () => {
+  for (const raw of [
+    null,
+    undefined,
+    [],
+    'corrupt',
+    42,
+    true,
+    new Date(),
+    new Map(),
+  ]) {
+    const result = sanitizeDevSettingsState(raw);
+    assert.deepEqual(result, { enabled: false, showHud: false, client: {}, server: {} });
+    assert.notEqual(result, DEFAULT_DEV_SETTINGS_STATE);
+    assert.notEqual(result.client, DEFAULT_DEV_SETTINGS_STATE.client);
+    assert.notEqual(result.server, DEFAULT_DEV_SETTINGS_STATE.server);
+  }
+
+  const malformed = sanitizeDevSettingsState({
+    enabled: 'true',
+    showHud: 1,
+    client: ['bad'],
+    server: 'bad',
+  });
+  assert.deepEqual(malformed, { enabled: false, showHud: false, client: {}, server: {} });
+
+  const sanitized = sanitizeDevSettingsState({
+    enabled: true,
+    showHud: false,
+    client: {
+      echoCancellation: true, // default -> stripped
+      outputBusGain: 1.5,
+      highPassCutoffHz: 'bad', // invalid -> dropped
+      unknownClient: 1,
+    },
+    server: {
+      maxEndpointDelayMs: 1500, // default -> stripped
+      geminiTemperature: null, // default null -> stripped
+      fastTrailingSettleMs: 120,
+      fastMaxSettleMs: 50, // invariant raised to 120
+      badServer: true,
+    },
+  });
+  assert.deepEqual(sanitized, {
+    enabled: true,
+    showHud: false,
+    client: { outputBusGain: 1.5 },
+    server: { fastTrailingSettleMs: 120, fastMaxSettleMs: 120 },
+  });
+
+  // Mutating returned nested objects must not leak into subsequent calls
+  sanitized.client.outputBusGain = 9;
+  sanitized.server.fastTrailingSettleMs = 999;
+  const fresh = sanitizeDevSettingsState(null);
+  fresh.client.outputBusGain = 7;
+  assert.deepEqual(sanitizeDevSettingsState(null).client, {});
+  assert.deepEqual(DEFAULT_DEV_SETTINGS_STATE, {
+    enabled: false,
+    showHud: false,
+    client: {},
+    server: {},
+  });
+});
+
+test('loadDevSettings/saveDevSettings swallow storage failures and recover from corrupt stored root types', () => {
+  const store = new Map<string, string>();
+  let throwGet = false;
+  let throwSet = false;
+  const mockWindow = {
+    localStorage: {
+      getItem: (key: string) => {
+        if (throwGet) throw new Error('storage blocked');
+        return store.get(key) ?? null;
+      },
+      setItem: (key: string, value: string) => {
+        if (throwSet) throw new Error('quota exceeded');
+        store.set(key, value);
+      },
+    },
+  };
+  const globalRecord = globalThis as Record<string, unknown>;
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalRecord, 'window');
+  const prevWindow = globalRecord.window;
+  globalRecord.window = mockWindow;
+
+  try {
+    // Corrupt stored root JSON types all recover to fresh defaults
+    for (const raw of [
+      'null',
+      '[]',
+      '"string"',
+      '42',
+      'true',
+      '{"enabled":"yes","showHud":1,"client":[],"server":"bad"}',
+    ]) {
+      store.set(DEV_SETTINGS_STORAGE_KEY, raw);
+      assert.deepEqual(loadDevSettings(), {
+        enabled: false,
+        showHud: false,
+        client: {},
+        server: {},
+      });
+    }
+
+    // Valid stored state is sanitized with defaults stripped and invariants enforced
+    store.set(
+      DEV_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        enabled: true,
+        showHud: true,
+        client: {
+          outputBusGain: 1.5,
+          echoCancellation: true,
+          invalid: 1,
+        },
+        server: {
+          geminiTemperature: 0.35,
+          fastTrailingSettleMs: 120,
+          fastMaxSettleMs: 50,
+          maxEndpointDelayMs: 1500,
+        },
+      })
+    );
+    assert.deepEqual(loadDevSettings(), {
+      enabled: true,
+      showHud: true,
+      client: { outputBusGain: 1.5 },
+      server: {
+        geminiTemperature: 0.35,
+        fastTrailingSettleMs: 120,
+        fastMaxSettleMs: 120,
+      },
+    });
+
+    // getItem throwing recovers cleanly
+    throwGet = true;
+    assert.deepEqual(loadDevSettings(), {
+      enabled: false,
+      showHud: false,
+      client: {},
+      server: {},
+    });
+    throwGet = false;
+
+    // setItem throwing is swallowed after sanitizing input
+    let attemptedValue = '';
+    mockWindow.localStorage.setItem = (_key: string, value: string) => {
+      attemptedValue = value;
+      throw new Error('quota exceeded');
+    };
+    assert.doesNotThrow(() => {
+      saveDevSettings({
+        enabled: true,
+        showHud: false,
+        client: { outputBusGain: 1.75, echoCancellation: true },
+        server: { maxEndpointDelayMs: 1500, maxContextTurns: 2 },
+      });
+    });
+    assert.deepEqual(JSON.parse(attemptedValue), {
+      enabled: true,
+      showHud: false,
+      client: { outputBusGain: 1.75 },
+      server: { maxContextTurns: 2 },
+    });
+    throwSet = true;
+    assert.doesNotThrow(() => {
+      saveDevSettings({
+        enabled: false,
+        showHud: false,
+        client: {},
+        server: {},
+      });
+    });
+  } finally {
+    if (hadWindow) {
+      globalRecord.window = prevWindow;
+    } else {
+      delete globalRecord.window;
+    }
+  }
+});
+
+test('parseImportedDevSettingsJson enforces size/type/root/envelope validation and ignored-key ordering', () => {
+  const invalidInputs: unknown[] = [null, undefined, 123, {}, []];
+  for (const bad of invalidInputs) {
+    assert.deepEqual(
+      parseImportedDevSettingsJson(bad as string),
+      { ok: false, error: 'Please paste valid JSON settings.' }
+    );
+  }
+  assert.deepEqual(parseImportedDevSettingsJson('   \n\t '), {
+    ok: false,
+    error: 'Please paste valid JSON settings.',
+  });
+
+  // Exact MAX_IMPORT_JSON_CHARS boundary (100_000 accepted, 100_001 rejected)
+  const exactLimit = `{}${' '.repeat(99998)}`;
+  assert.equal(exactLimit.length, 100000);
+  const atLimit = parseImportedDevSettingsJson(exactLimit);
+  assert.equal(atLimit.ok, true);
+  if (atLimit.ok) {
+    assert.deepEqual(atLimit.client, {});
+    assert.deepEqual(atLimit.server, {});
+    assert.equal(atLimit.appliedCount, 0);
+    assert.deepEqual(atLimit.ignoredKeys, []);
+  }
+  const overLimit = `{}${' '.repeat(99999)}`;
+  assert.equal(overLimit.length, 100001);
+  assert.deepEqual(parseImportedDevSettingsJson(overLimit), {
+    ok: false,
+    error: 'JSON payload is too large.',
+  });
+  // Oversized payload check runs for non-empty content regardless of valid JSON syntax
+  const hugeInvalid = `x${' '.repeat(100001)}`;
+  assert.deepEqual(parseImportedDevSettingsJson(hugeInvalid), {
+    ok: false,
+    error: 'JSON payload is too large.',
+  });
+  // Whitespace-only huge input is caught by the earlier empty-trim check
+  const hugeWhitespace = ` ${' '.repeat(100001)}`;
+  assert.deepEqual(parseImportedDevSettingsJson(hugeWhitespace), {
+    ok: false,
+    error: 'Please paste valid JSON settings.',
+  });
+
+  assert.deepEqual(parseImportedDevSettingsJson('{bad'), {
+    ok: false,
+    error: 'Invalid JSON syntax.',
+  });
+  for (const root of ['null', '[]', '"x"', '42', 'true']) {
+    assert.deepEqual(parseImportedDevSettingsJson(root), {
+      ok: false,
+      error: 'JSON root must be an object.',
+    }, `root ${root}`);
+  }
+
+  // Scoped client/server must be plain objects when present (null/array/primitive rejected)
+  for (const badClient of [null, 'x', 1, true, []]) {
+    assert.deepEqual(
+      parseImportedDevSettingsJson(JSON.stringify({ client: badClient })),
+      { ok: false, error: '"client" must be a JSON object.' }
+    );
+  }
+  for (const badServer of [null, 'x', 1, false, []]) {
+    assert.deepEqual(
+      parseImportedDevSettingsJson(JSON.stringify({ server: badServer })),
+      { ok: false, error: '"server" must be a JSON object.' }
+    );
+  }
+
+  // Scoped envelope: unknown top-level keys are ignored (even if they match flat keys);
+  // invalid nested keys reported after top-level keys; default-valued valid keys stripped
+  // without appearing in ignoredKeys.
+  const scoped = parseImportedDevSettingsJson(
+    JSON.stringify({
+      version: 1,
+      enabled: true,
+      showHud: false,
+      client: {
+        highPassCutoffHz: 120,
+        echoCancellation: true,
+        badClient: 1,
+      },
+      server: {
+        maxEndpointDelayMs: 1300,
+        geminiTemperature: null,
+        badServer: 'x',
+      },
+      maxEndpointDelayMs: 9999,
+      rogueTop: true,
+      nested: { client: {} },
+    })
+  );
+  assert.equal(scoped.ok, true);
+  if (scoped.ok) {
+    assert.deepEqual(scoped.client, { highPassCutoffHz: 120 });
+    assert.deepEqual(scoped.server, { maxEndpointDelayMs: 1300 });
+    assert.equal(scoped.appliedCount, 2);
+    assert.deepEqual(scoped.ignoredKeys, [
+      'maxEndpointDelayMs',
+      'rogueTop',
+      'nested',
+      'client.badClient',
+      'server.badServer',
+    ]);
+  }
+
+  // Flat fallback: unknown keys first (original order), then invalid known client keys,
+  // then invalid known server keys; meta keys are silently skipped, never reported.
+  const flat = parseImportedDevSettingsJson(
+    JSON.stringify({
+      foo: 1,
+      maxEndpointDelayMs: 'bad',
+      highPassCutoffHz: 'bad',
+      version: 9,
+      enabled: true,
+      showHud: true,
+      outputBusGain: 1.5,
+      echoCancellation: false,
+      bar: 2,
+    })
+  );
+  assert.equal(flat.ok, true);
+  if (flat.ok) {
+    assert.deepEqual(flat.client, {
+      outputBusGain: 1.5,
+      echoCancellation: false,
+    });
+    assert.deepEqual(flat.server, {});
+    assert.equal(flat.appliedCount, 2);
+    assert.deepEqual(flat.ignoredKeys, [
+      'foo',
+      'bar',
+      'highPassCutoffHz',
+      'maxEndpointDelayMs',
+    ]);
+  }
+
+  // All-invalid flat known values report every invalid key and apply nothing
+  const allInvalid = parseImportedDevSettingsJson(
+    JSON.stringify({
+      highPassCutoffHz: 'nope',
+      maxEndpointDelayMs: null,
+    })
+  );
+  assert.equal(allInvalid.ok, true);
+  if (allInvalid.ok) {
+    assert.deepEqual(allInvalid.client, {});
+    assert.deepEqual(allInvalid.server, {});
+    assert.equal(allInvalid.appliedCount, 0);
+    assert.deepEqual(allInvalid.ignoredKeys, [
+      'highPassCutoffHz',
+      'maxEndpointDelayMs',
+    ]);
+  }
+});
