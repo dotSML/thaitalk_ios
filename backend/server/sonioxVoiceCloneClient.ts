@@ -973,11 +973,9 @@ export class SonioxEphemeralVoiceManager {
     value: string,
     label: string
   ): void {
-    if (this.closed) return;
-    const callback = callbacks?.[name];
-    if (!callback) return;
+    if (this.closed || !callbacks || !callbacks[name]) return;
     try {
-      callback(value);
+      callbacks[name](value);
     } catch (err) {
       console.warn(
         `${this.logPrefix} ${label} callback threw:`,

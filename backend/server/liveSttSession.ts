@@ -37,8 +37,6 @@ export async function connectLiveSttSession(
   params: ConnectLiveSttSessionParams
 ): Promise<LiveSttSession> {
   const { backend, options, isAborted } = params;
-  const inputSampleRate =
-    options.params.inputSampleRate === 8000 ? 8000 : 16000;
 
   if (backend === 'gemini-transcribe-live-1') {
     const geminiKey =
@@ -50,7 +48,7 @@ export async function connectLiveSttSession(
     }
     return GeminiTranscribeSttSession.connect({
       apiKey: geminiKey,
-      inputSampleRate,
+      inputSampleRate: options.params.inputSampleRate === 8000 ? 8000 : 16000,
       turnMode: options.params.turnMode,
       isAborted,
       buildSessionHints: params.buildGeminiSessionHints,
@@ -72,7 +70,7 @@ export async function connectLiveSttSession(
 
   return SonioxSttSession.connect({
     apiKey: options.apiKey,
-    inputSampleRate,
+    inputSampleRate: options.params.inputSampleRate === 8000 ? 8000 : 16000,
     ambientNoisy: Boolean(options.params.ambientNoisy),
     isAborted,
     buildStartConfig: params.buildSonioxStartConfig,

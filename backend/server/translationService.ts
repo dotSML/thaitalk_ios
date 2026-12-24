@@ -2838,9 +2838,8 @@ export async function transcribeVoiceAudio(params: {
   // Estonian (including auto mode with Estonian partner) is handled directly by
   // gemini-4-helium multimodal audio because gemini-3.5-transcribe misidentifies
   // short Estonian utterances as Urdu/Finnish/Hungarian.
-  const isEstonianTranscriptionMode =
+  const shouldPreferHelium =
     params.sourceLang === 'et' || (isAuto && params.partnerLang === 'et');
-  const shouldPreferHelium = isEstonianTranscriptionMode;
   let transcribeRes;
   let usedHeliumTranscriber = shouldPreferHelium;
   if (shouldPreferHelium) {
@@ -2890,6 +2889,8 @@ export async function transcribeVoiceAudio(params: {
   // auto mode with an Estonian partner) occasionally drifts into Finnish.
   // Retry ONCE with a strict corrective hint before returning so Finnish-only
   // tokens never reach translation.
+  const isEstonianTranscriptionMode =
+    params.sourceLang === 'et' || (isAuto && params.partnerLang === 'et');
   if (
     isEstonianTranscriptionMode &&
     !params.signal?.aborted &&
