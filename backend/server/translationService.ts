@@ -61,6 +61,24 @@ const GEMINI_TEXT_QUOTA_MAX_COOLDOWN_MS = 300_000;
 const GEMINI_TEXT_OVERLOAD_BASE_COOLDOWN_MS = 20_000;
 const GEMINI_TEXT_OVERLOAD_MAX_COOLDOWN_MS = 120_000;
 const GEMINI_TEXT_ERROR_STREAK_CAP = 24;
+const NON_GEMINI_TEXT_FALLBACK_TIMEOUT_MS = 8_500;
+const PRIMARY_TRANSLATION_TIMEOUT_MS = 10_000;
+const TRANSLATION_RETRY_TIMEOUT_MS = 8_500;
+const TRANSLATION_FALLBACK_CLEAN_RETRY_TIMEOUT_MS = 7_500;
+const REGISTER_REPAIR_TIMEOUT_MS = 8_000;
+const LIVE_STREAM_OPEN_TIMEOUT_MS = 8_500;
+const LIVE_STREAM_FIRST_CHUNK_TIMEOUT_MS = 9_000;
+const LIVE_STREAM_CHUNK_STALL_TIMEOUT_MS = 7_500;
+const TRANSCRIBE_FLASH_LITE_TIMEOUT_MS = 9_000;
+const TRANSCRIBE_HELIUM_TIMEOUT_MS = 12_000;
+const TRANSCRIBE_MAIN_TIMEOUT_MS = 10_000;
+const PHONETIC_ENRICHMENT_TIMEOUT_MS = 8_000;
+const SERIOUS_REGISTER_AUDIT_ISSUES: ReadonlySet<string> = new Set([
+  'maleFemaleParticle',
+  'femaleMaleParticle',
+  'missingPoliteEnding',
+  'mixedGenderParticles',
+]);
 
 let geminiTextCooldownUntilMs = 0;
 let geminiTextConsecutiveErrorStreak = 0;
@@ -298,9 +316,7 @@ interface SchemaLockedTranslationParseResult {
   alternatives: string[];
 }
 
-function parseSchemaLockedTranslationResponse(
-  rawText: string
-): SchemaLockedTranslationParseResult {
+function stripJsonResponseFence(rawText: string): string {
   const cleaned = rawText
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
@@ -309,6 +325,13 @@ function parseSchemaLockedTranslationResponse(
   if (!cleaned) {
     throw new Error('Empty translation response received from model.');
   }
+  return cleaned;
+}
+
+function parseSchemaLockedTranslationResponse(
+  rawText: string
+): SchemaLockedTranslationParseResult {
+  const cleaned = stripJsonResponseFence(rawText);
   let parsed: unknown;
   try {
     parsed = JSON.parse(cleaned);
@@ -357,14 +380,7 @@ function parseSchemaLockedTranslationResponse(
 function parseNonGeminiTranslationFallbackOutput(
   rawText: string
 ): SchemaLockedTranslationParseResult {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  if (!cleaned) {
-    throw new Error('Empty translation response received from model.');
-  }
+  const cleaned = stripJsonResponseFence(rawText);
   // Malformed structured payloads must never leak; only plain literal text is
   // accepted as a fallback translation (and still passes the live output gate).
   if (/^[[{]/.test(cleaned)) {
@@ -405,7 +421,7 @@ async function runNonGeminiTextFallbackAttempt(params: {
   const timeoutMs =
     Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
       ? Math.floor(params.timeoutMs)
-      : 8_500;
+      : NON_GEMINI_TEXT_FALLBACK_TIMEOUT_MS;
   const timeoutMessage = `Fallback translation (${model}) timed out.`;
   const controller = new AbortController();
   const external = params.signal;
@@ -789,7 +805,7 @@ export async function generateNativeTranslation(params: {
     Number.isFinite(params.primaryTimeoutMs) &&
     params.primaryTimeoutMs > 0
       ? params.primaryTimeoutMs
-      : 10000;
+      : PRIMARY_TRANSLATION_TIMEOUT_MS;
 
   const runGeminiPipeline = async (): Promise<SchemaLockedTranslationParseResult> => {
     if (trackGeminiCircuit && isGeminiTextCoolingDown()) {
@@ -819,7 +835,7 @@ export async function generateNativeTranslation(params: {
         parsed = await runTrackedGeminiTranslation(
           primaryModel,
           undefined,
-          8500,
+          TRANSLATION_RETRY_TIMEOUT_MS,
           'Translation timed out — please try again.',
           primaryThinkingLevel
         );
@@ -828,7 +844,7 @@ export async function generateNativeTranslation(params: {
           parsed = await runTrackedGeminiTranslation(
             fallbackModel,
             params.contextHistory,
-            8500,
+            TRANSLATION_RETRY_TIMEOUT_MS,
             'Translation timed out — please try again.',
             ThinkingLevel.MINIMAL
           );
@@ -844,7 +860,7 @@ export async function generateNativeTranslation(params: {
             parsed = await runTrackedGeminiTranslation(
               fallbackModel,
               undefined,
-              7500,
+              TRANSLATION_FALLBACK_CLEAN_RETRY_TIMEOUT_MS,
               'Translation timed out — please try again.',
               ThinkingLevel.MINIMAL
             );
@@ -891,12 +907,6 @@ export async function generateNativeTranslation(params: {
   // for serious register mismatches. Never runs without a preset, and never
   // burns Gemini quota during an active cooldown or after a non-Gemini cascade.
   const relationshipPreset = params.partnerProfile?.relationshipPreset;
-  const seriousAuditIssues = new Set([
-    'maleFemaleParticle',
-    'femaleMaleParticle',
-    'missingPoliteEnding',
-    'mixedGenderParticles',
-  ]);
   if (
     params.polishOnly !== true &&
     parsed.status === 'translated' &&
@@ -925,7 +935,7 @@ export async function generateNativeTranslation(params: {
     };
     const findings = auditThaiRegister(auditInput);
     const seriousFindings = findings.filter((finding) =>
-      seriousAuditIssues.has(finding.issue)
+      SERIOUS_REGISTER_AUDIT_ISSUES.has(finding.issue)
     );
     if (seriousFindings.length > 0) {
       console.warn(
@@ -958,7 +968,7 @@ export async function generateNativeTranslation(params: {
                 },
               },
             }),
-          Math.min(primaryTimeoutMs, 8000),
+          Math.min(primaryTimeoutMs, REGISTER_REPAIR_TIMEOUT_MS),
           'Register repair request timed out.',
           params.signal
         );
@@ -1374,12 +1384,14 @@ export async function streamLiveTextTranslation(
     Number.isFinite(params.maxContextCharsPerSide)
       ? Math.max(20, Math.floor(params.maxContextCharsPerSide))
       : 160;
-  const openTimeoutMs = params.openTimeoutMs ?? 8500;
-  const firstChunkTimeoutMs = params.firstChunkTimeoutMs ?? 9000;
+  const openTimeoutMs = params.openTimeoutMs ?? LIVE_STREAM_OPEN_TIMEOUT_MS;
+  const firstChunkTimeoutMs =
+    params.firstChunkTimeoutMs ?? LIVE_STREAM_FIRST_CHUNK_TIMEOUT_MS;
   const fallbackOpenTimeoutMs = params.fallbackOpenTimeoutMs ?? openTimeoutMs;
   const fallbackFirstChunkTimeoutMs =
     params.fallbackFirstChunkTimeoutMs ?? firstChunkTimeoutMs;
-  const chunkStallTimeoutMs = params.chunkStallTimeoutMs ?? 7500;
+  const chunkStallTimeoutMs =
+    params.chunkStallTimeoutMs ?? LIVE_STREAM_CHUNK_STALL_TIMEOUT_MS;
 
   // Keep `systemInstruction` strictly cache-stable across turns: never inject dynamic
   // `recentContext` into `systemInstruction`. Prefer `buildSonioxToGeminiLiveTurnPrompt`
@@ -1411,6 +1423,20 @@ export async function streamLiveTextTranslation(
       : undefined;
 
   let deliveredAnyOutput = false;
+  const buildStreamTranslationResult = (
+    fullText: string,
+    model: string,
+    usedFallback: boolean,
+    ttftMs: number | null,
+    producedOutput = true
+  ): StreamLiveTextTranslationResult => ({
+    producedOutput,
+    fullText,
+    model,
+    usedFallback,
+    ttftMs,
+    durationMs: Math.max(0, Date.now() - overallStartedAt),
+  });
   const runStreamModel = async (attempt: {
     provider: LiveLlmProvider;
     model: string;
@@ -1669,14 +1695,12 @@ export async function streamLiveTextTranslation(
           if (!trimmed) {
             continue;
           }
-          return {
-            producedOutput: true,
-            fullText: trimmed,
+          return buildStreamTranslationResult(
+            trimmed,
             model,
-            usedFallback: true,
-            ttftMs: attempt.ttftMs,
-            durationMs: Math.max(0, Date.now() - overallStartedAt),
-          };
+            true,
+            attempt.ttftMs
+          );
         } catch (err) {
           if (abortIsActive()) throw err;
           if (err instanceof TranslationGuardrailError) {
@@ -1716,14 +1740,12 @@ export async function streamLiveTextTranslation(
         if (primaryProvider === 'gemini' && trackGeminiCircuit) {
           noteGeminiTextSuccess();
         }
-        return {
-          producedOutput: true,
-          fullText: trimmed,
-          model: primaryModel,
-          usedFallback: false,
-          ttftMs: primaryAttempt.ttftMs,
-          durationMs: Math.max(0, Date.now() - overallStartedAt),
-        };
+        return buildStreamTranslationResult(
+          trimmed,
+          primaryModel,
+          false,
+          primaryAttempt.ttftMs
+        );
       } catch (primaryErr) {
         primaryError = primaryErr;
         primaryEmpty =
@@ -1768,14 +1790,13 @@ export async function streamLiveTextTranslation(
         ) {
           noteGeminiTextSuccess();
         }
-        return {
-          producedOutput: trimmedFallback.length > 0,
-          fullText: trimmedFallback,
-          model: fallbackModel!,
-          usedFallback: true,
-          ttftMs: fallbackAttempt.ttftMs,
-          durationMs: Math.max(0, Date.now() - overallStartedAt),
-        };
+        return buildStreamTranslationResult(
+          trimmedFallback,
+          fallbackModel!,
+          true,
+          fallbackAttempt.ttftMs,
+          trimmedFallback.length > 0
+        );
       } catch (fallbackErr) {
         fallbackError = fallbackErr;
         if (fallbackProvider === 'gemini') {
@@ -1969,6 +1990,46 @@ function resolveGeminiTtsVoiceName(
   return trimmed || resolveVoiceNameForGender(voiceGender);
 }
 
+function resolveNativeTtsFallbackModel(
+  targetLang: LanguageCode,
+  primaryModel: string
+): string {
+  // gemini-3.8-flash-lite-tts does not support Thai; never route Thai fallback to it.
+  return targetLang === 'th'
+    ? 'gemini-3.8-flash-tts'
+    : primaryModel === 'gemini-3.8-flash-lite-tts'
+    ? 'gemini-3.8-flash-tts'
+    : 'gemini-3.8-flash-lite-tts';
+}
+
+function buildNativeSpeechContents(text: string, style: string) {
+  return [
+    {
+      role: 'user',
+      parts: [
+        {
+          text,
+          speechMetadata: {
+            style,
+          },
+        },
+      ],
+    },
+  ];
+}
+
+function buildNativeSpeechConfig(voiceName: string, abortSignal: AbortSignal) {
+  return {
+    abortSignal,
+    responseModalities: ['AUDIO'],
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: { voiceName },
+      },
+    },
+  };
+}
+
 export interface StreamNativeSpeechParams {
   text: string;
   targetLang: LanguageCode;
@@ -2035,13 +2096,10 @@ export async function streamNativeSpeech(
   });
 
   const primaryModel = resolveNativeTtsModel(params.targetLang);
-  // gemini-3.8-flash-lite-tts does not support Thai; never route Thai fallback to it.
-  const fallbackModel =
-    params.targetLang === 'th'
-      ? 'gemini-3.8-flash-tts'
-      : primaryModel === 'gemini-3.8-flash-lite-tts'
-      ? 'gemini-3.8-flash-tts'
-      : 'gemini-3.8-flash-lite-tts';
+  const fallbackModel = resolveNativeTtsFallbackModel(
+    params.targetLang,
+    primaryModel
+  );
   const isSameModelRetry = fallbackModel === primaryModel;
 
   const openTimeoutMs = params.openTimeoutMs ?? STREAM_TTS_OPEN_TIMEOUT_MS;
@@ -2109,6 +2167,17 @@ export async function streamNativeSpeech(
       pcmBuffers.length = 0;
       pcmBufferedBytes = 0;
       pcmRemainder = Buffer.alloc(0);
+    };
+
+    const resetHeaderProbe = () => {
+      headerResolved = true;
+      headerProbe = Buffer.alloc(0);
+      headerProbeMimeType = undefined;
+    };
+
+    const abortActiveStream = () => {
+      clearPcmBuffers();
+      streamController.abort(createAbortError());
     };
 
     const armFlushTimer = () => {
@@ -2211,17 +2280,13 @@ export async function streamNativeSpeech(
       const probe = probeLeadingWavHeader(combined);
 
       if (probe.status === 'not_wav') {
-        headerResolved = true;
-        headerProbe = Buffer.alloc(0);
-        headerProbeMimeType = undefined;
+        resetHeaderProbe();
         pushAlignedPcmBytes(combined);
         return;
       }
 
       if (probe.status === 'complete') {
-        headerResolved = true;
-        headerProbe = Buffer.alloc(0);
-        headerProbeMimeType = undefined;
+        resetHeaderProbe();
         const pcmEnd =
           probe.dataLimitEnd !== null
             ? Math.min(combined.length, probe.dataLimitEnd)
@@ -2234,17 +2299,14 @@ export async function streamNativeSpeech(
 
       // Incomplete potential WAV header: keep probing up to bounded cap.
       if (combined.length > STREAM_TTS_MAX_WAV_HEADER_PROBE_BYTES) {
-        headerResolved = true;
-        headerProbe = Buffer.alloc(0);
-        headerProbeMimeType = undefined;
+        resetHeaderProbe();
         return;
       }
       headerProbe = combined;
     };
 
     const onExternalAbort = () => {
-      clearPcmBuffers();
-      streamController.abort(createAbortError());
+      abortActiveStream();
     };
     if (params.signal) {
       if (params.signal.aborted) {
@@ -2258,8 +2320,7 @@ export async function streamNativeSpeech(
     const abortPollTimer = params.isAborted
       ? setInterval(() => {
           if (params.isAborted?.()) {
-            clearPcmBuffers();
-            streamController.abort(createAbortError());
+            abortActiveStream();
           }
         }, 100)
       : null;
@@ -2286,28 +2347,11 @@ export async function streamNativeSpeech(
           return ensureBetaClient()
             .models.generateContentStream({
               model,
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: params.text,
-                      speechMetadata: {
-                        style,
-                      },
-                    },
-                  ],
-                },
-              ],
-              config: {
-                abortSignal: streamController.signal,
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName },
-                  },
-                },
-              },
+              contents: buildNativeSpeechContents(params.text, style),
+              config: buildNativeSpeechConfig(
+                voiceName,
+                streamController.signal
+              ),
             })
             .finally(() => {
               openSignal.removeEventListener('abort', onOpenAbort);
@@ -2387,9 +2431,7 @@ export async function streamNativeSpeech(
         const probeIsWavHint = Boolean(
           headerProbeMimeType && /wav/i.test(headerProbeMimeType)
         );
-        headerResolved = true;
-        headerProbe = Buffer.alloc(0);
-        headerProbeMimeType = undefined;
+        resetHeaderProbe();
         // Flush tiny raw-PCM clips (<4B) that happened to start with 'R'/'RI'/'RIF',
         // while dropping incomplete RIFF headers (>=4B or wav-typed).
         if (trailingProbe.length < 4 && !probeIsWavHint) {
@@ -2510,39 +2552,16 @@ export async function synthesizeNativeSpeech(
   });
 
   const primaryTtsModel = resolveNativeTtsModel(params.targetLang);
-  // gemini-3.8-flash-lite-tts does not support Thai; never route Thai fallback to it.
-  const fallbackTtsModel =
-    params.targetLang === 'th'
-      ? 'gemini-3.8-flash-tts'
-      : primaryTtsModel === 'gemini-3.8-flash-lite-tts'
-      ? 'gemini-3.8-flash-tts'
-      : 'gemini-3.8-flash-lite-tts';
+  const fallbackTtsModel = resolveNativeTtsFallbackModel(
+    params.targetLang,
+    primaryTtsModel
+  );
 
   const callTts = (model: string, abortSignal: AbortSignal) =>
     ai.models.generateContent({
       model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: params.text,
-              speechMetadata: {
-                style,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        abortSignal,
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName },
-          },
-        },
-      },
+      contents: buildNativeSpeechContents(params.text, style),
+      config: buildNativeSpeechConfig(voiceName, abortSignal),
     });
 
   const baseTtsTimeoutMs = resolveTtsTimeoutMs(params.text.length);
@@ -2781,7 +2800,7 @@ export async function transcribeVoiceAudio(params: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           },
         }),
-      9000,
+      TRANSCRIBE_FLASH_LITE_TIMEOUT_MS,
       'Speech transcription timed out.',
       params.signal
     );
@@ -2804,7 +2823,7 @@ export async function transcribeVoiceAudio(params: {
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             },
           }),
-        12000,
+        TRANSCRIBE_HELIUM_TIMEOUT_MS,
         'Speech transcription timed out.',
         params.signal
       );
@@ -2819,8 +2838,9 @@ export async function transcribeVoiceAudio(params: {
   // Estonian (including auto mode with Estonian partner) is handled directly by
   // gemini-4-helium multimodal audio because gemini-3.5-transcribe misidentifies
   // short Estonian utterances as Urdu/Finnish/Hungarian.
-  const shouldPreferHelium =
+  const isEstonianTranscriptionMode =
     params.sourceLang === 'et' || (isAuto && params.partnerLang === 'et');
+  const shouldPreferHelium = isEstonianTranscriptionMode;
   let transcribeRes;
   let usedHeliumTranscriber = shouldPreferHelium;
   if (shouldPreferHelium) {
@@ -2836,7 +2856,7 @@ export async function transcribeVoiceAudio(params: {
               abortSignal,
             },
           }),
-        10000,
+        TRANSCRIBE_MAIN_TIMEOUT_MS,
         'Speech transcription timed out.',
         params.signal
       );
@@ -2870,9 +2890,6 @@ export async function transcribeVoiceAudio(params: {
   // auto mode with an Estonian partner) occasionally drifts into Finnish.
   // Retry ONCE with a strict corrective hint before returning so Finnish-only
   // tokens never reach translation.
-  const isEstonianTranscriptionMode =
-    params.sourceLang === 'et' ||
-    (isAuto && params.partnerLang === 'et');
   if (
     isEstonianTranscriptionMode &&
     !params.signal?.aborted &&
@@ -2990,7 +3007,7 @@ export async function enrichThaiPhonetics(params: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         },
       }),
-    8000,
+    PHONETIC_ENRICHMENT_TIMEOUT_MS,
     'Phonetic enrichment timed out.',
     params.signal
   );
