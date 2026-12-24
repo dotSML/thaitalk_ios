@@ -14,6 +14,26 @@ private func mutationSquareWavePCM16(samples: Int, period: Int, amplitude: Int16
     return data
 }
 
+private func mutationMixedSquarePCM16(
+    samples: Int,
+    periods: [Int],
+    amplitudes: [Double]
+) -> Data {
+    var data = Data(capacity: samples * 2)
+    for index in 0..<samples {
+        var value = 0.0
+        for (period, amplitude) in zip(periods, amplitudes) {
+            value += (index % period) < (period / 2) ? amplitude : -amplitude
+        }
+        let clamped = Int16(max(-32767, min(32767, value.rounded())))
+        var little = clamped.littleEndian
+        withUnsafeBytes(of: &little) { raw in
+            data.append(contentsOf: raw)
+        }
+    }
+    return data
+}
+
 @Suite("Mutation hardening — Gathering")
 struct MutationHardeningGatheringTests {
     @Test("GATH-01 getProfile normalizes its speaker-id lookup")
@@ -198,5 +218,128 @@ struct MutationHardeningGatheringTests {
             lang: .en
         )
         #expect(updated.vocabulary == [meant])
+    }
+
+    @Test("GATH-25 long PCM scales estimator hop cap so base-hop aligned bursts are skipped")
+    func gath25PitchEstimatorLongPcmHopScaling() {
+        // 6 kHz frame is 180 samples, maxStart 30_000 => estFrames 334 > 240, so the
+        // hop scales from base 90 to ceil(30_000 / 240) = 125.
+        let totalSamples = 30_180
+        let constant = mutationSquareWavePCM16(samples: totalSamples, period: 20)
+        let constantPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: constant,
+            sampleRate: 6_000
+        )
+        #expect(constantPitch != nil)
+        #expect(abs((constantPitch ?? 0) - 300.1) < 1e-9)
+
+        // A 3-cycle 300 Hz burst at [75, 135) is sampled by the unscaled 90-sample hop
+        // grid but falls between the scaled 125-sample grid starts (0, 125, 250...).
+        var burstSamples = [Int16](repeating: 0, count: totalSamples)
+        for index in 75..<135 {
+            burstSamples[index] = ((index - 75) % 20) < 10 ? 10_000 : -10_000
+        }
+        var burstData = Data(capacity: burstSamples.count * 2)
+        for sample in burstSamples {
+            var little = sample.littleEndian
+            withUnsafeBytes(of: &little) { raw in
+                burstData.append(contentsOf: raw)
+            }
+        }
+        #expect(
+            SpeakerPitchEstimator.estimateSpeakerPitchHz(pcm16: burstData, sampleRate: 6_000) == nil
+        )
+    }
+
+    @Test("GATH-26 YIN fallback threshold, boundary skip guards, and parabolic refinement are deterministic")
+    func gath26YinFallbackSkipAndRefinementBranches() {
+        // Global-minimum fallback (<0.25 but never <0.15) resolves mixed period 28/84.
+        let mixed = mutationMixedSquarePCM16(
+            samples: 1_200,
+            periods: [28, 84],
+            amplitudes: [10_000, 6_000]
+        )
+        let fallbackPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(pcm16: mixed, sampleRate: 6_000)
+        #expect(fallbackPitch != nil)
+        #expect(abs((fallbackPitch ?? 0) - 107.3) < 1e-9)
+
+        // Best-tau exactly at maxLag skips parabolic refinement and yields 75.0 Hz.
+        let maxLagPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: mutationSquareWavePCM16(samples: 1_200, period: 80),
+            sampleRate: 6_000
+        )
+        #expect(maxLagPitch != nil)
+        #expect(abs((maxLagPitch ?? 0) - 75.0) < 1e-9)
+
+        // Local-min skip guard at maxLag rejects decreasing boundary minima.
+        let skippedMax = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: mutationSquareWavePCM16(samples: 1_200, period: 81),
+            sampleRate: 6_000
+        )
+        #expect(skippedMax != nil)
+        #expect(abs((skippedMax ?? 0) - 75.0) < 1e-9)
+        #expect(
+            SpeakerPitchEstimator.estimateSpeakerPitchHz(
+                pcm16: mutationSquareWavePCM16(samples: 1_200, period: 82),
+                sampleRate: 6_000
+            ) == nil
+        )
+        // Period 83 reaches max-lag through the YIN fallback path and is then skipped.
+        #expect(
+            SpeakerPitchEstimator.estimateSpeakerPitchHz(
+                pcm16: mutationSquareWavePCM16(samples: 1_200, period: 83),
+                sampleRate: 6_000
+            ) == nil
+        )
+
+        // Local-min skip guard at minLag: 16 kHz period 46 lands on the min-lag boundary.
+        #expect(
+            SpeakerPitchEstimator.estimateSpeakerPitchHz(
+                pcm16: mutationSquareWavePCM16(samples: 1_440, period: 46),
+                sampleRate: 16_000
+            ) == nil
+        )
+
+        // Interior local minima refine parabolically before conversion to Hz.
+        let highPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: mutationSquareWavePCM16(samples: 700, period: 20),
+            sampleRate: 6_000
+        )
+        #expect(highPitch != nil)
+        #expect(abs((highPitch ?? 0) - 300.1) < 1e-9)
+        let refinedPitch = SpeakerPitchEstimator.estimateSpeakerPitchHz(
+            pcm16: mutationSquareWavePCM16(samples: 700, period: 18),
+            sampleRate: 6_000
+        )
+        #expect(refinedPitch != nil)
+        #expect(abs((refinedPitch ?? 0) - 332.9) < 1e-9)
+    }
+
+    @Test("GATH-27 exhausted voice pools scan for the least-used voice instead of blindly cycling")
+    func gath27LeastUsedVoicePoolFallback() {
+        let registry = GatheringSpeakerRegistry(
+            options: GatheringSpeakerRegistryOptions(now: { 0 })
+        )
+        let initialProfiles = (1...6).map { registry.ensureSpeaker("spk_\($0)") }
+        #expect(initialProfiles.map(\.geminiVoiceName) == GatheringVoices.geminiNeutral)
+        #expect(initialProfiles.map(\.sonioxVoiceName) == GatheringVoices.sonioxNeutral)
+
+        // Moving speaker 6 to female frees its neutral-pool voices (Orus/Reid).
+        let moved = registry.applyUserUpdate(
+            "spk_6",
+            update: GatheringSpeakerUpdate(gender: .female)
+        )
+        #expect(GatheringVoices.geminiFemale.contains(moved.geminiVoiceName))
+        #expect(GatheringVoices.sonioxFemale.contains(moved.sonioxVoiceName))
+
+        // Ordinal 7 starts with pool[0] (count 1) then scans to the freed zero-count slots.
+        let seventh = registry.ensureSpeaker("spk_7")
+        #expect(seventh.geminiVoiceName == "Orus")
+        #expect(seventh.sonioxVoiceName == "Reid")
+
+        // Once all six neutral voices are used again, ties keep the ordinal-indexed slot.
+        let eighth = registry.ensureSpeaker("spk_8")
+        #expect(eighth.geminiVoiceName == "Puck")
+        #expect(eighth.sonioxVoiceName == "Adrian")
     }
 }
