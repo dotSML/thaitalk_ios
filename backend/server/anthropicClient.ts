@@ -21,7 +21,6 @@ export interface OpenAnthropicTextStreamParams {
 }
 
 interface AnthropicErrorPayload {
-  type?: unknown;
   error?: {
     type?: unknown;
     message?: unknown;
@@ -58,12 +57,12 @@ export function isAnthropicConfigured(
 function resolveAnthropicApiKey(overrideKey?: string): string {
   const raw =
     overrideKey !== undefined ? overrideKey : process.env.ANTHROPIC_API_KEY;
-  if (!isAnthropicConfigured(raw)) {
+  if (typeof raw !== 'string' || !isAnthropicConfigured(raw)) {
     throw new Error(
       'ANTHROPIC_API_KEY is not configured. Please check your Secrets settings.'
     );
   }
-  return raw!.trim();
+  return raw.trim();
 }
 
 function mapSseErrorTypeToStatus(errorType: string): string {
@@ -175,6 +174,10 @@ function parseSseEventPayload(
   return { kind: 'ignore' };
 }
 
+function sseBufferOverflowError(message: string): Error {
+  return formatAnthropicError('stream', 'buffer_overflow', message);
+}
+
 function createAbortError(signal: AbortSignal): Error {
   const reason = signal.reason;
   if (reason instanceof Error) {
@@ -243,9 +246,7 @@ async function* iterateAnthropicSseTextDeltas(
     } else if (field === 'data') {
       dataBytes += Buffer.byteLength(value, 'utf8') + 1;
       if (dataBytes > MAX_SSE_LINE_BUFFER_BYTES) {
-        throw formatAnthropicError(
-          'stream',
-          'buffer_overflow',
+        throw sseBufferOverflowError(
           'SSE event payload exceeded maximum buffer size.'
         );
       }
@@ -267,9 +268,7 @@ async function* iterateAnthropicSseTextDeltas(
       if (value && value.byteLength > 0) {
         lineBuffer += decoder.decode(value, { stream: true });
         if (Buffer.byteLength(lineBuffer, 'utf8') > MAX_SSE_LINE_BUFFER_BYTES) {
-          throw formatAnthropicError(
-            'stream',
-            'buffer_overflow',
+          throw sseBufferOverflowError(
             'SSE line buffer exceeded maximum size.'
           );
         }
@@ -293,9 +292,7 @@ async function* iterateAnthropicSseTextDeltas(
     if (trailingDecoded) {
       lineBuffer += trailingDecoded;
       if (Buffer.byteLength(lineBuffer, 'utf8') > MAX_SSE_LINE_BUFFER_BYTES) {
-        throw formatAnthropicError(
-          'stream',
-          'buffer_overflow',
+        throw sseBufferOverflowError(
           'SSE line buffer exceeded maximum size.'
         );
       }

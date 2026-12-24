@@ -24,6 +24,65 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = isServerProduction();
+const SHUTDOWN_FORCE_EXIT_GRACE_MS = 20_000;
+
+function handleRequestError(
+  err: unknown,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const rawStatus =
+    typeof (err as { status?: unknown })?.status === 'number'
+      ? (err as { status: number }).status
+      : 500;
+  const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  const isJsonSyntax = err instanceof SyntaxError && status === 400;
+  const isEntityTooLarge =
+    status === 413 ||
+    (typeof (err as { type?: unknown })?.type === 'string' &&
+      (err as { type: string }).type === 'entity.too.large');
+
+  if (status >= 500) {
+    console.error('[Khuu Server] Unhandled route error:', err);
+  }
+
+  if (req.path.startsWith('/api/')) {
+    const message = isJsonSyntax
+      ? 'Invalid JSON request payload.'
+      : isEntityTooLarge
+      ? 'Request payload is too large.'
+      : status < 500 && err instanceof Error
+      ? err.message
+      : 'Internal server error.';
+    res.status(status).json({ error: message });
+    return;
+  }
+  // Never echo raw filesystem/stack error text on non-API routes.
+  const publicMessage =
+    isJsonSyntax
+      ? 'Invalid JSON request payload.'
+      : isEntityTooLarge
+      ? 'Request payload is too large.'
+      : status === 404
+      ? 'Not found.'
+      : status < 500
+      ? 'Request could not be processed.'
+      : 'Internal server error.';
+  res.status(status).type('text/plain').send(publicMessage);
+}
+
+function ignoreCloseRace(close: () => void): void {
+  try {
+    close();
+  } catch {
+    // Ignore close race
+  }
+}
 
 async function startServer() {
   if (isProduction && !isApiAuthConfigured()) {
@@ -51,8 +110,9 @@ async function startServer() {
   app.use('/api/voices/enroll', express.json({ limit: '16mb' }));
   app.use(express.json({ limit: '512kb' }));
 
-  const dataDir = process.env.KHUU_DATA_DIR?.trim()
-    ? path.resolve(process.env.KHUU_DATA_DIR.trim())
+  const configuredDataDir = process.env.KHUU_DATA_DIR?.trim();
+  const dataDir = configuredDataDir
+    ? path.resolve(configuredDataDir)
     : path.resolve(__dirname, 'data');
   const walkieStore = new WalkieStore(path.join(dataDir, 'khuu.db'));
   const walkieHub = createWalkieHub(walkieStore);
@@ -129,57 +189,7 @@ async function startServer() {
   });
 
   // Express error middleware MUST be registered last (after all routes)
-  app.use(
-    (
-      err: unknown,
-      req: express.Request,
-      res: express.Response,
-      next: express.NextFunction
-    ) => {
-      if (res.headersSent) {
-        next(err);
-        return;
-      }
-      const rawStatus =
-        typeof (err as { status?: unknown })?.status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-      const isJsonSyntax = err instanceof SyntaxError && status === 400;
-      const isEntityTooLarge =
-        status === 413 ||
-        (typeof (err as { type?: unknown })?.type === 'string' &&
-          (err as { type: string }).type === 'entity.too.large');
-
-      if (status >= 500) {
-        console.error('[Khuu Server] Unhandled route error:', err);
-      }
-
-      if (req.path.startsWith('/api/')) {
-        const message = isJsonSyntax
-          ? 'Invalid JSON request payload.'
-          : isEntityTooLarge
-          ? 'Request payload is too large.'
-          : status < 500 && err instanceof Error
-          ? err.message
-          : 'Internal server error.';
-        res.status(status).json({ error: message });
-        return;
-      }
-      // Never echo raw filesystem/stack error text on non-API routes.
-      const publicMessage =
-        isJsonSyntax
-          ? 'Invalid JSON request payload.'
-          : isEntityTooLarge
-          ? 'Request payload is too large.'
-          : status === 404
-          ? 'Not found.'
-          : status < 500
-          ? 'Request could not be processed.'
-          : 'Internal server error.';
-      res.status(status).type('text/plain').send(publicMessage);
-    }
-  );
+  app.use(handleRequestError);
 
   server.on('error', (err) => {
     console.error('[Khuu Server] HTTP server error:', err);
@@ -197,11 +207,7 @@ async function startServer() {
   const closeWalkieStoreOnce = () => {
     if (storeClosed) return;
     storeClosed = true;
-    try {
-      walkieStore.close();
-    } catch {
-      // Ignore close race
-    }
+    ignoreCloseRace(() => walkieStore.close());
   };
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
@@ -210,16 +216,8 @@ async function startServer() {
     // Stop accepting new connections/WebSockets first, but keep the SQLite
     // store open until server.close() drains in-flight HTTP requests so they
     // never fail with "database is not open" errors during rollout.
-    try {
-      closeLiveWebSockets();
-    } catch {
-      // Ignore close race
-    }
-    try {
-      walkieHub.close();
-    } catch {
-      // Ignore close race
-    }
+    ignoreCloseRace(closeLiveWebSockets);
+    ignoreCloseRace(() => walkieHub.close());
     server.close(() => {
       closeWalkieStoreOnce();
       process.exit(0);
@@ -229,7 +227,7 @@ async function startServer() {
     const forceTimer = setTimeout(() => {
       closeWalkieStoreOnce();
       process.exit(0);
-    }, 20_000);
+    }, SHUTDOWN_FORCE_EXIT_GRACE_MS);
     forceTimer.unref();
   };
 

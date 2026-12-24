@@ -37,10 +37,6 @@ interface OpenRouterSsePayload extends OpenRouterErrorPayload {
     delta?: {
       content?: unknown;
     };
-    message?: {
-      content?: unknown;
-    };
-    finish_reason?: unknown;
   }>;
 }
 
@@ -61,12 +57,12 @@ export function isOpenRouterConfigured(
 function resolveOpenRouterApiKey(overrideKey?: string): string {
   const raw =
     overrideKey !== undefined ? overrideKey : process.env.OPENROUTER_API_KEY;
-  if (!isOpenRouterConfigured(raw)) {
+  if (typeof raw !== 'string' || !isOpenRouterConfigured(raw)) {
     throw new Error(
       'OPENROUTER_API_KEY is not configured. Please check your Secrets settings.'
     );
   }
-  return raw!.trim();
+  return raw.trim();
 }
 
 function formatOpenRouterError(
@@ -215,6 +211,10 @@ function parseSseEventPayload(
   return { kind: 'ignore' };
 }
 
+function sseBufferOverflowError(message: string): Error {
+  return formatOpenRouterError('stream', message, 'buffer_overflow');
+}
+
 function createAbortError(signal: AbortSignal): Error {
   const reason = signal.reason;
   if (reason instanceof Error) {
@@ -283,10 +283,8 @@ async function* iterateOpenRouterSseTextDeltas(
     } else if (field === 'data') {
       dataBytes += Buffer.byteLength(value, 'utf8') + 1;
       if (dataBytes > MAX_SSE_LINE_BUFFER_BYTES) {
-        throw formatOpenRouterError(
-          'stream',
-          'SSE event payload exceeded maximum buffer size.',
-          'buffer_overflow'
+        throw sseBufferOverflowError(
+          'SSE event payload exceeded maximum buffer size.'
         );
       }
       dataLines.push(value);
@@ -307,10 +305,8 @@ async function* iterateOpenRouterSseTextDeltas(
       if (value && value.byteLength > 0) {
         lineBuffer += decoder.decode(value, { stream: true });
         if (Buffer.byteLength(lineBuffer, 'utf8') > MAX_SSE_LINE_BUFFER_BYTES) {
-          throw formatOpenRouterError(
-            'stream',
-            'SSE line buffer exceeded maximum size.',
-            'buffer_overflow'
+          throw sseBufferOverflowError(
+            'SSE line buffer exceeded maximum size.'
           );
         }
         let newlineIdx = lineBuffer.indexOf('\n');
@@ -333,10 +329,8 @@ async function* iterateOpenRouterSseTextDeltas(
     if (trailingDecoded) {
       lineBuffer += trailingDecoded;
       if (Buffer.byteLength(lineBuffer, 'utf8') > MAX_SSE_LINE_BUFFER_BYTES) {
-        throw formatOpenRouterError(
-          'stream',
-          'SSE line buffer exceeded maximum size.',
-          'buffer_overflow'
+        throw sseBufferOverflowError(
+          'SSE line buffer exceeded maximum size.'
         );
       }
     }
