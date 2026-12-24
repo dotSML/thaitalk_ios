@@ -2,6 +2,8 @@ import KhuuCore
 import SwiftUI
 import UIKit
 
+private let maxNameInputLength = 40
+
 /// Walkie-Talkie room creation, code entry, and QR pairing screen, localized via WalkieCopy.
 public struct WalkiePairingView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -274,8 +276,8 @@ public struct WalkiePairingView: View {
                 TextField(copy.yourNamePlaceholder, text: $walkieVM.myName)
                     .font(.body)
                     .onChange(of: roomStore.myName) { _, newValue in
-                        if newValue.count > 40 {
-                            roomStore.myName = String(newValue.prefix(40))
+                        if newValue.count > maxNameInputLength {
+                            roomStore.myName = String(newValue.prefix(maxNameInputLength))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -323,8 +325,8 @@ public struct WalkiePairingView: View {
             TextField(copy.defaultRoomName, text: $roomNameInput)
                 .font(.body)
                 .onChange(of: roomNameInput) { _, newValue in
-                    if newValue.count > 40 {
-                        roomNameInput = String(newValue.prefix(40))
+                    if newValue.count > maxNameInputLength {
+                        roomNameInput = String(newValue.prefix(maxNameInputLength))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -391,12 +393,7 @@ public struct WalkiePairingView: View {
                     .frame(height: 50)
                     .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .onChange(of: roomCodeInput) { _, newValue in
-                        let normalized = String(
-                            newValue
-                                .uppercased()
-                                .filter { ch in ch.isASCII && (ch.isNumber || (ch >= "A" && ch <= "Z")) }
-                                .prefix(6)
-                        )
+                        let normalized = Self.filteredRoomCodeInput(newValue)
                         if normalized != newValue {
                             roomCodeInput = normalized
                         }
@@ -450,6 +447,15 @@ public struct WalkiePairingView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+        )
+    }
+
+    nonisolated private static func filteredRoomCodeInput(_ raw: String) -> String {
+        String(
+            raw
+                .uppercased()
+                .filter { ch in ch.isASCII && (ch.isNumber || (ch >= "A" && ch <= "Z")) }
+                .prefix(6)
         )
     }
 

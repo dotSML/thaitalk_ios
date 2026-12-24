@@ -1,6 +1,9 @@
 import KhuuCore
 import SwiftUI
 
+private let pttHoldThresholdMilliseconds: Int64 = 500
+private let pttDragCancelThreshold: CGFloat = -60
+
 /// Walkie-Talkie bottom composer dock: hold-to-talk + tap-latch mic, slide-up cancel, timer, rose halo, and collapsible keyboard.
 public struct WalkieComposerDockView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -157,47 +160,52 @@ public struct WalkieComposerDockView: View {
         }
     }
 
+    @ViewBuilder
+    private func pttBarContent(isRec: Bool, isSending: Bool) -> some View {
+        if isSending {
+            ProgressView().controlSize(.small).tint(.white)
+            Text(copy.translatingVoice)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.white)
+                .thaiText(lineSpacing: 2)
+        } else if isRec {
+            if dragCancelActive {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                Text(copy.releaseToCancel)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .thaiText(lineSpacing: 2)
+            } else {
+                WalkieLiveAudioBarsView(voiceStore: voiceStore, barHeight: 16)
+                Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .thaiText(lineSpacing: 2)
+                if let started = voiceStore.recordingStartedAt {
+                    Text(timerInterval: started...Date.distantFuture, countsDown: false)
+                        .font(.caption.monospacedDigit().weight(.bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+            }
+        } else {
+            Image(systemName: "mic.fill")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+            Text(copy.holdOrTapToTalk)
+                .font(.body.weight(.bold))
+                .foregroundStyle(.white)
+                .thaiText(lineSpacing: 2)
+        }
+    }
+
     private var pttBar: some View {
         let isRec = voiceStore.isRecordingVoice
         let isSending = voiceStore.isSending
 
         return HStack(spacing: 10) {
-            if isSending {
-                ProgressView().controlSize(.small).tint(.white)
-                Text(copy.translatingVoice)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .thaiText(lineSpacing: 2)
-            } else if isRec {
-                if dragCancelActive {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                    Text(copy.releaseToCancel)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .thaiText(lineSpacing: 2)
-                } else {
-                    WalkieLiveAudioBarsView(voiceStore: voiceStore, barHeight: 16)
-                    Text(holdTriggered ? copy.releaseToSend : copy.tapToSend)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .thaiText(lineSpacing: 2)
-                    if let started = voiceStore.recordingStartedAt {
-                        Text(timerInterval: started...Date.distantFuture, countsDown: false)
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(.white.opacity(0.85))
-                    }
-                }
-            } else {
-                Image(systemName: "mic.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                Text(copy.holdOrTapToTalk)
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(.white)
-                    .thaiText(lineSpacing: 2)
-            }
+            pttBarContent(isRec: isRec, isSending: isSending)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -229,14 +237,14 @@ public struct WalkieComposerDockView: View {
                             startedDuringThisPress = true
                             Task { await voiceStore.startVoiceRecording(speakerMemoryForCap: speakerMemory) }
                             holdTimerTask = Task {
-                                try? await Task.sleep(for: .milliseconds(500))
+                                try? await Task.sleep(for: .milliseconds(pttHoldThresholdMilliseconds))
                                 guard !Task.isCancelled else { return }
                                 holdTriggered = true
                             }
                         }
                     }
                     if voiceStore.isRecordingVoice || startedDuringThisPress {
-                        dragCancelActive = value.translation.height < -60
+                        dragCancelActive = value.translation.height < pttDragCancelThreshold
                     }
                 }
                 .onEnded { _ in

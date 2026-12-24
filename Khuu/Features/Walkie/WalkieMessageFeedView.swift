@@ -1,6 +1,8 @@
 import KhuuCore
 import SwiftUI
 
+private let presenceRefreshDelaySeconds: TimeInterval = 151.0
+
 /// Walkie-Talkie message feed with day separators, bubbles, partner speaking pill, and localized empty state.
 public struct WalkieMessageFeedView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -162,7 +164,7 @@ public struct WalkieMessageFeedView: View {
             let latestMs = max(partner.lastSeenAtMs, partner.updatedAtMs)
             // Presence staleness window is 150 s; wake just after it expires instead of
             // polling every 5 s for the lifetime of the feed.
-            let expiry = Date(timeIntervalSince1970: latestMs / 1000.0 + 151.0)
+            let expiry = Date(timeIntervalSince1970: latestMs / 1000.0 + presenceRefreshDelaySeconds)
             let remaining = expiry.timeIntervalSinceNow
             guard remaining > 0 else { return }
             do {
@@ -277,77 +279,14 @@ public struct WalkieMessageFeedView: View {
                     .textSelection(.enabled)
 
                 // Footer: timestamp + replay/slow/fix (individually focusable for VoiceOver via .contain)
-                HStack(spacing: 8) {
-                    Text(timestamp, format: .dateTime.hour().minute())
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(secondaryColor.opacity(0.85))
-
-                    Spacer()
-
-                    Button {
-                        if isPlaying && !isSlowPlaying {
-                            voiceStore.stopReplay()
-                        } else {
-                            Task { await voiceStore.replayMessage(msg, slow: false) }
-                        }
-                    } label: {
-                        Label(
-                            copy.listenBtn,
-                            systemImage: isPlaying && !isSlowPlaying ? "stop.fill" : "speaker.wave.2.fill"
-                        )
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isMine ? .white : KhuuTheme.primaryText(colorScheme))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
-                                in: Capsule()
-                            )
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(copy.listenBtn)
-
-                    Button {
-                        if isSlowPlaying {
-                            voiceStore.stopReplay()
-                        } else {
-                            Task { await voiceStore.replayMessage(msg, slow: true) }
-                        }
-                    } label: {
-                        Image(systemName: isSlowPlaying ? "stop.fill" : "tortoise.fill")
-                            .font(.caption2)
-                            .foregroundStyle(isSlowPlaying ? Tw.violet500 : (isMine ? .white.opacity(0.9) : KhuuTheme.secondaryText(colorScheme)))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(
-                                (isSlowPlaying ? Tw.violet500.opacity(0.18) : (isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme))),
-                                in: Capsule()
-                            )
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(copy.listenBtn) (Slow)")
-
-                    if isMine {
-                        Button {
-                            onEditMessage(msg)
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.18), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copy.fixBtn)
-                    }
-                }
+                bubbleFooter(
+                    msg,
+                    timestamp: timestamp,
+                    isMine: isMine,
+                    isPlaying: isPlaying,
+                    isSlowPlaying: isSlowPlaying,
+                    secondaryColor: secondaryColor
+                )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -362,6 +301,87 @@ public struct WalkieMessageFeedView: View {
             if !isMine { Spacer(minLength: 36) }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    private func bubbleFooter(
+        _ msg: WalkieMessage,
+        timestamp: Date,
+        isMine: Bool,
+        isPlaying: Bool,
+        isSlowPlaying: Bool,
+        secondaryColor: Color
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(timestamp, format: .dateTime.hour().minute())
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(secondaryColor.opacity(0.85))
+
+            Spacer()
+
+            Button {
+                if isPlaying && !isSlowPlaying {
+                    voiceStore.stopReplay()
+                } else {
+                    Task { await voiceStore.replayMessage(msg, slow: false) }
+                }
+            } label: {
+                Label(
+                    copy.listenBtn,
+                    systemImage: isPlaying && !isSlowPlaying ? "stop.fill" : "speaker.wave.2.fill"
+                )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isMine ? .white : KhuuTheme.primaryText(colorScheme))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme),
+                        in: Capsule()
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.listenBtn)
+
+            Button {
+                if isSlowPlaying {
+                    voiceStore.stopReplay()
+                } else {
+                    Task { await voiceStore.replayMessage(msg, slow: true) }
+                }
+            } label: {
+                Image(systemName: isSlowPlaying ? "stop.fill" : "tortoise.fill")
+                    .font(.caption2)
+                    .foregroundStyle(isSlowPlaying ? Tw.violet500 : (isMine ? .white.opacity(0.9) : KhuuTheme.secondaryText(colorScheme)))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        (isSlowPlaying ? Tw.violet500.opacity(0.18) : (isMine ? Color.white.opacity(0.18) : KhuuTheme.elevatedSurface(colorScheme))),
+                        in: Capsule()
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(copy.listenBtn) (Slow)")
+
+            if isMine {
+                Button {
+                    onEditMessage(msg)
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.18), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copy.fixBtn)
+            }
+        }
     }
 
     private func partnerActivityPill(_ partner: WalkieRoomMember) -> some View {
@@ -382,8 +402,8 @@ public struct WalkieMessageFeedView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(colorScheme == .dark ? Tw.rose950.opacity(0.6) : Tw.rose50, in: Capsule())
-            .overlay(Capsule().stroke(colorScheme == .dark ? Tw.rose800 : Tw.rose200, lineWidth: 1))
+            .background(KhuuTheme.toneFill(.couple, colorScheme), in: Capsule())
+            .overlay(Capsule().stroke(KhuuTheme.toneBorder(.couple, colorScheme), lineWidth: 1))
             Spacer()
         }
     }

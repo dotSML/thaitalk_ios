@@ -2,6 +2,8 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+private let invalidCodeThrottleSeconds: TimeInterval = 1.8
+
 /// Camera QR code scanner for joining a native `khuu://walkie?room=XXXXXX` QR code,
 /// a legacy pre-native http(s) invite URL (intentionally still parsed), or a bare
 /// 6-character ASCII Walkie room code.
@@ -201,8 +203,9 @@ public struct QRScannerSheet: View {
     /// - A native `khuu://walkie?room=XXXXXX` deep link (preferred pairing format)
     /// - A legacy `http(s)://` URL containing both `mode=walkie` and `room=XXXXXX`
     /// - A bare 6-character ASCII `A-Z0-9` code
-    /// Any other scheme, non-`walkie` `khuu://` host, missing/duplicate-invalid query, or
-    /// invalid room code is rejected.
+    /// Any other scheme, non-`walkie` `khuu://` host, missing `room` query value, or
+    /// invalid room code is rejected. When multiple `room` query items are present,
+    /// only the first one is validated and used.
     nonisolated public static func extractRoomCode(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -223,11 +226,14 @@ public struct QRScannerSheet: View {
             guard let rawVal = comps.queryItems?.first(where: { $0.name.lowercased() == "room" })?.value else {
                 return nil
             }
-            let upper = rawVal.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            return NearbyWalkieDiscovery.isValidRoomCode(upper) ? upper : nil
+            return normalizedValidRoomCode(rawVal)
         }
 
-        let upper = trimmed.uppercased()
+        return normalizedValidRoomCode(trimmed)
+    }
+
+    nonisolated private static func normalizedValidRoomCode(_ raw: String) -> String? {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return NearbyWalkieDiscovery.isValidRoomCode(upper) ? upper : nil
     }
 }
@@ -376,11 +382,6 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         }
     }
 
-    func stopSessionImmediately() {
-        holder.stopImmediately()
-        onCameraStateChange?(false, false)
-    }
-
     func tearDownImmediately() {
         holder.tearDownImmediately()
         onCameraStateChange?(false, false)
@@ -496,7 +497,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                 if let expectedHost = expectedServerHost,
                    let scannedHost = QRScannerSheet.extractServerHost(from: str),
                    scannedHost != expectedHost {
-                    if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
+                    if Date().timeIntervalSince(lastInvalidAt) > invalidCodeThrottleSeconds {
                         lastInvalidAt = Date()
                         onHostMismatch?(scannedHost)
                     }
@@ -509,7 +510,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
                 return
             }
         }
-        if Date().timeIntervalSince(lastInvalidAt) > 1.8 {
+        if Date().timeIntervalSince(lastInvalidAt) > invalidCodeThrottleSeconds {
             lastInvalidAt = Date()
             onInvalidCode?()
         }

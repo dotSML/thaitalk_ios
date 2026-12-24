@@ -62,12 +62,20 @@ public struct MicModePickerButton: View {
         return "Current: \(modeLabel) · Standard recommended for tabletop"
     }
 
+    private var iconTint: Color {
+        isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.deepTeal
+    }
+
+    private var subtitleTint: Color {
+        isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.secondaryText(colorScheme)
+    }
+
     public var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: isVoiceIsolation ? "waveform.badge.mic" : "mic.circle")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.deepTeal)
+                    .foregroundStyle(iconTint)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -75,7 +83,7 @@ public struct MicModePickerButton: View {
                         .foregroundStyle(KhuuTheme.primaryText(colorScheme))
                     Text(subtitleText)
                         .font(.caption2)
-                        .foregroundStyle(isVoiceIsolation ? KhuuTheme.warningText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
+                        .foregroundStyle(subtitleTint)
                 }
                 Spacer()
                 if isPreparing {

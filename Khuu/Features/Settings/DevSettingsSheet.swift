@@ -2,6 +2,184 @@ import KhuuCore
 import SwiftUI
 import UIKit
 
+private enum DevClientField: CaseIterable {
+    case echoCancellation
+    case voiceProcessingAGC
+    case neuralVadEnabled
+    case ambientSoundAnalysisEnabled
+    case binaryAudioEnabled
+    case whisperSafeMode
+    case highPassCutoffHz
+    case outputBusGain
+    case ttsOnsetRampMs
+    case bargeInFadeOutMs
+    case simultaneousSpeakerDuckGain
+    case uncertainConfidenceThreshold
+    case speechGateIdleRmsMin
+    case speechGateIdleFloorMult
+    case speechGatePlaybackRmsMin
+    case speechGatePreRollMs
+    case speechGateMinOnsetMs
+    case speechGateHangoverMs
+    case speechGatePlaybackHangoverMs
+    case duplexMode
+    case echoDecayMinMs
+    case echoDecayMaxMs
+    case echoPostPlaybackGateMs
+    case playbackFirstBurstCushionMs
+
+    var title: String {
+        switch self {
+        case .echoCancellation: return "Hardware VPIO AEC"
+        case .voiceProcessingAGC: return "VPIO Auto Gain Control (AGC)"
+        case .neuralVadEnabled: return "Neural SoundAnalysis VAD"
+        case .ambientSoundAnalysisEnabled: return "Ambient Noise Auto-Detect"
+        case .binaryAudioEnabled: return "Binary WebSocket Audio"
+        case .whisperSafeMode: return "Whisper Safe Mode"
+        case .highPassCutoffHz: return "High-Pass Cutoff"
+        case .outputBusGain: return "Output Bus Gain"
+        case .ttsOnsetRampMs: return "TTS Onset Ramp"
+        case .bargeInFadeOutMs: return "Barge-In Fade Out"
+        case .simultaneousSpeakerDuckGain: return "Simultaneous Speaker Duck"
+        case .uncertainConfidenceThreshold: return "Uncertain Confidence Threshold"
+        case .speechGateIdleRmsMin: return "Idle RMS Min"
+        case .speechGateIdleFloorMult: return "Idle Floor Mult"
+        case .speechGatePlaybackRmsMin: return "Playback RMS Min"
+        case .speechGatePreRollMs: return "Pre-Roll"
+        case .speechGateMinOnsetMs: return "Min Speech Onset"
+        case .speechGateHangoverMs: return "Hangover"
+        case .speechGatePlaybackHangoverMs: return "Playback Hangover"
+        case .duplexMode: return "Duplex Mode"
+        case .echoDecayMinMs: return "Echo Decay Min"
+        case .echoDecayMaxMs: return "Echo Decay Max"
+        case .echoPostPlaybackGateMs: return "Post-Playback Echo Gate"
+        case .playbackFirstBurstCushionMs: return "First-Burst Cushion"
+        }
+    }
+
+    func isModified(_ client: ClientDevConfig, comparedTo def: ClientDevConfig) -> Bool {
+        switch self {
+        case .echoCancellation: return client.echoCancellation != def.echoCancellation
+        case .voiceProcessingAGC: return client.voiceProcessingAGC != def.voiceProcessingAGC
+        case .neuralVadEnabled: return client.neuralVadEnabled != def.neuralVadEnabled
+        case .ambientSoundAnalysisEnabled: return client.ambientSoundAnalysisEnabled != def.ambientSoundAnalysisEnabled
+        case .binaryAudioEnabled: return client.binaryAudioEnabled != def.binaryAudioEnabled
+        case .whisperSafeMode: return client.whisperSafeMode != def.whisperSafeMode
+        case .highPassCutoffHz: return !DevSettingCatalog.approxEqual(client.highPassCutoffHz, def.highPassCutoffHz)
+        case .outputBusGain: return !DevSettingCatalog.approxEqual(client.outputBusGain, def.outputBusGain)
+        case .ttsOnsetRampMs: return !DevSettingCatalog.approxEqual(client.ttsOnsetRampMs, def.ttsOnsetRampMs)
+        case .bargeInFadeOutMs: return !DevSettingCatalog.approxEqual(client.bargeInFadeOutMs, def.bargeInFadeOutMs)
+        case .simultaneousSpeakerDuckGain: return !DevSettingCatalog.approxEqual(client.simultaneousSpeakerDuckGain, def.simultaneousSpeakerDuckGain)
+        case .uncertainConfidenceThreshold: return !DevSettingCatalog.approxEqual(client.uncertainConfidenceThreshold, def.uncertainConfidenceThreshold)
+        case .speechGateIdleRmsMin: return !DevSettingCatalog.approxEqual(client.speechGateIdleRmsMin, def.speechGateIdleRmsMin)
+        case .speechGateIdleFloorMult: return !DevSettingCatalog.approxEqual(client.speechGateIdleFloorMult, def.speechGateIdleFloorMult)
+        case .speechGatePlaybackRmsMin: return !DevSettingCatalog.approxEqual(client.speechGatePlaybackRmsMin, def.speechGatePlaybackRmsMin)
+        case .speechGatePreRollMs: return !DevSettingCatalog.approxEqual(client.speechGatePreRollMs, def.speechGatePreRollMs)
+        case .speechGateMinOnsetMs: return !DevSettingCatalog.approxEqual(client.speechGateMinOnsetMs, def.speechGateMinOnsetMs)
+        case .speechGateHangoverMs: return !DevSettingCatalog.approxEqual(client.speechGateHangoverMs, def.speechGateHangoverMs)
+        case .speechGatePlaybackHangoverMs: return !DevSettingCatalog.approxEqual(client.speechGatePlaybackHangoverMs, def.speechGatePlaybackHangoverMs)
+        case .duplexMode: return client.duplexMode != def.duplexMode
+        case .echoDecayMinMs: return !DevSettingCatalog.approxEqual(client.echoDecayMinMs, def.echoDecayMinMs)
+        case .echoDecayMaxMs: return !DevSettingCatalog.approxEqual(client.echoDecayMaxMs, def.echoDecayMaxMs)
+        case .echoPostPlaybackGateMs: return !DevSettingCatalog.approxEqual(client.echoPostPlaybackGateMs, def.echoPostPlaybackGateMs)
+        case .playbackFirstBurstCushionMs: return !DevSettingCatalog.approxEqual(client.playbackFirstBurstCushionMs, def.playbackFirstBurstCushionMs)
+        }
+    }
+}
+
+private enum DevServerField: CaseIterable {
+    case sonioxRegion
+    case geminiThinkingLevel
+    case geminiLiveTranslateModel
+    case maxEndpointDelayMs
+    case emitTurnTelemetry
+    case echoGuardEnabled
+    case bargeInEnabled
+    case simultaneousMinStartChars
+
+    var title: String {
+        switch self {
+        case .sonioxRegion: return "Soniox Region"
+        case .geminiThinkingLevel: return "Gemini Thinking"
+        case .geminiLiveTranslateModel: return "Gemini Live Translate Model"
+        case .maxEndpointDelayMs: return "Max Endpoint Delay"
+        case .emitTurnTelemetry: return "Emit Turn Telemetry"
+        case .echoGuardEnabled: return "Server Echo Guard"
+        case .bargeInEnabled: return "Server Barge-In"
+        case .simultaneousMinStartChars: return "Simultaneous Start Chars"
+        }
+    }
+
+    func isModified(_ server: ServerDevConfig) -> Bool {
+        switch self {
+        case .sonioxRegion: return server.sonioxRegion != nil
+        case .geminiThinkingLevel: return server.geminiThinkingLevel != nil
+        case .geminiLiveTranslateModel: return server.geminiLiveTranslateModel != nil
+        case .maxEndpointDelayMs: return server.maxEndpointDelayMs != nil
+        case .emitTurnTelemetry: return server.emitTurnTelemetry != nil
+        case .echoGuardEnabled: return server.echoGuardEnabled != nil
+        case .bargeInEnabled: return server.bargeInEnabled != nil
+        case .simultaneousMinStartChars: return server.simultaneousMinStartChars != nil
+        }
+    }
+}
+
+private enum DevFieldGroup {
+    static let audio: [DevClientField] = [
+        .echoCancellation,
+        .voiceProcessingAGC,
+        .neuralVadEnabled,
+        .ambientSoundAnalysisEnabled,
+        .binaryAudioEnabled,
+        .whisperSafeMode,
+        .highPassCutoffHz,
+        .outputBusGain,
+        .ttsOnsetRampMs,
+        .bargeInFadeOutMs,
+        .simultaneousSpeakerDuckGain,
+        .uncertainConfidenceThreshold,
+    ]
+
+    static let gate: [DevClientField] = [
+        .speechGateIdleRmsMin,
+        .speechGateIdleFloorMult,
+        .speechGatePlaybackRmsMin,
+        .speechGatePreRollMs,
+        .speechGateMinOnsetMs,
+        .speechGateHangoverMs,
+        .speechGatePlaybackHangoverMs,
+    ]
+
+    static let echo: [DevClientField] = [
+        .duplexMode,
+        .echoDecayMinMs,
+        .echoDecayMaxMs,
+        .echoPostPlaybackGateMs,
+        .playbackFirstBurstCushionMs,
+    ]
+
+    static let server: [DevServerField] = [
+        .sonioxRegion,
+        .geminiThinkingLevel,
+        .geminiLiveTranslateModel,
+        .maxEndpointDelayMs,
+        .emitTurnTelemetry,
+        .echoGuardEnabled,
+        .bargeInEnabled,
+        .simultaneousMinStartChars,
+    ]
+}
+
+private enum DevSettingBounds {
+    static let outputBusGain: ClosedRange<Double> = 0.5...1.5
+    static let simultaneousSpeakerDuckGain: ClosedRange<Double> = 0.35...1.0
+    static let zeroTo800Ms: ClosedRange<Double> = 0...800
+    static let speechGateMinOnsetMs: ClosedRange<Double> = 20...600
+    static let uncertainConfidenceThreshold: ClosedRange<Double> = 0.50...0.95
+    static let serverMaxEndpointDelayMs: ClosedRange<Double> = 500...3000
+    static let serverSimultaneousMinStartChars: ClosedRange<Double> = 8...80
+}
+
 /// Table-driven developer DSP, speech-gate, echo-shield, and server runtime tuning controls.
 public struct DevSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -28,289 +206,115 @@ public struct DevSettingsSheet: View {
 
     private var defaultClient: ClientDevConfig { ClientDevConfig() }
 
-    private var hasMatchingAudioRows: Bool {
+    private func clientIsModified(_ field: DevClientField) -> Bool {
+        field.isModified(draftClient, comparedTo: defaultClient)
+    }
+
+    private func serverIsModified(_ field: DevServerField) -> Bool {
+        field.isModified(draftServer)
+    }
+
+    private func hasAnyMatchingClient(_ fields: [DevClientField]) -> Bool {
         let d = defaultClient
-        return shouldShow("Hardware VPIO AEC", isModified: draftClient.echoCancellation != d.echoCancellation)
-            || shouldShow("VPIO Auto Gain Control (AGC)", isModified: draftClient.voiceProcessingAGC != d.voiceProcessingAGC)
-            || shouldShow("Neural SoundAnalysis VAD", isModified: draftClient.neuralVadEnabled != d.neuralVadEnabled)
-            || shouldShow("Ambient Noise Auto-Detect", isModified: draftClient.ambientSoundAnalysisEnabled != d.ambientSoundAnalysisEnabled)
-            || shouldShow("Binary WebSocket Audio", isModified: draftClient.binaryAudioEnabled != d.binaryAudioEnabled)
-            || shouldShow("Whisper Safe Mode", isModified: draftClient.whisperSafeMode != d.whisperSafeMode)
-            || shouldShow("High-Pass Cutoff", isModified: !DevSettingCatalog.approxEqual(draftClient.highPassCutoffHz, d.highPassCutoffHz))
-            || shouldShow("Output Bus Gain", isModified: !DevSettingCatalog.approxEqual(draftClient.outputBusGain, d.outputBusGain))
-            || shouldShow("TTS Onset Ramp", isModified: !DevSettingCatalog.approxEqual(draftClient.ttsOnsetRampMs, d.ttsOnsetRampMs))
-            || shouldShow("Barge-In Fade Out", isModified: !DevSettingCatalog.approxEqual(draftClient.bargeInFadeOutMs, d.bargeInFadeOutMs))
-            || shouldShow("Simultaneous Speaker Duck", isModified: !DevSettingCatalog.approxEqual(draftClient.simultaneousSpeakerDuckGain, d.simultaneousSpeakerDuckGain))
-            || shouldShow("Uncertain Confidence Threshold", isModified: !DevSettingCatalog.approxEqual(draftClient.uncertainConfidenceThreshold, d.uncertainConfidenceThreshold))
+        return fields.contains { field in
+            shouldShow(field.title, isModified: field.isModified(draftClient, comparedTo: d))
+        }
+    }
+
+    private func hasAnyMatchingServer(_ fields: [DevServerField]) -> Bool {
+        fields.contains { field in
+            shouldShow(field.title, isModified: field.isModified(draftServer))
+        }
+    }
+
+    private var hasMatchingAudioRows: Bool {
+        hasAnyMatchingClient(DevFieldGroup.audio)
     }
 
     private var hasMatchingGateRows: Bool {
-        let d = defaultClient
-        return shouldShow("Idle RMS Min", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateIdleRmsMin, d.speechGateIdleRmsMin))
-            || shouldShow("Idle Floor Mult", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateIdleFloorMult, d.speechGateIdleFloorMult))
-            || shouldShow("Playback RMS Min", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePlaybackRmsMin, d.speechGatePlaybackRmsMin))
-            || shouldShow("Pre-Roll", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePreRollMs, d.speechGatePreRollMs))
-            || shouldShow("Min Speech Onset", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateMinOnsetMs, d.speechGateMinOnsetMs))
-            || shouldShow("Hangover", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGateHangoverMs, d.speechGateHangoverMs))
-            || shouldShow("Playback Hangover", isModified: !DevSettingCatalog.approxEqual(draftClient.speechGatePlaybackHangoverMs, d.speechGatePlaybackHangoverMs))
+        hasAnyMatchingClient(DevFieldGroup.gate)
     }
 
     private var hasMatchingEchoRows: Bool {
-        let d = defaultClient
-        return shouldShow("Duplex Mode", isModified: draftClient.duplexMode != d.duplexMode)
-            || shouldShow("Echo Decay Min", isModified: !DevSettingCatalog.approxEqual(draftClient.echoDecayMinMs, d.echoDecayMinMs))
-            || shouldShow("Echo Decay Max", isModified: !DevSettingCatalog.approxEqual(draftClient.echoDecayMaxMs, d.echoDecayMaxMs))
-            || shouldShow("Post-Playback Echo Gate", isModified: !DevSettingCatalog.approxEqual(draftClient.echoPostPlaybackGateMs, d.echoPostPlaybackGateMs))
-            || shouldShow("First-Burst Cushion", isModified: !DevSettingCatalog.approxEqual(draftClient.playbackFirstBurstCushionMs, d.playbackFirstBurstCushionMs))
+        hasAnyMatchingClient(DevFieldGroup.echo)
     }
 
     private var hasMatchingServerRows: Bool {
-        shouldShow("Soniox Region", isModified: draftServer.sonioxRegion != nil)
-            || shouldShow("Gemini Thinking", isModified: draftServer.geminiThinkingLevel != nil)
-            || shouldShow("Gemini Live Translate Model", isModified: draftServer.geminiLiveTranslateModel != nil)
-            || shouldShow("Max Endpoint Delay", isModified: draftServer.maxEndpointDelayMs != nil)
-            || shouldShow("Emit Turn Telemetry", isModified: draftServer.emitTurnTelemetry != nil)
-            || shouldShow("Server Echo Guard", isModified: draftServer.echoGuardEnabled != nil)
-            || shouldShow("Server Barge-In", isModified: draftServer.bargeInEnabled != nil)
-            || shouldShow("Simultaneous Start Chars", isModified: draftServer.simultaneousMinStartChars != nil)
+        hasAnyMatchingServer(DevFieldGroup.server)
+    }
+
+    private var echoDecayMinBinding: Binding<Double> {
+        Binding(
+            get: { draftClient.echoDecayMinMs },
+            set: { nextMin in
+                draftClient.echoDecayMinMs = nextMin
+                if draftClient.echoDecayMaxMs < nextMin {
+                    draftClient.echoDecayMaxMs = nextMin
+                }
+            }
+        )
+    }
+
+    private var echoDecayMaxBinding: Binding<Double> {
+        Binding(
+            get: { draftClient.echoDecayMaxMs },
+            set: { nextMax in
+                draftClient.echoDecayMaxMs = nextMax
+                if draftClient.echoDecayMinMs > nextMax {
+                    draftClient.echoDecayMinMs = nextMax
+                }
+            }
+        )
+    }
+
+    private func optionalStringBinding(
+        _ keyPath: WritableKeyPath<ServerDevConfig, String?>,
+        defaultValue: String
+    ) -> Binding<String> {
+        Binding(
+            get: { draftServer[keyPath: keyPath] ?? defaultValue },
+            set: { newValue in
+                draftServer[keyPath: keyPath] = (newValue == defaultValue ? nil : newValue)
+            }
+        )
+    }
+
+    private func optionalIntBinding(
+        _ keyPath: WritableKeyPath<ServerDevConfig, Int?>,
+        defaultValue: Int
+    ) -> Binding<Double> {
+        Binding(
+            get: { Double(draftServer[keyPath: keyPath] ?? defaultValue) },
+            set: { newValue in
+                let intVal = Int(newValue.rounded())
+                draftServer[keyPath: keyPath] = (intVal == defaultValue) ? nil : intVal
+            }
+        )
+    }
+
+    private func optionalBoolBinding(
+        _ keyPath: WritableKeyPath<ServerDevConfig, Bool?>,
+        defaultValue: Bool
+    ) -> Binding<Bool> {
+        Binding(
+            get: { draftServer[keyPath: keyPath] ?? defaultValue },
+            set: { newValue in
+                draftServer[keyPath: keyPath] = (newValue == defaultValue) ? nil : newValue
+            }
+        )
     }
 
     public var body: some View {
         NavigationStack {
             Form {
-                if vm.sessionConnection.capabilities?.devConfigEnabled == false {
-                    Section {
-                        KhuuAlertBanner(
-                            tone: .info,
-                            message: "Server runtime overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1). Client DSP settings still apply."
-                        )
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                }
-
-                Section {
-                    Toggle("Modified Only (\(modifiedCount))", isOn: $modifiedOnly)
-                    Button {
-                        copyJson()
-                    } label: {
-                        Label(copiedJson ? "Copied Dev JSON" : "Copy Dev JSON", systemImage: copiedJson ? "checkmark" : "doc.on.doc")
-                    }
-                    .sensoryFeedback(.success, trigger: copiedJson) { _, _ in vm.settings.hapticsEnabled }
-                }
-
-                if hasMatchingAudioRows {
-                    DisclosureGroup("Audio & Output", isExpanded: $expandAudio) {
-                        toggleRow("Hardware VPIO AEC", isModified: draftClient.echoCancellation != defaultClient.echoCancellation,
-                                  isOn: $draftClient.echoCancellation) {
-                            draftClient.echoCancellation = defaultClient.echoCancellation
-                        }
-                        toggleRow("VPIO Auto Gain Control (AGC)", isModified: draftClient.voiceProcessingAGC != defaultClient.voiceProcessingAGC,
-                                  isOn: $draftClient.voiceProcessingAGC) {
-                            draftClient.voiceProcessingAGC = defaultClient.voiceProcessingAGC
-                        }
-                        toggleRow("Neural SoundAnalysis VAD", isModified: draftClient.neuralVadEnabled != defaultClient.neuralVadEnabled,
-                                  isOn: $draftClient.neuralVadEnabled) {
-                            draftClient.neuralVadEnabled = defaultClient.neuralVadEnabled
-                        }
-                        toggleRow("Ambient Noise Auto-Detect", isModified: draftClient.ambientSoundAnalysisEnabled != defaultClient.ambientSoundAnalysisEnabled,
-                                  isOn: $draftClient.ambientSoundAnalysisEnabled) {
-                            draftClient.ambientSoundAnalysisEnabled = defaultClient.ambientSoundAnalysisEnabled
-                        }
-                        toggleRow("Binary WebSocket Audio", isModified: draftClient.binaryAudioEnabled != defaultClient.binaryAudioEnabled,
-                                  isOn: $draftClient.binaryAudioEnabled) {
-                            draftClient.binaryAudioEnabled = defaultClient.binaryAudioEnabled
-                        }
-                        pickerRow("Whisper Safe Mode", isModified: draftClient.whisperSafeMode != defaultClient.whisperSafeMode,
-                                  selection: $draftClient.whisperSafeMode, options: [("auto", "Auto"), ("on", "On"), ("off", "Off")]) {
-                            draftClient.whisperSafeMode = defaultClient.whisperSafeMode
-                        }
-                        stepperRow("High-Pass Cutoff", unit: "Hz", value: $draftClient.highPassCutoffHz,
-                                   defaultVal: defaultClient.highPassCutoffHz, range: 0...150, step: 5)
-                        stepperRow("Output Bus Gain", unit: "×", decimals: 2, value: $draftClient.outputBusGain,
-                                   defaultVal: defaultClient.outputBusGain, range: 0.5...1.5, step: 0.05)
-                        stepperRow("TTS Onset Ramp", unit: "ms", value: $draftClient.ttsOnsetRampMs,
-                                   defaultVal: defaultClient.ttsOnsetRampMs, range: 0...500, step: 25)
-                        stepperRow("Barge-In Fade Out", unit: "ms", value: $draftClient.bargeInFadeOutMs,
-                                   defaultVal: defaultClient.bargeInFadeOutMs, range: 0...150, step: 5)
-                        stepperRow("Simultaneous Speaker Duck", unit: "×", decimals: 2, value: $draftClient.simultaneousSpeakerDuckGain,
-                                   defaultVal: defaultClient.simultaneousSpeakerDuckGain, range: 0.35...1.0, step: 0.05)
-                        stepperRow("Uncertain Confidence Threshold", unit: "", decimals: 2, value: $draftClient.uncertainConfidenceThreshold,
-                                   defaultVal: defaultClient.uncertainConfidenceThreshold, range: 0.50...0.95, step: 0.05)
-                    }
-                }
-
-                if hasMatchingGateRows {
-                    DisclosureGroup("Speech Gate", isExpanded: $expandGate) {
-                        stepperRow("Idle RMS Min", unit: "", decimals: 4, value: $draftClient.speechGateIdleRmsMin,
-                                   defaultVal: defaultClient.speechGateIdleRmsMin,
-                                   range: DevSettingCatalog.speechGateIdleRmsRange,
-                                   step: DevSettingCatalog.speechGateIdleRmsStep)
-                        stepperRow("Idle Floor Mult", unit: "×", decimals: 2, value: $draftClient.speechGateIdleFloorMult,
-                                   defaultVal: defaultClient.speechGateIdleFloorMult, range: 1.0...3.0, step: 0.05)
-                        stepperRow("Playback RMS Min", unit: "", decimals: 4, value: $draftClient.speechGatePlaybackRmsMin,
-                                   defaultVal: defaultClient.speechGatePlaybackRmsMin, range: 0.0005...0.02, step: 0.0005)
-                        stepperRow("Pre-Roll", unit: "ms", value: $draftClient.speechGatePreRollMs,
-                                   defaultVal: defaultClient.speechGatePreRollMs, range: 0...800, step: 50)
-                        stepperRow("Min Speech Onset", unit: "ms", value: $draftClient.speechGateMinOnsetMs,
-                                   defaultVal: defaultClient.speechGateMinOnsetMs, range: 20...600, step: 20)
-                        stepperRow("Hangover", unit: "ms", value: $draftClient.speechGateHangoverMs,
-                                   defaultVal: defaultClient.speechGateHangoverMs, range: 400...3000, step: 100)
-                        stepperRow("Playback Hangover", unit: "ms", value: $draftClient.speechGatePlaybackHangoverMs,
-                                   defaultVal: defaultClient.speechGatePlaybackHangoverMs, range: 200...2000, step: 100)
-                    }
-                }
-
-                if hasMatchingEchoRows {
-                    DisclosureGroup("Echo Shield & Duplex", isExpanded: $expandEcho) {
-                        pickerRow("Duplex Mode", isModified: draftClient.duplexMode != defaultClient.duplexMode,
-                                  selection: $draftClient.duplexMode, options: [("auto", "Auto"), ("full-duplex", "Full"), ("half-duplex", "Half")]) {
-                            draftClient.duplexMode = defaultClient.duplexMode
-                        }
-                        stepperRow(
-                            "Echo Decay Min",
-                            unit: "ms",
-                            value: Binding(
-                                get: { draftClient.echoDecayMinMs },
-                                set: { nextMin in
-                                    draftClient.echoDecayMinMs = nextMin
-                                    if draftClient.echoDecayMaxMs < nextMin {
-                                        draftClient.echoDecayMaxMs = nextMin
-                                    }
-                                }
-                            ),
-                            defaultVal: defaultClient.echoDecayMinMs,
-                            range: 120...700,
-                            step: 20
-                        )
-                        stepperRow(
-                            "Echo Decay Max",
-                            unit: "ms",
-                            value: Binding(
-                                get: { draftClient.echoDecayMaxMs },
-                                set: { nextMax in
-                                    draftClient.echoDecayMaxMs = nextMax
-                                    if draftClient.echoDecayMinMs > nextMax {
-                                        draftClient.echoDecayMinMs = nextMax
-                                    }
-                                }
-                            ),
-                            defaultVal: defaultClient.echoDecayMaxMs,
-                            range: DevSettingCatalog.echoDecayMaxRange,
-                            step: DevSettingCatalog.echoDecayMaxStep
-                        )
-                        stepperRow("Post-Playback Echo Gate", unit: "ms", value: $draftClient.echoPostPlaybackGateMs,
-                                   defaultVal: defaultClient.echoPostPlaybackGateMs, range: 0...800, step: 25)
-                        stepperRow("First-Burst Cushion", unit: "ms", value: $draftClient.playbackFirstBurstCushionMs,
-                                   defaultVal: defaultClient.playbackFirstBurstCushionMs, range: 40...260, step: 10)
-                    }
-                }
-
-                if hasMatchingServerRows {
-                    DisclosureGroup("Server Runtime Overrides", isExpanded: $expandServer) {
-                        pickerRow(
-                            "Soniox Region",
-                            isModified: draftServer.sonioxRegion != nil,
-                            selection: Binding(
-                                get: { draftServer.sonioxRegion ?? "auto" },
-                                set: { draftServer.sonioxRegion = ($0 == "auto" ? nil : $0) }
-                            ),
-                            options: [("auto", "Auto"), ("eu", "EU"), ("global", "Global")]
-                        ) { draftServer.sonioxRegion = nil }
-
-                        pickerRow(
-                            "Gemini Thinking",
-                            isModified: draftServer.geminiThinkingLevel != nil,
-                            selection: Binding(
-                                get: { draftServer.geminiThinkingLevel ?? "default" },
-                                set: { draftServer.geminiThinkingLevel = ($0 == "default" ? nil : $0) }
-                            ),
-                            options: [("default", "Default"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium")]
-                        ) { draftServer.geminiThinkingLevel = nil }
-
-                        pickerRow(
-                            "Gemini Live Translate Model",
-                            isModified: draftServer.geminiLiveTranslateModel != nil,
-                            selection: Binding(
-                                get: { draftServer.geminiLiveTranslateModel ?? "auto" },
-                                set: { draftServer.geminiLiveTranslateModel = ($0 == "auto" ? nil : $0) }
-                            ),
-                            options: [
-                                ("auto", "3.5 Live Translate Preview (Default)"),
-                                ("gemini-4-live-translate", "Gemini 4 Live Translate (Opt-in)"),
-                            ]
-                        ) { draftServer.geminiLiveTranslateModel = nil }
-
-                        stepperRow(
-                            "Max Endpoint Delay",
-                            unit: "ms",
-                            value: Binding(
-                                get: { Double(draftServer.maxEndpointDelayMs ?? ServerDevConfig.defaultMaxEndpointDelayMs) },
-                                set: { val in
-                                    let intVal = Int(val.rounded())
-                                    draftServer.maxEndpointDelayMs = (intVal == ServerDevConfig.defaultMaxEndpointDelayMs) ? nil : intVal
-                                }
-                            ),
-                            defaultVal: Double(ServerDevConfig.defaultMaxEndpointDelayMs),
-                            range: 500...3000,
-                            step: 50,
-                            explicitModified: draftServer.maxEndpointDelayMs != nil,
-                            onReset: { draftServer.maxEndpointDelayMs = nil }
-                        )
-
-                        toggleRow("Emit Turn Telemetry", isModified: draftServer.emitTurnTelemetry != nil,
-                                  isOn: Binding(
-                                    get: { draftServer.emitTurnTelemetry ?? ServerDevConfig.defaultEmitTurnTelemetry },
-                                    set: { val in draftServer.emitTurnTelemetry = val ? true : nil }
-                                  )) { draftServer.emitTurnTelemetry = nil }
-
-                        toggleRow("Server Echo Guard", isModified: draftServer.echoGuardEnabled != nil,
-                                  isOn: Binding(
-                                    get: { draftServer.echoGuardEnabled ?? true },
-                                    set: { val in draftServer.echoGuardEnabled = (val == true) ? nil : false }
-                                  )) { draftServer.echoGuardEnabled = nil }
-
-                        toggleRow("Server Barge-In", isModified: draftServer.bargeInEnabled != nil,
-                                  isOn: Binding(
-                                    get: { draftServer.bargeInEnabled ?? false },
-                                    set: { val in draftServer.bargeInEnabled = (val == false) ? nil : true }
-                                  )) { draftServer.bargeInEnabled = nil }
-
-                        stepperRow(
-                            "Simultaneous Start Chars",
-                            unit: "chars",
-                            value: Binding(
-                                get: { Double(draftServer.simultaneousMinStartChars ?? ServerDevConfig.defaultSimultaneousMinStartChars) },
-                                set: { val in
-                                    let intVal = Int(val.rounded())
-                                    draftServer.simultaneousMinStartChars = (intVal == ServerDevConfig.defaultSimultaneousMinStartChars) ? nil : intVal
-                                }
-                            ),
-                            defaultVal: Double(ServerDevConfig.defaultSimultaneousMinStartChars),
-                            range: 8...80,
-                            step: 2,
-                            explicitModified: draftServer.simultaneousMinStartChars != nil,
-                            onReset: { draftServer.simultaneousMinStartChars = nil }
-                        )
-                    }
-                    .disabled(vm.sessionConnection.capabilities?.devConfigEnabled == false)
-                }
-
-                if !hasMatchingAudioRows && !hasMatchingGateRows && !hasMatchingEchoRows && !hasMatchingServerRows {
-                    Section {
-                        Text(modifiedOnly ? "No modified developer settings." : "No matching developer settings.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section {
-                    Button(role: .destructive) {
-                        showResetConfirm = true
-                    } label: {
-                        Text("Reset All Dev Defaults")
-                    }
-                }
+                serverConfigDisabledSection
+                modifiedAndCopySection
+                audioSection
+                gateSection
+                echoSection
+                serverSection
+                emptyStateSection
+                resetSection
             }
             .confirmationDialog("Reset all developer settings to defaults?", isPresented: $showResetConfirm, titleVisibility: .visible) {
                 Button("Reset All", role: .destructive) {
@@ -334,32 +338,398 @@ public struct DevSettingsSheet: View {
                 }
             }
             .onAppear {
-                draftClient = vm.sessionConnection.devSettings.client
-                draftClient.outputBusGain = max(0.5, min(1.5, draftClient.outputBusGain))
-                draftClient.simultaneousSpeakerDuckGain = max(0.35, min(1.0, draftClient.simultaneousSpeakerDuckGain))
-                if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
-                    draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
-                }
-                draftServer = vm.sessionConnection.devSettings.server
-                if draftServer.sonioxRegion != nil,
-                   !ServerDevConfig.supportedSonioxRegions.contains(draftServer.sonioxRegion ?? "") {
-                    draftServer.sonioxRegion = nil
-                }
-                if draftServer.emitTurnTelemetry == false {
-                    draftServer.emitTurnTelemetry = nil
-                }
+                loadAndSanitizeDraft()
             }
         }
     }
 
+    @ViewBuilder
+    private var serverConfigDisabledSection: some View {
+        if vm.sessionConnection.capabilities?.devConfigEnabled == false {
+            Section {
+                KhuuAlertBanner(
+                    tone: .info,
+                    message: "Server runtime overrides are disabled by server env (DISABLE_CLIENT_DEV_CONFIG=1). Client DSP settings still apply."
+                )
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    private var modifiedAndCopySection: some View {
+        Section {
+            Toggle("Modified Only (\(modifiedCount))", isOn: $modifiedOnly)
+            Button {
+                copyJson()
+            } label: {
+                Label(copiedJson ? "Copied Dev JSON" : "Copy Dev JSON", systemImage: copiedJson ? "checkmark" : "doc.on.doc")
+            }
+            .sensoryFeedback(.success, trigger: copiedJson) { _, _ in vm.settings.hapticsEnabled }
+        }
+    }
+
+    @ViewBuilder
+    private var audioSection: some View {
+        if hasMatchingAudioRows {
+            DisclosureGroup("Audio & Output", isExpanded: $expandAudio) {
+                toggleRow(
+                    DevClientField.echoCancellation.title,
+                    isModified: clientIsModified(.echoCancellation),
+                    isOn: $draftClient.echoCancellation
+                ) {
+                    draftClient.echoCancellation = defaultClient.echoCancellation
+                }
+                toggleRow(
+                    DevClientField.voiceProcessingAGC.title,
+                    isModified: clientIsModified(.voiceProcessingAGC),
+                    isOn: $draftClient.voiceProcessingAGC
+                ) {
+                    draftClient.voiceProcessingAGC = defaultClient.voiceProcessingAGC
+                }
+                toggleRow(
+                    DevClientField.neuralVadEnabled.title,
+                    isModified: clientIsModified(.neuralVadEnabled),
+                    isOn: $draftClient.neuralVadEnabled
+                ) {
+                    draftClient.neuralVadEnabled = defaultClient.neuralVadEnabled
+                }
+                toggleRow(
+                    DevClientField.ambientSoundAnalysisEnabled.title,
+                    isModified: clientIsModified(.ambientSoundAnalysisEnabled),
+                    isOn: $draftClient.ambientSoundAnalysisEnabled
+                ) {
+                    draftClient.ambientSoundAnalysisEnabled = defaultClient.ambientSoundAnalysisEnabled
+                }
+                toggleRow(
+                    DevClientField.binaryAudioEnabled.title,
+                    isModified: clientIsModified(.binaryAudioEnabled),
+                    isOn: $draftClient.binaryAudioEnabled
+                ) {
+                    draftClient.binaryAudioEnabled = defaultClient.binaryAudioEnabled
+                }
+                pickerRow(
+                    DevClientField.whisperSafeMode.title,
+                    isModified: clientIsModified(.whisperSafeMode),
+                    selection: $draftClient.whisperSafeMode,
+                    options: [("auto", "Auto"), ("on", "On"), ("off", "Off")]
+                ) {
+                    draftClient.whisperSafeMode = defaultClient.whisperSafeMode
+                }
+                stepperRow(
+                    DevClientField.highPassCutoffHz.title,
+                    unit: "Hz",
+                    value: $draftClient.highPassCutoffHz,
+                    defaultVal: defaultClient.highPassCutoffHz,
+                    range: 0...150,
+                    step: 5,
+                    explicitModified: clientIsModified(.highPassCutoffHz)
+                )
+                stepperRow(
+                    DevClientField.outputBusGain.title,
+                    unit: "×",
+                    decimals: 2,
+                    value: $draftClient.outputBusGain,
+                    defaultVal: defaultClient.outputBusGain,
+                    range: DevSettingBounds.outputBusGain,
+                    step: 0.05,
+                    explicitModified: clientIsModified(.outputBusGain)
+                )
+                stepperRow(
+                    DevClientField.ttsOnsetRampMs.title,
+                    unit: "ms",
+                    value: $draftClient.ttsOnsetRampMs,
+                    defaultVal: defaultClient.ttsOnsetRampMs,
+                    range: 0...500,
+                    step: 25,
+                    explicitModified: clientIsModified(.ttsOnsetRampMs)
+                )
+                stepperRow(
+                    DevClientField.bargeInFadeOutMs.title,
+                    unit: "ms",
+                    value: $draftClient.bargeInFadeOutMs,
+                    defaultVal: defaultClient.bargeInFadeOutMs,
+                    range: 0...150,
+                    step: 5,
+                    explicitModified: clientIsModified(.bargeInFadeOutMs)
+                )
+                stepperRow(
+                    DevClientField.simultaneousSpeakerDuckGain.title,
+                    unit: "×",
+                    decimals: 2,
+                    value: $draftClient.simultaneousSpeakerDuckGain,
+                    defaultVal: defaultClient.simultaneousSpeakerDuckGain,
+                    range: DevSettingBounds.simultaneousSpeakerDuckGain,
+                    step: 0.05,
+                    explicitModified: clientIsModified(.simultaneousSpeakerDuckGain)
+                )
+                stepperRow(
+                    DevClientField.uncertainConfidenceThreshold.title,
+                    unit: "",
+                    decimals: 2,
+                    value: $draftClient.uncertainConfidenceThreshold,
+                    defaultVal: defaultClient.uncertainConfidenceThreshold,
+                    range: DevSettingBounds.uncertainConfidenceThreshold,
+                    step: 0.05,
+                    explicitModified: clientIsModified(.uncertainConfidenceThreshold)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gateSection: some View {
+        if hasMatchingGateRows {
+            DisclosureGroup("Speech Gate", isExpanded: $expandGate) {
+                stepperRow(
+                    DevClientField.speechGateIdleRmsMin.title,
+                    unit: "",
+                    decimals: 4,
+                    value: $draftClient.speechGateIdleRmsMin,
+                    defaultVal: defaultClient.speechGateIdleRmsMin,
+                    range: DevSettingCatalog.speechGateIdleRmsRange,
+                    step: DevSettingCatalog.speechGateIdleRmsStep,
+                    explicitModified: clientIsModified(.speechGateIdleRmsMin)
+                )
+                stepperRow(
+                    DevClientField.speechGateIdleFloorMult.title,
+                    unit: "×",
+                    decimals: 2,
+                    value: $draftClient.speechGateIdleFloorMult,
+                    defaultVal: defaultClient.speechGateIdleFloorMult,
+                    range: 1.0...3.0,
+                    step: 0.05,
+                    explicitModified: clientIsModified(.speechGateIdleFloorMult)
+                )
+                stepperRow(
+                    DevClientField.speechGatePlaybackRmsMin.title,
+                    unit: "",
+                    decimals: 4,
+                    value: $draftClient.speechGatePlaybackRmsMin,
+                    defaultVal: defaultClient.speechGatePlaybackRmsMin,
+                    range: 0.0005...0.02,
+                    step: 0.0005,
+                    explicitModified: clientIsModified(.speechGatePlaybackRmsMin)
+                )
+                stepperRow(
+                    DevClientField.speechGatePreRollMs.title,
+                    unit: "ms",
+                    value: $draftClient.speechGatePreRollMs,
+                    defaultVal: defaultClient.speechGatePreRollMs,
+                    range: DevSettingBounds.zeroTo800Ms,
+                    step: 50,
+                    explicitModified: clientIsModified(.speechGatePreRollMs)
+                )
+                stepperRow(
+                    DevClientField.speechGateMinOnsetMs.title,
+                    unit: "ms",
+                    value: $draftClient.speechGateMinOnsetMs,
+                    defaultVal: defaultClient.speechGateMinOnsetMs,
+                    range: DevSettingBounds.speechGateMinOnsetMs,
+                    step: 20,
+                    explicitModified: clientIsModified(.speechGateMinOnsetMs)
+                )
+                stepperRow(
+                    DevClientField.speechGateHangoverMs.title,
+                    unit: "ms",
+                    value: $draftClient.speechGateHangoverMs,
+                    defaultVal: defaultClient.speechGateHangoverMs,
+                    range: 400...3000,
+                    step: 100,
+                    explicitModified: clientIsModified(.speechGateHangoverMs)
+                )
+                stepperRow(
+                    DevClientField.speechGatePlaybackHangoverMs.title,
+                    unit: "ms",
+                    value: $draftClient.speechGatePlaybackHangoverMs,
+                    defaultVal: defaultClient.speechGatePlaybackHangoverMs,
+                    range: 200...2000,
+                    step: 100,
+                    explicitModified: clientIsModified(.speechGatePlaybackHangoverMs)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var echoSection: some View {
+        if hasMatchingEchoRows {
+            DisclosureGroup("Echo Shield & Duplex", isExpanded: $expandEcho) {
+                pickerRow(
+                    DevClientField.duplexMode.title,
+                    isModified: clientIsModified(.duplexMode),
+                    selection: $draftClient.duplexMode,
+                    options: [("auto", "Auto"), ("full-duplex", "Full"), ("half-duplex", "Half")]
+                ) {
+                    draftClient.duplexMode = defaultClient.duplexMode
+                }
+                stepperRow(
+                    DevClientField.echoDecayMinMs.title,
+                    unit: "ms",
+                    value: echoDecayMinBinding,
+                    defaultVal: defaultClient.echoDecayMinMs,
+                    range: 120...700,
+                    step: 20,
+                    explicitModified: clientIsModified(.echoDecayMinMs)
+                )
+                stepperRow(
+                    DevClientField.echoDecayMaxMs.title,
+                    unit: "ms",
+                    value: echoDecayMaxBinding,
+                    defaultVal: defaultClient.echoDecayMaxMs,
+                    range: DevSettingCatalog.echoDecayMaxRange,
+                    step: DevSettingCatalog.echoDecayMaxStep,
+                    explicitModified: clientIsModified(.echoDecayMaxMs)
+                )
+                stepperRow(
+                    DevClientField.echoPostPlaybackGateMs.title,
+                    unit: "ms",
+                    value: $draftClient.echoPostPlaybackGateMs,
+                    defaultVal: defaultClient.echoPostPlaybackGateMs,
+                    range: DevSettingBounds.zeroTo800Ms,
+                    step: 25,
+                    explicitModified: clientIsModified(.echoPostPlaybackGateMs)
+                )
+                stepperRow(
+                    DevClientField.playbackFirstBurstCushionMs.title,
+                    unit: "ms",
+                    value: $draftClient.playbackFirstBurstCushionMs,
+                    defaultVal: defaultClient.playbackFirstBurstCushionMs,
+                    range: 40...260,
+                    step: 10,
+                    explicitModified: clientIsModified(.playbackFirstBurstCushionMs)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var serverSection: some View {
+        if hasMatchingServerRows {
+            DisclosureGroup("Server Runtime Overrides", isExpanded: $expandServer) {
+                pickerRow(
+                    DevServerField.sonioxRegion.title,
+                    isModified: serverIsModified(.sonioxRegion),
+                    selection: optionalStringBinding(\.sonioxRegion, defaultValue: "auto"),
+                    options: [("auto", "Auto"), ("eu", "EU"), ("global", "Global")]
+                ) {
+                    draftServer.sonioxRegion = nil
+                }
+                pickerRow(
+                    DevServerField.geminiThinkingLevel.title,
+                    isModified: serverIsModified(.geminiThinkingLevel),
+                    selection: optionalStringBinding(\.geminiThinkingLevel, defaultValue: "default"),
+                    options: [("default", "Default"), ("minimal", "Minimal"), ("low", "Low"), ("medium", "Medium")]
+                ) {
+                    draftServer.geminiThinkingLevel = nil
+                }
+                pickerRow(
+                    DevServerField.geminiLiveTranslateModel.title,
+                    isModified: serverIsModified(.geminiLiveTranslateModel),
+                    selection: optionalStringBinding(\.geminiLiveTranslateModel, defaultValue: "auto"),
+                    options: [
+                        ("auto", "3.5 Live Translate Preview (Default)"),
+                        ("gemini-4-live-translate", "Gemini 4 Live Translate (Opt-in)"),
+                    ]
+                ) {
+                    draftServer.geminiLiveTranslateModel = nil
+                }
+                stepperRow(
+                    DevServerField.maxEndpointDelayMs.title,
+                    unit: "ms",
+                    value: optionalIntBinding(\.maxEndpointDelayMs, defaultValue: ServerDevConfig.defaultMaxEndpointDelayMs),
+                    defaultVal: Double(ServerDevConfig.defaultMaxEndpointDelayMs),
+                    range: DevSettingBounds.serverMaxEndpointDelayMs,
+                    step: 50,
+                    explicitModified: serverIsModified(.maxEndpointDelayMs),
+                    onReset: { draftServer.maxEndpointDelayMs = nil }
+                )
+                toggleRow(
+                    DevServerField.emitTurnTelemetry.title,
+                    isModified: serverIsModified(.emitTurnTelemetry),
+                    isOn: optionalBoolBinding(\.emitTurnTelemetry, defaultValue: ServerDevConfig.defaultEmitTurnTelemetry)
+                ) {
+                    draftServer.emitTurnTelemetry = nil
+                }
+                toggleRow(
+                    DevServerField.echoGuardEnabled.title,
+                    isModified: serverIsModified(.echoGuardEnabled),
+                    isOn: optionalBoolBinding(\.echoGuardEnabled, defaultValue: true)
+                ) {
+                    draftServer.echoGuardEnabled = nil
+                }
+                toggleRow(
+                    DevServerField.bargeInEnabled.title,
+                    isModified: serverIsModified(.bargeInEnabled),
+                    isOn: optionalBoolBinding(\.bargeInEnabled, defaultValue: false)
+                ) {
+                    draftServer.bargeInEnabled = nil
+                }
+                stepperRow(
+                    DevServerField.simultaneousMinStartChars.title,
+                    unit: "chars",
+                    value: optionalIntBinding(\.simultaneousMinStartChars, defaultValue: ServerDevConfig.defaultSimultaneousMinStartChars),
+                    defaultVal: Double(ServerDevConfig.defaultSimultaneousMinStartChars),
+                    range: DevSettingBounds.serverSimultaneousMinStartChars,
+                    step: 2,
+                    explicitModified: serverIsModified(.simultaneousMinStartChars),
+                    onReset: { draftServer.simultaneousMinStartChars = nil }
+                )
+            }
+            .disabled(vm.sessionConnection.capabilities?.devConfigEnabled == false)
+        }
+    }
+
+    @ViewBuilder
+    private var emptyStateSection: some View {
+        if !hasMatchingAudioRows && !hasMatchingGateRows && !hasMatchingEchoRows && !hasMatchingServerRows {
+            Section {
+                Text(modifiedOnly ? "No modified developer settings." : "No matching developer settings.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var resetSection: some View {
+        Section {
+            Button(role: .destructive) {
+                showResetConfirm = true
+            } label: {
+                Text("Reset All Dev Defaults")
+            }
+        }
+    }
+
+    private func loadAndSanitizeDraft() {
+        draftClient = vm.sessionConnection.devSettings.client
+        draftClient.outputBusGain = clamped(draftClient.outputBusGain, to: DevSettingBounds.outputBusGain)
+        draftClient.simultaneousSpeakerDuckGain = clamped(draftClient.simultaneousSpeakerDuckGain, to: DevSettingBounds.simultaneousSpeakerDuckGain)
+        if draftClient.echoDecayMaxMs < draftClient.echoDecayMinMs {
+            draftClient.echoDecayMaxMs = draftClient.echoDecayMinMs
+        }
+        draftServer = vm.sessionConnection.devSettings.server
+        if draftServer.sonioxRegion != nil,
+           !ServerDevConfig.supportedSonioxRegions.contains(draftServer.sonioxRegion ?? "") {
+            draftServer.sonioxRegion = nil
+        }
+        if draftServer.emitTurnTelemetry == false {
+            draftServer.emitTurnTelemetry = nil
+        }
+    }
+
+    private func clamped(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        max(range.lowerBound, min(range.upperBound, value))
+    }
+
     private func commitDraftAndPersist() {
         var cleanClient = draftClient
-        cleanClient.outputBusGain = max(0.5, min(1.5, cleanClient.outputBusGain))
-        cleanClient.simultaneousSpeakerDuckGain = max(0.35, min(1.0, cleanClient.simultaneousSpeakerDuckGain))
-        cleanClient.echoPostPlaybackGateMs = max(0, min(800, cleanClient.echoPostPlaybackGateMs))
-        cleanClient.speechGatePreRollMs = max(0, min(800, cleanClient.speechGatePreRollMs))
-        cleanClient.speechGateMinOnsetMs = max(20, min(600, cleanClient.speechGateMinOnsetMs))
-        cleanClient.uncertainConfidenceThreshold = max(0.5, min(0.95, cleanClient.uncertainConfidenceThreshold))
+        cleanClient.outputBusGain = clamped(cleanClient.outputBusGain, to: DevSettingBounds.outputBusGain)
+        cleanClient.simultaneousSpeakerDuckGain = clamped(cleanClient.simultaneousSpeakerDuckGain, to: DevSettingBounds.simultaneousSpeakerDuckGain)
+        cleanClient.echoPostPlaybackGateMs = clamped(cleanClient.echoPostPlaybackGateMs, to: DevSettingBounds.zeroTo800Ms)
+        cleanClient.speechGatePreRollMs = clamped(cleanClient.speechGatePreRollMs, to: DevSettingBounds.zeroTo800Ms)
+        cleanClient.speechGateMinOnsetMs = clamped(cleanClient.speechGateMinOnsetMs, to: DevSettingBounds.speechGateMinOnsetMs)
+        cleanClient.uncertainConfidenceThreshold = clamped(cleanClient.uncertainConfidenceThreshold, to: DevSettingBounds.uncertainConfidenceThreshold)
         if cleanClient.echoDecayMaxMs < cleanClient.echoDecayMinMs {
             cleanClient.echoDecayMaxMs = cleanClient.echoDecayMinMs
         }
@@ -474,41 +844,19 @@ public enum DevSettingCatalog {
     }
 
     public static func modifiedCount(client: ClientDevConfig, server: ServerDevConfig) -> Int {
-        let defC = ClientDevConfig()
-        var count = 0
-        if client.echoCancellation != defC.echoCancellation { count += 1 }
-        if client.voiceProcessingAGC != defC.voiceProcessingAGC { count += 1 }
-        if client.neuralVadEnabled != defC.neuralVadEnabled { count += 1 }
-        if client.ambientSoundAnalysisEnabled != defC.ambientSoundAnalysisEnabled { count += 1 }
-        if client.whisperSafeMode != defC.whisperSafeMode { count += 1 }
-        if !approxEqual(client.highPassCutoffHz, defC.highPassCutoffHz) { count += 1 }
-        if !approxEqual(client.speechGateIdleRmsMin, defC.speechGateIdleRmsMin) { count += 1 }
-        if !approxEqual(client.speechGateIdleFloorMult, defC.speechGateIdleFloorMult) { count += 1 }
-        if !approxEqual(client.speechGatePlaybackRmsMin, defC.speechGatePlaybackRmsMin) { count += 1 }
-        if !approxEqual(client.speechGateHangoverMs, defC.speechGateHangoverMs) { count += 1 }
-        if !approxEqual(client.speechGatePlaybackHangoverMs, defC.speechGatePlaybackHangoverMs) { count += 1 }
-        if !approxEqual(client.speechGatePreRollMs, defC.speechGatePreRollMs) { count += 1 }
-        if client.duplexMode != defC.duplexMode { count += 1 }
-        if !approxEqual(client.echoDecayMinMs, defC.echoDecayMinMs) { count += 1 }
-        if !approxEqual(client.echoDecayMaxMs, defC.echoDecayMaxMs) { count += 1 }
-        if !approxEqual(client.echoPostPlaybackGateMs, defC.echoPostPlaybackGateMs) { count += 1 }
-        if !approxEqual(client.uncertainConfidenceThreshold, defC.uncertainConfidenceThreshold) { count += 1 }
-        if !approxEqual(client.speechGateMinOnsetMs, defC.speechGateMinOnsetMs) { count += 1 }
-        if !approxEqual(client.outputBusGain, defC.outputBusGain) { count += 1 }
-        if !approxEqual(client.ttsOnsetRampMs, defC.ttsOnsetRampMs) { count += 1 }
-        if !approxEqual(client.bargeInFadeOutMs, defC.bargeInFadeOutMs) { count += 1 }
-        if !approxEqual(client.playbackFirstBurstCushionMs, defC.playbackFirstBurstCushionMs) { count += 1 }
-        if !approxEqual(client.simultaneousSpeakerDuckGain, defC.simultaneousSpeakerDuckGain) { count += 1 }
-        if client.binaryAudioEnabled != defC.binaryAudioEnabled { count += 1 }
+        modifiedClientCount(client) + modifiedServerCount(server)
+    }
 
-        if server.maxEndpointDelayMs != nil { count += 1 }
-        if server.sonioxRegion != nil { count += 1 }
-        if server.geminiThinkingLevel != nil { count += 1 }
-        if server.geminiLiveTranslateModel != nil { count += 1 }
-        if server.emitTurnTelemetry != nil { count += 1 }
-        if server.echoGuardEnabled != nil { count += 1 }
-        if server.bargeInEnabled != nil { count += 1 }
-        if server.simultaneousMinStartChars != nil { count += 1 }
-        return count
+    private static func modifiedClientCount(_ client: ClientDevConfig) -> Int {
+        let defC = ClientDevConfig()
+        return DevClientField.allCases.reduce(0) { (count: Int, field: DevClientField) -> Int in
+            count + (field.isModified(client, comparedTo: defC) ? 1 : 0)
+        }
+    }
+
+    private static func modifiedServerCount(_ server: ServerDevConfig) -> Int {
+        DevServerField.allCases.reduce(0) { (count: Int, field: DevServerField) -> Int in
+            count + (field.isModified(server) ? 1 : 0)
+        }
     }
 }

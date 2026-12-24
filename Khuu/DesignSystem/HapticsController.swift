@@ -138,137 +138,77 @@ public final class HapticsController {
         hapticsQueue.sync {}
     }
 
+    nonisolated private static func transientEvent(
+        intensity: Float,
+        sharpness: Float,
+        relativeTime: TimeInterval
+    ) -> CHHapticEvent {
+        CHHapticEvent(
+            eventType: .hapticTransient,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+            ],
+            relativeTime: relativeTime
+        )
+    }
+
+    nonisolated private static func continuousEvent(
+        intensity: Float,
+        sharpness: Float,
+        relativeTime: TimeInterval,
+        duration: TimeInterval
+    ) -> CHHapticEvent {
+        CHHapticEvent(
+            eventType: .hapticContinuous,
+            parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+            ],
+            relativeTime: relativeTime,
+            duration: duration
+        )
+    }
+
     nonisolated static func buildPattern(for cue: KhuuHapticCue) throws -> CHHapticPattern {
         let events: [CHHapticEvent]
         switch cue {
         case .speechGateOpened:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.42),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.65),
-                    ],
-                    relativeTime: 0
-                ),
+                transientEvent(intensity: 0.42, sharpness: 0.65, relativeTime: 0),
             ]
         case .translationReceived:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.45),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
-                    ],
-                    relativeTime: 0
-                ),
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.65),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.55),
-                    ],
-                    relativeTime: 0.075
-                ),
+                transientEvent(intensity: 0.45, sharpness: 0.45, relativeTime: 0),
+                transientEvent(intensity: 0.65, sharpness: 0.55, relativeTime: 0.075),
             ]
         case .bargeInInterrupt:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.78),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.88),
-                    ],
-                    relativeTime: 0
-                ),
+                transientEvent(intensity: 0.78, sharpness: 0.88, relativeTime: 0),
             ]
         case .walkiePTTDown:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.72),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.85),
-                    ],
-                    relativeTime: 0
-                ),
+                transientEvent(intensity: 0.72, sharpness: 0.85, relativeTime: 0),
             ]
         case .walkiePTTUp:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.50),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.50),
-                    ],
-                    relativeTime: 0
-                ),
-                CHHapticEvent(
-                    eventType: .hapticContinuous,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.35),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.30),
-                    ],
-                    relativeTime: 0.03,
-                    duration: 0.08
-                ),
+                transientEvent(intensity: 0.50, sharpness: 0.50, relativeTime: 0),
+                continuousEvent(intensity: 0.35, sharpness: 0.30, relativeTime: 0.03, duration: 0.08),
             ]
         case .micMuted:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.60),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.65),
-                    ],
-                    relativeTime: 0
-                ),
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.35),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.30),
-                    ],
-                    relativeTime: 0.08
-                ),
+                transientEvent(intensity: 0.60, sharpness: 0.65, relativeTime: 0),
+                transientEvent(intensity: 0.35, sharpness: 0.30, relativeTime: 0.08),
             ]
         case .micUnmuted:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.35),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.45),
-                    ],
-                    relativeTime: 0
-                ),
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.68),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.78),
-                    ],
-                    relativeTime: 0.08
-                ),
+                transientEvent(intensity: 0.35, sharpness: 0.45, relativeTime: 0),
+                transientEvent(intensity: 0.68, sharpness: 0.78, relativeTime: 0.08),
             ]
         case .connectionWarning:
             events = [
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.70),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.25),
-                    ],
-                    relativeTime: 0
-                ),
-                CHHapticEvent(
-                    eventType: .hapticTransient,
-                    parameters: [
-                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.70),
-                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.25),
-                    ],
-                    relativeTime: 0.12
-                ),
+                transientEvent(intensity: 0.70, sharpness: 0.25, relativeTime: 0),
+                transientEvent(intensity: 0.70, sharpness: 0.25, relativeTime: 0.12),
             ]
         }
         return try CHHapticPattern(events: events, parameters: [])
@@ -302,14 +242,9 @@ private final class CoreHapticsWorker: @unchecked Sendable {
     }
 
     func startIfNeeded() {
-        if engine == nil {
-            createEngineIfNeeded()
-        }
-        guard let engine else { return }
-        guard !runningTracker.isRunning(engine) else { return }
+        guard let engine = ensureEngine() else { return }
         do {
-            try engine.start()
-            runningTracker.markRunning(engine)
+            try startEngineIfNeeded(engine)
         } catch {
             runningTracker.markStopped(engine)
             self.engine = nil
@@ -322,15 +257,9 @@ private final class CoreHapticsWorker: @unchecked Sendable {
     }
 
     func play(cue: KhuuHapticCue) -> Bool {
-        if engine == nil {
-            createEngineIfNeeded()
-        }
-        guard let engine else { return false }
+        guard let engine = ensureEngine() else { return false }
         do {
-            if !runningTracker.isRunning(engine) {
-                try engine.start()
-                runningTracker.markRunning(engine)
-            }
+            try startEngineIfNeeded(engine)
             let pattern = try HapticsController.buildPattern(for: cue)
             let player = try engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
@@ -341,6 +270,19 @@ private final class CoreHapticsWorker: @unchecked Sendable {
             self.engine = nil
             return false
         }
+    }
+
+    private func ensureEngine() -> CHHapticEngine? {
+        if engine == nil {
+            createEngineIfNeeded()
+        }
+        return engine
+    }
+
+    private func startEngineIfNeeded(_ engine: CHHapticEngine) throws {
+        guard !runningTracker.isRunning(engine) else { return }
+        try engine.start()
+        runningTracker.markRunning(engine)
     }
 
     private func createEngineIfNeeded() {

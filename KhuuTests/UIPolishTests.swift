@@ -46,7 +46,7 @@ final class UIPolishTests: XCTestCase {
                 XCTAssertFalse(copy.liveSettings.keepScreenAwakeLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceAppleOfflineLabel.isEmpty)
                 XCTAssertFalse(copy.liveSettings.voiceGeminiLiveTranslateLabel.isEmpty)
-                XCTAssertEqual(copy.appearanceSystem.isEmpty, false)
+                XCTAssertFalse(copy.appearanceSystem.isEmpty)
                 XCTAssertFalse(copy.offlineEnThOnlyNotice.isEmpty)
                 XCTAssertFalse((copy.healthBanners["guardrail_reject"] ?? "").isEmpty)
             }
@@ -180,6 +180,22 @@ final class UIPolishTests: XCTestCase {
         center.show(.init(id: "b", message: "Two Updated", tone: .success, placement: .top))
         XCTAssertEqual(center.items.count, 3)
         XCTAssertEqual(center.items.first(where: { $0.id == "b" })?.message, "Two Updated")
+
+        // Changing placement enforces the destination cap and evicts its oldest transient toast
+        let moveCenter = ToastCenter()
+        moveCenter.hapticsEnabled = false
+        moveCenter.show(.init(id: "top1", message: "Top 1", tone: .info, placement: .top))
+        moveCenter.show(.init(id: "top2", message: "Top 2", tone: .info, placement: .top))
+        moveCenter.show(.init(id: "top3", message: "Top 3", tone: .info, placement: .top))
+        moveCenter.show(.init(id: "bot1", message: "Bot 1", tone: .info, placement: .bottom))
+        moveCenter.show(.init(id: "bot2", message: "Bot 2", tone: .info, placement: .bottom))
+        moveCenter.show(.init(id: "bot3", message: "Bot 3", tone: .info, placement: .bottom))
+        moveCenter.show(.init(id: "top3", message: "Top 3 moved", tone: .success, placement: .bottom))
+
+        XCTAssertEqual(moveCenter.items.filter { $0.placement == .top }.map(\.id), ["top1", "top2"])
+        XCTAssertEqual(moveCenter.items.filter { $0.placement == .bottom }.map(\.id), ["top3", "bot2", "bot3"])
+        XCTAssertEqual(moveCenter.items.first(where: { $0.id == "top3" })?.message, "Top 3 moved")
+        XCTAssertFalse(moveCenter.items.contains(where: { $0.id == "bot1" }))
     }
 
     func testAppearancePrefMigrationFromLegacyDarkMode() throws {
@@ -211,7 +227,7 @@ final class UIPolishTests: XCTestCase {
         XCTAssertNil(QRScannerSheet.extractRoomCode(from: "TOO_LONG_CODE"))
     }
 
-    func testDevSettingCatalogModifiedCountCoversAll30SettingsAndFloatEpsilon() {
+    func testDevSettingCatalogModifiedCountCoversAll32SettingsAndFloatEpsilon() {
         var client = ClientDevConfig()
         var server = ServerDevConfig()
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
@@ -221,7 +237,7 @@ final class UIPolishTests: XCTestCase {
         client.outputBusGain -= 1e-7
         XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 0)
 
-        // Flip all 23 client settings + all 7 server settings = 30 total
+        // Flip all 24 client settings + all 8 server settings = 32 total
         client.echoCancellation = false
         client.voiceProcessingAGC = false
         client.neuralVadEnabled = false
@@ -244,6 +260,7 @@ final class UIPolishTests: XCTestCase {
         client.ttsOnsetRampMs = 150
         client.bargeInFadeOutMs = 40
         client.playbackFirstBurstCushionMs = 130
+        client.simultaneousSpeakerDuckGain = 0.85
         client.binaryAudioEnabled = false
 
         server.maxEndpointDelayMs = 1500
@@ -253,8 +270,9 @@ final class UIPolishTests: XCTestCase {
         server.emitTurnTelemetry = false
         server.echoGuardEnabled = false
         server.bargeInEnabled = true
+        server.simultaneousMinStartChars = 28
 
-        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 30)
+        XCTAssertEqual(DevSettingCatalog.modifiedCount(client: client, server: server), 32)
     }
 
     func testSampleRateFormattingIncludes44Point1kHz() {
@@ -842,6 +860,30 @@ final class UIPolishTests: XCTestCase {
 
     func testSprint26SavedVoicesPresentationHonestyAndLockRules() {
         let en = PaneCopy.make(pane: .en, partner: .en)
+        let badgeText = { (hasSavedVoice: Bool, cloningEnabled: Bool, slotEnabled: Bool) in
+            SavedVoicesPresentation.badgeText(
+                hasSavedVoice: hasSavedVoice,
+                cloningEnabled: cloningEnabled,
+                slotEnabled: slotEnabled,
+                copy: en
+            )
+        }
+        let subtitle = { (
+            slot: SavedVoiceSlot,
+            hasSavedVoice: Bool,
+            cloningEnabled: Bool,
+            slotEnabled: Bool,
+            voiceAutoMatchEnabled: Bool
+        ) in
+            SavedVoicesPresentation.subtitle(
+                slot: slot,
+                hasSavedVoice: hasSavedVoice,
+                cloningEnabled: cloningEnabled,
+                slotEnabled: slotEnabled,
+                voiceAutoMatchEnabled: voiceAutoMatchEnabled,
+                copy: en
+            )
+        }
 
         XCTAssertTrue(
             SavedVoicesPresentation.isSlotActive(hasSavedVoice: true, cloningEnabled: true, slotEnabled: true)
@@ -853,98 +895,32 @@ final class UIPolishTests: XCTestCase {
             SavedVoicesPresentation.isSlotActive(hasSavedVoice: true, cloningEnabled: false, slotEnabled: true)
         )
 
-        XCTAssertEqual(
-            SavedVoicesPresentation.badgeText(
-                hasSavedVoice: true,
-                cloningEnabled: true,
-                slotEnabled: true,
-                copy: en
-            ),
-            "Saved"
-        )
-        XCTAssertEqual(
-            SavedVoicesPresentation.badgeText(
-                hasSavedVoice: true,
-                cloningEnabled: true,
-                slotEnabled: false,
-                copy: en
-            ),
-            "Saved · Off"
-        )
-        XCTAssertEqual(
-            SavedVoicesPresentation.badgeText(
-                hasSavedVoice: true,
-                cloningEnabled: false,
-                slotEnabled: true,
-                copy: en
-            ),
-            "Saved · Off"
-        )
+        XCTAssertEqual(badgeText(true, true, true), "Saved")
+        XCTAssertEqual(badgeText(true, true, false), "Saved · Off")
+        XCTAssertEqual(badgeText(true, false, true), "Saved · Off")
 
         XCTAssertEqual(
-            SavedVoicesPresentation.subtitle(
-                slot: .partner,
-                hasSavedVoice: true,
-                cloningEnabled: true,
-                slotEnabled: true,
-                voiceAutoMatchEnabled: true,
-                copy: en
-            ),
+            subtitle(.partner, true, true, true, true),
             "Uses your voice from turn #1"
         )
         XCTAssertEqual(
-            SavedVoicesPresentation.subtitle(
-                slot: .partner,
-                hasSavedVoice: true,
-                cloningEnabled: true,
-                slotEnabled: false,
-                voiceAutoMatchEnabled: true,
-                copy: en
-            ),
+            subtitle(.partner, true, true, false, true),
             "Saved voice is off — turns use the default or matched voice instead."
         )
         XCTAssertEqual(
-            SavedVoicesPresentation.subtitle(
-                slot: .partner,
-                hasSavedVoice: true,
-                cloningEnabled: false,
-                slotEnabled: true,
-                voiceAutoMatchEnabled: true,
-                copy: en
-            ),
+            subtitle(.partner, true, false, true, true),
             "Saved voice is off while Voice cloning is turned off."
         )
         XCTAssertEqual(
-            SavedVoicesPresentation.subtitle(
-                slot: .partner,
-                hasSavedVoice: false,
-                cloningEnabled: true,
-                slotEnabled: true,
-                voiceAutoMatchEnabled: false,
-                copy: en
-            ),
+            subtitle(.partner, false, true, true, false),
             "Not enrolled — uses default voices"
         )
         XCTAssertEqual(
-            SavedVoicesPresentation.subtitle(
-                slot: .partner,
-                hasSavedVoice: false,
-                cloningEnabled: true,
-                slotEnabled: true,
-                voiceAutoMatchEnabled: true,
-                copy: en
-            ),
+            subtitle(.partner, false, true, true, true),
             "Not enrolled — uses auto-match after ~5s"
         )
         XCTAssertTrue(
-            SavedVoicesPresentation.subtitle(
-                slot: .th,
-                hasSavedVoice: true,
-                cloningEnabled: true,
-                slotEnabled: false,
-                voiceAutoMatchEnabled: false,
-                copy: en
-            ).contains("off")
+            subtitle(.th, true, true, false, false).contains("off")
         )
 
         XCTAssertTrue(SavedVoicesPresentation.isSlotToggleDisabled(isLiveLocked: true, cloningEnabled: true))

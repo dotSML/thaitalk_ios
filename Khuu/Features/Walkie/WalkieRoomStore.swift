@@ -4,6 +4,9 @@ import Observation
 import UIKit
 import UserNotifications
 
+private let presenceStalenessSeconds: TimeInterval = 150
+private let notificationIdentifierPrefix = "walkie-"
+
 /// Room, presence, connection, message-feed, and pairing state for the 2-phone
 /// Walkie-Talkie feature. Owns WebSocket event handling and room-scoped credentials.
 @MainActor
@@ -77,6 +80,10 @@ public final class WalkieRoomStore {
         Self.normalizedServerScope(api.currentBaseURLString())
     }
 
+    private var isRunningUnderTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     private static func tokenKey(roomCode: String, serverScope: String) -> KeychainStore.SecretKey {
         .walkieMemberToken(roomCode: roomCode.uppercased(), serverScope: serverScope)
     }
@@ -130,11 +137,11 @@ public final class WalkieRoomStore {
         case .offline:
             return .offline
         case .speaking:
-            return ageSec <= 150 ? .speaking : .offline
+            return ageSec <= presenceStalenessSeconds ? .speaking : .offline
         case .translating:
-            return ageSec <= 150 ? .translating : .offline
+            return ageSec <= presenceStalenessSeconds ? .translating : .offline
         case .online:
-            return ageSec <= 150 ? .online : .offline
+            return ageSec <= presenceStalenessSeconds ? .online : .offline
         }
     }
 
@@ -263,7 +270,7 @@ public final class WalkieRoomStore {
 
     @discardableResult
     public func requestNotificationPermission() async -> UNAuthorizationStatus {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
+        guard !isRunningUnderTests else {
             return .notDetermined
         }
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
@@ -464,17 +471,14 @@ public final class WalkieRoomStore {
         let target = WalkieMessageStore.targetLanguage(for: myLang, partnerLanguage: room.partnerLanguage)
         do {
             let translated = try await api.translateText(
-                TranslateRequestDTO(
+                makeTranslateRequest(
                     text: trimmed,
                     sourceLang: myLang,
                     targetLang: target,
                     partnerLanguage: room.partnerLanguage,
                     tone: room.tone,
                     speakerGender: myGender,
-                    contextHistory: recentContext(limit: 6),
-                    speakerMemory: speakerMemory,
-                    proMode: true,
-                    partnerProfile: persistence.loadSettings().partnerProfile
+                    speakerMemory: speakerMemory
                 ),
                 walkieToken: token
             )
@@ -504,10 +508,7 @@ public final class WalkieRoomStore {
         } catch is CancellationError {
             return false
         } catch {
-            noteUnauthorizedIfNeeded(error)
-            if roomSessionId == expectedSession {
-                errorMessage = error.localizedDescription
-            }
+            handleOperationFailure(error, expectedSession: expectedSession)
             return false
         }
     }
@@ -530,17 +531,14 @@ public final class WalkieRoomStore {
         errorMessage = nil
         do {
             let res = try await api.translateText(
-                TranslateRequestDTO(
+                makeTranslateRequest(
                     text: clean,
                     sourceLang: message.sourceLang,
                     targetLang: message.targetLang,
                     partnerLanguage: room.partnerLanguage,
                     tone: message.tone,
                     speakerGender: senderGender(for: message),
-                    contextHistory: recentContext(limit: 6),
-                    speakerMemory: speakerMemory,
-                    proMode: true,
-                    partnerProfile: persistence.loadSettings().partnerProfile
+                    speakerMemory: speakerMemory
                 ),
                 walkieToken: token
             )
@@ -565,10 +563,7 @@ public final class WalkieRoomStore {
         } catch is CancellationError {
             return false
         } catch {
-            noteUnauthorizedIfNeeded(error)
-            if roomSessionId == expectedSession {
-                errorMessage = error.localizedDescription
-            }
+            handleOperationFailure(error, expectedSession: expectedSession)
             return false
         }
     }
@@ -591,10 +586,7 @@ public final class WalkieRoomStore {
         } catch is CancellationError {
             return
         } catch {
-            noteUnauthorizedIfNeeded(error)
-            if roomSessionId == expectedSession {
-                errorMessage = error.localizedDescription
-            }
+            handleOperationFailure(error, expectedSession: expectedSession)
         }
     }
 
@@ -616,10 +608,7 @@ public final class WalkieRoomStore {
         } catch is CancellationError {
             return false
         } catch {
-            noteUnauthorizedIfNeeded(error)
-            if roomSessionId == expectedSession {
-                errorMessage = error.localizedDescription
-            }
+            handleOperationFailure(error, expectedSession: expectedSession)
             return false
         }
     }
@@ -647,10 +636,7 @@ public final class WalkieRoomStore {
         } catch is CancellationError {
             return false
         } catch {
-            noteUnauthorizedIfNeeded(error)
-            if roomSessionId == expectedSession {
-                errorMessage = error.localizedDescription
-            }
+            handleOperationFailure(error, expectedSession: expectedSession)
             return false
         }
     }
@@ -692,6 +678,36 @@ public final class WalkieRoomStore {
     }
 
     // MARK: - Internal Helpers
+
+    private func handleOperationFailure(_ error: Error, expectedSession: UInt64) {
+        noteUnauthorizedIfNeeded(error)
+        if roomSessionId == expectedSession {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func makeTranslateRequest(
+        text: String,
+        sourceLang: LanguageCode,
+        targetLang: LanguageCode,
+        partnerLanguage: PartnerLanguage,
+        tone: ToneRegister,
+        speakerGender: SpeakerGender,
+        speakerMemory: SpeakerMemory
+    ) -> TranslateRequestDTO {
+        TranslateRequestDTO(
+            text: text,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            partnerLanguage: partnerLanguage,
+            tone: tone,
+            speakerGender: speakerGender,
+            contextHistory: recentContext(limit: 6),
+            speakerMemory: speakerMemory,
+            proMode: true,
+            partnerProfile: persistence.loadSettings().partnerProfile
+        )
+    }
 
     private func applyRoomResponse(_ res: WalkieRoomResponseDTO, serverScope: String) {
         let key = Self.tokenKey(roomCode: res.room.roomCode, serverScope: serverScope)
@@ -836,25 +852,25 @@ public final class WalkieRoomStore {
     }
 
     private func scheduleLocalNotification(for msg: WalkieMessage) {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard !isRunningUnderTests else { return }
         let content = UNMutableNotificationContent()
         content.title = msg.senderName
         content.body = msg.translatedText.isEmpty ? msg.originalText : msg.translatedText
         content.sound = .default
-        let req = UNNotificationRequest(identifier: "walkie-\(msg.id)", content: content, trigger: nil)
+        let req = UNNotificationRequest(identifier: "\(notificationIdentifierPrefix)\(msg.id)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
 
     private func clearWalkieNotifications() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard !isRunningUnderTests else { return }
         UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
-            let ids = requests.map(\.identifier).filter { $0.hasPrefix("walkie-") }
+            let ids = requests.map(\.identifier).filter { $0.hasPrefix(notificationIdentifierPrefix) }
             if !ids.isEmpty {
                 UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
             }
         }
         UNUserNotificationCenter.current().getDeliveredNotifications { notifications in
-            let ids = notifications.map(\.request.identifier).filter { $0.hasPrefix("walkie-") }
+            let ids = notifications.map(\.request.identifier).filter { $0.hasPrefix(notificationIdentifierPrefix) }
             if !ids.isEmpty {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
             }

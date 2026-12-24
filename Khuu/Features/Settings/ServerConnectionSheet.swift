@@ -8,14 +8,23 @@ import Darwin
 internal enum ServerCleartextPolicy {
     static let rejectionMessage = "Cleartext HTTP is only allowed for localhost, loopback, private LAN, link-local, or .local addresses. Use HTTPS for public servers."
 
-    nonisolated static func violation(for rawURL: String) -> String? {
+    nonisolated static func normalizedURLAndComponents(
+        for rawURL: String
+    ) -> (url: String, components: URLComponents, scheme: String)? {
         guard let normalized = KhuuURLBuilder.normalizeBaseURLString(rawURL, allowBareHost: true),
               let components = URLComponents(string: normalized),
               let scheme = components.scheme?.lowercased() else {
             return nil
         }
-        guard scheme == "http" || scheme == "ws" else { return nil }
-        guard let host = components.host, isAllowedCleartextHost(host) else {
+        return (normalized, components, scheme)
+    }
+
+    nonisolated static func violation(for rawURL: String) -> String? {
+        guard let normalized = normalizedURLAndComponents(for: rawURL) else {
+            return nil
+        }
+        guard normalized.scheme == "http" || normalized.scheme == "ws" else { return nil }
+        guard let host = normalized.components.host, isAllowedCleartextHost(host) else {
             return rejectionMessage
         }
         return nil
@@ -142,11 +151,7 @@ public struct ServerConnectionSheet: View {
     }
 
     private var isCleartextDraft: Bool {
-        guard let normalized = KhuuURLBuilder.normalizeBaseURLString(baseURLDraft, allowBareHost: true),
-              let scheme = URLComponents(string: normalized)?.scheme?.lowercased() else {
-            return false
-        }
-        return scheme == "http"
+        ServerCleartextPolicy.normalizedURLAndComponents(for: baseURLDraft)?.scheme == "http"
     }
 
     private var isCleartextTokenTransmission: Bool {
@@ -186,305 +191,11 @@ public struct ServerConnectionSheet: View {
     private var sheetContent: some View {
         NavigationStack {
             Form {
-                Section {
-                    KhuuSheetHeader(
-                        icon: "lock.shield.fill",
-                        tint: KhuuTheme.deepTeal,
-                        title: "Khuu Access",
-                        subtitle: "Connect to your self-hosted Khuu translation server"
-                    )
-                }
-
-                if let caps = vm.sessionConnection.capabilities {
-                    Section("Connected Providers") {
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
-                            spacing: 8
-                        ) {
-                            providerBadge("Soniox", ready: caps.providers.soniox)
-                            providerBadge("Gemini", ready: caps.providers.gemini)
-                            providerBadge("Anthropic", ready: caps.providers.anthropic)
-                            providerBadge("OpenRouter", ready: caps.providers.openrouter)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                Section("Khuu Backend Server") {
-                    if let policyMessage = cleartextPolicyMessage {
-                        KhuuAlertBanner(
-                            tone: .error,
-                            icon: "lock.slash.fill",
-                            message: policyMessage
-                        )
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                    } else if isCleartextDraft {
-                        KhuuAlertBanner(
-                            tone: .warning,
-                            icon: "lock.open.fill",
-                            message: isCleartextTokenTransmission
-                                ? "Local cleartext HTTP: the Bearer token will be sent unencrypted. Use HTTPS unless this is a trusted local network."
-                                : "Local cleartext HTTP: traffic is not encrypted. Use HTTPS when possible."
-                        )
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                    }
-
-                    TextField("https://khuu.sml.ee", text: $baseURLDraft)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .disabled(isTesting)
-
-                    HStack(spacing: 8) {
-                        Group {
-                            if showToken {
-                                TextField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
-                            } else {
-                                SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
-                            }
-                        }
-                        .textContentType(.password)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .disabled(isTesting)
-
-                        if !tokenDraft.isEmpty {
-                            Button {
-                                tokenDraft = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                                    .frame(minWidth: 44, minHeight: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isTesting)
-                            .accessibilityLabel("Clear API token")
-                        }
-
-                        Button {
-                            showToken.toggle()
-                        } label: {
-                            Image(systemName: showToken ? "eye.slash.fill" : "eye.fill")
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 44, minHeight: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isTesting)
-                        .accessibilityLabel(showToken ? "Hide API token" : "Reveal API token")
-                    }
-
-                    Button {
-                        testTask?.cancel()
-                        testTask = Task { await testAndSaveConnection() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isTesting {
-                                ProgressView().controlSize(.small).tint(.white)
-                                Text("Testing & Unlocking…")
-                                    .fontWeight(.semibold)
-                            } else {
-                                Label("Save & Test Connection", systemImage: "checkmark.shield.fill")
-                                    .fontWeight(.bold)
-                            }
-                            Spacer()
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(KhuuTheme.deepTeal)
-                    .disabled(isTesting)
-
-                    if let statusMessage {
-                        KhuuAlertBanner(
-                            tone: statusSuccess ? .success : .error,
-                            message: statusMessage
-                        )
-                    }
-                }
-
-                Section("Audio Routing Profile (iOS 26.2)") {
-                    Picker("Profile", selection: Binding(
-                        get: { vm.sessionConnection.selectedAudioProfile },
-                        set: { vm.applyAudioProfile($0) }
-                    )) {
-                        ForEach(KhuuAudioProfile.allCases) { profile in
-                            Text(profile.displayName).tag(profile)
-                        }
-                    }
-
-                    if vm.sessionConnection.selectedAudioProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
-                        LabeledContent("CarPlay Audio") {
-                            if vm.audioRoute.isCarAudioRoute {
-                                Text(vm.audioRoute.carPortName ?? "Connected")
-                                    .foregroundStyle(KhuuTheme.successText(colorScheme))
-                                    .fontWeight(.semibold)
-                            } else if vm.audioRoute.isCarAudioAvailable {
-                                Text("Detected")
-                                    .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
-                                    .fontWeight(.semibold)
-                            } else {
-                                Text("Standby (uses Car / Bluetooth)")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    Toggle("Auto-Switch on CarPlay", isOn: $vm.settings.autoCarAudioProfile)
-                        .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
-                            vm.persistSettings()
-                            vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
-                        }
-
-                    if vm.sessionConnection.selectedAudioProfile == .dualRouteWhisper {
-                        Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
-                            ForEach(DualRouteOutputPolicy.allCases) { policy in
-                                Text(policy.displayName).tag(policy)
-                            }
-                        }
-                        .onChange(of: vm.settings.dualRouteOutputPolicy) { _, _ in
-                            vm.persistSettings()
-                        }
-
-                        if vm.settings.dualRouteOutputPolicy == .splitByLanguage {
-                            Picker("AirPods Wearer", selection: $vm.settings.dualRouteWearer) {
-                                Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
-                                Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
-                            }
-                            .pickerStyle(.segmented)
-                            .onChange(of: vm.settings.dualRouteWearer) { _, _ in
-                                vm.persistSettings()
-                            }
-                        }
-
-                        LabeledContent(
-                            "DualRoute Split",
-                            value: vm.audioRoute.dualRouteTopology.supportsIndependentSplit
-                                ? "Active (Speaker + Earbuds)"
-                                : "Waiting for earbuds"
-                        )
-                    }
-
-                    if vm.sessionConnection.selectedAudioProfile == .sharedAirPods {
-                        Picker("Left AirPod Wearer", selection: $vm.settings.dualRouteWearer) {
-                            Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
-                            Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
-                        }
-                        .pickerStyle(.segmented)
-                        .onChange(of: vm.settings.dualRouteWearer) { _, _ in
-                            vm.persistSettings()
-                        }
-
-                        LabeledContent("Shared AirPods Split", value: sharedAirPodsSplitStatus)
-
-                        if vm.audioRoute.effectiveProfile == .sharedAirPods,
-                           !vm.audioRoute.isSharedAirPodsStereoReady {
-                            Text("AirPods aren't on stereo A2DP yet. If this persists, disconnect and reconnect the AirPods (in mono call audio/HFP, left and right collapse).")
-                                .font(.caption)
-                                .foregroundStyle(KhuuTheme.warningText(colorScheme))
-                        }
-
-                        if UIAccessibility.isMonoAudioEnabled {
-                            Text("Mono Audio is enabled in Accessibility — it merges left and right into both AirPods. Turn it off to split channels.")
-                                .font(.caption)
-                                .foregroundStyle(KhuuTheme.dangerText(colorScheme))
-                        }
-
-                        Text("Both AirPods must be out of the case and in ears. Turn off Mono Audio and Spatial Audio for clean left/right separation.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Text("Output Route Picker")
-                        Spacer()
-                        SystemAudioRoutePickerButton()
-                            .frame(width: 44, height: 44)
-                    }
-
-                    MicModePickerButton(
-                        modeLabel: vm.audioRoute.microphoneModeLabel,
-                        isVoiceIsolation: vm.audioRoute.effectiveMicrophoneMode == .voiceIsolation,
-                        isPreparing: vm.audioRoute.isPreparingMicrophoneMode
-                    ) {
-                        Task {
-                            await vm.presentSystemMicrophoneModes()
-                        }
-                    }
-
-                    if vm.audioRoute.isVoiceIsolationWarningActive {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .accessibilityHidden(true)
-                            Text("Voice Isolation can mute the person across the table. Standard is recommended for tabletop and car conversations.")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(KhuuTheme.warningText(colorScheme))
-                    }
-
-                    LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
-                    LabeledContent("Output", value: "\(vm.audioRoute.currentOutputPortSummary) · \(vm.audioRoute.outputChannelCount) ch")
-                    LabeledContent("Sample Rate", value: Self.formatSampleRate(vm.audioRoute.actualInputSampleRateHz))
-                    LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
-
-                    if let notice = vm.audioRoute.fallbackNotice {
-                        Text(notice)
-                            .font(.caption)
-                            .foregroundStyle(KhuuTheme.warningText(colorScheme))
-                    }
-                    if let routeErr = vm.audioRoute.lastError {
-                        Text(routeErr)
-                            .font(.caption)
-                            .foregroundStyle(KhuuTheme.dangerText(colorScheme))
-                    }
-                }
-
-                if let offlineService {
-                    Section("Offline Fallback (EN ↔ TH On-Device)") {
-                        LabeledContent("Apple Translation Pack") {
-                            switch offlineService.packStatus {
-                            case .installed:
-                                Text("Installed").foregroundStyle(KhuuTheme.successText(colorScheme)).fontWeight(.semibold)
-                            case .downloadable:
-                                Text("Available to download").foregroundStyle(KhuuTheme.warningText(colorScheme))
-                            case .unsupported:
-                                Text("Unavailable on device").foregroundStyle(.secondary)
-                            case .unknown:
-                                Text("Checking…").foregroundStyle(.secondary)
-                            }
-                        }
-
-                        LabeledContent("On-Device Speech Models") {
-                            Text(offlineService.speechAssetsInstalled ? "Installed" : "Not Downloaded")
-                                .foregroundStyle(offlineService.speechAssetsInstalled ? KhuuTheme.successText(colorScheme) : .secondary)
-                                .fontWeight(offlineService.speechAssetsInstalled ? .semibold : .regular)
-                        }
-
-                        if (!offlineService.isFullyReadyOffline) && offlineService.packStatus != .unsupported {
-                            Button {
-                                isPreparingOffline = true
-                                Task {
-                                    _ = await offlineService.prepareOfflineLanguagePack()
-                                    isPreparingOffline = false
-                                }
-                            } label: {
-                                HStack {
-                                    Label(
-                                        isPreparingOffline ? "Preparing Offline Packs…" : "Download EN ↔ TH Offline Packs",
-                                        systemImage: "arrow.down.circle"
-                                    )
-                                    if isPreparingOffline {
-                                        Spacer()
-                                        ProgressView().controlSize(.small)
-                                    }
-                                }
-                            }
-                            .disabled(isPreparingOffline)
-                        }
-                    }
-                }
+                headerSection
+                providersSection
+                backendServerSection
+                audioRoutingSection
+                offlineFallbackSection
             }
             .navigationTitle("Server & Audio")
             .navigationBarTitleDisplayMode(.inline)
@@ -522,6 +233,315 @@ public struct ServerConnectionSheet: View {
                 testTask?.cancel()
                 testTask = nil
                 vm.stopMicrophoneModeProbe()
+            }
+        }
+    }
+
+    private var headerSection: some View {
+        Section {
+            KhuuSheetHeader(
+                icon: "lock.shield.fill",
+                tint: KhuuTheme.deepTeal,
+                title: "Khuu Access",
+                subtitle: "Connect to your self-hosted Khuu translation server"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var providersSection: some View {
+        if let caps = vm.sessionConnection.capabilities {
+            Section("Connected Providers") {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                    spacing: 8
+                ) {
+                    providerBadge("Soniox", ready: caps.providers.soniox)
+                    providerBadge("Gemini", ready: caps.providers.gemini)
+                    providerBadge("Anthropic", ready: caps.providers.anthropic)
+                    providerBadge("OpenRouter", ready: caps.providers.openrouter)
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private var backendServerSection: some View {
+        Section("Khuu Backend Server") {
+            if let policyMessage = cleartextPolicyMessage {
+                KhuuAlertBanner(
+                    tone: .error,
+                    icon: "lock.slash.fill",
+                    message: policyMessage
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            } else if isCleartextDraft {
+                KhuuAlertBanner(
+                    tone: .warning,
+                    icon: "lock.open.fill",
+                    message: isCleartextTokenTransmission
+                        ? "Local cleartext HTTP: the Bearer token will be sent unencrypted. Use HTTPS unless this is a trusted local network."
+                        : "Local cleartext HTTP: traffic is not encrypted. Use HTTPS when possible."
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+
+            TextField("https://khuu.sml.ee", text: $baseURLDraft)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .disabled(isTesting)
+
+            HStack(spacing: 8) {
+                Group {
+                    if showToken {
+                        TextField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                    } else {
+                        SecureField("API Access Token (KHUU_API_TOKEN)", text: $tokenDraft)
+                    }
+                }
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .disabled(isTesting)
+
+                if !tokenDraft.isEmpty {
+                    Button {
+                        tokenDraft = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isTesting)
+                    .accessibilityLabel("Clear API token")
+                }
+
+                Button {
+                    showToken.toggle()
+                } label: {
+                    Image(systemName: showToken ? "eye.slash.fill" : "eye.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .disabled(isTesting)
+                .accessibilityLabel(showToken ? "Hide API token" : "Reveal API token")
+            }
+
+            Button {
+                testTask?.cancel()
+                testTask = Task { await testAndSaveConnection() }
+            } label: {
+                HStack {
+                    Spacer()
+                    if isTesting {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text("Testing & Unlocking…")
+                            .fontWeight(.semibold)
+                    } else {
+                        Label("Save & Test Connection", systemImage: "checkmark.shield.fill")
+                            .fontWeight(.bold)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(KhuuTheme.deepTeal)
+            .disabled(isTesting)
+
+            if let statusMessage {
+                KhuuAlertBanner(
+                    tone: statusSuccess ? .success : .error,
+                    message: statusMessage
+                )
+            }
+        }
+    }
+
+    private var audioRoutingSection: some View {
+        Section("Audio Routing Profile (iOS 26.2)") {
+            Picker("Profile", selection: Binding(
+                get: { vm.sessionConnection.selectedAudioProfile },
+                set: { vm.applyAudioProfile($0) }
+            )) {
+                ForEach(KhuuAudioProfile.allCases) { profile in
+                    Text(profile.displayName).tag(profile)
+                }
+            }
+
+            if vm.sessionConnection.selectedAudioProfile == .carAudio || vm.audioRoute.isCarAudioAvailable {
+                LabeledContent("CarPlay Audio") {
+                    if vm.audioRoute.isCarAudioRoute {
+                        Text(vm.audioRoute.carPortName ?? "Connected")
+                            .foregroundStyle(KhuuTheme.successText(colorScheme))
+                            .fontWeight(.semibold)
+                    } else if vm.audioRoute.isCarAudioAvailable {
+                        Text("Detected")
+                            .foregroundStyle(KhuuTheme.accentText(for: .th, colorScheme))
+                            .fontWeight(.semibold)
+                    } else {
+                        Text("Standby (uses Car / Bluetooth)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Toggle("Auto-Switch on CarPlay", isOn: $vm.settings.autoCarAudioProfile)
+                .onChange(of: vm.settings.autoCarAudioProfile) { _, _ in
+                    vm.persistSettings()
+                    vm.audioRoute.syncAutoCarAudioProfileIfNeeded()
+                }
+
+            if vm.sessionConnection.selectedAudioProfile == .dualRouteWhisper {
+                Picker("Whisper Output", selection: $vm.settings.dualRouteOutputPolicy) {
+                    ForEach(DualRouteOutputPolicy.allCases) { policy in
+                        Text(policy.displayName).tag(policy)
+                    }
+                }
+                .onChange(of: vm.settings.dualRouteOutputPolicy) { _, _ in
+                    vm.persistSettings()
+                }
+
+                if vm.settings.dualRouteOutputPolicy == .splitByLanguage {
+                    dualRouteWearerPicker(title: "AirPods Wearer")
+                }
+
+                LabeledContent(
+                    "DualRoute Split",
+                    value: vm.audioRoute.dualRouteTopology.supportsIndependentSplit
+                        ? "Active (Speaker + Earbuds)"
+                        : "Waiting for earbuds"
+                )
+            }
+
+            if vm.sessionConnection.selectedAudioProfile == .sharedAirPods {
+                dualRouteWearerPicker(title: "Left AirPod Wearer")
+
+                LabeledContent("Shared AirPods Split", value: sharedAirPodsSplitStatus)
+
+                if vm.audioRoute.effectiveProfile == .sharedAirPods,
+                   !vm.audioRoute.isSharedAirPodsStereoReady {
+                    Text("AirPods aren't on stereo A2DP yet. If this persists, disconnect and reconnect the AirPods (in mono call audio/HFP, left and right collapse).")
+                        .font(.caption)
+                        .foregroundStyle(KhuuTheme.warningText(colorScheme))
+                }
+
+                if UIAccessibility.isMonoAudioEnabled {
+                    Text("Mono Audio is enabled in Accessibility — it merges left and right into both AirPods. Turn it off to split channels.")
+                        .font(.caption)
+                        .foregroundStyle(KhuuTheme.dangerText(colorScheme))
+                }
+
+                Text("Both AirPods must be out of the case and in ears. Turn off Mono Audio and Spatial Audio for clean left/right separation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Text("Output Route Picker")
+                Spacer()
+                SystemAudioRoutePickerButton()
+                    .frame(width: 44, height: 44)
+            }
+
+            MicModePickerButton(
+                modeLabel: vm.audioRoute.microphoneModeLabel,
+                isVoiceIsolation: vm.audioRoute.effectiveMicrophoneMode == .voiceIsolation,
+                isPreparing: vm.audioRoute.isPreparingMicrophoneMode
+            ) {
+                Task {
+                    await vm.presentSystemMicrophoneModes()
+                }
+            }
+
+            if vm.audioRoute.isVoiceIsolationWarningActive {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .accessibilityHidden(true)
+                    Text("Voice Isolation can mute the person across the table. Standard is recommended for tabletop and car conversations.")
+                }
+                .font(.caption)
+                .foregroundStyle(KhuuTheme.warningText(colorScheme))
+            }
+
+            LabeledContent("Input", value: vm.audioRoute.currentInputPortName)
+            LabeledContent("Output", value: "\(vm.audioRoute.currentOutputPortSummary) · \(vm.audioRoute.outputChannelCount) ch")
+            LabeledContent("Sample Rate", value: Self.formatSampleRate(vm.audioRoute.actualInputSampleRateHz))
+            LabeledContent("Hardware Tail", value: "\(vm.audioRoute.outputLatencyMs) ms")
+
+            if let notice = vm.audioRoute.fallbackNotice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(KhuuTheme.warningText(colorScheme))
+            }
+            if let routeErr = vm.audioRoute.lastError {
+                Text(routeErr)
+                    .font(.caption)
+                    .foregroundStyle(KhuuTheme.dangerText(colorScheme))
+            }
+        }
+    }
+
+    private func dualRouteWearerPicker(title: String) -> some View {
+        Picker(title, selection: $vm.settings.dualRouteWearer) {
+            Text("\(vm.settings.partnerLanguage.fullLabel) Speaker").tag(DualRouteEarbudWearer.partner)
+            Text("Thai Speaker").tag(DualRouteEarbudWearer.thai)
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: vm.settings.dualRouteWearer) { _, _ in
+            vm.persistSettings()
+        }
+    }
+
+    @ViewBuilder
+    private var offlineFallbackSection: some View {
+        if let offlineService {
+            Section("Offline Fallback (EN ↔ TH On-Device)") {
+                LabeledContent("Apple Translation Pack") {
+                    switch offlineService.packStatus {
+                    case .installed:
+                        Text("Installed").foregroundStyle(KhuuTheme.successText(colorScheme)).fontWeight(.semibold)
+                    case .downloadable:
+                        Text("Available to download").foregroundStyle(KhuuTheme.warningText(colorScheme))
+                    case .unsupported:
+                        Text("Unavailable on device").foregroundStyle(.secondary)
+                    case .unknown:
+                        Text("Checking…").foregroundStyle(.secondary)
+                    }
+                }
+
+                LabeledContent("On-Device Speech Models") {
+                    Text(offlineService.speechAssetsInstalled ? "Installed" : "Not Downloaded")
+                        .foregroundStyle(offlineService.speechAssetsInstalled ? KhuuTheme.successText(colorScheme) : .secondary)
+                        .fontWeight(offlineService.speechAssetsInstalled ? .semibold : .regular)
+                }
+
+                if (!offlineService.isFullyReadyOffline) && offlineService.packStatus != .unsupported {
+                    Button {
+                        isPreparingOffline = true
+                        Task {
+                            _ = await offlineService.prepareOfflineLanguagePack()
+                            isPreparingOffline = false
+                        }
+                    } label: {
+                        HStack {
+                            Label(
+                                isPreparingOffline ? "Preparing Offline Packs…" : "Download EN ↔ TH Offline Packs",
+                                systemImage: "arrow.down.circle"
+                            )
+                            if isPreparingOffline {
+                                Spacer()
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(isPreparingOffline)
+                }
             }
         }
     }
@@ -590,11 +610,7 @@ public struct ServerConnectionSheet: View {
             // Persist verified credentials only after health + capabilities succeed; surface Keychain errors.
             do {
                 try vm.keychain.saveString(normalizedURL, for: .serverBaseURL)
-                if tokenToCheck.isEmpty {
-                    vm.keychain.delete(for: .backendAPIToken)
-                } else {
-                    try vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
-                }
+                try vm.keychain.saveString(tokenToCheck, for: .backendAPIToken)
             } catch {
                 if let prevRawSavedURL {
                     try? vm.keychain.saveString(prevRawSavedURL, for: .serverBaseURL)

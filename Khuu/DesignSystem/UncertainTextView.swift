@@ -1,6 +1,11 @@
 import SwiftUI
 import KhuuCore
 
+private let fixScheme = "khuu"
+private let fixHost = "fix"
+private let fixLinkURL = URL(string: "khuu://fix")
+private let provisionalOpacity = 0.85
+
 /// Renders committed text with amber-underlined uncertain spans + muted trailing provisional captions.
 public struct UncertainTextView: View {
     public let text: String
@@ -51,7 +56,7 @@ public struct UncertainTextView: View {
             .if(containsThai) { $0.typesettingLanguage(.init(languageCode: .thai)) }
             .fixedSize(horizontal: false, vertical: true)
             .environment(\.openURL, OpenURLAction { url in
-                if url.scheme == "khuu", url.host == "fix", let onTapUncertain {
+                if url.scheme == fixScheme, url.host == fixHost, let onTapUncertain {
                     onTapUncertain()
                     return .handled
                 }
@@ -66,33 +71,45 @@ public struct UncertainTextView: View {
     ) -> AttributedString {
         var result = AttributedString()
         for segment in segments {
-            var part = AttributedString(segment.text)
-            part.foregroundColor = primaryColor
-            if segment.span != nil {
-                part.underlineStyle = Text.LineStyle(
-                    pattern: .dot,
-                    color: Tw.amber500.opacity(0.9)
-                )
-                if onTapUncertain != nil {
-                    part.link = URL(string: "khuu://fix")
-                }
-            }
-            result.append(part)
+            result.append(attributedSegment(segment))
         }
         if !separator.isEmpty {
-            var sep = AttributedString(separator)
-            sep.foregroundColor = secondaryColor
-            result.append(sep)
+            result.append(attributedSeparator(separator))
         }
         if !provisional.isEmpty {
-            var prov = AttributedString(provisional)
-            prov.foregroundColor = secondaryColor.opacity(0.85)
-            // Avoid synthetic italic on NotoSansThai (clips/slants stacked tone marks).
-            if !KhuuFont.containsThai(provisional) {
-                prov.font = font.italic()
-            }
-            result.append(prov)
+            result.append(attributedProvisional(provisional))
         }
         return result
+    }
+
+    private func attributedSegment(_ segment: UncertainTextSegment) -> AttributedString {
+        var part = AttributedString(segment.text)
+        part.foregroundColor = primaryColor
+        if segment.span != nil {
+            part.underlineStyle = Text.LineStyle(
+                pattern: .dot,
+                color: Tw.amber500.opacity(0.9)
+            )
+            if onTapUncertain != nil {
+                part.link = fixLinkURL
+            }
+        }
+        return part
+    }
+
+    private func attributedSeparator(_ separator: String) -> AttributedString {
+        var sep = AttributedString(separator)
+        sep.foregroundColor = secondaryColor
+        return sep
+    }
+
+    private func attributedProvisional(_ provisional: String) -> AttributedString {
+        var prov = AttributedString(provisional)
+        prov.foregroundColor = secondaryColor.opacity(provisionalOpacity)
+        // Avoid synthetic italic on NotoSansThai (clips/slants stacked tone marks).
+        if !KhuuFont.containsThai(provisional) {
+            prov.font = font.italic()
+        }
+        return prov
     }
 }
