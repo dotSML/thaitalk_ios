@@ -7,7 +7,17 @@ import { attachLiveTranslateWebSocket } from './liveBridge.ts';
 import type { SonioxLiveBridgeController } from './liveBridgeTypes.ts';
 import { wsRawDataToUtf8 } from './httpSecurity.ts';
 import { buildLiveSessionModelName } from './shared/utils/liveModels.ts';
-import { resolveGeminiTranscribeLanguageCodes } from './liveSttSession.ts';
+import { buildSonioxLiveStartConfig } from './shared/utils/sonioxLiveLogic.ts';
+import type {
+  ConnectUnifiedLiveBridgeOptions,
+  SonioxLiveSessionParams,
+} from './liveBridgeTypes.ts';
+import { GeminiTranscribeSttSession } from './geminiTranscribeSttSession.ts';
+import {
+  connectLiveSttSession,
+  resolveGeminiTranscribeLanguageCodes,
+} from './liveSttSession.ts';
+import { SonioxSttSession } from './sonioxSttSession.ts';
 
 async function listenEphemeral(server: http.Server): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -228,5 +238,327 @@ test('liveBridge resolves Gemini STT, Live 1 legacy alias, and Duplex without re
     else process.env.DISABLE_GEMINI_LIVE_DUPLEX = prevDisable;
     cleanup();
     await closeServer(server);
+  }
+});
+
+function makeLiveParams(
+  overrides: Partial<SonioxLiveSessionParams> = {}
+): SonioxLiveSessionParams {
+  return {
+    direction: 'auto',
+    partnerLang: 'en',
+    turnMode: 'auto',
+    tone: 'couple',
+    liveModel: 'gemini-4-helium',
+    liveTts: 'gemini-3.8-tts',
+    enSpeakerGender: 'male',
+    thSpeakerGender: 'female',
+    enSpeakerName: 'Sten',
+    thSpeakerName: 'Ploy',
+    recentContext: [],
+    speakerMemory: { vocabulary: [], corrections: [] },
+    ...overrides,
+  };
+}
+
+function makeLiveOptions(
+  overrides: Partial<ConnectUnifiedLiveBridgeOptions> = {}
+): ConnectUnifiedLiveBridgeOptions {
+  return {
+    apiKey: 'sx_live_key',
+    params: makeLiveParams(),
+    isAborted: () => false,
+    onInputTranscript: () => {},
+    onOutputTranscript: () => {},
+    onAudioChunk: () => undefined,
+    onTurnComplete: () => {},
+    onRuntimeError: () => {},
+    onRuntimeClose: () => {},
+    ...overrides,
+  };
+}
+
+function makeConnectParams(
+  overrides: Partial<
+    Parameters<typeof connectLiveSttSession>[0]
+  > = {}
+): Parameters<typeof connectLiveSttSession>[0] {
+  const buildStartConfig = () =>
+    buildSonioxLiveStartConfig({
+      direction: 'auto',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      tone: 'couple',
+      enSpeakerName: 'Sten',
+      thSpeakerName: 'Ploy',
+      recentContext: [],
+      speakerMemory: { vocabulary: [], corrections: [] },
+    });
+  return {
+    backend: 'soniox-stt-rt-v6',
+    options: makeLiveOptions(),
+    isAborted: () => false,
+    buildSonioxStartConfig: buildStartConfig,
+    buildGeminiSessionHints: () => ({
+      languageCodes: ['en'],
+      customVocabulary: ['Khuu'],
+    }),
+    getAsrStallTimeoutMs: () => 12_000,
+    ...overrides,
+  };
+}
+
+test('connectLiveSttSession throws the exact missing GEMINI_API_KEY error when option and env keys are blank', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  try {
+    for (const geminiApiKey of [undefined, '', '   ', '\t\n']) {
+      await assert.rejects(
+        () =>
+          connectLiveSttSession(
+            makeConnectParams({
+              backend: 'gemini-transcribe-live-1',
+              options: makeLiveOptions({ geminiApiKey }),
+            })
+          ),
+        {
+          message:
+            'GEMINI_API_KEY is not configured. Please check your Secrets settings.',
+        }
+      );
+    }
+
+    process.env.GEMINI_API_KEY = '   ';
+    await assert.rejects(
+      () =>
+        connectLiveSttSession(
+          makeConnectParams({
+            backend: 'gemini-transcribe-live-1',
+            options: makeLiveOptions({ geminiApiKey: '  ' }),
+          })
+        ),
+      /GEMINI_API_KEY is not configured/
+    );
+  } finally {
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+  }
+});
+
+test('connectLiveSttSession forwards Gemini options conditionally with sample-rate normalization and key precedence', async () => {
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    GeminiTranscribeSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'GeminiTranscribeSttSession.connect must exist');
+  const captured: Array<Parameters<typeof GeminiTranscribeSttSession.connect>[0]> =
+    [];
+  const fakeSession = {} as unknown as GeminiTranscribeSttSession;
+  GeminiTranscribeSttSession.connect = async (options) => {
+    captured.push(options);
+    return fakeSession;
+  };
+  const openSession = async () => ({
+    sendRealtimeInput: () => {},
+    close: () => {},
+  });
+  const hints = () => ({ languageCodes: ['th', 'en'], customVocabulary: ['x'] });
+  const isAborted = () => false;
+  try {
+    process.env.GEMINI_API_KEY = '  env-key  ';
+    const returned = await connectLiveSttSession(
+      makeConnectParams({
+        backend: 'gemini-transcribe-live-1',
+        options: makeLiveOptions({
+          geminiApiKey: '  opt-key  ',
+          params: makeLiveParams({
+            inputSampleRate: 8000,
+            turnMode: 'manual',
+          }),
+          openGeminiTranscribeSession: openSession,
+          sttConnectTimeoutMs: 1234,
+          geminiSttMaxSessionMs: 5678,
+          geminiSttRotationLeadMs: 90,
+        }),
+        buildGeminiSessionHints: hints,
+        isAborted,
+      })
+    );
+    assert.equal(returned, fakeSession);
+    assert.equal(captured.length, 1);
+    const first = captured[0]!;
+    assert.equal(first.apiKey, 'opt-key');
+    assert.equal(first.inputSampleRate, 8000);
+    assert.equal(first.turnMode, 'manual');
+    assert.equal(first.isAborted, isAborted);
+    assert.equal(first.buildSessionHints, hints);
+    assert.equal(first.logPrefix, '[UnifiedLiveBridge][GeminiSTT]');
+    assert.equal(first.openSession, openSession);
+    assert.equal(first.connectTimeoutMs, 1234);
+    assert.equal(first.maxSessionMs, 5678);
+    assert.equal(first.rotationLeadMs, 90);
+
+    // Blank option key falls back to trimmed env; 16000 stays 16000; absent optionals are omitted.
+    await connectLiveSttSession(
+      makeConnectParams({
+        backend: 'gemini-transcribe-live-1',
+        options: makeLiveOptions({
+          geminiApiKey: '   ',
+          params: makeLiveParams({ inputSampleRate: 16000 }),
+        }),
+      })
+    );
+    const second = captured[1]!;
+    assert.equal(second.apiKey, 'env-key');
+    assert.equal(second.inputSampleRate, 16000);
+    assert.equal('openSession' in second, false);
+    assert.equal('connectTimeoutMs' in second, false);
+    assert.equal('maxSessionMs' in second, false);
+    assert.equal('rotationLeadMs' in second, false);
+
+    // Any non-8000 runtime sample rate normalizes to 16000, and explicit 0 timeouts are forwarded.
+    await connectLiveSttSession(
+      makeConnectParams({
+        backend: 'gemini-transcribe-live-1',
+        options: makeLiveOptions({
+          geminiApiKey: 'opt-key',
+          params: {
+            ...makeLiveParams(),
+            inputSampleRate: 44_100,
+          } as unknown as SonioxLiveSessionParams,
+          sttConnectTimeoutMs: 0,
+          geminiSttMaxSessionMs: 0,
+          geminiSttRotationLeadMs: 0,
+        }),
+      })
+    );
+    const third = captured[2]!;
+    assert.equal(third.inputSampleRate, 16000);
+    assert.equal(third.connectTimeoutMs, 0);
+    assert.equal(third.maxSessionMs, 0);
+    assert.equal(third.rotationLeadMs, 0);
+  } finally {
+    Object.defineProperty(
+      GeminiTranscribeSttSession,
+      'connect',
+      originalConnect
+    );
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+  }
+});
+
+test('connectLiveSttSession forwards Soniox options including region, factory, timeouts, and sample-rate normalization', async () => {
+  const originalConnect = Object.getOwnPropertyDescriptor(
+    SonioxSttSession,
+    'connect'
+  );
+  assert.ok(originalConnect, 'SonioxSttSession.connect must exist');
+  const captured: Array<Parameters<typeof SonioxSttSession.connect>[0]> = [];
+  const fakeSession = {} as unknown as SonioxSttSession;
+  SonioxSttSession.connect = async (options) => {
+    captured.push(options);
+    return fakeSession;
+  };
+  const factory = () => {
+    throw new Error('not called');
+  };
+  const buildStartConfig = () =>
+    buildSonioxLiveStartConfig({
+      direction: 'auto',
+      partnerLang: 'en',
+      turnMode: 'auto',
+      tone: 'couple',
+      enSpeakerName: 'Sten',
+      thSpeakerName: 'Ploy',
+      recentContext: [],
+      speakerMemory: { vocabulary: [], corrections: [] },
+    });
+  const getAsrStallTimeoutMs = () => 7_654;
+  const isAborted = () => false;
+  try {
+    const candidateUrls = ['ws://127.0.0.1:1/a', 'ws://127.0.0.1:2/b'];
+    const returned = await connectLiveSttSession(
+      makeConnectParams({
+        options: makeLiveOptions({
+          apiKey: 'sx_raw_key',
+          params: makeLiveParams({
+            inputSampleRate: 8000,
+            ambientNoisy: true,
+            devConfig: { sonioxRegion: 'global' },
+          }),
+          sttCandidateUrls: candidateUrls,
+          webSocketFactory: factory,
+          sttConnectTimeoutMs: 11,
+          sttVerifyTimeoutMs: 22,
+          sttHedgeDelayMs: 33,
+          sttPingIntervalMs: 44,
+          sttStaleTimeoutMs: 55,
+          sttAsrStallTimeoutMs: 66,
+          sttRefreshIdleDelayMs: 77,
+          sttMaxSessionMs: 88,
+          maxSonioxWsBufferedBytes: 99,
+        }),
+        buildSonioxStartConfig: buildStartConfig,
+        getAsrStallTimeoutMs,
+        isAborted,
+      })
+    );
+    assert.equal(returned, fakeSession);
+    assert.equal(captured.length, 1);
+    const full = captured[0]!;
+    assert.equal(full.apiKey, 'sx_raw_key');
+    assert.equal(full.inputSampleRate, 8000);
+    assert.equal(full.ambientNoisy, true);
+    assert.equal(full.isAborted, isAborted);
+    assert.equal(full.buildStartConfig, buildStartConfig);
+    assert.equal(full.getAsrStallTimeoutMs, getAsrStallTimeoutMs);
+    assert.equal(full.candidateUrls, candidateUrls);
+    assert.equal(full.regionPreference, 'global');
+    assert.equal(full.webSocketFactory, factory);
+    assert.equal(full.connectTimeoutMs, 11);
+    assert.equal(full.verifyTimeoutMs, 22);
+    assert.equal(full.hedgeDelayMs, 33);
+    assert.equal(full.pingIntervalMs, 44);
+    assert.equal(full.staleTimeoutMs, 55);
+    assert.equal(full.asrStallTimeoutMs, 66);
+    assert.equal(full.refreshIdleDelayMs, 77);
+    assert.equal(full.maxSessionMs, 88);
+    assert.equal(full.maxBufferedBytes, 99);
+    assert.equal(full.logPrefix, '[UnifiedLiveBridge]');
+
+    // Omitted optional maxSessionMs is not forwarded; ambientNoisy coerces truthy values; non-8000 normalizes.
+    await connectLiveSttSession(
+      makeConnectParams({
+        options: makeLiveOptions({
+          params: {
+            ...makeLiveParams(),
+            inputSampleRate: 16_000,
+            ambientNoisy: 'yes',
+            devConfig: { sonioxRegion: 'eu' },
+          } as unknown as SonioxLiveSessionParams,
+        }),
+      })
+    );
+    const minimal = captured[1]!;
+    assert.equal(minimal.inputSampleRate, 16000);
+    assert.equal(minimal.ambientNoisy, true);
+    assert.equal(minimal.regionPreference, 'eu');
+    assert.equal('maxSessionMs' in minimal, false);
+
+    await connectLiveSttSession(
+      makeConnectParams({
+        options: makeLiveOptions({
+          params: makeLiveParams({ ambientNoisy: undefined }),
+        }),
+      })
+    );
+    const coerced = captured[2]!;
+    assert.equal(coerced.ambientNoisy, false);
+    assert.equal(coerced.regionPreference, undefined);
+    assert.equal(coerced.inputSampleRate, 16000);
+  } finally {
+    Object.defineProperty(SonioxSttSession, 'connect', originalConnect);
   }
 });
