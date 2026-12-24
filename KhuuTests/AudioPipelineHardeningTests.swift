@@ -109,6 +109,28 @@ private struct AudioHardeningPlaybackEnv: Sendable {
 }
 
 final class AudioPipelineHardeningTests: XCTestCase {
+    private func makeCapturePipeline(queueLabel: String) -> AudioCapturePipeline {
+        AudioCapturePipeline(
+            stateStore: AudioEngineStateStore(),
+            dspQueue: DispatchQueue(label: queueLabel),
+            telemetry: AudioTelemetryPublisher()
+        )
+    }
+
+    private func makeIdlePauseConfig() -> AudioCaptureConfig {
+        var config = AudioCaptureConfig()
+        config.turnMode = "auto"
+        config.isSonioxIdlePauseEligible = true
+        config.idleSilencePauseMs = 40
+        return config
+    }
+
+    private func makeEngineFixture(queueLabel: String) -> (engine: LiveAudioEngine, audioQueue: DispatchQueue) {
+        let audioQueue = DispatchQueue(label: queueLabel)
+        let dspQueue = DispatchQueue(label: "\(queueLabel).dsp")
+        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        return (engine: engine, audioQueue: audioQueue)
+    }
 
     // MARK: - AudioSessionCoordinator
 
@@ -736,16 +758,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
     func testAudioCapturePipelineExposesIdleSilencePauseStateOnDspQueue() {
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.pause.expose")
-        let pipeline = AudioCapturePipeline(
-            stateStore: AudioEngineStateStore(),
-            dspQueue: dspQueue,
-            telemetry: AudioTelemetryPublisher()
-        )
-        var config = AudioCaptureConfig()
-        config.turnMode = "auto"
-        config.isSonioxIdlePauseEligible = true
-        config.idleSilencePauseMs = 40
+        let pipeline = makeCapturePipeline(queueLabel: "ee.personal.khuu.tests.capture.pause.expose")
+        let config = makeIdlePauseConfig()
 
         XCTAssertFalse(pipeline.isIdleSilencePausedOnDspQueue)
         var paused = false
@@ -767,7 +781,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
 
-    // MARK: - Sprint 19 AudioCaptureRingBuffer
+    // MARK: - AudioCaptureRingBuffer
 
     func testAudioCaptureRingBufferMatchesReferenceFIFOAcrossWraparound() {
         var ring = AudioCaptureRingBuffer()
@@ -928,7 +942,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
         XCTAssertTrue(ring.isEmpty)
     }
 
-    // MARK: - Sprint 6 AudioSession async IO queue
+    // MARK: - AudioSession async IO queue
 
     func testAudioSessionWaitForPendingSessionWorkOffMainThreadCompletes() {
         let gate = AudioHardeningApplyGate()
@@ -1026,12 +1040,12 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
 
-    // MARK: - Sprint 8 capture generation fence
+    // MARK: - Capture generation fence
 
     func testStopCaptureAndStopAllAdvanceGenerationAndCancelSupersededStart() {
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.fence")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.fence.dsp")
-        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let fixture = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.fence")
+        let engine = fixture.engine
+        let audioQueue = fixture.audioQueue
         let errors = OSAllocatedUnfairLock<[String]>(initialState: [])
         engine.onEngineError = { message in errors.withLock { $0.append(message) } }
 
@@ -1070,7 +1084,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
         audioQueue.sync {}
     }
 
-    // MARK: - Sprint 25 audio hardening
+    // MARK: - Audio hardening
 
     @MainActor
     func testVoiceIsolationWarningFlagsOnlySpeakerphoneAndCarProfiles() {
@@ -1132,16 +1146,8 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
     func testAudioCapturePipelineIdleSilencePauseFrameDurationAndTwoPhaseReconciliation() {
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.pause.sprint25")
-        let pipeline = AudioCapturePipeline(
-            stateStore: AudioEngineStateStore(),
-            dspQueue: dspQueue,
-            telemetry: AudioTelemetryPublisher()
-        )
-        var config = AudioCaptureConfig()
-        config.turnMode = "auto"
-        config.isSonioxIdlePauseEligible = true
-        config.idleSilencePauseMs = 40
+        let pipeline = makeCapturePipeline(queueLabel: "ee.personal.khuu.tests.capture.pause.sprint25")
+        let config = makeIdlePauseConfig()
 
         // Actual frame duration drives elapsed time (25ms x 2 = 50ms >= 40ms).
         XCTAssertFalse(
@@ -1227,9 +1233,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
     func testLiveAudioEngineExposesCaptureHealthSnapshotAndReset() {
-        let audioQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.health")
-        let dspQueue = DispatchQueue(label: "ee.personal.khuu.tests.capture.health.dsp")
-        let engine = LiveAudioEngine(audioQueue: audioQueue, dspQueue: dspQueue)
+        let engine = makeEngineFixture(queueLabel: "ee.personal.khuu.tests.capture.health").engine
         engine.resetCaptureHealthCounters()
         XCTAssertEqual(engine.captureHealthSnapshot(), AudioCaptureHealthSnapshot())
         XCTAssertEqual(engine.captureHealthSnapshot(reset: true), AudioCaptureHealthSnapshot())
@@ -1255,7 +1259,7 @@ final class AudioPipelineHardeningTests: XCTestCase {
     }
 
 
-    // MARK: - Sprint 26 audio regression hardening
+    // MARK: - Audio regression hardening
 
     func testPrioritizedFarFieldDataSourcesPrefersFrontTopUpperOverBottom() {
         let bottom = FarFieldDataSourceStub(dataSourceName: "Bottom", orientation: .bottom, location: .lower)
