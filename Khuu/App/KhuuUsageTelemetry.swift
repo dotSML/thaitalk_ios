@@ -11,11 +11,13 @@ import os
 enum KhuuUsageTelemetry: Sendable {
     private static let logger = Logger(subsystem: "ee.personal.khuu", category: "Telemetry")
     private static let fallbackSid = "00000000"
+    private static let maxSidScalars = 32
+    private static let maxDropReasonScalars = 48
 
     /// Validates the short zero-PII hex session correlation id (`ready.sid` or local fallback).
     private static func sanitizedSid(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= 32 else {
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= Self.maxSidScalars else {
             return fallbackSid
         }
         let valid = trimmed.unicodeScalars.allSatisfy { scalar in
@@ -92,7 +94,7 @@ enum KhuuUsageTelemetry: Sendable {
         guard !trimmed.isEmpty else { return "none" }
         let filtered = String(trimmed.filter { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-")
-        }.prefix(48))
+        }.prefix(Self.maxDropReasonScalars))
         return filtered.isEmpty ? "none" : filtered
     }
 

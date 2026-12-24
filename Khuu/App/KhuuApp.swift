@@ -44,6 +44,12 @@ enum KhuuAppBootstrap {
 
 private enum PrivacyShield {
     private static let overlayTag = 0x4B485555
+    private static let shieldRed: CGFloat = 0.043
+    private static let shieldGreen: CGFloat = 0.067
+    private static let shieldBlue: CGFloat = 0.090
+    private static let shieldAlpha: CGFloat = 1.0
+    private static let shieldLabel = "Khuu"
+    private static let shieldFontSize: CGFloat = 24
 
     @MainActor
     static func setProtected(_ isProtected: Bool) {
@@ -56,13 +62,18 @@ private enum PrivacyShield {
                 let shield = UIView(frame: window.bounds)
                 shield.tag = overlayTag
                 shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                shield.backgroundColor = UIColor(red: 0.043, green: 0.067, blue: 0.090, alpha: 1.0)
+                shield.backgroundColor = UIColor(
+                    red: shieldRed,
+                    green: shieldGreen,
+                    blue: shieldBlue,
+                    alpha: shieldAlpha
+                )
                 shield.isAccessibilityElement = true
-                shield.accessibilityLabel = "Khuu"
+                shield.accessibilityLabel = shieldLabel
                 let label = UILabel()
-                label.text = "Khuu"
+                label.text = shieldLabel
                 label.textColor = .white
-                label.font = .systemFont(ofSize: 24, weight: .bold)
+                label.font = .systemFont(ofSize: shieldFontSize, weight: .bold)
                 label.translatesAutoresizingMaskIntoConstraints = false
                 shield.addSubview(label)
                 NSLayoutConstraint.activate([
@@ -204,62 +215,23 @@ private struct RootContentView: View {
             }
         }
         .onChange(of: container.networkMonitor.isConnected) { _, connected in
-            let copy = WalkieCopy.make(locale: container.walkieRoom.myLang)
-            if !connected {
-                let onDeviceNotice: String
-                switch container.walkieRoom.myLang {
-                case .th: onDeviceNotice = "แปลออฟไลน์ในเครื่อง EN↔TH พร้อมใช้งาน"
-                case .et: onDeviceNotice = "Seadmesisene EN↔TH tõlge aktiivne"
-                case .en: onDeviceNotice = "On-device EN↔TH active"
-                }
-                let offlineMsg = container.conversationVM.settings.offlineFallbackEnabled
-                    ? "\(copy.offlineTitle) — \(onDeviceNotice)"
-                    : "\(copy.offlineTitle) — \(copy.offlineBody)"
-                container.toastCenter.show(.init(
-                    id: "offline",
-                    message: offlineMsg,
-                    tone: .warning,
-                    placement: .top,
-                    persistent: true,
-                    icon: "wifi.slash"
-                ))
-            } else {
-                container.toastCenter.dismiss(id: "offline")
-            }
+            syncOfflineToast(connected: connected)
         }
         .onChange(of: container.sessionConnection.errorMessage) { _, msg in
-            if let msg {
-                container.toastCenter.show(.init(
-                    id: "live-error",
-                    message: msg,
-                    tone: .error,
-                    placement: .top,
-                    onDismiss: { [weak container] in
-                        if container?.sessionConnection.errorMessage == msg {
-                            container?.sessionConnection.dismissError()
-                        }
-                    }
-                ))
-            } else {
-                container.toastCenter.dismiss(id: "live-error")
-            }
+            syncErrorToast(
+                id: "live-error",
+                message: msg,
+                currentMessage: { $0.sessionConnection.errorMessage },
+                dismiss: { $0.sessionConnection.dismissError() }
+            )
         }
         .onChange(of: container.walkieRoom.errorMessage) { _, msg in
-            if let msg {
-                container.toastCenter.show(.init(
-                    id: "walkie-error",
-                    message: msg,
-                    tone: .error,
-                    placement: .top,
-                    onDismiss: { [weak container] in
-                        if container?.walkieRoom.errorMessage == msg {
-                            container?.walkieRoom.dismissError()
-                        }
-                    }
-                ))
-            } else {
-                container.toastCenter.dismiss(id: "walkie-error")
-            }
+            syncErrorToast(
+                id: "walkie-error",
+                message: msg,
+                currentMessage: { $0.walkieRoom.errorMessage },
+                dismiss: { $0.walkieRoom.dismissError() }
+            )
         }
         .khuuToastHost(container.toastCenter)
         .sheet(item: $container.activeSheet, onDismiss: { container.sheetDidDismiss() }) { sheet in
@@ -277,6 +249,55 @@ private struct RootContentView: View {
             case .devSettings:
                 DevSettingsSheet(vm: container.conversationVM)
             }
+        }
+    }
+
+    @MainActor
+    private func syncOfflineToast(connected: Bool) {
+        let copy = WalkieCopy.make(locale: container.walkieRoom.myLang)
+        if !connected {
+            let onDeviceNotice: String
+            switch container.walkieRoom.myLang {
+            case .th: onDeviceNotice = "แปลออฟไลน์ในเครื่อง EN↔TH พร้อมใช้งาน"
+            case .et: onDeviceNotice = "Seadmesisene EN↔TH tõlge aktiivne"
+            case .en: onDeviceNotice = "On-device EN↔TH active"
+            }
+            let offlineMsg = container.conversationVM.settings.offlineFallbackEnabled
+                ? "\(copy.offlineTitle) — \(onDeviceNotice)"
+                : "\(copy.offlineTitle) — \(copy.offlineBody)"
+            container.toastCenter.show(.init(
+                id: "offline",
+                message: offlineMsg,
+                tone: .warning,
+                placement: .top,
+                persistent: true,
+                icon: "wifi.slash"
+            ))
+        } else {
+            container.toastCenter.dismiss(id: "offline")
+        }
+    }
+
+    @MainActor
+    private func syncErrorToast(
+        id: String,
+        message: String?,
+        currentMessage: @escaping @MainActor @Sendable (AppContainer) -> String?,
+        dismiss: @escaping @MainActor @Sendable (AppContainer) -> Void
+    ) {
+        if let message {
+            container.toastCenter.show(.init(
+                id: id,
+                message: message,
+                tone: .error,
+                placement: .top,
+                onDismiss: { [weak container] in
+                    guard let container, currentMessage(container) == message else { return }
+                    dismiss(container)
+                }
+            ))
+        } else {
+            container.toastCenter.dismiss(id: id)
         }
     }
 }

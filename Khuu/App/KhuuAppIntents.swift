@@ -118,6 +118,51 @@ public struct QuickTranslateTextIntent: AppIntent {
         return PaneCopy.make(pane: pane, partner: .et).offlineEnThOnlyNotice
     }
 
+    private static func containsThaiScalar(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+    }
+
+    private static func requestedDirection(
+        _ direction: IntentTranslateDirection,
+        settings: UserSettings
+    ) -> (source: LanguageCode?, target: LanguageCode?) {
+        switch direction {
+        case .auto:
+            return (nil, nil)
+        case .toThai:
+            return (settings.partnerLanguage == .et ? .et : .en, .th)
+        case .toEnglish:
+            return (.th, .en)
+        case .toEstonian:
+            return (.th, .et)
+        }
+    }
+
+    private static func resolvedOfflineDirection(
+        clean: String,
+        sourceLang: LanguageCode?,
+        targetLang: LanguageCode?,
+        settings: UserSettings
+    ) -> (source: LanguageCode?, target: LanguageCode?) {
+        var offlineSource = sourceLang
+        var offlineTarget = targetLang
+        guard offlineSource == nil || offlineTarget == nil else {
+            return (offlineSource, offlineTarget)
+        }
+        let detected = TranslationGuardrail.constrainedLanguage(of: clean)
+        if offlineSource == nil {
+            offlineSource = detected ?? (Self.containsThaiScalar(clean) ? .th : (settings.partnerLanguage == .et ? .et : .en))
+        }
+        if offlineTarget == nil {
+            if offlineSource == .th {
+                offlineTarget = settings.partnerLanguage == .et ? .et : .en
+            } else {
+                offlineTarget = .th
+            }
+        }
+        return (offlineSource, offlineTarget)
+    }
+
     /// Picks speaker gender aligned with the source language (Thai vs partner language).
     public static func resolvedSpeakerGender(
         phrase: String,
@@ -127,7 +172,7 @@ public struct QuickTranslateTextIntent: AppIntent {
         if let sourceLang {
             return sourceLang == .th ? settings.thSpeakerGender : settings.enSpeakerGender
         }
-        let hasThai = phrase.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+        let hasThai = Self.containsThaiScalar(phrase)
         return hasThai ? settings.thSpeakerGender : settings.enSpeakerGender
     }
 
@@ -145,22 +190,9 @@ public struct QuickTranslateTextIntent: AppIntent {
         // Scoped client whose private ephemeral URLSession is invalidated on deinit.
         let api = KhuuAPIClient(keychain: keychain)
 
-        let sourceLang: LanguageCode?
-        let targetLang: LanguageCode?
-        switch direction {
-        case .auto:
-            sourceLang = nil
-            targetLang = nil
-        case .toThai:
-            sourceLang = settings.partnerLanguage == .et ? .et : .en
-            targetLang = .th
-        case .toEnglish:
-            sourceLang = .th
-            targetLang = .en
-        case .toEstonian:
-            sourceLang = .th
-            targetLang = .et
-        }
+        let requested = Self.requestedDirection(direction, settings: settings)
+        let sourceLang = requested.source
+        let targetLang = requested.target
 
         let speakerGender = Self.resolvedSpeakerGender(
             phrase: clean,
@@ -168,24 +200,14 @@ public struct QuickTranslateTextIntent: AppIntent {
             settings: settings
         )
 
-        var offlineSource = sourceLang
-        var offlineTarget = targetLang
-        if offlineSource == nil || offlineTarget == nil {
-            let detected = TranslationGuardrail.constrainedLanguage(of: clean)
-            if offlineSource == nil {
-                offlineSource = detected ?? (clean.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F } ? .th : (settings.partnerLanguage == .et ? .et : .en))
-            }
-            if offlineTarget == nil {
-                if offlineSource == .th {
-                    offlineTarget = settings.partnerLanguage == .et ? .et : .en
-                } else {
-                    offlineTarget = .th
-                }
-            }
-        }
-
-        let resolvedOfflineSource = offlineSource
-        let resolvedOfflineTarget = offlineTarget
+        let offline = Self.resolvedOfflineDirection(
+            clean: clean,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            settings: settings
+        )
+        let resolvedOfflineSource = offline.source
+        let resolvedOfflineTarget = offline.target
 
         func translateOffline() async -> String? {
             guard settings.partnerLanguage != .et,

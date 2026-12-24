@@ -67,6 +67,9 @@ public final class NetworkMonitor {
         }
     }
 
+    private static let handoffDebounceMs = 350
+    private static let initialPathPollStepMs = 50
+
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "ee.personal.khuu.network-monitor")
     private var pathSequence: UInt64 = 0
@@ -125,7 +128,7 @@ public final class NetworkMonitor {
             return
         }
         debounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(Self.handoffDebounceMs))
             guard !Task.isCancelled, let self, self.pathSequence == seq else { return }
             self.applyPath(snapshot)
         }
@@ -190,7 +193,7 @@ public final class NetworkMonitor {
     /// actions do not misclassify the device as offline before any path has arrived.
     public func waitForInitialPath(maxWaitMs: Int = 1_500) async {
         guard !hasReceivedInitialPath else { return }
-        let stepMs = 50
+        let stepMs = Self.initialPathPollStepMs
         let iterations = max(1, maxWaitMs / stepMs)
         for _ in 0..<iterations {
             guard !hasReceivedInitialPath, !Task.isCancelled else { return }
