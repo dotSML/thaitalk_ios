@@ -51,6 +51,20 @@ private final class SerializedProbeKeychainBacking: KeychainBacking, @unchecked 
     }
 }
 
+private func stubHTTPResponse(
+    for request: URLRequest,
+    statusCode: Int,
+    body: Data
+) -> (HTTPURLResponse, Data) {
+    let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: statusCode,
+        httpVersion: nil,
+        headerFields: nil
+    )!
+    return (response, body)
+}
+
 private final class HardeningMockURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
@@ -344,8 +358,7 @@ final class HardeningBatch6Tests: XCTestCase {
                 body = Data(#"{"message":"Token expired"}"#.utf8)
             }
             let status = path == "/api/live-capabilities" ? 401 : 200
-            let resp = HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
-            return (resp, body)
+            return stubHTTPResponse(for: req, statusCode: status, body: body)
         }
 
         _ = try await api.translateText(
@@ -404,8 +417,7 @@ final class HardeningBatch6Tests: XCTestCase {
     func testAPIClientRejectsOversizedResponse() async {
         let oversized = Data(count: 2 * 1024 * 1024 + 64)
         HardeningMockURLProtocol.setHandler { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (resp, oversized)
+            stubHTTPResponse(for: req, statusCode: 200, body: oversized)
         }
         do {
             _ = try await api.checkHealth()
@@ -423,9 +435,8 @@ final class HardeningBatch6Tests: XCTestCase {
         let base64 = rawAudio.base64EncodedString()
         XCTAssertGreaterThan(base64.utf8.count, 2 * 1024 * 1024)
         HardeningMockURLProtocol.setHandler { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             let json = #"{"audioBase64":"\#(base64)","mimeType":"audio/wav"}"#
-            return (resp, Data(json.utf8))
+            return stubHTTPResponse(for: req, statusCode: 200, body: Data(json.utf8))
         }
         let result = try await api.fetchTTSAudio(
             TTSRequestDTO(
@@ -450,8 +461,7 @@ final class HardeningBatch6Tests: XCTestCase {
         XCTAssertNil(KhuuAPIClient.sanitizeServerMessage(String(repeating: "a", count: 201)))
 
         HardeningMockURLProtocol.setHandler { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
-            return (resp, Data(#"{"error":"<html><body>secret stack trace</body></html>"}"#.utf8))
+            stubHTTPResponse(for: req, statusCode: 500, body: Data(#"{"error":"<html><body>secret stack trace</body></html>"}"#.utf8))
         }
         do {
             _ = try await api.checkHealth()
@@ -466,8 +476,7 @@ final class HardeningBatch6Tests: XCTestCase {
         }
 
         HardeningMockURLProtocol.setHandler { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
-            return (resp, Data(#"{"message":"\#(String(repeating: "x", count: 400))"}"#.utf8))
+            stubHTTPResponse(for: req, statusCode: 500, body: Data(#"{"message":"\#(String(repeating: "x", count: 400))"}"#.utf8))
         }
         do {
             _ = try await api.checkHealth()
@@ -481,8 +490,7 @@ final class HardeningBatch6Tests: XCTestCase {
         }
 
         HardeningMockURLProtocol.setHandler { req in
-            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
-            return (resp, Data(#"{"error":"<script>alert(1)</script>"}"#.utf8))
+            stubHTTPResponse(for: req, statusCode: 401, body: Data(#"{"error":"<script>alert(1)</script>"}"#.utf8))
         }
         do {
             _ = try await api.fetchLiveCapabilities()

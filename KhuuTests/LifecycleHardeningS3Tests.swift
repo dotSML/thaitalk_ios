@@ -10,7 +10,6 @@ private final class S3FakeAPI: KhuuAPIProviding, @unchecked Sendable {
     private struct State {
         var translateHandler: (@Sendable (TranslateRequestDTO) async throws -> TranslateResponseDTO)?
         var ttsHandler: (@Sendable (TTSRequestDTO) async throws -> Data)?
-        var ttsRequests: [TTSRequestDTO] = []
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -22,8 +21,6 @@ private final class S3FakeAPI: KhuuAPIProviding, @unchecked Sendable {
     func setTTSHandler(_ handler: @escaping @Sendable (TTSRequestDTO) async throws -> Data) {
         lock.withLockUnchecked { $0.ttsHandler = handler }
     }
-
-    var ttsRequests: [TTSRequestDTO] { lock.withLockUnchecked { $0.ttsRequests } }
 
     func currentBaseURLString() -> String { "https://khuu.test" }
     func currentAPIToken() -> String { "test-token" }
@@ -50,10 +47,7 @@ private final class S3FakeAPI: KhuuAPIProviding, @unchecked Sendable {
     }
 
     func fetchTTSAudio(_ request: TTSRequestDTO, walkieToken: String?) async throws -> (data: Data, mimeType: String?) {
-        let handler = lock.withLockUnchecked { state -> (@Sendable (TTSRequestDTO) async throws -> Data)? in
-            state.ttsRequests.append(request)
-            return state.ttsHandler
-        }
+        let handler = lock.withLockUnchecked { $0.ttsHandler }
         if let handler { return (try await handler(request), "audio/wav") }
         return (Data([0x52, 0x49, 0x46, 0x46]), "audio/wav")
     }
@@ -168,7 +162,6 @@ private final class S3FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Send
         var onReconnecting: (@Sendable (Int) -> Void)?
         var onRecoveryStateChange: (@Sendable (WebSocketRecoverySnapshot) -> Void)?
         var optionsProvider: (@Sendable () -> LiveSessionStartOptions?)?
-        var sentFrames: [ClientLiveFrame] = []
     }
 
     private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -198,16 +191,12 @@ private final class S3FakeLiveWebSocket: LiveWebSocketProviding, @unchecked Send
         set { lock.withLockUnchecked { $0.optionsProvider = newValue } }
     }
 
-    var sentFrames: [ClientLiveFrame] { lock.withLockUnchecked { $0.sentFrames } }
-
     func connect(options: LiveSessionStartOptions) {}
     func disconnect() {}
     func updateOptions(_ options: LiveSessionStartOptions) {}
     func reconnectNowIfWaiting() {}
     func forceReconnect() {}
-    func send(_ frame: ClientLiveFrame) {
-        lock.withLockUnchecked { $0.sentFrames.append(frame) }
-    }
+    func send(_ frame: ClientLiveFrame) {}
     func currentRecoverySnapshot() -> WebSocketRecoverySnapshot {
         WebSocketRecoverySnapshot(phase: .idle)
     }

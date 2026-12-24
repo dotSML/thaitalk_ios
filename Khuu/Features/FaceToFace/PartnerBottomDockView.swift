@@ -30,6 +30,22 @@ enum PTTGestureOutcome: Sendable, Equatable {
 
 /// Bottom dock for one F2F pane: pinned HealthBanner (bottom pane), PTT/hold-to-talk mic bar, Auto Live status bar, and text composer.
 public struct PartnerBottomDockView: View {
+    private struct MicPresentation: Sendable {
+        let isRecordingHere: Bool
+        let isConnectingHere: Bool
+        let isLiveSpeakingHere: Bool
+        let isDisabled: Bool
+        let label: String
+        let value: String
+        let hint: String
+    }
+
+    private static let largeBarMinContainerHeight: CGFloat = 820
+    private static let largeBarHeight: CGFloat = 64
+    private static let compactBarHeight: CGFloat = 52
+    private static let readyFlashDuration: Duration = .milliseconds(750)
+    private static let holdThresholdDuration: Duration = .milliseconds(350)
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var hSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -155,8 +171,14 @@ public struct PartnerBottomDockView: View {
 
     private var accentFill: Color { KhuuTheme.accentFill(for: lang, colorScheme) }
     private var barHeight: CGFloat {
-        if containerHeight >= 820 || hSizeClass == .regular { return 64 }
-        return 52
+        if containerHeight >= Self.largeBarMinContainerHeight || hSizeClass == .regular {
+            return Self.largeBarHeight
+        }
+        return Self.compactBarHeight
+    }
+
+    private var isAwaitingConnection: Bool {
+        liveState == .connecting || liveState == .reconnecting
     }
 
     private var isActivePlaybackInThisPane: Bool {
@@ -210,7 +232,7 @@ public struct PartnerBottomDockView: View {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 showReadyFlash = true
-                try? await Task.sleep(for: .milliseconds(750))
+                try? await Task.sleep(for: Self.readyFlashDuration)
                 guard !Task.isCancelled else { return }
                 showReadyFlash = false
                 readyFlashTask = nil
@@ -244,119 +266,139 @@ public struct PartnerBottomDockView: View {
 
     @ViewBuilder
     private var autoLiveBar: some View {
-        if liveState == .connecting || liveState == .reconnecting {
-            HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).tint(KhuuTheme.warningText(colorScheme))
-                        .accessibilityHidden(true)
-                    Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
-                        .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                        .truncatingLabel(minimumScale: 0.75)
-                        .padding(.vertical, 2)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: barHeight)
-                .background(Tw.amber500.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
-                .accessibilityAddTraits(.updatesFrequently)
-
-                Button(action: onSwitchToPtt) {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 48).frame(minHeight: barHeight)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copy.cancelTitle)
-                .accessibilityHint(copy.a11yCancelLiveHint)
-            }
+        if isAwaitingConnection {
+            autoLiveConnectingBar
         } else if isMicMuted {
-            Button(action: onToggleLiveMute) {
-                HStack(spacing: 8) {
-                    Image(systemName: "mic.slash.fill")
-                        .font(.subheadline.weight(.bold))
-                        .accessibilityHidden(true)
-                    Text(copy.pausedResume)
-                        .font(.subheadline.weight(.bold))
-                        .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                        .truncatingLabel(minimumScale: 0.75)
-                        .padding(.vertical, 2)
-                }
-                .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: barHeight)
-                .background(Tw.amber500.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(copy.a11yResumeMicLabel)
-            .accessibilityValue(copy.a11yValueMuted)
-            .accessibilityHint(copy.a11yResumeMicHint)
-            .accessibilityAddTraits(.isSelected)
+            autoLiveMutedBar
         } else if isActivePlaybackInThisPane {
-            Button(action: onInterruptLive) {
-                HStack(spacing: 8) {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.subheadline.weight(.bold))
-                        .accessibilityHidden(true)
-                    Text(copy.replyNow)
-                        .font(.subheadline.weight(.bold))
-                        .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                        .truncatingLabel(minimumScale: 0.75)
-                        .padding(.vertical, 2)
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: barHeight)
-                .background(KhuuTheme.successFill(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(copy.replyNow)
-            .accessibilityHint(copy.a11yInterruptHint)
+            autoLivePlaybackBar
         } else {
-            let idleBg = colorScheme == .dark ? Color(hex: 0x0F241F) : Tw.emerald50
-            let idleBorder = showReadyFlash
-                ? Tw.emerald400
-                : (colorScheme == .dark ? Tw.emerald800 : Tw.emerald300)
-            let idleText = colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
+            autoLiveIdleBar
+        }
+    }
 
-            Button(action: onCommitLiveTurn) {
-                HStack(spacing: 10) {
-                    meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
-                    Text(liveState == .speaking ? copy.translateNow : copy.autoListening)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(idleText)
-                        .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
-                        .truncatingLabel(minimumScale: 0.75)
-                        .padding(.vertical, 2)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: barHeight)
-                .background(idleBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(idleBorder, lineWidth: showReadyFlash ? 2.5 : 1)
-                )
+    private var autoLiveConnectingBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).tint(KhuuTheme.warningText(colorScheme))
+                    .accessibilityHidden(true)
+                Text(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
+                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: barHeight)
+            .background(Tw.amber500.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(liveState == .reconnecting ? copy.reconnecting : copy.connecting)
+            .accessibilityAddTraits(.updatesFrequently)
+
+            Button(action: onSwitchToPtt) {
+                cancelBarIcon
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(liveState == .speaking ? copy.translateNow : copy.autoListening)
-            .accessibilityValue(liveState == .speaking ? copy.a11yValueActive : copy.a11yValueReady)
-            .accessibilityHint(copy.a11yCommitLiveHint)
-            .accessibilityAddTraits(liveState == .speaking ? .isSelected : [])
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: showReadyFlash)
+            .accessibilityLabel(copy.cancelTitle)
+            .accessibilityHint(copy.a11yCancelLiveHint)
         }
+    }
+
+    private var autoLiveMutedBar: some View {
+        Button(action: onToggleLiveMute) {
+            HStack(spacing: 8) {
+                Image(systemName: "mic.slash.fill")
+                    .font(.subheadline.weight(.bold))
+                    .accessibilityHidden(true)
+                Text(copy.pausedResume)
+                    .font(.subheadline.weight(.bold))
+                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2)
+            }
+            .foregroundStyle(colorScheme == .dark ? Tw.amber300 : Tw.amber800)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: barHeight)
+            .background(Tw.amber500.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Tw.amber500.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy.a11yResumeMicLabel)
+        .accessibilityValue(copy.a11yValueMuted)
+        .accessibilityHint(copy.a11yResumeMicHint)
+        .accessibilityAddTraits(.isSelected)
+    }
+
+    private var autoLivePlaybackBar: some View {
+        Button(action: onInterruptLive) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.subheadline.weight(.bold))
+                    .accessibilityHidden(true)
+                Text(copy.replyNow)
+                    .font(.subheadline.weight(.bold))
+                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: barHeight)
+            .background(KhuuTheme.successFill(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy.replyNow)
+        .accessibilityHint(copy.a11yInterruptHint)
+    }
+
+    private var autoLiveIdleBar: some View {
+        let idleBg = colorScheme == .dark ? Color(hex: 0x0F241F) : Tw.emerald50
+        let idleBorder = showReadyFlash
+            ? Tw.emerald400
+            : (colorScheme == .dark ? Tw.emerald800 : Tw.emerald300)
+        let idleText = colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
+
+        return Button(action: onCommitLiveTurn) {
+            HStack(spacing: 10) {
+                meterBars(color: colorScheme == .dark ? Tw.emerald300 : Tw.emerald600, active: true)
+                Text(liveState == .speaking ? copy.translateNow : copy.autoListening)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(idleText)
+                    .thaiText(for: lang, lineSpacing: 3, relativeTo: .subheadline)
+                    .truncatingLabel(minimumScale: 0.75)
+                    .padding(.vertical, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: barHeight)
+            .background(idleBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(idleBorder, lineWidth: showReadyFlash ? 2.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(liveState == .speaking ? copy.translateNow : copy.autoListening)
+        .accessibilityValue(liveState == .speaking ? copy.a11yValueActive : copy.a11yValueReady)
+        .accessibilityHint(copy.a11yCommitLiveHint)
+        .accessibilityAddTraits(liveState == .speaking ? .isSelected : [])
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: showReadyFlash)
+    }
+
+    private var cancelBarIcon: some View {
+        Image(systemName: "xmark")
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+            .frame(width: 48).frame(minHeight: barHeight)
+            .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     // MARK: - Manual Mic + Keyboard Row
 
-    private var manualMicRow: some View {
+    private func micPresentation() -> MicPresentation {
         let isRecordingHere = isManualActiveForThisPane && liveState == .speaking
-        let isConnectingHere = isManualActiveForThisPane && (liveState == .connecting || liveState == .reconnecting)
+        let isConnectingHere = isManualActiveForThisPane && isAwaitingConnection
         let isLiveSpeakingHere = isActivePlaybackInThisPane && !isRecordingHere && !isManualBusyElsewhere
         let micDisabled = isManualBusyElsewhere || isManualTranslating
         let micLabel: String = {
@@ -376,46 +418,54 @@ public struct PartnerBottomDockView: View {
             if isLiveSpeakingHere { return copy.a11yInterruptHint }
             return copy.a11yManualMicHint
         }()
+        return MicPresentation(
+            isRecordingHere: isRecordingHere,
+            isConnectingHere: isConnectingHere,
+            isLiveSpeakingHere: isLiveSpeakingHere,
+            isDisabled: micDisabled,
+            label: micLabel,
+            value: micValue,
+            hint: micHint
+        )
+    }
 
+    private var manualMicRow: some View {
+        let mic = micPresentation()
         return HStack(spacing: 10) {
-            if isRecordingHere || isConnectingHere || isManualTranslating {
+            if mic.isRecordingHere || mic.isConnectingHere || isManualTranslating {
                 Button(action: {
                     resetHoldGesture()
                     onCancelManual()
                 }) {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .frame(width: 48).frame(minHeight: barHeight)
-                        .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    cancelBarIcon
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copy.cancelRecAria)
             }
 
             let micBg: Color = {
-                if isRecordingHere { return KhuuTheme.dangerFill(colorScheme) }
-                if isLiveSpeakingHere { return KhuuTheme.successFill(colorScheme) }
-                if isConnectingHere { return KhuuTheme.warningFill(colorScheme) }
+                if mic.isRecordingHere { return KhuuTheme.dangerFill(colorScheme) }
+                if mic.isLiveSpeakingHere { return KhuuTheme.successFill(colorScheme) }
+                if mic.isConnectingHere { return KhuuTheme.warningFill(colorScheme) }
                 return accentFill
             }()
 
             let ringColor: Color = {
-                if isRecordingHere { return Tw.rose300 }
+                if mic.isRecordingHere { return Tw.rose300 }
                 if isYourTurn { return lang == .th ? Tw.teal300 : Tw.blue300 }
                 return .clear
             }()
 
             HStack(spacing: 9) {
-                if isManualTranslating || isConnectingHere {
+                if isManualTranslating || mic.isConnectingHere {
                     ProgressView().controlSize(.small).tint(.white)
-                    Text(isConnectingHere ? copy.connecting : copy.translating)
+                    Text(mic.isConnectingHere ? copy.connecting : copy.translating)
                         .font(.body.weight(.bold))
                         .foregroundStyle(.white)
                         .thaiText(for: lang, lineSpacing: 3, relativeTo: .body)
                         .truncatingLabel(minimumScale: 0.75)
                         .padding(.vertical, 2)
-                } else if isRecordingHere {
+                } else if mic.isRecordingHere {
                     meterBars(color: .white, active: true)
                     Text(holdTriggered ? copy.finishTranslate : copy.doneTranslate)
                         .font(.body.weight(.bold))
@@ -423,7 +473,7 @@ public struct PartnerBottomDockView: View {
                         .thaiText(for: lang, lineSpacing: 3, relativeTo: .body)
                         .truncatingLabel(minimumScale: 0.75)
                         .padding(.vertical, 2)
-                } else if isLiveSpeakingHere {
+                } else if mic.isLiveSpeakingHere {
                     Image(systemName: "hand.raised.fill")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.white)
@@ -452,10 +502,10 @@ public struct PartnerBottomDockView: View {
             .background(micBg, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(ringColor, lineWidth: (isRecordingHere || isYourTurn) ? 2 : 0)
+                    .stroke(ringColor, lineWidth: (mic.isRecordingHere || isYourTurn) ? 2 : 0)
             )
-            .opacity(micDisabled ? 0.45 : 1.0)
-            .scaleEffect(isPressingMic && !micDisabled ? 0.985 : 1.0)
+            .opacity(mic.isDisabled ? 0.45 : 1.0)
+            .scaleEffect(isPressingMic && !mic.isDisabled ? 0.985 : 1.0)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isPressingMic)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .gesture(
@@ -465,9 +515,9 @@ public struct PartnerBottomDockView: View {
                     }
                     .onChanged { _ in
                         if endedNormally { endedNormally = false }
-                        guard !micDisabled && !isConnectingHere else { return }
+                        guard !mic.isDisabled && !mic.isConnectingHere else { return }
                         if !startedDuringThisPress && holdTimerTask == nil && !holdTriggered {
-                            if isLiveSpeakingHere {
+                            if mic.isLiveSpeakingHere {
                                 startedDuringThisPress = true
                                 onInterruptLive()
                                 onManualPressStart()
@@ -486,36 +536,36 @@ public struct PartnerBottomDockView: View {
             )
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(micLabel)
-            .accessibilityValue(micValue)
-            .accessibilityHint(micHint)
+            .accessibilityLabel(mic.label)
+            .accessibilityValue(mic.value)
+            .accessibilityHint(mic.hint)
             .accessibilityAddTraits(isYourTurn ? .isSelected : [])
             .accessibilityAction {
-                guard !micDisabled && !isConnectingHere else { return }
-                if isRecordingHere {
+                guard !mic.isDisabled && !mic.isConnectingHere else { return }
+                if mic.isRecordingHere {
                     onManualTap()
                 } else {
-                    if isLiveSpeakingHere {
+                    if mic.isLiveSpeakingHere {
                         onInterruptLive()
                     }
                     onManualPressStart()
                 }
             }
-            .if(isRecordingHere || isConnectingHere) { view in
+            .if(mic.isRecordingHere || mic.isConnectingHere) { view in
                 view.accessibilityAction(named: Text(copy.cancelRecAria)) {
-                    guard !micDisabled else { return }
+                    guard !mic.isDisabled else { return }
                     resetHoldGesture()
                     onCancelManual()
                 }
             }
-            .if(isLiveSpeakingHere) { view in
+            .if(mic.isLiveSpeakingHere) { view in
                 view.accessibilityAction(named: Text(copy.replyNow)) {
-                    guard !micDisabled else { return }
+                    guard !mic.isDisabled else { return }
                     onInterruptLive()
                 }
             }
 
-            if !isRecordingHere && !isConnectingHere {
+            if !mic.isRecordingHere && !mic.isConnectingHere {
                 Button {
                     onNeedsUprightEditing()
                     showComposer = true
@@ -529,10 +579,10 @@ public struct PartnerBottomDockView: View {
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
                         )
-                        .opacity(micDisabled ? 0.45 : 1.0)
+                        .opacity(mic.isDisabled ? 0.45 : 1.0)
                 }
                 .buttonStyle(.plain)
-                .disabled(micDisabled)
+                .disabled(mic.isDisabled)
                 .accessibilityLabel(copy.openKeyboardAria)
                 .accessibilityHint(copy.a11yOpenKeyboardHint)
             }
@@ -542,7 +592,7 @@ public struct PartnerBottomDockView: View {
     private func startHoldTimer() {
         holdTimerTask?.cancel()
         holdTimerTask = Task {
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: Self.holdThresholdDuration)
             guard !Task.isCancelled else { return }
             holdTriggered = true
         }

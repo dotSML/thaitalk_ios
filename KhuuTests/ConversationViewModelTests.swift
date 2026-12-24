@@ -567,7 +567,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.handleNetworkBecameOnline()
         XCTAssertEqual(env.ws.forceReconnectCount, 1)
 
-        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(readyFrame())
         let becameListening = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(becameListening, "ready frame must transition to .listening")
         XCTAssertEqual(vm.diagnostics.sessionModel, "soniox-helium")
@@ -669,35 +669,19 @@ final class ConversationViewModelTests: XCTestCase {
         defer { env.cleanup() }
         let vm = env.vm
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "gemini-transcribe-live-1+gemini-live-1",
-            liveModel: .geminiLive1,
-            liveTts: nil,
-            sttRegion: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "gemini-transcribe-live-1+gemini-live-1", liveModel: .geminiLive1, liveTts: nil, sttRegion: nil))
         let parsedFirst = await waitUntil {
             vm.diagnostics.sttBackend == "gemini-transcribe-live-1"
         }
         XCTAssertTrue(parsedFirst, "ready model prefix must derive STT backend")
         XCTAssertNil(vm.diagnostics.sttRegion)
 
-        env.ws.onFrame?(.ready(
-            model: "gemini-live-duplex-1",
-            liveModel: .geminiLiveDuplex1,
-            liveTts: nil,
-            sttRegion: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "gemini-live-duplex-1", liveModel: .geminiLiveDuplex1, liveTts: nil, sttRegion: nil))
         let clearedStt = await waitUntil { vm.diagnostics.sttBackend == nil }
         XCTAssertTrue(clearedStt, "duplex ready must clear stale STT backend")
 
         // Explicit ready.liveStt wins over a stale/default Soniox model prefix.
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: nil,
-            liveStt: .geminiTranscribeLive1
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", sttRegion: nil, liveStt: .geminiTranscribeLive1))
         let explicitStt = await waitUntil {
             vm.diagnostics.sttBackend == "gemini-transcribe-live-1"
         }
@@ -845,42 +829,11 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "gemini-live-translate",
-            liveModel: .geminiLiveTranslate,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "gemini_live_translate",
-            engineSubMode: "expressive_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "gemini-live-translate", liveModel: .geminiLiveTranslate, liveTts: .sonioxTtsRtV2, engine: "gemini_live_translate", engineSubMode: "expressive_s2s"))
         let readyParsed = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(readyParsed, "ready must enter .listening")
-        env.ws.onFrame?(.inputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello"))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         await Task.yield()
         XCTAssertTrue(
             (vm.activeTurns.first?.volatileTailText ?? "").isEmpty,
@@ -893,46 +846,14 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.activeTurns.first?.committedText, "")
         XCTAssertEqual(vm.activeTurns.first?.volatileTailText, "สวัสดี")
 
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         let committedTurn = await waitUntil { vm.turns.count == 1 }
         XCTAssertTrue(committedTurn, "turnComplete must commit the turn")
         XCTAssertEqual(vm.turns.first?.translatedText, "สวัสดี")
         XCTAssertEqual(vm.turns.first?.turnSeq, 1)
 
         // Duplicate turn_seq/turnComplete on reconnect must not duplicate the committed turn.
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         await Task.yield()
         XCTAssertEqual(vm.turns.count, 1)
 
@@ -986,15 +907,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         let listening = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(listening, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
@@ -1006,14 +919,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertFalse(vm.diagnostics.isStreamStalled)
 
         // When a turn begins translating, stall clock starts at that moment (not from 20s ago).
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         let translating = await waitUntil { vm.liveState == .translating }
         XCTAssertTrue(translating, "outputTranscript must enter .translating")
         XCTAssertEqual(vm.liveState, .translating)
@@ -1117,15 +1023,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.forceReconnectCount, before)
 
         env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected))
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         let readyParsed = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(readyParsed, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
@@ -1186,23 +1084,155 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(reenabled.binaryAudioEnabled)
     }
 
-    private func makeCaptureEvent(frames: [String]) -> CaptureFrameEvent {
+    private func readyFrame(
+        model: String = "soniox-helium",
+        liveModel: LiveModelId? = .gemini4Helium,
+        liveTts: LiveTtsBackend? = .gemini38Tts,
+        sttRegion: String? = "eu",
+        engine: String? = nil,
+        engineSubMode: String? = nil,
+        appliedDevConfig: ServerDevConfig? = nil,
+        liveStt: LiveSttBackend? = nil
+    ) -> ServerLiveFrame {
+        .ready(
+            model: model,
+            liveModel: liveModel,
+            liveTts: liveTts,
+            sttRegion: sttRegion,
+            engine: engine,
+            engineSubMode: engineSubMode,
+            appliedDevConfig: appliedDevConfig,
+            liveStt: liveStt
+        )
+    }
+
+    private func outputTranscriptFrame(
+        text: String,
+        turnId: Int = 1,
+        sourceLang: LanguageCode? = .en,
+        targetLang: LanguageCode? = .th,
+        turnSeq: Int? = 1,
+        segmentId: String? = "seg-1",
+        replaceText: String? = nil
+    ) -> ServerLiveFrame {
+        .outputTranscript(
+            text: text,
+            turnId: turnId,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            turnSeq: turnSeq,
+            segmentId: segmentId,
+            replaceText: replaceText
+        )
+    }
+
+    private func inputTranscriptFrame(
+        text: String,
+        turnId: Int = 1,
+        sourceLang: LanguageCode? = .en,
+        targetLang: LanguageCode? = .th,
+        provisional: Bool = false,
+        avgConfidence: Double? = nil,
+        uncertainSpans: [UncertainSpan]? = nil,
+        speakingRateWpm: Double? = nil,
+        echoFiltered: Bool = false,
+        speakerId: String? = nil,
+        speakerLabel: String? = nil,
+        speakerColorIndex: Int? = nil,
+        speakerVoiceStatus: GatheringSpeakerVoiceStatus? = nil,
+        turnSeq: Int? = 1,
+        segmentId: String? = "seg-1"
+    ) -> ServerLiveFrame {
+        .inputTranscript(
+            text: text,
+            turnId: turnId,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            provisional: provisional,
+            avgConfidence: avgConfidence,
+            uncertainSpans: uncertainSpans,
+            speakingRateWpm: speakingRateWpm,
+            echoFiltered: echoFiltered,
+            speakerId: speakerId,
+            speakerLabel: speakerLabel,
+            speakerColorIndex: speakerColorIndex,
+            speakerVoiceStatus: speakerVoiceStatus,
+            turnSeq: turnSeq,
+            segmentId: segmentId
+        )
+    }
+
+    private func turnCompleteFrame(
+        empty: Bool = false,
+        turnId: Int,
+        sourceLang: LanguageCode? = .en,
+        targetLang: LanguageCode? = .th,
+        echoFiltered: Bool = false,
+        avgConfidence: Double? = nil,
+        uncertainSpans: [UncertainSpan]? = nil,
+        speakingRateWpm: Double? = nil,
+        speakerId: String? = nil,
+        speakerLabel: String? = nil,
+        speakerColorIndex: Int? = nil,
+        speakerVoiceStatus: GatheringSpeakerVoiceStatus? = nil,
+        telemetry: LiveTurnTelemetry? = nil,
+        turnSeq: Int? = nil,
+        segmentId: String? = nil
+    ) -> ServerLiveFrame {
+        .turnComplete(
+            empty: empty,
+            turnId: turnId,
+            sourceLang: sourceLang,
+            targetLang: targetLang,
+            echoFiltered: echoFiltered,
+            avgConfidence: avgConfidence,
+            uncertainSpans: uncertainSpans,
+            speakingRateWpm: speakingRateWpm,
+            speakerId: speakerId,
+            speakerLabel: speakerLabel,
+            speakerColorIndex: speakerColorIndex,
+            speakerVoiceStatus: speakerVoiceStatus,
+            telemetry: telemetry,
+            turnSeq: turnSeq,
+            segmentId: segmentId
+        )
+    }
+
+    private func makeCaptureEvent(
+        frames: [String] = [],
+        sampleRate: Int = 16_000,
+        frameRms: Double = 0.1,
+        noiseFloor: Double = 0.003,
+        gateOpen: Bool = true,
+        shielded: Bool = false,
+        shieldReason: EchoShieldReason = .open,
+        peak: Float = 0.3,
+        clippedSamples: Int = 0,
+        clippingRatio: Double = 0,
+        levelNormalized: Double = 0.4,
+        speechConfidence: Double = 0.9,
+        rejectedNoiseConfidence: Double = 0.05,
+        isAmbientNoisy: Bool = false,
+        shouldUpdateUI: Bool = false,
+        framesPCM16: [Data] = []
+    ) -> CaptureFrameEvent {
         CaptureFrameEvent(
             framesBase64: frames,
-            sampleRate: 16_000,
-            frameRms: 0.1,
-            noiseFloor: 0.003,
-            gateOpen: true,
-            shielded: false,
-            shieldReason: .open,
-            peak: 0.3,
-            clippedSamples: 0,
-            clippingRatio: 0,
-            levelNormalized: 0.4,
-            speechConfidence: 0.9,
-            rejectedNoiseConfidence: 0.05,
-            isAmbientNoisy: false,
-            shouldUpdateUI: false
+            sampleRate: sampleRate,
+            frameRms: frameRms,
+            noiseFloor: noiseFloor,
+            gateOpen: gateOpen,
+            shielded: shielded,
+            shieldReason: shieldReason,
+            peak: peak,
+            clippedSamples: clippedSamples,
+            clippingRatio: clippingRatio,
+            levelNormalized: levelNormalized,
+            speechConfidence: speechConfidence,
+            rejectedNoiseConfidence: rejectedNoiseConfidence,
+            isAmbientNoisy: isAmbientNoisy,
+            shouldUpdateUI: shouldUpdateUI,
+            framesPCM16: framesPCM16
         )
     }
 
@@ -1225,15 +1255,7 @@ final class ConversationViewModelTests: XCTestCase {
             return false
         }, "Pre-ready speech must be buffered until .ready")
 
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(20))
 
         let frames = env.ws.sentFrames
@@ -1263,25 +1285,10 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startManualTurn(for: .en)
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish",
-            engineSubMode: "register_polished",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish", engineSubMode: "register_polished"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready must be processed")
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello"))
         let sawOutput = await waitUntil {
             env.engine.noteModelProgressCount > 0 || env.engine.modelRespondingTrueCount > 0
         }
@@ -1292,23 +1299,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(queuedAudio, "audio frame must enqueue live playback")
         // Mirror real LiveAudioEngine.hasPendingLivePlayback while TTS sits buffered before playing.
         env.engine.setHasPendingLivePlayback(true)
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         let idleAfterComplete = await waitUntil { vm.liveState == .idle }
         XCTAssertTrue(idleAfterComplete, "turnComplete must transition to idle")
 
@@ -1378,15 +1369,7 @@ final class ConversationViewModelTests: XCTestCase {
         }
 
         await vm.startManualTurn(for: .en)
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish",
-            engineSubMode: "register_polished",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish", engineSubMode: "register_polished"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready must be processed")
         vm.finishManualTurn()
@@ -1397,14 +1380,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         // A late WS output frame cancels the REST fallback; its CancellationError must
         // not tear down the live session or its buffered TTS.
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         let outputHandled = await waitUntil {
             vm.liveMode == "manual" && env.engine.stopAllCount == 0
         }
@@ -1412,23 +1388,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveMode, "manual")
         XCTAssertEqual(env.engine.stopAllCount, 0)
 
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         let committed = await waitUntil { vm.turns.last?.translatedText == "สวัสดี" }
         XCTAssertTrue(committed, "turnComplete must commit the translated turn")
         XCTAssertEqual(vm.turns.last?.translatedText, "สวัสดี")
@@ -1440,15 +1400,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startManualTurn(for: .en)
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish",
-            engineSubMode: "register_polished",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish", engineSubMode: "register_polished"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready must be processed")
         vm.finishManualTurn()
@@ -1462,14 +1414,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         // Partial output arrives before the fallback timer fires, suppressing REST fallback,
         // but without incoming audio/TTS playback or turnComplete. It must still hit the hard deadline.
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         let hitHardDeadline = await waitUntil(timeoutMs: 2_000) {
             vm.liveMode == nil && vm.liveState == .idle && vm.errorMessage != nil
         }
@@ -1515,25 +1460,10 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "gemini-live-translate",
-            liveModel: .geminiLiveTranslate,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "gemini_live_translate",
-            engineSubMode: "expressive_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "gemini-live-translate", liveModel: .geminiLiveTranslate, liveTts: .sonioxTtsRtV2, engine: "gemini_live_translate", engineSubMode: "expressive_s2s"))
         try? await Task.sleep(for: .milliseconds(20))
         for token in ["Hel", "lo ", "wor", "ld"] {
-            env.ws.onFrame?(.outputTranscript(
-                text: token,
-                turnId: 1,
-                sourceLang: .en,
-                targetLang: .th,
-                turnSeq: 1,
-                segmentId: "seg-1"
-            ))
+            env.ws.onFrame?(outputTranscriptFrame(text: token))
             try? await Task.sleep(for: .milliseconds(30))
         }
         let flushedFullTail = await waitUntil {
@@ -1783,15 +1713,7 @@ final class ConversationViewModelTests: XCTestCase {
             vm.applyAudioProfile(profile)
             await vm.startAutoLive()
             XCTAssertEqual(env.route.effectiveProfile, profile)
-            env.ws.onFrame?(.ready(
-                model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-                liveModel: .sonioxStsV6,
-                liveTts: .sonioxTtsRtV2,
-                sttRegion: "eu",
-                engine: "soniox_sts_v6",
-                engineSubMode: "direct_s2s",
-                appliedDevConfig: nil
-            ))
+            env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
             try? await Task.sleep(for: .milliseconds(30))
 
             XCTAssertFalse(vm.diagnostics.aecActive, "VPIO is bypassed on \(profile.rawValue)")
@@ -1853,15 +1775,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.simultaneousSpeech = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(vm.diagnostics.isFullDuplex)
         XCTAssertTrue(vm.diagnostics.simultaneousActive)
@@ -1972,37 +1886,13 @@ final class ConversationViewModelTests: XCTestCase {
         vm.persistSettings()
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "simultaneous",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "simultaneous"))
         let readyParsed = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(readyParsed, "ready must enter .listening")
 
         let frameBase64 = Data(repeating: 0x11, count: 640).base64EncodedString()
         func sendGateFrame(open: Bool) {
-            env.engine.onCaptureFrame?(CaptureFrameEvent(
-                framesBase64: [frameBase64],
-                sampleRate: 16_000,
-                frameRms: 0.1,
-                noiseFloor: 0.003,
-                gateOpen: open,
-                shielded: false,
-                shieldReason: .open,
-                peak: 0.3,
-                clippedSamples: 0,
-                clippingRatio: 0,
-                levelNormalized: 0.4,
-                speechConfidence: 0.9,
-                rejectedNoiseConfidence: 0.05,
-                isAmbientNoisy: false,
-                shouldUpdateUI: true
-            ))
+            env.engine.onCaptureFrame?(makeCaptureEvent(frames: [frameBase64], gateOpen: open, shouldUpdateUI: true))
         }
 
         sendGateFrame(open: true)
@@ -2011,14 +1901,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.liveState, .speaking)
 
         // Simultaneous mid-utterance output must not drop the active speaker's .speaking state.
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 57,
-            segmentId: "seg-57"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", turnSeq: 57, segmentId: "seg-57"))
         await Task.yield()
         XCTAssertEqual(vm.liveState, .speaking)
 
@@ -2035,24 +1918,9 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
         vm.settings.autoPlayAudio = true
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "simultaneous",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "simultaneous"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(20))
@@ -2072,23 +1940,7 @@ final class ConversationViewModelTests: XCTestCase {
         ))
         try? await Task.sleep(for: .milliseconds(20))
 
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         let sentTerminalProgress = await waitUntil {
             env.ws.sentFrames.contains { frame in
                 if case .playbackProgress(let turnId, _, _, _, _, let audioEnded) = frame {
@@ -2175,12 +2027,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         let firstReady = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(firstReady, "first ready must enter .listening")
 
@@ -2209,20 +2056,8 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(readyFrame())
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
 
         let pcm = Data(repeating: 0x11, count: 320)
@@ -2239,14 +2074,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.engine.enqueueBase64Count, 0, "Blocked audio must not fall back to MainActor enqueue either")
 
         // A fresh turn still fast-enqueues in order.
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hi",
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 2,
-            segmentId: "s2"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hi", turnId: 2, turnSeq: 2, segmentId: "s2"))
         env.ws.onFrame?(.audio(base64Pcm24k: base64, turnId: 2, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
@@ -2267,13 +2095,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startManualTurn(for: .en)
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish"
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready frame must be processed before finishing")
 
@@ -2298,13 +2120,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startManualTurn(for: .en)
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish"
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready frame must be processed before finishing")
 
@@ -2337,12 +2153,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         let listeningBeforeOffline = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(listeningBeforeOffline, "ready must enter .listening before offline pause")
         XCTAssertEqual(vm.liveState, .listening)
@@ -2372,12 +2183,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.ws.forceReconnectCount, forceBefore + 1)
         env.ws.setRecoverySnapshot(WebSocketRecoverySnapshot(phase: .connected, attempt: 0))
 
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         let resumed = await waitUntil {
             vm.liveState == .listening && env.engine.startCaptureCount == startCaptureBefore + 1
         }
@@ -2604,13 +2410,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(vm.sessionConnection.lastRecoveryPhase, .connecting)
 
         env.ws.onFrame?(
-            .ready(
-                model: "soniox-stt-rt-v6+soniox-tts-rt-v2",
-                liveModel: .sonioxStsV6,
-                liveTts: .sonioxTtsRtV2,
-                sttRegion: "global",
-                engine: "soniox_sts_v6"
-            )
+            readyFrame(model: "soniox-stt-rt-v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, sttRegion: "global", engine: "soniox_sts_v6")
         )
         let readyAfterDisconnect = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(readyAfterDisconnect, "ready must transition to .listening after recovery snapshot race")
@@ -2651,12 +2451,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         let listening = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(listening, "ready must enter .listening")
         XCTAssertEqual(vm.liveState, .listening)
@@ -2737,20 +2532,8 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(readyFrame())
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
 
         let pcm = Data(repeating: 0x11, count: 320)
@@ -2772,23 +2555,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
 
         // turnComplete closes the gate for turn 2 so trailing KPT1 chunks are dropped.
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         env.ws.onBinaryAudio?(frame2)
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(env.engine.enqueuedPCM16.map(\.turnId), [1, 2])
@@ -2801,12 +2568,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
 
         let frame = try LiveBinaryTtsFrame(
@@ -2835,12 +2597,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
 
         let staleError = env.engine.onEngineError
@@ -2850,12 +2607,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         vm.stopLiveSession()
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         vm.errorMessage = nil
         vm.diagnostics.isAmbientNoisy = false
@@ -2891,15 +2643,7 @@ final class ConversationViewModelTests: XCTestCase {
             vm.settings.simultaneousSpeech = true
             vm.applyAudioProfile(profile)
             await vm.startAutoLive()
-            env.ws.onFrame?(.ready(
-                model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-                liveModel: .sonioxStsV6,
-                liveTts: .sonioxTtsRtV2,
-                sttRegion: "eu",
-                engine: "soniox_sts_v6",
-                engineSubMode: "direct_s2s",
-                appliedDevConfig: nil
-            ))
+            env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
             try? await Task.sleep(for: .milliseconds(30))
             XCTAssertTrue(vm.diagnostics.isFullDuplex, "\(profile.rawValue)")
             XCTAssertTrue(vm.diagnostics.simultaneousActive, "\(profile.rawValue)")
@@ -2929,15 +2673,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.simultaneousSpeech = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(vm.diagnostics.isFullDuplex)
         XCTAssertTrue(vm.diagnostics.simultaneousActive)
@@ -2985,55 +2721,17 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startManualTurn(for: .en)
         XCTAssertEqual(vm.liveMode, "manual")
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu",
-            engine: "soniox_gemini_polish"
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+gemini-4-helium+gemini-3.8-tts", engine: "soniox_gemini_polish"))
         let readyParsed = await waitUntil { vm.diagnostics.sessionModel != nil }
         XCTAssertTrue(readyParsed, "manual ready must be processed")
-        env.ws.onFrame?(.inputTranscript(
-            text: "Where is the station?",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "Where is the station?"))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertTrue(vm.turns.isEmpty)
 
         // Server emitted turnComplete(empty: true) after streaming inputTranscript
         // (binary-audio activityEnd bug). Must NOT silently wipe the user's turn:
         // submit the captured WAV through the REST fallback and commit the translation.
-        env.ws.onFrame?(.turnComplete(
-            empty: true,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(empty: true, turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         let reconciled = await waitUntil {
             env.api.voiceTurnCallCount == 1 && vm.turns.count == 1
         }
@@ -3067,23 +2765,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.diagnostics.rejectedNoiseConfidence = 0.3
         vm.diagnostics.micLowWarning = false
 
-        let event = CaptureFrameEvent(
-            framesBase64: [],
-            sampleRate: 24_000,
-            frameRms: 0.9,
-            noiseFloor: 0.02,
-            gateOpen: false,
-            shielded: true,
-            shieldReason: .activePlayback,
-            peak: 0.9,
-            clippedSamples: 100,
-            clippingRatio: 0.5,
-            levelNormalized: 0.9,
-            speechConfidence: 0.1,
-            rejectedNoiseConfidence: 0.9,
-            isAmbientNoisy: true,
-            shouldUpdateUI: false
-        )
+        let event = makeCaptureEvent(sampleRate: 24_000, frameRms: 0.9, noiseFloor: 0.02, gateOpen: false, shielded: true, shieldReason: .activePlayback, peak: 0.9, clippedSamples: 100, clippingRatio: 0.5, levelNormalized: 0.9, speechConfidence: 0.1, rejectedNoiseConfidence: 0.9, isAmbientNoisy: true)
 
         vm.sessionConnection.syncFrameDiagnostics(event)
         XCTAssertTrue(vm.diagnostics.isAmbientNoisy)
@@ -3132,15 +2814,7 @@ final class ConversationViewModelTests: XCTestCase {
 
         await vm.startAutoLive()
         XCTAssertEqual(vm.liveMode, "auto")
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
 
         XCTAssertFalse(vm.diagnostics.aecActive, "VPIO not ready at .ready must report AEC inactive")
@@ -3169,15 +2843,7 @@ final class ConversationViewModelTests: XCTestCase {
         env.engine.setVoiceProcessingActive(true)
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(ambientUpdateAecValues(in: env.ws.sentFrames).last, true)
 
@@ -3187,15 +2853,7 @@ final class ConversationViewModelTests: XCTestCase {
         env.engine.setCapturing(true)
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
 
         XCTAssertFalse(vm.diagnostics.aecActive, "Restart .ready before VPIO spin-up must report AEC inactive")
@@ -3226,15 +2884,7 @@ final class ConversationViewModelTests: XCTestCase {
         env.engine.setVoiceProcessingActive(false)
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
 
         XCTAssertTrue(
@@ -3256,15 +2906,7 @@ final class ConversationViewModelTests: XCTestCase {
         env.engine.setVoiceProcessingActive(false)
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "direct_s2s",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "direct_s2s"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(vm.diagnostics.aecActive)
         let sentBefore = env.ws.sentFrames.count
@@ -3292,24 +2934,12 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(vm.diagnostics.aecActive)
         let beforeProgress = env.engine.noteModelProgressCount
 
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
 
         XCTAssertEqual(env.engine.noteModelProgressCount, beforeProgress + 1)
@@ -3327,24 +2957,12 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = false
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(vm.diagnostics.aecActive)
         XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
 
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(
             env.engine.modelRespondingTrueCount,
@@ -3362,24 +2980,12 @@ final class ConversationViewModelTests: XCTestCase {
         // Default fake engine reports VPIO active and route is non-isolated speakerphone,
         // so syncAudioConfig marks hardware AEC active.
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertTrue(vm.diagnostics.aecActive)
         XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
 
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(
             env.engine.modelRespondingTrueCount,
@@ -3417,24 +3023,12 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = true
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(vm.diagnostics.aecActive)
         XCTAssertFalse(vm.sessionConnection.isIsolatedEarbudRoute)
 
-        env.ws.onFrame?(.outputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "Hello", segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(
             env.engine.modelRespondingTrueCount,
@@ -3460,88 +3054,25 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = false
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "simultaneous",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "simultaneous"))
         try? await Task.sleep(for: .milliseconds(30))
 
         // Turn 1: input -> output -> audio.
-        env.ws.onFrame?(.inputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         try? await Task.sleep(for: .milliseconds(20))
         let pcm = Data(repeating: 0x22, count: 320).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(20))
 
         // Turn 2 starts input BEFORE turn 1 completes (overlapping turns previously clobbered scalar timing).
-        env.ws.onFrame?(.inputTranscript(
-            text: "How are you",
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "How are you", turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(vm.trackedTurnTelemetryCountForTesting, 2)
 
         // Turn 1 completes while turn 2 timing is live.
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(
             vm.trackedTurnTelemetryCountForTesting,
@@ -3550,34 +3081,11 @@ final class ConversationViewModelTests: XCTestCase {
         )
 
         // Turn 2 receives output and audio after turn 1 completed, then completes.
-        env.ws.onFrame?(.outputTranscript(
-            text: "สบายดีไหม",
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สบายดีไหม", turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 2, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(vm.trackedTurnTelemetryCountForTesting, 0)
 
@@ -3601,44 +3109,13 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.autoPlayAudio = false
 
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "simultaneous",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "simultaneous"))
         try? await Task.sleep(for: .milliseconds(30))
 
         // Turn 1 starts at cumulative underrun count 0.
-        env.ws.onFrame?(.inputTranscript(
-            text: "Hello",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "Hello"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี"))
         try? await Task.sleep(for: .milliseconds(20))
         // Playback engine reports cumulative underrun count 1 during turn 1.
         env.engine.onPlaybackStateChanged?(PlaybackStateEvent(
@@ -3649,70 +3126,15 @@ final class ConversationViewModelTests: XCTestCase {
             underrunCount: 1
         ))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "seg-1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "seg-1"))
         try? await Task.sleep(for: .milliseconds(20))
 
         // Turn 2 starts with cumulative count still 1 (no new underrun during turn 2).
-        env.ws.onFrame?(.inputTranscript(
-            text: "How are you",
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            provisional: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            echoFiltered: false,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(inputTranscriptFrame(text: "How are you", turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สบายดีไหม",
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สบายดีไหม", turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 2,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 2,
-            segmentId: "seg-2"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 2, turnSeq: 2, segmentId: "seg-2"))
         try? await Task.sleep(for: .milliseconds(20))
 
         let records = vm.loggedTurnTelemetryForTesting
@@ -3739,12 +3161,7 @@ final class ConversationViewModelTests: XCTestCase {
         let initialConnectBaseline = vm.connectAttemptStartedAtUptimeMsForTesting
         XCTAssertGreaterThan(initialConnectBaseline, 0)
 
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.diagnostics.wsReconnectCount, 0)
         XCTAssertGreaterThanOrEqual(vm.lastSessionReadyHandshakeMsForTesting ?? -1, 0)
@@ -3760,12 +3177,7 @@ final class ConversationViewModelTests: XCTestCase {
             "Reconnect must rebase the handshake baseline to the new connect attempt"
         )
 
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(
             vm.diagnostics.reconnectAttempts,
@@ -3783,12 +3195,7 @@ final class ConversationViewModelTests: XCTestCase {
         env.ws.onReconnecting?(2)
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.diagnostics.wsReconnectCount, 2)
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.diagnostics.reconnectAttempts, 0)
         XCTAssertEqual(vm.diagnostics.wsReconnectCount, 2)
@@ -3904,20 +3311,14 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertTrue(clearedImmediately)
 
         // Wait for the background enrichment of the 4 recent turns.
-        for _ in 0..<100 {
-            if env.api.phoneticRequests.count >= 4 { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { env.api.phoneticRequests.count >= 4 }
         XCTAssertEqual(env.api.phoneticRequests.count, 4)
         XCTAssertTrue(env.api.phoneticRequests.allSatisfy { $0.partnerLanguage == .et })
         // Newest visible turn enriches first.
         XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดี 3")
         XCTAssertEqual(env.api.phoneticRequests.last?.thaiText, "สวัสดี 0")
 
-        for _ in 0..<100 {
-            if vm.turns.allSatisfy({ $0.phonetic.hasPrefix("et-phonetic:") }) { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { vm.turns.allSatisfy { $0.phonetic.hasPrefix("et-phonetic:") } }
         XCTAssertTrue(vm.turns.allSatisfy { $0.phonetic.hasPrefix("et-phonetic:") })
     }
 
@@ -3948,10 +3349,7 @@ final class ConversationViewModelTests: XCTestCase {
         vm.settings.showPhonetics = true
         vm.persistSettings()
 
-        for _ in 0..<100 {
-            if vm.turns.first?.phonetic.hasPrefix("et-phonetic:") == true { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { vm.turns.first?.phonetic.hasPrefix("et-phonetic:") == true }
         XCTAssertEqual(env.api.phoneticRequests.count, 1)
         XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .et)
         XCTAssertEqual(vm.turns.first?.phonetic, "et-phonetic:ขอบคุณ")
@@ -3995,10 +3393,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertNil(vm.turns.first?.backTranslation)
         XCTAssertNil(vm.transcriptStage.checkingMeaningTurnId)
 
-        for _ in 0..<100 {
-            if vm.turns.first?.phonetic == "en-phonetic:สวัสดีครับ" { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { vm.turns.first?.phonetic == "en-phonetic:สวัสดีครับ" }
         XCTAssertEqual(env.api.phoneticRequests.count, 1)
         XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดีครับ")
         XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .en)
@@ -4102,10 +3497,7 @@ final class ConversationViewModelTests: XCTestCase {
             continuation = nil
         }
 
-        for _ in 0..<100 {
-            if vm.turns.filter({ !$0.phonetic.isEmpty }).count >= 4 { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { vm.turns.filter { !$0.phonetic.isEmpty }.count >= 4 }
         // brief settle so no extra request could slip through
         try? await Task.sleep(for: .milliseconds(20))
 
@@ -4438,10 +3830,7 @@ final class ConversationViewModelTests: XCTestCase {
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertNil(env.api.voiceTurnRequests.last?.voiceId)
         XCTAssertEqual(env.api.voiceTurnRequests.last?.voiceAutoMatch, false)
-        for _ in 0..<50 {
-            if vm.liveState == .idle { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { vm.liveState == .idle }
 
         // Enabling cloning + auto-match forwards both on the next manual fallback turn.
         vm.settings.voiceCloningEnabled = true
@@ -4465,7 +3854,7 @@ final class ConversationViewModelTests: XCTestCase {
         defer { env.cleanup() }
         let vm = env.vm
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(readyFrame())
         let listening = await waitUntil { vm.liveState == .listening }
         XCTAssertTrue(listening, "ready must enter .listening before commitLiveTurn")
 
@@ -4498,7 +3887,7 @@ final class ConversationViewModelTests: XCTestCase {
         defer { env.cleanup() }
         let vm = env.vm
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(20))
 
         env.ws.onReconnecting?(1)
@@ -4513,12 +3902,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
         vm.settings.autoPlayAudio = true
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(20))
         let pcm = Data(repeating: 0x22, count: 640).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
@@ -4540,44 +3924,13 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
         vm.settings.autoPlayAudio = true
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2",
-            liveModel: .sonioxStsV6,
-            liveTts: .sonioxTtsRtV2,
-            sttRegion: "eu",
-            engine: "soniox_sts_v6",
-            engineSubMode: "simultaneous",
-            appliedDevConfig: nil
-        ))
+        env.ws.onFrame?(readyFrame(model: "soniox-stt-rt-v6+soniox_sts_v6+soniox-tts-rt-v2", liveModel: .sonioxStsV6, liveTts: .sonioxTtsRtV2, engine: "soniox_sts_v6", engineSubMode: "simultaneous"))
         try? await Task.sleep(for: .milliseconds(20))
-        env.ws.onFrame?(.outputTranscript(
-            text: "สวัสดี",
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(outputTranscriptFrame(text: "สวัสดี", segmentId: "s1"))
         let pcm = Data(repeating: 0x33, count: 640).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 1, targetLang: .th))
         try? await Task.sleep(for: .milliseconds(30))
-        env.ws.onFrame?(.turnComplete(
-            empty: false,
-            turnId: 1,
-            sourceLang: .en,
-            targetLang: .th,
-            echoFiltered: false,
-            avgConfidence: nil,
-            uncertainSpans: nil,
-            speakingRateWpm: nil,
-            speakerId: nil,
-            speakerLabel: nil,
-            speakerColorIndex: nil,
-            speakerVoiceStatus: nil,
-            telemetry: nil,
-            turnSeq: 1,
-            segmentId: "s1"
-        ))
+        env.ws.onFrame?(turnCompleteFrame(turnId: 1, turnSeq: 1, segmentId: "s1"))
         try? await Task.sleep(for: .milliseconds(40))
 
         let terminalUpdates = env.ws.sentFrames.compactMap { frame -> (turnId: Int?, text: String?, ended: Bool)? in
@@ -4598,12 +3951,7 @@ final class ConversationViewModelTests: XCTestCase {
         let vm = env.vm
         vm.settings.autoPlayAudio = true
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(
-            model: "soniox-helium",
-            liveModel: .gemini4Helium,
-            liveTts: .gemini38Tts,
-            sttRegion: "eu"
-        ))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(20))
         let pcm = Data(repeating: 0x44, count: 640).base64EncodedString()
         env.ws.onFrame?(.audio(base64Pcm24k: pcm, turnId: 3, targetLang: .th))
@@ -4624,10 +3972,7 @@ final class ConversationViewModelTests: XCTestCase {
         }
         let ok = await vm.sendTextTurn(text: "Hello", speaker: .en)
         XCTAssertTrue(ok)
-        for _ in 0..<100 {
-            if !env.api.phoneticRequests.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { !env.api.phoneticRequests.isEmpty }
         XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดีครับ")
         XCTAssertEqual(env.api.phoneticRequests.first?.partnerLanguage, .en)
     }
@@ -4652,10 +3997,7 @@ final class ConversationViewModelTests: XCTestCase {
         }
         await vm.startManualTurn(for: .en)
         vm.finishManualTurn()
-        for _ in 0..<150 {
-            if env.api.voiceTurnCallCount >= 1 && !env.api.phoneticRequests.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
+        await waitUntil { env.api.voiceTurnCallCount >= 1 && !env.api.phoneticRequests.isEmpty }
         XCTAssertEqual(env.api.voiceTurnCallCount, 1)
         XCTAssertEqual(env.api.phoneticRequests.first?.thaiText, "สวัสดี")
     }
@@ -4697,30 +4039,13 @@ final class ConversationViewModelTests: XCTestCase {
 
         env.ws.currentSessionId = "deadbeef"
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(vm.sessionTelemetrySidForTesting, "deadbeef")
 
         // Capture counters accumulate even with the Dev HUD disabled.
         vm.devSettings.enabled = false
-        let event = CaptureFrameEvent(
-            framesBase64: [],
-            sampleRate: 16_000,
-            frameRms: 0.001,
-            noiseFloor: 0.005,
-            gateOpen: false,
-            shielded: true,
-            shieldReason: .activePlayback,
-            peak: 0.01,
-            clippedSamples: 0,
-            clippingRatio: 0,
-            levelNormalized: 0,
-            speechConfidence: 0,
-            rejectedNoiseConfidence: 0.8,
-            isAmbientNoisy: true,
-            shouldUpdateUI: true,
-            framesPCM16: [Data([0x01, 0x02])]
-        )
+        let event = makeCaptureEvent(frameRms: 0.001, noiseFloor: 0.005, gateOpen: false, shielded: true, shieldReason: .activePlayback, peak: 0.01, levelNormalized: 0, speechConfidence: 0, rejectedNoiseConfidence: 0.8, isAmbientNoisy: true, shouldUpdateUI: true, framesPCM16: [Data([0x01, 0x02])])
         vm.sessionConnection.syncFrameDiagnostics(event)
         let counters = vm.sessionConnection.captureTelemetrySnapshot()
         XCTAssertEqual(counters.gateClosedMs, 20)
@@ -4735,7 +4060,7 @@ final class ConversationViewModelTests: XCTestCase {
         defer { env.cleanup() }
         let vm = env.vm
         await vm.startAutoLive()
-        env.ws.onFrame?(.ready(model: "soniox-helium", liveModel: .gemini4Helium, liveTts: .gemini38Tts, sttRegion: "eu"))
+        env.ws.onFrame?(readyFrame())
         try? await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(vm.liveState, .listening)
 

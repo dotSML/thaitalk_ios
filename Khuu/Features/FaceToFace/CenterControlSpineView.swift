@@ -5,6 +5,8 @@ import SwiftUI
 public struct CenterControlSpineView: View {
     public static let verticalWidth: CGFloat = 82
     private static let compactLayoutMaxHeight: CGFloat = 540
+    private static let controlCornerRadius: CGFloat = 12
+    private static let controlStrokeWidth: CGFloat = 1
 
     public static func usesCompactVerticalLayout(forHeight height: CGFloat) -> Bool {
         height < compactLayoutMaxHeight
@@ -129,9 +131,21 @@ public struct CenterControlSpineView: View {
         self.onToggleKeepScreenAwake = onToggleKeepScreenAwake
     }
 
+    private var isConnectionPending: Bool {
+        liveState == .connecting || liveState == .reconnecting
+    }
+
+    private var showsLiveMuteButton: Bool {
+        isAutoLiveActive && !isConnectionPending
+    }
+
+    private var isLiveButtonDisabled: Bool {
+        isManualBusy && !isAutoLiveActive
+    }
+
     private var autoLiveValue: String {
         if !isAutoLiveActive { return copy.a11yValueInactive }
-        if liveState == .connecting || liveState == .reconnecting {
+        if isConnectionPending {
             return copy.autoLiveConnecting
         }
         return copy.a11yValueActive
@@ -382,10 +396,10 @@ public struct CenterControlSpineView: View {
                 }
             }
             .foregroundStyle(fg)
-            .background(bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(bg, in: RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
+                    .stroke(border, lineWidth: Self.controlStrokeWidth)
             )
             .contentShape(Rectangle())
         }
@@ -401,21 +415,69 @@ public struct CenterControlSpineView: View {
         )
     }
 
+    private func controlChrome<Content: View>(
+        _ content: Content,
+        width: CGFloat,
+        fill: Color,
+        stroke: Color
+    ) -> some View {
+        content
+            .frame(width: width)
+            .frame(minHeight: 44)
+            .background(fill, in: RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
+                    .stroke(stroke, lineWidth: Self.controlStrokeWidth)
+            )
+            .contentShape(Rectangle())
+    }
+
+    private func iconLabelControl(
+        symbol: String,
+        label: String,
+        showLabel: Bool,
+        width: CGFloat
+    ) -> some View {
+        Group {
+            if isVertical && showLabel {
+                VStack(spacing: 3) {
+                    Image(systemName: symbol)
+                        .font(.caption.weight(.semibold))
+                    Text(label)
+                        .font(.caption2.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+            } else if showLabel {
+                HStack(spacing: 5) {
+                    Image(systemName: symbol)
+                        .font(.caption.weight(.semibold))
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+            } else {
+                Image(systemName: symbol)
+                    .font(.caption.weight(.semibold))
+                    .frame(width: width).frame(minHeight: 44)
+            }
+        }
+    }
+
     private func voiceButton(width: CGFloat = 36) -> some View {
         Button(action: onToggleVoiceOutput) {
-            Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(
-                    autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: autoPlayAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(autoPlayAudio ? KhuuTheme.primaryText(colorScheme) : KhuuTheme.secondaryText(colorScheme)),
+                width: width,
+                fill: autoPlayAudio ? KhuuTheme.elevatedSurface(colorScheme) : KhuuTheme.surfaceBackground(colorScheme),
+                stroke: KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: autoPlayAudio) { _, _ in hapticsEnabled }
@@ -425,16 +487,14 @@ public struct CenterControlSpineView: View {
 
     private func liveSettingsButton(width: CGFloat = 36) -> some View {
         Button(action: onOpenLiveSettings) {
-            Image(systemName: "slider.horizontal.3")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme)),
+                width: width,
+                fill: KhuuTheme.elevatedSurface(colorScheme),
+                stroke: KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.liveSettingsAria)
@@ -442,16 +502,14 @@ public struct CenterControlSpineView: View {
 
     private func clearButton(width: CGFloat = 36) -> some View {
         Button(action: onClearTurns) {
-            Image(systemName: "arrow.counterclockwise")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme)),
+                width: width,
+                fill: KhuuTheme.elevatedSurface(colorScheme),
+                stroke: KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copy.clearAria)
@@ -459,16 +517,14 @@ public struct CenterControlSpineView: View {
 
     private func swapButton(width: CGFloat = 36) -> some View {
         Button(action: onSwapSides) {
-            Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(KhuuTheme.primaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: isVertical ? "arrow.left.arrow.right" : "arrow.up.arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(KhuuTheme.primaryText(colorScheme)),
+                width: width,
+                fill: KhuuTheme.elevatedSurface(colorScheme),
+                stroke: KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.impact(weight: .light), trigger: mainLang) { _, _ in hapticsEnabled }
@@ -478,42 +534,20 @@ public struct CenterControlSpineView: View {
     private func walkieButton(showLabel: Bool, width: CGFloat = 36) -> some View {
         Button(action: onOpenWalkie) {
             ZStack(alignment: .topTrailing) {
-                Group {
-                    if isVertical && showLabel {
-                        VStack(spacing: 3) {
-                            Image(systemName: "iphone.radiowaves.left.and.right")
-                                .font(.caption.weight(.semibold))
-                            Text(copy.walkieLabel)
-                                .font(.caption2.weight(.bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                    } else if showLabel {
-                        HStack(spacing: 5) {
-                            Image(systemName: "iphone.radiowaves.left.and.right")
-                                .font(.caption.weight(.semibold))
-                            Text(copy.walkieLabel)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                    } else {
-                        Image(systemName: "iphone.radiowaves.left.and.right")
-                            .font(.caption.weight(.semibold))
-                            .frame(width: width).frame(minHeight: 44)
-                    }
-                }
+                iconLabelControl(
+                    symbol: "iphone.radiowaves.left.and.right",
+                    label: copy.walkieLabel,
+                    showLabel: showLabel,
+                    width: width
+                )
                 .foregroundStyle(walkieRoomPaired ? KhuuTheme.accentText(for: .th, colorScheme) : KhuuTheme.primaryText(colorScheme))
                 .background(
                     walkieRoomPaired ? Tw.teal600.opacity(0.14) : KhuuTheme.elevatedSurface(colorScheme),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(walkieRoomPaired ? Tw.teal500.opacity(0.45) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
+                        .stroke(walkieRoomPaired ? Tw.teal500.opacity(0.45) : KhuuTheme.subtleBorder(colorScheme), lineWidth: Self.controlStrokeWidth)
                 )
 
                 if walkieRoomPaired {
@@ -535,48 +569,26 @@ public struct CenterControlSpineView: View {
     private func gatheringButton(showLabel: Bool, width: CGFloat = 36) -> some View {
         let fg: Color = gatheringMode ? .white : (colorScheme == .dark ? Tw.violet200 : Tw.violet800)
         return Button(action: onToggleGathering) {
-            Group {
-                if isVertical && showLabel {
-                    VStack(spacing: 3) {
-                        Image(systemName: "person.3.fill")
-                            .font(.caption.weight(.semibold))
-                        Text(copy.gatheringLabel)
-                            .font(.caption2.weight(.bold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                } else if showLabel {
-                    HStack(spacing: 5) {
-                        Image(systemName: "person.3.fill")
-                            .font(.caption.weight(.semibold))
-                        Text(copy.gatheringLabel)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                } else {
-                    Image(systemName: "person.3.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(width: width).frame(minHeight: 44)
-                }
-            }
+            iconLabelControl(
+                symbol: "person.3.fill",
+                label: copy.gatheringLabel,
+                showLabel: showLabel,
+                width: width
+            )
             .foregroundStyle(fg)
             .background(
                 gatheringMode
                     ? Tw.violet600
                     : (colorScheme == .dark ? Color(hex: 0x2E1065).opacity(0.45) : Tw.violet50),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                in: RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: Self.controlCornerRadius, style: .continuous)
                     .stroke(
                         gatheringMode
                             ? Tw.violet500
                             : (colorScheme == .dark ? Tw.violet800.opacity(0.8) : Tw.violet200),
-                        lineWidth: 1
+                        lineWidth: Self.controlStrokeWidth
                     )
             )
             .contentShape(Rectangle())
@@ -622,16 +634,14 @@ public struct CenterControlSpineView: View {
                 }
             }
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(KhuuTheme.elevatedSurface(colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: "ellipsis")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme)),
+                width: width,
+                fill: KhuuTheme.elevatedSurface(colorScheme),
+                stroke: KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .accessibilityLabel(copy.moreLabel)
         .accessibilityHint(copy.a11yMoreHint)
@@ -642,7 +652,7 @@ public struct CenterControlSpineView: View {
     private var liveHeroGroup: some View {
         HStack(spacing: 6) {
             liveButton(vertical: false)
-            if isAutoLiveActive && liveState != .connecting && liveState != .reconnecting {
+            if showsLiveMuteButton {
                 muteButton()
             }
         }
@@ -651,66 +661,76 @@ public struct CenterControlSpineView: View {
     private var liveHeroGroupVertical: some View {
         VStack(spacing: 6) {
             liveButton(vertical: true)
-            if isAutoLiveActive && liveState != .connecting && liveState != .reconnecting {
+            if showsLiveMuteButton {
                 muteButton(width: 44)
             }
         }
     }
 
+    @ViewBuilder
+    private var verticalLiveButtonContent: some View {
+        VStack(spacing: 5) {
+            if isAutoLiveActive {
+                if isConnectionPending {
+                    PulsingDot(color: .white, size: 7)
+                    Text(copy.autoLiveConnecting)
+                        .font(.caption2.weight(.bold))
+                        .minimumScaleFactor(0.75)
+                } else {
+                    liveMeterBars()
+                    Text(copy.autoLiveStop)
+                        .font(.caption2.weight(.bold))
+                        .minimumScaleFactor(0.75)
+                }
+            } else {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.subheadline.weight(.bold))
+                Text(copy.autoLiveIdle)
+                    .font(.caption2.weight(.bold))
+                    .minimumScaleFactor(0.75)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var horizontalLiveButtonContent: some View {
+        HStack(spacing: 7) {
+            if isAutoLiveActive {
+                if isConnectionPending {
+                    PulsingDot(color: .white, size: 7)
+                    Text(copy.autoLiveConnecting)
+                        .font(.subheadline.weight(.bold))
+                        .atomicLabel()
+                } else {
+                    liveMeterBars()
+                    Text(copy.autoLiveStop)
+                        .font(.subheadline.weight(.bold))
+                        .atomicLabel()
+                }
+            } else {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.subheadline.weight(.bold))
+                Text(copy.autoLiveIdle)
+                    .font(.subheadline.weight(.bold))
+                    .atomicLabel()
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
+    }
+
     private func liveButton(vertical: Bool) -> some View {
         let radius: CGFloat = hSizeClass == .regular ? 16 : 12
-        let disabled = isManualBusy && !isAutoLiveActive
+        let disabled = isLiveButtonDisabled
 
         return Button(action: onToggleAutoLive) {
             Group {
                 if vertical {
-                    VStack(spacing: 5) {
-                        if isAutoLiveActive {
-                            if liveState == .connecting || liveState == .reconnecting {
-                                PulsingDot(color: .white, size: 7)
-                                Text(copy.autoLiveConnecting)
-                                    .font(.caption2.weight(.bold))
-                                    .minimumScaleFactor(0.75)
-                            } else {
-                                liveMeterBars()
-                                Text(copy.autoLiveStop)
-                                    .font(.caption2.weight(.bold))
-                                    .minimumScaleFactor(0.75)
-                            }
-                        } else {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.subheadline.weight(.bold))
-                            Text(copy.autoLiveIdle)
-                                .font(.caption2.weight(.bold))
-                                .minimumScaleFactor(0.75)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+                    verticalLiveButtonContent
                 } else {
-                    HStack(spacing: 7) {
-                        if isAutoLiveActive {
-                            if liveState == .connecting || liveState == .reconnecting {
-                                PulsingDot(color: .white, size: 7)
-                                Text(copy.autoLiveConnecting)
-                                    .font(.subheadline.weight(.bold))
-                                    .atomicLabel()
-                            } else {
-                                liveMeterBars()
-                                Text(copy.autoLiveStop)
-                                    .font(.subheadline.weight(.bold))
-                                    .atomicLabel()
-                            }
-                        } else {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.subheadline.weight(.bold))
-                            Text(copy.autoLiveIdle)
-                                .font(.subheadline.weight(.bold))
-                                .atomicLabel()
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
+                    horizontalLiveButtonContent
                 }
             }
             .foregroundStyle(isAutoLiveActive ? .white : (colorScheme == .dark ? Tw.slate900 : .white))
@@ -736,19 +756,14 @@ public struct CenterControlSpineView: View {
 
     private func muteButton(width: CGFloat = 36) -> some View {
         Button(action: onToggleMute) {
-            Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isMicMuted ? KhuuTheme.warningText(colorScheme) : KhuuTheme.primaryText(colorScheme))
-                .frame(width: width).frame(minHeight: 44)
-                .background(
-                    isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+            controlChrome(
+                Image(systemName: isMicMuted ? "mic.slash.fill" : "mic.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isMicMuted ? KhuuTheme.warningText(colorScheme) : KhuuTheme.primaryText(colorScheme)),
+                width: width,
+                fill: isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
+                stroke: isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme)
+            )
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: isMicMuted) { _, _ in hapticsEnabled }

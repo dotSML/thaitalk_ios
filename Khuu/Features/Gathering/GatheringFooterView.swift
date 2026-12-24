@@ -57,189 +57,25 @@ public struct GatheringFooterView: View {
         )
     }
 
+    private var isAwaitingConnection: Bool {
+        vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting
+    }
+
+    private var autoLiveAccessibilityValue: String {
+        guard vm.sessionConnection.isAutoLiveActive else { return copy.a11yValueInactive }
+        if isAwaitingConnection {
+            return copy.connecting
+        }
+        return copy.a11yValueActive
+    }
+
     public var body: some View {
         VStack(spacing: 8) {
-            if let banner = vm.sessionConnection.activeHealthBanner {
-                HealthBannerView(
-                    event: banner,
-                    copy: copy,
-                    onSwitchToPtt: { vm.switchToPushToTalk() },
-                    onDismiss: { vm.dismissHealthBanner() }
-                )
-            }
-
-            if vm.settings.voiceCloningEnabled && voiceEnabled {
-                HStack(spacing: 5) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.caption2)
-                        .foregroundStyle(KhuuTheme.successText(colorScheme))
-                        .accessibilityHidden(true)
-                    Text(copy.gathering.ephemeralVoicesNotice)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .thaiTextIfNeeded(copy.gathering.ephemeralVoicesNotice, lineSpacing: 2, relativeTo: .caption2)
-                }
-            } else if !voiceEnabled {
-                HStack(spacing: 5) {
-                    Image(systemName: "speaker.slash.fill")
-                        .font(.caption2)
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .accessibilityHidden(true)
-                    Text(copy.textOnly)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .thaiTextIfNeeded(copy.textOnly, lineSpacing: 2, relativeTo: .caption2)
-                }
-            }
-
-            if vm.sessionConnection.isAutoLiveActive && (vm.isPlayingLiveAudio || canCommitLiveTurn) {
-                HStack(spacing: 8) {
-                    if vm.isPlayingLiveAudio {
-                        Button {
-                            vm.interruptLivePlayback()
-                        } label: {
-                            Label(copy.replyNow, systemImage: "hand.raised.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(KhuuTheme.successFill(colorScheme), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copy.replyNow)
-                        .accessibilityHint(copy.a11yInterruptHint)
-                    }
-                    if canCommitLiveTurn {
-                        Button {
-                            vm.commitLiveTurn()
-                        } label: {
-                            Label(copy.translateNow, systemImage: "arrow.right.circle.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(colorScheme == .dark ? Tw.violet300 : Tw.violet800)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(Tw.violet600.opacity(0.14), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copy.translateNow)
-                        .accessibilityHint(copy.a11yCommitLiveHint)
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    vm.toggleAutoLive()
-                } label: {
-                    HStack(spacing: 9) {
-                        if vm.sessionConnection.isAutoLiveActive {
-                            if vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting {
-                                PulsingDot(color: .white, size: 7)
-                            } else {
-                                AudioMeterBarsLeaf(
-                                    meter: vm.audioMeter,
-                                    color: .white,
-                                    active: !vm.sessionConnection.isMicMuted,
-                                    barHeight: 16
-                                )
-                            }
-                            Text(activeStopButtonTitle)
-                                .font(.subheadline.weight(.bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .thaiTextIfNeeded(activeStopButtonTitle, lineSpacing: 2, relativeTo: .subheadline)
-                        } else {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.body.weight(.bold))
-                            Text(copy.gathering.startGathering)
-                                .font(.body.weight(.bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .thaiTextIfNeeded(copy.gathering.startGathering, lineSpacing: 2, relativeTo: .body)
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 52)
-                    .background(
-                        vm.sessionConnection.isAutoLiveActive ? Tw.rose600 : Tw.violet600,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(isManualBusy && !vm.sessionConnection.isAutoLiveActive)
-                .opacity((isManualBusy && !vm.sessionConnection.isAutoLiveActive) ? 0.45 : 1.0)
-                .sensoryFeedback(.impact(weight: .medium), trigger: vm.sessionConnection.isAutoLiveActive) { _, _ in vm.settings.hapticsEnabled }
-                .accessibilityLabel(vm.sessionConnection.isAutoLiveActive ? copy.gathering.stopGathering : copy.gathering.startGathering)
-                .accessibilityValue(
-                    vm.sessionConnection.isAutoLiveActive
-                        ? (
-                            vm.sessionConnection.liveState == .connecting
-                                || vm.sessionConnection.liveState == .reconnecting
-                                ? copy.connecting
-                                : copy.a11yValueActive
-                        )
-                        : copy.a11yValueInactive
-                )
-                .accessibilityHint(copy.a11yGatheringLiveHint)
-                .accessibilityAddTraits(vm.sessionConnection.isAutoLiveActive ? .isSelected : [])
-
-                if canShowMuteToggle {
-                    Button {
-                        vm.toggleMute()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: vm.sessionConnection.isMicMuted ? "mic.slash.fill" : "mic.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Text(vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
-                                .font(.caption.weight(.bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .thaiTextIfNeeded(
-                                    vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic,
-                                    lineSpacing: 2,
-                                    relativeTo: .caption
-                                )
-                        }
-                        .foregroundStyle(vm.sessionConnection.isMicMuted ? (colorScheme == .dark ? Tw.amber300 : Tw.amber800) : KhuuTheme.primaryText(colorScheme))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 52)
-                        .background(
-                            vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .sensoryFeedback(.selection, trigger: vm.sessionConnection.isMicMuted) { _, _ in vm.settings.hapticsEnabled }
-                    .accessibilityLabel(vm.sessionConnection.isMicMuted ? copy.a11yResumeMicLabel : copy.a11yPauseMicLabel)
-                    .accessibilityValue(vm.sessionConnection.isMicMuted ? copy.a11yValueMuted : copy.a11yValueUnmuted)
-                    .accessibilityHint(vm.sessionConnection.isMicMuted ? copy.a11yResumeMicHint : copy.a11yPauseMicHint)
-                    .accessibilityAddTraits(vm.sessionConnection.isMicMuted ? .isSelected : [])
-                }
-
-                voiceToggleButton
-            }
-
-            if !vm.sessionConnection.isAutoLiveActive {
-                HStack(spacing: 8) {
-                    manualButton(
-                        lang: vm.partnerLangCode,
-                        title: copy.gathering.manualRoomSpeak,
-                        idleColor: Tw.violet600
-                    )
-                    manualButton(
-                        lang: .th,
-                        title: copy.gathering.manualThaiSpeak,
-                        idleColor: KhuuTheme.accentFill(for: .th, colorScheme)
-                    )
-                }
-            }
+            healthBannerView
+            noticeView
+            liveActionRow
+            liveControlsRow
+            manualFallbackRow
         }
         .frame(maxWidth: 720)
         .frame(maxWidth: .infinity)
@@ -253,6 +89,193 @@ public struct GatheringFooterView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: vm.sessionConnection.isMicMuted)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: voiceEnabled)
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    @ViewBuilder
+    private var healthBannerView: some View {
+        if let banner = vm.sessionConnection.activeHealthBanner {
+            HealthBannerView(
+                event: banner,
+                copy: copy,
+                onSwitchToPtt: { vm.switchToPushToTalk() },
+                onDismiss: { vm.dismissHealthBanner() }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var noticeView: some View {
+        if vm.settings.voiceCloningEnabled && voiceEnabled {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.caption2)
+                    .foregroundStyle(KhuuTheme.successText(colorScheme))
+                    .accessibilityHidden(true)
+                Text(copy.gathering.ephemeralVoicesNotice)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiTextIfNeeded(copy.gathering.ephemeralVoicesNotice, lineSpacing: 2, relativeTo: .caption2)
+            }
+        } else if !voiceEnabled {
+            HStack(spacing: 5) {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.caption2)
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .accessibilityHidden(true)
+                Text(copy.textOnly)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(KhuuTheme.secondaryText(colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .thaiTextIfNeeded(copy.textOnly, lineSpacing: 2, relativeTo: .caption2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var liveActionRow: some View {
+        if vm.sessionConnection.isAutoLiveActive && (vm.isPlayingLiveAudio || canCommitLiveTurn) {
+            HStack(spacing: 8) {
+                if vm.isPlayingLiveAudio {
+                    Button {
+                        vm.interruptLivePlayback()
+                    } label: {
+                        Label(copy.replyNow, systemImage: "hand.raised.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(KhuuTheme.successFill(colorScheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(copy.replyNow)
+                    .accessibilityHint(copy.a11yInterruptHint)
+                }
+                if canCommitLiveTurn {
+                    Button {
+                        vm.commitLiveTurn()
+                    } label: {
+                        Label(copy.translateNow, systemImage: "arrow.right.circle.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(colorScheme == .dark ? Tw.violet300 : Tw.violet800)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(Tw.violet600.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(copy.translateNow)
+                    .accessibilityHint(copy.a11yCommitLiveHint)
+                }
+            }
+        }
+    }
+
+    private var liveControlsRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                vm.toggleAutoLive()
+            } label: {
+                HStack(spacing: 9) {
+                    if vm.sessionConnection.isAutoLiveActive {
+                        if isAwaitingConnection {
+                            PulsingDot(color: .white, size: 7)
+                        } else {
+                            AudioMeterBarsLeaf(
+                                meter: vm.audioMeter,
+                                color: .white,
+                                active: !vm.sessionConnection.isMicMuted,
+                                barHeight: 16
+                            )
+                        }
+                        Text(activeStopButtonTitle)
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .thaiTextIfNeeded(activeStopButtonTitle, lineSpacing: 2, relativeTo: .subheadline)
+                    } else {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.body.weight(.bold))
+                        Text(copy.gathering.startGathering)
+                            .font(.body.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .thaiTextIfNeeded(copy.gathering.startGathering, lineSpacing: 2, relativeTo: .body)
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 52)
+                .background(
+                    vm.sessionConnection.isAutoLiveActive ? Tw.rose600 : Tw.violet600,
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isManualBusy && !vm.sessionConnection.isAutoLiveActive)
+            .opacity((isManualBusy && !vm.sessionConnection.isAutoLiveActive) ? 0.45 : 1.0)
+            .sensoryFeedback(.impact(weight: .medium), trigger: vm.sessionConnection.isAutoLiveActive) { _, _ in vm.settings.hapticsEnabled }
+            .accessibilityLabel(vm.sessionConnection.isAutoLiveActive ? copy.gathering.stopGathering : copy.gathering.startGathering)
+            .accessibilityValue(autoLiveAccessibilityValue)
+            .accessibilityHint(copy.a11yGatheringLiveHint)
+            .accessibilityAddTraits(vm.sessionConnection.isAutoLiveActive ? .isSelected : [])
+
+            if canShowMuteToggle {
+                Button {
+                    vm.toggleMute()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: vm.sessionConnection.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text(vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .thaiTextIfNeeded(
+                                vm.sessionConnection.isMicMuted ? copy.gathering.resumeMic : copy.gathering.pauseMic,
+                                lineSpacing: 2,
+                                relativeTo: .caption
+                            )
+                    }
+                    .foregroundStyle(vm.sessionConnection.isMicMuted ? (colorScheme == .dark ? Tw.amber300 : Tw.amber800) : KhuuTheme.primaryText(colorScheme))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 52)
+                    .background(
+                        vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.16) : KhuuTheme.elevatedSurface(colorScheme),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(vm.sessionConnection.isMicMuted ? Tw.amber500.opacity(0.4) : KhuuTheme.subtleBorder(colorScheme), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .sensoryFeedback(.selection, trigger: vm.sessionConnection.isMicMuted) { _, _ in vm.settings.hapticsEnabled }
+                .accessibilityLabel(vm.sessionConnection.isMicMuted ? copy.a11yResumeMicLabel : copy.a11yPauseMicLabel)
+                .accessibilityValue(vm.sessionConnection.isMicMuted ? copy.a11yValueMuted : copy.a11yValueUnmuted)
+                .accessibilityHint(vm.sessionConnection.isMicMuted ? copy.a11yResumeMicHint : copy.a11yPauseMicHint)
+                .accessibilityAddTraits(vm.sessionConnection.isMicMuted ? .isSelected : [])
+            }
+
+            voiceToggleButton
+        }
+    }
+
+    @ViewBuilder
+    private var manualFallbackRow: some View {
+        if !vm.sessionConnection.isAutoLiveActive {
+            HStack(spacing: 8) {
+                manualButton(
+                    lang: vm.partnerLangCode,
+                    title: copy.gathering.manualRoomSpeak,
+                    idleColor: Tw.violet600
+                )
+                manualButton(
+                    lang: .th,
+                    title: copy.gathering.manualThaiSpeak,
+                    idleColor: KhuuTheme.accentFill(for: .th, colorScheme)
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -313,7 +336,7 @@ public struct GatheringFooterView: View {
     private func manualButton(lang: LanguageCode, title: String, idleColor: Color) -> some View {
         let isHere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker == lang
         let isRecording = isHere && vm.sessionConnection.liveState == .speaking
-        let isConnecting = isHere && (vm.sessionConnection.liveState == .connecting || vm.sessionConnection.liveState == .reconnecting)
+        let isConnecting = isHere && isAwaitingConnection
         let isTranslating = isHere && vm.sessionConnection.liveState == .translating
         let busyElsewhere = vm.sessionConnection.liveMode == "manual" && vm.sessionConnection.activeManualSpeaker != nil && vm.sessionConnection.activeManualSpeaker != lang
         let micLabel: String = isRecording ? copy.doneTranslate : title

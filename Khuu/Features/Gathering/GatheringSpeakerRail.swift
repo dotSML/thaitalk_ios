@@ -63,37 +63,46 @@ public struct GatheringSpeakerRail: View {
         }
     }
 
+    private func voiceStatusPresentation(
+        _ status: GatheringSpeakerVoiceStatus,
+        baseColor: Color
+    ) -> (label: String, statusColor: Color, dotColor: Color) {
+        switch status {
+        case .cloned:
+            return (
+                label: copy.gathering.voiceStatusCloned,
+                statusColor: KhuuTheme.successText(colorScheme),
+                dotColor: Tw.emerald500
+            )
+        case .cloning:
+            return (
+                label: copy.gathering.matchingVoice,
+                statusColor: KhuuTheme.violetText(colorScheme),
+                dotColor: Tw.violet600
+            )
+        case .preset:
+            return (
+                label: copy.gathering.distinctVoice,
+                statusColor: baseColor,
+                dotColor: baseColor
+            )
+        case .failed:
+            return (
+                label: copy.gathering.voiceFailed,
+                statusColor: KhuuTheme.dangerText(colorScheme),
+                dotColor: KhuuTheme.dangerText(colorScheme)
+            )
+        }
+    }
+
     private func speakerPill(_ speaker: GatheringSpeakerProfile) -> some View {
         let baseColor = KhuuTheme.speakerColor(index: speaker.colorIndex)
         let inkColor = KhuuTheme.speakerInk(index: speaker.colorIndex, colorScheme)
         let isSelected = selectedSpeakerId == speaker.speakerId
-
-        let statusText: String = {
-            switch speaker.voiceStatus {
-            case .cloned: return copy.gathering.voiceStatusCloned
-            case .cloning: return copy.gathering.matchingVoice
-            case .preset: return copy.gathering.distinctVoice
-            case .failed: return copy.gathering.voiceFailed
-            }
-        }()
-
-        let statusColor: Color = {
-            switch speaker.voiceStatus {
-            case .cloned: return KhuuTheme.successText(colorScheme)
-            case .cloning: return KhuuTheme.violetText(colorScheme)
-            case .preset: return baseColor
-            case .failed: return KhuuTheme.dangerText(colorScheme)
-            }
-        }()
-
-        let dotColor: Color = {
-            switch speaker.voiceStatus {
-            case .cloned: return Tw.emerald500
-            case .failed: return KhuuTheme.dangerText(colorScheme)
-            case .cloning: return Tw.violet600
-            case .preset: return baseColor
-            }
-        }()
+        let presentation = voiceStatusPresentation(speaker.voiceStatus, baseColor: baseColor)
+        let statusText = presentation.label
+        let statusColor = presentation.statusColor
+        let dotColor = presentation.dotColor
 
         return Button {
             onSelectSpeaker(speaker)
