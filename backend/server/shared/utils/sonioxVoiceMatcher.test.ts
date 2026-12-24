@@ -11,6 +11,7 @@ import {
   matchSonioxPresetVoice,
   resolveDefaultAmericanSonioxVoice,
   resolveStarterMatchedSonioxVoice,
+  type MatchedSonioxPresetVoice,
   type VoiceAcousticProfile,
 } from './sonioxVoiceMatcher.ts';
 
@@ -592,4 +593,504 @@ test('FaceToFacePresetVoiceMatcher locks distinct preset voices once enough spee
   assert.equal(capped.newlyMatched, true);
   assert.ok(capped.voiceId);
   assert.ok(capped.profile && capped.profile.voicedDurationMs <= 6600);
+});
+
+function vmChunk(id: string, body: Buffer, declaredSize = body.length): Buffer {
+  const header = Buffer.alloc(8);
+  header.write(id, 0, 'ascii');
+  header.writeUInt32LE(declaredSize, 4);
+  const pad = declaredSize % 2 === 1 ? Buffer.from([0]) : Buffer.alloc(0);
+  return Buffer.concat([header, body, pad]);
+}
+
+function vmRiff(...chunks: Buffer[]): Buffer {
+  const payload = Buffer.concat(chunks);
+  const header = Buffer.alloc(12);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(4 + payload.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  return Buffer.concat([header, payload]);
+}
+
+function vmFmtBody(
+  sampleRate: number,
+  channels = 1,
+  bits = 16,
+  format = 1
+): Buffer {
+  const body = Buffer.alloc(16);
+  body.writeUInt16LE(format, 0);
+  body.writeUInt16LE(channels, 2);
+  body.writeUInt32LE(sampleRate, 4);
+  body.writeUInt32LE(sampleRate * channels * 2, 8);
+  body.writeUInt16LE(channels * 2, 12);
+  body.writeUInt16LE(bits, 14);
+  return body;
+}
+
+function vmExtensibleFmtBody(params: {
+  sampleRate: number;
+  channels: number;
+  bits: number;
+  size?: number;
+  subformatHex?: string;
+}): Buffer {
+  const size = params.size ?? 40;
+  const body = Buffer.alloc(size);
+  if (size >= 16) {
+    body.writeUInt16LE(0xfffe, 0);
+    body.writeUInt16LE(params.channels, 2);
+    body.writeUInt32LE(params.sampleRate, 4);
+    body.writeUInt32LE(params.sampleRate * Math.max(1, params.channels) * 2, 8);
+    body.writeUInt16LE(Math.max(2, params.channels * 2), 12);
+    body.writeUInt16LE(params.bits, 14);
+  }
+  if (size >= 18) body.writeUInt16LE(22, 16);
+  if (size >= 20) body.writeUInt16LE(params.bits, 18);
+  if (size >= 24) body.writeUInt32LE(0x4, 20);
+  if (size >= 40) {
+    Buffer.from(
+      params.subformatHex ?? '0100000000001000800000aa00389b71',
+      'hex'
+    ).copy(body, 24);
+  }
+  return body;
+}
+
+function makeStereoFromMono(mono: Buffer): Buffer {
+  const frames = mono.byteLength / 2;
+  const stereo = Buffer.alloc(frames * 4);
+  for (let i = 0; i < frames; i++) {
+    const sample = mono.readInt16LE(i * 2);
+    stereo.writeInt16LE(sample, i * 4);
+    stereo.writeInt16LE(sample, i * 4 + 2);
+  }
+  return stereo;
+}
+
+test('extractVoiceAcousticProfileFromWav handles out-of-order, truncated, odd, stereo-partial, and extensible invalid WAVs', () => {
+  const pcm400 = synthVoicedPcm16(130, 400, 16000);
+  const baseProfile = extractVoiceAcousticProfile(pcm400, 16000);
+  assert.ok(baseProfile);
+
+  // data-before-fmt returns null (scanner breaks on first data chunk before fmt is seen)
+  const fmtChunk = vmChunk('fmt ', vmFmtBody(16000));
+  const dataChunk = vmChunk('data', pcm400);
+  const dataFirstWav = vmRiff(dataChunk, fmtChunk);
+  assert.equal(extractVoiceAcousticProfileFromWav(dataFirstWav), null);
+
+  // fmt chunk declaring <16 bytes is rejected even though the total buffer is >=44 bytes
+  const shortFmtWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000), 8),
+    vmChunk('data', pcm400)
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(shortFmtWav), null);
+
+  // fmt chunk placed near the end with fewer than 16 physically available bytes -> null
+  const lateShortFmtWav = vmRiff(
+    vmChunk('JUNK', Buffer.alloc(20, 1)),
+    Buffer.concat([
+      Buffer.from('fmt ', 'ascii'),
+      Buffer.from([16, 0, 0, 0]),
+      Buffer.alloc(6, 0),
+    ])
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(lateShortFmtWav), null);
+
+  // data chunk declaring huge size uses all available truncated bytes (even-aligned)
+  const truncatedDataHeader = Buffer.alloc(44);
+  truncatedDataHeader.write('RIFF', 0, 'ascii');
+  truncatedDataHeader.writeUInt32LE(36 + pcm400.byteLength, 4);
+  truncatedDataHeader.write('WAVE', 8, 'ascii');
+  truncatedDataHeader.write('fmt ', 12, 'ascii');
+  truncatedDataHeader.writeUInt32LE(16, 16);
+  vmFmtBody(16000).copy(truncatedDataHeader, 20);
+  truncatedDataHeader.write('data', 36, 'ascii');
+  truncatedDataHeader.writeUInt32LE(999999, 40);
+  const truncatedHugeDataWav = Buffer.concat([truncatedDataHeader, pcm400]);
+  const fromHugeData = extractVoiceAcousticProfileFromWav(truncatedHugeDataWav);
+  assert.deepEqual(fromHugeData, baseProfile);
+
+  // Truncated data body of 1 byte (<2) returns null
+  const oneByteDataWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    Buffer.concat([Buffer.from('data', 'ascii'), Buffer.from([1, 0, 0, 0, 0x7f])])
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(oneByteDataWav), null);
+
+  // Odd data byte count trims the final byte and matches the even-length profile
+  const oddDataWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('data', Buffer.concat([pcm400, Buffer.from([0x7f])]))
+  );
+  assert.deepEqual(extractVoiceAcousticProfileFromWav(oddDataWav), baseProfile);
+
+  // Stereo with an extra half-frame (2 bytes) ignores the trailing partial frame
+  const mono440 = synthVoicedPcm16(210, 400, 16000);
+  const stereoBase = makeStereoFromMono(mono440);
+  const stereoProfile = extractVoiceAcousticProfileFromWav(
+    vmRiff(vmChunk('fmt ', vmFmtBody(16000, 2)), vmChunk('data', stereoBase))
+  );
+  const stereoOddHalf = extractVoiceAcousticProfileFromWav(
+    vmRiff(
+      vmChunk('fmt ', vmFmtBody(16000, 2)),
+      vmChunk('data', Buffer.concat([stereoBase, Buffer.from([0x11, 0x22])]))
+    )
+  );
+  assert.ok(stereoProfile);
+  assert.deepEqual(stereoOddHalf, stereoProfile);
+  // Stereo data with less than one full frame (2 bytes) -> frameCount 0 -> null
+  assert.equal(
+    extractVoiceAcousticProfileFromWav(
+      vmRiff(vmChunk('fmt ', vmFmtBody(16000, 2)), vmChunk('data', Buffer.from([1, 2])))
+    ),
+    null
+  );
+
+  // WAVE_FORMAT_EXTENSIBLE invalid channels/bits or too-short extensible fmt -> null
+  for (const bad of [
+    { channels: 0, bits: 16 },
+    { channels: 3, bits: 16 },
+    { channels: 1, bits: 8 },
+    { channels: 1, bits: 24 },
+    { channels: 2, bits: 24 },
+  ]) {
+    const badExt = vmRiff(
+      vmChunk(
+        'fmt ',
+        vmExtensibleFmtBody({
+          sampleRate: 16000,
+          channels: bad.channels,
+          bits: bad.bits,
+        })
+      ),
+      vmChunk('data', pcm400)
+    );
+    assert.equal(
+      extractVoiceAcousticProfileFromWav(badExt),
+      null,
+      `expected null for extensible channels=${bad.channels} bits=${bad.bits}`
+    );
+  }
+  const shortExtensible = vmRiff(
+    vmChunk(
+      'fmt ',
+      vmExtensibleFmtBody({ sampleRate: 16000, channels: 1, bits: 16, size: 24 })
+    ),
+    vmChunk('data', pcm400)
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(shortExtensible), null);
+
+  // Non-extensible invalid channel count / bit depth / sample rate / format -> null
+  for (const badFmt of [
+    vmFmtBody(16000, 0, 16, 1),
+    vmFmtBody(16000, 3, 16, 1),
+    vmFmtBody(16000, 1, 8, 1),
+    vmFmtBody(16000, 1, 24, 1),
+    vmFmtBody(3999, 1, 16, 1),
+    vmFmtBody(16000, 1, 16, 3),
+  ]) {
+    const wav = vmRiff(vmChunk('fmt ', badFmt), vmChunk('data', pcm400));
+    assert.equal(extractVoiceAcousticProfileFromWav(wav), null);
+  }
+});
+
+test('extractVoiceAcousticProfileFromWav scans unknown padded chunks, breaks on zero-size chunks, and uses last fmt/first data', () => {
+  const pcm = synthVoicedPcm16(140, 400, 16000);
+  const expected = extractVoiceAcousticProfile(pcm, 16000);
+  assert.ok(expected);
+
+  // Odd-sized unknown chunk before fmt/data is skipped with padding
+  const paddedChunkWav = vmRiff(
+    vmChunk('JUNK', Buffer.from('abcde'), 5),
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('data', pcm)
+  );
+  const paddedProfile = extractVoiceAcousticProfileFromWav(paddedChunkWav);
+  assert.deepEqual(paddedProfile, expected);
+
+  // Zero-size unknown chunk hits advance <= 0 guard and stops scan before fmt/data
+  const zeroChunkWav = vmRiff(
+    vmChunk('ZERO', Buffer.alloc(0), 0),
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('data', pcm)
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(zeroChunkWav), null);
+
+  // Multiple fmt chunks: later fmt overrides sample rate/channels/bits
+  const pcm8k = synthVoicedPcm16(130, 400, 8000);
+  const multiFmtWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('fmt ', vmFmtBody(8000)),
+    vmChunk('data', pcm8k)
+  );
+  const multiFmtProfile = extractVoiceAcousticProfileFromWav(multiFmtWav);
+  assert.ok(multiFmtProfile);
+  assert.ok(Math.abs(multiFmtProfile.medianPitchHz - 130) < 6);
+
+  // Multiple data chunks: scanner breaks on first data chunk, so later data is ignored
+  const pcmHigh = synthVoicedPcm16(230, 400, 16000);
+  const multiDataWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('data', pcm),
+    vmChunk('data', pcmHigh)
+  );
+  const multiDataProfile = extractVoiceAcousticProfileFromWav(multiDataWav);
+  assert.ok(multiDataProfile);
+  assert.ok(Math.abs(multiDataProfile.medianPitchHz - 140) < 6);
+
+  // First data chunk with 1 byte still breaks scan and returns null despite second valid data
+  const tinyFirstDataWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    vmChunk('data', Buffer.from([1])),
+    vmChunk('data', pcm)
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(tinyFirstDataWav), null);
+
+  // Trailing partial data chunk header (<8 bytes) never yields a data chunk
+  const partialHeaderWav = vmRiff(
+    vmChunk('fmt ', vmFmtBody(16000)),
+    Buffer.from('data', 'ascii')
+  );
+  assert.equal(extractVoiceAcousticProfileFromWav(partialHeaderWav), null);
+});
+
+test('matchSonioxPresetVoice pitch band boundaries 114/138/192/225 and energy thresholds 2.5/1.2/1800/1000/0.35', () => {
+  const baseAcoustics = {
+    pitchSpreadSemitones: 0.4,
+    voicedRms: 0.1,
+    voicedRatio: 0.7,
+    spectralBrightness: 500,
+    voicedDurationMs: 2000,
+  };
+
+  // Male pitch band: <114 low, <=138 mid, >138 high
+  const maleCases: Array<{ hz: number; band: 'low' | 'mid' | 'high'; voiceId: string }> = [
+    { hz: 113.999, band: 'low', voiceId: 'Nathan' },
+    { hz: 114, band: 'mid', voiceId: 'Logan' },
+    { hz: 138, band: 'mid', voiceId: 'Logan' },
+    { hz: 138.001, band: 'high', voiceId: 'Shane' },
+  ];
+  for (const c of maleCases) {
+    const matched = matchSonioxPresetVoice({
+      gender: 'male',
+      sourceLang: 'en',
+      acoustics: profile({ ...baseAcoustics, medianPitchHz: c.hz }),
+    });
+    assert.equal(matched.pitchBand, c.band, `male band at ${c.hz}`);
+    assert.equal(matched.voiceId, c.voiceId, `male voice at ${c.hz}`);
+  }
+
+  // Female pitch band: <192 low, <=225 mid, >225 high
+  const femaleCases: Array<{ hz: number; band: 'low' | 'mid' | 'high'; voiceId: string }> = [
+    { hz: 191.999, band: 'low', voiceId: 'Juliet' },
+    { hz: 192, band: 'mid', voiceId: 'Grace' },
+    { hz: 225, band: 'mid', voiceId: 'Grace' },
+  ];
+  for (const c of femaleCases) {
+    const matched = matchSonioxPresetVoice({
+      gender: 'female',
+      sourceLang: 'en',
+      acoustics: profile({ ...baseAcoustics, medianPitchHz: c.hz }),
+    });
+    assert.equal(matched.pitchBand, c.band, `female band at ${c.hz}`);
+    assert.equal(matched.voiceId, c.voiceId, `female voice at ${c.hz}`);
+  }
+  // At high pitch with calm energy the mid/calm candidate ties high/bright and
+  // wins on catalog order; with bright energy the high band clearly wins.
+  const highCalmTie = matchSonioxPresetVoice({
+    gender: 'female',
+    sourceLang: 'en',
+    acoustics: profile({ ...baseAcoustics, medianPitchHz: 225.001 }),
+  });
+  assert.equal(highCalmTie.pitchBand, 'mid');
+  assert.equal(highCalmTie.voiceId, 'Grace');
+  for (const c of [
+    { hz: 225, band: 'mid' as const, voiceId: 'Brooke' },
+    { hz: 225.001, band: 'high' as const, voiceId: 'Nora' },
+  ]) {
+    const matched = matchSonioxPresetVoice({
+      gender: 'female',
+      sourceLang: 'en',
+      acoustics: profile({
+        ...baseAcoustics,
+        medianPitchHz: c.hz,
+        pitchSpreadSemitones: 2.5,
+        spectralBrightness: 1800,
+      }),
+    });
+    assert.equal(matched.pitchBand, c.band, `bright female band at ${c.hz}`);
+    assert.equal(matched.voiceId, c.voiceId, `bright female voice at ${c.hz}`);
+  }
+
+  const midEnergyVoice = (
+    overrides: Partial<VoiceAcousticProfile>
+  ): MatchedSonioxPresetVoice =>
+    matchSonioxPresetVoice({
+      gender: 'female',
+      sourceLang: 'en',
+      acoustics: profile({
+        medianPitchHz: 200,
+        pitchSpreadSemitones: 0.4,
+        spectralBrightness: 500,
+        voicedRatio: 0.7,
+        ...overrides,
+      }),
+    });
+
+  // spread threshold 2.5
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 2.5, spectralBrightness: 500 }).energy,
+    'bright'
+  );
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 2.499, spectralBrightness: 500 }).energy,
+    'balanced'
+  );
+  // spread threshold 1.2
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 1.2, spectralBrightness: 500 }).energy,
+    'balanced'
+  );
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 1.199, spectralBrightness: 500 }).energy,
+    'calm'
+  );
+  // brightness threshold 1800
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 0.4, spectralBrightness: 1800 }).energy,
+    'bright'
+  );
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 0.4, spectralBrightness: 1799 }).energy,
+    'balanced'
+  );
+  // brightness threshold 1000
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 0.4, spectralBrightness: 1000 }).energy,
+    'balanced'
+  );
+  assert.equal(
+    midEnergyVoice({ pitchSpreadSemitones: 0.4, spectralBrightness: 999 }).energy,
+    'calm'
+  );
+  // voicedRatio threshold 0.35 (strict < reduces score by 1)
+  assert.equal(
+    midEnergyVoice({
+      pitchSpreadSemitones: 1.2,
+      spectralBrightness: 1000,
+      voicedRatio: 0.35,
+    }).energy,
+    'bright'
+  );
+  const lowRatio = midEnergyVoice({
+    pitchSpreadSemitones: 1.2,
+    spectralBrightness: 1000,
+    voicedRatio: 0.3499,
+  });
+  assert.equal(lowRatio.energy, 'balanced');
+  assert.equal(lowRatio.voiceId, 'Hazel');
+
+  // Invalid acoustics fall back to no-acoustics starter
+  assert.equal(
+    matchSonioxPresetVoice({
+      gender: 'male',
+      sourceLang: 'th',
+      acoustics: profile({ medianPitchHz: 0 }),
+    }).voiceId,
+    'Bayu'
+  );
+  assert.equal(
+    matchSonioxPresetVoice({
+      gender: 'male',
+      sourceLang: 'th',
+      acoustics: profile({ medianPitchHz: Number.NaN }),
+    }).voiceId,
+    'Bayu'
+  );
+});
+
+test('FaceToFacePresetVoiceMatcher resets on sample-rate switch, rejects <400ms voiced speech without locking, and trims odd-capacity noise halfway', () => {
+  // Sample-rate switch clears accumulated audio, so 700ms@16k + 700ms@8k is still below 1000ms;
+  // only the next 700ms@8k triggers a match.
+  const matcher = new FaceToFacePresetVoiceMatcher({ matchMinSpeechMs: 1000 });
+  const first = matcher.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 700, 16000),
+    16000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(first.newlyMatched, false);
+  const switched = matcher.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 700, 8000),
+    8000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(switched.newlyMatched, false);
+  assert.equal(matcher.getMatchedVoice('f2f-partner'), undefined);
+  const matched = matcher.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 700, 8000),
+    8000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(matched.newlyMatched, true);
+  assert.ok(matched.voiceId);
+  assert.ok(matched.profile && matched.profile.voicedDurationMs >= 400);
+
+  // Short voiced blip (<400ms voiced duration) never locks; retry with more speech matches
+  const shortVoiced = new FaceToFacePresetVoiceMatcher({ matchMinSpeechMs: 250 });
+  const tooShort = shortVoiced.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 300, 16000),
+    16000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(tooShort.newlyMatched, false);
+  assert.ok(tooShort.profile);
+  assert.ok(tooShort.profile.voicedDurationMs > 0);
+  assert.ok(tooShort.profile.voicedDurationMs < 400);
+  assert.equal(shortVoiced.getMatchedVoice('f2f-partner'), undefined);
+  const retried = shortVoiced.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 300, 16000),
+    16000,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(retried.newlyMatched, true);
+  assert.ok(retried.voiceId);
+  assert.equal(shortVoiced.getMatchedVoice('f2f-partner'), retried.voiceId);
+
+  // Exact-capacity noise at an odd sample rate (32002-byte buffer, odd half = 16001)
+  // trims floor(half)&~1 = 16000 bytes, keeping 16002 bytes so later voiced speech can lock.
+  const oddMatcher = new FaceToFacePresetVoiceMatcher({
+    matchMinSpeechMs: 500,
+    maxBufferedAudioMs: 1000,
+  });
+  const sampleRate = 16001;
+  const samples = 16001; // exactly 1000ms -> 32002 bytes
+  const noise = Buffer.alloc(samples * 2);
+  let seed = 0x12345678;
+  for (let i = 0; i < samples; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const value = (((seed >>> 8) & 0xffffff) / 0x7fffff - 1) * 0.05;
+    noise.writeInt16LE(Math.round(value * 32767), i * 2);
+  }
+  const noiseResult = oddMatcher.recordSpeech('f2f-partner', noise, sampleRate, {
+    gender: 'male',
+    sourceLang: 'en',
+  });
+  assert.equal(noiseResult.newlyMatched, false);
+  assert.equal(oddMatcher.getMatchedVoice('f2f-partner'), undefined);
+  const voicedResult = oddMatcher.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 500, sampleRate),
+    sampleRate,
+    { gender: 'male', sourceLang: 'en' }
+  );
+  assert.equal(voicedResult.newlyMatched, true);
+  assert.ok(voicedResult.voiceId);
+  assert.ok(voicedResult.profile);
+  assert.ok(Math.abs(voicedResult.profile.medianPitchHz - 120) < 8);
 });

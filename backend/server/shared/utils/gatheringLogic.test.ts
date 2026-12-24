@@ -690,3 +690,380 @@ test('GatheringSpeakerRegistry retries a failed clone once on fresh speech then 
   assert.equal(singleAttempt.markCloneFailed('1'), true);
   assert.equal(singleAttempt.getProfile('1')?.voiceStatus, 'failed');
 });
+
+function synthDcOffsetPcm16(
+  durationMs: number,
+  sampleRate = 16000,
+  amplitude = 0.009
+): Buffer {
+  const numSamples = Math.round((durationMs / 1000) * sampleRate);
+  const buf = Buffer.alloc(numSamples * 2);
+  const value = Math.round(amplitude * 32768);
+  for (let i = 0; i < numSamples; i++) {
+    buf.writeInt16LE(value, i * 2);
+  }
+  return buf;
+}
+
+test('GatheringSpeakerRegistry voiceAutoMatch locks null-profile noisy speech and never rematches real voiced speech', () => {
+  const reg = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'en',
+  });
+
+  // 1800ms of DC offset noise at ~0.009 RMS passes the 0.008 speech-bearing gate but
+  // has zero centered RMS so extractVoiceAcousticProfile returns null.
+  const dc = synthDcOffsetPcm16(1800, 16000, 0.009);
+  const noisy = reg.recordSpeakerSpeech('1', dc, 16000);
+  assert.equal(noisy.profile.speechDurationMs, 1800);
+  assert.equal(noisy.profile.gender, 'neutral');
+  assert.equal(noisy.profile.estimatedPitchHz, undefined);
+  assert.equal(noisy.profile.sonioxVoiceName, 'Grace');
+  assert.equal(noisy.readyForClone, false);
+
+  // Even though no acoustic profile existed, presetMatched locked true; later clear
+  // voiced male speech updates pitch/gender but sonioxVoiceName stays stuck at Grace.
+  const voiced = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(120, 500, 16000),
+    16000
+  );
+  assert.equal(voiced.profile.gender, 'male');
+  assert.equal(voiced.profile.sonioxVoiceName, 'Grace');
+  assert.ok(
+    (GATHERING_GEMINI_MALE_VOICES as readonly string[]).includes(
+      voiced.profile.geminiVoiceName
+    )
+  );
+
+  // Control: without the earlier unvoiced chunk, the same male speech selects a male Soniox voice.
+  const control = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'en',
+  });
+  const controlVoiced = control.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(120, 500, 16000),
+    16000
+  );
+  assert.equal(controlVoiced.profile.gender, 'male');
+  assert.equal(controlVoiced.profile.sonioxVoiceName, 'Adrian');
+});
+
+test('GatheringSpeakerRegistry manual gender update with null acoustic profile locks starter voice for manual gender', () => {
+  const reg = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'en',
+  });
+  reg.recordSpeakerSpeech('1', synthDcOffsetPcm16(1800, 16000, 0.009), 16000);
+  assert.equal(reg.getProfile('1')?.gender, 'neutral');
+  assert.equal(reg.getProfile('1')?.sonioxVoiceName, 'Grace');
+
+  const updated = reg.applyUserUpdate('1', { gender: 'female' });
+  assert.equal(updated.gender, 'female');
+  // current neutral starter Grace is in the female pool, then forced matcher with null
+  // acoustics selects the female American starter Hazel and locks presetMatched=true.
+  assert.equal(updated.sonioxVoiceName, 'Hazel');
+  assert.equal(updated.sonioxVoiceName, 'Hazel');
+
+  const afterVoice = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(230, 1000, 16000),
+    16000
+  );
+  assert.equal(afterVoice.profile.gender, 'female');
+  assert.equal(afterVoice.profile.sonioxVoiceName, 'Hazel');
+});
+
+test('GatheringSpeakerRegistry changes pitch-inferred gender automatically while preserving presetMatched Soniox voice', () => {
+  const reg = new GatheringSpeakerRegistry({
+    voiceAutoMatch: true,
+    partnerLang: 'en',
+  });
+  const first = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(120, 2000, 16000),
+    16000
+  );
+  assert.equal(first.profile.gender, 'male');
+  const lockedSoniox = first.profile.sonioxVoiceName;
+  assert.ok(
+    (GATHERING_SONIOX_MALE_VOICES as readonly string[]).includes(lockedSoniox)
+  );
+
+  // First female chunk makes rolling pitch median [120, 230] -> 175 => neutral
+  const mid = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(230, 1000, 16000),
+    16000
+  );
+  assert.equal(mid.profile.gender, 'neutral');
+  assert.equal(mid.profile.sonioxVoiceName, lockedSoniox);
+
+  // Second female chunk makes median 230 => female; Soniox voice stays locked
+  const female = reg.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(230, 1000, 16000),
+    16000
+  );
+  assert.equal(female.profile.gender, 'female');
+  assert.equal(female.profile.sonioxVoiceName, lockedSoniox);
+  assert.ok(
+    (GATHERING_GEMINI_FEMALE_VOICES as readonly string[]).includes(
+      female.profile.geminiVoiceName
+    )
+  );
+});
+
+test('GatheringSpeakerRegistry markCloned/markCloneFailed do not require cloning status and interact with clone caps', () => {
+  // markCloned on fresh preset speaker succeeds without markCloning
+  const reg = new GatheringSpeakerRegistry();
+  reg.ensureSpeaker('1');
+  assert.equal(reg.markCloned('1', '  voice-fresh  '), true);
+  assert.equal(reg.getProfile('1')?.voiceStatus, 'cloned');
+  assert.equal(reg.getProfile('1')?.clonedVoiceId, 'voice-fresh');
+  // Re-marking an already-cloned speaker with a new voice also succeeds while cap allows
+  assert.equal(reg.markCloned('1', 'voice-replaced'), true);
+  assert.equal(reg.getProfile('1')?.clonedVoiceId, 'voice-replaced');
+  // Blank voice id rejected without changing state; unknown speaker rejected
+  assert.equal(reg.markCloned('1', '   '), false);
+  assert.equal(reg.getProfile('1')?.clonedVoiceId, 'voice-replaced');
+  assert.equal(reg.markCloned('missing', 'voice-x'), false);
+  assert.equal(reg.markCloneFailed('missing'), false);
+
+  // markCloneFailed on preset increments attempts and transitions preset->failed at 2
+  const presetReg = new GatheringSpeakerRegistry();
+  presetReg.ensureSpeaker('1');
+  assert.equal(presetReg.markCloneFailed('1'), true);
+  assert.equal(presetReg.getProfile('1')?.voiceStatus, 'preset');
+  assert.equal(presetReg.getProfile('1')?.clonedVoiceId, undefined);
+  assert.equal(presetReg.markCloneFailed('1'), true);
+  assert.equal(presetReg.getProfile('1')?.voiceStatus, 'failed');
+  assert.equal(presetReg.markCloneFailed('1'), true);
+  assert.equal(presetReg.getProfile('1')?.voiceStatus, 'failed');
+
+  // maxCloneAttempts=1 fails immediately even from preset
+  const oneAttempt = new GatheringSpeakerRegistry({ maxCloneAttempts: 1 });
+  oneAttempt.ensureSpeaker('1');
+  assert.equal(oneAttempt.markCloneFailed('1'), true);
+  assert.equal(oneAttempt.getProfile('1')?.voiceStatus, 'failed');
+
+  // markCloneFailed on a cloned speaker clears clonedVoiceId and reverts to preset/failed
+  const clonedFail = new GatheringSpeakerRegistry();
+  clonedFail.ensureSpeaker('1');
+  assert.equal(clonedFail.markCloned('1', 'voice-1'), true);
+  assert.equal(clonedFail.markCloneFailed('1'), true);
+  assert.equal(clonedFail.getProfile('1')?.voiceStatus, 'preset');
+  assert.equal(clonedFail.getProfile('1')?.clonedVoiceId, undefined);
+  assert.equal(clonedFail.markCloneFailed('1'), true);
+  assert.equal(clonedFail.getProfile('1')?.voiceStatus, 'failed');
+  // markCloned from failed revives to cloned when cap allows (no status guard)
+  assert.equal(clonedFail.markCloned('1', 'voice-revived'), true);
+  assert.equal(clonedFail.getProfile('1')?.voiceStatus, 'cloned');
+  assert.equal(clonedFail.getProfile('1')?.clonedVoiceId, 'voice-revived');
+
+  // markCloning after failed retry with default 2 attempts
+  const retryReg = new GatheringSpeakerRegistry({ cloneMinSpeechMs: 500 });
+  retryReg.ensureSpeaker('1');
+  assert.equal(retryReg.markCloning('1'), true);
+  assert.equal(retryReg.markCloneFailed('1'), true);
+  assert.equal(retryReg.getProfile('1')?.voiceStatus, 'preset');
+  assert.equal(retryReg.markCloning('1'), true);
+  assert.equal(retryReg.getProfile('1')?.voiceStatus, 'cloning');
+  assert.equal(retryReg.markCloneFailed('1'), true);
+  assert.equal(retryReg.getProfile('1')?.voiceStatus, 'failed');
+  assert.equal(retryReg.markCloning('1'), false);
+
+  // Clone cap interaction: maxClonedSpeakers=1
+  const capped = new GatheringSpeakerRegistry({ maxClonedSpeakers: 1 });
+  capped.ensureSpeaker('1');
+  capped.ensureSpeaker('2');
+  assert.equal(capped.markCloning('1'), true);
+  assert.equal(capped.markCloned('1', 'v1'), true);
+  // Speaker 2 cannot start cloning or jump straight to cloned due to cap
+  assert.equal(capped.markCloning('2'), false);
+  assert.equal(capped.markCloned('2', 'v2'), false);
+  assert.equal(capped.getProfile('2')?.voiceStatus, 'preset');
+  // markCloneFailed ignores cap/status and still returns true
+  assert.equal(capped.markCloneFailed('2'), true);
+  assert.equal(capped.getProfile('2')?.voiceStatus, 'preset');
+  // Already-cloned speaker 1 can replace its own voice despite full cap (self excluded)
+  assert.equal(capped.markCloned('1', 'v1b'), true);
+  assert.equal(capped.getProfile('1')?.clonedVoiceId, 'v1b');
+  // Failing speaker 1 releases the active clone slot so speaker 2 can clone
+  assert.equal(capped.markCloneFailed('1'), true);
+  assert.equal(capped.markCloning('2'), true);
+  assert.equal(capped.markCloned('2', 'v2'), true);
+
+  // maxClonedSpeakers=0 blocks markCloning and markCloned but not markCloneFailed
+  const zeroCap = new GatheringSpeakerRegistry({ maxClonedSpeakers: 0 });
+  zeroCap.ensureSpeaker('1');
+  assert.equal(zeroCap.markCloning('1'), false);
+  assert.equal(zeroCap.markCloned('1', 'v0'), false);
+  const speech = zeroCap.recordSpeakerSpeech(
+    '1',
+    synthVoicedPcm16(120, 5000, 16000),
+    16000
+  );
+  assert.equal(speech.readyForClone, false);
+  assert.deepEqual(zeroCap.getCloneReadySpeakers(), []);
+  assert.equal(zeroCap.markCloneFailed('1'), true);
+  assert.equal(zeroCap.getProfile('1')?.voiceStatus, 'preset');
+  assert.equal(zeroCap.markCloneFailed('1'), true);
+  assert.equal(zeroCap.getProfile('1')?.voiceStatus, 'failed');
+  assert.equal(zeroCap.markCloning('1'), false);
+});
+
+test('SpeakerPcmRingBuffer trims fractional-ms heads, ignores odd bytes, and rejects invalid/negative ranges', () => {
+  const ring = new SpeakerPcmRingBuffer({ maxDurationMs: 100.3, sampleRate: 16000 });
+  // 6401 bytes -> trailing odd byte ignored, 6400 bytes = 200ms @16k
+  ring.pushPcm(Buffer.alloc(6401, 5));
+  assert.equal(ring.totalAudioMs, 200);
+  // cutoff 99.7ms -> trimSamples floor(1595.2)=1595 -> 3190 bytes trimmed
+  const trimmed = ring.extractCleanRange(99.6875, 200);
+  assert.equal(trimmed.pcm.byteLength, 3210);
+  assert.equal(trimmed.durationMs, 100.3125);
+  assert.equal(trimmed.pcm[0], 5);
+  // Head starts at 99.6875ms now; earlier ranges return empty
+  assert.equal(ring.extractCleanRange(0, 99.6875).durationMs, 0);
+  const slice = ring.extractCleanRange(99.6875, 100);
+  assert.equal(slice.pcm.byteLength, 10);
+  assert.equal(slice.durationMs, 0.3125);
+
+  // Multiple chunks: old chunks dropped entirely, fractional head of retained chunk trimmed
+  const multi = new SpeakerPcmRingBuffer({ maxDurationMs: 5, sampleRate: 16000 });
+  multi.pushPcm(Buffer.alloc(100, 1)); // 3.125ms
+  multi.pushPcm(Buffer.alloc(100, 2)); // 3.125ms -> total 6.25ms
+  multi.pushPcm(Buffer.alloc(200, 3)); // 6.25ms -> total 12.5ms; cutoff 7.5ms
+  assert.equal(multi.totalAudioMs, 12.5);
+  const retained = multi.extractCleanRange(0, 100);
+  assert.equal(retained.pcm.byteLength, 160); // 80 samples = 5ms
+  assert.equal(retained.durationMs, 5);
+  assert.equal(retained.pcm.every((b) => b === 3), true);
+
+  // Odd byte input trims to even bytes; sub-2-byte pushes are ignored
+  const odd = new SpeakerPcmRingBuffer({ maxDurationMs: 1000, sampleRate: 16000 });
+  odd.pushPcm(Buffer.alloc(5, 7));
+  assert.equal(odd.totalAudioMs, 0.125);
+  odd.pushPcm(Buffer.alloc(1, 9));
+  odd.pushPcm(Buffer.alloc(0));
+  assert.equal(odd.totalAudioMs, 0.125);
+  const oddExtract = odd.extractCleanRange(0, 0.125);
+  assert.equal(oddExtract.pcm.byteLength, 4);
+  assert.equal(oddExtract.durationMs, 0.125);
+
+  // Negative start with positive end slices from the beginning; reversed/equal/invalid ranges empty
+  const negatives = new SpeakerPcmRingBuffer({ maxDurationMs: 1000, sampleRate: 16000 });
+  negatives.pushPcm(Buffer.alloc(16000, 9)); // 500ms
+  const negStart = negatives.extractCleanRange(-50, 100);
+  assert.equal(negStart.durationMs, 100);
+  assert.equal(negStart.pcm.byteLength, 3200);
+  assert.equal(negStart.pcm[0], 9);
+  assert.equal(negatives.extractCleanRange(100, 100).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(200, 100).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(-100, -50).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(Number.NaN, 100).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(0, Number.POSITIVE_INFINITY).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(Number.NEGATIVE_INFINITY, 100).durationMs, 0);
+  assert.equal(negatives.extractCleanRange(0, 0).durationMs, 0);
+});
+
+test('FaceToFaceVoiceCloneTracker resets pending enrollment on sample-rate switch and handles full-buffer zero takeBytes', () => {
+  // Sample-rate switch clears old 16k buffered audio and clears pending enrollment
+  const tracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 1000 });
+  const first16k = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 1000, 16000),
+    16000
+  );
+  assert.equal(first16k.readyForClone, true);
+  assert.equal(tracker.getPendingCloneSlots().length, 1);
+  assert.equal(tracker.getPendingCloneSlots()[0]?.enrollmentPcm.byteLength, 32000);
+
+  // Rate switch resets bufferedBytes and pendingEnrollmentPcm; 100ms @8k stays below threshold
+  const switched = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 100, 8000),
+    8000
+  );
+  assert.equal(switched.readyForClone, false);
+  assert.equal(switched.sampleRate, 8000);
+  assert.deepEqual(tracker.getPendingCloneSlots(), []);
+
+  // Add 900ms @8k -> total 1000ms @8k -> ready with 8k enrollment (16000 bytes)
+  const completed = tracker.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 900, 8000),
+    8000
+  );
+  assert.equal(completed.readyForClone, true);
+  assert.equal(completed.sampleRate, 8000);
+  assert.equal(completed.enrollmentPcm?.byteLength, 16000);
+  assert.equal(tracker.getPendingCloneSlots()[0]?.enrollmentPcm.byteLength, 16000);
+
+  // 16k chunk followed by 8k chunk must NOT combine: first 600ms@16k cleared by switch,
+  // then 600ms@8k still below 1000ms until a second 8k chunk arrives.
+  const switchTracker = new FaceToFaceVoiceCloneTracker({ cloneMinSpeechMs: 1000 });
+  assert.equal(
+    switchTracker.recordSpeech(
+      'f2f-th',
+      synthVoicedPcm16(220, 600, 16000),
+      16000
+    ).readyForClone,
+    false
+  );
+  const first8k = switchTracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 600, 8000),
+    8000
+  );
+  assert.equal(first8k.readyForClone, false);
+  assert.equal(first8k.sampleRate, 8000);
+  const second8k = switchTracker.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 600, 8000),
+    8000
+  );
+  assert.equal(second8k.readyForClone, true);
+  assert.equal(second8k.enrollmentPcm?.byteLength, 19200);
+
+  // At exact buffer capacity, takeBytes is 0 on further speech; preset still reports ready
+  // with capped enrollment PCM and no buffer growth.
+  const capped = new FaceToFaceVoiceCloneTracker({
+    cloneMinSpeechMs: 1000,
+    cloneMaxAudioMs: 1000,
+  });
+  const capFirst = capped.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 1000, 16000),
+    16000
+  );
+  assert.equal(capFirst.readyForClone, true);
+  assert.equal(capFirst.enrollmentPcm?.byteLength, 32000);
+  const capSecond = capped.recordSpeech(
+    'f2f-partner',
+    synthVoicedPcm16(120, 500, 16000),
+    16000
+  );
+  assert.equal(capSecond.readyForClone, true);
+  assert.equal(capSecond.enrollmentPcm?.byteLength, 32000);
+  assert.equal(capped.getPendingCloneSlots()[0]?.enrollmentPcm.byteLength, 32000);
+
+  // Capacity below minSpeechMs: zero takeBytes prevents ever reaching clone threshold
+  const starved = new FaceToFaceVoiceCloneTracker({
+    cloneMinSpeechMs: 2000,
+    cloneMaxAudioMs: 1000,
+  });
+  assert.equal(
+    starved.recordSpeech('f2f-th', synthVoicedPcm16(220, 1000, 16000), 16000)
+      .readyForClone,
+    false
+  );
+  const stillStarved = starved.recordSpeech(
+    'f2f-th',
+    synthVoicedPcm16(220, 1000, 16000),
+    16000
+  );
+  assert.equal(stillStarved.readyForClone, false);
+  assert.deepEqual(starved.getPendingCloneSlots(), []);
+});

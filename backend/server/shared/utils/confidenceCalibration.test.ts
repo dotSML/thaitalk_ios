@@ -368,3 +368,377 @@ test('computeSpeakingRate excludes Thai combining vowel/tone marks from syllable
   // 10 base Thai chars (not 20 raw codepoints) / 3.5 = 2.857 syllables / 2s -> 57 WPM eq.
   assert.equal(rate.wpm, 57);
 });
+
+test('extractUncertainSpans skips whitespace-only tokens and applies exact tight-connector vs space merge classes', () => {
+  assert.deepEqual(
+    extractUncertainSpans(
+      [
+        { text: '   ', calibratedConfidence: 0.1 },
+        { text: '\t', calibratedConfidence: 0.1 },
+      ],
+      'en'
+    ),
+    []
+  );
+
+  // Whitespace-only tokens inside the stream are preserved in offsets/gaps; same-class
+  // space-separated uncertain groups merge (and keep the original internal spacing!)
+  const spaced = extractUncertainSpans(
+    [
+      { text: '\t ', calibratedConfidence: 0.99 },
+      { text: 'bad', calibratedConfidence: 0.4 },
+      { text: '  ', calibratedConfidence: 0.99 },
+      { text: '', calibratedConfidence: 0.1 },
+      { text: 'worse', calibratedConfidence: 0.4 },
+    ],
+    'en'
+  );
+  assert.equal(spaced.length, 1);
+  assert.equal(spaced[0]?.text, 'bad  worse');
+  assert.equal(spaced[0]?.start, 2);
+  assert.equal(spaced[0]?.end, 12);
+  assert.ok(Math.abs((spaced[0]?.confidence ?? 0) - 0.4) < 1e-12);
+
+  // Tight connector char class: - / : . , ฿ $ € all merge adjacent uncertain groups.
+  // Thai words on both sides force distinct groups so the gap classifier is exercised.
+  for (const sep of ['-', '/', ':', '.', ',', '฿', '$', '€']) {
+    const spans = extractUncertainSpans(
+      [
+        { text: 'ไป', calibratedConfidence: 0.4 },
+        { text: sep, calibratedConfidence: 0.99 },
+        { text: 'กิน', calibratedConfidence: 0.4 },
+      ],
+      'th'
+    );
+    assert.equal(spans.length, 1, `Expected merge across "${sep}"`);
+    assert.equal(spans[0]?.text, `ไป${sep}กิน`);
+  }
+
+  // Other punctuation does NOT merge; whitespace-wrapped connectors do NOT merge either
+  for (const sep of ['!', '_', '?', '£', '¥', '%', '(', ')']) {
+    const spans = extractUncertainSpans(
+      [
+        { text: 'ไป', calibratedConfidence: 0.4 },
+        { text: sep, calibratedConfidence: 0.99 },
+        { text: 'กิน', calibratedConfidence: 0.4 },
+      ],
+      'th'
+    );
+    assert.equal(spans.length, 2, `Expected no merge across "${sep}"`);
+    assert.equal(spans[0]?.text, 'ไป');
+    assert.equal(spans[1]?.text, 'กิน');
+  }
+
+  for (const sep of [' - ', ' , ']) {
+    const spans = extractUncertainSpans(
+      [
+        { text: 'bad', calibratedConfidence: 0.4 },
+        { text: sep, calibratedConfidence: 0.99 },
+        { text: 'worse', calibratedConfidence: 0.4 },
+      ],
+      'en'
+    );
+    assert.equal(spans.length, 2, `Expected no merge across "${sep}"`);
+    assert.equal(spans[0]?.text, 'bad');
+    assert.equal(spans[1]?.text, 'worse');
+  }
+
+  // Space gap only merges when both groups share the same entity class; tight connector
+  // merges across entity classes and carries isEntityOrNumber onto the merged span.
+  const spaceMixed = extractUncertainSpans(
+    [
+      { text: 'bad', calibratedConfidence: 0.4 },
+      { text: ' ', calibratedConfidence: 0.99 },
+      { text: '500', calibratedConfidence: 0.6 },
+    ],
+    'en'
+  );
+  assert.equal(spaceMixed.length, 2);
+  assert.equal(spaceMixed[0]?.isEntityOrNumber, undefined);
+  assert.equal(spaceMixed[1]?.text, '500');
+  assert.equal(spaceMixed[1]?.isEntityOrNumber, true);
+
+  const connectorMixed = extractUncertainSpans(
+    [
+      { text: 'ไป', calibratedConfidence: 0.4 },
+      { text: '-', calibratedConfidence: 0.99 },
+      { text: '500', calibratedConfidence: 0.6 },
+    ],
+    'th'
+  );
+  assert.equal(connectorMixed.length, 1);
+  assert.equal(connectorMixed[0]?.text, 'ไป-500');
+  assert.equal(connectorMixed[0]?.isEntityOrNumber, true);
+});
+
+test('extractUncertainSpans custom thresholds, rawConfidence fallback, clamping, and invalid token language fallbacks', () => {
+  // Strict threshold comparison: exact boundary is NOT flagged.
+  assert.deepEqual(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: 0.58 }], 'en'),
+    []
+  );
+  assert.equal(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: 0.579 }], 'en').length,
+    1
+  );
+  // Custom ordinary threshold
+  assert.equal(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: 0.7 }], 'en', {
+      threshold: 0.8,
+    }).length,
+    1
+  );
+  // Entity threshold exact boundary and custom values
+  assert.deepEqual(
+    extractUncertainSpans([{ text: '500', calibratedConfidence: 0.68 }], 'en'),
+    []
+  );
+  assert.equal(
+    extractUncertainSpans([{ text: '500', calibratedConfidence: 0.679 }], 'en').length,
+    1
+  );
+  assert.deepEqual(
+    extractUncertainSpans([{ text: '500', calibratedConfidence: 0.65 }], 'en', {
+      entityThreshold: 0.65,
+    }),
+    []
+  );
+  assert.equal(
+    extractUncertainSpans([{ text: '500', calibratedConfidence: 0.65 }], 'en', {
+      entityThreshold: 0.66,
+    }).length,
+    1
+  );
+  // Non-finite threshold options fall back to defaults; infinite calibratedConfidence clamps
+  assert.equal(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: 0.5 }], 'en', {
+      threshold: Number.NaN,
+      entityThreshold: Number.POSITIVE_INFINITY,
+    }).length,
+    1
+  );
+  assert.equal(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: 5 }], 'en').length,
+    0
+  );
+  assert.equal(
+    extractUncertainSpans([{ text: 'word', calibratedConfidence: -5 }], 'en').length,
+    1
+  );
+
+  // rawConfidence fallback when confidence is missing or non-finite
+  const expectedEn = calibrateTokenConfidence(0.3, 'en');
+  const fromRaw = extractUncertainSpans(
+    [{ text: 'garbled', rawConfidence: 0.3 }],
+    'en'
+  );
+  assert.equal(fromRaw.length, 1);
+  assert.ok(Math.abs((fromRaw[0]?.confidence ?? 0) - expectedEn) < 1e-12);
+
+  for (const badConfidence of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    const spans = extractUncertainSpans(
+      [{ text: 'garbled', confidence: badConfidence, rawConfidence: 0.3 }],
+      'en'
+    );
+    assert.equal(spans.length, 1);
+    assert.ok(Math.abs((spans[0]?.confidence ?? 0) - expectedEn) < 1e-12);
+  }
+  // Valid confidence wins over rawConfidence
+  assert.deepEqual(
+    extractUncertainSpans(
+      [{ text: 'garbled', confidence: 0.95, rawConfidence: 0.3 }],
+      'en'
+    ),
+    []
+  );
+  // No valid numeric confidence at all -> no calibrated confidence -> no span
+  assert.deepEqual(
+    extractUncertainSpans(
+      [{ text: 'garbled', rawConfidence: Number.NaN }],
+      'en'
+    ),
+    []
+  );
+  // calibratedConfidence wins over raw/confidence; NaN falls back to raw/confidence
+  assert.equal(
+    extractUncertainSpans(
+      [{ text: 'garbled', calibratedConfidence: 0.4, confidence: 0.95 }],
+      'en'
+    )[0]?.confidence,
+    0.4
+  );
+  const nanCalibrated = extractUncertainSpans(
+    [{ text: 'garbled', calibratedConfidence: Number.NaN, confidence: 0.4 }],
+    'en'
+  );
+  assert.equal(nanCalibrated.length, 1);
+  assert.ok(
+    Math.abs(
+      (nanCalibrated[0]?.confidence ?? 0) -
+        calibrateTokenConfidence(0.4, 'en')
+    ) < 1e-12
+  );
+
+  // Explicit invalid token language tags keep their normalized tag (temp default 1.3)
+  // instead of falling back to session lang; Thai script still forces 'th'.
+  const raw = 0.55;
+  const invalidLangNonThai = extractUncertainSpans(
+    [{ text: 'garbled', confidence: raw, language: 'vi' }],
+    'en'
+  );
+  assert.equal(invalidLangNonThai.length, 1);
+  assert.ok(
+    Math.abs(
+      (invalidLangNonThai[0]?.confidence ?? 0) -
+        calibrateTokenConfidence(raw, 'vi')
+    ) < 1e-12
+  );
+  assert.notEqual(
+    calibrateTokenConfidence(raw, 'vi'),
+    calibrateTokenConfidence(raw, 'en')
+  );
+
+  const invalidLangThaiText = extractUncertainSpans(
+    [{ text: 'พารากอน', confidence: raw, language: 'vi' }],
+    'en'
+  );
+  assert.equal(invalidLangThaiText.length, 1);
+  assert.ok(
+    Math.abs(
+      (invalidLangThaiText[0]?.confidence ?? 0) -
+        calibrateTokenConfidence(raw, 'th')
+    ) < 1e-12
+  );
+
+  const upperEn = extractUncertainSpans(
+    [{ text: 'garbled', confidence: raw, language: ' EN ' }],
+    'th'
+  );
+  assert.equal(upperEn.length, 1);
+  assert.ok(
+    Math.abs(
+      (upperEn[0]?.confidence ?? 0) - calibrateTokenConfidence(raw, 'en')
+    ) < 1e-12
+  );
+
+  const missingLangUsesFallback = extractUncertainSpans(
+    [{ text: 'garbled', confidence: raw }],
+    'en'
+  );
+  assert.equal(missingLangUsesFallback.length, 1);
+  assert.ok(
+    Math.abs(
+      (missingLangUsesFallback[0]?.confidence ?? 0) -
+        calibrateTokenConfidence(raw, 'en')
+    ) < 1e-12
+  );
+});
+
+test('extractUncertainSpans Thai combining-mark-only continuation affects grouping/merge gap behavior', () => {
+  // Pure combining mark token is absorbed as a continuation of the preceding Thai group
+  // (no speech weight of its own) and remains a non-tight gap between uncertain words.
+  const withMark = extractUncertainSpans(
+    [
+      { text: 'ไป', calibratedConfidence: 0.4 },
+      { text: '่', calibratedConfidence: 0.4 },
+      { text: 'กิน', calibratedConfidence: 0.4 },
+    ],
+    'th'
+  );
+  assert.equal(withMark.length, 2);
+  assert.equal(withMark[0]?.text, 'ไป');
+  assert.equal(withMark[1]?.text, 'กิน');
+  assert.equal(withMark[0]?.end, 2);
+  assert.equal(withMark[1]?.start, 3);
+
+  // Contrast: a non-combining Thai vowel token has speech, becomes its own uncertain
+  // group, and adjacent zero-gap groups merge into a single span.
+  const withVowel = extractUncertainSpans(
+    [
+      { text: 'ไป', calibratedConfidence: 0.4 },
+      { text: 'า', calibratedConfidence: 0.4 },
+      { text: 'กิน', calibratedConfidence: 0.4 },
+    ],
+    'th'
+  );
+  assert.equal(withVowel.length, 1);
+  assert.equal(withVowel[0]?.text, 'ไปากิน');
+});
+
+test('computeSpeakingRate ignores reversed/NaN/punctuation timestamps, enforces exact 1200ms floor, and Thai ratio boundary', () => {
+  // Reversed, NaN, infinite, and punctuation-only timestamps yield null when no valid speech timestamps exist
+  assert.equal(
+    computeSpeakingRate(
+      [
+        { text: 'Hello', startMs: 1000, endMs: 500 },
+        { text: ' world', startMs: Number.NaN, endMs: 2000 },
+        { text: '!', startMs: 0, endMs: 5000 },
+        { text: ' there', startMs: 0, endMs: Number.POSITIVE_INFINITY },
+      ],
+      'en'
+    ),
+    null
+  );
+  assert.equal(computeSpeakingRate([], 'en'), null);
+  assert.equal(
+    computeSpeakingRate([{ text: '' }], 'en'),
+    null
+  );
+
+  // Reversed/NaN tokens are skipped for bounds while still contributing text; punctuation
+  // timestamps never extend duration.
+  const mixed = computeSpeakingRate(
+    [
+      { text: 'Hello', startMs: 1000, endMs: 500 },
+      { text: ' world', startMs: Number.NaN, endMs: 2000 },
+      { text: '!', startMs: 0, endMs: 50000 },
+      { text: ' there', startMs: 0, endMs: 1200 },
+    ],
+    'en'
+  );
+  assert.ok(mixed);
+  assert.equal(mixed.durationMs, 1200);
+  assert.equal(mixed.wpm, 150);
+  assert.equal(mixed.isFast, false);
+
+  // Exact 1200ms boundary (1199ms -> null, 1200ms -> accepted)
+  assert.equal(
+    computeSpeakingRate([{ text: 'Hello world', startMs: 0, endMs: 1199 }], 'en'),
+    null
+  );
+  assert.deepEqual(
+    computeSpeakingRate([{ text: 'Hello world', startMs: 0, endMs: 1200 }], 'en'),
+    { wpm: 100, durationMs: 1200, isFast: false }
+  );
+
+  // Thai-vs-non-Thai branch threshold at thaiChars >= joined.trim().length * 0.4.
+  // 'กกabc' = 5 chars, 2 Thai chars -> 2 >= 2.0 true -> Thai branch (69 WPM eq).
+  const atBoundary = computeSpeakingRate(
+    [{ text: 'กกabc', startMs: 0, endMs: 1200 }],
+    'en'
+  );
+  assert.ok(atBoundary);
+  assert.equal(atBoundary.wpm, 69);
+  // Adding one Latin char drops below 0.4 -> English branch (single whitespace word -> 50 WPM)
+  const belowBoundary = computeSpeakingRate(
+    [{ text: 'กกabcd', startMs: 0, endMs: 1200 }],
+    'en'
+  );
+  assert.ok(belowBoundary);
+  assert.equal(belowBoundary.wpm, 50);
+
+  // Combining marks count toward raw thaiChars/trimmed length threshold but not base chars
+  // 'ก่ก่abcdef' length 10, 4 Thai codepoints -> 4 >= 4.0 -> Thai branch: 2 base chars + 1 word
+  const markedAtBoundary = computeSpeakingRate(
+    [{ text: 'ก่ก่abcdef', startMs: 0, endMs: 1200 }],
+    'en'
+  );
+  assert.ok(markedAtBoundary);
+  assert.equal(markedAtBoundary.wpm, 69);
+  const markedBelowBoundary = computeSpeakingRate(
+    [{ text: 'ก่ก่abcdefg', startMs: 0, endMs: 1200 }],
+    'en'
+  );
+  assert.ok(markedBelowBoundary);
+  assert.equal(markedBelowBoundary.wpm, 50);
+});
