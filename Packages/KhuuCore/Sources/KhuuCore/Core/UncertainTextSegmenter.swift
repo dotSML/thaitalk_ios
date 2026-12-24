@@ -22,8 +22,83 @@ public enum UncertainTextSegmenter {
     private static let thaiStartRegex = try! NSRegularExpression(pattern: "^[\\u0E00-\\u0E7F]")
     private static let leadingClosingPunctRegex = try! NSRegularExpression(pattern: "^[.,!?;:)\\]}\"'”’]")
 
+    private struct NormalizedSpan {
+        let rawStart: Int
+        let rawEnd: Int
+        let span: UncertainSpan
+        let order: Int
+    }
+
     private static func regexMatches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    private static func normalizedUncertainSpans(_ spans: [UncertainSpan]) -> [NormalizedSpan] {
+        var normalized: [NormalizedSpan] = []
+        for (index, span) in spans.enumerated() {
+            if span.text.isEmpty { continue }
+            if span.end <= span.start { continue }
+            normalized.append(NormalizedSpan(rawStart: span.start, rawEnd: span.end, span: span, order: index))
+        }
+        normalized.sort { a, b in
+            if a.rawStart != b.rawStart { return a.rawStart < b.rawStart }
+            if a.span.confidence != b.span.confidence { return a.span.confidence < b.span.confidence }
+            if a.rawEnd != b.rawEnd { return a.rawEnd > b.rawEnd }
+            return a.order < b.order
+        }
+        return normalized
+    }
+
+    private static func matchesAt(_ start: Int, _ needle: [UInt16], units: [UInt16], len: Int) -> Bool {
+        guard start >= 0, start <= len, needle.count <= len - start else { return false }
+        for offset in 0..<needle.count where units[start + offset] != needle[offset] {
+            return false
+        }
+        return true
+    }
+
+    private static func resolveRange(
+        for item: NormalizedSpan,
+        units: [UInt16],
+        len: Int,
+        cursor: Int
+    ) -> (start: Int, end: Int) {
+        let clampedStart = max(0, min(len, item.rawStart))
+        let clampedEnd = max(0, min(len, item.rawEnd))
+        let needle = Array(item.span.text.utf16)
+        var resolvedStart = -1
+        var resolvedEnd = -1
+
+        if clampedEnd > clampedStart,
+           clampedEnd - clampedStart == needle.count,
+           matchesAt(clampedStart, needle, units: units, len: len) {
+            resolvedStart = clampedStart
+            resolvedEnd = clampedEnd
+        } else {
+            let driftAnchor = clampedStart
+            let minStart = max(cursor, driftAnchor - maxDriftChars)
+            let maxStart = min(len - needle.count, driftAnchor + maxDriftChars)
+            if minStart <= maxStart {
+                var bestStart = -1
+                var bestDist = Int.max
+                var idx = minStart
+                while idx <= maxStart {
+                    if matchesAt(idx, needle, units: units, len: len) {
+                        let dist = abs(idx - driftAnchor)
+                        if dist < bestDist {
+                            bestDist = dist
+                            bestStart = idx
+                        }
+                    }
+                    idx += 1
+                }
+                if bestStart != -1 {
+                    resolvedStart = bestStart
+                    resolvedEnd = bestStart + needle.count
+                }
+            }
+        }
+        return (resolvedStart, resolvedEnd)
     }
 
     public static func segment(
@@ -45,39 +120,13 @@ public enum UncertainTextSegmenter {
 
         let units = Array(text.utf16)
         let len = units.count
-
-        struct Normalized {
-            let rawStart: Int
-            let rawEnd: Int
-            let span: UncertainSpan
-            let order: Int
-        }
-        var normalized: [Normalized] = []
-        for (index, span) in uncertainSpans.enumerated() {
-            if span.text.isEmpty { continue }
-            if span.end <= span.start { continue }
-            normalized.append(Normalized(rawStart: span.start, rawEnd: span.end, span: span, order: index))
-        }
+        let normalized = normalizedUncertainSpans(uncertainSpans)
         guard !normalized.isEmpty else {
             return [UncertainTextSegment(id: 0, text: text, span: nil)]
-        }
-        normalized.sort { a, b in
-            if a.rawStart != b.rawStart { return a.rawStart < b.rawStart }
-            if a.span.confidence != b.span.confidence { return a.span.confidence < b.span.confidence }
-            if a.rawEnd != b.rawEnd { return a.rawEnd > b.rawEnd }
-            return a.order < b.order
         }
 
         func slice(_ start: Int, _ end: Int) -> String {
             String(decoding: units[start..<end], as: UTF16.self)
-        }
-        func matchesAt(_ start: Int, _ needle: [UInt16]) -> Bool {
-            guard start >= 0, start <= len, needle.count <= len - start else { return false }
-            let end = start + needle.count
-            for offset in 0..<needle.count where units[start + offset] != needle[offset] {
-                return false
-            }
-            return end <= len
         }
 
         var segments: [UncertainTextSegment] = []
@@ -85,41 +134,12 @@ public enum UncertainTextSegmenter {
         var cursor = 0
 
         for item in normalized {
-            let clampedStart = max(0, min(len, item.rawStart))
-            let clampedEnd = max(0, min(len, item.rawEnd))
-            let needle = Array(item.span.text.utf16)
-            var resolvedStart = -1
-            var resolvedEnd = -1
-
-            if clampedEnd > clampedStart,
-               clampedEnd - clampedStart == needle.count,
-               matchesAt(clampedStart, needle) {
-                resolvedStart = clampedStart
-                resolvedEnd = clampedEnd
-            } else {
-                let driftAnchor = clampedStart
-                let minStart = max(cursor, driftAnchor - maxDriftChars)
-                let maxStart = min(len - needle.count, driftAnchor + maxDriftChars)
-                if minStart <= maxStart {
-                    var bestStart = -1
-                    var bestDist = Int.max
-                    var idx = minStart
-                    while idx <= maxStart {
-                        if matchesAt(idx, needle) {
-                            let dist = abs(idx - driftAnchor)
-                            if dist < bestDist {
-                                bestDist = dist
-                                bestStart = idx
-                            }
-                        }
-                        idx += 1
-                    }
-                    if bestStart != -1 {
-                        resolvedStart = bestStart
-                        resolvedEnd = bestStart + needle.count
-                    }
-                }
-            }
+            let (resolvedStart, resolvedEnd) = resolveRange(
+                for: item,
+                units: units,
+                len: len,
+                cursor: cursor
+            )
 
             if resolvedStart == -1 || resolvedEnd <= cursor { continue }
             let effectiveStart = max(cursor, resolvedStart)
