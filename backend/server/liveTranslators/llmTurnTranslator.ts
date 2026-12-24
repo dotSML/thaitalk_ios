@@ -55,6 +55,9 @@ const LLM_CONTEXT_TURNS = 3;
 const LLM_CONTEXT_CHARS_PER_SIDE = 160;
 const RTF_WINDOW_SIZE = 8;
 const RTF_SHED_HEALTH_THROTTLE_MS = 5_000;
+const MIN_TURN_DURATION_MS = 1000;
+const SONIOX_TTS_MODEL_ID = 'soniox-tts-rt-v2';
+const GEMINI_TTS_MODEL_ID = 'gemini-3.8-tts';
 export const MAX_PENDING_TURNS_PER_LANE = 3;
 
 function computeMedian(values: readonly number[]): number {
@@ -82,6 +85,14 @@ interface LaneMtQueueState {
 interface RtfSample {
   turnId: number;
   rtf: number;
+}
+
+interface SonioxTtsTurnState {
+  started: boolean;
+  settled: boolean;
+  hadError: boolean;
+  receivedAudio: boolean;
+  donePromise: Promise<{ hadError: boolean; receivedAudio: boolean }> | null;
 }
 
 /**
@@ -124,7 +135,7 @@ export function createLlmTurnTranslator(
     options.canUseGeminiFallback ?? isGeminiConfigured;
   const hasCustomStreamTts = Boolean(options.streamNativeSpeech);
   const useSonioxPrimary =
-    requestedTts === 'soniox-tts-rt-v2' ||
+    requestedTts === SONIOX_TTS_MODEL_ID ||
     (!hasCustomStreamTts && !canUseGeminiFallback());
 
   const laneMtQueues = new Map<LanguageCode, LaneMtQueueState>();
@@ -345,19 +356,33 @@ export function createLlmTurnTranslator(
         action: 'rejected',
       });
     };
-    const ttsState: {
-      started: boolean;
-      settled: boolean;
-      hadError: boolean;
-      receivedAudio: boolean;
-      donePromise: Promise<{ hadError: boolean; receivedAudio: boolean }> | null;
-    } = {
+    const ttsState: SonioxTtsTurnState = {
       started: false,
       settled: false,
       hadError: false,
       receivedAudio: false,
       donePromise: null,
     };
+
+    const cancelActiveAudioForRejection = () => {
+      if (activeTurn.emittedAnyOutput || ttsState.started) {
+        host.markTurnAudioCancelled(turnId);
+        activeTurn.audioSuppressed = true;
+      }
+      if (ttsState.started && !ttsState.settled) {
+        host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
+      }
+    };
+
+    const buildInvalidOutputTelemetry = () => ({
+      turnId,
+      sttRegion: host.getSttRegion(),
+      dropReason: 'invalid-output',
+      rawAvgConfidence: turn.rawAvgConfidence,
+      calibratedConfidence: turn.avgConfidence,
+      turnDurationMs: turn.durationMs,
+      timestamp: Date.now(),
+    });
     const clonedVoiceId =
       isGatheringRoomTurn &&
       activeSpeakerProfile?.voiceStatus === 'cloned' &&
@@ -655,13 +680,7 @@ export function createLlmTurnTranslator(
               rejectedEarly = true;
               bufferedText = '';
               pendingTtsAppend = '';
-              if (activeTurn.emittedAnyOutput || ttsState.started) {
-                host.markTurnAudioCancelled(turnId);
-                activeTurn.audioSuppressed = true;
-              }
-              if (ttsState.started && !ttsState.settled) {
-                host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
-              }
+              cancelActiveAudioForRejection();
               emitGuardrailRejectionOnce();
               activeTurn.streamAbort.abort(
                 new Error('Rejected invalid streaming LLM translation output.')
@@ -729,15 +748,7 @@ export function createLlmTurnTranslator(
           console.warn(
             `[UnifiedLiveBridge] Rejected invalid/meta mid-stream output on turn ${turnId} (emitted=${activeTurn.emittedAnyOutput}).`
           );
-          host.emitTurnTelemetry({
-            turnId,
-            sttRegion: host.getSttRegion(),
-            dropReason: 'invalid-output',
-            rawAvgConfidence: turn.rawAvgConfidence,
-            calibratedConfidence: turn.avgConfidence,
-            turnDurationMs: turn.durationMs,
-            timestamp: Date.now(),
-          });
+          host.emitTurnTelemetry(buildInvalidOutputTelemetry());
           if (!host.isClosedOrAborted()) {
             host.emitTurnComplete(true, turnId);
           }
@@ -801,26 +812,12 @@ export function createLlmTurnTranslator(
         (finalVerdict !== null && !finalVerdict.ok);
 
       if (invalidFinal) {
-        if (activeTurn.emittedAnyOutput || ttsState.started) {
-          host.markTurnAudioCancelled(turnId);
-          activeTurn.audioSuppressed = true;
-        }
-        if (ttsState.started && !ttsState.settled) {
-          host.getExistingSonioxTtsClient()?.cancelTurn(turnId);
-        }
+        cancelActiveAudioForRejection();
         emitGuardrailRejectionOnce();
         console.warn(
           `[UnifiedLiveBridge] Rejected invalid/meta final output on turn ${turnId} (emitted=${activeTurn.emittedAnyOutput}).`
         );
-        host.emitTurnTelemetry({
-          turnId,
-          sttRegion: host.getSttRegion(),
-          dropReason: 'invalid-output',
-          rawAvgConfidence: turn.rawAvgConfidence,
-          calibratedConfidence: turn.avgConfidence,
-          turnDurationMs: turn.durationMs,
-          timestamp: Date.now(),
-        });
+        host.emitTurnTelemetry(buildInvalidOutputTelemetry());
         host.emitTurnComplete(true, turnId);
         return;
       }
@@ -914,7 +911,10 @@ export function createLlmTurnTranslator(
           ? streamResult.model
           : modelSpec.apiModelId;
       const resolvedMtUsedFallback = Boolean(streamResult.usedFallback);
-      const effectiveTurnDurationMs = Math.max(turn.durationMs ?? 1000, 1000);
+      const effectiveTurnDurationMs = Math.max(
+        turn.durationMs ?? MIN_TURN_DURATION_MS,
+        MIN_TURN_DURATION_MS
+      );
       recordRtfSample(
         turnId,
         (mtElapsedMs + sttLagMs) / effectiveTurnDurationMs
@@ -952,108 +952,116 @@ export function createLlmTurnTranslator(
       };
 
       const runDetachedTurnTts = async () => {
-        try {
-          if (useSonioxTtsForTurn) {
-            if (ttsState.started && ttsState.donePromise) {
-              await ttsState.donePromise;
-            }
-            if (host.isClosedOrAborted()) return;
+        const runSonioxPrimaryTtsFallback = async (): Promise<boolean> => {
+          if (ttsState.started && ttsState.donePromise) {
+            await ttsState.donePromise;
+          }
+          if (host.isClosedOrAborted()) return false;
 
-            if (
-              !hadAudibleAudio &&
-              !ttsState.receivedAudio &&
-              canStreamVoice() &&
-              finalText.length > 0 &&
-              host.getDevConfig().allowTtsFallback
-            ) {
-              const canAttemptGeminiFallback =
-                hasCustomStreamTts || canUseGeminiFallback();
-              if (useClonedSonioxVoice) {
-                if (useSonioxPrimary) {
-                  host.emitHealthEvent({
-                    code: 'tts_fallback',
-                    severity: 'info',
-                    message: 'Switched to backup voice for this turn.',
-                    detail: 'from=soniox-cloned-voice to=soniox-tts-rt-v2',
-                  });
-                  await runSonioxPostMtTts(finalText, presetSonioxVoice);
-                  if (host.isClosedOrAborted()) return;
-                  if (
-                    !hadAudibleAudio &&
-                    canStreamVoice() &&
-                    canAttemptGeminiFallback
-                  ) {
-                    host.emitHealthEvent({
-                      code: 'tts_fallback',
-                      severity: 'info',
-                      message: 'Switched to backup voice engine for this turn.',
-                      detail: 'from=soniox-tts-rt-v2 to=gemini-3.8-tts',
-                    });
-                    await runGeminiStreamingTts(finalText, true);
-                  }
-                } else {
-                  if (canAttemptGeminiFallback) {
-                    host.emitHealthEvent({
-                      code: 'tts_fallback',
-                      severity: 'info',
-                      message: 'Switched to backup voice engine for this turn.',
-                      detail: 'from=soniox-cloned-voice to=gemini-3.8-tts',
-                    });
-                    await runGeminiStreamingTts(finalText, true);
-                  }
-                  if (host.isClosedOrAborted()) return;
-                  if (!hadAudibleAudio && canStreamVoice()) {
-                    await runSonioxPostMtTts(finalText, presetSonioxVoice);
-                  }
-                }
-              } else if (canAttemptGeminiFallback) {
+          if (
+            !hadAudibleAudio &&
+            !ttsState.receivedAudio &&
+            canStreamVoice() &&
+            finalText.length > 0 &&
+            host.getDevConfig().allowTtsFallback
+          ) {
+            const canAttemptGeminiFallback =
+              hasCustomStreamTts || canUseGeminiFallback();
+            if (useClonedSonioxVoice) {
+              if (useSonioxPrimary) {
                 host.emitHealthEvent({
                   code: 'tts_fallback',
                   severity: 'info',
-                  message: 'Switched to backup voice engine for this turn.',
-                  detail: 'from=soniox-tts-rt-v2 to=gemini-3.8-tts',
+                  message: 'Switched to backup voice for this turn.',
+                  detail: `from=soniox-cloned-voice to=${SONIOX_TTS_MODEL_ID}`,
                 });
-                await runGeminiStreamingTts(finalText, true);
-              } else if (ttsState.hadError || !ttsState.receivedAudio) {
-                console.warn(
-                  '[UnifiedLiveBridge] Skipping Gemini streaming TTS fallback (GEMINI_API_KEY not configured); delivering text only.'
-                );
+                await runSonioxPostMtTts(finalText, presetSonioxVoice);
+                if (host.isClosedOrAborted()) return false;
+                if (
+                  !hadAudibleAudio &&
+                  canStreamVoice() &&
+                  canAttemptGeminiFallback
+                ) {
+                  host.emitHealthEvent({
+                    code: 'tts_fallback',
+                    severity: 'info',
+                    message: 'Switched to backup voice engine for this turn.',
+                    detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
+                  });
+                  await runGeminiStreamingTts(finalText, true);
+                }
+              } else {
+                if (canAttemptGeminiFallback) {
+                  host.emitHealthEvent({
+                    code: 'tts_fallback',
+                    severity: 'info',
+                    message: 'Switched to backup voice engine for this turn.',
+                    detail: `from=soniox-cloned-voice to=${GEMINI_TTS_MODEL_ID}`,
+                  });
+                  await runGeminiStreamingTts(finalText, true);
+                }
+                if (host.isClosedOrAborted()) return false;
+                if (!hadAudibleAudio && canStreamVoice()) {
+                  await runSonioxPostMtTts(finalText, presetSonioxVoice);
+                }
               }
-            }
-          } else if (canStreamVoice() && finalText.length > 0) {
-            const canAttemptGeminiTts =
-              hasCustomStreamTts || canUseGeminiFallback();
-            if (canAttemptGeminiTts) {
-              await runGeminiStreamingTts(finalText, false);
-            }
-
-            if (host.isClosedOrAborted()) return;
-
-            if (
-              !hadAudibleAudio &&
-              canStreamVoice() &&
-              host.getDevConfig().allowTtsFallback
-            ) {
+            } else if (canAttemptGeminiFallback) {
               host.emitHealthEvent({
                 code: 'tts_fallback',
                 severity: 'info',
                 message: 'Switched to backup voice engine for this turn.',
-                detail: 'from=gemini-3.8-tts to=soniox-tts-rt-v2',
+                detail: `from=${SONIOX_TTS_MODEL_ID} to=${GEMINI_TTS_MODEL_ID}`,
               });
-              const fallbackResult = await runSonioxPostMtTts(
-                finalText,
-                ttsVoice
+              await runGeminiStreamingTts(finalText, true);
+            } else if (ttsState.hadError || !ttsState.receivedAudio) {
+              console.warn(
+                '[UnifiedLiveBridge] Skipping Gemini streaming TTS fallback (GEMINI_API_KEY not configured); delivering text only.'
               );
-              if (
-                fallbackResult.hadError &&
-                !fallbackResult.receivedAudio &&
-                canStreamVoice()
-              ) {
-                console.warn(
-                  '[UnifiedLiveBridge] Fallback Soniox TTS failed (delivering text only).'
-                );
-              }
             }
+          }          return true;
+        };
+
+        const runGeminiPrimaryTtsFallback = async (): Promise<boolean> => {
+          const canAttemptGeminiTts =
+            hasCustomStreamTts || canUseGeminiFallback();
+          if (canAttemptGeminiTts) {
+            await runGeminiStreamingTts(finalText, false);
+          }
+
+          if (host.isClosedOrAborted()) return false;
+
+          if (
+            !hadAudibleAudio &&
+            canStreamVoice() &&
+            host.getDevConfig().allowTtsFallback
+          ) {
+            host.emitHealthEvent({
+              code: 'tts_fallback',
+              severity: 'info',
+              message: 'Switched to backup voice engine for this turn.',
+              detail: `from=${GEMINI_TTS_MODEL_ID} to=${SONIOX_TTS_MODEL_ID}`,
+            });
+            const fallbackResult = await runSonioxPostMtTts(
+              finalText,
+              ttsVoice
+            );
+            if (
+              fallbackResult.hadError &&
+              !fallbackResult.receivedAudio &&
+              canStreamVoice()
+            ) {
+              console.warn(
+                '[UnifiedLiveBridge] Fallback Soniox TTS failed (delivering text only).'
+              );
+            }
+          }          return true;
+        };
+
+        try {
+          if (useSonioxTtsForTurn) {
+            if (!(await runSonioxPrimaryTtsFallback())) return;
+          } else if (canStreamVoice() && finalText.length > 0) {
+            if (!(await runGeminiPrimaryTtsFallback())) return;
           }
 
           await prevLaneFirstAudioBarrier;
@@ -1149,7 +1157,7 @@ export function createLlmTurnTranslator(
       return buildLiveSessionModelName(
         modelSpec.id,
         host.getIsTextOnly(),
-        useSonioxPrimary ? 'soniox-tts-rt-v2' : 'gemini-3.8-tts',
+        useSonioxPrimary ? SONIOX_TTS_MODEL_ID : GEMINI_TTS_MODEL_ID,
         stt
       );
     },
