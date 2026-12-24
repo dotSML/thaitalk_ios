@@ -79,6 +79,19 @@ const GEMINI_LIVE_NATIVE_OUTPUT_FALLBACK_MS = 2000;
 const GEMINI_LIVE_NATIVE_INPUT_ONLY_SETTLE_MS = 1500;
 const GEMINI_LIVE_NATIVE_INTERRUPTED_SETTLE_MS = 500;
 const MAX_NATIVE_HELD_AUDIO_CHUNKS = 32;
+const GEMINI_LIVE_NATIVE_IDLE_ROTATION_AGE_MS = 8 * 60 * 1000;
+const GEMINI_LIVE_NATIVE_IDLE_ROTATION_MAX_TURNS = 10;
+const GEMINI_LIVE_NATIVE_INPUT_MIME_TYPE = 'audio/pcm;rate=16000';
+
+function closeQuietly(
+  session: GeminiLiveNativeSessionLike | null | undefined
+): void {
+  try {
+    session?.close();
+  } catch {
+    // ignore
+  }
+}
 
 async function defaultOpenGeminiLiveNativeSession(
   params: OpenGeminiLiveNativeSessionParams
@@ -93,11 +106,7 @@ async function defaultOpenGeminiLiveNativeSession(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        session?.close();
-      } catch {
-        // ignore
-      }
+      closeQuietly(session);
       reject(
         new Error(
           `Gemini Live 1 Full (${params.model}) setup timed out after ${GEMINI_LIVE_NATIVE_CONNECT_TIMEOUT_MS}ms.`
@@ -109,11 +118,7 @@ async function defaultOpenGeminiLiveNativeSession(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try {
-        session?.close();
-      } catch {
-        // ignore
-      }
+      closeQuietly(session);
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
@@ -161,11 +166,7 @@ async function defaultOpenGeminiLiveNativeSession(
       })
       .then((liveSession) => {
         if (settled) {
-          try {
-            liveSession.close();
-          } catch {
-            // ignore
-          }
+          closeQuietly(liveSession);
           return;
         }
         settled = true;
@@ -177,7 +178,7 @@ async function defaultOpenGeminiLiveNativeSession(
           const queued = earlyMessages.splice(0);
           queueMicrotask(() => {
             for (const message of queued) {
-              if (settled) params.callbacks.onmessage(message);
+              params.callbacks.onmessage(message);
             }
           });
         }
@@ -191,8 +192,6 @@ interface NativeTurn {
   inputText: string;
   provisionalInputText: string;
   outputText: string;
-  sourceLang?: LanguageCode;
-  targetLang?: LanguageCode;
   pendingAudio: string[];
   pendingAudioBytes: number;
   bufferedTranscriptChunks: string[];
@@ -279,6 +278,10 @@ export async function connectGeminiLiveNativeBridge(
   let idleRotationTimer: ReturnType<typeof setTimeout> | null = null;
   const initialDevConfig = { ...(params.devConfig ?? {}) };
   const pendingRestartKeys = new Set<string>();
+  const restartAck = () => ({
+    appliedDevConfig: {},
+    pendingRestartKeys: Array.from(pendingRestartKeys),
+  });
   let currentTone: ToneRegister = params.tone;
   let currentEnGender: SpeakerGender = params.enSpeakerGender;
   let currentThGender: SpeakerGender = params.thSpeakerGender;
@@ -329,12 +332,8 @@ export async function connectGeminiLiveNativeBridge(
       outputText: turn.outputText,
     });
 
-  const updateTurnLangs = (turn: NativeTurn): LiveTurnLanguagePair => {
-    const langs = getTurnLangs(turn);
-    turn.sourceLang = langs.sourceLang;
-    turn.targetLang = langs.targetLang;
-    return langs;
-  };
+  const updateTurnLangs = (turn: NativeTurn): LiveTurnLanguagePair =>
+    getTurnLangs(turn);
 
   const createTurn = (): NativeTurn => {
     const turn: NativeTurn = {
@@ -695,7 +694,6 @@ export async function connectGeminiLiveNativeBridge(
     const turn = ensureTurn();
     if (turn.guardrailRejected || turn.completed || turn.cancelled) return;
     markModelActivity(turn);
-    turn.hasModelActivity = true;
     enqueueOrEmitAudio(turn, data);
     scheduleFallbackCompletion(turn, GEMINI_LIVE_NATIVE_OUTPUT_FALLBACK_MS);
   };
@@ -817,7 +815,7 @@ export async function connectGeminiLiveNativeBridge(
     clearIdleRotationTimer();
     const remainingMs = Math.max(
       0,
-      8 * 60 * 1000 - (Date.now() - sessionOpenedAt)
+      GEMINI_LIVE_NATIVE_IDLE_ROTATION_AGE_MS - (Date.now() - sessionOpenedAt)
     );
     idleRotationTimer = setTimeout(() => {
       idleRotationTimer = null;
@@ -846,11 +844,7 @@ export async function connectGeminiLiveNativeBridge(
       }
       const nextSession = await openNativeSession();
       if (closed || isAborted()) {
-        try {
-          nextSession.close();
-        } catch {
-          // ignore
-        }
+        closeQuietly(nextSession);
         return;
       }
       session = nextSession;
@@ -859,11 +853,7 @@ export async function connectGeminiLiveNativeBridge(
       manualActivityOpen = false;
       suppressOutputUntilTurnComplete = false;
       if (previousSession && previousSession !== nextSession) {
-        try {
-          previousSession.close();
-        } catch {
-          // ignore
-        }
+        closeQuietly(previousSession);
       }
       scheduleIdleRotationCheck();
     } catch (err) {
@@ -889,19 +879,15 @@ export async function connectGeminiLiveNativeBridge(
     if (closed || isAborted() || sessionRotationInFlight) return;
     if (currentTurn !== null || isPlaybackActive) return;
     const shouldRotate =
-      completedTurnsSinceRotate >= 10 ||
-      Date.now() - sessionOpenedAt >= 8 * 60 * 1000;
+      completedTurnsSinceRotate >= GEMINI_LIVE_NATIVE_IDLE_ROTATION_MAX_TURNS ||
+      Date.now() - sessionOpenedAt >= GEMINI_LIVE_NATIVE_IDLE_ROTATION_AGE_MS;
     if (!shouldRotate) return;
     void rotateNativeSession('idle');
   };
 
   const initialSession = await openNativeSession();
   if (closed || isAborted()) {
-    try {
-      initialSession.close();
-    } catch {
-      // ignore
-    }
+    closeQuietly(initialSession);
     throw new Error('Client disconnected during Gemini Live 1 Full setup.');
   }
   session = initialSession;
@@ -931,7 +917,7 @@ export async function connectGeminiLiveNativeBridge(
           manualActivityOpen = true;
         }
         session.sendRealtimeInput({
-          audio: { data, mimeType: 'audio/pcm;rate=16000' },
+          audio: { data, mimeType: GEMINI_LIVE_NATIVE_INPUT_MIME_TYPE },
         });
       } catch {
         // ignore send race
@@ -948,10 +934,7 @@ export async function connectGeminiLiveNativeBridge(
         currentTone = nextTone;
         pendingRestartKeys.add('tone');
       }
-      return {
-        appliedDevConfig: {},
-        pendingRestartKeys: Array.from(pendingRestartKeys),
-      };
+      return restartAck();
     },
     onGenderUpdate: (
       nextEnGender: SpeakerGender,
@@ -962,10 +945,7 @@ export async function connectGeminiLiveNativeBridge(
         currentThGender = nextThGender;
         pendingRestartKeys.add('gender');
       }
-      return {
-        appliedDevConfig: {},
-        pendingRestartKeys: Array.from(pendingRestartKeys),
-      };
+      return restartAck();
     },
     onVoiceOutputUpdate: (muted: boolean) => {
       outputMuted = Boolean(muted);
@@ -991,17 +971,11 @@ export async function connectGeminiLiveNativeBridge(
     },
     updatePartnerProfile: (_profile: PartnerProfile | null) => {
       pendingRestartKeys.add('partnerProfile');
-      return {
-        appliedDevConfig: {},
-        pendingRestartKeys: Array.from(pendingRestartKeys),
-      };
+      return restartAck();
     },
     updateMemory: (_update: SanitizedMemoryUpdate) => {
       pendingRestartKeys.add('memory');
-      return {
-        appliedDevConfig: {},
-        pendingRestartKeys: Array.from(pendingRestartKeys),
-      };
+      return restartAck();
     },
     updateAmbient: (_update: SanitizedAmbientUpdate) => {
       // Model handles noise internally.
@@ -1016,10 +990,7 @@ export async function connectGeminiLiveNativeBridge(
           initialDevConfig[key as keyof typeof initialDevConfig]
       );
       for (const key of pending) pendingRestartKeys.add(key);
-      return {
-        appliedDevConfig: {},
-        pendingRestartKeys: Array.from(pendingRestartKeys),
-      };
+      return restartAck();
     },
     getAppliedDevConfig: () => ({}),
     getSttRegion: () => null,
@@ -1034,11 +1005,7 @@ export async function connectGeminiLiveNativeBridge(
       }
       const active = session;
       session = null;
-      try {
-        active?.close();
-      } catch {
-        // ignore
-      }
+      closeQuietly(active);
     },
   };
 }
