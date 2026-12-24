@@ -23,25 +23,25 @@ public enum LiveTranscriptLogic {
     private static let whitespaceRun = regex("\\s+")
     private static let spaceBeforePunct = regex("\\s+([,?!.:;])")
 
+    private static func replaceAll(
+        _ regex: NSRegularExpression,
+        in text: String,
+        template: String
+    ) -> String {
+        regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(location: 0, length: (text as NSString).length),
+            withTemplate: template
+        )
+    }
+
     public static func cleanLiveTranscript(_ text: String) -> String {
         var out = text
         for (pattern, replacement) in cleanPatterns {
-            out = pattern.stringByReplacingMatches(
-                in: out,
-                range: NSRange(location: 0, length: (out as NSString).length),
-                withTemplate: replacement
-            )
+            out = replaceAll(pattern, in: out, template: replacement)
         }
-        out = whitespaceRun.stringByReplacingMatches(
-            in: out,
-            range: NSRange(location: 0, length: (out as NSString).length),
-            withTemplate: " "
-        )
-        out = spaceBeforePunct.stringByReplacingMatches(
-            in: out,
-            range: NSRange(location: 0, length: (out as NSString).length),
-            withTemplate: "$1"
-        )
+        out = replaceAll(whitespaceRun, in: out, template: " ")
+        out = replaceAll(spaceBeforePunct, in: out, template: "$1")
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

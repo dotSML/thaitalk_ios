@@ -129,13 +129,10 @@ private enum AssemblerText {
     static let whitespaceRun = try! NSRegularExpression(pattern: "\\s+")
     static let nonWhitespace = try! NSRegularExpression(pattern: "\\S")
     static let alnum = try! NSRegularExpression(pattern: "[\\p{L}\\p{N}]")
-    static let thaiScript = try! NSRegularExpression(pattern: "[\\u0E00-\\u0E7F]")
 
     static func contains(_ regex: NSRegularExpression, _ text: String) -> Bool {
         regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
     }
-
-    static func containsThai(_ text: String) -> Bool { contains(thaiScript, text) }
 
     static func collapseWhitespaceTrim(_ text: String) -> String {
         let collapsed = whitespaceRun.stringByReplacingMatches(
@@ -190,7 +187,6 @@ public final class SonioxLiveTurnAssembler {
     }
 
     private var configuration: TurnConfiguration
-    private let partnerLang: PartnerLanguage
     private var finalizedOriginal = ""
     private var provisionalOriginal = ""
     private var finalizedTranslation = ""
@@ -220,7 +216,6 @@ public final class SonioxLiveTurnAssembler {
         self.configuration = parsedMode == .auto
             ? .auto(splitOnSpeakerChange: splitOnSpeakerChange)
             : .manual
-        self.partnerLang = partnerLang
     }
 
     public convenience init(
@@ -249,8 +244,7 @@ public final class SonioxLiveTurnAssembler {
     }
 
     public func hasPendingText() -> Bool {
-        !AssemblerText.trimmed(finalizedOriginal).isEmpty ||
-            !AssemblerText.trimmed(provisionalOriginal).isEmpty
+        hasFinalizedText() || hasProvisionalText()
     }
 
     public func hasFinalizedText() -> Bool {
@@ -323,43 +317,7 @@ public final class SonioxLiveTurnAssembler {
         )
     }
 
-    public func pushMessage(_ msg: SonioxStreamMessage) -> SonioxAssembleResult {
-        var result = SonioxAssembleResult()
-        if let v = msg.finalAudioProcMs, v.isFinite { result.finalAudioProcMs = v }
-        if let v = msg.totalAudioProcMs, v.isFinite { result.totalAudioProcMs = v }
-
-        if (msg.errorMessage?.isEmpty == false) || msg.errorCode != nil {
-            if let message = msg.errorMessage, !message.isEmpty {
-                result.error = message
-            } else {
-                result.error = "Soniox stream error (\(msg.errorCode.map(String.init) ?? "unknown"))."
-            }
-            return result
-        }
-
-        let hasTokensArray = msg.tokens != nil
-        let tokens = msg.tokens ?? []
-        if tokens.isEmpty {
-            var retractedProvisional = false
-            if hasTokensArray && pendingFlush == .none {
-                provisionalOriginal = ""
-                provisionalTranslation = ""
-                provisionalTokenTexts = []
-                provisionalLangWeights.clear()
-                if case .emitted = lastEmittedProvisional {
-                    lastEmittedProvisional = .none
-                    retractedProvisional = true
-                }
-            }
-            if retractedProvisional { result.provisionalText = "" }
-            return result
-        }
-
-        let hadEmittedProvisional: Bool = {
-            if case .emitted = lastEmittedProvisional { return true }
-            return false
-        }()
-
+    private struct PushMessageState {
         var inputDelta = ""
         var postCompleteInputDelta = ""
         var nextProvisionalOriginal = ""
@@ -379,215 +337,278 @@ public final class SonioxLiveTurnAssembler {
         var boundaryActiveSpeechLangHint: String?
         var boundaryActiveSpeechSpeaker: String?
         var boundaryHasActiveSpeechTokens = false
+    }
 
-        func completeAtBoundary(_ reason: String, _ includeProvisional: Bool) {
-            if sawProvisionalInSegment || sawAnySpeechTokenInSegment {
-                provisionalOriginal = nextProvisionalOriginal
-                provisionalTranslation = nextProvisionalTranslation
-                provisionalTokenTexts = nextProvisionalTokenTexts
-                provisionalLangWeights = nextProvisionalLangWeights
-            }
-            let segHasSpeech = hasActiveSpeechTokens
-            var segActiveText: String? = nil
-            if segHasSpeech {
-                let candidate = AssemblerText.trimmed(finalizedOriginal + provisionalOriginal)
-                let msgTrim = AssemblerText.trimmed(msgOriginalText)
-                if !candidate.isEmpty { segActiveText = candidate }
-                else if !msgTrim.isEmpty { segActiveText = msgTrim }
-            }
-            let segLangHint: String? = segHasSpeech
-                ? (pickDominantLangHint() ?? msgLangWeights.dominantKey())
-                : nil
-            let segSpeaker: String? = segHasSpeech
-                ? (activeFinalizedSpeaker ?? msgSpeakerWeights.dominantKey())
-                : nil
-
-            let built = buildCompletedTurn(reason: reason, includeProvisional: includeProvisional)
-            if let built {
-                if completedTurn == nil {
-                    completedTurn = built
-                    if segHasSpeech {
-                        boundaryHasActiveSpeechTokens = true
-                        boundaryActiveSpeechText = segActiveText
-                        boundaryActiveSpeechLangHint = segLangHint
-                        boundaryActiveSpeechSpeaker = segSpeaker
-                    }
-                } else {
-                    additionalCompletedTurns.append(
-                        SonioxAdditionalCompletedTurn(
-                            inputDelta: postCompleteInputDelta,
-                            completedTurn: built,
-                            activeSpeechText: segActiveText,
-                            activeSpeechLangHint: segLangHint,
-                            activeSpeechSpeaker: segSpeaker
-                        )
-                    )
-                    postCompleteInputDelta = ""
-                }
-            }
-            nextProvisionalOriginal = ""
-            nextProvisionalTranslation = ""
-            nextProvisionalTokenTexts = []
-            nextProvisionalLangWeights = OrderedWeights()
-            msgOriginalText = ""
-            msgLangWeights = OrderedWeights()
-            msgSpeakerWeights = OrderedWeights()
-            hasActiveSpeechTokens = false
-            sawProvisionalInSegment = false
-            sawAnySpeechTokenInSegment = false
+    private func streamErrorMessage(_ msg: SonioxStreamMessage) -> String? {
+        guard (msg.errorMessage?.isEmpty == false) || msg.errorCode != nil else { return nil }
+        if let message = msg.errorMessage, !message.isEmpty {
+            return message
         }
+        return "Soniox stream error (\(msg.errorCode.map(String.init) ?? "unknown"))."
+    }
 
-        for tok in tokens {
-            let text = tok.text
-            if text.isEmpty { continue }
+    private func retractProvisionalForEmptyTokens(_ msg: SonioxStreamMessage) -> Bool {
+        guard msg.tokens != nil && pendingFlush == .none else { return false }
+        provisionalOriginal = ""
+        provisionalTranslation = ""
+        provisionalTokenTexts = []
+        provisionalLangWeights.clear()
+        if case .emitted = lastEmittedProvisional {
+            lastEmittedProvisional = .none
+            return true
+        }
+        return false
+    }
 
-            if text == "<end>" {
-                if case .auto = configuration {
-                    completeAtBoundary("endpoint", false)
-                }
-                continue
-            }
-            if text == "<fin>" {
-                sawFinalizeAck = true
-                if pendingFlush == .pending {
-                    completeAtBoundary("finalize", true)
-                }
-                continue
-            }
+    private var hasEmittedProvisional: Bool {
+        if case .emitted = lastEmittedProvisional { return true }
+        return false
+    }
 
-            if tok.translationStatus == "translation" {
-                if tok.isFinal {
-                    finalizedTranslation += text
-                } else {
-                    sawProvisionalInSegment = true
-                    nextProvisionalTranslation += text
-                }
-                continue
-            }
+    private func completeAtBoundary(
+        reason: String,
+        includeProvisional: Bool,
+        state: inout PushMessageState
+    ) {
+        if state.sawProvisionalInSegment || state.sawAnySpeechTokenInSegment {
+            provisionalOriginal = state.nextProvisionalOriginal
+            provisionalTranslation = state.nextProvisionalTranslation
+            provisionalTokenTexts = state.nextProvisionalTokenTexts
+            provisionalLangWeights = state.nextProvisionalLangWeights
+        }
+        let segHasSpeech = state.hasActiveSpeechTokens
+        var segActiveText: String? = nil
+        if segHasSpeech {
+            let candidate = AssemblerText.trimmed(finalizedOriginal + provisionalOriginal)
+            let msgTrim = AssemblerText.trimmed(state.msgOriginalText)
+            if !candidate.isEmpty { segActiveText = candidate }
+            else if !msgTrim.isEmpty { segActiveText = msgTrim }
+        }
+        let segLangHint: String? = segHasSpeech
+            ? (pickDominantLangHint() ?? state.msgLangWeights.dominantKey())
+            : nil
+        let segSpeaker: String? = segHasSpeech
+            ? (activeFinalizedSpeaker ?? state.msgSpeakerWeights.dominantKey())
+            : nil
 
-            let speaker: String? = {
-                guard let raw = tok.speaker else { return nil }
-                let trimmed = AssemblerText.trimmed(raw)
-                return trimmed.isEmpty ? nil : trimmed
-            }()
-            let isFinalSpeechWithSpeaker = tok.isFinal && speaker != nil && AssemblerText.contains(AssemblerText.alnum, text)
-
-            let shouldSplitOnSpeakerChange: Bool = {
-                if case .auto(let split) = configuration { return split }
-                return false
-            }()
-            if shouldSplitOnSpeakerChange &&
-                isFinalSpeechWithSpeaker &&
-                activeFinalizedSpeaker != nil &&
-                activeFinalizedSpeaker != speaker &&
-                !AssemblerText.trimmed(finalizedOriginal).isEmpty {
-                completeAtBoundary("speaker_change", false)
-            }
-
-            if !AssemblerText.trimmed(text).isEmpty {
-                hasActiveSpeechTokens = true
-            }
-            msgOriginalText += text
-
-            let rawLang = tok.language ?? tok.sourceLanguage ?? ""
-            let langCode = String(AssemblerText.trimmed(rawLang).lowercased().prefix(2))
-            let textTrimmedLen = AssemblerText.utf16Length(AssemblerText.trimmed(text))
-            let weight = Double(textTrimmedLen > 0 ? textTrimmedLen : 1)
-            if !langCode.isEmpty {
-                msgLangWeights.add(langCode, weight)
-            }
-            if let speaker, AssemblerText.contains(AssemblerText.alnum, text) {
-                msgSpeakerWeights.add(speaker, weight)
-            }
-
-            if tok.isFinal {
-                sawAnySpeechTokenInSegment = true
-                let hadNonWhitespaceBefore = AssemblerText.contains(AssemblerText.nonWhitespace, finalizedOriginal)
-                finalizedOriginal += text
-                if isFinalSpeechWithSpeaker, let speaker {
-                    activeFinalizedSpeaker = speaker
-                }
-                if hadNonWhitespaceBefore || AssemblerText.contains(AssemblerText.nonWhitespace, text) {
-                    if completedTurn != nil {
-                        postCompleteInputDelta += text
-                    } else {
-                        inputDelta += text
-                    }
-                }
-                if !langCode.isEmpty {
-                    langWeights.add(langCode, weight)
+        let built = buildCompletedTurn(reason: reason, includeProvisional: includeProvisional)
+        if let built {
+            if state.completedTurn == nil {
+                state.completedTurn = built
+                if segHasSpeech {
+                    state.boundaryHasActiveSpeechTokens = true
+                    state.boundaryActiveSpeechText = segActiveText
+                    state.boundaryActiveSpeechLangHint = segLangHint
+                    state.boundaryActiveSpeechSpeaker = segSpeaker
                 }
             } else {
-                sawProvisionalInSegment = true
-                nextProvisionalOriginal += text
-                nextProvisionalTokenTexts.append(text)
-                if !langCode.isEmpty {
-                    nextProvisionalLangWeights.add(langCode, max(1, Double(textTrimmedLen) * 0.25))
-                }
+                state.additionalCompletedTurns.append(
+                    SonioxAdditionalCompletedTurn(
+                        inputDelta: state.postCompleteInputDelta,
+                        completedTurn: built,
+                        activeSpeechText: segActiveText,
+                        activeSpeechLangHint: segLangHint,
+                        activeSpeechSpeaker: segSpeaker
+                    )
+                )
+                state.postCompleteInputDelta = ""
             }
         }
+        state.nextProvisionalOriginal = ""
+        state.nextProvisionalTranslation = ""
+        state.nextProvisionalTokenTexts = []
+        state.nextProvisionalLangWeights = OrderedWeights()
+        state.msgOriginalText = ""
+        state.msgLangWeights = OrderedWeights()
+        state.msgSpeakerWeights = OrderedWeights()
+        state.hasActiveSpeechTokens = false
+        state.sawProvisionalInSegment = false
+        state.sawAnySpeechTokenInSegment = false
+    }
 
-        if sawProvisionalInSegment || sawAnySpeechTokenInSegment || !sawFinalizeAck {
-            provisionalOriginal = nextProvisionalOriginal
-            provisionalTranslation = nextProvisionalTranslation
-            provisionalTokenTexts = nextProvisionalTokenTexts
-            provisionalLangWeights = nextProvisionalLangWeights
+    private func processToken(_ tok: SonioxStreamToken, state: inout PushMessageState) {
+        let text = tok.text
+        if text.isEmpty { return }
+
+        if text == "<end>" {
+            if case .auto = configuration {
+                completeAtBoundary(reason: "endpoint", includeProvisional: false, state: &state)
+            }
+            return
+        }
+        if text == "<fin>" {
+            state.sawFinalizeAck = true
+            if pendingFlush == .pending {
+                completeAtBoundary(reason: "finalize", includeProvisional: true, state: &state)
+            }
+            return
+        }
+
+        if tok.translationStatus == "translation" {
+            if tok.isFinal {
+                finalizedTranslation += text
+            } else {
+                state.sawProvisionalInSegment = true
+                state.nextProvisionalTranslation += text
+            }
+            return
+        }
+
+        let speaker: String? = {
+            guard let raw = tok.speaker else { return nil }
+            let trimmed = AssemblerText.trimmed(raw)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+        let isFinalSpeechWithSpeaker = tok.isFinal && speaker != nil && AssemblerText.contains(AssemblerText.alnum, text)
+
+        let shouldSplitOnSpeakerChange: Bool = {
+            if case .auto(let split) = configuration { return split }
+            return false
+        }()
+        if shouldSplitOnSpeakerChange &&
+            isFinalSpeechWithSpeaker &&
+            activeFinalizedSpeaker != nil &&
+            activeFinalizedSpeaker != speaker &&
+            !AssemblerText.trimmed(finalizedOriginal).isEmpty {
+            completeAtBoundary(reason: "speaker_change", includeProvisional: false, state: &state)
+        }
+
+        if !AssemblerText.trimmed(text).isEmpty {
+            state.hasActiveSpeechTokens = true
+        }
+        state.msgOriginalText += text
+
+        let rawLang = tok.language ?? tok.sourceLanguage ?? ""
+        let langCode = String(AssemblerText.trimmed(rawLang).lowercased().prefix(2))
+        let textTrimmedLen = AssemblerText.utf16Length(AssemblerText.trimmed(text))
+        let weight = Double(textTrimmedLen > 0 ? textTrimmedLen : 1)
+        if !langCode.isEmpty {
+            state.msgLangWeights.add(langCode, weight)
+        }
+        if let speaker, AssemblerText.contains(AssemblerText.alnum, text) {
+            state.msgSpeakerWeights.add(speaker, weight)
+        }
+
+        if tok.isFinal {
+            state.sawAnySpeechTokenInSegment = true
+            let hadNonWhitespaceBefore = AssemblerText.contains(AssemblerText.nonWhitespace, finalizedOriginal)
+            finalizedOriginal += text
+            if isFinalSpeechWithSpeaker, let speaker {
+                activeFinalizedSpeaker = speaker
+            }
+            if hadNonWhitespaceBefore || AssemblerText.contains(AssemblerText.nonWhitespace, text) {
+                if state.completedTurn != nil {
+                    state.postCompleteInputDelta += text
+                } else {
+                    state.inputDelta += text
+                }
+            }
+            if !langCode.isEmpty {
+                langWeights.add(langCode, weight)
+            }
+        } else {
+            state.sawProvisionalInSegment = true
+            state.nextProvisionalOriginal += text
+            state.nextProvisionalTokenTexts.append(text)
+            if !langCode.isEmpty {
+                state.nextProvisionalLangWeights.add(langCode, max(1, Double(textTrimmedLen) * 0.25))
+            }
+        }
+    }
+
+    private func completePushMessage(
+        state: PushMessageState,
+        hadEmittedProvisional: Bool,
+        result: inout SonioxAssembleResult
+    ) {
+        if state.sawProvisionalInSegment || state.sawAnySpeechTokenInSegment || !state.sawFinalizeAck {
+            provisionalOriginal = state.nextProvisionalOriginal
+            provisionalTranslation = state.nextProvisionalTranslation
+            provisionalTokenTexts = state.nextProvisionalTokenTexts
+            provisionalLangWeights = state.nextProvisionalLangWeights
         }
 
         let cumulativeOriginal = finalizedOriginal + provisionalOriginal
         var postActiveSpeechText: String?
-        if hasActiveSpeechTokens {
+        if state.hasActiveSpeechTokens {
             let trimmed = AssemblerText.trimmed(cumulativeOriginal)
             if !trimmed.isEmpty {
                 postActiveSpeechText = trimmed
             } else {
-                let msgTrim = AssemblerText.trimmed(msgOriginalText)
+                let msgTrim = AssemblerText.trimmed(state.msgOriginalText)
                 postActiveSpeechText = msgTrim.isEmpty ? nil : msgTrim
             }
         }
-        let postActiveSpeechLangHint: String? = hasActiveSpeechTokens
-            ? (pickDominantLangHint() ?? msgLangWeights.dominantKey())
+        let postActiveSpeechLangHint: String? = state.hasActiveSpeechTokens
+            ? (pickDominantLangHint() ?? state.msgLangWeights.dominantKey())
             : nil
-        let postActiveSpeechSpeaker: String? = hasActiveSpeechTokens
-            ? (activeFinalizedSpeaker ?? msgSpeakerWeights.dominantKey())
+        let postActiveSpeechSpeaker: String? = state.hasActiveSpeechTokens
+            ? (activeFinalizedSpeaker ?? state.msgSpeakerWeights.dominantKey())
             : nil
 
-        let activeSpeechText = boundaryActiveSpeechText ?? postActiveSpeechText
-        let activeSpeechLangHint = boundaryActiveSpeechLangHint ?? postActiveSpeechLangHint
-        let activeSpeechSpeaker = boundaryActiveSpeechSpeaker ?? postActiveSpeechSpeaker
-        let effectiveHasActiveSpeechTokens = boundaryHasActiveSpeechTokens || hasActiveSpeechTokens
+        let activeSpeechText = state.boundaryActiveSpeechText ?? postActiveSpeechText
+        let activeSpeechLangHint = state.boundaryActiveSpeechLangHint ?? postActiveSpeechLangHint
+        let activeSpeechSpeaker = state.boundaryActiveSpeechSpeaker ?? postActiveSpeechSpeaker
+        let effectiveHasActiveSpeechTokens =
+            state.boundaryHasActiveSpeechTokens || state.hasActiveSpeechTokens
         let provisionalText = buildBoundedProvisionalText(provisionalTokenTexts)
         let provisionalRetracted =
             provisionalText == nil &&
-            completedTurn == nil &&
-            inputDelta.isEmpty &&
-            !sawFinalizeAck &&
+            state.completedTurn == nil &&
+            state.inputDelta.isEmpty &&
+            !state.sawFinalizeAck &&
             hadEmittedProvisional
 
         if let provisionalText {
             lastEmittedProvisional = .emitted(provisionalText)
-        } else if completedTurn != nil || !inputDelta.isEmpty || provisionalRetracted {
+        } else if state.completedTurn != nil || !state.inputDelta.isEmpty || provisionalRetracted {
             lastEmittedProvisional = .none
         }
 
-        result.inputDelta = inputDelta
+        result.inputDelta = state.inputDelta
         if let provisionalText {
             result.provisionalText = provisionalText
         } else if provisionalRetracted {
             result.provisionalText = ""
         }
-        if !postCompleteInputDelta.isEmpty {
-            result.postCompleteInputDelta = postCompleteInputDelta
+        if !state.postCompleteInputDelta.isEmpty {
+            result.postCompleteInputDelta = state.postCompleteInputDelta
             result.postCompleteLangHint = postActiveSpeechLangHint
             result.postCompleteSpeaker = postActiveSpeechSpeaker
         }
-        result.completedTurn = completedTurn
-        result.additionalCompletedTurns = additionalCompletedTurns
-        result.receivedFinalizeAck = sawFinalizeAck
+        result.completedTurn = state.completedTurn
+        result.additionalCompletedTurns = state.additionalCompletedTurns
+        result.receivedFinalizeAck = state.sawFinalizeAck
         result.hasActiveSpeechTokens = effectiveHasActiveSpeechTokens
         result.activeSpeechText = activeSpeechText
         result.activeSpeechLangHint = activeSpeechLangHint
         result.activeSpeechSpeaker = activeSpeechSpeaker
+    }
+
+    public func pushMessage(_ msg: SonioxStreamMessage) -> SonioxAssembleResult {
+        var result = SonioxAssembleResult()
+        if let v = msg.finalAudioProcMs, v.isFinite { result.finalAudioProcMs = v }
+        if let v = msg.totalAudioProcMs, v.isFinite { result.totalAudioProcMs = v }
+
+        if let error = streamErrorMessage(msg) {
+            result.error = error
+            return result
+        }
+
+        let tokens = msg.tokens ?? []
+        if tokens.isEmpty {
+            if retractProvisionalForEmptyTokens(msg) {
+                result.provisionalText = ""
+            }
+            return result
+        }
+
+        let hadEmittedProvisional = hasEmittedProvisional
+        var state = PushMessageState()
+        for tok in tokens {
+            processToken(tok, state: &state)
+        }
+        completePushMessage(state: state, hadEmittedProvisional: hadEmittedProvisional, result: &result)
         return result
     }
 
