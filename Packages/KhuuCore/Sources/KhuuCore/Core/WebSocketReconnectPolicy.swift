@@ -18,6 +18,19 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
     /// Upper bound on how long a connected socket may wait for its app handshake (`ready` / `snapshot`).
     public static let handshakeTimeoutSeconds: Double = 12.0
 
+    private static let defaultMaxBackoffSeconds = 12.0
+    private static let backoffGrowthFactor = 1.6
+    private static let defaultJitterRange = 0.8...1.2
+    private static let jitterLowerClamp = 0.5
+    private static let jitterUpperClamp = 1.5
+    private static let offlineURLErrorCodes: Set<URLError.Code> = [
+        .notConnectedToInternet,
+        .networkConnectionLost,
+        .dataNotAllowed,
+        .internationalRoamingOff,
+        .callIsActive,
+    ]
+
     public init() {}
 
     public static func shouldResetAttemptBudget(
@@ -48,11 +61,13 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
         maxDelaySeconds: Double,
         jitterFactor: Double? = nil
     ) -> Double {
-        let safeMax = (maxDelaySeconds.isFinite && maxDelaySeconds > 0) ? maxDelaySeconds : 12.0
-        let base = min(safeMax, pow(1.6, Double(max(1, attempt))))
-        let jitter = jitterFactor ?? Double.random(in: 0.8...1.2)
+        let safeMax = (maxDelaySeconds.isFinite && maxDelaySeconds > 0)
+            ? maxDelaySeconds
+            : defaultMaxBackoffSeconds
+        let base = min(safeMax, pow(backoffGrowthFactor, Double(max(1, attempt))))
+        let jitter = jitterFactor ?? Double.random(in: defaultJitterRange)
         let safeJitter = jitter.isFinite ? jitter : 1.0
-        return base * max(0.5, min(1.5, safeJitter))
+        return base * max(jitterLowerClamp, min(jitterUpperClamp, safeJitter))
     }
 
     /// Returns true once a connect/handshake has waited at or past its deadline. Invalid or
@@ -101,13 +116,8 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
     }
 
     public static func isOfflineURLErrorCode(_ rawValue: Int) -> Bool {
-        switch URLError.Code(rawValue: rawValue) {
-        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
-             .internationalRoamingOff, .callIsActive:
-            return true
-        default:
-            return false
-        }
+        guard let code = URLError.Code(rawValue: rawValue) else { return false }
+        return offlineURLErrorCodes.contains(code)
     }
 
     /// Pure reconnect-budget transition used by both clients. Attempts are 1-based; a failed
@@ -141,23 +151,25 @@ public struct WebSocketReconnectPolicy: Sendable, Equatable {
                 message: nil
             )
         }
-        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let message: String
-        if let trimmedReason, !trimmedReason.isEmpty {
-            message = trimmedReason
-        } else if hasConnectivity {
-            message = "Connection lost. Unable to reconnect."
-        } else {
-            message = "You're offline. Waiting for network."
-        }
         return WebSocketReconnectDecision(
             shouldRetry: false,
             nextAttempt: effectiveAttempt,
             phase: hasConnectivity ? .degraded : .offline,
             isTerminal: true,
             shouldClearTransientState: true,
-            message: message
+            message: terminalMessage(reason: reason, hasConnectivity: hasConnectivity)
         )
+    }
+
+    private static func terminalMessage(reason: String?, hasConnectivity: Bool) -> String {
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedReason, !trimmedReason.isEmpty {
+            return trimmedReason
+        } else if hasConnectivity {
+            return "Connection lost. Unable to reconnect."
+        } else {
+            return "You're offline. Waiting for network."
+        }
     }
 }
 

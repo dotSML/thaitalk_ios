@@ -87,25 +87,41 @@ public enum KhuuColorTokens {
 
 /// WCAG 2.x relative luminance and contrast ratio helpers for hex RGB colors.
 public enum KhuuContrast {
+    private static let redLuminanceCoefficient = 0.2126
+    private static let greenLuminanceCoefficient = 0.7152
+    private static let blueLuminanceCoefficient = 0.0722
+    private static let luminanceOffset = 0.05
+    private static let linearChannelThreshold = 0.03928
+    private static let linearChannelDivisor = 12.92
+    private static let gammaOffset = 0.055
+    private static let gammaDivisor = 1.055
+    private static let gammaExponent = 2.4
+    private static let largeTextMinimumRatio = 3.0
+    private static let normalTextMinimumRatio = 4.5
+
     public static func relativeLuminance(hex: UInt32) -> Double {
         let r = channel(hex >> 16)
         let g = channel(hex >> 8)
         let b = channel(hex)
-        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return redLuminanceCoefficient * r
+            + greenLuminanceCoefficient * g
+            + blueLuminanceCoefficient * b
     }
 
     public static func ratio(_ lhs: UInt32, _ rhs: UInt32) -> Double {
         let a = relativeLuminance(hex: lhs)
         let b = relativeLuminance(hex: rhs)
-        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        return (max(a, b) + luminanceOffset) / (min(a, b) + luminanceOffset)
     }
 
     public static func passesAA(_ foreground: UInt32, on background: UInt32, largeText: Bool = false) -> Bool {
-        ratio(foreground, background) >= (largeText ? 3.0 : 4.5)
+        ratio(foreground, background) >= (largeText ? largeTextMinimumRatio : normalTextMinimumRatio)
     }
 
     private static func channel(_ raw: UInt32) -> Double {
         let value = Double(raw & 0xFF) / 255.0
-        return value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        return value <= linearChannelThreshold
+            ? value / linearChannelDivisor
+            : pow((value + gammaOffset) / gammaDivisor, gammaExponent)
     }
 }

@@ -7,17 +7,20 @@ import Foundation
 /// exact parity with the reference behavior; `Duration` conversions are only used
 /// where callers opt into them.
 enum KhuuTiming {
+    private static let millisecondsPerSecond = 1000.0
+    private static let attosecondsPerMillisecond = 1_000_000_000_000_000.0
+
     static var monotonicNowMs: Double {
-        ProcessInfo.processInfo.systemUptime * 1000
+        ProcessInfo.processInfo.systemUptime * millisecondsPerSecond
     }
 
     static var wallClockNowMs: Double {
-        Date().timeIntervalSince1970 * 1000
+        Date().timeIntervalSince1970 * millisecondsPerSecond
     }
 
     static func milliseconds(from duration: Duration) -> Double {
         let components = duration.components
-        return Double(components.seconds) * 1000.0
-            + Double(components.attoseconds) / 1_000_000_000_000_000.0
+        return Double(components.seconds) * millisecondsPerSecond
+            + Double(components.attoseconds) / attosecondsPerMillisecond
     }
 }

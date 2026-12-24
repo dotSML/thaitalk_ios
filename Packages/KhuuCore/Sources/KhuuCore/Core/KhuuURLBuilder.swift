@@ -113,17 +113,7 @@ public enum KhuuURLBuilder {
               let host = comps.host, !host.isEmpty else {
             return nil
         }
-        comps.user = nil
-        comps.password = nil
-
-        switch rawScheme {
-        case "http", "ws":
-            comps.scheme = "ws"
-        case "https", "wss":
-            comps.scheme = "wss"
-        default:
-            return nil
-        }
+        comps.scheme = rawScheme == "https" ? "wss" : "ws"
 
         let basePath = stripTrailingSlashes(comps.percentEncodedPath)
         let suffix = path.hasPrefix("/") ? path : "/\(path)"
@@ -139,8 +129,7 @@ public enum KhuuURLBuilder {
         if let decoded = trimmed.removingPercentEncoding, decoded == "." || decoded == ".." {
             return true
         }
-        let lower = trimmed.lowercased()
-        return lower == "." || lower == ".." || lower == "%2e" || lower == "%2e%2e" || lower == ".%2e" || lower == "%2e."
+        return false
     }
 
     /// Validates a relative endpoint path: optional leading slash, no empty interior
