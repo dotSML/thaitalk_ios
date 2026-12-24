@@ -142,30 +142,29 @@ public final class SurfaceSyncCoordinator {
         carPlaySyncTask = nil
         lastCarPlaySurfaceSyncMs = ProcessInfo.processInfo.systemUptime * 1000
         let snapshot = currentSnapshot()
-        guard Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else {
-            syncAppBridge(snapshot: snapshot)
-            return
-        }
-        let contentState = sharedContentState(for: snapshot)
-        liveActivity?.start(snapshot: snapshot, contentState: contentState)
-        carPlayWidgetSync?.sync(
-            snapshot: snapshot,
-            previousTurn: previousCompletedTurn(excludingCurrent: snapshot),
-            isSessionActive: true,
-            immediate: true,
-            contentState: contentState
-        )
-        syncAppBridge(snapshot: snapshot)
+        dispatchSurfaceSync(snapshot: snapshot, startLiveActivity: true, immediate: true)
     }
 
     private func performSurfaceSync(immediate: Bool) {
         let snapshot = currentSnapshot()
+        dispatchSurfaceSync(snapshot: snapshot, startLiveActivity: false, immediate: immediate)
+    }
+
+    private func dispatchSurfaceSync(
+        snapshot: CarPlaySurfaceSnapshot,
+        startLiveActivity: Bool,
+        immediate: Bool
+    ) {
         guard Self.shouldSyncCarPlaySurfaces(carPlayLiveActivityEnabled: settings.carPlayLiveActivityEnabled) else {
             syncAppBridge(snapshot: snapshot)
             return
         }
         let contentState = sharedContentState(for: snapshot)
-        liveActivity?.update(snapshot: snapshot, immediate: immediate, contentState: contentState)
+        if startLiveActivity {
+            liveActivity?.start(snapshot: snapshot, contentState: contentState)
+        } else {
+            liveActivity?.update(snapshot: snapshot, immediate: immediate, contentState: contentState)
+        }
         carPlayWidgetSync?.sync(
             snapshot: snapshot,
             previousTurn: previousCompletedTurn(excludingCurrent: snapshot),

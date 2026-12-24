@@ -308,27 +308,39 @@ public final class TranscriptStageStore {
 
     // MARK: - Phonetic Enrichment
 
+    private func thaiCandidate(for turn: ConversationTurn) -> String? {
+        let candidate: String
+        if turn.targetLang == .th {
+            candidate = turn.translatedText
+        } else if turn.sourceLang == .th {
+            candidate = turn.originalText
+        } else {
+            return nil
+        }
+        guard !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return candidate
+    }
+
+    private func pendingPhoneticEnrichment(
+        for turn: ConversationTurn,
+        thaiText: String
+    ) -> PendingPhoneticEnrichment {
+        PendingPhoneticEnrichment(
+            turnId: turn.id,
+            thaiText: thaiText,
+            partnerLanguage: settings.partnerLanguage,
+            expectedOriginalText: turn.originalText,
+            expectedTranslatedText: turn.translatedText
+        )
+    }
+
     func enqueueBackgroundPhoneticEnrich(for turn: ConversationTurn) {
         guard settings.liveModel != .appleOffline,
               settings.showPhonetics, turn.phonetic.isEmpty else { return }
-        let thaiCandidate: String
-        if turn.targetLang == .th {
-            thaiCandidate = turn.translatedText
-        } else if turn.sourceLang == .th {
-            thaiCandidate = turn.originalText
-        } else {
-            return
-        }
-        guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let candidate = thaiCandidate(for: turn) else { return }
 
         pendingPhoneticEnrichments.append(
-            PendingPhoneticEnrichment(
-                turnId: turn.id,
-                thaiText: thaiCandidate,
-                partnerLanguage: settings.partnerLanguage,
-                expectedOriginalText: turn.originalText,
-                expectedTranslatedText: turn.translatedText
-            )
+            pendingPhoneticEnrichment(for: turn, thaiText: candidate)
         )
         if pendingPhoneticEnrichments.count > 4 {
             pendingPhoneticEnrichments.removeFirst(pendingPhoneticEnrichments.count - 4)
@@ -345,15 +357,7 @@ public final class TranscriptStageStore {
         guard let currentIdx = turns.firstIndex(where: { $0.id == turn.id }),
               turns[currentIdx].phonetic.isEmpty else { return }
         let current = turns[currentIdx]
-        let thaiCandidate: String
-        if current.targetLang == .th {
-            thaiCandidate = current.translatedText
-        } else if current.sourceLang == .th {
-            thaiCandidate = current.originalText
-        } else {
-            return
-        }
-        guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard let candidate = thaiCandidate(for: current) else { return }
 
         if activePhoneticEnrichTurnId == current.id { return }
         if let existingIdx = pendingPhoneticEnrichments.firstIndex(where: { $0.turnId == current.id }) {
@@ -363,13 +367,7 @@ public final class TranscriptStageStore {
             return
         }
         pendingPhoneticEnrichments.insert(
-            PendingPhoneticEnrichment(
-                turnId: current.id,
-                thaiText: thaiCandidate,
-                partnerLanguage: settings.partnerLanguage,
-                expectedOriginalText: current.originalText,
-                expectedTranslatedText: current.translatedText
-            ),
+            pendingPhoneticEnrichment(for: current, thaiText: candidate),
             at: 0
         )
         if pendingPhoneticEnrichments.count > 4 {
@@ -419,23 +417,9 @@ public final class TranscriptStageStore {
         for turn in turns.reversed() {
             guard queued < 4 else { break }
             guard turn.phonetic.isEmpty else { continue }
-            let thaiCandidate: String
-            if turn.targetLang == .th {
-                thaiCandidate = turn.translatedText
-            } else if turn.sourceLang == .th {
-                thaiCandidate = turn.originalText
-            } else {
-                continue
-            }
-            guard !thaiCandidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            guard let candidate = thaiCandidate(for: turn) else { continue }
             pendingPhoneticEnrichments.append(
-                PendingPhoneticEnrichment(
-                    turnId: turn.id,
-                    thaiText: thaiCandidate,
-                    partnerLanguage: settings.partnerLanguage,
-                    expectedOriginalText: turn.originalText,
-                    expectedTranslatedText: turn.translatedText
-                )
+                pendingPhoneticEnrichment(for: turn, thaiText: candidate)
             )
             queued += 1
         }
@@ -827,6 +811,82 @@ public final class TranscriptStageStore {
         return "\(sourceLang.rawValue)|\(targetLang.rawValue)|\(tone.rawValue)|\(voiceGender.rawValue)|\(text)|\(voiceState)"
     }
 
+    private func playPreparedTTS(
+        text: String,
+        targetLang: LanguageCode,
+        tone: ToneRegister?,
+        requestSourceLang: LanguageCode,
+        voiceGender: SpeakerGender,
+        savedVoiceId: String?,
+        cacheKey: String,
+        tokenId: String,
+        slow: Bool,
+        bus: AudioOutputBus,
+        expectedReplayGen: UInt64
+    ) async {
+        let playbackRate: Float = slow ? 0.72 : 1.0
+
+        if let cached = fetchTtsCache(key: cacheKey) {
+            playReplayData(cached, turnId: tokenId, playbackRate: playbackRate, bus: bus)
+            return
+        }
+
+        if let offlineService,
+           (settings.liveModel == .appleOffline
+            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
+            markStandalonePlaybackHook()
+            audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
+            offlineService.speak(text, language: targetLang, slow: slow) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
+                    self.replayingTurnId = nil
+                    self.maybeDeactivateAfterTrailingPlaybackHook()
+                }
+            }
+            return
+        }
+
+        do {
+            let requestTone = tone ?? settings.defaultTone
+            let wav = try await api.fetchTTS(
+                TTSRequestDTO(
+                    text: text,
+                    targetLang: targetLang,
+                    tone: requestTone,
+                    voiceGender: voiceGender,
+                    slow: false,
+                    sourceLang: (settings.voiceAutoMatch || settings.voiceCloningEnabled) ? requestSourceLang : nil,
+                    voiceId: savedVoiceId,
+                    voiceAutoMatch: settings.voiceAutoMatch
+                )
+            )
+            storeTtsCache(key: cacheKey, data: wav)
+            guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
+            playReplayData(wav, turnId: tokenId, playbackRate: playbackRate, bus: bus)
+        } catch is CancellationError {
+            if replayingTurnId == tokenId && replayGeneration == expectedReplayGen {
+                replayingTurnId = nil
+            }
+        } catch {
+            noteUnauthorizedIfNeeded(error)
+            guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
+            if settings.offlineFallbackEnabled, let offlineService {
+                markStandalonePlaybackHook()
+                audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
+                offlineService.speak(text, language: targetLang, slow: slow) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
+                        self.replayingTurnId = nil
+                        self.maybeDeactivateAfterTrailingPlaybackHook()
+                    }
+                }
+                return
+            }
+            replayingTurnId = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+
     public func replayTurn(_ turn: ConversationTurn, slow: Bool) async {
         let text = turn.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -857,65 +917,19 @@ public final class TranscriptStageStore {
         replayingSlow = slow
 
         let bus = resolveDualRouteBusHook(turn.targetLang)
-
-        if let cachedNorm = fetchTtsCache(key: cacheKey) {
-            playReplayData(cachedNorm, turnId: turn.id, playbackRate: slow ? 0.72 : 1.0, bus: bus)
-            return
-        }
-
-        if let offlineService,
-           (settings.liveModel == .appleOffline
-            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
-            markStandalonePlaybackHook()
-            audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
-            offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
-                    self.replayingTurnId = nil
-                    self.maybeDeactivateAfterTrailingPlaybackHook()
-                }
-            }
-            return
-        }
-
-        do {
-            let wav = try await api.fetchTTS(
-                TTSRequestDTO(
-                    text: text,
-                    targetLang: turn.targetLang,
-                    tone: turn.tone,
-                    voiceGender: voiceGender,
-                    slow: false,
-                    sourceLang: (settings.voiceAutoMatch || settings.voiceCloningEnabled) ? turn.sourceLang : nil,
-                    voiceId: savedVoiceId,
-                    voiceAutoMatch: settings.voiceAutoMatch
-                )
-            )
-            storeTtsCache(key: cacheKey, data: wav)
-            guard replayingTurnId == turn.id, replayGeneration == expectedReplayGen else { return }
-            playReplayData(wav, turnId: turn.id, playbackRate: slow ? 0.72 : 1.0, bus: bus)
-        } catch is CancellationError {
-            if replayingTurnId == turn.id && replayGeneration == expectedReplayGen {
-                replayingTurnId = nil
-            }
-        } catch {
-            noteUnauthorizedIfNeeded(error)
-            guard replayingTurnId == turn.id, replayGeneration == expectedReplayGen else { return }
-            if settings.offlineFallbackEnabled, let offlineService {
-                markStandalonePlaybackHook()
-                audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
-                offlineService.speak(text, language: turn.targetLang, slow: slow) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.replayingTurnId == turn.id, self.replayGeneration == expectedReplayGen else { return }
-                        self.replayingTurnId = nil
-                        self.maybeDeactivateAfterTrailingPlaybackHook()
-                    }
-                }
-                return
-            }
-            replayingTurnId = nil
-            errorMessage = error.localizedDescription
-        }
+        await playPreparedTTS(
+            text: text,
+            targetLang: turn.targetLang,
+            tone: turn.tone,
+            requestSourceLang: turn.sourceLang,
+            voiceGender: voiceGender,
+            savedVoiceId: savedVoiceId,
+            cacheKey: cacheKey,
+            tokenId: turn.id,
+            slow: slow,
+            bus: bus,
+            expectedReplayGen: expectedReplayGen
+        )
     }
 
     public func speakAlternativeText(_ text: String, targetLang: LanguageCode) async {
@@ -946,64 +960,19 @@ public final class TranscriptStageStore {
         replayingSlow = false
 
         let bus = resolveDualRouteBusHook(targetLang)
-        if let cached = fetchTtsCache(key: cacheKey) {
-            playReplayData(cached, turnId: tokenId, bus: bus)
-            return
-        }
-
-        if let offlineService,
-           (settings.liveModel == .appleOffline
-            || (networkMonitor?.isOnline == false && settings.offlineFallbackEnabled)) {
-            markStandalonePlaybackHook()
-            audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
-            offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
-                    self.replayingTurnId = nil
-                    self.maybeDeactivateAfterTrailingPlaybackHook()
-                }
-            }
-            return
-        }
-
-        do {
-            let wav = try await api.fetchTTS(
-                TTSRequestDTO(
-                    text: trimmed,
-                    targetLang: targetLang,
-                    tone: settings.defaultTone,
-                    voiceGender: voiceGender,
-                    slow: false,
-                    sourceLang: (settings.voiceAutoMatch || settings.voiceCloningEnabled) ? sourceLang : nil,
-                    voiceId: savedVoiceId,
-                    voiceAutoMatch: settings.voiceAutoMatch
-                )
-            )
-            storeTtsCache(key: cacheKey, data: wav)
-            guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
-            playReplayData(wav, turnId: tokenId, bus: bus)
-        } catch is CancellationError {
-            if replayingTurnId == tokenId && replayGeneration == expectedReplayGen {
-                replayingTurnId = nil
-            }
-        } catch {
-            noteUnauthorizedIfNeeded(error)
-            guard replayingTurnId == tokenId, replayGeneration == expectedReplayGen else { return }
-            if settings.offlineFallbackEnabled, let offlineService {
-                markStandalonePlaybackHook()
-                audioRoute.ensureActive(profile: sessionConnection.desiredCaptureProfile, intent: audioRoute.activeCaptureIntent)
-                offlineService.speak(trimmed, language: targetLang, slow: false) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.replayingTurnId == tokenId, self.replayGeneration == expectedReplayGen else { return }
-                        self.replayingTurnId = nil
-                        self.maybeDeactivateAfterTrailingPlaybackHook()
-                    }
-                }
-                return
-            }
-            replayingTurnId = nil
-            errorMessage = error.localizedDescription
-        }
+        await playPreparedTTS(
+            text: trimmed,
+            targetLang: targetLang,
+            tone: nil,
+            requestSourceLang: sourceLang,
+            voiceGender: voiceGender,
+            savedVoiceId: savedVoiceId,
+            cacheKey: cacheKey,
+            tokenId: tokenId,
+            slow: false,
+            bus: bus,
+            expectedReplayGen: expectedReplayGen
+        )
     }
 
     public func stopReplay() {

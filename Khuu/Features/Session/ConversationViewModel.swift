@@ -1,9 +1,7 @@
 import KhuuCore
 import AVFAudio
-import AVFoundation
 import Foundation
 import Observation
-import UIKit
 
 /// Main @Observable coordinator for Face-to-Face and Gathering live translation sessions.
 /// Delegates connection/diagnostics, transcript stage, audio meter, and surface projection
@@ -306,11 +304,11 @@ public final class ConversationViewModel {
 
         let loadedDevSettings = persistence.loadDevSettings()
         let loadedAudioProfile: KhuuAudioProfile = {
-            if let rawProfile = persistence.loadAudioProfileRaw(),
-               let savedProfile = KhuuAudioProfile(rawValue: rawProfile) {
-                return savedProfile
+            guard let rawProfile = persistence.loadAudioProfileRaw(),
+                  let savedProfile = KhuuAudioProfile(rawValue: rawProfile) else {
+                return .tabletopSpeakerphone
             }
-            return .tabletopSpeakerphone
+            return savedProfile
         }()
         let audioMeter = AudioMeterStore()
         self.audioMeter = audioMeter
@@ -502,6 +500,10 @@ public final class ConversationViewModel {
         } else if !previous.showPhonetics && settings.showPhonetics {
             transcriptStage.refreshPhoneticsForCurrentPartnerLanguage(clearExisting: false)
         }
+        syncPersistedLiveSettings(previous: previous, wasLiveActivityEnabled: wasLiveActivityEnabled)
+    }
+
+    private func syncPersistedLiveSettings(previous: UserSettings, wasLiveActivityEnabled: Bool) {
         guard isAutoLiveActive else { return }
         let connectTimeChanged =
             previous.liveModel != settings.liveModel ||
@@ -666,35 +668,7 @@ public final class ConversationViewModel {
         previewingVoiceSlot = slot
 
         let partnerLang: LanguageCode = settings.partnerLanguage == .et ? .et : .en
-        let request: TTSRequestDTO
-        switch slot {
-        case .partner:
-            let text = settings.enSpeakerGender == .female
-                ? "สวัสดีค่ะ นี่คือเสียงของฉันเวลาพูดภาษาไทยค่ะ"
-                : "สวัสดีครับ นี่คือเสียงของผมเวลาพูดภาษาไทยครับ"
-            request = TTSRequestDTO(
-                text: text,
-                targetLang: .th,
-                tone: settings.defaultTone,
-                voiceGender: settings.enSpeakerGender,
-                slow: false,
-                sourceLang: partnerLang,
-                voiceId: voiceId
-            )
-        case .th:
-            let text = settings.partnerLanguage == .et
-                ? "Tere! Selline on minu hääl eesti keeles."
-                : "Hello! This is how my voice sounds in English."
-            request = TTSRequestDTO(
-                text: text,
-                targetLang: partnerLang,
-                tone: settings.defaultTone,
-                voiceGender: settings.thSpeakerGender,
-                slow: false,
-                sourceLang: .th,
-                voiceId: voiceId
-            )
-        }
+        let request = savedVoicePreviewRequest(slot: slot, voiceId: voiceId, partnerLang: partnerLang)
 
         do {
             let wav = try await api.fetchTTS(request)
@@ -720,6 +694,41 @@ public final class ConversationViewModel {
                 previewingVoiceSlot = nil
             }
             savedVoiceErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func savedVoicePreviewRequest(
+        slot: SavedVoiceSlot,
+        voiceId: String,
+        partnerLang: LanguageCode
+    ) -> TTSRequestDTO {
+        switch slot {
+        case .partner:
+            let text = settings.enSpeakerGender == .female
+                ? "สวัสดีค่ะ นี่คือเสียงของฉันเวลาพูดภาษาไทยค่ะ"
+                : "สวัสดีครับ นี่คือเสียงของผมเวลาพูดภาษาไทยครับ"
+            return TTSRequestDTO(
+                text: text,
+                targetLang: .th,
+                tone: settings.defaultTone,
+                voiceGender: settings.enSpeakerGender,
+                slow: false,
+                sourceLang: partnerLang,
+                voiceId: voiceId
+            )
+        case .th:
+            let text = settings.partnerLanguage == .et
+                ? "Tere! Selline on minu hääl eesti keeles."
+                : "Hello! This is how my voice sounds in English."
+            return TTSRequestDTO(
+                text: text,
+                targetLang: partnerLang,
+                tone: settings.defaultTone,
+                voiceGender: settings.thSpeakerGender,
+                slow: false,
+                sourceLang: .th,
+                voiceId: voiceId
+            )
         }
     }
 
@@ -1273,22 +1282,70 @@ public final class ConversationViewModel {
         stopLiveSession(flushPlayback: flushPlayback, deactivateAudioSession: true, endReason: "user")
     }
 
+    private func captureSessionTeardownTelemetry() -> SessionTeardownTelemetry {
+        let wasActive = sessionTelemetryActive
+        let mode = liveMode ?? "unknown"
+        let turns = sessionTurnCount
+        let emptyTurns = sessionEmptyTurnCount
+        let fallbacks = sessionFallbackCount
+        let reconnects = diagnostics.wsReconnectCount
+        let underruns = diagnostics.playbackUnderrunCount
+        let vpioFlips = sessionVpioFlipCount
+        let gathering = sessionTelemetryGathering
+        let speakers = gatheringSpeakers.count
+        let capture = sessionConnection.captureTelemetrySnapshot()
+        return SessionTeardownTelemetry(
+            wasActive: wasActive,
+            mode: mode,
+            turns: turns,
+            emptyTurns: emptyTurns,
+            fallbacks: fallbacks,
+            reconnects: reconnects,
+            underruns: underruns,
+            vpioFlips: vpioFlips,
+            gathering: gathering,
+            speakers: speakers,
+            capture: capture
+        )
+    }
+
+    private func logSessionTeardownTelemetryIfNeeded(
+        _ telemetry: SessionTeardownTelemetry,
+        endReason: String
+    ) {
+        guard telemetry.wasActive else { return }
+        let nowMs = telemetryNowMs()
+        let durationSec = sessionStartedAtUptimeMs > 0
+            ? Int(max(0, (nowMs - sessionStartedAtUptimeMs) / 1000.0).rounded())
+            : 0
+        KhuuUsageTelemetry.logSessionEnd(
+            mode: telemetry.mode,
+            durSec: durationSec,
+            turns: telemetry.turns,
+            emptyTurns: telemetry.emptyTurns,
+            fallbacks: telemetry.fallbacks,
+            reconnects: telemetry.reconnects,
+            underruns: telemetry.underruns,
+            vpioFlips: telemetry.vpioFlips,
+            reason: endReason,
+            gathering: telemetry.gathering,
+            speakers: telemetry.speakers,
+            sid: sessionTelemetrySid,
+            gateClosedMs: telemetry.capture.gateClosedMs,
+            shieldedMs: telemetry.capture.shieldedMs,
+            rejectedNoiseFrames: telemetry.capture.rejectedNoiseFrames,
+            captureFramesIn: telemetry.capture.captureFramesIn,
+            captureFramesSent: telemetry.capture.captureFramesSent
+        )
+        resetSessionTelemetry()
+    }
+
     private func stopLiveSession(
         flushPlayback: Bool,
         deactivateAudioSession: Bool,
         endReason: String = "stop"
     ) {
-        let telemetryWasActive = sessionTelemetryActive
-        let telemetryMode = liveMode ?? "unknown"
-        let telemetryTurns = sessionTurnCount
-        let telemetryEmptyTurns = sessionEmptyTurnCount
-        let telemetryFallbacks = sessionFallbackCount
-        let telemetryReconnects = diagnostics.wsReconnectCount
-        let telemetryUnderruns = diagnostics.playbackUnderrunCount
-        let telemetryVpioFlips = sessionVpioFlipCount
-        let telemetryGathering = sessionTelemetryGathering
-        let telemetrySpeakers = gatheringSpeakers.count
-        let telemetryCapture = sessionConnection.captureTelemetrySnapshot()
+        let telemetry = captureSessionTeardownTelemetry()
         let hadPendingPlaybackTurns = playbackProgressTracker.hasPendingTurns
         let pendingPlaybackEnded = playbackProgressTracker.drainAllAsEnded()
         if !pendingPlaybackEnded.isEmpty {
@@ -1378,32 +1435,7 @@ public final class ConversationViewModel {
         setIdleTimerDisabled(false)
         refreshInboundAudioGate(resetTurnState: true)
         syncCarPlayAppBridge(snapshot: nil)
-        if telemetryWasActive {
-            let nowMs = telemetryNowMs()
-            let durationSec = sessionStartedAtUptimeMs > 0
-                ? Int(max(0, (nowMs - sessionStartedAtUptimeMs) / 1000.0).rounded())
-                : 0
-            KhuuUsageTelemetry.logSessionEnd(
-                mode: telemetryMode,
-                durSec: durationSec,
-                turns: telemetryTurns,
-                emptyTurns: telemetryEmptyTurns,
-                fallbacks: telemetryFallbacks,
-                reconnects: telemetryReconnects,
-                underruns: telemetryUnderruns,
-                vpioFlips: telemetryVpioFlips,
-                reason: endReason,
-                gathering: telemetryGathering,
-                speakers: telemetrySpeakers,
-                sid: sessionTelemetrySid,
-                gateClosedMs: telemetryCapture.gateClosedMs,
-                shieldedMs: telemetryCapture.shieldedMs,
-                rejectedNoiseFrames: telemetryCapture.rejectedNoiseFrames,
-                captureFramesIn: telemetryCapture.captureFramesIn,
-                captureFramesSent: telemetryCapture.captureFramesSent
-            )
-            resetSessionTelemetry()
-        }
+        logSessionTeardownTelemetryIfNeeded(telemetry, endReason: endReason)
     }
 
     public func switchToPushToTalk() {
@@ -1773,10 +1805,7 @@ public final class ConversationViewModel {
         }
         let optionsSnapshot = sessionConnection.sessionOptionsSnapshot
         ws.optionsProvider = {
-            optionsSnapshot.withLock { state in
-                let snapshot = state
-                return snapshot
-            }
+            optionsSnapshot.withLock { $0 }
         }
 
         bindAudioEngineCallbacks()
@@ -3077,6 +3106,20 @@ public final class ConversationViewModel {
 }
 
 // MARK: - Inbound Audio Fast Path (nonisolated from server receive loop)
+
+private struct SessionTeardownTelemetry: Sendable {
+    let wasActive: Bool
+    let mode: String
+    let turns: Int
+    let emptyTurns: Int
+    let fallbacks: Int
+    let reconnects: Int
+    let underruns: Int
+    let vpioFlips: Int
+    let gathering: Bool
+    let speakers: Int
+    let capture: SessionConnectionStore.CaptureTelemetryCounters
+}
 
 private struct TurnTelemetryTiming {
     var firstInputAtMs: Double = 0
