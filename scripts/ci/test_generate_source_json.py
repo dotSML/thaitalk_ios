@@ -31,6 +31,22 @@ def _create_dummy_ipa(path: Path, payload: bytes = b"dummy-khuu-binary") -> byte
     return path.read_bytes()
 
 
+def run_main(ipa: Path, build_version: str, *extra: str) -> int:
+    return main(
+        [
+            "--ipa",
+            str(ipa),
+            "--version",
+            "1.9.4",
+            "--build-version",
+            build_version,
+            "--download-url",
+            "https://example.com/Khuu.ipa",
+            *extra,
+        ]
+    )
+
+
 class GenerateSourceJsonTests(unittest.TestCase):
     def test_generates_valid_altsource_v2_document_with_info_plist_privacy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,80 +156,40 @@ class GenerateSourceJsonTests(unittest.TestCase):
             output = tmp_path / "out" / "source.json"
 
             # Valid CLI invocation
-            rc = main(
-                [
-                    "--ipa",
-                    str(ipa),
-                    "--version",
-                    "1.9.4",
-                    "--build-version",
-                    "77",
-                    "--download-url",
-                    "https://example.com/Khuu.ipa",
-                    "--output",
-                    str(output),
-                ]
-            )
+            rc = run_main(ipa, "77", "--output", str(output))
             self.assertEqual(rc, 0)
             written = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(written["apps"][0]["versions"][0]["buildVersion"], "77")
 
             # Missing IPA -> returns 1
-            rc_missing = main(
-                [
-                    "--ipa",
-                    str(tmp_path / "missing.ipa"),
-                    "--version",
-                    "1.9.4",
-                    "--build-version",
-                    "78",
-                    "--download-url",
-                    "https://example.com/Khuu.ipa",
-                    "--output",
-                    str(output),
-                ]
+            rc_missing = run_main(
+                tmp_path / "missing.ipa", "78", "--output", str(output)
             )
             self.assertEqual(rc_missing, 1)
 
             # Corrupt explicit --existing JSON -> returns 1
             corrupt = tmp_path / "corrupt.json"
             corrupt.write_text("{not valid json", encoding="utf-8")
-            rc_corrupt = main(
-                [
-                    "--ipa",
-                    str(ipa),
-                    "--version",
-                    "1.9.4",
-                    "--build-version",
-                    "79",
-                    "--download-url",
-                    "https://example.com/Khuu.ipa",
-                    "--existing",
-                    str(corrupt),
-                    "--output",
-                    str(output),
-                ]
+            rc_corrupt = run_main(
+                ipa,
+                "79",
+                "--existing",
+                str(corrupt),
+                "--output",
+                str(output),
             )
             self.assertEqual(rc_corrupt, 1)
 
             # Non-dict JSON in --existing -> returns 1
             list_json = tmp_path / "list.json"
             list_json.write_text("[]", encoding="utf-8")
-            rc_list = main(
-                [
-                    "--ipa",
-                    str(ipa),
-                    "--version",
-                    "1.9.4",
-                    "--build-version",
-                    "80",
-                    "--download-url",
-                    "https://example.com/Khuu.ipa",
-                    "--existing",
-                    str(list_json),
-                    "--output",
-                    str(output),
-                ]
+            rc_list = run_main(
+                ipa,
+                "80",
+                "--existing",
+                str(list_json),
+                "--output",
+                str(output),
             )
             self.assertEqual(rc_list, 1)
 
@@ -411,20 +387,7 @@ class GenerateSourceJsonTests(unittest.TestCase):
             for bad_build in ["", "abc", "0", "-1", "1.5", " 1"]:
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
-                    rc = main(
-                        [
-                            "--ipa",
-                            str(ipa),
-                            "--version",
-                            "1.9.4",
-                            "--build-version",
-                            bad_build,
-                            "--download-url",
-                            "https://example.com/Khuu.ipa",
-                            "--output",
-                            str(output),
-                        ]
-                    )
+                    rc = run_main(ipa, bad_build, "--output", str(output))
                 self.assertEqual(rc, 1, bad_build)
                 self.assertIn("Invalid --build-version", stderr.getvalue())
                 self.assertFalse(output.exists())

@@ -52,54 +52,74 @@ function createFetchSpy(
   return { fetchImpl, calls };
 }
 
-test('notification policy defaults to disabled realtime-only with no external delivery', async () => {
-  const prevEnable = process.env.ENABLE_APNS;
-  const prevUrl = process.env.APNS_WEBHOOK_URL;
-  const prevToken = process.env.APNS_BEARER_TOKEN;
-  delete process.env.ENABLE_APNS;
-  delete process.env.APNS_WEBHOOK_URL;
-  delete process.env.APNS_BEARER_TOKEN;
-  try {
-    assert.equal(isApnsEnabled(), false);
-    assert.equal(isApnsConfigured(), false);
-    const policy = getNotificationPolicy();
-    assert.deepEqual(policy, {
-      mode: 'realtime-only',
-      apnsEnabled: false,
-      apnsConfigured: false,
-      provider: 'none',
-      reason: 'disabled',
-      timeoutMs: 5_000,
-    });
-
-    const { fetchImpl, calls } = createFetchSpy(async () => {
-      throw new Error('Must not be called while disabled');
-    });
-    const result = await sendWalkieNotification(VALID_INPUT, {
-      env: {},
-      fetchImpl,
-    });
-    assert.deepEqual(result, { delivered: false, reason: 'disabled' });
-    assert.equal(calls.length, 0);
-
-    // Even an incomplete/invalid payload is gated by the disabled flag first.
-    const invalidWhileDisabled = await sendWalkieNotification(
-      { ...VALID_INPUT, roomCode: 'BAD' },
-      { env: { ENABLE_APNS: 'false' }, fetchImpl }
-    );
-    assert.deepEqual(invalidWhileDisabled, {
-      delivered: false,
-      reason: 'disabled',
-    });
-    assert.equal(calls.length, 0);
-  } finally {
-    if (prevEnable === undefined) delete process.env.ENABLE_APNS;
-    else process.env.ENABLE_APNS = prevEnable;
-    if (prevUrl === undefined) delete process.env.APNS_WEBHOOK_URL;
-    else process.env.APNS_WEBHOOK_URL = prevUrl;
-    if (prevToken === undefined) delete process.env.APNS_BEARER_TOKEN;
-    else process.env.APNS_BEARER_TOKEN = prevToken;
+async function withProcessEnv(
+  overrides: Record<string, string | undefined>,
+  run: () => Promise<void>
+): Promise<void> {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
   }
+  try {
+    await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+test('notification policy defaults to disabled realtime-only with no external delivery', async () => {
+  await withProcessEnv(
+    {
+      ENABLE_APNS: undefined,
+      APNS_WEBHOOK_URL: undefined,
+      APNS_BEARER_TOKEN: undefined,
+    },
+    async () => {
+      assert.equal(isApnsEnabled(), false);
+      assert.equal(isApnsConfigured(), false);
+      const policy = getNotificationPolicy();
+      assert.deepEqual(policy, {
+        mode: 'realtime-only',
+        apnsEnabled: false,
+        apnsConfigured: false,
+        provider: 'none',
+        reason: 'disabled',
+        timeoutMs: 5_000,
+      });
+
+      const { fetchImpl, calls } = createFetchSpy(async () => {
+        throw new Error('Must not be called while disabled');
+      });
+      const result = await sendWalkieNotification(VALID_INPUT, {
+        env: {},
+        fetchImpl,
+      });
+      assert.deepEqual(result, { delivered: false, reason: 'disabled' });
+      assert.equal(calls.length, 0);
+
+      // Even an incomplete/invalid payload is gated by the disabled flag first.
+      const invalidWhileDisabled = await sendWalkieNotification(
+        { ...VALID_INPUT, roomCode: 'BAD' },
+        { env: { ENABLE_APNS: 'false' }, fetchImpl }
+      );
+      assert.deepEqual(invalidWhileDisabled, {
+        delivered: false,
+        reason: 'disabled',
+      });
+      assert.equal(calls.length, 0);
+    }
+  );
 });
 
 test('ENABLE_APNS=true without a safe configured webhook is unconfigured and never calls fetch', async () => {
@@ -256,81 +276,57 @@ test('configured webhook posts a sanitized payload with auth headers and bounded
 });
 
 test('webhook timeout, malformed responses, HTTP errors, and network errors fail safely without throwing', async () => {
+  const notifyWithResponse = (
+    handler: () => Promise<Response>,
+    env: Record<string, string> = CONFIGURED_ENV
+  ) =>
+    sendWalkieNotification(VALID_INPUT, {
+      env,
+      fetchImpl: createFetchSpy(handler).fetchImpl,
+    });
+
   const timeoutEnv = {
     ...CONFIGURED_ENV,
     APNS_WEBHOOK_TIMEOUT_MS: '20',
   };
-  const hangingFetch = createFetchSpy(() => new Promise<Response>(() => {}));
   const startedAt = Date.now();
-  const timeoutResult = await sendWalkieNotification(VALID_INPUT, {
-    env: timeoutEnv,
-    fetchImpl: hangingFetch.fetchImpl,
-  });
+  const timeoutResult = await notifyWithResponse(
+    () => new Promise<Response>(() => {}),
+    timeoutEnv
+  );
   assert.deepEqual(timeoutResult, { delivered: false, reason: 'timeout' });
   assert.ok(Date.now() - startedAt < 2_000);
 
-  const httpErrorFetch = createFetchSpy(
-    async () => new Response('unavailable', { status: 503 })
-  );
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: httpErrorFetch.fetchImpl,
-    }),
+    await notifyWithResponse(async () => new Response('unavailable', { status: 503 })),
     { delivered: false, reason: 'http_error', status: 503 }
   );
 
-  const malformedTextFetch = createFetchSpy(
-    async () => new Response('not-json', { status: 200 })
-  );
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: malformedTextFetch.fetchImpl,
-    }),
+    await notifyWithResponse(async () => new Response('not-json', { status: 200 })),
     { delivered: false, reason: 'malformed_response', status: 200 }
   );
 
-  const malformedArrayFetch = createFetchSpy(
-    async () => new Response('[]', { status: 200 })
-  );
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: malformedArrayFetch.fetchImpl,
-    }),
+    await notifyWithResponse(async () => new Response('[]', { status: 200 })),
     { delivered: false, reason: 'malformed_response', status: 200 }
   );
 
-  const rejectedFetch = createFetchSpy(
-    async () => new Response(JSON.stringify({ ok: false }), { status: 200 })
-  );
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: rejectedFetch.fetchImpl,
-    }),
+    await notifyWithResponse(
+      async () => new Response(JSON.stringify({ ok: false }), { status: 200 })
+    ),
     { delivered: false, reason: 'provider_rejected', status: 200 }
   );
 
-  const emptyAcceptedFetch = createFetchSpy(
-    async () => new Response(null, { status: 204 })
-  );
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: emptyAcceptedFetch.fetchImpl,
-    }),
+    await notifyWithResponse(async () => new Response(null, { status: 204 })),
     { delivered: true, provider: 'apns-webhook', status: 204 }
   );
 
-  const networkFetch = createFetchSpy(async () => {
-    throw new Error('socket hang up');
-  });
   assert.deepEqual(
-    await sendWalkieNotification(VALID_INPUT, {
-      env: CONFIGURED_ENV,
-      fetchImpl: networkFetch.fetchImpl,
+    await notifyWithResponse(async () => {
+      throw new Error('socket hang up');
     }),
     { delivered: false, reason: 'network_error' }
   );

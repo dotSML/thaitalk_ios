@@ -46,48 +46,86 @@ import {
   wsRawDataToUtf8,
 } from './httpSecurity.ts';
 
-test('Bearer auth helpers enforce KHUU_API_TOKEN with fail-closed production behavior', () => {
-  const prevNodeEnv = process.env.NODE_ENV;
-  const prevLifecycle = process.env.npm_lifecycle_event;
-  const prevToken = process.env.KHUU_API_TOKEN;
-  const prevFlag = process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
-  try {
-    process.env.NODE_ENV = 'production';
-    delete process.env.npm_lifecycle_event;
-    delete process.env.KHUU_API_TOKEN;
-    delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
-
-    assert.equal(isApiAuthConfigured(), false);
-    assert.equal(isProductionAuthMisconfigured(), true);
-    assert.equal(isAuthorizedApiRequest({ headers: {} }), false);
-    assert.equal(verifyApiToken('anything'), false);
-    assert.equal(isLegacyWalkieTokenForAiAllowed(), false);
-
-    process.env.KHUU_API_TOKEN = 'configured-production-token';
-    assert.equal(isProductionAuthMisconfigured(), false);
-    assert.equal(
-      isAuthorizedApiRequest({
-        headers: { authorization: 'Bearer configured-production-token' },
-      }),
-      true
-    );
-    assert.equal(
-      isAuthorizedApiRequest({ headers: { authorization: 'Bearer wrong' } }),
-      false
-    );
-
-    process.env.ALLOW_WALKIE_TOKEN_FOR_AI = '1';
-    assert.equal(isLegacyWalkieTokenForAiAllowed(), true);
-  } finally {
-    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = prevNodeEnv;
-    if (prevLifecycle === undefined) delete process.env.npm_lifecycle_event;
-    else process.env.npm_lifecycle_event = prevLifecycle;
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-    if (prevFlag === undefined) delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
-    else process.env.ALLOW_WALKIE_TOKEN_FOR_AI = prevFlag;
+function withProcessEnv(
+  overrides: Record<string, string | undefined>,
+  run: () => void
+): void {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
   }
+  try {
+    run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+function buildBinaryFrame(params: {
+  headerBytes: number;
+  magic: string;
+  version: number;
+  type: number;
+  configureHeader?: (header: Buffer) => void;
+  sampleRate: number;
+  sequenceOrTurnId: number;
+  payloadLength?: number;
+  payload: Buffer;
+}): Buffer {
+  const header = Buffer.alloc(params.headerBytes);
+  header.write(params.magic, 0, 'ascii');
+  header[4] = params.version;
+  header[5] = params.type;
+  params.configureHeader?.(header);
+  header.writeUInt32LE(params.sampleRate, 8);
+  header.writeUInt32LE(params.sequenceOrTurnId, 12);
+  header.writeUInt32LE(params.payloadLength ?? params.payload.length, 16);
+  return Buffer.concat([header, params.payload]);
+}
+
+test('Bearer auth helpers enforce KHUU_API_TOKEN with fail-closed production behavior', () => {
+  withProcessEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      KHUU_API_TOKEN: undefined,
+      ALLOW_WALKIE_TOKEN_FOR_AI: undefined,
+    },
+    () => {
+      assert.equal(isApiAuthConfigured(), false);
+      assert.equal(isProductionAuthMisconfigured(), true);
+      assert.equal(isAuthorizedApiRequest({ headers: {} }), false);
+      assert.equal(verifyApiToken('anything'), false);
+      assert.equal(isLegacyWalkieTokenForAiAllowed(), false);
+
+      process.env.KHUU_API_TOKEN = 'configured-production-token';
+      assert.equal(isProductionAuthMisconfigured(), false);
+      assert.equal(
+        isAuthorizedApiRequest({
+          headers: { authorization: 'Bearer configured-production-token' },
+        }),
+        true
+      );
+      assert.equal(
+        isAuthorizedApiRequest({ headers: { authorization: 'Bearer wrong' } }),
+        false
+      );
+
+      process.env.ALLOW_WALKIE_TOKEN_FOR_AI = '1';
+      assert.equal(isLegacyWalkieTokenForAiAllowed(), true);
+    }
+  );
 });
 
 test('token extraction prefers x-walkie-token, then walkie cookie, then Bearer', () => {
@@ -208,17 +246,20 @@ test('parseLiveBinaryAudioFrame accepts valid KPA1 PCM16LE frames and rejects ma
       sequence?: number;
       payloadLength?: number;
     } = {}
-  ): Buffer => {
-    const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
-    header.write(overrides.magic ?? 'KPA1', 0, 'ascii');
-    header[4] = overrides.version ?? 1;
-    header[5] = overrides.type ?? 1;
-    header.writeUInt16LE(overrides.flags ?? 0, 6);
-    header.writeUInt32LE(overrides.sampleRate ?? 16_000, 8);
-    header.writeUInt32LE(overrides.sequence ?? 7, 12);
-    header.writeUInt32LE(overrides.payloadLength ?? pcm.length, 16);
-    return Buffer.concat([header, pcm]);
-  };
+  ): Buffer =>
+    buildBinaryFrame({
+      headerBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+      magic: overrides.magic ?? 'KPA1',
+      version: overrides.version ?? 1,
+      type: overrides.type ?? 1,
+      configureHeader: (header) => {
+        header.writeUInt16LE(overrides.flags ?? 0, 6);
+      },
+      sampleRate: overrides.sampleRate ?? 16_000,
+      sequenceOrTurnId: overrides.sequence ?? 7,
+      payloadLength: overrides.payloadLength ?? pcm.length,
+      payload: pcm,
+    });
   const pcm = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xfe, 0xff]);
   const valid = makeFrame(pcm, { sequence: 9 });
 
@@ -681,16 +722,20 @@ test('encodeLiveBinaryTtsFrame and parseLiveBinaryTtsFrame round-trip KPT1 PCM16
     } = {}
   ): Buffer => {
     const payload = overrides.payload ?? pcm;
-    const header = Buffer.alloc(LIVE_BINARY_TTS_HEADER_BYTES);
-    header.write(overrides.magic ?? 'KPT1', 0, 'ascii');
-    header[4] = overrides.version ?? 1;
-    header[5] = overrides.type ?? 1;
-    header[6] = overrides.targetLangCode ?? 0;
-    header[7] = overrides.flags ?? 0;
-    header.writeUInt32LE(overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE, 8);
-    header.writeUInt32LE(overrides.turnId ?? 3, 12);
-    header.writeUInt32LE(overrides.payloadLength ?? payload.length, 16);
-    return Buffer.concat([header, payload]);
+    return buildBinaryFrame({
+      headerBytes: LIVE_BINARY_TTS_HEADER_BYTES,
+      magic: overrides.magic ?? 'KPT1',
+      version: overrides.version ?? 1,
+      type: overrides.type ?? 1,
+      configureHeader: (header) => {
+        header[6] = overrides.targetLangCode ?? 0;
+        header[7] = overrides.flags ?? 0;
+      },
+      sampleRate: overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE,
+      sequenceOrTurnId: overrides.turnId ?? 3,
+      payloadLength: overrides.payloadLength ?? payload.length,
+      payload,
+    });
   };
   const reject = (frame: Buffer, reason: string): void => {
     const result = parseLiveBinaryTtsFrame(frame);
@@ -735,16 +780,17 @@ test('parseLiveBinaryAudioFrame and parseLiveBinaryTtsFrame reject non-buffer in
     maxPayloadBytes: MAX_LIVE_BINARY_TTS_PAYLOAD_BYTES,
   });
 
-  const makeAudioFrame = (sampleRate = 16_000, payload = Buffer.from([1, 2, 3, 4, 5, 6])): Buffer => {
-    const header = Buffer.alloc(LIVE_BINARY_AUDIO_HEADER_BYTES);
-    header.write('KPA1', 0, 'ascii');
-    header[4] = 1;
-    header[5] = 1;
-    header.writeUInt32LE(sampleRate, 8);
-    header.writeUInt32LE(5, 12);
-    header.writeUInt32LE(payload.length, 16);
-    return Buffer.concat([header, payload]);
-  };
+  const makeAudioFrame = (sampleRate = 16_000, payload = Buffer.from([1, 2, 3, 4, 5, 6])): Buffer =>
+    buildBinaryFrame({
+      headerBytes: LIVE_BINARY_AUDIO_HEADER_BYTES,
+      magic: 'KPA1',
+      version: 1,
+      type: 1,
+      sampleRate,
+      sequenceOrTurnId: 5,
+      payloadLength: payload.length,
+      payload,
+    });
   const audioFrame = makeAudioFrame();
   const customFrameTooSmall = parseLiveBinaryAudioFrame(audioFrame, {
     maxFrameBytes: 25,
@@ -789,16 +835,20 @@ test('parseLiveBinaryAudioFrame and parseLiveBinaryTtsFrame reject non-buffer in
     overrides: { targetLangCode?: number; sampleRate?: number; payload?: Buffer } = {}
   ): Buffer => {
     const payload = overrides.payload ?? Buffer.from([1, 2, 3, 4]);
-    const header = Buffer.alloc(LIVE_BINARY_TTS_HEADER_BYTES);
-    header.write(LIVE_BINARY_TTS_MAGIC, 0, 'ascii');
-    header[4] = LIVE_BINARY_TTS_VERSION;
-    header[5] = 1;
-    header[6] = overrides.targetLangCode ?? 3;
-    header[7] = 0;
-    header.writeUInt32LE(overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE, 8);
-    header.writeUInt32LE(11, 12);
-    header.writeUInt32LE(payload.length, 16);
-    return Buffer.concat([header, payload]);
+    return buildBinaryFrame({
+      headerBytes: LIVE_BINARY_TTS_HEADER_BYTES,
+      magic: LIVE_BINARY_TTS_MAGIC,
+      version: LIVE_BINARY_TTS_VERSION,
+      type: 1,
+      configureHeader: (header) => {
+        header[6] = overrides.targetLangCode ?? 3;
+        header[7] = 0;
+      },
+      sampleRate: overrides.sampleRate ?? LIVE_BINARY_TTS_SAMPLE_RATE,
+      sequenceOrTurnId: 11,
+      payloadLength: payload.length,
+      payload,
+    });
   };
   const maxLangFrame = parseLiveBinaryTtsFrame(makeTtsFrame({ targetLangCode: 3 }));
   assert.equal(maxLangFrame.ok, true);

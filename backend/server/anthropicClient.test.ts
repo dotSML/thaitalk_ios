@@ -40,6 +40,18 @@ async function readRequestBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function openTestStream(
+  overrides: Partial<Parameters<typeof openAnthropicTextStream>[0]> = {}
+): Promise<AsyncIterable<string>> {
+  return openAnthropicTextStream({
+    model: 'claude-haiku-5-5',
+    systemInstruction: 'SYS',
+    userPrompt: 'Hi',
+    apiKey: 'sk-ant-test',
+    ...overrides,
+  });
+}
+
 test('isAnthropicConfigured treats missing, blank, and "unused" as unconfigured', () => {
   assert.equal(isAnthropicConfigured(undefined), false);
   assert.equal(isAnthropicConfigured(null), false);
@@ -77,8 +89,7 @@ test('openAnthropicTextStream rejects missing or "unused" API key before calling
 
   await assert.rejects(
     () =>
-      openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
+      openTestStream({
         systemInstruction: 'Translate',
         userPrompt: 'Hello',
         apiKey: '',
@@ -88,8 +99,7 @@ test('openAnthropicTextStream rejects missing or "unused" API key before calling
   );
   await assert.rejects(
     () =>
-      openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
+      openTestStream({
         systemInstruction: 'Translate',
         userPrompt: 'Hello',
         apiKey: 'unused',
@@ -133,8 +143,7 @@ test('openAnthropicTextStream sends 2026-10-21 Bearer headers, disables thinking
       res.end();
     },
     async (endpointUrl) => {
-      const stream = await openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
+      const stream = await openTestStream({
         systemInstruction: 'SYS_PROMPT',
         userPrompt: '[Translate English -> Thai]\nHello evening',
         maxTokens: 1024,
@@ -184,12 +193,9 @@ test('openAnthropicTextStream sends output_config.effort=low when thinkingMode i
       );
     },
     async (endpointUrl) => {
-      const stream = await openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
-        systemInstruction: 'SYS',
+      const stream = await openTestStream({
         userPrompt: 'Okay',
         thinkingMode: 'adaptive_low',
-        apiKey: 'sk-ant-test',
         endpointUrl,
       });
       const chunks: string[] = [];
@@ -251,11 +257,7 @@ test('openAnthropicTextStream formats 401/403/429/529 HTTP errors with Anthropic
       for (const expected of cases) {
         await assert.rejects(
           () =>
-            openAnthropicTextStream({
-              model: 'claude-haiku-5-5',
-              systemInstruction: 'SYS',
-              userPrompt: 'Hi',
-              apiKey: 'sk-ant-test',
+            openTestStream({
               endpointUrl,
             }),
           { message: expected.pattern }
@@ -277,11 +279,8 @@ test('openAnthropicTextStream throws prefixed error on mid-stream SSE event: err
       res.end();
     },
     async (endpointUrl) => {
-      const stream = await openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
-        systemInstruction: 'SYS',
+      const stream = await openTestStream({
         userPrompt: 'Hello',
-        apiKey: 'sk-ant-test',
         endpointUrl,
       });
 
@@ -317,12 +316,9 @@ test('openAnthropicTextStream tears down stream cleanly when AbortSignal fires m
     },
     async (endpointUrl) => {
       const ac = new AbortController();
-      const stream = await openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
-        systemInstruction: 'SYS',
+      const stream = await openTestStream({
         userPrompt: 'Waiting',
         signal: ac.signal,
-        apiKey: 'sk-ant-test',
         endpointUrl,
       });
 
@@ -350,11 +346,7 @@ test('openAnthropicTextStream enforces the 256 KB SSE line buffer cap', async ()
       res.end(`data: ${'x'.repeat(270 * 1024)}`);
     },
     async (endpointUrl) => {
-      const stream = await openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
-        systemInstruction: 'SYS',
-        userPrompt: 'Hi',
-        apiKey: 'sk-ant-test',
+      const stream = await openTestStream({
         endpointUrl,
       });
       await assert.rejects(async () => {
@@ -426,14 +418,7 @@ test('openAnthropicTextStream parses non-JSON, empty, truncated, and malformed H
     signal?: AbortSignal
   ): Promise<AsyncIterable<string>> => {
     const { fetchImpl } = makeFetchReturning(response);
-    return openAnthropicTextStream({
-      model: 'claude-haiku-5-5',
-      systemInstruction: 'SYS',
-      userPrompt: 'Hi',
-      apiKey: 'sk-ant-test',
-      fetchImpl,
-      signal,
-    });
+    return openTestStream({ fetchImpl, signal });
   };
 
   await assert.rejects(
@@ -516,11 +501,7 @@ test('openAnthropicTextStream rejects a 200 response with a null body', async ()
   );
   await assert.rejects(
     () =>
-      openAnthropicTextStream({
-        model: 'claude-haiku-5-5',
-        systemInstruction: 'SYS',
-        userPrompt: 'Hi',
-        apiKey: 'sk-ant-test',
+      openTestStream({
         fetchImpl,
       }),
     {
@@ -537,11 +518,7 @@ test('openAnthropicTextStream distinguishes SSE event payload overflow from line
     `data: ${'x'.repeat(100 * 1024)}\n`,
     `data: ${'x'.repeat(100 * 1024)}\n`,
   ]);
-  const eventResult = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const eventResult = await openTestStream({
     fetchImpl: makeFetchReturning(eventOverflow).fetchImpl,
   });
   await assert.rejects(
@@ -553,11 +530,7 @@ test('openAnthropicTextStream distinguishes SSE event payload overflow from line
   );
 
   const lineOverflow = streamResponseFromChunks(['x'.repeat(270 * 1024)]);
-  const lineResult = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const lineResult = await openTestStream({
     fetchImpl: makeFetchReturning(lineOverflow).fetchImpl,
   });
   await assert.rejects(
@@ -572,11 +545,7 @@ test('openAnthropicTextStream distinguishes SSE event payload overflow from line
 test('openAnthropicTextStream handles already-aborted and mid-read aborted signals', async () => {
   const preAbortedString = new AbortController();
   preAbortedString.abort('stop now');
-  const stringStream = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const stringStream = await openTestStream({
     signal: preAbortedString.signal,
     fetchImpl: makeFetchReturning(
       streamResponseFromChunks([
@@ -597,11 +566,7 @@ test('openAnthropicTextStream handles already-aborted and mid-read aborted signa
   const reason = new Error('already aborted reason');
   const preAbortedError = new AbortController();
   preAbortedError.abort(reason);
-  const errorStream = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const errorStream = await openTestStream({
     signal: preAbortedError.signal,
     fetchImpl: makeFetchReturning(
       streamResponseFromChunks(['data: [DONE]\n\n'])
@@ -631,11 +596,7 @@ test('openAnthropicTextStream handles already-aborted and mid-read aborted signa
       );
     },
   });
-  const midReadStream = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const midReadStream = await openTestStream({
     signal: midRead.signal,
     fetchImpl: makeFetchReturning(
       new Response(midReadBody, { status: 200 })
@@ -648,11 +609,7 @@ test('openAnthropicTextStream handles already-aborted and mid-read aborted signa
 });
 
 test('openAnthropicTextStream ignores malformed non-error events and emits stream error details', async () => {
-  const stream = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const stream = await openTestStream({
     fetchImpl: makeFetchReturning(
       streamResponseFromChunks([
         'data: not-json\n\n',
@@ -667,11 +624,7 @@ test('openAnthropicTextStream ignores malformed non-error events and emits strea
   });
   assert.deepEqual(await drainAnthropicStream(stream), ['ok']);
 
-  const malformedError = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const malformedError = await openTestStream({
     fetchImpl: makeFetchReturning(
       streamResponseFromChunks(['event: error\ndata: {broken\n\n'])
     ).fetchImpl,
@@ -681,11 +634,7 @@ test('openAnthropicTextStream ignores malformed non-error events and emits strea
     { message: 'Anthropic API (stream error): {broken' }
   );
 
-  const missingFields = await openAnthropicTextStream({
-    model: 'claude-haiku-5-5',
-    systemInstruction: 'SYS',
-    userPrompt: 'Hi',
-    apiKey: 'sk-ant-test',
+  const missingFields = await openTestStream({
     fetchImpl: makeFetchReturning(
       streamResponseFromChunks([
         'event: error\ndata: {"type":"error"}\n\n',
@@ -715,11 +664,7 @@ test('openAnthropicTextStream maps SSE error types to HTTP-like statuses', async
       type: 'error',
       error: { type: errorType, message: 'details' },
     });
-    const stream = await openAnthropicTextStream({
-      model: 'claude-haiku-5-5',
-      systemInstruction: 'SYS',
-      userPrompt: 'Hi',
-      apiKey: 'sk-ant-test',
+    const stream = await openTestStream({
       fetchImpl: makeFetchReturning(
         streamResponseFromChunks([`event: error\ndata: ${payload}\n\n`])
       ).fetchImpl,
@@ -751,10 +696,8 @@ test('openAnthropicTextStream floors valid maxTokens, defaults invalid values, a
         'data: {"type":"message_stop"}\n\n',
       ]);
     }) as typeof fetch;
-    const stream = await openAnthropicTextStream({
-      model: 'claude-haiku-5-5',
-      systemInstruction: 'SYS',
-      userPrompt: 'Hi',
+    const stream = await openTestStream({
+      apiKey: undefined,
       ...params,
       fetchImpl,
     });
@@ -792,10 +735,8 @@ test('openAnthropicTextStream floors valid maxTokens, defaults invalid values, a
     delete process.env.ANTHROPIC_API_KEY;
     await assert.rejects(
       () =>
-        openAnthropicTextStream({
-          model: 'claude-haiku-5-5',
-          systemInstruction: 'SYS',
-          userPrompt: 'Hi',
+        openTestStream({
+          apiKey: undefined,
           fetchImpl: async () => {
             throw new Error('fetch must not be called');
           },

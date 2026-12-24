@@ -44,6 +44,67 @@ async function withEnv<T>(
   }
 }
 
+function captureTelemetryLines(): {
+  lines: string[];
+  restore: () => void;
+} {
+  const originalInfo = console.info;
+  const lines: string[] = [];
+  console.info = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    if (line.startsWith('[KhuuTelemetry] ')) {
+      lines.push(line);
+    }
+  };
+  return {
+    lines,
+    restore: () => {
+      console.info = originalInfo;
+    },
+  };
+}
+
+function stubFetch(
+  handler: (
+    url: string,
+    input: string | URL | Request,
+    init: RequestInit | undefined,
+    originalFetch: typeof fetch
+  ) => Promise<Response>
+): { restore: () => void } {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    return handler(url, input, init, originalFetch);
+  };
+  return {
+    restore: () => {
+      globalThis.fetch = originalFetch;
+    },
+  };
+}
+
+async function withSavedVoicesStore(
+  prefix: string,
+  run: (store: SavedVoicesStore) => Promise<void>
+): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  try {
+    await run(store);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function withTestServer(
   run: (baseUrl: string) => Promise<void>,
   options?: {
@@ -189,20 +250,17 @@ test('POST /api/translate, /api/tts, and /api/voice-turn validate boundaries cle
 });
 
 test('GET /api/live-capabilities reflects dynamic process.env booleans with Cache-Control: no-store and zero secret leakage', async () => {
-  const prevSoniox = process.env.SONIOX_API_KEY;
-  const prevGemini = process.env.GEMINI_API_KEY;
-  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
-  const prevOpenRouter = process.env.OPENROUTER_API_KEY;
-  const prevDisableDevConfig = process.env.DISABLE_CLIENT_DEV_CONFIG;
-
-  try {
-    await withTestServer(async (baseUrl) => {
+  await withEnv(
+    {
+      SONIOX_API_KEY: undefined,
+      DISABLE_CLIENT_DEV_CONFIG: undefined,
+      GEMINI_API_KEY: 'gm_secret_value_do_not_leak',
+      ANTHROPIC_API_KEY: 'unused',
+      OPENROUTER_API_KEY: 'unused',
+    },
+    async () => {
+      await withTestServer(async (baseUrl) => {
       // Case 1: Gemini configured, Soniox absent, Anthropic/OpenRouter "unused" -> Gemini models available (NOT gated by soniox)
-      delete process.env.SONIOX_API_KEY;
-      delete process.env.DISABLE_CLIENT_DEV_CONFIG;
-      process.env.GEMINI_API_KEY = 'gm_secret_value_do_not_leak';
-      process.env.ANTHROPIC_API_KEY = 'unused';
-      process.env.OPENROUTER_API_KEY = 'unused';
 
       const res1 = await fetch(`${baseUrl}/api/live-capabilities`);
       assert.equal(res1.status, 200);
@@ -436,48 +494,33 @@ test('GET /api/live-capabilities reflects dynamic process.env booleans with Cach
       ]);
       assert.equal(body2.devConfigEnabled, false);
     });
-  } finally {
-    if (prevSoniox === undefined) delete process.env.SONIOX_API_KEY;
-    else process.env.SONIOX_API_KEY = prevSoniox;
-    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = prevGemini;
-    if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
-    else process.env.ANTHROPIC_API_KEY = prevAnthropic;
-    if (prevOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
-    else process.env.OPENROUTER_API_KEY = prevOpenRouter;
-    if (prevDisableDevConfig === undefined) {
-      delete process.env.DISABLE_CLIENT_DEV_CONFIG;
-    } else {
-      process.env.DISABLE_CLIENT_DEV_CONFIG = prevDisableDevConfig;
     }
-  }
+  );
 });
 
 test('KHUU_API_TOKEN protects AI routes with Bearer auth while keeping /api/health open', async () => {
-  const prevApiToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'test-khuu-bearer-token-123';
-  try {
-    await withTestServer(async (baseUrl) => {
-      const healthRes = await fetch(`${baseUrl}/api/health`);
-      assert.equal(healthRes.status, 200);
+  await withEnv(
+    { KHUU_API_TOKEN: 'test-khuu-bearer-token-123' },
+    async () => {
+      await withTestServer(async (baseUrl) => {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
 
-      const blockedCap = await fetch(`${baseUrl}/api/live-capabilities`);
-      assert.equal(blockedCap.status, 401);
+        const blockedCap = await fetch(`${baseUrl}/api/live-capabilities`);
+        assert.equal(blockedCap.status, 401);
 
-      const wrongBearer = await fetch(`${baseUrl}/api/live-capabilities`, {
-        headers: { Authorization: 'Bearer wrong-token' },
+        const wrongBearer = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { Authorization: 'Bearer wrong-token' },
+        });
+        assert.equal(wrongBearer.status, 401);
+
+        const bearerCap = await fetch(`${baseUrl}/api/live-capabilities`, {
+          headers: { Authorization: 'Bearer test-khuu-bearer-token-123' },
+        });
+        assert.equal(bearerCap.status, 200);
       });
-      assert.equal(wrongBearer.status, 401);
-
-      const bearerCap = await fetch(`${baseUrl}/api/live-capabilities`, {
-        headers: { Authorization: 'Bearer test-khuu-bearer-token-123' },
-      });
-      assert.equal(bearerCap.status, 200);
-    });
-  } finally {
-    if (prevApiToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevApiToken;
-  }
+    }
+  );
 });
 
 test('POST /api/tts validates lightweight speakability without 422 false positives on meta phrases', async () => {
@@ -537,150 +580,143 @@ test('POST /api/tts validates lightweight speakability without 422 false positiv
 });
 
 test('production server without KHUU_API_TOKEN fails closed: health 200, ready 503 with reason, protected routes 503', async () => {
-  const prevNodeEnv = process.env.NODE_ENV;
-  const prevLifecycle = process.env.npm_lifecycle_event;
-  const prevToken = process.env.KHUU_API_TOKEN;
-  try {
-    process.env.NODE_ENV = 'production';
-    delete process.env.npm_lifecycle_event;
-    delete process.env.KHUU_API_TOKEN;
+  await withEnv(
+    {
+      NODE_ENV: 'production',
+      npm_lifecycle_event: undefined,
+      KHUU_API_TOKEN: undefined,
+    },
+    async () => {
+      await withTestServer(
+        async (baseUrl) => {
+          const healthRes = await fetch(`${baseUrl}/api/health`);
+          assert.equal(healthRes.status, 200);
+          assert.equal(((await healthRes.json()) as { ok?: boolean }).ok, true);
 
-    await withTestServer(
-      async (baseUrl) => {
-        const healthRes = await fetch(`${baseUrl}/api/health`);
-        assert.equal(healthRes.status, 200);
-        assert.equal(((await healthRes.json()) as { ok?: boolean }).ok, true);
+          const readyRes = await fetch(`${baseUrl}/api/ready`);
+          assert.equal(readyRes.status, 503);
+          const readyBody = (await readyRes.json()) as {
+            ok?: boolean;
+            reason?: string;
+          };
+          assert.equal(readyBody.ok, false);
+          assert.match(readyBody.reason ?? '', /KHUU_API_TOKEN|auth/i);
 
-        const readyRes = await fetch(`${baseUrl}/api/ready`);
-        assert.equal(readyRes.status, 503);
-        const readyBody = (await readyRes.json()) as {
-          ok?: boolean;
-          reason?: string;
-        };
-        assert.equal(readyBody.ok, false);
-        assert.match(readyBody.reason ?? '', /KHUU_API_TOKEN|auth/i);
+          const protectedRequests: Array<[string, string, unknown?]> = [
+            ['GET', '/api/live-capabilities'],
+            ['POST', '/api/translate', { text: 'hello', sourceLang: 'en', targetLang: 'th' }],
+            ['POST', '/api/voice-turn', { audioBase64: 'AAAA' }],
+            ['POST', '/api/tts', { text: 'hello', targetLang: 'th' }],
+            ['POST', '/api/phonetic-enrich', { thaiText: 'สวัสดี' }],
+          ];
+          for (const [method, route, body] of protectedRequests) {
+            const res = await fetch(`${baseUrl}${route}`, {
+              method,
+              headers:
+                body === undefined ? undefined : { 'Content-Type': 'application/json' },
+              body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            assert.equal(res.status, 503, `${method} ${route}`);
+            const parsed = (await res.json()) as { error?: string };
+            assert.match(parsed.error ?? '', /auth not configured/i, `${method} ${route}`);
+          }
 
-        const protectedRequests: Array<[string, string, unknown?]> = [
-          ['GET', '/api/live-capabilities'],
-          ['POST', '/api/translate', { text: 'hello', sourceLang: 'en', targetLang: 'th' }],
-          ['POST', '/api/voice-turn', { audioBase64: 'AAAA' }],
-          ['POST', '/api/tts', { text: 'hello', targetLang: 'th' }],
-          ['POST', '/api/phonetic-enrich', { thaiText: 'สวัสดี' }],
-        ];
-        for (const [method, route, body] of protectedRequests) {
-          const res = await fetch(`${baseUrl}${route}`, {
-            method,
-            headers:
-              body === undefined ? undefined : { 'Content-Type': 'application/json' },
-            body: body === undefined ? undefined : JSON.stringify(body),
-          });
-          assert.equal(res.status, 503, `${method} ${route}`);
-          const parsed = (await res.json()) as { error?: string };
-          assert.match(parsed.error ?? '', /auth not configured/i, `${method} ${route}`);
+
+          const unknownRes = await fetch(`${baseUrl}/api/unknown-route`);
+          assert.equal(unknownRes.status, 404);
+          assert.match(unknownRes.headers.get('content-type') ?? '', /application\/json/);
         }
+      );
 
-
-        const unknownRes = await fetch(`${baseUrl}/api/unknown-route`);
-        assert.equal(unknownRes.status, 404);
-        assert.match(unknownRes.headers.get('content-type') ?? '', /application\/json/);
-      }
-    );
-
-    process.env.KHUU_API_TOKEN = 'production-ready-token';
-    await withTestServer(
-      async (baseUrl) => {
-        const healthRes = await fetch(`${baseUrl}/api/health`);
-        assert.equal(healthRes.status, 200);
-        const readyRes = await fetch(`${baseUrl}/api/ready`);
-        assert.equal(readyRes.status, 200);
-        const capRes = await fetch(`${baseUrl}/api/live-capabilities`, {
-          headers: { Authorization: 'Bearer production-ready-token' },
-        });
-        assert.equal(capRes.status, 200);
-      }
-    );
-  } finally {
-    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = prevNodeEnv;
-    if (prevLifecycle === undefined) delete process.env.npm_lifecycle_event;
-    else process.env.npm_lifecycle_event = prevLifecycle;
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+      process.env.KHUU_API_TOKEN = 'production-ready-token';
+      await withTestServer(
+        async (baseUrl) => {
+          const healthRes = await fetch(`${baseUrl}/api/health`);
+          assert.equal(healthRes.status, 200);
+          const readyRes = await fetch(`${baseUrl}/api/ready`);
+          assert.equal(readyRes.status, 200);
+          const capRes = await fetch(`${baseUrl}/api/live-capabilities`, {
+            headers: { Authorization: 'Bearer production-ready-token' },
+          });
+          assert.equal(capRes.status, 200);
+        }
+      );
+    }
+  );
 });
 
 test('Walkie member tokens are rejected on AI routes by default and accepted only when ALLOW_WALKIE_TOKEN_FOR_AI=1', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  const prevFlag = process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
   const store = new WalkieStore(':memory:');
   const created = store.createRoom({
     deviceId: 'dev_walkie_matrix01',
     displayName: 'Alex',
     lang: 'en',
   });
-  process.env.KHUU_API_TOKEN = 'api-token-for-walkie-matrix';
-  delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
   const originalWarn = console.warn;
   const warnings: string[] = [];
-  console.warn = (...args: unknown[]) => {
-    warnings.push(args.map(String).join(' '));
-  };
-  try {
-    await withTestServer(
-      async (baseUrl) => {
-        const capDefault = await fetch(`${baseUrl}/api/live-capabilities`, {
-          headers: { 'X-Walkie-Token': created.memberToken },
-        });
-        assert.equal(capDefault.status, 401);
+  await withEnv(
+    {
+      KHUU_API_TOKEN: 'api-token-for-walkie-matrix',
+      ALLOW_WALKIE_TOKEN_FOR_AI: undefined,
+    },
+    async () => {
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      };
+      try {
+        await withTestServer(
+          async (baseUrl) => {
+            const capDefault = await fetch(`${baseUrl}/api/live-capabilities`, {
+              headers: { 'X-Walkie-Token': created.memberToken },
+            });
+            assert.equal(capDefault.status, 401);
 
-        const translateDefault = await fetch(`${baseUrl}/api/translate`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Walkie-Token': created.memberToken,
+            const translateDefault = await fetch(`${baseUrl}/api/translate`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Walkie-Token': created.memberToken,
+              },
+              body: JSON.stringify({ text: 'hello', sourceLang: 'en', targetLang: 'th' }),
+            });
+            assert.equal(translateDefault.status, 401);
+
+            const capApi = await fetch(`${baseUrl}/api/live-capabilities`, {
+              headers: { Authorization: 'Bearer api-token-for-walkie-matrix' },
+            });
+            assert.equal(capApi.status, 200);
+
+            process.env.ALLOW_WALKIE_TOKEN_FOR_AI = '1';
+            const capLegacy = await fetch(`${baseUrl}/api/live-capabilities`, {
+              headers: { 'X-Walkie-Token': created.memberToken },
+            });
+            assert.equal(capLegacy.status, 200);
+            const capLegacyAgain = await fetch(`${baseUrl}/api/live-capabilities`, {
+              headers: { 'X-Walkie-Token': created.memberToken },
+            });
+            assert.equal(capLegacyAgain.status, 200);
+            assert.ok(warnings.length <= 1);
+
+            // Walkie token accepted on AI route passes auth; empty input hits 400 validation.
+            const translateLegacy = await fetch(`${baseUrl}/api/translate`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Walkie-Token': created.memberToken,
+              },
+              body: JSON.stringify({ text: '   ', sourceLang: 'en', targetLang: 'th' }),
+            });
+            assert.equal(translateLegacy.status, 400);
+
           },
-          body: JSON.stringify({ text: 'hello', sourceLang: 'en', targetLang: 'th' }),
-        });
-        assert.equal(translateDefault.status, 401);
-
-        const capApi = await fetch(`${baseUrl}/api/live-capabilities`, {
-          headers: { Authorization: 'Bearer api-token-for-walkie-matrix' },
-        });
-        assert.equal(capApi.status, 200);
-
-        process.env.ALLOW_WALKIE_TOKEN_FOR_AI = '1';
-        const capLegacy = await fetch(`${baseUrl}/api/live-capabilities`, {
-          headers: { 'X-Walkie-Token': created.memberToken },
-        });
-        assert.equal(capLegacy.status, 200);
-        const capLegacyAgain = await fetch(`${baseUrl}/api/live-capabilities`, {
-          headers: { 'X-Walkie-Token': created.memberToken },
-        });
-        assert.equal(capLegacyAgain.status, 200);
-        assert.ok(warnings.length <= 1);
-
-        // Walkie token accepted on AI route passes auth; empty input hits 400 validation.
-        const translateLegacy = await fetch(`${baseUrl}/api/translate`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Walkie-Token': created.memberToken,
-          },
-          body: JSON.stringify({ text: '   ', sourceLang: 'en', targetLang: 'th' }),
-        });
-        assert.equal(translateLegacy.status, 400);
-
-      },
-      { walkieStore: store }
-    );
-  } finally {
-    console.warn = originalWarn;
-    store.close();
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-    if (prevFlag === undefined) delete process.env.ALLOW_WALKIE_TOKEN_FOR_AI;
-    else process.env.ALLOW_WALKIE_TOKEN_FOR_AI = prevFlag;
-  }
+          { walkieStore: store }
+        );
+      } finally {
+        console.warn = originalWarn;
+        store.close();
+      }
+    }
+  );
 });
 
 test('GET /metrics serves Prometheus exposition with scrape headers and walkie gauge', async () => {
@@ -907,29 +943,13 @@ test('API routes record guardrail interventions and translation turn durations',
 });
 
 test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text and emits zero-PII telemetry', async () => {
-  const origFetch = globalThis.fetch;
-  const origConsoleInfo = console.info;
-  const telemetryLines: string[] = [];
+  const telemetry = captureTelemetryLines();
+  const telemetryLines = telemetry.lines;
   let ttsCalls = 0;
   const requestedUrls: string[] = [];
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
-  globalThis.fetch = async (
-    input: string | URL | Request,
-    init?: RequestInit
-  ) => {
-    const url =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
+  const fetchStub = stubFetch(async (url, input, init, originalFetch) => {
     if (url.includes('/api/')) {
-      return origFetch(input, init);
+      return originalFetch(input, init);
     }
     requestedUrls.push(url);
     if (/tts/i.test(url)) {
@@ -976,7 +996,7 @@ test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   try {
     await withEnv(
@@ -1034,33 +1054,17 @@ test('POST /api/voice-turn skips Gemini TTS for noop translation with empty text
       }
     );
   } finally {
-    globalThis.fetch = origFetch;
-    console.info = origConsoleInfo;
+    fetchStub.restore();
+    telemetry.restore();
   }
 });
 
 test('POST /api/voice-turn emits zero-PII telemetry on guardrail rejection', async () => {
-  const origFetch = globalThis.fetch;
-  const origConsoleInfo = console.info;
-  const telemetryLines: string[] = [];
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
-  globalThis.fetch = async (
-    input: string | URL | Request,
-    init?: RequestInit
-  ) => {
-    const url =
-      typeof input === 'string'
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
+  const telemetry = captureTelemetryLines();
+  const telemetryLines = telemetry.lines;
+  const fetchStub = stubFetch(async (url, input, init, originalFetch) => {
     if (url.includes('/api/')) {
-      return origFetch(input, init);
+      return originalFetch(input, init);
     }
     if (/transcribe/i.test(url)) {
       return new Response(
@@ -1092,7 +1096,7 @@ test('POST /api/voice-turn emits zero-PII telemetry on guardrail rejection', asy
       }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
     );
-  };
+  });
 
   try {
     await withEnv(
@@ -1119,8 +1123,8 @@ test('POST /api/voice-turn emits zero-PII telemetry on guardrail rejection', asy
       }
     );
   } finally {
-    globalThis.fetch = origFetch;
-    console.info = origConsoleInfo;
+    fetchStub.restore();
+    telemetry.restore();
   }
 
   const lines = telemetryLines.filter((line) => line.includes('"rest_voice_turn"'));
@@ -1147,14 +1151,8 @@ test('POST /api/voice-turn emits zero-PII telemetry on guardrail rejection', asy
 });
 
 test('POST /api/voice-turn emits zero-PII error telemetry on provider failure', async () => {
-  const origConsoleInfo = console.info;
-  const telemetryLines: string[] = [];
-  console.info = (...args: unknown[]) => {
-    const line = args.map(String).join(' ');
-    if (line.startsWith('[KhuuTelemetry] ')) {
-      telemetryLines.push(line);
-    }
-  };
+  const telemetry = captureTelemetryLines();
+  const telemetryLines = telemetry.lines;
   try {
     await withEnv(
       {
@@ -1180,7 +1178,7 @@ test('POST /api/voice-turn emits zero-PII error telemetry on provider failure', 
       }
     );
   } finally {
-    console.info = origConsoleInfo;
+    telemetry.restore();
   }
 
   const lines = telemetryLines.filter((line) => line.includes('"rest_voice_turn"'));
@@ -1236,8 +1234,7 @@ function makeEnrollmentWavBase64(
 }
 
 test('GET/POST/DELETE /api/voices enroll, list, replace (deletes old voice), and delete saved voices', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-'));
-  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  await withSavedVoicesStore('khuu-api-voices-', async (store) => {
   const createCalls: Array<{ name: string; wavBytes: number; baseUrl: string }> = [];
   const waitCalls: Array<{ voiceId: string; timeoutMs?: number }> = [];
   const deleteCalls: Array<{ voiceId: string; baseUrl: string }> = [];
@@ -1269,7 +1266,6 @@ test('GET/POST/DELETE /api/voices enroll, list, replace (deletes old voice), and
     },
   };
 
-  try {
     await withEnv({ SONIOX_API_KEY: 'sx_enroll_key' }, async () => {
       await withTestServer(
         async (baseUrl) => {
@@ -1384,16 +1380,11 @@ test('GET/POST/DELETE /api/voices enroll, list, replace (deletes old voice), and
         { savedVoicesStore: store, voiceCloneOps }
       );
     });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('SONIOX_REGION=global routes voice enroll, delete, and REST TTS to https://api.soniox.com', async () => {
-  const tmpDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), 'khuu-api-voices-global-')
-  );
-  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  await withSavedVoicesStore('khuu-api-voices-global-', async (store) => {
   const createBaseUrls: string[] = [];
   const deleteBaseUrls: string[] = [];
   const ttsRegions: Array<string | undefined> = [];
@@ -1420,8 +1411,7 @@ test('SONIOX_REGION=global routes voice enroll, delete, and REST TTS to https://
     return Buffer.from('GLOBAL_AUDIO').toString('base64');
   };
 
-  try {
-    await withEnv(
+  await withEnv(
       {
         SONIOX_API_KEY: 'sx_global_key',
         SONIOX_REGION: 'global',
@@ -1485,14 +1475,11 @@ test('SONIOX_REGION=global routes voice enroll, delete, and REST TTS to https://
         );
       }
     );
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and missing Soniox key cleanly', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-reject-'));
-  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  await withSavedVoicesStore('khuu-api-voices-reject-', async (store) => {
   let createCalls = 0;
   let deleteCalls = 0;
   const voiceCloneOps: SavedVoiceCloneApiOps = {
@@ -1508,24 +1495,9 @@ test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and mis
   };
 
   // Build a valid-shape silent WAV (2s @ 16kHz all zeroes).
-  const silentPcm = Buffer.alloc(16_000 * 2 * 2, 0);
-  const silentWav = Buffer.alloc(44 + silentPcm.byteLength);
-  silentWav.write('RIFF', 0, 'ascii');
-  silentWav.writeUInt32LE(36 + silentPcm.byteLength, 4);
-  silentWav.write('WAVE', 8, 'ascii');
-  silentWav.write('fmt ', 12, 'ascii');
-  silentWav.writeUInt32LE(16, 16);
-  silentWav.writeUInt16LE(1, 20);
-  silentWav.writeUInt16LE(1, 22);
-  silentWav.writeUInt32LE(16_000, 24);
-  silentWav.writeUInt32LE(32_000, 28);
-  silentWav.writeUInt16LE(2, 32);
-  silentWav.writeUInt16LE(16, 34);
-  silentWav.write('data', 36, 'ascii');
-  silentWav.writeUInt32LE(silentPcm.byteLength, 40);
+  const silentWavBase64 = makeEnrollmentWavBase64(2, 16_000, 0);
 
-  try {
-    await withEnv({ SONIOX_API_KEY: 'sx_reject_key' }, async () => {
+  await withEnv({ SONIOX_API_KEY: 'sx_reject_key' }, async () => {
       await withTestServer(
         async (baseUrl) => {
           const silentRes = await fetch(`${baseUrl}/api/voices/enroll`, {
@@ -1533,7 +1505,7 @@ test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and mis
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               slot: 'th',
-              audioBase64: silentWav.toString('base64'),
+              audioBase64: silentWavBase64,
             }),
           });
           assert.equal(silentRes.status, 400);
@@ -1601,14 +1573,11 @@ test('POST /api/voices/enroll rejects silent/short audio, invalid slots, and mis
       );
     });
     assert.equal(deleteCalls, 0);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('POST /api/voices/enroll cleans up created voice on readiness timeout and returns 502', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-voices-timeout-'));
-  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  await withSavedVoicesStore('khuu-api-voices-timeout-', async (store) => {
   const deleted: string[] = [];
   const voiceCloneOps: SavedVoiceCloneApiOps = {
     create: async (params) => ({
@@ -1622,8 +1591,7 @@ test('POST /api/voices/enroll cleans up created voice on readiness timeout and r
       return true;
     },
   };
-  try {
-    await withEnv({ SONIOX_API_KEY: 'sx_timeout_key' }, async () => {
+  await withEnv({ SONIOX_API_KEY: 'sx_timeout_key' }, async () => {
       await withTestServer(
         async (baseUrl) => {
           const res = await fetch(`${baseUrl}/api/voices/enroll`, {
@@ -1643,14 +1611,11 @@ test('POST /api/voices/enroll cleans up created voice on readiness timeout and r
         { savedVoicesStore: store, voiceCloneOps }
       );
     });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('POST /api/tts uses Soniox cloned voice first, skips on slow, and falls back to Gemini TTS on failure', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khuu-api-tts-voice-'));
-  const store = new SavedVoicesStore(path.join(tmpDir, 'saved-voices.json'));
+  await withSavedVoicesStore('khuu-api-tts-voice-', async (store) => {
   const sonioxCalls: Array<{
     apiKey: string;
     voice: string;
@@ -1677,8 +1642,7 @@ test('POST /api/tts uses Soniox cloned voice first, skips on slow, and falls bac
     return Buffer.from('GEMINI_AUDIO').toString('base64');
   };
 
-  try {
-    await withEnv(
+  await withEnv(
       { SONIOX_API_KEY: 'sx_tts_key', GEMINI_API_KEY: 'gm_tts_key' },
       async () => {
         await withTestServer(
@@ -1769,9 +1733,7 @@ test('POST /api/tts uses Soniox cloned voice first, skips on slow, and falls bac
         );
       }
     );
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('POST /api/voice-turn supports acoustic voiceAutoMatch, American gender-only defaults, cloned voice priority, and legacy Gemini fallback', async () => {

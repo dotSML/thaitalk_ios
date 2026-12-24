@@ -55,10 +55,42 @@ async function withWalkieServer(
   }
 }
 
-test('Walkie REST + /ws/walkie supports host auth, partner QR join without global token, and real-time broadcast', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'super-secret-khuu-token';
+async function withEnv<T>(
+  overrides: Record<string, string | undefined>,
+  run: () => Promise<T>
+): Promise<T> {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+function recordFetchCall(
+  calls: Array<{ url: string; init?: RequestInit }>,
+  input: RequestInfo | URL,
+  init?: RequestInit
+): void {
+  const url =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
+  calls.push({ url, init });
+}
+
+test('Walkie REST + /ws/walkie supports host auth, partner QR join without global token, and real-time broadcast', async () => {
+  await withEnv({ KHUU_API_TOKEN: 'super-secret-khuu-token' }, async () => {
     await withWalkieServer(async ({ baseUrl, wsUrl }) => {
       // Creating a room without KHUU_API_TOKEN is rejected
       const unauthCreate = await fetch(`${baseUrl}/api/walkie/rooms`, {
@@ -192,16 +224,11 @@ test('Walkie REST + /ws/walkie supports host auth, partner QR join without globa
 
       ws.close();
     });
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge ignores legacy push updates, requires current token for partner rotation, and deletes only for creator', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-bridge-hardening-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-bridge-hardening-token' }, async () => {
     await withWalkieServer(async ({ baseUrl, wsUrl }) => {
       const createRes = await fetch(`${baseUrl}/api/walkie/rooms`, {
         method: 'POST',
@@ -347,10 +374,7 @@ test('Walkie bridge ignores legacy push updates, requires current token for part
       });
       assert.equal(afterDelete.status, 401);
     });
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 async function createAndJoinRoom(
@@ -398,21 +422,13 @@ async function createAndJoinRoom(
 }
 
 test('Walkie bridge defaults to realtime-only notifications with no external delivery', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-notify-default-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-notify-default-token' }, async () => {
     const externalCalls: Array<{ url: string; init?: RequestInit }> = [];
     const notifierFetch = (async (
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> => {
-      const inputUrl =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-          ? input.href
-          : input.url;
-      externalCalls.push({ url: inputUrl, init });
+      recordFetchCall(externalCalls, input, init);
       return new Response(JSON.stringify({ delivered: true }), { status: 200 });
     }) as typeof fetch;
 
@@ -448,16 +464,11 @@ test('Walkie bridge defaults to realtime-only notifications with no external del
       },
       { notification: { env: {}, fetchImpl: notifierFetch } }
     );
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge delivers gated webhook notifications when partner is offline/not actively connected', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-notify-gated-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-notify-gated-token' }, async () => {
     let resolveDelivery!: () => void;
     const delivery = new Promise<void>((resolve) => {
       resolveDelivery = resolve;
@@ -467,13 +478,7 @@ test('Walkie bridge delivers gated webhook notifications when partner is offline
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> => {
-      const inputUrl =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-          ? input.href
-          : input.url;
-      calls.push({ url: inputUrl, init });
+      recordFetchCall(calls, input, init);
       resolveDelivery();
       return new Response(JSON.stringify({ delivered: true }), {
         status: 202,
@@ -545,28 +550,17 @@ test('Walkie bridge delivers gated webhook notifications when partner is offline
         },
       }
     );
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge skips external notifications while partner has an active WS and preserves broadcast order', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-notify-active-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-notify-active-token' }, async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const notifierFetch = (async (
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> => {
-      const inputUrl =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-          ? input.href
-          : input.url;
-      calls.push({ url: inputUrl, init });
+      recordFetchCall(calls, input, init);
       return new Response(JSON.stringify({ delivered: true }), { status: 200 });
     }) as typeof fetch;
 
@@ -643,16 +637,12 @@ test('Walkie bridge skips external notifications while partner has an active WS 
         },
       }
     );
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge notification failures never block message creation', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
   const prevWarn = console.warn;
-  process.env.KHUU_API_TOKEN = 'walkie-notify-fail-token';
+  await withEnv({ KHUU_API_TOKEN: 'walkie-notify-fail-token' }, async () => {
   console.warn = () => {};
   try {
     let attempted = 0;
@@ -717,15 +707,12 @@ test('Walkie bridge notification failures never block message creation', async (
     );
   } finally {
     console.warn = prevWarn;
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
   }
+  });
 });
 
 test('Walkie bridge token rotation/revocation invalidates old tokens and enforces creator rules', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-token-route-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-token-route-token' }, async () => {
     await withWalkieServer(async ({ baseUrl }) => {
       const { roomCode, creatorToken, partnerToken } =
         await createAndJoinRoom(
@@ -847,16 +834,11 @@ test('Walkie bridge token rotation/revocation invalidates old tokens and enforce
       );
       assert.equal(creatorStillValid.status, 200);
     });
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge replays same-sender duplicate IDs with 200 and no duplicate broadcast/notification, while cross-sender and cross-room collisions return 409', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-replay-idempotency-token';
-  try {
+  await withEnv({ KHUU_API_TOKEN: 'walkie-replay-idempotency-token' }, async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     let resolveFirstDelivery!: () => void;
     const firstDelivery = new Promise<void>((resolve) => {
@@ -866,13 +848,7 @@ test('Walkie bridge replays same-sender duplicate IDs with 200 and no duplicate 
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> => {
-      const inputUrl =
-        typeof input === 'string'
-          ? input
-          : input instanceof URL
-          ? input.href
-          : input.url;
-      calls.push({ url: inputUrl, init });
+      recordFetchCall(calls, input, init);
       if (calls.length === 1) resolveFirstDelivery();
       return new Response(JSON.stringify({ delivered: true }), {
         status: 200,
@@ -1054,10 +1030,7 @@ test('Walkie bridge replays same-sender duplicate IDs with 200 and no duplicate 
         },
       }
     );
-  } finally {
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
-  }
+  });
 });
 
 test('Walkie bridge periodic cleanup skips room deletion when TTLs are 0/disabled', async () => {
@@ -1212,10 +1185,9 @@ function rawUpgradeRequest(
 }
 
 test('Walkie REST PATCH room/message, DELETE messages, invalid rooms/tokens, and unexpected store errors', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
-  process.env.KHUU_API_TOKEN = 'walkie-mutation-routes-token';
   const originalConsoleError = console.error;
   const errorLogs: string[] = [];
+  await withEnv({ KHUU_API_TOKEN: 'walkie-mutation-routes-token' }, async () => {
   console.error = (...args: unknown[]) => {
     errorLogs.push(args.map(String).join(' '));
   };
@@ -1475,9 +1447,8 @@ test('Walkie REST PATCH room/message, DELETE messages, invalid rooms/tokens, and
     });
   } finally {
     console.error = originalConsoleError;
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
   }
+  });
 });
 
 test('Walkie bridge rate limits join, room mutations, and messages with 429 responses', async () => {
@@ -1945,10 +1916,9 @@ test('Walkie bridge periodic cleanup broadcasts presence expiry and room deletio
 });
 
 test('Walkie bridge warns on non-delivered notifications', async () => {
-  const prevToken = process.env.KHUU_API_TOKEN;
   const prevWarn = console.warn;
-  process.env.KHUU_API_TOKEN = 'walkie-notify-warning-token';
   const warnings: string[] = [];
+  await withEnv({ KHUU_API_TOKEN: 'walkie-notify-warning-token' }, async () => {
   console.warn = (...args: unknown[]) => {
     warnings.push(args.map(String).join(' '));
   };
@@ -2011,9 +1981,8 @@ test('Walkie bridge warns on non-delivered notifications', async () => {
     );
   } finally {
     console.warn = prevWarn;
-    if (prevToken === undefined) delete process.env.KHUU_API_TOKEN;
-    else process.env.KHUU_API_TOKEN = prevToken;
   }
+  });
 });
 
 test('Walkie hub close() closes open clients with 1001 and is idempotent', async () => {
