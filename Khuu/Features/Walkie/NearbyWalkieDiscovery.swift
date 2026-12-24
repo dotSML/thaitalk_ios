@@ -3,6 +3,11 @@ import MultipeerConnectivity
 import Observation
 import os
 
+private let maxRoomNameBytes = 96
+private let maxPeerFieldBytes = 64
+private let maxDiscoveredRooms = 16
+private let localNetworkPolicyErrorCode = -72008
+
 public struct DiscoveredWalkieRoom: Identifiable, Sendable, Equatable {
     public var id: String { "\(roomCode)-\(peerKey)" }
     public let roomCode: String
@@ -76,8 +81,6 @@ public final class NearbyWalkieDiscovery: NSObject {
     private let teardownBox = NearbyTeardownBox()
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
-    private var advertiserGeneration: UInt64 = 0
-    private var browserGeneration: UInt64 = 0
     private var roomsByPeer: [String: DiscoveredWalkieRoom] = [:]
 
     // Remember active discovery intent so scenePhase == .active resumes cleanly after background pause.
@@ -149,12 +152,11 @@ public final class NearbyWalkieDiscovery: NSObject {
         stopAdvertisingInternal(clearDesired: false)
 
         var info: [String: String] = ["code": cleanCode]
-        let cleanRoom = Self.sanitizeTXTField(roomName, maxBytes: 96)
-        let cleanHost = Self.sanitizeTXTField(hostName, maxBytes: 64)
+        let cleanRoom = Self.sanitizeTXTField(roomName, maxBytes: maxRoomNameBytes)
+        let cleanHost = Self.sanitizeTXTField(hostName, maxBytes: maxPeerFieldBytes)
         if !cleanRoom.isEmpty { info["name"] = cleanRoom }
         if !cleanHost.isEmpty { info["host"] = cleanHost }
 
-        advertiserGeneration &+= 1
         let adv = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: info, serviceType: Self.serviceType)
         adv.delegate = self
         advertiser = adv
@@ -171,7 +173,6 @@ public final class NearbyWalkieDiscovery: NSObject {
         if clearDesired {
             desiredAdvertising = nil
         }
-        advertiserGeneration &+= 1
         advertiser?.stopAdvertisingPeer()
         advertiser?.delegate = nil
         advertiser = nil
@@ -184,7 +185,6 @@ public final class NearbyWalkieDiscovery: NSObject {
         localNetworkDenied = false
         stopBrowsingInternal(clearDesired: false)
 
-        browserGeneration &+= 1
         let br = MCNearbyServiceBrowser(peer: myPeerID, serviceType: Self.serviceType)
         br.delegate = self
         browser = br
@@ -201,7 +201,6 @@ public final class NearbyWalkieDiscovery: NSObject {
         if clearDesired {
             desiredBrowsing = false
         }
-        browserGeneration &+= 1
         browser?.stopBrowsingForPeers()
         browser?.delegate = nil
         browser = nil
@@ -218,7 +217,7 @@ public final class NearbyWalkieDiscovery: NSObject {
     }
 
     private func handleDiscoveryError(_ description: String, code: Int?) {
-        if code == -72008 || description.lowercased().contains("policy") {
+        if code == localNetworkPolicyErrorCode || description.lowercased().contains("policy") {
             localNetworkDenied = true
         }
     }
@@ -233,14 +232,12 @@ public final class NearbyWalkieDiscovery: NSObject {
         }
     }
 
-    private func handleDiscoveryError(_ error: Error) {
-        let nsErr = error as NSError
-        handleDiscoveryError(error.localizedDescription, code: nsErr.code)
+    private func sortedDiscoveredRooms() -> [DiscoveredWalkieRoom] {
+        Array(roomsByPeer.values).sorted {
+            if $0.roomCode != $1.roomCode { return $0.roomCode < $1.roomCode }
+            return $0.peerKey < $1.peerKey
+        }
     }
-}
-
-private struct SendablePeerIDBox: @unchecked Sendable {
-    let peerID: MCPeerID
 }
 
 extension NearbyWalkieDiscovery: MCNearbyServiceAdvertiserDelegate {
@@ -279,31 +276,26 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
               Self.isValidRoomCode(rawCode) else {
             return
         }
-        let roomName = Self.sanitizeTXTField(info?["name"] ?? "", maxBytes: 96)
-        let cleanPeerDisplayName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
+        let roomName = Self.sanitizeTXTField(info?["name"] ?? "", maxBytes: maxRoomNameBytes)
+        let cleanPeerDisplayName = Self.sanitizeTXTField(peerID.displayName, maxBytes: maxPeerFieldBytes)
         let cleanPeerFallback = cleanPeerDisplayName.isEmpty ? "peer" : cleanPeerDisplayName
-        let hostName = Self.sanitizeTXTField(info?["host"] ?? cleanPeerFallback, maxBytes: 64)
-        let peerName = cleanPeerFallback
-        let peerBox = SendablePeerIDBox(peerID: peerID)
+        let hostName = Self.sanitizeTXTField(info?["host"] ?? cleanPeerFallback, maxBytes: maxPeerFieldBytes)
         let browserId = ObjectIdentifier(browser)
 
         Task { @MainActor [weak self] in
             guard let self, let current = self.browser, ObjectIdentifier(current) == browserId else { return }
-            let key = "\(rawCode)|\(peerName)"
-            if self.roomsByPeer[key] == nil && self.roomsByPeer.count >= 16 {
+            let key = "\(rawCode)|\(cleanPeerFallback)"
+            if self.roomsByPeer[key] == nil && self.roomsByPeer.count >= maxDiscoveredRooms {
                 return
             }
             self.roomsByPeer[key] = DiscoveredWalkieRoom(
                 roomCode: rawCode,
                 roomName: roomName,
                 hostName: hostName,
-                peerDisplayName: peerName,
+                peerDisplayName: cleanPeerFallback,
                 peerKey: key
             )
-            self.discoveredRooms = Array(self.roomsByPeer.values).sorted {
-                if $0.roomCode != $1.roomCode { return $0.roomCode < $1.roomCode }
-                return $0.peerKey < $1.peerKey
-            }
+            self.discoveredRooms = self.sortedDiscoveredRooms()
         }
     }
 
@@ -311,7 +303,7 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
         _ browser: MCNearbyServiceBrowser,
         lostPeer peerID: MCPeerID
     ) {
-        let rawPeerName = Self.sanitizeTXTField(peerID.displayName, maxBytes: 64)
+        let rawPeerName = Self.sanitizeTXTField(peerID.displayName, maxBytes: maxPeerFieldBytes)
         let peerName = rawPeerName.isEmpty ? "peer" : rawPeerName
         let browserId = ObjectIdentifier(browser)
         Task { @MainActor [weak self] in
@@ -322,10 +314,7 @@ extension NearbyWalkieDiscovery: MCNearbyServiceBrowserDelegate {
             for key in matchingKeys {
                 self.roomsByPeer.removeValue(forKey: key)
             }
-            self.discoveredRooms = Array(self.roomsByPeer.values).sorted {
-                if $0.roomCode != $1.roomCode { return $0.roomCode < $1.roomCode }
-                return $0.peerKey < $1.peerKey
-            }
+            self.discoveredRooms = self.sortedDiscoveredRooms()
         }
     }
 

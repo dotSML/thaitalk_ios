@@ -3,6 +3,8 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+private let presenceRefreshIntervalSeconds: TimeInterval = 30
+
 private enum WalkieRoomViewSheet: Identifiable {
     case share
     case edit(WalkieMessage)
@@ -213,7 +215,7 @@ public struct WalkieRoomView: View {
             Spacer(minLength: 4)
 
             if showPresence {
-                TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                TimelineView(.periodic(from: .now, by: presenceRefreshIntervalSeconds)) { ctx in
                     presenceBadge(at: ctx.date)
                 }
                 Spacer(minLength: 4)
@@ -304,8 +306,9 @@ public struct WalkieRoomView: View {
             }
         }()
 
+        let roomName = roomStore.room?.name ?? ""
         return VStack(spacing: 2) {
-            Text(roomStore.room?.name.isEmpty == false ? (roomStore.room?.name ?? copy.defaultRoomName) : copy.defaultRoomName)
+            Text(roomName.isEmpty ? copy.defaultRoomName : roomName)
                 .font(.subheadline.weight(.bold))
                 .lineLimit(1)
 

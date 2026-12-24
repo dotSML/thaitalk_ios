@@ -49,7 +49,10 @@ public final class WalkieVoiceStore {
     @ObservationIgnored private var wavCacheOrder: [String] = []
     @ObservationIgnored private var wavCacheBytes: Int = 0
     private static let maxWavCacheBytes = 12 * 1024 * 1024
+    private static let maxWavCacheEntries = 16
     private static let meterObservationEpsilon: Double = 0.012
+    private static let slowPlaybackRate: Float = 0.72
+    private static let normalPlaybackRate: Float = 1.0
 
     public init(
         api: any KhuuAPIProviding,
@@ -224,10 +227,7 @@ public final class WalkieVoiceStore {
             return
         }
 
-        var cfg = AudioCaptureConfig()
-        cfg.turnMode = "manual"
-        cfg.hardwareTailMs = audioRoute.outputLatencyMs
-        cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        let cfg = makeManualCaptureConfig()
         let expectedEpoch = advanceAudioCallbackEpoch()
         let callbacks = AudioEngineCallbacks(
             onCaptureFrame: { [weak self] event in
@@ -517,7 +517,11 @@ public final class WalkieVoiceStore {
         bus: AudioOutputBus
     ) {
         activateWalkieAudioSession(intent: .tabletopFarField)
-        audioEngine.playWavData(wav, playbackRate: slow ? 0.72 : 1.0, bus: bus) { [weak self] in
+        audioEngine.playWavData(
+            wav,
+            playbackRate: slow ? Self.slowPlaybackRate : Self.normalPlaybackRate,
+            bus: bus
+        ) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.roomStore.roomSessionId == expectedSession,
@@ -622,7 +626,7 @@ public final class WalkieVoiceStore {
         wavCacheOrder.append(key)
         wavCache[key] = data
         wavCacheBytes += data.count
-        while wavCacheOrder.count > 16 || (wavCacheBytes > Self.maxWavCacheBytes && !wavCacheOrder.isEmpty) {
+        while wavCacheOrder.count > Self.maxWavCacheEntries || (wavCacheBytes > Self.maxWavCacheBytes && !wavCacheOrder.isEmpty) {
             let evicted = wavCacheOrder.removeFirst()
             if let removed = wavCache.removeValue(forKey: evicted) {
                 wavCacheBytes = max(0, wavCacheBytes - removed.count)
@@ -666,14 +670,18 @@ public final class WalkieVoiceStore {
         audioEngine.releaseOwnership(lease)
     }
 
+    private func makeManualCaptureConfig() -> AudioCaptureConfig {
+        var cfg = AudioCaptureConfig()
+        cfg.turnMode = "manual"
+        cfg.hardwareTailMs = audioRoute.outputLatencyMs
+        cfg.narrowbandMode = audioRoute.isNarrowbandHardware
+        return cfg
+    }
+
     public func handleAudioRouteDidChange() {
         // Keep Walkie capture config intact during PTT; never let Face-to-Face reset turnMode to "auto".
         if isRecordingVoice {
-            var cfg = AudioCaptureConfig()
-            cfg.turnMode = "manual"
-            cfg.hardwareTailMs = audioRoute.outputLatencyMs
-            cfg.narrowbandMode = audioRoute.isNarrowbandHardware
-            audioEngine.updateConfig(cfg)
+            audioEngine.updateConfig(makeManualCaptureConfig())
         }
     }
 
