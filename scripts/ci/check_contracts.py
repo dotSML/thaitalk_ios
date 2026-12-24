@@ -27,6 +27,8 @@ REQUIRED_FIXTURES = (
     "ws_live_server_frames.json",
     "ws_walkie_frames.json",
 )
+APP_PRIVACY_MANIFEST_PATH = "Khuu/App/PrivacyInfo.xcprivacy"
+WIDGET_PRIVACY_MANIFEST_PATH = "KhuuWidgets/PrivacyInfo.xcprivacy"
 
 REQUIRED_HTTP_PATHS = (
     "/api/health",
@@ -171,7 +173,6 @@ def _validate_ui_app_fonts(plist_data: dict[str, Any], plist_label: str, fonts_d
     return errors
 
 
-
 def _load_plist_dict(path: Path, label: str) -> tuple[dict[str, Any] | None, list[str]]:
     if not path.is_file():
         return None, [f"Missing {label}: {path}"]
@@ -182,6 +183,20 @@ def _load_plist_dict(path: Path, label: str) -> tuple[dict[str, Any] | None, lis
     if not isinstance(data, dict):
         return None, [f"{label} must be a plist <dict/>"]
     return data, []
+
+
+def _append_app_group_entitlement_errors(
+    ent: dict[str, Any], label: str, errors: list[str]
+) -> None:
+    if APP_GROUP_ENTITLEMENT_KEY not in ent:
+        errors.append(
+            f"{label} missing required App Group entitlement: {APP_GROUP_ENTITLEMENT_KEY}"
+        )
+    elif ent[APP_GROUP_ENTITLEMENT_KEY] != [REQUIRED_APP_GROUP]:
+        errors.append(
+            f"{label} {APP_GROUP_ENTITLEMENT_KEY} must be exactly "
+            f'["{REQUIRED_APP_GROUP}"]'
+        )
 
 
 def _validate_app_entitlements(path: Path, label: str) -> list[str]:
@@ -200,15 +215,7 @@ def _validate_app_entitlements(path: Path, label: str) -> list[str]:
         )
     elif ent[CARPLAY_ENTITLEMENT_KEY] is not True:
         errors.append(f"{label} {CARPLAY_ENTITLEMENT_KEY} must be boolean true")
-    if APP_GROUP_ENTITLEMENT_KEY not in ent:
-        errors.append(
-            f"{label} missing required App Group entitlement: {APP_GROUP_ENTITLEMENT_KEY}"
-        )
-    elif ent[APP_GROUP_ENTITLEMENT_KEY] != [REQUIRED_APP_GROUP]:
-        errors.append(
-            f"{label} {APP_GROUP_ENTITLEMENT_KEY} must be exactly "
-            f'["{REQUIRED_APP_GROUP}"]'
-        )
+    _append_app_group_entitlement_errors(ent, label, errors)
     return errors
 
 
@@ -222,15 +229,7 @@ def _validate_widget_entitlements(path: Path, label: str) -> list[str]:
             f"{label} may only contain {APP_GROUP_ENTITLEMENT_KEY}; "
             f"remove: {', '.join(unexpected)}"
         )
-    if APP_GROUP_ENTITLEMENT_KEY not in ent:
-        errors.append(
-            f"{label} missing required App Group entitlement: {APP_GROUP_ENTITLEMENT_KEY}"
-        )
-    elif ent[APP_GROUP_ENTITLEMENT_KEY] != [REQUIRED_APP_GROUP]:
-        errors.append(
-            f"{label} {APP_GROUP_ENTITLEMENT_KEY} must be exactly "
-            f'["{REQUIRED_APP_GROUP}"]'
-        )
+    _append_app_group_entitlement_errors(ent, label, errors)
     return errors
 
 
@@ -738,8 +737,8 @@ def _validate_project_yml_packaging(project: dict[str, Any]) -> list[str]:
     if not isinstance(targets, dict):
         return ["project.yml missing targets mapping"]
     required_resources = (
-        ("Khuu", "Khuu/App/PrivacyInfo.xcprivacy"),
-        ("KhuuWidgets", "KhuuWidgets/PrivacyInfo.xcprivacy"),
+        ("Khuu", APP_PRIVACY_MANIFEST_PATH),
+        ("KhuuWidgets", WIDGET_PRIVACY_MANIFEST_PATH),
     )
     for target_name, resource_path in required_resources:
         target = targets.get(target_name)
@@ -840,41 +839,33 @@ def _validate_version_sync(
     return errors
 
 
-def validate_repo(repo_root: Path) -> list[str]:
+def _load_swift_protocol_sources(
+    repo_root: Path, core_dir: Path
+) -> dict[str, str]:
+    return {
+        "models": _read_text(core_dir / "KhuuModels.swift"),
+        "frames": _read_text(core_dir / "LiveWireFrames.swift"),
+        "api": _read_text(repo_root / "Khuu/Protocol/KhuuAPIClient.swift"),
+        "live_ws": _read_text(
+            repo_root / "Khuu/Protocol/LiveWebSocketClient.swift"
+        ),
+        "walkie_ws": _read_text(
+            repo_root / "Khuu/Protocol/WalkieWebSocketClient.swift"
+        ),
+    }
+
+
+def _validate_swift_protocol_sources(
+    loaded: dict[str, Any],
+    swift_sources: dict[str, str],
+    core_dir: Path,
+) -> list[str]:
     errors: list[str] = []
-    fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
-
-    # 1. Validate all JSON fixtures exist and parse cleanly
-    loaded: dict[str, Any] = {}
-    for name in REQUIRED_FIXTURES:
-        path = fixtures_dir / name
-        if not path.is_file():
-            errors.append(f"Missing contract fixture: {path}")
-            continue
-        try:
-            loaded[name] = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"Invalid JSON in {name}: {exc}")
-
-    if errors:
-        return errors
-
-    errors.extend(_validate_zero_drift_fixtures(loaded))
-    if errors:
-        return errors
-
-    # 2. Load Swift protocol sources individually for per-file validation.
-    # Pure DTOs, wire frames, URL builders and the guardrail live in the KhuuCore SwiftPM
-    # package; platform networking clients remain in the app target.
-    core_dir = repo_root / "Packages" / "KhuuCore" / "Sources" / "KhuuCore" / "Core"
-    try:
-        models_src = _read_text(core_dir / "KhuuModels.swift")
-        frames_src = _read_text(core_dir / "LiveWireFrames.swift")
-        api_src = _read_text(repo_root / "Khuu/Protocol/KhuuAPIClient.swift")
-        live_ws_src = _read_text(repo_root / "Khuu/Protocol/LiveWebSocketClient.swift")
-        walkie_ws_src = _read_text(repo_root / "Khuu/Protocol/WalkieWebSocketClient.swift")
-    except FileNotFoundError as exc:
-        return [str(exc)]
+    models_src = swift_sources["models"]
+    frames_src = swift_sources["frames"]
+    api_src = swift_sources["api"]
+    live_ws_src = swift_sources["live_ws"]
+    walkie_ws_src = swift_sources["walkie_ws"]
 
     # 3. Verify HTTP + WS routes exist in their dedicated Swift clients
     for endpoint in REQUIRED_HTTP_PATHS:
@@ -937,9 +928,13 @@ def validate_repo(repo_root: Path) -> list[str]:
             if key not in models_src:
                 errors.append(f"KhuuModels.swift missing Walkie {section} key: {key}")
 
-    # 7. Verify iOS packaging invariants for Free Apple ID / SideStore and CarPlay scene wiring
-    fonts_dir = repo_root / "Khuu" / "Resources" / "Fonts"
+    return errors
 
+
+def _validate_ios_plists_and_entitlements(
+    repo_root: Path, fonts_dir: Path
+) -> list[str]:
+    errors: list[str] = []
     entitlements_path = repo_root / "Khuu" / "App" / "Khuu.entitlements"
     errors.extend(_validate_app_entitlements(entitlements_path, "Khuu.entitlements"))
 
@@ -1036,15 +1031,15 @@ def validate_repo(repo_root: Path) -> list[str]:
 
     errors.extend(
         _validate_privacy_manifest(
-            repo_root / "Khuu" / "App" / "PrivacyInfo.xcprivacy",
-            "Khuu/App/PrivacyInfo.xcprivacy",
+            repo_root / APP_PRIVACY_MANIFEST_PATH,
+            APP_PRIVACY_MANIFEST_PATH,
             is_widget=False,
         )
     )
     errors.extend(
         _validate_privacy_manifest(
-            repo_root / "KhuuWidgets" / "PrivacyInfo.xcprivacy",
-            "KhuuWidgets/PrivacyInfo.xcprivacy",
+            repo_root / WIDGET_PRIVACY_MANIFEST_PATH,
+            WIDGET_PRIVACY_MANIFEST_PATH,
             is_widget=True,
         )
     )
@@ -1061,7 +1056,11 @@ def validate_repo(repo_root: Path) -> list[str]:
             errors.append("KhuuWidgets/Info.plist must set NSSupportsLiveActivities=true")
         errors.extend(_validate_ui_app_fonts(w_info, "KhuuWidgets/Info.plist", fonts_dir))
 
-    # 8. Verify required asset catalog entries
+    return errors
+
+
+def _validate_asset_catalog(repo_root: Path) -> list[str]:
+    errors: list[str] = []
     assets_root = repo_root / "Khuu" / "Resources" / "Assets.xcassets"
     for colorset in ("LaunchBackground.colorset", "AccentColor.colorset"):
         contents_path = assets_root / colorset / "Contents.json"
@@ -1075,13 +1074,64 @@ def validate_repo(repo_root: Path) -> list[str]:
 
     icon_path = assets_root / "AppIcon.appiconset" / "AppIcon-1024.png"
     errors.extend(_validate_png_icon(icon_path))
+    return errors
 
-    # 9. Verify project.yml packaging resources and version sync across project/backend.
+
+def _validate_project_and_version(repo_root: Path) -> list[str]:
+    errors: list[str] = []
     project_doc, project_errors = _load_project_yml(repo_root)
     errors.extend(project_errors)
     if project_doc is not None:
         errors.extend(_validate_project_yml_packaging(project_doc))
     errors.extend(_validate_version_sync(repo_root, project_doc))
+    return errors
+
+
+def validate_repo(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    fixtures_dir = repo_root / "contracts" / "fixtures" / "v1"
+
+    # 1. Validate all JSON fixtures exist and parse cleanly
+    loaded: dict[str, Any] = {}
+    for name in REQUIRED_FIXTURES:
+        path = fixtures_dir / name
+        if not path.is_file():
+            errors.append(f"Missing contract fixture: {path}")
+            continue
+        try:
+            loaded[name] = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Invalid JSON in {name}: {exc}")
+
+    if errors:
+        return errors
+
+    errors.extend(_validate_zero_drift_fixtures(loaded))
+    if errors:
+        return errors
+
+    # 2. Load Swift protocol sources individually for per-file validation.
+    # Pure DTOs, wire frames, URL builders and the guardrail live in the KhuuCore SwiftPM
+    # package; platform networking clients remain in the app target.
+    core_dir = repo_root / "Packages" / "KhuuCore" / "Sources" / "KhuuCore" / "Core"
+    try:
+        swift_sources = _load_swift_protocol_sources(repo_root, core_dir)
+    except FileNotFoundError as exc:
+        return [str(exc)]
+
+    errors.extend(
+        _validate_swift_protocol_sources(loaded, swift_sources, core_dir)
+    )
+
+    # 7. Verify iOS packaging invariants for Free Apple ID / SideStore and CarPlay scene wiring
+    fonts_dir = repo_root / "Khuu" / "Resources" / "Fonts"
+    errors.extend(_validate_ios_plists_and_entitlements(repo_root, fonts_dir))
+
+    # 8. Verify required asset catalog entries
+    errors.extend(_validate_asset_catalog(repo_root))
+
+    # 9. Verify project.yml packaging resources and version sync across project/backend.
+    errors.extend(_validate_project_and_version(repo_root))
 
     # 10. Verify public default arguments do not reference non-public Swift types.
     # Linux `swiftc -parse` cannot catch Swift 6 access-level leaks in default args.
