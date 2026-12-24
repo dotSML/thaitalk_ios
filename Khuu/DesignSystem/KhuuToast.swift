@@ -82,6 +82,9 @@ public final class ToastCenter {
     public private(set) var items: [Item] = []
     private var dismissTasks: [String: Task<Void, Never>] = [:]
     private let maxPerPlacement = 3
+    private static let voiceOverDurationSeconds: Double = 10.0
+    private static let actionDurationSeconds: Double = 7.0
+    private static let defaultDurationSeconds: Double = 4.0
 
     public init() {}
 
@@ -113,11 +116,11 @@ public final class ToastCenter {
             let id = item.id
             let durationSeconds: Double
             if UIAccessibility.isVoiceOverRunning {
-                durationSeconds = 10.0
+                durationSeconds = Self.voiceOverDurationSeconds
             } else if item.actionTitle != nil {
-                durationSeconds = 7.0
+                durationSeconds = Self.actionDurationSeconds
             } else {
-                durationSeconds = 4.0
+                durationSeconds = Self.defaultDurationSeconds
             }
             dismissTasks[id] = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(durationSeconds))
@@ -156,6 +159,14 @@ private struct KhuuToastHostModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var center: ToastCenter
 
+    private func toastTransition(edge: Edge, reduceMotion: Bool) -> AnyTransition {
+        reduceMotion ? .opacity : .move(edge: edge).combined(with: .opacity)
+    }
+
+    private func toastAnimation(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)
+    }
+
     func body(content: Content) -> some View {
         let persistentTop = center.items.filter { $0.persistent && $0.placement == .top }
         let transientTop = center.items.filter { !$0.persistent && $0.placement == .top }
@@ -169,22 +180,18 @@ private struct KhuuToastHostModifier: ViewModifier {
                     VStack(spacing: 6) {
                         ForEach(persistentTop) { item in
                             toastCard(item)
-                                .transition(
-                                    reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
-                                )
+                                .transition(toastTransition(edge: .top, reduceMotion: reduceMotion))
                         }
                         ForEach(transientTop) { item in
                             toastCard(item)
-                                .transition(
-                                    reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
-                                )
+                                .transition(toastTransition(edge: .top, reduceMotion: reduceMotion))
                         }
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 4)
                     .padding(.bottom, 4)
                     .animation(
-                        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+                        toastAnimation(reduceMotion: reduceMotion),
                         value: persistentTop + transientTop
                     )
                 }
@@ -201,15 +208,16 @@ private struct KhuuToastHostModifier: ViewModifier {
             ForEach(filtered) { item in
                 toastCard(item)
                     .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: placement == .top ? .top : .bottom).combined(with: .opacity)
+                        toastTransition(
+                            edge: placement == .top ? .top : .bottom,
+                            reduceMotion: reduceMotion
+                        )
                     )
             }
         }
         .padding(.horizontal, 14)
         .animation(
-            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85),
+            toastAnimation(reduceMotion: reduceMotion),
             value: filtered
         )
     }
@@ -226,8 +234,7 @@ private struct KhuuToastHostModifier: ViewModifier {
         let icon: String = {
             if let custom = item.icon { return custom }
             switch item.tone {
-            case .error: return "exclamationmark.triangle.fill"
-            case .warning: return "exclamationmark.triangle.fill"
+            case .error, .warning: return "exclamationmark.triangle.fill"
             case .success: return "checkmark.circle.fill"
             case .info: return "info.circle.fill"
             }

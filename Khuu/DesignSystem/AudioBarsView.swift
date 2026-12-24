@@ -10,6 +10,9 @@ public struct AudioBarsView: View {
     public let barHeight: CGFloat
 
     private static let weights: [Double] = [0.55, 1.0, 0.75, 0.90]
+    private static let maxRestingLevel = 0.14
+    private static let barWidth: CGFloat = 2
+    private static let barSpacing: CGFloat = 2
 
     /// Clamps raw meter input into 0...1 and rejects non-finite values so bars never distort.
     nonisolated public static func clampedLevel(_ level: Double) -> Double {
@@ -41,7 +44,7 @@ public struct AudioBarsView: View {
 
     public var body: some View {
         let safeLevel = Self.clampedLevel(level)
-        let effectiveLevel = (active && voiceDetected) ? safeLevel : (active ? min(safeLevel, 0.14) : 0.0)
+        let effectiveLevel = (active && voiceDetected) ? safeLevel : (active ? min(safeLevel, Self.maxRestingLevel) : 0.0)
         let animateBars = Self.shouldAnimate(
             active: active,
             voiceDetected: voiceDetected,
@@ -49,17 +52,17 @@ public struct AudioBarsView: View {
         )
         // Without GPU/transaction animation, a non-animating meter holds a steady resting
         // height (e.g. Reduce Motion) instead of jittering at the raw meter rate.
-        let restingLevel = active ? min(effectiveLevel, 0.14) : 0.0
+        let restingLevel = min(effectiveLevel, Self.maxRestingLevel)
         let renderedLevel = animateBars ? effectiveLevel : restingLevel
 
-        HStack(spacing: 2) {
+        HStack(spacing: Self.barSpacing) {
             ForEach(0..<Self.weights.count, id: \.self) { idx in
                 let raw: Double = active
                     ? max(0.18, min(1.0, renderedLevel * Self.weights[idx] + (voiceDetected ? 0.16 : 0.08)))
                     : 0.20
                 Capsule(style: .continuous)
                     .fill(color.opacity(active ? (voiceDetected ? 0.95 : 0.65) : 0.38))
-                    .frame(width: 2, height: barHeight)
+                    .frame(width: Self.barWidth, height: barHeight)
                     .scaleEffect(x: 1.0, y: raw, anchor: .center)
             }
         }

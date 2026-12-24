@@ -53,63 +53,64 @@ public struct KhuuAlertBanner: View {
         self.onDismiss = onDismiss
     }
 
-    private var defaultIcon: String {
-        switch tone {
-        case .warning: return "exclamationmark.triangle.fill"
-        case .info: return "info.circle.fill"
-        case .error: return "xmark.octagon.fill"
-        case .success: return "checkmark.circle.fill"
-        }
+    private struct ToneStyle {
+        let icon: String
+        let bg: Color
+        let border: Color
+        let iconColor: Color
+        let textColor: Color
     }
 
-    private var bg: Color {
+    private var toneStyle: ToneStyle {
         switch tone {
-        case .warning: return colorScheme == .dark ? Tw.amber950.opacity(0.65) : Tw.amber50.opacity(0.95)
-        case .info: return colorScheme == .dark ? KhuuTheme.elevatedSurface(colorScheme) : Tw.slate100
-        case .error: return colorScheme == .dark ? Tw.rose950.opacity(0.65) : Tw.rose50
-        case .success: return colorScheme == .dark ? Tw.emerald900.opacity(0.45) : Tw.emerald50
-        }
-    }
-
-    private var border: Color {
-        switch tone {
-        case .warning: return colorScheme == .dark ? Tw.amber800 : Tw.amber300
-        case .info: return KhuuTheme.subtleBorder(colorScheme)
-        case .error: return colorScheme == .dark ? Tw.rose800 : Tw.rose200
-        case .success: return colorScheme == .dark ? Tw.emerald800 : Tw.emerald200
-        }
-    }
-
-    private var iconColor: Color {
-        switch tone {
-        case .warning: return KhuuTheme.warningText(colorScheme)
-        case .info: return KhuuTheme.infoText(colorScheme)
-        case .error: return KhuuTheme.dangerText(colorScheme)
-        case .success: return KhuuTheme.successText(colorScheme)
-        }
-    }
-
-    private var textColor: Color {
-        switch tone {
-        case .warning: return colorScheme == .dark ? Tw.amber200 : Tw.amber950
-        case .info: return KhuuTheme.primaryText(colorScheme)
-        case .error: return colorScheme == .dark ? Tw.rose200 : Tw.rose800
-        case .success: return colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
+        case .warning:
+            return ToneStyle(
+                icon: "exclamationmark.triangle.fill",
+                bg: colorScheme == .dark ? Tw.amber950.opacity(0.65) : Tw.amber50.opacity(0.95),
+                border: colorScheme == .dark ? Tw.amber800 : Tw.amber300,
+                iconColor: KhuuTheme.warningText(colorScheme),
+                textColor: colorScheme == .dark ? Tw.amber200 : Tw.amber950
+            )
+        case .info:
+            return ToneStyle(
+                icon: "info.circle.fill",
+                bg: colorScheme == .dark ? KhuuTheme.elevatedSurface(colorScheme) : Tw.slate100,
+                border: KhuuTheme.subtleBorder(colorScheme),
+                iconColor: KhuuTheme.infoText(colorScheme),
+                textColor: KhuuTheme.primaryText(colorScheme)
+            )
+        case .error:
+            return ToneStyle(
+                icon: "xmark.octagon.fill",
+                bg: colorScheme == .dark ? Tw.rose950.opacity(0.65) : Tw.rose50,
+                border: colorScheme == .dark ? Tw.rose800 : Tw.rose200,
+                iconColor: KhuuTheme.dangerText(colorScheme),
+                textColor: colorScheme == .dark ? Tw.rose200 : Tw.rose800
+            )
+        case .success:
+            return ToneStyle(
+                icon: "checkmark.circle.fill",
+                bg: colorScheme == .dark ? Tw.emerald900.opacity(0.45) : Tw.emerald50,
+                border: colorScheme == .dark ? Tw.emerald800 : Tw.emerald200,
+                iconColor: KhuuTheme.successText(colorScheme),
+                textColor: colorScheme == .dark ? Tw.emerald200 : Tw.emerald900
+            )
         }
     }
 
     public var body: some View {
+        let style = toneStyle
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon ?? defaultIcon)
+            Image(systemName: icon ?? style.icon)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(iconColor)
+                .foregroundStyle(style.iconColor)
                 .padding(.top, 2)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(message)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(textColor)
+                    .foregroundStyle(style.textColor)
                     .thaiTextIfNeeded(message, lineSpacing: 3, relativeTo: .caption)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -130,7 +131,7 @@ public struct KhuuAlertBanner: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(textColor.opacity(0.8))
+                        .foregroundStyle(style.textColor.opacity(0.8))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -140,10 +141,10 @@ public struct KhuuAlertBanner: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(style.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(border, lineWidth: 1)
+                .stroke(style.border, lineWidth: 1)
         )
     }
 
@@ -152,11 +153,11 @@ public struct KhuuAlertBanner: View {
             action.handler()
         }
         .font(.caption2.weight(.bold))
-        .foregroundStyle(iconColor)
+        .foregroundStyle(toneStyle.iconColor)
         .atomicLabel()
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(toneStyle.iconColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .buttonStyle(.plain)
@@ -347,8 +348,9 @@ public struct FlowLayout: Layout {
             if maxWidth.isFinite && size.width > maxWidth {
                 size.width = maxWidth
             }
-            let needed = rows[rows.count - 1].items.isEmpty ? size.width : rows[rows.count - 1].width + spacing + size.width
-            if needed > maxWidth && !rows[rows.count - 1].items.isEmpty {
+            let currentRow = rows[rows.count - 1]
+            let needed = currentRow.items.isEmpty ? size.width : currentRow.width + spacing + size.width
+            if needed > maxWidth && !currentRow.items.isEmpty {
                 rows.append(Row())
             }
             let idx = rows.count - 1

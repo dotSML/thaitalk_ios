@@ -2,6 +2,10 @@ import KhuuCore
 import SwiftUI
 import UIKit
 
+private let thaiUnicodeScalarRange: ClosedRange<UInt32> = 0x0E00...0x0E7F
+private let defaultThaiLineSpacing: CGFloat = 5
+private let defaultNonThaiLineSpacing: CGFloat = 2
+
 /// Thai-safe Dynamic Type typography and font helpers matching Khuu's Noto Sans Thai + display line-height rules.
 public enum KhuuFont {
     /// Extra leading added between Thai lines as a fraction of the base point size.
@@ -10,6 +14,10 @@ public enum KhuuFont {
     public static let latinLineSpacingRatio: CGFloat = 0.16
     private static let thaiNaturalLineHeightFactor: CGFloat = 1.32
     private static let latinNaturalLineHeightFactor: CGFloat = 1.20
+    private static let boldFontName = "NotoSansThai-Bold"
+    private static let semiboldFontName = "NotoSansThai-SemiBold"
+    private static let mediumFontName = "NotoSansThai-Medium"
+    private static let regularFontName = "NotoSansThai-Regular"
 
     public static func uiTextStyle(for textStyle: Font.TextStyle) -> UIFont.TextStyle {
         switch textStyle {
@@ -37,12 +45,12 @@ public enum KhuuFont {
     }
 
     public static func containsThai(_ text: String) -> Bool {
-        text.unicodeScalars.contains { $0.value >= 0x0E00 && $0.value <= 0x0E7F }
+        text.unicodeScalars.contains { thaiUnicodeScalarRange.contains($0.value) }
     }
 
     public static func display(_ lang: LanguageCode, size: CGFloat, relativeTo textStyle: Font.TextStyle = .title2) -> Font {
         if lang == .th {
-            return .custom("NotoSansThai-Bold", size: size, relativeTo: textStyle)
+            return .custom(boldFontName, size: size, relativeTo: textStyle)
         }
         return .system(size: scaledPointSize(size, relativeTo: textStyle), weight: .bold)
     }
@@ -51,10 +59,10 @@ public enum KhuuFont {
         if lang == .th {
             let name: String
             switch weight {
-            case .bold, .heavy, .black: name = "NotoSansThai-Bold"
-            case .semibold: name = "NotoSansThai-SemiBold"
-            case .medium: name = "NotoSansThai-Medium"
-            default: name = "NotoSansThai-Regular"
+            case .bold, .heavy, .black: name = boldFontName
+            case .semibold: name = semiboldFontName
+            case .medium: name = mediumFontName
+            default: name = regularFontName
             }
             return .custom(name, size: size, relativeTo: textStyle)
         }
@@ -144,7 +152,7 @@ public extension View {
         lineSpacing: CGFloat? = nil,
         relativeTo textStyle: Font.TextStyle = .body
     ) -> some View {
-        let spacing = lineSpacing ?? (lang == .th ? 5 : 2)
+        let spacing = lineSpacing ?? (lang == .th ? defaultThaiLineSpacing : defaultNonThaiLineSpacing)
         return modifier(
             ThaiTextModifier(
                 lineSpacing: spacing,
@@ -163,7 +171,7 @@ public extension View {
         let isThai = KhuuFont.containsThai(text)
         return modifier(
             ThaiTextModifier(
-                lineSpacing: isThai ? lineSpacing : min(2, lineSpacing),
+                lineSpacing: isThai ? lineSpacing : min(defaultNonThaiLineSpacing, lineSpacing),
                 relativeTo: textStyle,
                 applyThaiTypesetting: isThai
             )
