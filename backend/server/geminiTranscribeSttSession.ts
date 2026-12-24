@@ -822,7 +822,9 @@ export class GeminiTranscribeSttSession implements LiveSttSession {
     }
     const delay =
       GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[this.reconnectAttempt] ??
-      GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[1];
+      GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS[
+        GEMINI_TRANSCRIBE_RECONNECT_DELAYS_MS.length - 1
+      ];
     this.reconnectAttempt += 1;
     this.reconnecting = true;
     this.closeCurrentSession();

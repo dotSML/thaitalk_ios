@@ -1295,7 +1295,6 @@ export function createGeminiLiveSlotTranslator(
           host.emitTurnComplete(true, turnId);
         }
       }
-      return;
     };
 
     // Text-Only & Walkie-Talkie path: bypass gemini-live-1 slots completely
