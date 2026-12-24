@@ -192,10 +192,28 @@ private final class LayoutTestAudioEngine: LiveAudioEngineProviding, @unchecked 
 private struct PartnerDockTestHost: View {
     let containerHeight: CGFloat
     let isAutoLiveActive: Bool
+    let liveState: LiveStreamState
+    let activeHealthBanner: LiveHealthEvent?
 
-    @State private var showComposer = false
-    @State private var draftText = ""
+    @State private var showComposer: Bool
+    @State private var draftText: String
     @FocusState private var isComposerFocused: Bool
+
+    init(
+        containerHeight: CGFloat,
+        isAutoLiveActive: Bool,
+        liveState: LiveStreamState = .idle,
+        showsComposer: Bool = false,
+        draftText: String = "",
+        activeHealthBanner: LiveHealthEvent? = nil
+    ) {
+        self.containerHeight = containerHeight
+        self.isAutoLiveActive = isAutoLiveActive
+        self.liveState = liveState
+        self.activeHealthBanner = activeHealthBanner
+        self._showComposer = State(initialValue: showsComposer)
+        self._draftText = State(initialValue: draftText)
+    }
 
     var body: some View {
         PartnerBottomDockView(
@@ -204,7 +222,7 @@ private struct PartnerDockTestHost: View {
             isBottomPane: true,
             containerHeight: containerHeight,
             isAutoLiveActive: isAutoLiveActive,
-            liveState: .idle,
+            liveState: liveState,
             isPlayingLiveAudio: false,
             activePlaybackTargetLang: nil,
             isManualActiveForThisPane: false,
@@ -215,7 +233,7 @@ private struct PartnerDockTestHost: View {
             isMicMuted: false,
             isVoiceDetected: false,
             isSendingText: false,
-            activeHealthBanner: nil,
+            activeHealthBanner: activeHealthBanner,
             showComposer: $showComposer,
             draftText: $draftText,
             isComposerFocused: $isComposerFocused,
