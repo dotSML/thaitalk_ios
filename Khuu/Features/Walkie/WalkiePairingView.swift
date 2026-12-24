@@ -450,7 +450,7 @@ public struct WalkiePairingView: View {
         )
     }
 
-    private static func filteredRoomCodeInput(_ raw: String) -> String {
+    nonisolated private static func filteredRoomCodeInput(_ raw: String) -> String {
         String(
             raw
                 .uppercased()
